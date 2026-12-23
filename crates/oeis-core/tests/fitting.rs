@@ -1,7 +1,7 @@
 use oeis_core::{fit::fit, language::parse};
 
 #[test]
-fn workstation_fit_replays_exact_visible_bindings() {
+fn fitting_replays_exact_visible_bindings() {
     use oeis_core::{fit::{fit_with_limit, CHECK_WORK_LIMIT}, lowering::lower, runtime::Runtime, GUEST};
     let data: serde_json::Value = serde_json::from_str(include_str!("../../../tests/fixtures/discovery-yield.json")).unwrap();
     let program = |id: &str| parse(data[id]["structure"].as_str().unwrap(), true).unwrap();
@@ -70,9 +70,8 @@ fn unvisited_branch_and_non_linear_fit() {
 }
 
 #[test]
-fn workstation_nonlinear_fit_has_no_solution_modulo_three() {
-    // A219114, cursor 2504184, as saved by the HIP worker. At index 3 the
-    // output is 3*p0 + p1 + 2*p1^2, whose possible residues are 0 and 1.
+fn nonlinear_fit_has_no_solution_modulo_three() {
+    // At index 3 the output is 3*p0 + p1 + 2*p1^2, whose possible residues are 0 and 1.
     let source = concat!(
         "(program (local $c0 control) (return (add (select (false) (int 0) ",
         "(add (select (true) (mul (param.get p0) $index) $index) (param.get p1))) ",
@@ -136,24 +135,28 @@ fn dead_slot_assignments_do_not_change_reaching_control() {
 }
 
 #[test]
-fn escalation_is_independent_of_observed_success() {
+fn fast_worker_routing_depends_on_expression_size_even_for_easy_fits() {
     use oeis_core::fit::fast_path;
     let mut expr = String::from("(param.get p0)");
+    let rows = vec![("-1".into(), format!("-1{}", "0".repeat(100)))];
     for n in 0..=12 {
         let p = parse(&format!("(program (return {expr}))"), true).unwrap();
-        assert_eq!(fast_path(&p), 2 * n < 24);
-        let rows = vec![("-1".into(), format!("-1{}", "0".repeat(100)))];
+        // Each addition adds a call and a literal to the parameter node.
+        assert_eq!(fast_path(&p), 1 + 2 * n <= 24);
         assert_eq!(fit(&p, &rows, true).outcome, "fitted");
         expr = format!("(add {expr} (int 0))");
     }
 }
 
 #[test]
-fn selected_integer_equations_obey_small_domain_witnesses() {
+fn affine_and_quadratic_fits_match_exhaustive_integer_search() {
     use oeis_core::{lowering::lower, runtime::Runtime, GUEST};
     let mut runtime = Runtime::new(GUEST).unwrap();
     for (expression, square) in [
-        ("(add (mul (int 2) (param.get p0)) (mul (int 4) (param.get p1)))", false),
+        (
+            "(add (mul (int 2) (param.get p0)) (mul (int 4) (param.get p1)))",
+            false,
+        ),
         ("(mul (param.get p0) (param.get p0))", true),
     ] {
         let p = parse(&format!("(program (return {expression}))"), true).unwrap();
@@ -161,9 +164,18 @@ fn selected_integer_equations_obey_small_domain_witnesses() {
             let term = vec![("-3".to_owned(), z.to_string())];
             let answer = fit(&p, &term, true);
             let witnesses = (-9..=9).any(|x| {
-                (-9..=9).any(|y| if square { x*x == z } else { 2*x+4*y == z })
+                (-9..=9).any(|y| {
+                    if square {
+                        x * x == z
+                    } else {
+                        2 * x + 4 * y == z
+                    }
+                })
             });
-            assert_eq!(answer.outcome, if witnesses { "fitted" } else { "inconsistent" });
+            assert_eq!(
+                answer.outcome,
+                if witnesses { "fitted" } else { "inconsistent" }
+            );
             if witnesses {
                 let executable = lower(&parse(&answer.ground.unwrap(), false).unwrap()).unwrap();
                 let value = runtime.run(&executable, &["-3".into()]).unwrap();

@@ -16,8 +16,8 @@ impl Scheduler {
     fn open(&mut self, id: u64, lane: String) -> usize {
         self.0.open(id, lane)
     }
-    fn select(&self, fast: bool) -> Vec<scheduler::Batch> {
-        self.0.select(fast)
+    fn select(&self, lane: Option<&str>) -> Vec<scheduler::Batch> {
+        self.0.select(lane)
     }
     fn assign(&mut self, i: usize, id: u64, stage: String, keys: Vec<u64>) -> PyResult<()> {
         self.0.assign(i, id, stage, keys).ok_or_else(stale)
@@ -37,8 +37,8 @@ impl Scheduler {
             .copied()
             .collect())
     }
-    fn take(&mut self, i: usize, id: u64, n: usize) -> PyResult<Vec<u64>> {
-        self.0.take(i, id, n).ok_or_else(stale)
+    fn complete(&mut self, i: usize, id: u64) -> PyResult<u64> {
+        self.0.complete(i, id).ok_or_else(stale)
     }
     fn retire(&mut self, i: usize, id: u64) -> PyResult<()> {
         self.0.retire(i, id).ok_or_else(stale)
@@ -54,11 +54,6 @@ impl Scheduler {
     }
     fn snapshot(&self, stage: &str) -> Vec<u64> {
         self.0.snapshot(stage)
-    }
-    fn pop(&mut self, stage: &str, left: bool) -> PyResult<u64> {
-        self.0
-            .pop(stage, left)
-            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err("empty stage"))
     }
     fn depth(&self, stage: &str) -> usize {
         self.0.depth(stage)
@@ -89,7 +84,7 @@ type Event = (
     u64,
     usize,
     Option<u64>,
-    (u64, u64, u64, Option<(u64, bool)>, u64),
+    (u64, u64, Option<(u64, bool)>, u64),
 );
 fn events(rows: Vec<supervisor::Reply>) -> Vec<Event> {
     rows.into_iter()
@@ -105,7 +100,6 @@ fn events(rows: Vec<supervisor::Reply>) -> Vec<Event> {
                 r.size,
                 r.peak,
                 (
-                    r.deadline,
                     r.write_ns,
                     r.reads,
                     r.wake.and_then(supervisor::Wake::observation),
@@ -121,8 +115,9 @@ struct Supervisor(supervisor::Supervisor);
 #[pymethods]
 impl Supervisor {
     #[new]
-    fn new() -> io::Result<Self> {
-        supervisor::Supervisor::new().map(Self)
+    #[pyo3(signature = (measured=false))]
+    fn new(measured: bool) -> io::Result<Self> {
+        supervisor::Supervisor::new(measured).map(Self)
     }
     fn fileno(&self) -> i32 {
         self.0.wake.as_raw_fd()

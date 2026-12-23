@@ -1,6 +1,6 @@
 use oeis_core::{
     language::parse,
-    lowering::{lower, validate_candidate},
+    lowering::{lower, validate_candidate, Lowered},
     runtime::{Rules, Runtime},
     GUEST,
 };
@@ -98,13 +98,12 @@ fn prepared_calls_match_batch_and_reset_per_index() {
     let batch = rt.run(&exe, &inputs).unwrap();
     let prepared = rt.prepare(&exe).unwrap();
     let single: Vec<_> = inputs.iter().map(|index| prepared.execute(index)).collect();
-    assert_eq!(serde_json::to_value(&batch).unwrap(), serde_json::to_value(&single).unwrap());
+    assert_eq!(batch, single);
     assert_eq!(single[0].outcome, "invalid_operation");
     assert_eq!(single[1].value.as_deref(), Some("8"));
     assert_eq!(single[2].value.as_deref(), Some("0"));
     assert_eq!(single[3].value.as_deref(), Some("8"));
 }
-
 
 #[test]
 fn indexed_execution_has_exact_keys_and_fresh_limits() {
@@ -114,21 +113,29 @@ fn indexed_execution_has_exact_keys_and_fresh_limits() {
         match turn {
             1 => exe.literals[0] = "42".into(),
             2 => exe.rules.fuel = 2,
-            3 => { exe.rules = Rules::default(); exe.rules.memory_bytes = 4096; }
+            3 => {
+                exe.rules = Rules::default();
+                exe.rules.memory_bytes = 4096;
+            }
             _ => (),
         }
-        let raw = rt.prepare(&exe).unwrap();
-        let indexed = rt.indexed(&exe).unwrap();
-        for index in ["-2", "0", "999"] {
-            let expect = serde_json::to_value(raw.execute(index)).unwrap();
-            assert_eq!(serde_json::to_value(indexed.execute(index)).unwrap(), expect);
-            assert_eq!(serde_json::to_value(rt.indexed(&exe).unwrap().execute(index)).unwrap(), expect);
-        }
-        assert_eq!(indexed.stats(), (3, 3));
+        check_indexed(&mut rt, &exe, ["-2", "0", "999"]);
     }
 }
 
-fn swapped_imports() -> oeis_core::lowering::Lowered {
+fn check_indexed(rt: &mut Runtime, exe: &Lowered, inputs: [&str; 3]) {
+    let raw = rt.prepare(exe).unwrap();
+    let indexed = rt.indexed(exe).unwrap();
+    let (hits, executions) = rt.indexed_work();
+    for index in inputs {
+        let expected = raw.execute(index);
+        assert_eq!(indexed.execute(index), expected);
+        assert_eq!(rt.indexed(exe).unwrap().execute(index), expected);
+    }
+    assert_eq!(rt.indexed_work(), (hits + 3, executions + 3));
+}
+
+fn swapped_imports() -> Lowered {
     let mut exe = lower(&parse("(program (return (sub $index (int 3))))", false).unwrap()).unwrap();
     // Exchange same-signature imports, preserving the bytecode's call index.
     let locate = |name: &[u8]| exe.wasm.windows(3).position(|w| w == name).unwrap();
@@ -195,15 +202,11 @@ fn resolved_imports_preserve_fresh_outcomes_and_never_reuse_transient_failure() 
     for (fuel, memory_bytes) in [(100_000, 64 << 20), (0, 64 << 20), (0, 0)] {
         exe.rules.fuel = fuel;
         exe.rules.memory_bytes = memory_bytes;
-        let expected = runtime.prepare(&exe).unwrap();
-        let indexed = runtime.indexed(&exe).unwrap();
-        for input in ["-4", "18446744073709551617", "invalid"] {
-            let value = serde_json::to_value(expected.execute(input)).unwrap();
-            for _ in 0..2 {
-                assert_eq!(serde_json::to_value(indexed.execute(input)).unwrap(), value);
-            }
-        }
-        assert_eq!(indexed.stats(), (3, 3));
+        check_indexed(
+            &mut runtime,
+            &exe,
+            ["-4", "18446744073709551617", "invalid"],
+        );
     }
     exe.rules = Rules::default();
     let mut different = Runtime::new(&wat::parse_str("(module)").unwrap()).unwrap();
@@ -212,7 +215,6 @@ fn resolved_imports_preserve_fresh_outcomes_and_never_reuse_transient_failure() 
         assert_eq!(answer.outcome, "worker_failure");
     }
     assert_eq!(different.indexed_work(), (0, 2));
-    assert_eq!(runtime.indexed_work(), (9, 9));
     let answer = runtime.indexed(&exe).unwrap().execute("-4");
     assert_eq!(answer.value.as_deref(), Some("-1"));
 }

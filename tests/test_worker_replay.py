@@ -9,7 +9,7 @@ from oeis_learn import _native
 from worker_fixture import handle
 
 
-def test_mixed_release_gate_keeps_cursors_and_prioritizes_stateful(monkeypatch):
+def test_mixed_queues_keep_cursors_and_prioritize_stateful(monkeypatch):
     stages = ("fast", "solver", "visible", "admit", "cross_admit", "stateful")
     with closing(Workers(None, handler=handle, solver_workers=1, check_workers=2)) as pool:
         # Consume one job per assigned slot at each tick so a selection cannot
@@ -42,15 +42,17 @@ def test_mixed_release_gate_keeps_cursors_and_prioritizes_stateful(monkeypatch):
         assert not pool.depth() and not pool.jobs
 
 
-def test_stale_slot_with_reused_pid_has_no_credit():
+def test_stale_completion_cannot_pop_a_reassigned_slot():
     s = _native.Scheduler()
     i = s.open(101, "solver")
     s.submit("solver", 0)
     s.submit("solver", 1)
     s.assign(i, 101, "solver", [0, 1])
-    assert s.take(i, 101, 1) == [0]
+    assert s.complete(i, 101) == 0
     s.retire(i, 101)
     assert s.open(102, "solver") == i
+    s.assign(i, 102, "solver", [1])
     with pytest.raises(ValueError):
-        s.take(i, 101, 1)
+        s.complete(i, 101)
     assert s.pending(["solver"]) == [("solver", 1)]
+    assert s.complete(i, 102) == 1

@@ -322,7 +322,7 @@ class Writer(nn.Module):
                     raise
                 # The read completed. Discard even a partially advanced native
                 # batch and retry the unchanged reference from the saved RNG.
-                raise DeviceGrammarError(f"illegal Rust trial draw: {error}") from error
+                raise DeviceGrammarError(f"illegal Rust grammar draw: {error}") from error
             if meter:
                 end = time.monotonic_ns()
                 live = len(active)

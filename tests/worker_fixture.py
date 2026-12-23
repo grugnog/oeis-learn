@@ -1,4 +1,4 @@
-"""Stop a real native solver call or code publication in an isolated worker."""
+"""Worker fixtures for queue, deadline and process isolation tests."""
 
 import ctypes
 import json
@@ -32,6 +32,16 @@ int Z3_solver_check(void *ctx, void *solver)
     abort();  // The test expects the supervisor to kill this worker.
 }
 """
+
+
+def run_jobs(pool, timeout=20):
+    """Collect replies until the pool drains, including retries after replacement."""
+    deadline = time.monotonic() + timeout
+    rows = []
+    while pool.depth() and time.monotonic() < deadline:
+        rows.extend(pool.poll(0.1))
+    assert not pool.depth(), pool.activity()
+    return rows
 
 
 def handle(reader, stage, items):
@@ -152,14 +162,6 @@ def exercise_blocked(tmp_path, lane):
         finally:
             pool.close()
 
-def blocked_recovery(reader, stage, items):
-    # Park inside actual Wasmtime code publication on the migration worker.
-    from pathlib import Path
-
-    Path(os.environ["OEIS_TEST_RECOVERY_PID"]).write_text(str(os.getpid()))
-    ctypes.CDLL(os.environ["OEIS_TEST_COMPILER"]).blocked_candidate()
-    raise AssertionError("blocked compiler returned")
-
 
 def blocked_witness(reader, stage, items):
     if stage == "stateful":
@@ -170,40 +172,12 @@ def blocked_witness(reader, stage, items):
     return native_stage(reader, stage, items)
 
 
-def pause_second_fit(pipe, catalog, handler):
-    """Stop after the second started notification on the selected fitting lane."""
-    from pathlib import Path
-    from oeis_learn.workers import worker
-
-    fit_batch = _native.fit_batch
-    solver_calls = 0
-    def pause():
-        Path(os.environ["OEIS_TEST_READY"]).touch()
-        signal.raise_signal(signal.SIGSTOP)
-
-    def fit(inputs, solver, progress=None):
-        nonlocal solver_calls
-        if solver:
-            solver_calls += 1
-            if solver_calls == 2 and os.environ["OEIS_TEST_LANE"] == "solver":
-                pause()
-        if progress is None:
-            return fit_batch(inputs, solver)
-        def report(i, answer):
-            progress(i, answer)
-            if i == 1 and answer is None and os.environ["OEIS_TEST_LANE"] == "fast":
-                pause()
-        return fit_batch(inputs, solver, report)
-
-    with patch.object(_native, "fit_batch", fit):
-        worker(pipe, catalog, handler)
-
 def stalled_transport(pipe, catalog, handler):
     from oeis_learn.native_workers import HEADER
 
     try:
         while True:
-            stage, jobs, *_ = pipe.recv()
+            _, jobs, _ = pipe.recv()
             for job in jobs:
                 if job.get("stall") == "before":
                     signal.raise_signal(signal.SIGSTOP)

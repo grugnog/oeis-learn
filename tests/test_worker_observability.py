@@ -1,9 +1,9 @@
 from contextlib import closing
 
 import pytest
-from test_worker_transport import run_jobs
-from worker_fixture import handle
+from worker_fixture import handle, run_jobs
 
+from fixtures.queues import waiting
 from oeis_learn.timing import CoordinatorTiming
 from oeis_learn.workers import Workers
 
@@ -32,7 +32,7 @@ def test_worker_reports(mode, observed, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["", "summary", "1"])
-def test_live_and_saved_reports_feed_existing_readers(mode, stopped_publication, monkeypatch, capsys):
+def test_live_and_saved_reports_preserve_worker_accounting(mode, stopped_publication, monkeypatch, capsys):
     import io
     import json
 
@@ -79,7 +79,7 @@ def test_handoff_observes_each_slot_in_a_native_dispatch(monkeypatch):
             timing.handoffs.dispatched(slot, list(slot.active))
             timing.handoffs.transition(pool)
             events.append((stage, len(slot.active), pool.ordinary_since_optional,
-                           len(pool.queues["admit"])))
+                           pool.scheduler.depth("admit")))
 
         pool._send = trace
         for cursor, stage in enumerate(
@@ -233,7 +233,7 @@ def test_native_assignment_recovers_with_live_peers(monkeypatch, phase, early):
         assert sum(pool.pending_audits.values()) == 1
         if phase != "uncertain":
             assert pool.ordinary_since_optional == 7
-            assert list(pool.queues["admit"]) == jobs
+            assert waiting(pool, "admit") == jobs
         with closing(Workers(None, handler=handle, check_workers=2)) as reopened:
             for stage, job in pool.pending():
                 reopened.submit(stage, job)

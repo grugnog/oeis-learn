@@ -219,9 +219,9 @@ class Learner:
                 options = {key: group[key] for key in self.optimizer.defaults
                            if key != "decoupled_weight_decay"}  # AdamW sets this internally.
                 probe = torch.ones((), device=self.device, requires_grad=True)
-                trial = torch.optim.AdamW([probe], **options)
+                probe_optimizer = torch.optim.AdamW([probe], **options)
                 probe.grad = torch.ones_like(probe)
-                trial.step()
+                probe_optimizer.step()
                 valid = [torch.isfinite(probe.detach())]
                 keys = ["exp_avg", "exp_avg_sq"]
                 if group["amsgrad"]:

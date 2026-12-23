@@ -39,7 +39,7 @@ def test_warmup_sustained_pressure_cooldown_and_frozen_budget():
     assert len(calls) == 4 and a.elapsed == 65
 
 
-def test_sustained_check_pressure_can_settle_at_two_twelve_fourteen():
+def test_sustained_check_pressure_stops_at_cpu_headroom_limit():
     scaler = StartupScaler(32)
     grown = []
     for _ in range(6):
@@ -188,18 +188,21 @@ def test_growth_and_pending_work_across_restart(tmp_path, catalog, monkeypatch):
         assert run.workers.depth() == 0 and run.archive.short == 1
 
 
-def test_inflight_timestamp_and_failure_survive_end_of_measurement():
+def test_inflight_timestamp_and_failure_survive_end_of_measurement(monkeypatch):
     from contextlib import closing
     from oeis_learn.timing import CoordinatorTiming
     from oeis_learn.workers import Workers
 
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
     with closing(Workers(None, solver_workers=1, check_workers=1, timing=CoordinatorTiming(True))) as pool:
         slot = next(s for s in pool.slots if s.lane == "check")
-        pool._send = lambda *args: None
+        sent = []
+        slot.process.send = lambda *args, **kw: sent.append(kw["measured"])
         for i in (1, 2):
             pool.submit("visible", dict(cursor=i))
         pool.dispatch()
-        slot.measured = True
+        assert sent == [True]
+        pool.timing.handoffs = None
         # No diagnostics consumer remains for previously dispatched reply envelopes.
         [(stage, _, result, error)] = pool.receive(slot, "done", ["ok"], (1000, 7))
         assert (stage, result, error) == ("visible", "ok", None)

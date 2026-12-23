@@ -23,7 +23,7 @@ impl Default for Rules {
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Execution {
     pub index: String,
     pub outcome: String,
@@ -157,8 +157,6 @@ pub struct Prepared {
 struct Answers {
     values: HashMap<String, Execution>,
     bytes: usize,
-    hits: usize,
-    misses: usize,
 }
 
 // The owner can read totals even after individual packages have been evicted.
@@ -177,11 +175,6 @@ pub struct Indexed {
 }
 
 impl Indexed {
-    pub fn stats(&self) -> (usize, usize) {
-        let a = self.answers.lock().unwrap();
-        (a.hits, a.misses)
-    }
-
     pub fn execute(&self, index: &str) -> Execution {
         self.resolve(index, || (self.prepared.execute(index), false))
     }
@@ -201,29 +194,26 @@ impl Indexed {
     }
 
     fn resolve(&self, index: &str, compute: impl FnOnce() -> (Execution, bool)) -> Execution {
-        let mut a = self.answers.lock().unwrap();
-        if let Some(answer) = a.values.get(index).cloned() {
+        let mut answers = self.answers.lock().unwrap();
+        if let Some(answer) = answers.values.get(index).cloned() {
             self.work.hits.fetch_add(1, Relaxed);
-            a.hits += 1;
             return answer;
         }
         let (result, shared) = compute();
         if shared {
             self.work.hits.fetch_add(1, Relaxed);
-            a.hits += 1;
         } else {
             self.work.executions.fetch_add(1, Relaxed);
-            a.misses += 1;
         }
         let cost = 256 + 2 * index.len() + result.value.as_ref().map_or(0, String::len);
-        if cost + a.bytes <= 4 * 1024 * 1024
+        if cost + answers.bytes <= 4 * 1024 * 1024
             && matches!(
                 result.outcome.as_str(),
                 "value" | "invalid_operation" | "memory_exhausted" | "fuel_exhausted"
             )
         {
-            a.values.insert(index.to_owned(), result.clone());
-            a.bytes += cost;
+            answers.values.insert(index.to_owned(), result.clone());
+            answers.bytes += cost;
         }
         result
     }
@@ -479,11 +469,9 @@ mod pooling_tests {
         ] {
             module.rules.fuel = fuel;
             module.rules.memory_bytes = memory_bytes;
-            let a = external.run(&module, &indices).unwrap();
-            let b = pooled.run(&module, &indices).unwrap();
             assert_eq!(
-                serde_json::to_value(&a).unwrap(),
-                serde_json::to_value(&b).unwrap()
+                external.run(&module, &indices).unwrap(),
+                pooled.run(&module, &indices).unwrap()
             );
             module.literals[0] = (fuel + 5).to_string();
         }

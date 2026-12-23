@@ -23,6 +23,9 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 import profile_report as report  # noqa: E402
 
+# Match run-hip.sh when the operator fixes only some worker counts.
+FIXED_WORKERS = {"fast": "2", "solver": "16", "check": "12"}
+
 
 # rocprofv3 traces only calls between these two markers. Start after recovery
 # and the first live progress report, then stop through the normal save handler.
@@ -335,7 +338,7 @@ def capture(args, options):
                         continue
                     measuring, stage, next_log = last_live, "measure", 0
                     result.update(warmup_s=measuring-live, start_ns=row["monotonic_ns"],
-                                  split=[row[k + "_workers"] for k in ("fast", "solver", "check")])
+                                  split=[row[k + "_workers"] for k in FIXED_WORKERS])
                     if gated:
                         os.kill(pid, signal.SIGUSR2)
                     if kind == "python":
@@ -491,18 +494,18 @@ def learner_options(state, catalog, device, settled=None):
     # Instrumentation changes pressure during startup. Replay the ordinary
     # split so stack and device attribution describe that worker capacity.
     if settled is not None:
-        for lane, count in zip(("fast", "solver", "check"), settled, strict=True):
+        for lane, count in zip(FIXED_WORKERS, settled, strict=True):
             options.extend([f"--{lane}-workers", str(count)])
         return options
-    pools = {lane: os.getenv(f"OEIS_{lane.upper()}_WORKERS") for lane in ("fast", "solver", "check")}
+    pools = {lane: os.getenv(f"OEIS_{lane.upper()}_WORKERS") for lane in FIXED_WORKERS}
     fixed = any(pools.values())
     auto = os.getenv("OEIS_AUTO_WORKERS") or ("0" if fixed else "1")
     if auto == "1" and not fixed:
         return [*options, "--auto-workers"]
     if auto != "0":
         raise ValueError("Set OEIS_AUTO_WORKERS to 0 or 1. Automatic and fixed counts conflict")
-    for (lane, value), default in zip(pools.items(), ("2", "16", "12")):
-        options.extend([f"--{lane}-workers", value or default])
+    for lane, value in pools.items():
+        options.extend([f"--{lane}-workers", value or FIXED_WORKERS[lane]])
     return options
 
 

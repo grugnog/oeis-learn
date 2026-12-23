@@ -1,11 +1,12 @@
 """Verify direct and managed admission, partial overlap and durable receipts."""
 
+import json
 from contextlib import closing
 from copy import deepcopy
 
 import pytest
 
-from fixtures.admission import check, pair_checks, panel
+from fixtures.admission import check, panel
 from oeis_learn import _native
 from oeis_learn.tested import TestedStore as Store
 from oeis_learn.workers import Workers, audit_job
@@ -47,13 +48,56 @@ def test_cold_partial_and_reopened_admissions(tmp_path):
 
 
 def test_frozen_pair_early_late_and_recovery():
-    assert pair_checks() == {
-        "early": 1,
-        "late": 100,
-        "recovered": 1,
-        "recovered_then_lost": 2,
-        "dual": 1,
-    }
+    """Adverse pairs that a correct simplifier should never have to propose."""
+    guest = _native.guest_bytes()
+    identity = "(program (return $index))"
+
+    def compare(left, right, positions, *, fuel=None):
+        def package(program):
+            raw = _native.frozen_package(program, [])
+            if fuel is None:
+                return raw
+            exe = json.loads(raw)
+            exe["rules"]["fuel"] = fuel
+            return json.dumps(exe)
+
+        return json.loads(
+            _native.compare_frozen(
+                package(left), package(right), guest, [str(i) for i in positions]
+            )
+        )
+
+    indices = range(-57, 43)
+    for pos in (0, 99):
+        i = indices[pos]
+        wrong = f"(program (return (select (eq $index (int {i})) (int 0) $index)))"
+        result = compare(identity, wrong, indices)
+        assert result["disposition"] == "rejected" and result["numeric"] == pos
+        assert result["executed"] == pos + 1
+        assert result["first_difference"] == [
+            {"index": str(i), "outcome": "value", "value": str(value)}
+            for value in (i, 0)
+        ]
+
+    # Exhaust only on index zero. A recovery there must not mask a later loss.
+    costly = (
+        "(program (local $b0 bigint) (local $c0 control) "
+        "(if (eq $index (int 0)) (then (loop $c0 (control 9000) "
+        "(set $b0 (add (get $b0) (int 1))))) (else )) (return (get $b0)))"
+    )
+    for positions in ([0], [0, 1, 2]):
+        result = compare(costly, identity, positions, fuel=20_000)
+        assert result["recoveries"] == [
+            {"index": "0", "outcome": "value", "value": "0"}
+        ]
+        if len(positions) == 1:
+            assert result["disposition"] == "improvement" and result["executed"] == 1
+        else:
+            assert result["disposition"] == "rejected" and result["executed"] == 2
+            assert [a["value"] for a in result["first_difference"]] == ["0", "1"]
+    exhausted = compare(costly, "(program (return (add $index (int 0))))", [0, 1], fuel=1)
+    assert exhausted["stop_reason"] == "dual_exhaustion"
+    assert exhausted["disposition"] == "inconclusive" and exhausted["executed"] == 1
 
 
 def test_managed_admissions_match_the_direct_receipts(tmp_path):
@@ -94,9 +138,7 @@ def test_managed_admissions_match_the_direct_receipts(tmp_path):
             assert evidence == reference[name]
         known.update(subset)
         with closing(Store(path)) as reopened:
-            assert reopened.db.execute("PRAGMA integrity_check").fetchone() == (
-                "ok",
-            )
+            assert reopened.db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             if len(known) == len(jobs):
                 assert _rows(reopened) == rows
 

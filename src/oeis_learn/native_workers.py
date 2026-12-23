@@ -125,19 +125,21 @@ class Endpoint:
         self.invalid = False
         self.started = None
         self.selection = 0
-        self.progress = []
+        self.progress = set()
         self.requests = {}
         self.buffer = deque()
         self.expired = False
+        self.peak_bytes = None
 
     def send(self, stage, jobs, *, wall, fit=0, identity=None, measured=False):
         single = stage in ("solver", "stateful", "admit", "cross_admit")
+        wall_ns, fit_ns = budget_ns(wall), budget_ns(fit)
         requests = {}
         batch = []
         for member, group in enumerate(([j] for j in jobs) if single else [jobs]):
             token = self.token + member + 1
             start = time.monotonic_ns() if self.probe else 0
-            raw = encode((stage, group, True) if measured else (stage, group))
+            raw = encode((stage, group, measured))
             requests[token] = (
                 stage,
                 group,
@@ -145,7 +147,7 @@ class Endpoint:
                 identity,
                 time.monotonic_ns() - start if self.probe else 0,
             )
-            batch.append((raw, len(group), budget_ns(wall), budget_ns(fit)))
+            batch.append((raw, len(group), wall_ns, fit_ns))
         # Only publish token ownership once all encodings succeeded.
         self.requests = requests
         self.token += len(batch)
@@ -218,13 +220,14 @@ class Endpoint:
             if self.progress and (source, receipt) != self.audit_identity:
                 raise ValueError("changed progress source")
             self.audit_identity = source, receipt
-            self.progress.extend(indices)
-            if len(set(self.progress)) != len(self.progress):
+            expected = len(self.progress) + len(indices)
+            self.progress.update(indices)
+            if len(self.progress) != expected:
                 raise ValueError("repeated index")
 
     def _decode(self, events):
         for token, kind, at, elapsed, started, raw, sent, size, peak, stats in events:
-            _, write_ns, reads, wake, header_stamp = stats
+            write_ns, reads, wake, header_stamp = stats
             wakeup = {}
             if self.probe and wake:
                 ns, notified = wake

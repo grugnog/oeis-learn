@@ -138,7 +138,7 @@ enum Members {
 pub(crate) struct Index {
     pub file: PathBuf,
     db: Connection,
-    version: i64,
+    data_version: i64,
     groups: Cache<Arc<[String]>>,
     layouts: Vec<(Vec<String>, usize)>,
     by_indices: HashMap<Vec<String>, usize>,
@@ -160,12 +160,12 @@ pub(crate) struct Probe {
 impl Index {
     pub fn open(file: &Path, revision: &str) -> Result<Self> {
         let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let epoch = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        let (version, rev): (i64, String) =
+        let data_version = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        let (format, rev): (i64, String) =
             db.query_row("SELECT format,revision FROM metadata", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
-        if version != FORMAT || rev != revision {
+        if format != FORMAT || rev != revision {
             return Err("incompatible visible index".into());
         }
         let mut layouts = Vec::new();
@@ -186,7 +186,7 @@ impl Index {
         Ok(Self {
             file: file.to_owned(),
             db,
-            version: epoch,
+            data_version,
             groups: group_cache(),
             layouts,
             by_indices,
@@ -201,11 +201,11 @@ impl Index {
                 .db
                 .prepare_cached("PRAGMA data_version")?
                 .query_row([], |row| row.get::<_, i64>(0))?;
-            if version == self.version {
+            if version == self.data_version {
                 return Ok(Some(Members::Resident(entries)));
             }
             self.groups = group_cache();
-            self.version = version;
+            self.data_version = version;
         }
         let mut stmt = self.db.prepare_cached(
             "SELECT format, revision, (SELECT n FROM groups WHERE layout=? AND digest=?) FROM metadata",

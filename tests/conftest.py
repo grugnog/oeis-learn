@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from fixtures.catalog import fixture_catalog, projection_digest as projection_digest
+from fixtures.catalog import fixture_catalog
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
@@ -66,9 +66,10 @@ def admit_identity(run, aid):
     package = json.loads(_native.frozen_package(source, []))
     run.verified(review(run.reader, prompt, source, [], package, _native.guest_bytes()))
 
+
 @pytest.fixture
 def structural_rules():
-    """Full Phase 12 leave-one-out reference with the restricted fold only."""
+    """Structural rewrite rules excluding control literals and the strict cost guard."""
     from oeis_learn import _native
 
     return [name for name in _native.REWRITE_RULES if name not in ("control-literal", "strict-cost")]
@@ -101,7 +102,7 @@ def stopped_publication(catalog, tmp_path):
             return result
 
         def unavailable(*_):
-            raise OSError("legacy comparison interrupted")
+            raise OSError("comparison interrupted")
 
         admit(branch, ["40", "2"], rules=[])
         admit(index)
@@ -139,7 +140,7 @@ def stopped_profile(tmp_path, catalog):
 
     root = catalog({f"A{i:06}": [(j, j) for j in range(100)] for i in range(1, 10)})
     state = tmp_path / "state"
-    with Run(root, state, "cpu", seed=11, archive_transfer=True, cross_target_matching=True) as run:
+    with Run(root, state, "cpu", seed=11, archive_transfer=True, cross_target_mode="full") as run:
         run.submit(run.page()[0], "(program (return $index))")
         run.drain()
         run.decode_pages()

@@ -66,7 +66,6 @@ pub struct Reply {
     pub sent: u64,
     pub size: usize,
     pub peak: Option<u64>,
-    pub deadline: u64,
     pub write_ns: u64,
     pub reads: u64,
     pub wake: Option<Wake>,
@@ -185,7 +184,6 @@ impl Slot {
             } else {
                 self.sent
             }),
-            deadline: self.deadline,
             write_ns: self.write_ns,
             reads: std::mem::take(&mut self.reads),
             wake,
@@ -241,7 +239,7 @@ impl Slot {
                 Ok(0) => return Err(io::ErrorKind::BrokenPipe.into()),
                 Ok(n) => {
                     self.offset += n;
-                    if self.offset == self.sending.len() {
+                    if batch.measured && self.offset == self.sending.len() {
                         self.write_ns = now() - self.sent;
                     }
                     self.advance();
@@ -305,9 +303,8 @@ impl Slot {
         Ok(true)
     }
 }
-fn run(mut control: UnixStream, mut wake: UnixStream, rx: Receiver<Command>) {
+fn run(mut control: UnixStream, mut wake: UnixStream, rx: Receiver<Command>, measured: bool) {
     let mut slots = BTreeMap::<u64, Slot>::new();
-    let measured = std::env::var("OEIS_HANDOFF_METRICS").as_deref() == Ok("1");
     loop {
         let mut fds = vec![PollFd::new(&control, PollFlags::IN)];
         let mut deadline = u64::MAX;
@@ -363,9 +360,9 @@ fn run(mut control: UnixStream, mut wake: UnixStream, rx: Receiver<Command>) {
             }
         }
         if batch.pending {
-            let start = now();
+            let receipt = batch.receipt.map(|tx| (tx, now()));
             let sent = matches!(wake.write(&[1]), Ok(1));
-            if let Some(tx) = batch.receipt {
+            if let Some((tx, start)) = receipt {
                 let _ = tx.send((now() - start, sent));
             }
         }
@@ -381,7 +378,7 @@ pub struct Supervisor {
     replies: BTreeMap<u64, Receiver<Reply>>,
 }
 impl Supervisor {
-    pub fn new() -> io::Result<Self> {
+    pub fn new(measured: bool) -> io::Result<Self> {
         let (control, worker) = UnixStream::pair()?;
         let (wake, child) = UnixStream::pair()?;
         for s in [&control, &worker, &wake, &child] {
@@ -390,7 +387,7 @@ impl Supervisor {
         let (tx, rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("oeis-worker-io".into())
-            .spawn(move || run(worker, child, rx))?;
+            .spawn(move || run(worker, child, rx, measured))?;
         Ok(Self {
             control,
             wake,
@@ -510,7 +507,7 @@ mod tests {
                 assert_eq!(rows[1].event, if complete { 2 } else { 7 });
                 if !complete {
                     assert_eq!(rows[1].elapsed, rows[1].at - slot.sent);
-                    assert!(rows[1].at >= rows[1].deadline);
+                    assert!(rows[1].at >= slot.deadline);
                 }
             }
         }

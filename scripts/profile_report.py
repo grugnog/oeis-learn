@@ -514,7 +514,7 @@ def site(symbol):
         ("fitting", ("fit::", "fit_", "affine")),
         ("execution", ("execute", "wasm", "interpret", "cranelift")),
         ("data", ("sqlite", "catalog", "tested", "archive", "index", "lookup", "read_at")),
-        ("worker", ("recv", "send", "pickle", "collect_ready", "poll", "relay", "worker")),
+        ("worker", ("recv", "send", "pickle", "collect_ready", "collect_many", "poll", "supervisor", "worker")),
         ("training", ("backward", "adam", "torch", "aten", "forward", "optimizer", "encoder")),
         ("generation", ("writer", "decode", "sample", "grammar")),
         ("wait", ("sleep", "wait", "futex", "select")),

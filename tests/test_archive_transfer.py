@@ -1,5 +1,6 @@
 import pytest
 
+from fixtures.parents import parent_choices
 from oeis_learn import _native
 from oeis_learn.run import Run
 from oeis_learn.state import replay, saved_status
@@ -39,7 +40,7 @@ def test_transfer_refits_frozen_donor_and_replays(catalog, tmp_path, monkeypatch
     with Run(root, dest, "cpu") as run:
         run.drain()
         assert run.transfer_metrics["refits"] == 1
-        assert run.parents[b["entry"]].winner["assignment"] == ["3", "7"]
+        assert parent_choices(run.parents[b["entry"]])[0]["assignment"] == ["3", "7"]
         assert len(run.archive.entry_ids) == (1 if bad_reserved else 2)
         assert not run.transfer_ready
     saved = saved_status(dest, b["entry"])["first_solution"]
@@ -98,7 +99,7 @@ def test_expression_change_in_a_borrowed_recurrence_solves_a_short_entry(catalog
             assert tags["operation"] == op
             run.propose(prompt, *change, source="archive_transfer", tags=tags)
             run.drain(learn=False)
-        assert run.archive.short == 2 and run.parents[b["entry"]].winner["assignment"] == ["2"]
+        assert run.archive.short == 2 and parent_choices(run.parents[b["entry"]])[0]["assignment"] == ["2"]
         assert run.tags.rows["transfer_mutation"]["first_short"] == 1
         assert run.transfer_metrics["selected_slots"] == 2 and not run.transfer_ready
         assert run.proposal_sources["archive_transfer"]["submitted"] == 2

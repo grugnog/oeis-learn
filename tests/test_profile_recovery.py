@@ -1,4 +1,4 @@
-"""Recover an interval from the original Spec 006 failure format, without a learner."""
+"""Recover an interval from an interrupted HIP profile, without a learner."""
 
 import json
 import subprocess

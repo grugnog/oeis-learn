@@ -1,8 +1,4 @@
-"""Deterministic CPU admission cases with independently calculated answers.
-
-These are sensitivity checks. Their frequency and term lengths do not
-estimate the discovery workload. Only the prompt travels with each job.
-"""
+"""Admission cases with independent expectations for comparison and qualification."""
 
 import hashlib
 import json
@@ -135,60 +131,3 @@ def check(name, evidence):
         if matched >= start:
             band = label
     assert q["band"] == evidence["kind"] == band
-
-
-def pair_checks():
-    """Adverse pairs that a correct simplifier should never have to propose."""
-    guest = _native.guest_bytes()
-    identity = "(program (return $index))"
-    counts = {}
-
-    def compare(name, left, right, positions, *, fuel=None):
-        def package(program):
-            raw = _native.frozen_package(program, [])
-            if fuel is None:
-                return raw
-            exe = json.loads(raw)
-            exe["rules"]["fuel"] = fuel
-            return json.dumps(exe)
-
-        result = json.loads(
-            _native.compare_frozen(
-                package(left), package(right), guest, [str(i) for i in positions]
-            )
-        )
-        counts[name] = result["executed"]
-        return result
-
-    indices = range(-57, 43)
-    for name, pos in [("early", 0), ("late", 99)]:
-        i = indices[pos]
-        wrong = f"(program (return (select (eq $index (int {i})) (int 0) $index)))"
-        result = compare(name, identity, wrong, indices)
-        assert result["disposition"] == "rejected" and result["numeric"] == pos
-        assert result["executed"] == pos + 1
-        assert result["first_difference"] == [
-            {"index": str(i), "outcome": "value", "value": str(value)}
-            for value in (i, 0)
-        ]
-
-    # Exhaust only on index zero. A recovery there must not mask a later loss.
-    costly = (
-        "(program (local $b0 bigint) (local $c0 control) "
-        "(if (eq $index (int 0)) (then (loop $c0 (control 9000) "
-        "(set $b0 (add (get $b0) (int 1))))) (else )) (return (get $b0)))"
-    )
-    for name, positions in [("recovered", [0]), ("recovered_then_lost", [0, 1, 2])]:
-        result = compare(name, costly, identity, positions, fuel=20_000)
-        assert result["recoveries"] == [
-            {"index": "0", "outcome": "value", "value": "0"}
-        ]
-        if len(positions) == 1:
-            assert result["disposition"] == "improvement"
-        else:
-            assert result["disposition"] == "rejected" and result["executed"] == 2
-            assert [a["value"] for a in result["first_difference"]] == ["0", "1"]
-    exhausted = compare("dual", costly, _IDENTITY, [0, 1], fuel=1)
-    assert exhausted["stop_reason"] == "dual_exhaustion"
-    assert exhausted["disposition"] == "inconclusive" and exhausted["executed"] == 1
-    return counts

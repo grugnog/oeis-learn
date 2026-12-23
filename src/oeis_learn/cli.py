@@ -6,7 +6,7 @@ import time
 from .writer_variants import VARIANTS
 
 from . import (
-    DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS,
+    CROSS_TARGET_MODES, DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_WORKERS,
     DEFAULT_SOLVER_FIT_SECONDS,
     TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, validate_solver_fit_seconds,
 )
@@ -37,13 +37,15 @@ def main(argv=None):
             command.add_argument("--catalog", required=True)
         if name == "run":
             matching = command.add_mutually_exclusive_group()
-            matching.add_argument("--cross-target-matching", action="store_true", help="enable full cross-target matching")
-            matching.add_argument("--cross-target-mode", choices=("full", "visible-only", "disabled"),
+            command.set_defaults(cross_target_mode="disabled")
+            matching.add_argument("--cross-target-matching", dest="cross_target_mode", action="store_const",
+                                  const="full", help="enable full cross-target matching")
+            matching.add_argument("--cross-target-mode", choices=CROSS_TARGET_MODES,
                                   help="check other entries, retain only visible hits as parents, or disable matching")
             command.add_argument("--archive-transfer", action="store_true", help="use verified donor programs in a share of edit slots")
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
             command.add_argument("--writer-backend", choices=("reference", "device"), default="reference",
-                                 help="select the reference writer or request the experimental HIP writer")
+                                 help="select the reference writer or request the HIP writer")
             command.add_argument("--writer-variant", choices=VARIANTS,
                                  help="device writer (default compiled). The Rust graph keeps the native grammar.")
             command.add_argument("--solver-fit-seconds", type=solver_seconds, default=DEFAULT_SOLVER_FIT_SECONDS,

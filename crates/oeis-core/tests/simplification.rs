@@ -348,7 +348,7 @@ fn default_reads_require_proof_on_all_paths() {
 
 
 #[test]
-fn experimental_control_flow_matches_runtime_on_signed_indices() {
+fn control_flow_rewrites_match_runtime_on_signed_indices() {
     use oeis_core::{lowering::lower, runtime::Runtime, GUEST};
     let mut rt = Runtime::new(GUEST).unwrap();
     let rules = ["loop-liveness", "empty-loop", "empty-branch", "typed-default"].map(String::from);
@@ -421,7 +421,7 @@ fn checked_target(source: &str, switches: &[&str], values: &[&str]) -> (String, 
 }
 
 #[test]
-fn phase12_provenance_and_refit() {
+fn multiply_by_zero_preserves_parameter_origins() {
     let src = "(program (return (add (param.get p0) (add (mul (int 0) (to_bigint (to_control (param.get p1)))) (param.get p2)))))";
     let switches = ["multiply", "add-zero"];
     assert_eq!(checked_target(src, &switches, &["7", "1", "7"]).2, [0, 2]);
@@ -446,7 +446,7 @@ fn strict_cost_preserves_the_v4_baseline_on_expansion() {
 }
 
 #[test]
-fn phase12_archived_writer_costs() {
+fn archived_rewrites_reduce_writer_costs() {
     #[derive(serde::Deserialize)]
     struct Case {
         rule: String,
@@ -456,7 +456,7 @@ fn phase12_archived_writer_costs() {
         after: String,
         slots: Vec<usize>,
     }
-    for line in include_str!("phase12-writers.jsonl").lines() {
+    for line in include_str!("simplifier-writers.jsonl").lines() {
         let case: Case = serde_json::from_str(line).unwrap();
         let mut names = oeis_core::simplify::DEFAULT_RULES.to_vec();
         names.extend(["strict-cost", &case.rule]);
@@ -474,7 +474,7 @@ fn phase12_archived_writer_costs() {
 }
 
 #[test]
-fn phase12_live_accumulator_and_observed_bounds() {
+fn loop_rewrites_preserve_live_accumulator_and_observed_bounds() {
     let src = "(program (local $b0 bigint) (local $b1 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b1 $index) (set $b0 (sub (add (get $b0) (int 1)) (sub (int 1) $index)))) (return (get $b0)))";
     let rules = [
         "strict-cost",
@@ -571,9 +571,9 @@ fn every_literal_occurrence_costs_setup_even_in_a_lazy_arm() {
         "(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (add (get $b0) (to_bigint (control 0))))) (return (get $b0)))",
     ] {
         assert_eq!(checked_target(s,&names,&[]).0,s);
-        let trial = normalize(s,Some(&["literal-neutral".into()]),None).unwrap();
-        assert_eq!(trial.declined,Some("literal-load"));
-        assert!(trial.trace.is_empty());
+        let result = normalize(s, Some(&["literal-neutral".into()]), None).unwrap();
+        assert_eq!(result.declined, Some("literal-load"));
+        assert!(result.trace.is_empty());
     }
     let s = "(program (return (to_bigint (increment (control 0)))))";
     assert_eq!(

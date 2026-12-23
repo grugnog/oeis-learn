@@ -3,8 +3,11 @@ import json
 import pytest
 
 from conftest import sample_tokens
+from fixtures.parents import parent_choices, position_parents
+from fixtures.queues import take_handles, waiting
 from oeis_learn import _native
-from oeis_learn.run import Parents, Run
+from oeis_learn.retained import Parents
+from oeis_learn.run import Run
 
 
 def test_visible_error_and_rare_parent():
@@ -24,12 +27,12 @@ def test_visible_error_and_rare_parent():
 
     add("zero", zero)
     add("rare", rare)
-    assert [p["structure"] for p in pool.choices()] == ["zero", "rare"]
+    assert [p["structure"] for p in parent_choices(pool)] == ["zero", "rare"]
     add("tie", zero)
-    assert pool.choices()[0]["structure"] == "zero"
+    assert parent_choices(pool)[0]["structure"] == "zero"
     worse = dict(zero, errors=[0, 0, 0, 0.5, 0, 0], mean_error=0.5 / 6, error_ratio=["1", "c"])
     add("closer", worse)
-    assert pool.choices()[0]["structure"] == "closer"
+    assert parent_choices(pool)[0]["structure"] == "closer"
     wide = str(10**250)
     rows = json.loads(
         _native.visible_batch(
@@ -57,7 +60,7 @@ def test_subset_fit_and_checker_do_not_choose_next_edit(catalog, tmp_path):
             prompt = json.loads(run.reader.page("", 1))[0]["prompt"]
             run.submit(prompt, p, subset=[1, 4, 7])
             run.drain(learn=False)
-            parents = run.parents[prompt["entry"]].choices()
+            parents = parent_choices(run.parents[prompt["entry"]])
             masks.append(parents)
             next_edits.append(_native.edits([run.edit_input(prompt, parents[0])])[0])
             assert bool(run.archive.examples) == (not flip)
@@ -68,7 +71,6 @@ def test_subset_fit_and_checker_do_not_choose_next_edit(catalog, tmp_path):
 
 def test_proposal_deferrals_count_only_ordinary_backlog_and_actual_time(catalog, tmp_path, monkeypatch):
     import time
-    from collections import deque
     from oeis_learn.state import saved_status
 
     root, dest = catalog({"A000001": [(0, 0), (1, 1)]}), tmp_path / "state"
@@ -87,20 +89,17 @@ def test_proposal_deferrals_count_only_ordinary_backlog_and_actual_time(catalog,
         cpu += 1
 
     with Run(root, dest, "cpu", clock=lambda: now) as run:
-        queues = {stage: deque() for stage in run.workers.queues}
+        depths = {"cross_admit": 8, "solver": 96}
         with monkeypatch.context() as patch:
             patch.setattr(time, "thread_time", lambda: cpu)
             patch.setattr(run.workers, "poll", poll)
             patch.setattr(run, "accept_results", accept)
-            patch.setattr(run.workers, "queues", queues)
+            patch.setattr(run.workers, "depth", lambda *stages: sum(depths.get(s, 0) for s in stages))
             patch.setattr(run, "decode_pages", lambda: released.append(True))
-            queues["cross_admit"].extend(range(8))
-            queues["solver"].extend(range(96))
             run.batch()
-            for stage in ("fast", "visible", "admit"):
-                queues[stage].extend(range(32))
+            depths.update(fast=32, visible=32, admit=32)
             run.batch()  # Exactly 96 ordinary jobs still permits a proposal.
-            queues["admit"].append(97)
+            depths["admit"] += 1
             run.batch()
         live = run.progress()
         assert released == [True, True] and live["proposal_deferrals"] == 1
@@ -115,31 +114,31 @@ def test_proposal_deferrals_count_only_ordinary_backlog_and_actual_time(catalog,
 
 
 def test_deferral_depths_sample_queued_and_assigned_jobs_before_poll(catalog, tmp_path, monkeypatch):
-    from collections import deque
     from types import SimpleNamespace
     from oeis_learn.state import saved_status
 
     root, dest = catalog({"A000001": [(0, 0), (1, 1)]}), tmp_path / "depths"
     now = 0.0
     queued = dict(fast=31, visible=30, admit=29, solver=120, cross_admit=8)
-    queues = {stage: deque(range(n)) for stage, n in queued.items()}
     assigned = dict(fast=1, visible=2, admit=3, solver=8, cross_admit=2)
-    slots = [SimpleNamespace(stage=s, active=deque(range(n))) for s, n in assigned.items()]
+    slots = [SimpleNamespace(stage=s, active=range(n)) for s, n in assigned.items()]
 
     def poll(timeout=0):
         if timeout:  # Finishing a fast fit changes the mix after the deferral decision.
-            queues["visible"].append(queues["fast"].popleft())
+            queued["fast"] -= 1
+            queued["visible"] += 1
         return []
 
     with Run(root, dest, "cpu", clock=lambda: now) as run:
         with monkeypatch.context() as patch:
             patch.setattr(run.workers, "slots", slots)
-            patch.setattr(run.workers, "queues", queues)
+            scheduler = SimpleNamespace(depth=lambda stage: queued.get(stage, 0), next_stage=lambda lane: None)
+            patch.setattr(run.workers, "scheduler", scheduler)
             patch.setattr(run.workers, "poll", poll)
             patch.setattr(run, "decode_pages", lambda: None)
             run.batch()
             assert run.progress()["proposal_deferral_depths"]["samples"] == 0  # Exactly 96 ordinary jobs.
-            queues["admit"].append(None)
+            queued["admit"] += 1
             run.batch()
             first = run.progress()["proposal_deferral_depths"]
             assert first["last"] == first["totals"] == dict(fast=32, visible=32, admit=33)
@@ -678,7 +677,7 @@ def test_exact_ratio_orders_underflow_near_tie_and_genuine_tie():
             num, den = [int(x, 16) for x in score["error_ratio"]]
             assert Fraction(num, den) == Fraction(delta, 2*y)
             pool.add(dict(structure=name, assignment=[], score=score))
-        assert pool.winner["structure"] == pool.by_position[0]["structure"] == "better"
+        assert parent_choices(pool)[0]["structure"] == position_parents(pool)[0]["structure"] == "better"
 
 
 def test_batch_fits_outlier_before_any_assigned_parent(catalog, tmp_path, monkeypatch):
@@ -692,8 +691,8 @@ def test_batch_fits_outlier_before_any_assigned_parent(catalog, tmp_path, monkey
             run.batch()
             run.drain(learn=False)
             p = run.parents.get("A000001")
-            if p and p.winner["score"]["exact"] == 6:
-                assert p.winner["score"]["match_mask"] == [True, True, False, True, True, True, True]
+            if p and parent_choices(p)[0]["score"]["exact"] == 6:
+                assert parent_choices(p)[0]["score"]["match_mask"] == [True, True, False, True, True, True, True]
                 break
         else:
             raise AssertionError("no all-position near miss from ordinary proposals")
@@ -727,7 +726,7 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
                 run.accept_results(run.workers.poll(0.1))
         assert run.ordinal >= 100 and run.archive.entry_ids == ["A000001"]
         assert set(run.archive.examples["A000001"]) == {identity}
-        assert affine in {p["structure"] for p in run.parents["A000001"].choices()}
+        assert affine in {p["structure"] for p in parent_choices(run.parents["A000001"])}
         assert run.solver_capacity_skips >= 3
         assert run.solver_capacity_recoveries == 0
         assert run.workers.depth("solver") == 97
@@ -761,7 +760,7 @@ def test_fast_backlog_uses_spare_solver_capacity_and_resumes_once(catalog, tmp_p
         workers = run.workers
 
         def finish_fast(count):
-            jobs = [workers.queues["fast"].popleft() for _ in range(count)]
+            jobs = [workers.jobs.pop(k) for k in take_handles(workers, "fast", count)]
             fits = native_stage(run.reader, "fast", jobs)
             run.accept_results([("fast", job, fit, None) for job, fit in zip(jobs, fits, strict=True)])
 
@@ -791,14 +790,14 @@ def test_fast_backlog_uses_spare_solver_capacity_and_resumes_once(catalog, tmp_p
         # When these three replies arrive, 95 fast jobs and one assigned solver
         # job remain. Only one unreserved fit can fill the second solver slot.
         finish_fast(3)
-        assert [j["cursor"] for j in workers.queues["solver"]] == [recovered, reserved]
+        assert [j["cursor"] for j in waiting(workers, "solver")] == [recovered, reserved]
         assert workers.depth("solver") == 3
         assert run.transfer_metrics["solver_capacity_skips"] == run.solver_capacity_skips == 1
         assert run.progress()["solver_capacity_recoveries"] == 1
         # The next batch brings the combined depth down to 95. Its unreserved
         # solver fit qualifies under the ordinary rule even with both slots full.
         finish_fast(3)
-        assert workers.queues["solver"][-1]["cursor"] == reopened
+        assert waiting(workers, "solver")[-1]["cursor"] == reopened
         assert run.solver_capacity_recoveries == 1
 
     assert saved_status(state)["solver_capacity_recoveries"] == 1
@@ -844,7 +843,7 @@ def test_reserved_failure_is_counted_without_entering_search(catalog, tmp_path):
         run.submit(prompt, source)
         run.drain(learn=False)
         assert run.progress()["execution_failures"] == {"invalid_operation": 1}
-        parent = run.parents["A000001"].winner
+        parent = parent_choices(run.parents["A000001"])[0]
         assert parent["score"]["exact"] == 2 and "failures" not in parent["score"]
         assert not run.archive.examples
 
@@ -961,7 +960,7 @@ def test_invalid_visible_index_can_still_supply_a_slotted_edit_parent(catalog, t
             run.drain(learn=False)
             if run.parents:
                 break
-        parent = run.parents["A000001"].winner
+        parent = parent_choices(run.parents["A000001"])[0]
         assert parent["assignment"] == ["2"]
         assert parent["score"]["match_mask"] == [False, True, True, True]
         assert parent["score"]["errors"] == [1.0, 0.0, 0.0, 0.0]
@@ -977,7 +976,7 @@ def test_index_work_limit_retries_one_subset_and_keeps_partial_parent(catalog, t
         monkeypatch.setattr(run.rng, "sample", lambda population, count: population[:count])
         run.propose(run.page()[0], source, source="model")
         run.drain()
-        parent = run.parents["A000001"].winner
+        parent = parent_choices(run.parents["A000001"])[0]
         assert parent["assignment"] == ["2"]
         assert parent["score"]["match_mask"] == [True, True, True, False]
         assert run.execution_failures["resource_exhausted"] == run.execution_failures["fuel_exhausted"] == 1
@@ -1000,11 +999,11 @@ def test_optimizer_refills_only_fast_workers_before_training(catalog, tmp_path, 
         prompt = run.page()[0]
         for _ in range(4):
             run.submit(prompt, "(program (return $index))")
-        run.workers.submit("solver", dict(run.workers.queues["fast"][0], cursor=5))
+        run.workers.submit("solver", dict(waiting(run.workers, "fast")[0], cursor=5))
 
         def update(*_args):
             assert [len(s.active) for s in run.workers.slots if s.lane == "fast"] == [2, 2]
-            assert len(run.workers.queues["solver"]) == 1
+            assert run.workers.scheduler.depth("solver") == 1
             return 0
         monkeypatch.setattr(run.learner, "update", update)
         run.update_learner(1)
@@ -1130,7 +1129,7 @@ def test_hidden_suffix_does_not_change_visible_search(catalog, tmp_path, monkeyp
             monkeypatch.setattr(run, "propose", lambda *a, **kw: proposals.append((a, kw)))
             run.batch()
             assert [kw["source"] for _, kw in proposals].count("independent") == 1
-            return prompt["terms"], run.parents["A000001"].winner, proposals
+            return prompt["terms"], parent_choices(run.parents["A000001"])[0], proposals
 
     assert choices(0) == choices(123)
 
@@ -1151,7 +1150,7 @@ def test_profile_fixed_continuation(stopped_profile, tmp_path, monkeypatch):
         dest = shutil.copytree(state, tmp_path / mode)
         def open_run():
             return Run(root, dest, "cpu", fast_workers=1, solver_workers=1, check_workers=1,
-                       archive_transfer=True, cross_target_matching=True)
+                       archive_transfer=True, cross_target_mode="full")
         random.setstate(original)
         rows = []
         def record(prompt, structure, *args, source, **kw):

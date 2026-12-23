@@ -4,13 +4,19 @@ use crate::{
     grammar::{self, Prefix, VOCAB},
     language::parse,
     lowering::{lower, Lowered},
-    runtime::{Execution, Runtime},
     matching::{Builder, Index},
-    score, GUEST,
+    runtime::{Execution, Runtime},
+    score,
+    shared_execution::Pages,
+    GUEST,
 };
 use pyo3::{buffer::PyBuffer, exceptions::PyValueError, prelude::*, types::PyBytes};
 use serde::Serialize;
-use std::{cell::RefCell, path::Path, sync::Mutex};
+use std::{
+    cell::RefCell,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 type InputTerms = Vec<[String; 2]>;
 fn terms_from(row: InputTerms) -> Terms {
@@ -24,7 +30,7 @@ fn json<T: Serialize>(x: &T) -> Result<String, String> {
 }
 thread_local! {
     static ENGINE: RefCell<Option<(Vec<u8>, Runtime)>> = const { RefCell::new(None) };
-    static PAGES: RefCell<Option<std::sync::Arc<crate::shared_execution::Pages>>> = const { RefCell::new(None) };
+    static PAGES: RefCell<Option<Arc<Pages>>> = const { RefCell::new(None) };
 }
 fn with_runtime<T>(
     guest: &[u8],
@@ -265,7 +271,7 @@ impl CatalogReader {
     }
     fn prompt(&self, entry: &str) -> PyResult<String> {
         let c = self.catalog.lock().unwrap();
-        c.with_visible_prompt(entry, json).map_err(err)?.map_err(err)
+        c.with_visible_prompt(entry, json).flatten().map_err(err)
     }
     fn profile_stats(&self) -> PyResult<String> {
         let c = self.catalog.lock().unwrap();
@@ -375,7 +381,7 @@ fn frozen_package(structure:&str, assignment:Vec<String>)->PyResult<String> {
 // and local answers whenever the attachment changes.
 #[pyfunction]
 fn configure_indexed(path: Option<&str>) -> PyResult<()> {
-    let pages = path.map(crate::shared_execution::Pages::open).transpose()?;
+    let pages = path.map(Pages::open).transpose()?;
     PAGES.with(|p| p.replace(pages));
     ENGINE.with(|slot| slot.replace(None));
     Ok(())

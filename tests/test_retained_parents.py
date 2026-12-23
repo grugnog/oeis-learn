@@ -7,9 +7,11 @@ from contextlib import closing
 import pytest
 from conftest import admit_identity
 
+from fixtures.parents import parent_choices, position_parents
 from oeis_learn import _native, retained
 from oeis_learn.learning import compact_weights_digest
-from oeis_learn.run import Parents, Run
+from oeis_learn.retained import Parents
+from oeis_learn.run import Run
 
 
 def candidate(n, positions, *, ratio=None):
@@ -40,14 +42,14 @@ def test_exact_ranking_aliases_and_tied_rotation():
     assert pool.add(second) is None
     rare = candidate(3, [0])
     assert pool.add(rare) == "new_position"
-    assert pool.choices() == [second, rare]
+    assert parent_choices(pool) == [second, rare]
     perfect = [candidate(i, range(20)) for i in range(4, 19)]
     for p in perfect:
         pool.add(p)
         pool.add(p)
     assert pool.perfect
     expected = [perfect[0], *perfect[-8:]]
-    assert pool.choices() == expected
+    assert parent_choices(pool) == expected
     control, draws = random.Random(758), random.Random(758)
     assert [pool.choose(draws) for _ in range(40)] == [control.choice(expected) for _ in range(40)]
     assert draws.getstate() == control.getstate()
@@ -58,7 +60,7 @@ def test_restore_keeps_weak_witness_and_aliases():
     p = Parents.from_checkpoint(20, [winner, weak], [(0, 1), *[(i, 0) for i in range(1, 20)]], [0])
     assert not p.perfect
     p.add(candidate(3, range(20)))
-    assert p.perfect and p.by_position[0]["assignment"] == ["3"]
+    assert p.perfect and position_parents(p)[0]["assignment"] == ["3"]
     _, values, positions, ties = json.loads(p.row("A000001"))
     assert len(values) == 2 and positions[1] == [1, 0] and ties == [0]
 
@@ -131,11 +133,11 @@ def test_checkpoint_preserves_visible_state_and_next_draws(catalog, tmp_path, si
         assert isinstance(pool, _native.ParentPool)
         _, values, positions, ties = json.loads(pool.row(ids[0]))
         assert len(values) == 2 and positions[:2] == [[3, 0], [4, 0]] and ties == [1]
-        assert [q["assignment"] for q in pool.choices()] == [["2"], ["3"]]
+        assert [q["assignment"] for q in parent_choices(pool)] == [["2"], ["3"]]
         if size > 1:
             tail = owner.parents[ids[-1]]
             assert tail.add(candidate(4, [8])) == "new_position"
-            assert list(tail.by_position) == [3, 4, 0, 8]
+            assert list(position_parents(tail)) == [3, 4, 0, 8]
         owner.save()
         assert owner.timing.counters["parent_block_bytes"] > 0
         assert owner.edit_proposals([prompt], [0]) == expected
@@ -196,4 +198,4 @@ def test_one_perfect_encoding_per_fit_and_visible_length(monkeypatch):
     assert run.match_metrics["exact_hits"] == 15
     for entry, p in run.parents.items():
         assert p.visible == (20 if entry in "abc" else 7)
-        assert [c["assignment"] for c in p.choices()] == [["1"], ["2"]]
+        assert [c["assignment"] for c in parent_choices(p)] == [["1"], ["2"]]

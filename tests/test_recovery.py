@@ -7,6 +7,7 @@ import struct
 import pytest
 import torch
 
+from fixtures.queues import waiting
 from oeis_learn import state
 from oeis_learn.run import Run
 from oeis_learn.state import saved_status
@@ -415,7 +416,7 @@ def test_version_zero_restore(catalog, tmp_path, hourly):
         initial = copy.deepcopy(r.encoder.state_dict())
         prompt = r.page()[0]
         r.counts.update([(prompt["entry"], 3)])
-        from oeis_learn.run import Parents
+        from oeis_learn.retained import Parents
 
         parent = Parents()
         parent.add(
@@ -446,7 +447,7 @@ def test_version_zero_restore(catalog, tmp_path, hourly):
         assert r.cursor == "A000001" and r.rng.getstate() == rng
         assert (
             r.counts.snapshot() == {"A000001": 3}
-            and r.parents["A000001"].choices() == parent.choices()
+            and r.parents["A000001"].choice_records() == parent.choice_records()
         )
         assert [(s, j["cursor"]) for s, j in r.workers.pending()] == [("fast", 1)]
         for k, v in initial.items():
@@ -684,10 +685,10 @@ def test_invalid_pending_subset_precedes_rollback(catalog, tmp_path, fallback):
     with Run(root, dest, "cpu") as r:
         prompt = r.page()[0]
         r.submit(prompt, "(program (return $index))")
-        r.workers.queues["fast"][0]["subset"] = [21]
+        waiting(r.workers, "fast")[0]["subset"] = [21]
         if fallback:
             r.save()
-            r.workers.queues["fast"][0]["subset"] = [0]
+            waiting(r.workers, "fast")[0]["subset"] = [0]
             r.drain()
     if fallback:
         sorted(dest.glob("generation-*.pt"))[-1].write_bytes(b"torn")
@@ -848,7 +849,7 @@ def test_executable_bound_to_training_and_replay(catalog, tmp_path, damage):
     assert saved_status(dest)["sequences_solved"] == 1
 
 
-def test_lost_digest_table_is_not_a_legacy_archive(catalog, tmp_path):
+def test_recovery_rejects_missing_digest_table(catalog, tmp_path):
     root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as run:

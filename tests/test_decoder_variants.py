@@ -1,12 +1,11 @@
-"""Decoder controls use the same reference inputs, even on the CPU rehearsal."""
-
-import os
+"""Compare each decoder against the same reference inputs on CPU."""
 
 import pytest
 import torch
 
-from fixtures.decoder import check_draws, check_faults, check_resume, check_run_faults, fixed_layout
-from oeis_learn.device_grammar import supported
+from fixtures.decoder import (
+    check_device_shape, check_draws, check_faults, check_resume, check_run_faults, fixed_layout, require_variant,
+)
 from oeis_learn.writer import Writer
 from oeis_learn.writer_variants import VARIANTS, FeedForwardGraphs
 
@@ -29,23 +28,14 @@ def emulate(monkeypatch):
     monkeypatch.setattr(FeedForwardGraphs, "capture", staticmethod(capture))
 
 
-def optional_triton(name):
-    if name.startswith("triton"):
-        if os.environ.get("TRITON_INTERPRET") != "1":
-            pytest.skip("set TRITON_INTERPRET=1 for CPU kernel replay")
-        pytest.importorskip("triton")
-
-
 @pytest.mark.parametrize("name", VARIANTS)
 def test_decoder_comparison(name, emulate, monkeypatch):
-    optional_triton(name)
+    require_variant(name)
     torch.manual_seed(101)
     writer = Writer().eval()
     writer.variant = name
-    monkeypatch.setattr(
-        writer, "unsupported_device_batch", lambda _m, _p, b: None if supported(b) else "unsupported shape"
-    )
-    if name.startswith("rust"):
+    monkeypatch.setattr(writer, "unsupported_device_batch", check_device_shape)
+    if name == "rust-expanded-graph":
         monkeypatch.setattr("oeis_learn.writer.grammar_factory", lambda _: pytest.fail("expected Rust"))
     cases = []
     for i, (kind, start, budgets) in enumerate(fixed_layout()):
@@ -60,7 +50,7 @@ def test_decoder_comparison(name, emulate, monkeypatch):
                 prompts=[dict(entry=f"A{start + j + 1:06d}") for j in range(n)],
             )
         )
-    first = check_draws(writer, cases, {})
+    first = check_draws(writer, cases)
     counts = writer.variant_stats()
     graph = name != "compiled"
     expected = {"rust-expanded-graph": "rust", "compiled": "tensor", "triton-fused-graph": "triton"}
@@ -69,7 +59,7 @@ def test_decoder_comparison(name, emulate, monkeypatch):
     assert bool(counts["graph_replays"]) == graph
     assert counts["index_uploads"] > 0
     assert bool(counts["fused_choices"]) == (name == "triton-fused-graph")
-    assert check_draws(writer, cases, {}) == first
+    assert check_draws(writer, cases) == first
     assert writer.variant_stats()["captures"] == counts["captures"]
     assert "illegal" in check_faults(writer, cases[0])["recoverable"]
     assert writer.last_sample_backend == "reference" and writer.last_sample_fallback
@@ -78,7 +68,7 @@ def test_decoder_comparison(name, emulate, monkeypatch):
 
 @pytest.mark.parametrize("name", VARIANTS)
 def test_decoder_switch_after_update(catalog, tmp_path, name, emulate):
-    optional_triton(name)
+    require_variant(name)
     root = catalog({f"A{i:06d}": [(n, n) for n in range(24)] for i in range(1, 130)})
     kwargs = dict(entry="A000001", program="(program (return $index))", variant=name)
     receipts = check_resume(root, tmp_path / "restart", "cpu", **kwargs)
@@ -111,7 +101,7 @@ def test_expanded_graph_binds_every_projection(emulate):
     assert torch.equal(logits, writer.output(hidden))
 
 
-def test_cpu_keeps_reference_for_every_trial():
+def test_cpu_keeps_reference_for_every_variant():
     for name in VARIANTS:
         writer = Writer().eval()
         writer.backend, writer.variant = "device", name

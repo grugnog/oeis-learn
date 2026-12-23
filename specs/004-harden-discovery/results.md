@@ -1476,7 +1476,7 @@ these exports. Each total uses 4,096 paired proxy draws per split.
 No arm above lost eligibility, expanded a selected target or required fallback
 on these 489 cases. Historical replay separately reproduced all 574 rejections
 and 256 shared exhaustions. The single-index candidate probes exclude reserved
-rows. The original 38 failing proposals in `phase12-boundaries.jsonl` include all
+rows. The original 38 failing proposals in `simplifier-boundaries.jsonl` include all
 16 new failures of the earlier combination. The guard review confirmed existing
 back-edge convergence, bound-before-reset semantics, empty-test totality and
 all-path default facts. The archived writer tests exercise each with the
@@ -1557,7 +1557,7 @@ trace. On the 6,949 older starts, the combination shortened 4,323, tied
 ### Guards and counterexamples
 
 The [registry](../../crates/oeis-core/src/simplify/mod.rs) documents the
-deterministic order. The [writer cases](../../crates/oeis-core/tests/phase12-writers.jsonl)
+deterministic order. The [writer cases](../../crates/oeis-core/tests/simplifier-writers.jsonl)
 retain original IDs, complete structures, bindings, results and slot maps.
 The v5 cost gate compares the complete legal encoding after pruning and
 renumbering. A tie or increase keeps the preceding legal candidate. Inner
@@ -1638,7 +1638,7 @@ six interactions with `literal-neutral`. The remaining two reduced to
 `cancel-pair` and `typed-default`. These subsets reproduce rejection at
 the recorded index. A different reduction order may find another cause.
 
-The [frozen failures](../../crates/oeis-core/tests/phase12-boundaries.jsonl)
+The [frozen failures](../../crates/oeis-core/tests/simplifier-boundaries.jsonl)
 contain 47 distinct original/proposal pairs. The 32 newly observed pairs
 across singles, combination and removals overlap 23 of the earlier 38.
 All 16 losses from exploratory arm 37 remain. At the archived limits each

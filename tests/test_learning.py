@@ -49,7 +49,7 @@ def test_only_verified_identity_updates_both_halves(catalog, tmp_path, monkeypat
         assert not list(state.glob("*.pt"))
 
 
-def test_trial_samples_uniform_ids_and_prefers_only_verified_live_alternatives(catalog, tmp_path, monkeypatch):
+def test_samples_uniform_ids_and_prefers_only_verified_live_alternatives(catalog, tmp_path, monkeypatch):
     from collections import Counter
     from random import Random
     from oeis_learn import learning
@@ -65,32 +65,32 @@ def test_trial_samples_uniform_ids_and_prefers_only_verified_live_alternatives(c
         for prompt in baseline.page():
             baseline.submit(prompt, identity)
         baseline.drain()
-    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as trial:
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
         for entry in (full, short):
-            p = json.loads(trial.reader.prompt(entry))
-            trial.submit(p, live)
+            p = json.loads(run.reader.prompt(entry))
+            run.submit(p, live)
             if entry == full:
                 # A constant assignment in an otherwise dead loop still passes verification.
-                trial.submit(p, dead.replace("(param.get p0)", "(int 1)"))
-        trial.drain(learn=False)
-        assert [len(trial.archive.training_rows[e]) for e in (full, short)] == [3, 2]
+                run.submit(p, dead.replace("(param.get p0)", "(int 1)"))
+        run.drain(learn=False)
+        assert [len(run.archive.training_rows[e]) for e in (full, short)] == [3, 2]
         # Eligibility is computed on a CPU worker. Collect bounded requests
         # before measuring the steady-state training draw.
         for _ in range(3):
-            list(trial.archive.sample_examples(Random(0), 2))
-            trial.drain(learn=False)
+            list(run.archive.sample_examples(Random(0), 2))
+            run.drain(learn=False)
         live_tokens = tuple(json.loads(_native.tokens(live)))
         rng = Random(473)
         ids, stateful = Counter(), Counter()
         for _ in range(4000):
-            (entry, (_, tokens, reserved)), = trial.archive.sample_examples(rng, 1)
+            (entry, (_, tokens, reserved)), = run.archive.sample_examples(rng, 1)
             ids[entry] += 1
             stateful[entry] += tokens == live_tokens
             assert reserved == (80 if entry == full else 20)
         assert 1850 <= ids[full] <= 2150
         assert .45 < stateful[full] / ids[full] < .55
         assert .575 < stateful[short] / ids[short] < .675
-        assert [len(trial.archive.loop_pools[e]) for e in (full, short)] == [1, 1]
+        assert [len(run.archive.loop_pools[e]) for e in (full, short)] == [1, 1]
         observed = []
         loss = learning.token_loss
 
@@ -99,9 +99,9 @@ def test_trial_samples_uniform_ids_and_prefers_only_verified_live_alternatives(c
             return loss(logits, labels, weights)
 
         monkeypatch.setattr(learning, "token_loss", record)
-        trial.train_pending()
+        run.train_pending()
         assert sorted(observed) == pytest.approx([0.2, 0.5])
-        saved_version = trial.writer.version
+        saved_version = run.writer.version
     with Run(root, state, "cpu", solver_workers=1, check_workers=1) as baseline:
         assert baseline.writer.version == saved_version
         assert [len(baseline.archive.examples[e]) for e in (full, short)] == [3, 2]
@@ -133,7 +133,7 @@ def test_archived_alternatives_preserve_different_visible_terms(tmp_path):
         assert all(not gc.is_tracked(row) for row in rows)
 
 
-def test_trial_can_train_and_publish_while_witness_compilation_is_stalled(catalog, tmp_path, monkeypatch):
+def test_can_train_and_publish_while_witness_compilation_is_stalled(catalog, tmp_path, monkeypatch):
     import time
     from contextlib import closing
     from functools import partial
@@ -162,21 +162,21 @@ def test_trial_can_train_and_publish_while_witness_compilation_is_stalled(catalo
     monkeypatch.setenv("OEIS_TEST_COMPILER", compile_gate())
     monkeypatch.setattr("oeis_learn.run.Workers", partial(Workers, handler=blocked_witness))
     with closing(Run(root, state, "cpu", solver_workers=1, check_workers=1,
-                     solver_fit_seconds=1.5)) as trial:
-        trial.update_learner(1)
-        trial.workers.dispatch()
+                     solver_fit_seconds=1.5)) as run:
+        run.update_learner(1)
+        run.workers.dispatch()
         limit = time.monotonic() + 8
         while not ready.exists() and time.monotonic() < limit:
             time.sleep(0.01)
         assert ready.exists()
-        trial.update_learner(1)
-        assert trial.workers.depth("stateful") == 1 and not trial.workers.pending()
-        trial.save()
+        run.update_learner(1)
+        assert run.workers.depth("stateful") == 1 and not run.workers.pending()
+        run.save()
         assert saved_status(state)["model_version"] == version + 2
-        assert trial.progress()["sequences_solved"] == 1
-        trial.drain(learn=False)
-        assert not any(trial.archive.loop_pools.values())
-        assert trial.last_worker_failure["cause"] == "stateful_wall_timeout"
+        assert run.progress()["sequences_solved"] == 1
+        run.drain(learn=False)
+        assert not any(run.archive.loop_pools.values())
+        assert run.last_worker_failure["cause"] == "stateful_wall_timeout"
 
 
 @pytest.mark.parametrize("due_at_resume", [False, True])

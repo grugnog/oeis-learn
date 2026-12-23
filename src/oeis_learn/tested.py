@@ -3,11 +3,11 @@
 import fcntl
 import hashlib
 import json
-import os
 import sqlite3
+import os
+from time import monotonic_ns, thread_time_ns
 from collections import Counter, OrderedDict
 from pathlib import Path
-from time import monotonic_ns, thread_time_ns
 
 
 LIVE_CACHE = "tested-v2.sqlite"
@@ -21,13 +21,11 @@ class TestedStore:
     """Durable verdicts with a bounded worker-local cache."""
 
     def __init__(self, path, *, entries=256, budget=8 << 20, fingerprint=None):
-        self.stats = Counter()
+        # SQLite can return BUSY immediately when two first-openers both try to
+        # switch the journal mode. Only initialization takes this separate lock.
         self.observed = Counter() if os.environ.get("OEIS_PHASE_TIMING") in ("1", "summary") else None
         self.details = (self.observed is not None and os.environ.get("OEIS_PHASE_TIMING") == "1"
                         and os.environ.get("OEIS_HANDOFF_METRICS") == "1")
-
-        # SQLite can return BUSY immediately when two first-openers both try to
-        # switch the journal mode. Only initialization takes this separate lock.
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with open(f"{path}.init.lock", "a+b") as lock:
             start = self._start()
@@ -47,7 +45,27 @@ class TestedStore:
         self.entries, self.budget = entries, budget
         self.hot = OrderedDict()
         self.size = 0
+        self.stats = Counter()
         self.version = self._version()
+
+    def _start(self):
+        if self.observed is not None:
+            return (monotonic_ns(), thread_time_ns()) if self.details else monotonic_ns()
+
+    def _elapsed(self, key, start, stage=None, size=None):
+        if start is None:
+            return
+        if self.details:
+            start, cpu = start
+        wall = monotonic_ns() - start
+        self.observed[key] += wall
+        if self.details and stage:
+            prefix = stage + "." + key.removesuffix("_ns")
+            self.observed[prefix + "_cpu_ns"] += thread_time_ns() - cpu
+            self.observed[prefix + "_wall_ns"] += wall
+            self.observed[prefix + "_calls"] += 1
+            if size is not None:
+                self.observed[prefix + "_bytes"] += size
 
     def remember(self, key, data):
         size = len(key) + len(data)
@@ -151,22 +169,3 @@ class TestedStore:
 
     def close(self):
         self.db.close()
-
-    def _start(self):
-        if self.observed is not None:
-            return (monotonic_ns(), thread_time_ns()) if self.details else monotonic_ns()
-
-    def _elapsed(self, key, start, stage=None, size=None):
-        if start is None:
-            return
-        if self.details:
-            start, cpu = start
-        wall = monotonic_ns() - start
-        self.observed[key] += wall
-        if self.details and stage:
-            prefix = stage + "." + key.removesuffix("_ns")
-            self.observed[prefix + "_cpu_ns"] += thread_time_ns() - cpu
-            self.observed[prefix + "_wall_ns"] += wall
-            self.observed[prefix + "_calls"] += 1
-            if size is not None:
-                self.observed[prefix + "_bytes"] += size

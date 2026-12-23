@@ -29,8 +29,11 @@ impl Scheduler {
             .push_back(item);
     }
 
-    pub fn requeue(&mut self, stage: &str, items: Vec<u64>) {
-        let q = self.queues.entry(stage.to_owned()).or_default();
+    fn requeue(&mut self, stage: String, items: VecDeque<u64>) {
+        if items.is_empty() {
+            return;
+        }
+        let q = self.queues.entry(stage).or_default();
         for item in items.into_iter().rev() {
             q.push_front(item);
         }
@@ -45,14 +48,6 @@ impl Scheduler {
             .collect()
     }
 
-    pub fn pop(&mut self, stage: &str, left: bool) -> Option<u64> {
-        let queue = self.queues.get_mut(stage)?;
-        if left {
-            queue.pop_front()
-        } else {
-            queue.pop_back()
-        }
-    }
     pub fn depth(&self, stage: &str) -> usize {
         self.queues.get(stage).map_or(0, VecDeque::len)
     }
@@ -76,7 +71,7 @@ impl Scheduler {
 
     // Preview queue slices. Commit once per assignment so callbacks see
     // exactly the prefix that actually reached dispatch.
-    pub fn select(&self, fast_only: bool) -> Vec<Batch> {
+    pub fn select(&self, lane: Option<&str>) -> Vec<Batch> {
         let mut ordinary = self.ordinary;
         let mut used_counts = [0usize; 6];
         let lane_index = |lane: &str| match lane {
@@ -87,7 +82,7 @@ impl Scheduler {
         let mut free = [0usize; 3];
         let idle = self.slots.iter().enumerate().filter_map(|(slot, seat)| {
             let seat = seat.as_ref()?;
-            (seat.active.is_empty() && (!fast_only || seat.lane == "fast"))
+            (seat.active.is_empty() && lane.is_none_or(|lane| seat.lane == lane))
                 .then_some((slot, seat.lane.as_str()))
         });
         for (_, lane) in idle.clone() {
@@ -165,7 +160,7 @@ impl Scheduler {
         self.ordinary = seat.previous;
         let keys = std::mem::take(&mut seat.active);
         let stage = std::mem::take(&mut seat.stage);
-        self.requeue(&stage, keys.into());
+        self.requeue(stage, keys);
         Some(())
     }
     pub fn assign(&mut self, i: usize, id: u64, stage: String, keys: Vec<u64>) -> Option<()> {
@@ -192,16 +187,17 @@ impl Scheduler {
         let seat = self.slots.get(i)?.as_ref()?;
         (seat.incarnation == id).then_some(&seat.active)
     }
-    pub fn take(&mut self, i: usize, id: u64, n: usize) -> Option<Vec<u64>> {
-        if n > self.active(i, id)?.len() {
+    pub fn complete(&mut self, i: usize, id: u64) -> Option<u64> {
+        let seat = self.slots.get_mut(i)?.as_mut()?;
+        if seat.incarnation != id {
             return None;
         }
-        Some(self.slots[i].as_mut()?.active.drain(..n).collect())
+        seat.active.pop_front()
     }
     pub fn retire(&mut self, i: usize, id: u64) -> Option<()> {
         self.active(i, id)?;
         let seat = self.slots[i].take()?;
-        self.requeue(&seat.stage, seat.active.into());
+        self.requeue(seat.stage, seat.active);
         Some(())
     }
     pub fn pending(&self, stages: Vec<String>) -> Vec<(String, u64)> {

@@ -57,7 +57,7 @@ def test_ordered_slots_and_replacement(tmp_path):
         pool = archive.loop_pools[first]
         assert isinstance(pool, _native.LoopPool)
         assert [archive.training_rows[first][i] for i in pool] == [archive.examples[first]["(loop 1)"]]
-        assert pool.queued == ["(loop 4)", "(loop 0)"]
+        assert pool.next_probe == "(loop 4)"
         draws.extend(list(archive.sample_examples(rng, 2)) for _ in range(30))
         # Fixed draws from the format-6 writer, including replacement of
         # (loop 0) and its change in reserved evidence.

@@ -70,14 +70,6 @@ impl LoopPool {
         self.waiting.front().map(|&i| self.slots[i].source.as_str())
     }
 
-    #[getter]
-    fn queued(&self) -> Vec<&str> {
-        self.waiting
-            .iter()
-            .map(|&i| self.slots[i].source.as_str())
-            .collect()
-    }
-
     fn consume(&mut self) {
         self.waiting.pop_front();
     }

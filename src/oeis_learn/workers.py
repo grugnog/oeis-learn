@@ -1,4 +1,4 @@
-"""Reusable CPU processes. The supervisor owns cursors until it receives a result."""
+"""Reusable CPU processes. Only the coordinator can complete a search cursor."""
 
 import hashlib
 import json
@@ -26,17 +26,16 @@ TRANSPORT_SECONDS = 300.0  # Dispatch and reply watchdog, separate from native e
 
 
 def fit_inputs(items):
-    return [(j["structure"], [j["prompt"]["terms"][i] for i in j["subset"]]) for j in items]
-
-
-def scoped_fit_inputs(items):
-    return [(source, selected, job["prompt"]["terms"], job["subset"])
-            for (source, selected), job in zip(fit_inputs(items), items)]
+    inputs = []
+    for job in items:
+        terms, subset = job["prompt"]["terms"], job["subset"]
+        inputs.append((job["structure"], [terms[i] for i in subset], terms, subset))
+    return inputs
 
 
 def native_stage(reader, stage, items):
     if stage in ("fast", "solver"):
-        return json.loads(_native.fit_batch(scoped_fit_inputs(items), stage == "solver"))
+        return json.loads(_native.fit_batch(fit_inputs(items), stage == "solver"))
     if stage == "stateful":
         return [archived_witness(job, None) for job in items]
     if stage == "visible":
@@ -128,18 +127,19 @@ def worker(pipe, catalog, handler):
     signal.signal(signal.SIGUSR1, signal.SIG_DFL)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    native = handler is native_stage
     reader = None
     cache = None
     previous = Counter()
     profile = os.environ.get("OEIS_PHASE_TIMING") in ("summary", "1")
     detailed = (os.environ.get("OEIS_PHASE_TIMING") == "1" and os.environ.get("OEIS_HANDOFF_METRICS") == "1")
     steps = Counter() if detailed else None
-    if handler is native_stage:
+    if native:
         _native.clear_tested()
         _native.clear_indexed()
 
     def metrics():
-        if handler is not native_stage:
+        if not native:
             return
         current = Counter({f"{stage}.{name}": n for stage, values in json.loads(_native.tested_stats()).items()
                            for name, n in values.items()})
@@ -147,8 +147,8 @@ def worker(pipe, catalog, handler):
             current.update(steps)
         if cache is not None:
             current.update(cache.stats)
-        if cache is not None and cache.observed is not None:
-            current.update({"profile.cache." + k: v for k, v in cache.observed.items()})
+            if cache.observed is not None:
+                current.update({"profile.cache." + k: v for k, v in cache.observed.items()})
         if reader is not None and profile:
             current.update({"profile.catalog." + k: v for k, v in json.loads(reader.profile_stats()).items()})
         delta = current - previous
@@ -157,14 +157,10 @@ def worker(pipe, catalog, handler):
         previous.update(delta)
     try:
         while True:
-            message = pipe.recv()
-            if message is None:
-                return
-            stage, jobs, *timed = message
-            traced = bool(timed)
+            stage, jobs, traced = pipe.recv()
             if traced:
                 pipe.send(("received", time.monotonic_ns(), None))
-            if stage == "fast" and handler is native_stage:
+            if stage == "fast" and native:
                 completed = 0
                 def report(index, encoded):
                     nonlocal completed
@@ -176,7 +172,7 @@ def worker(pipe, catalog, handler):
                         pipe.send(("done", [json.loads(encoded)], finished_ns))
                         completed = index + 1
                 try:
-                    _native.fit_batch(scoped_fit_inputs(jobs), False, report)
+                    _native.fit_batch(fit_inputs(jobs), False, report)
                     continue
                 except (ValueError, TypeError, KeyError, IndexError):
                     # A malformed batch argument can fail conversion before Rust
@@ -188,18 +184,18 @@ def worker(pipe, catalog, handler):
                 try:
                     if stage != "stateful" and reader is None and catalog is not None:
                         reader = _native.CatalogReader(catalog)
-                    indexed = traced and stage == "visible" and handler is native_stage and "index_path" in job
-                    admission = traced and handler is native_stage and stage in ("admit", "cross_admit")
+                    indexed = traced and stage == "visible" and native and "index_path" in job
+                    admission = traced and native and stage in ("admit", "cross_admit")
                     if admission:
                         before = _native.indexed_work()
                     if indexed:
                         evaluations_before = reader.visible_evaluations
-                    if cache is None and job.get("tested_path") and handler is native_stage:
+                    if cache is None and job.get("tested_path") and native:
                         from .tested import TestedStore
                         cache = TestedStore(job["tested_path"])
-                    if stage == "stateful" and handler is native_stage:
+                    if stage == "stateful" and native:
                         answer = archived_witness(job, cache)
-                    elif stage in ("admit", "cross_admit") and handler is native_stage:
+                    elif stage in ("admit", "cross_admit") and native:
                         def progress(source, receipt, indices):
                             pipe.send(("audit_progress", (source, receipt, indices), None))
                         detail = Substeps(steps, "profile." + stage) if detailed else None
@@ -223,28 +219,6 @@ def worker(pipe, catalog, handler):
         pipe.close()
 
 
-class Queue:
-    """Expose each stage's Rust queue without copying job payloads."""
-
-    def __init__(self, owner, stage):
-        self.scheduler, self.jobs, self.stage = owner.scheduler, owner.jobs, stage
-
-    def pop(self):
-        return self.jobs.pop(self.scheduler.pop(self.stage, False))
-
-    def popleft(self):
-        return self.jobs.pop(self.scheduler.pop(self.stage, True))
-
-    def __len__(self):
-        return self.scheduler.depth(self.stage)
-
-    def __iter__(self):
-        return (self.jobs[k] for k in self.scheduler.snapshot(self.stage))
-
-    def __getitem__(self, index):
-        return self.jobs[self.scheduler.snapshot(self.stage)[index]]
-
-
 class Assignment:
     """Owner view of the outstanding handles in one native incarnation."""
 
@@ -265,7 +239,7 @@ class Assignment:
         return (self.jobs[k] for k in self.keys())
 
     def popleft(self):
-        (key,) = self.scheduler.take(self.index, self.token, 1)
+        key = self.scheduler.complete(self.index, self.token)
         return self.jobs.pop(key)
 
 
@@ -283,7 +257,8 @@ class Slot:
     incarnation: str = field(default_factory=lambda: uuid4().hex)
     batch: int = 0
     timeout: dict | None = None
-    measured: bool = False
+    cutoff_ns: int | None = None
+    received_ns: int | None = None
     metric_batch: int = 0
     metric_dispatch: int = 0
     metric_start: int | None = None
@@ -313,6 +288,8 @@ def validate_worker_count(option, count):
 
 
 class Workers:
+    stages = ("fast", "solver", "visible", "admit", "cross_admit", "stateful")
+
     def __init__(self, catalog, *, fast_workers=DEFAULT_FAST_WORKERS, solver_workers=DEFAULT_SOLVER_WORKERS,
                  check_workers=DEFAULT_CHECK_WORKERS, handler=native_stage, on_verified=None, on_failures=None,
                  index_path=None, solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, run_id=None, timing=None):
@@ -344,7 +321,6 @@ class Workers:
         self.reserved_recipients = set()
         self.scheduler = _native.Scheduler()
         self.jobs, self.handles = {}, count()
-        self.queues = {s: Queue(self, s) for s in ("fast", "solver", "visible", "admit", "cross_admit", "stateful")}
         self.session_start_ns = time.monotonic_ns()
         self.retired_time = {lane: Counter() for lane in ("fast", "solver", "check")}
         self.slots = []
@@ -359,7 +335,7 @@ class Workers:
                 self._resources.callback(os.close, fd)
                 os.fchmod(fd, 0o600)
                 self.pages = f"/proc/{os.getpid()}/fd/{fd}"
-            self.io = _native.Supervisor()
+            self.io = _native.Supervisor(measured=self.profile_transport)
             self._selector = self._resources.enter_context(DefaultSelector())
             self._selector.register(self.io, EVENT_READ)
             for lane, size in (("fast", fast_workers), ("solver", solver_workers), ("check", check_workers)):
@@ -393,7 +369,7 @@ class Workers:
         # slot order and surface a persistent launch failure to the caller.
         for index in sorted(self._vacant):
             self.slots[index] = self._start(self.slots[index].lane)
-            self._vacant -= {index}
+            self._vacant.remove(index)
 
     def add_worker(self, lane):
         """Append only after the transport and process sentinel are registered."""
@@ -451,15 +427,11 @@ class Workers:
         return self.scheduler.next_stage(lane)
 
     def dispatch_checks(self):
-        if self.queues["admit"] or self.queues["visible"] or self.queues["cross_admit"]:
+        if self.next_stage("check") is not None:
             self._dispatch_lane("check")
 
     def _dispatch(self, lane):
-        assigned = self.scheduler.select(lane == "fast")
-        if lane is not None and lane != "fast":
-            # Selection previews slices independently per lane. Only assign()
-            # commits queue ownership and advances the optional fairness count.
-            assigned = [row for row in assigned if self.slots[row[0]].lane == lane]
+        assigned = self.scheduler.select(lane)
         if self.timing is not None:
             self.timing.counters["assignments"] += len(assigned)
             self.timing.counters["lane_count_slots"] += len(self.slots) * len(
@@ -496,7 +468,7 @@ class Workers:
         if self.timing is not None:
             self.flow[stage + ".attempts"] += len(batch)
         handoffs = self.timing.handoffs if self.timing is not None else None
-        slot.measured = bool(handoffs)
+        measured = handoffs is not None
         if handoffs:
             handoffs.dispatched(slot, batch)
             handoffs.transition(self)
@@ -514,10 +486,10 @@ class Workers:
             slot.batch += 1
             identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
             slot.process.send(stage, batch, wall=TRANSPORT_SECONDS, fit=self.solver_fit_seconds,
-                              identity=identity, measured=slot.measured)
+                              identity=identity, measured=measured)
         else:
             wall = AUDIT_WALL_SECONDS if stage in ("admit", "cross_admit") else TRANSPORT_SECONDS
-            slot.process.send(stage, batch, wall=wall, measured=slot.measured)
+            slot.process.send(stage, batch, wall=wall, measured=measured)
 
     def publish_audit(self, stage, job, evidence):
         if self.timing is not None:
@@ -556,18 +528,18 @@ class Workers:
         handoffs = self.timing.handoffs if self.timing is not None else None
         stamp, failure, evaluations = completion_info(error) if event == "done" else (error, None, None)
         # The scaler may have finished while this measured batch was running.
-        if evaluations is not None and slot.measured:
-            if handoffs and slot.stage in ("admit", "cross_admit"):
+        if handoffs and evaluations is not None:
+            if slot.stage in ("admit", "cross_admit"):
                 hits, executions = evaluations
                 handoffs.counts[f"{slot.stage}.index_hits"] += hits
                 handoffs.counts[f"{slot.stage}.index_executions"] += executions
-            elif handoffs:
+            else:
                 handoffs.counts["indexed_probes_sampled"] += 1
                 handoffs.counts["indexed_evaluations_sampled"] += evaluations
         if handoffs:
             handoffs.reply(slot, event, data, stamp)
             if failure:
-                handoffs.counts[f"{slot.lane}.failure.handler_error"] += len(data)
+                handoffs.counts[f"{slot.lane}.failure.handler_error"] += 1
         if event == "received":
             return []
         slot.running = event == "started"
@@ -582,48 +554,48 @@ class Workers:
             if data != slot.active[0]["cursor"]:
                 raise ValueError("worker cursor mismatch")
             return []
-        results = []
+        # Every completion belongs to the head of the current assignment.
+        # Matching a single started frame keeps an interrupted suffix pending.
+        answer, = data
+        job = slot.active[0]
         if self.timing is not None:
-            self.flow[slot.stage + ".exited"] += len(data)
-            self.flow[slot.stage + (".failed" if failure else ".completed")] += len(data)
+            self.flow[slot.stage + ".exited"] += 1
+            self.flow[slot.stage + (".failed" if failure else ".completed")] += 1
             if slot.serving_at is not None:
                 duration = stamp - slot.serving_at
                 suffix = ".failed_service_ns" if failure else ".service_ns"
                 self.flow[slot.stage + suffix] += duration
-                if not failure and len(data) == 1:
-                    source = slot.active[0].get("proposal_source", "unknown")
+                if not failure:
+                    source = job.get("proposal_source", "unknown")
                     group = f"origin.{slot.stage}.{source}"
                     self.flow[group+".completed"] += 1
                     self.flow[group+".service_ns"] += duration
         slot.finish_service(stamp)
-        error = failure
-        for answer in data:
-            self.track_audit(slot.stage, slot.active[0], -1)
-            if slot.stage in ("admit", "cross_admit"):
-                if answer is not None and self.handler is native_stage:
-                    evidence, failures = answer
-                    if failures and self.on_failures is not None:
-                        self.on_failures(failures)
-                    if evidence is not None and self.on_verified is not None:
-                        self.publish_audit(slot.stage, slot.active[0], evidence)
-                elif answer is not None and self.on_verified is not None:
-                    self.on_verified(answer)
-                answer = None
-            job = slot.active.popleft()
-            if slot.stage == "solver" and getattr(self.timing, "solver_arrivals", None):
-                self.timing.solver_arrivals.pop(id(job), None)
-            if error and slot.stage in ("admit", "cross_admit"):
+        self.track_audit(slot.stage, job, -1)
+        if slot.stage in ("admit", "cross_admit"):
+            if answer is not None and self.handler is native_stage:
+                evidence, failures = answer
+                if failures and self.on_failures is not None:
+                    self.on_failures(failures)
+                if evidence is not None and self.on_verified is not None:
+                    self.publish_audit(slot.stage, job, evidence)
+            elif answer is not None and self.on_verified is not None:
+                self.on_verified(answer)
+            answer = None
+            if failure:
                 job = dict(job, audit_selected=slot.audit_selected or {}, confirmed_indices=list(slot.matched_indices),
                            audit_source=slot.audit_source, projection_receipt=slot.projection_receipt)
-            slot.audit_selected = None
-            results.append((slot.stage, job, answer, error))
+        elif slot.stage == "solver" and self.timing is not None:
+            self.timing.solver_arrivals.pop(id(job), None)
+        slot.active.popleft()
+        slot.audit_selected = None
         if not slot.active:
             if slot.assigned_at is not None:
                 slot.assigned_ns += time.monotonic_ns() - slot.assigned_at
                 slot.assigned_at = None
             if handoffs:
                 handoffs.transition(self)
-        return results
+        return [(slot.stage, job, answer, failure)]
 
     def collect(self, slot):
         results = []
@@ -687,7 +659,7 @@ class Workers:
                     sample = dict(start_ns=end-elapsed, end_ns=end, cause=slot.timeout["cause"],
                                   structure_bytes=len(job.get("structure", "").encode()),
                                   subset=len(job.get("subset", ())), terms=len(job.get("prompt", {}).get("terms", ())),
-                                  work_limit=_native.solver_work_limit(), worker_peak_bytes=getattr(slot.process, "peak_bytes", None),
+                                  work_limit=_native.solver_work_limit(), worker_peak_bytes=slot.process.peak_bytes,
                                   member=slot.timeout.get("attempt", {}).get("member"))
                     if arrival is not None:
                         sample.update(age_ns=end-arrival, queue_ns=slot.assigned_at-arrival)
@@ -714,12 +686,12 @@ class Workers:
         # Retire exactly once. Deliver the collected prefix and failure even
         # if resources for a replacement are temporarily unavailable.
         if self._vacant:
-            self._vacant |= {index}
+            self._vacant.add(index)
             return results
         try:
             self.slots[index] = self._start(slot.lane)
         except Exception:
-            self._vacant = {index}
+            self._vacant.add(index)
             if self.timing is not None:
                 self.flow[slot.lane + ".replacement_failed"] += 1
             return results
@@ -738,7 +710,7 @@ class Workers:
             if index not in self._vacant:
                 results.extend(self.retire(slot, stopping=True))
         self.slots.clear()
-        self._vacant = set()
+        self._vacant.clear()
         return results
 
     def poll(self, timeout=0):
@@ -804,14 +776,18 @@ class Workers:
             if s.active
         ]
 
+    def queue_depths(self):
+        return {stage: self.scheduler.depth(stage) for stage in self.stages}
+
     def depth(self, *stages):
-        included = stages or self.queues
-        return sum(len(self.queues[s]) for s in included) + sum(
+        """Count waiting and assigned jobs, including uncollected replies."""
+        included = stages or self.stages
+        return sum(self.scheduler.depth(s) for s in included) + sum(
             len(s.active) for s in self.slots if s.stage in included
         )
 
     def pending(self):
-        handles = self.scheduler.pending([s for s in self.queues if s != "stateful"])
+        handles = self.scheduler.pending([s for s in self.stages if s != "stateful"])
         return sorted(((s, self.jobs[k]) for s, k in handles), key=lambda pair: pair[1]["cursor"])
 
     def pending_probes(self):

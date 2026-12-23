@@ -113,11 +113,14 @@ def test_traced_indexed_visible_then_untraced_admission(catalog, tmp_path, monke
                fit=dict(structure=structure, assignment=[], ground=structure),
                executable=json.loads(_native.frozen_package(structure, [])))
     messages = iter([("visible", [dict(job, index_path=index, probe_serial=1)], True),
-                     ("visible", [job]), ("admit", [job]), None])
+                     ("visible", [job], False), ("admit", [job], False)])
     replies = []
     class Pipe:
         def recv(self):
-            return next(messages)
+            try:
+                return next(messages)
+            except StopIteration:
+                raise EOFError from None
         def send(self, reply):
             replies.append(reply)
         def close(self):

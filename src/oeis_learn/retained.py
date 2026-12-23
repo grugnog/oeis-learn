@@ -61,20 +61,6 @@ class Parents(_native.ParentPool):
     def choose(self, rng):
         return json.loads(rng.choice(self.choice_records()))
 
-    def choices(self):
-        return [json.loads(record) for record in self.choice_records()]
-
-    @property
-    def winner(self):
-        return json.loads(self.choice_records()[0]) if self.visible else None
-
-    @property
-    def by_position(self):
-        if not self.visible:
-            return {}
-        _, values, positions, _ = json.loads(self.row(""))
-        return {pos: values[ref] for pos, ref in positions}
-
 
 def capture(pools, timing):
     with timing.span("pack_parents"):

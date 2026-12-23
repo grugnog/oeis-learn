@@ -138,7 +138,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     # A changed reserved projection cannot alter the frozen audit for its pinned source.
     with sqlite3.connect(root / "inventory.sqlite") as db:
         original, = db.execute("SELECT result FROM processed").fetchone()
-        from conftest import projection_digest
+        from fixtures.catalog import projection_digest
         changed = json.loads(original)
         changed["values"][11] = "99"
         changed["projections"]["terms"]["sha256"] = projection_digest(zip(changed["indices"], changed["values"]))
@@ -174,8 +174,8 @@ def test_policy_settings_start_at_the_first_affected_save(catalog, tmp_path, mon
     state = tmp_path / "state"
     with Run(root, state, "cpu", seed=31) as first:
         rng = first.rng.getstate()
-    with Run(root, state, "cpu", solver_fit_seconds=7.5) as trial:
-        assert trial.rng.getstate() == rng
+    with Run(root, state, "cpu", solver_fit_seconds=7.5) as resumed:
+        assert resumed.rng.getstate() == rng
     with Run(root, state, "cpu") as restored:
         assert restored.rng.getstate() == rng
     history = saved_status(state)["settings_history"]
@@ -346,7 +346,7 @@ if [ "$1" = build ]; then exit {build_status}; fi
         assert args.auto_workers == (solver_workers is None)
         assert args.fast_workers == (3 if solver_workers is not None else None)
         assert args.solver_workers == solver_workers
-        assert args.archive_transfer and args.cross_target_matching
+        assert args.archive_transfer and args.cross_target_mode == "full"
         assert args.check_workers == (4 if solver_workers is not None else None)
         assert args.proposal_batch_size == (128 if solver_workers is not None else 64)
         assert args.training_batch_size == (16 if solver_workers is not None else 32)

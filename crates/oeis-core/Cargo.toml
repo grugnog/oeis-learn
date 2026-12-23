@@ -10,13 +10,13 @@ name = "oeis_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rustix = { version = "1.1.6", features = ["event","time","process"] }
 dashu-base.workspace = true
 dashu-int = { workspace = true, features = ["std"] }
 wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime", "pooling-allocator"] }
 wat = "1.263.0"
 wasmparser = "0.263.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+rustix = { version = "1.1.6", features = ["event", "time", "process"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["arbitrary_precision"] }
 z3 = { version = "0.25.0", default-features = false }

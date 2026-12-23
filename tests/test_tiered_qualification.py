@@ -5,6 +5,8 @@ from math import isqrt
 
 import pytest
 
+from fixtures.parents import parent_choices
+from fixtures.queues import take_job
 from oeis_learn import _native
 
 
@@ -244,7 +246,7 @@ def test_live_shortcuts_remain_reportable_and_untrained(catalog, tmp_path):
             # Start at the ordinary visible worker with a fixed fit for reproducible counterexamples.
             ground = _native.validate_assignment(structure, assignment)
             run.submit(prompt, structure, source="independent")
-            job = run.workers.queues["fast"].pop()
+            job = take_job(run.workers, "fast")
             job["fit"] = dict(structure=structure, assignment=assignment, ground=ground, outcome="fitted")
             run.workers.submit("visible", job)
         run.drain()
@@ -410,7 +412,7 @@ def test_hidden_failure_position_does_not_change_correction(catalog, tmp_path):
             prompt, = run.page()
             run.submit(prompt, "(program (return $index))")
             run.drain(learn=False)
-            winner_and_edit.append((run.parents["A000001"].winner, run.edit_proposals([prompt], [0])))
+            winner_and_edit.append((parent_choices(run.parents["A000001"])[0], run.edit_proposals([prompt], [0])))
             assert not run.archive.entry_ids
         audit, = saved_status(destination, "A000001")["qualifications"]
         assert audit["qualification"]["first_failure"]["index"] == str(failure)
@@ -420,7 +422,7 @@ def test_hidden_failure_position_does_not_change_correction(catalog, tmp_path):
 def test_original_must_confirm_the_visible_projection(catalog):
     import sqlite3
 
-    from conftest import projection_digest
+    from fixtures.catalog import projection_digest
 
     root = catalog({"A000001": [(n, n) for n in range(131)]})
     with sqlite3.connect(root / "inventory.sqlite") as db:
@@ -488,7 +490,7 @@ def test_two_perfect_visible_parents_survive_resume(catalog, tmp_path):
                 run.submit(prompt, source)
                 run.drain(learn=False)
         with Run(root, state, "cpu") as run:
-            assert [p["structure"] for p in run.parents[prompt["entry"]].choices()] == structures
+            assert [p["structure"] for p in parent_choices(run.parents[prompt["entry"]])] == structures
             edits = [run.edit_proposals([prompt], [0])[0] for _ in range(32)]
             outcomes.append(edits)
             assert len({e[2]["parent"]["structure_binding_sha256"] for e in edits}) == 2
@@ -617,7 +619,7 @@ def test_long_references_through_live_worker_save_and_replay(catalog, tmp_path):
             structure = re.sub(r"\(int (\d+)\)", parameter, reference)
             ground = _native.validate_assignment(structure, slots)
             run.submit(prompt, structure, source="independent")
-            job = run.workers.queues["fast"].pop()
+            job = take_job(run.workers, "fast")
             job["fit"] = dict(structure=structure, assignment=slots, ground=ground, outcome="fitted")
             run.workers.submit("visible", job)
             bindings[entry] = (structure, slots)
@@ -658,7 +660,7 @@ def test_interrupted_live_check_records_progress_and_retries(catalog, tmp_path, 
         run.submit(healthy, source)
         run.drain(learn=False)
         run.submit(prompt, source)
-        job = run.workers.queues["fast"].pop()
+        job = take_job(run.workers, "fast")
         job.update(fit=dict(structure=source, assignment=[], ground=source, outcome="fitted"),
                    executable=json.loads(compile_program(source)))
         path.rename(tmp_path / "original")

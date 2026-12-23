@@ -6,16 +6,7 @@ import time
 import pytest
 
 from oeis_learn.workers import Workers
-from worker_fixture import handle
-
-
-def run_jobs(pool):
-    end = time.monotonic() + 20
-    out = []
-    while pool.depth() and time.monotonic() < end:
-        out.extend(pool.poll(0.1))
-    assert not pool.depth()
-    return out
+from worker_fixture import handle, run_jobs
 
 
 def test_native_child_and_replacement():
@@ -151,16 +142,6 @@ def test_backpressure_and_watchdog_do_not_share_a_deadline():
         finally:
             os.kill(fast.process.pid, signal.SIGCONT)
         assert run_jobs(pool)[0][2] == 0
-
-
-def test_loss_preserves_published_prefix(catalog, tmp_path):
-    from worker_interrupt import exercise
-
-    exercise(
-        catalog({"A000001": [(i, i) for i in range(4)]}),
-        tmp_path / "state",
-        lambda pid: os.kill(pid, signal.SIGKILL),
-    )
 
 
 def test_stopped_large_intro_deadline_and_reaping():

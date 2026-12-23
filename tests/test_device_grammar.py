@@ -34,7 +34,7 @@ def test_round_trips_a_transition_failure_before_prefix_mutation():
             super().advance(rows, options, torch.zeros_like(tokens) if step == 0 else tokens, step)
 
     with pytest.raises(ReplayDifference) as result:
-        check_grammar("cpu", factory=RejectsFirst, model_identity={"id": "frozen"})
+        check_grammar("cpu", factory=RejectsFirst)
     receipt = json.loads(json.dumps(result.value.receipt))
     assert receipt["phase"] == "transition"
     assert receipt["prefix"] == []

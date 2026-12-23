@@ -165,7 +165,7 @@ struct OriginalMain {
     finite: bool,
 }
 
-/// Recover legacy import exclusions from their pinned main-entry blob.
+/// Recover import exclusions from their pinned main-entry blob.
 fn original_main(root: &Path, id: &str, oid: &str, single_offset: bool)
     -> std::result::Result<OriginalMain, SourceError>
 {
@@ -751,7 +751,7 @@ impl Catalog {
         };
         let mut admissible = 0usize;
         let mut selected = if !has_bfile {
-            // The legacy importer saved zero main terms when metadata parsing failed.
+            // Failed metadata parses can leave entries with zero saved main terms.
             if !wide && !(single_offset && count == 0) && count != original_main.len() as u64 {
                 return Err("missing main-entry terms".into());
             }
@@ -854,20 +854,20 @@ impl Catalog {
                 .count();
             selected = selected.into_iter().take(count).collect();
         }
+        let finite = finite || full_main || reasons.iter().any(|r| r == "finite");
         // A possible continuation needs a real source end below the reporting cap.
         // Ordinary consecutive listings provide a candidate successor. For sparse
         // listings use only the catalog's explicit integer-domain convention.
         let next_unpublished = selected.first_key_value().zip(selected.last_key_value())
             .filter(|((first, _), (last, _))| !projection_only && mode != ReadMode::Prompt &&
-                admissible < QUALIFICATION_CAP && !full_main && !finite &&
-                !reasons.iter().any(|r| r == "finite") &&
+                admissible < QUALIFICATION_CAP && !finite &&
                 (!has_bfile || (original_main.len() <= selected.len() && original_main.keys().all(|i| selected.contains_key(i)))) &&
                 (meta["domain"] == "infinite" || *last - *first == IBig::from(selected.len() - 1)))
             .map(|(_, (last, _))| (last + IBig::ONE).to_string());
         let terms: Terms = selected.into_iter().take(limit)
             .map(|(i, v)| (i.to_string(), v.to_string())).collect();
         let source_limited = !has_bfile;
-        let domain = if finite || full_main || reasons.iter().any(|r| r == "finite") {
+        let domain = if finite {
             "finite"
         } else if meta["domain"] == "infinite" {
             "infinite"

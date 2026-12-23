@@ -1,6 +1,7 @@
 import json
 
 from conftest import sample_tokens
+from fixtures.parents import parent_choices, position_parents
 from oeis_learn import _native
 from oeis_learn.run import Run
 from oeis_learn.state import replay, saved_status
@@ -28,7 +29,7 @@ def test_history_at_decode_parent_handoff_and_duplicate_coverage(catalog, tmp_pa
         monkeypatch.setattr(_native, "edits", lambda requests: [None] * len(requests))
         run.decode_pages()
         for prompt in (a, b):
-            parent = run.parents[prompt["entry"]].winner
+            parent = parent_choices(run.parents[prompt["entry"]])[0]
             run.submit(prompt, ONE, source="edit",
                        tags=run.child_origin("expression_mutation", prompt["entry"], parent))
         run.drain(learn=False)
@@ -38,7 +39,7 @@ def test_history_at_decode_parent_handoff_and_duplicate_coverage(catalog, tmp_pa
         run.drain(learn=False)
         assert "model" not in run.tags.milestones[a["entry"]]
         # A producer that consumes a selected prefix has an actual parent.
-        parent = run.parents[b["entry"]].by_position[1]
+        parent = position_parents(run.parents[b["entry"]])[1]
         produced = parent["structure"].split("(int 1)")[0] + "$index))"
         run.submit(b, produced, source="model", tags=run.child_origin("model", b["entry"], parent))
         run.drain(learn=False)

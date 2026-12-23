@@ -55,7 +55,7 @@ class Handoffs:
         if slot.active and (slot.running or slot.timeout):
             self.enqueued.pop((slot.stage, id(slot.active[0])), None)
             if slot.metric_start is not None:
-                finish = max(slot.metric_start, getattr(slot, "cutoff_ns", None) or monotonic_ns())
+                finish = max(slot.metric_start, slot.cutoff_ns or monotonic_ns())
                 self.adjust_boundary(slot.stage, finish, -1)
                 self.counts[f"{slot.stage}.interrupted_ns"] += finish - slot.metric_start
                 slot.metric_start = None
@@ -118,8 +118,7 @@ class Handoffs:
         stage, now = slot.stage, monotonic_ns()
         slot.metric_batch += 1
         slot.metric_dispatch = now
-        # Opt-in runs need complete busy times, including single long calls.
-        slot.measured = True
+        slot.received_ns = None
         self.counts[f"{stage}.assigned"] += len(batch)
         self.counts[f"{stage}.batches"] += 1
         self.bins.setdefault(f"{stage}.batch_items", Counter())[len(batch)] += 1
@@ -128,7 +127,7 @@ class Handoffs:
             self.observe(stage, "ready_refill_ns", now - since)
         for job in batch:
             t = self.enqueued.get((stage, id(job)))
-            if t is not None and slot.measured:
+            if t is not None:
                 self.latency(stage, "queue_ns", now - t)
 
     def reply(self, slot, event, data, stamp):
@@ -138,18 +137,17 @@ class Handoffs:
             self.observe(stage, "delivery_ns", data - slot.metric_dispatch)
         elif event == "started":
             self.counts[f"{stage}.started"] += 1
-            if getattr(slot, "received_ns", None):
+            if slot.received_ns is not None:
                 self.observe(stage, "batch_wait_ns", stamp-slot.received_ns)
-            slot.metric_start = stamp if slot.measured else None
-            if slot.measured:
-                self.adjust_boundary(stage, stamp, 1)
+            slot.metric_start = stamp
+            self.adjust_boundary(stage, stamp, 1)
             queued = self.enqueued.pop((stage, id(slot.active[0])), None)
-            if queued is not None and slot.metric_start is not None:
+            if queued is not None:
                 self.latency(stage, "wait_ns", slot.metric_start - queued)
         elif event == "done":
             now = monotonic_ns()
             self.counts[f"{stage}.completed"] += len(data)
-            if slot.measured and slot.metric_start is not None and type(stamp) is int:
+            if slot.metric_start is not None and type(stamp) is int:
                 # A delayed receipt can finish before the last provisional
                 # boundary. Return the excess to the original windows.
                 if stamp >= slot.metric_start:
@@ -208,15 +206,16 @@ class Handoffs:
         sizes = Counter(s.lane for s in pool.slots)
         seconds = (self.last - start) / 1e9
         pools = {}
+        depths = pool.queue_depths()
         for lane, stages in POOLS.items():
             def total(key):
                 return sum(counts[f"{stage}.{key}"] for stage in stages)
             busy = total("service_ns") / 1e9
-            queued = sum(len(pool.queues.get(stage, ())) for stage in stages)
+            queued = sum(depths.get(stage, 0) for stage in stages)
             assigned = sum(len(s.active) for s in pool.slots if s.lane == lane)
             oldest = min((t for (s, _), t in self.enqueued.items() if s in stages), default=None)
             # Optional witness probes are rebuilt from the archive on restore.
-            recoverable = sum(len(pool.queues.get(stage, ())) for stage in stages if stage != "stateful")
+            recoverable = sum(depths.get(stage, 0) for stage in stages if stage != "stateful")
             recoverable += sum(len(s.active) for s in pool.slots if s.lane == lane and s.stage != "stateful")
             prefix = f"{lane}.failure."
             pools[lane] = dict(seconds=seconds, queue_end=queued, pending=assigned + queued,
@@ -238,5 +237,5 @@ class Handoffs:
         return dict(pools=pools, split=split, cap=OPTIONAL_AUDIT_CAPACITY, windows=list(self.windows),
                     resources=self.resources.snapshot(), direct_p95_ms=percentile(self.latencies["direct", "wait_ns"], .95),
                     counts=dict(self.counts), histograms={k: dict(v) for k, v in self.bins.items()},
-                    recent=list(self.samples), queued={s: len(q) for s, q in pool.queues.items()},
+                    recent=list(self.samples), queued=pool.queue_depths(),
                     distinct_recipients=dict(selected=len(self.selected), skipped=len(self.skipped)))

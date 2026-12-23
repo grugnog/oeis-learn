@@ -1,15 +1,13 @@
 import json
 import sqlite3
 
-
-from conftest import command
-
-from conftest import sample_tokens
+from conftest import command, sample_tokens
+from fixtures.queues import take_job
 from oeis_learn import _native
 from oeis_learn.run import Run
 
 
-def test_trial_production_edit_and_held_out_recurrence_control(catalog, tmp_path, discovery_yield, monkeypatch):
+def test_edit_and_held_out_recurrence_control(catalog, tmp_path, discovery_yield, monkeypatch):
     rows = {entry: [tuple(map(int, row)) for row in discovery_yield[entry]["visible"] +
                    discovery_yield[entry]["reserved_audit_only"]] for entry in ("A003462", "A019482")}
     root, state = catalog(rows), tmp_path / "state"
@@ -394,7 +392,7 @@ def test_warm_page_reads_only_uncached_inventory_payloads(catalog):
 
 def test_complete_projection_bound_to_receipt_or_original(catalog):
     import hashlib
-    from conftest import projection_digest
+    from fixtures.catalog import projection_digest
 
     raw = [(i, i + int(i == 99)) for i in range(100)]
     healthy = [(i, i) for i in range(100)]
@@ -449,6 +447,6 @@ def test_refinement_uses_a_visible_miss_and_preserves_the_independent_control(ca
         # A failed full fit has exactly one retry at the saved visible miss.
         old = pending[0][1]
         run.accept_results([("solver", old, dict(outcome="inconsistent", ground=None), None)])
-        retry = run.workers.queues["solver"].popleft()
+        retry = take_job(run.workers, "solver")
         assert retry["subset"] == [old["retry_position"]]
     assert json.loads(command("replay", "--state", dest, "--catalog", root, "--entry", "A000001").stdout)[0]["outcome"] == "pass"

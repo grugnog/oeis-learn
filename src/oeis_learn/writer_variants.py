@@ -1,4 +1,4 @@
-"""Transient optimization state for the experimental device writer."""
+"""Transient state for the device writer variants."""
 
 from array import array
 

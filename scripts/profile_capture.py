@@ -8,14 +8,13 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+from tempfile import NamedTemporaryFile
 import time
 import traceback
-from tempfile import NamedTemporaryFile
 
 ROOT = Path(__file__).resolve().parents[1]
 STAGES = ("prepare", "restore", "warmup", "measure", "save", "validate", "seal")
 TERMINAL = ("completed", "limited", "failed", "interrupted")
-LANES = ("fast", "solver", "check")
 
 
 def file_digest(path):
@@ -23,25 +22,20 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-@contextmanager
-def atomic_output(path):
+def write(path, data):
+    """Publish a complete JSON record durably before the next stage can start."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
         with NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".pending", delete=False) as stream:
             temporary = Path(stream.name)
-            yield stream
+            stream.write(json.dumps(data, sort_keys=True, indent=2, allow_nan=False).encode() + b"\n")
             stream.flush()
             os.fsync(stream.fileno())
         temporary.replace(path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-
-
-def write(path, data):
-    with atomic_output(path) as stream:
-        stream.write(json.dumps(data, sort_keys=True, indent=2, allow_nan=False).encode() + b"\n")
     fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)

@@ -17,14 +17,15 @@ fn direct_priority_fairness_requeue_and_fast_refill() {
     for (id, lane) in ["check", "check", "solver"].iter().enumerate() {
         assert_eq!(s.open(id as u64, lane.to_string()), id);
     }
-    assert!(s.select(true).is_empty());
+    assert!(s.select(Some("fast")).is_empty());
     assert_eq!(s.next_stage("check"), Some("admit"));
     assert_eq!(s.next_stage("solver"), Some("stateful"));
     assert_eq!(s.next_stage("fast"), None);
-    let batch = s.select(false);
+    let batch = s.select(None);
     assert_eq!(batch[0].2, (0..8).collect::<Vec<_>>());
     assert_eq!(batch[1].2, [20]);
     assert_eq!(batch[2].2, [29]);
+    assert_eq!(s.select(Some("check")), batch[..2]);
     assert_eq!(s.depth("admit"), 19);
     for (slot, stage, keys) in batch {
         let id = slot as u64;
@@ -34,12 +35,12 @@ fn direct_priority_fairness_requeue_and_fast_refill() {
         );
         s.assign(slot, id, stage, keys).unwrap();
     }
-    assert!(s.select(false).is_empty());
+    assert!(s.select(None).is_empty());
     assert_eq!(s.next_stage("check"), Some("admit"));
     assert_eq!(s.next_stage("solver"), Some("solver"));
-    assert_eq!(s.take(0, 0, 8).unwrap(), (0..8).collect::<Vec<_>>());
-    s.requeue("admit", vec![1, 2, 3]);
-    assert_eq!(&s.snapshot("admit")[..4], &[1, 2, 3, 8]);
+    assert_eq!(s.complete(0, 0), Some(0));
+    s.retire(0, 0).unwrap();
+    assert_eq!(s.snapshot("admit"), (1..19).collect::<Vec<_>>());
 }
 
 #[test]

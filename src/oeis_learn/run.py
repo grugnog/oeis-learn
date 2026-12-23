@@ -19,15 +19,14 @@ from uuid import uuid4
 import torch
 
 from . import (
-    CATALOG_PAGE_SIZE, OPTIONAL_AUDIT_CAPACITY, DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_PROPOSAL_BATCH_SIZE,
-    DEFAULT_SOLVER_FIT_SECONDS, DEFAULT_SOLVER_WORKERS,
-    TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, DISCOVERY_ALLOCATIONS, DISCOVERY_SETTINGS, _native, retained, validate_solver_fit_seconds,
+    CATALOG_PAGE_SIZE, CROSS_TARGET_MODES, OPTIONAL_AUDIT_CAPACITY, DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS,
+    DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_FIT_SECONDS, DEFAULT_SOLVER_WORKERS, DISCOVERY_ALLOCATIONS,
+    DISCOVERY_SETTINGS, TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, _native, retained, validate_solver_fit_seconds,
 )
 from .attribution import CROSS, OPERATIONS, Attribution, DiscoveryEvents, historical, origin, reference, validate, validate_history
 from .learning import Learner
 from .matching import prepare_index
 from .novelty import Novelty
-from .retained import Parents
 from .tested import LIVE_CACHE
 from .state import Archive, UnsupportedBundle, replay, saved_status, timed_summary
 from .timing import CoordinatorTiming, RecoveryTimer, Substeps
@@ -65,7 +64,7 @@ class Run:
         self, catalog, state, device, *, fast_workers=None, solver_workers=None, check_workers=None,
         auto_workers=False,
         proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, training_batch_size=TRAINING_DRAW_SIZE,
-        archive_transfer=False, cross_target_matching=False, cross_target_mode=None, seed=None,
+        archive_transfer=False, cross_target_mode="disabled", seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS,
         clock=time.monotonic, started=None, stopped=lambda: False,
         writer_backend="reference", writer_variant=None,
@@ -92,12 +91,9 @@ class Run:
         if type(training_batch_size) is not int or training_batch_size not in TRAINING_BATCH_SIZES:
             raise ValueError("--training-batch-size must be 8, 16 or 32")
         self.training_batch_size = training_batch_size
-        if cross_target_mode is None:
-            cross_target_mode = "full" if cross_target_matching else "disabled"
-        elif cross_target_matching or cross_target_mode not in ("full", "visible-only", "disabled"):
-            raise ValueError("invalid or conflicting cross-target mode")
+        if cross_target_mode not in CROSS_TARGET_MODES:
+            raise ValueError("invalid cross-target mode")
         self.cross_target_mode = cross_target_mode
-        self.cross_target_matching = cross_target_mode != "disabled"
         self.archive_transfer = archive_transfer
         if writer_backend not in ("reference", "device"):
             raise ValueError("invalid writer backend")
@@ -269,7 +265,7 @@ class Run:
                         proposal_batch_size=self.proposal_batch_size, training_batch_size=self.training_batch_size,
                         solver_fit_seconds=self.solver_fit_seconds, **discovery_settings())
         if self.cross_target_mode == "visible-only":
-            # Preserve historical settings periods for both legacy modes.
+            # Only this mode needs more than the saved on/off field to distinguish it.
             settings["cross_target_mode"] = self.cross_target_mode
             self.match_metrics.setdefault("policy_skips", 0)
         if self.worker_scaler:
@@ -352,7 +348,7 @@ class Run:
                     raise ValueError("incompatible visible parent references")
                 try:
                     length = len(json.loads(raw)["terms"])
-                    self.parents[entry] = Parents.from_checkpoint(length, *group[entry])
+                    self.parents[entry] = retained.Parents.from_checkpoint(length, *group[entry])
                 except RecoveryInterrupted:
                     raise
                 except ValueError as exc:
@@ -638,6 +634,10 @@ class Run:
             self.save()
             return True
         return False
+
+    @property
+    def cross_target_matching(self):
+        return self.cross_target_mode != "disabled"
 
     def __enter__(self):
         return self
@@ -944,7 +944,7 @@ class Run:
                                    mean_error=0.0, error_ratio=["0", "1"])
                 self.record_visible(entry, fit, perfect, parent_tags, job["cursor"], encode)
                 visible_counts.append((entry, length))
-                if getattr(self, "cross_target_mode", "full") == "visible-only":
+                if self.cross_target_mode == "visible-only":
                     disposition = "policy_skips"
                 elif self.workers.audit_key(entry, fit) in self.workers.pending_audits:
                     disposition = "pending_skips"
@@ -975,17 +975,15 @@ class Run:
                     seen = self.timing.handoffs.selected if disposition == "checks_submitted" else self.timing.handoffs.skipped
                     seen.add(entry)
 
-
     def record_visible(self, entry, fit, score, tags, cursor, encode=None):
         pool = self.parents.get(entry)
         if pool is None:
-            self.parents[entry] = pool = Parents()
+            self.parents[entry] = pool = retained.Parents()
         elif pool.perfect and score["exact"] < len(score["match_mask"]):
             return
         parent = dict(structure=fit["structure"], assignment=fit["assignment"], score=score,
                       origin={key: tags[key] for key in ("operation", "route", "parents")})
-        best = self.counts.get(entry)
-        milestone = pool.add(parent, best, encode)
+        milestone = pool.add(parent, self.counts.get(entry), encode)
         self.tags.partial(entry, tags["operation"], score, cursor, milestone)
 
     def verified(self, discovery, *, source=None):
@@ -1016,7 +1014,7 @@ class Run:
             self.learn_due = True
 
     def update_learner(self, *draw_sizes):
-        if self.workers.queues["fast"]:
+        if self.workers.next_stage("fast") is not None:
             self.workers.dispatch(fast_only=True)
         examples = self.learner.update(self.archive, self.learning_rng, draw_sizes)
         if examples:
@@ -1178,7 +1176,7 @@ class Run:
             self.propose(prompt, structure, source="model", tags=model_tags)
             budget, _ = draw_inputs[i]
             fast_only = self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT
-            opportunity = ("trial", self.solver_fit_seconds, self.solver_work_limit, fast_only)
+            opportunity = (DISCOVERY_SETTINGS["discovery_policy"], self.solver_fit_seconds, self.solver_work_limit, fast_only)
             if detail:
                 detail.finish("submit")
             self.novelty.record(prompt, budget, draws[i], opportunity)
@@ -1232,7 +1230,7 @@ class Run:
             last_worker_failure=self.last_worker_failure,
             tested_signatures=dict(self.workers.tested_metrics),
             random_proposals=self.novelty.report(),
-            pending_by_stage={stage: self.workers.depth(stage) for stage in self.workers.queues},
+            pending_by_stage={stage: self.workers.depth(stage) for stage in self.workers.stages},
             execution_failures=dict(self.execution_failures),
             fast_workers=self.fast_workers,
             solver_workers=self.solver_workers,
@@ -1312,7 +1310,7 @@ class Run:
         if summary is None:
             # Pending includes the entire batch assigned to each occupied slot.
             # A final saved summary can predate shutdown and cannot use live queues.
-            diagnostics["queued_by_stage"] = {stage: len(jobs) for stage, jobs in self.workers.queues.items()}
+            diagnostics["queued_by_stage"] = self.workers.queue_depths()
             # Include idle workers so process samples can distinguish CPU use
             # from the slots that happen to be assigned at report time.
             diagnostics["worker_pools"] = {s.process.pid: s.lane for s in self.workers.slots}
@@ -1376,8 +1374,7 @@ def dispatch_command(args, started=None):
                     auto_workers=args.auto_workers,
                     proposal_batch_size=args.proposal_batch_size, training_batch_size=args.training_batch_size,
                     solver_fit_seconds=args.solver_fit_seconds,
-                    archive_transfer=args.archive_transfer, cross_target_matching=args.cross_target_matching,
-                    cross_target_mode=args.cross_target_mode,
+                    archive_transfer=args.archive_transfer, cross_target_mode=args.cross_target_mode,
                     writer_backend=args.writer_backend, writer_variant=args.writer_variant,
                     started=started, stopped=lambda: stop,
                 )) as run,
