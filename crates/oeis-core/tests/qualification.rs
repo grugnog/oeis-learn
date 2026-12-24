@@ -71,3 +71,178 @@ fn equal_match_counts_can_have_different_eligibility() {
     assert_eq!(pair.first_difference.unwrap().0.index, "500");
     fs::remove_dir_all(root).unwrap();
 }
+
+use oeis_core::{catalog::Terms, score::checks::Checks};
+use std::collections::BTreeMap;
+
+const IDENTITY: &str = "(program (return $index))";
+const COUNT: &str = "(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (add (get $b0) (int 1)))) (return (get $b0)))";
+
+fn streams(
+    name: &str,
+    rows: &[Vec<(i32, i32)>],
+) -> (std::path::PathBuf, Catalog, BTreeMap<String, Terms>) {
+    let root = std::env::temp_dir().join(format!("oeis-{name}-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("snapshot.json"), r#"{"commit":"fixture"}"#).unwrap();
+    let db = Connection::open(root.join("inventory.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE entries(aid TEXT PRIMARY KEY, entry_oid, metadata, main_terms, error);
+                      CREATE TABLE processed(aid TEXT PRIMARY KEY,result);",
+    )
+    .unwrap();
+    for (n, pairs) in rows.iter().enumerate() {
+        let aid = format!("A{n:06}");
+        let text: String = pairs.iter().map(|(i, v)| format!("{i} {v}\n")).collect();
+        let oid: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let p = json!({"aid":aid,"status":"PROCESSED","reasons":["table"], "indices":[],"values":[],
+                       "available_terms":pairs.len(),"raw_path":aid,"bfile":{"oid":oid}});
+        fs::write(root.join(&aid), text).unwrap();
+        db.execute(
+            "INSERT INTO entries VALUES (?,NULL,?,'[]',NULL)",
+            params![aid, r#"{"offset":0}"#],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO processed VALUES (?,?)",
+            params![aid, p.to_string()],
+        )
+        .unwrap();
+    }
+    let catalog = Catalog::open(&root).unwrap();
+    let prompts = catalog
+        .page("", rows.len())
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.entry, r.prompt.unwrap().terms))
+        .collect();
+    (root, catalog, prompts)
+}
+
+#[test]
+fn ordered_prefix_counts_only_the_recipient_and_releases_drained_work() {
+    let (root, catalog, prompts) = streams(
+        "ordered-verification",
+        &[
+            (0..19).map(|i| (i, i)).collect(),
+            (0..20).map(|i| (i, i)).collect(),
+            (0..200).map(|i| (i, if i == 21 { 0 } else { i })).collect(),
+            (-1..20).map(|i| (i, i)).collect(),
+        ],
+    );
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let exe = lower(&parse(IDENTITY, false).unwrap()).unwrap();
+    let owner = rt.owner(IDENTITY, &[], &exe).unwrap();
+    owner.execute("5");
+    let mut checks = Checks::new(owner.clone(), &catalog, prompts);
+    checks.release_completed = true;
+    let answer = json!(checks.advance(500));
+    let v = &answer["checks"];
+    let short = &v["A000000"];
+    assert_eq!(short["stop_reason"], "source_end");
+    assert_eq!(short["matched"], 19);
+    assert_eq!(short["held_out"], 10);
+    assert_eq!(short["eligible"], false);
+    let exact = &v["A000001"];
+    assert_eq!(exact["weight"], 10.0 / 90.0);
+    assert_eq!(exact["matched"], 20);
+    assert_eq!(exact["eligible"], true);
+    let failed = &v["A000002"];
+    assert_eq!(failed["first_failure"]["ordinal"], 21);
+    assert_eq!(failed["executed"], 22);
+    assert_eq!(failed["held_out"], 1);
+    assert_eq!(failed["eligible"], false);
+    assert_eq!(failed["weight"], 0.0);
+    assert_eq!(answer["receipts"]["A000003"]["prompt_start"], 1);
+    assert_eq!(v["A000003"]["held_out"], 11);
+    assert_eq!(answer["calls"], 23);
+    assert_eq!(answer["pairs"], 82);
+    assert_eq!(owner.stats().pinned, 1);
+    assert!(owner.known("5").is_some());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn speculation_and_tiers_do_not_turn_unknowns_into_failures_or_credit() {
+    fn tail(i: i32) -> Vec<(i32, i32)> {
+        (0..32).chain([i]).map(|n| (n, n)).collect()
+    }
+    let (root, catalog, prompts) = streams(
+        "fuel-verification",
+        &[
+            (-1..32).map(|n| (n, n)).collect(),
+            tail(50000),
+            tail(100000000),
+        ],
+    );
+    let exe = lower(&parse(COUNT, false).unwrap()).unwrap();
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let owner = rt.owner(COUNT, &[], &exe).unwrap();
+    let mut checks = Checks::new(owner.clone(), &catalog, prompts.clone());
+    checks.escalating = true;
+    checks.probe("A000001", 32).unwrap();
+    let first = json!(checks.advance(1));
+    assert_eq!(first["sparse"]["A000001"][0]["error"], "fuel_exhausted");
+    assert_eq!(first["pending"]["A000001"], 0);
+    let saved = checks.checkpoint().unwrap();
+    let mut checks = Checks::restore(owner, &catalog, prompts, &saved).unwrap();
+    let answer = json!(checks.advance(500));
+    let v = &answer["checks"];
+    let trap = &v["A000000"];
+    assert_eq!(trap["stop_reason"], "invalid_operation");
+    assert_eq!(trap["first_failure"]["index"], "-1");
+    assert_eq!(trap["matched"], 0);
+    assert_eq!(trap["executed"], 1);
+    assert_eq!(trap["eligible"], false);
+    let recovered = &v["A000001"];
+    assert_eq!(recovered["stop_reason"], "source_end");
+    assert_eq!(recovered["matched"], 33);
+    assert_eq!(recovered["eligible"], true);
+    assert_eq!(recovered["held_out"], 17);
+    let parked = &v["A000002"];
+    assert_eq!(parked["stop_reason"], "fuel_exhausted");
+    assert_eq!(parked["matched"], 32);
+    assert_eq!(parked["first_unresolved"], 32);
+    assert!(parked["first_failure"].is_null());
+    assert_eq!(parked["eligible"], false);
+    assert_eq!(parked["weight"], 0.0);
+    assert!(answer["calls"].as_u64().unwrap() >= 37);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn parked_ordinal_reopens_on_an_explicitly_larger_schedule() {
+    let rows = (0..32).chain([50000]).map(|n| (n, n)).collect();
+    let (root, catalog, prompts) = streams("parked-verification", &[rows]);
+    let exe = lower(&parse(COUNT, false).unwrap()).unwrap();
+    let owner = Runtime::new(GUEST)
+        .unwrap()
+        .owner(COUNT, &[], &exe)
+        .unwrap();
+    let mut checks = Checks::new(owner, &catalog, prompts.clone());
+    checks.release_completed = true;
+    let first = checks.advance(40);
+    let saved = &first.suspended["A000000"];
+    assert_eq!(json!(first.checks)["A000000"]["first_unresolved"], 32);
+    let fresh = Runtime::new(GUEST)
+        .unwrap()
+        .owner(COUNT, &[], &exe)
+        .unwrap();
+    let mut resumed = Checks::restore(fresh, &catalog, prompts, saved).unwrap();
+    assert!(resumed.is_suspended());
+    resumed.escalating = true;
+    let last = json!(resumed.advance(1));
+    assert_eq!(last["new_calls"], 1);
+    assert_eq!(last["checks"]["A000000"]["matched"], 33);
+    assert_eq!(last["checks"]["A000000"]["eligible"], true);
+    assert_eq!(last["retries"]["A000000"][0]["start"], 32);
+    assert_eq!(
+        last["retries"]["A000000"][0]["attempts"][0][1],
+        "fuel_exhausted"
+    );
+    assert_eq!(last["retries"]["A000000"][0]["attempts"][1][1], "value");
+    fs::remove_dir_all(root).unwrap();
+}

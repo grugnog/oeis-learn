@@ -97,8 +97,79 @@ fn scan(db: &Bound<'_, PyAny>, table: &str, prior: Option<&Seal>) -> PyResult<Se
     })
 }
 
-#[pyfunction]
-pub(crate) fn training_seal(db: &Bound<'_, PyAny>, prior: &str) -> PyResult<String> {
+// Current projections can shrink on withdrawal. Seal them by logical key
+// from the pinned transaction, never by an append-only prefix or rowid.
+const SUPPORT: &str = "SELECT entry,structure,assignment,verdict FROM current_support
+    ORDER BY entry,structure,assignment,verdict";
+const ACTIVE: &str =
+    "SELECT entry,structure,verdict FROM current_examples ORDER BY entry,structure";
+// Independent full projection from immutable checks and withdrawal events.
+// Read the actual binding and outcome, bypassing the indexed preference fields.
+const REBUILD: &str = "WITH eligible AS (
+    SELECT v.entry, json_extract(e.binding,'$.structure') AS structure,
+        json_extract(e.binding,'$.assignment') AS assignment, v.id AS verdict
+    FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id=v.evaluation
+    WHERE json_extract(v.result,'$.eligible') AND NOT EXISTS
+        (SELECT 1 FROM membership_events m WHERE m.verdict=v.id AND m.kind='withdrawal')
+    ), ranked AS (
+        SELECT entry,structure,verdict,row_number() OVER (
+            PARTITION BY entry,structure ORDER BY assignment,verdict) AS preference
+        FROM eligible
+    ) SELECT entry,structure,verdict FROM ranked WHERE preference=1 ORDER BY entry,structure";
+
+fn current_seal(db: &Bound<'_, PyAny>, scope: &str) -> PyResult<String> {
+    let queries: &[&str] = match scope {
+        "evidence" => &[
+            "SELECT * FROM fitted_evaluations ORDER BY id",
+            "SELECT * FROM fitted_proposals ORDER BY id",
+            "SELECT * FROM recipient_sources ORDER BY entry",
+            "SELECT * FROM recipient_verdicts ORDER BY id",
+            "SELECT * FROM verdict_conflicts ORDER BY verdict,digest",
+            "SELECT * FROM membership_events ORDER BY verdict,kind,proposal",
+        ],
+        "membership" => &[SUPPORT, ACTIVE],
+        "rebuild" => &[SUPPORT, REBUILD],
+        "learning" => &[
+            "SELECT * FROM learning_state",
+            "SELECT * FROM learning_use ORDER BY verdict",
+        ],
+        _ => return Err(PyValueError::new_err("unknown training seal scope")),
+    };
+    let domain = if scope == "rebuild" {
+        "membership"
+    } else {
+        scope
+    };
+    let mut hash = Sha256::new();
+    hash.update(format!("current-{domain}/v1\0"));
+    for query in std::iter::once("SELECT * FROM discovery_epoch").chain(queries.iter().copied()) {
+        let rows = db.call_method1("execute", (query,))?;
+        let mut segment = Sha256::new();
+        for (i, row) in rows.try_iter()?.enumerate() {
+            hash_row(&mut segment, &row?.cast_into::<PyTuple>()?)?;
+            if i % BLOCK == 0 {
+                db.py().check_signals()?;
+            }
+        }
+        hash.update(segment.finalize());
+    }
+    Ok(crate::catalog::hex_digest(&hash.finalize()))
+}
+
+#[pyfunction(signature = (db, prior, *, scope=None))]
+pub(crate) fn training_seal(
+    db: &Bound<'_, PyAny>,
+    prior: &str,
+    scope: Option<&str>,
+) -> PyResult<String> {
+    if let Some(scope) = scope {
+        if prior != "{}" {
+            return Err(PyValueError::new_err(
+                "current training seal cannot use a prefix",
+            ));
+        }
+        return current_seal(db, scope);
+    }
     let previous: BTreeMap<String, Seal> =
         serde_json::from_str(prior).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let mut result = BTreeMap::new();

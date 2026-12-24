@@ -264,6 +264,20 @@ fn cached_visible(rt:&mut Runtime, ground:&str, terms:&Terms) -> Result<(Visible
 }
 
 #[pyclass]
+struct ComparisonWindow(Mutex<crate::comparison::FullWindow>);
+
+#[pymethods]
+impl ComparisonWindow {
+    fn advance(&self, py: Python<'_>, limit: usize) -> PyResult<String> {
+        py.detach(|| json(self.0.lock().unwrap().advance(limit)?)).map_err(err)
+    }
+
+    fn checkpoint(&self) -> PyResult<String> {
+        self.0.lock().unwrap().checkpoint().map_err(err)
+    }
+}
+
+#[pyclass]
 struct CatalogReader {
     catalog: Mutex<Catalog>,
     index: Mutex<Option<Index>>,
@@ -358,6 +372,79 @@ impl CatalogReader {
     fn reuse_identity(&self, entry:&str, revision:&str)->Option<String> {
         self.catalog.lock().unwrap().reuse_identity(entry,revision)
     }
+    #[pyo3(signature = (entry, revision, prompt, original, replacement, policy, supplemental, checkpoint=None))]
+    fn comparison_window(
+        &self, py: Python<'_>, entry: &str, revision: &str, prompt: InputTerms, original: &str,
+        replacement: &str, policy: &str, supplemental: Vec<String>, checkpoint: Option<&str>,
+    ) -> PyResult<ComparisonWindow> {
+        py.detach(|| {
+            let source = self.catalog.lock().unwrap().published_source(entry, &terms_from(prompt))
+                .map_err(|(reason, detail)| format!("{reason}: {detail}"))?;
+            if source.receipt().revision != revision {
+                return Err("wrong catalog revision".to_string());
+            }
+            let left = serde_json::from_str(original).map_err(|e| e.to_string())?;
+            let right = serde_json::from_str(replacement).map_err(|e| e.to_string())?;
+            let mut work = with_runtime(GUEST, |rt| crate::comparison::FullWindow::new(
+                rt, source, &left, &right, policy, supplemental,
+            ))?;
+            if let Some(saved) = checkpoint {
+                work.restore(saved)?;
+            }
+            Ok(ComparisonWindow(Mutex::new(work)))
+        }).map_err(err)
+    }
+
+    // Format 6 stored checked positions, so compare those explicitly, even
+    // when the source digest has not changed. For revisions with different
+    // bytes, both authenticated streams must establish the common prefix.
+    #[pyo3(signature = (entry, prompt, source_id, matched, binding, retries, checked=None, previous=None))]
+    fn source_prefix(
+        &self, py: Python<'_>, entry: &str, prompt: InputTerms, source_id: &str, matched: usize,
+        binding: &[u8], retries: &str, checked: Option<Vec<String>>, previous: Option<PyRef<'_, CatalogReader>>,
+    ) -> PyResult<String> {
+        let previous = previous.as_deref();
+        py.detach(|| {
+            let terms = terms_from(prompt);
+            let diagnostic = |(reason, detail): (&str, String)| format!("{reason}: {detail}");
+            let mut source = self.catalog.lock().unwrap().published_source(entry, &terms)
+                .map_err(diagnostic)?;
+            let receipt = source.receipt().clone();
+            let mut old = None;
+            let mut limit = matched.min(receipt.count);
+            if source_id != receipt.source_id {
+                limit = 0;
+                if let Some(reader) = previous {
+                    let prior = reader.catalog.lock().unwrap().published_source(entry, &terms)
+                        .map_err(diagnostic)?;
+                    if prior.receipt().source_id == source_id && prior.receipt().verified_end {
+                        limit = prior.receipt().count.min(receipt.count).min(matched);
+                        old = Some(prior);
+                    }
+                }
+            }
+            let mut count = 0;
+            while count < limit {
+                let pair = source.pinned_pair(count).map_err(diagnostic)?;
+                if checked.as_ref().is_some_and(|v| v.get(count) != Some(&pair.0)) {
+                    break;
+                }
+                if let Some(prior) = old.as_mut() {
+                    if prior.pinned_pair(count).map_err(diagnostic)? != pair {
+                        break;
+                    }
+                }
+                count += 1;
+            }
+            if let Some(prior) = old.as_ref() {
+                prior.verify_current().map_err(diagnostic)?;
+            }
+            source.verify_current().map_err(diagnostic)?;
+            let checkpoint = score::checks::prefix_checkpoint(binding, &receipt, count, retries)?;
+            json(&(receipt, count, checkpoint))
+        }).map_err(err)
+    }
+
     fn comparison_inputs(&self, py: Python<'_>, entry: &str, revision: &str) -> PyResult<String> {
         py.detach(|| json(&self.catalog.lock().unwrap().comparison_inputs(entry,revision)?)).map_err(err)
     }
@@ -593,6 +680,22 @@ fn uncached_fit(source: String, terms: InputTerms, solver: bool) -> fit::FitResu
     fit::fit(&program, &terms_from(terms), solver)
 }
 
+/// Compare fit placements without sharing memoized results between arms.
+#[pyfunction]
+fn fit_trial(
+    py: Python<'_>,
+    source: &str,
+    terms: InputTerms,
+    placement: &str,
+    limit: u32,
+) -> PyResult<String> {
+    py.detach(|| {
+        let program = parse(source, true)?;
+        json(&fit::trial(&program, &terms_from(terms), placement, limit)?)
+    })
+    .map_err(err)
+}
+
 #[pyfunction(signature = (jobs, solver, progress=None))]
 fn fit_batch(py: Python<'_>, jobs: Vec<FitRequest>, solver: bool,
              progress: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String>> {
@@ -652,6 +755,21 @@ fn execute(py: Python<'_>, ground: &str, indices: Vec<String>) -> PyResult<Strin
     })
     .map_err(err)
 }
+#[pyfunction(signature = (source, steps, budget=128))]
+fn edit_chain(
+    py: Python<'_>,
+    source: &str,
+    steps: Vec<(String, u64)>,
+    budget: usize,
+) -> PyResult<Vec<String>> {
+    py.detach(|| {
+        let program = parse(source, true)?;
+        let edits: Vec<_> = steps.iter().map(|(s, seed)| (s.as_str(), *seed)).collect();
+        grammar::edit_chain(&program, &edits, budget)
+    })
+    .map_err(err)
+}
+
 #[pyfunction(signature = (jobs, accumulator_rows=None, refine_rows=None))]
 fn edits(
     py: Python<'_>,
@@ -708,9 +826,12 @@ impl BestCounts {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::workers::binding::register(module)?;
+    module.add_class::<crate::related::RelatedIndex>()?;
     module.add_function(wrap_pyfunction!(crate::training_seal::training_seal, module)?)?;
     module.add("COST_VERSION", grammar::COST_VERSION)?;
     module.add_function(wrap_pyfunction!(program_bits, module)?)?;
+    module.add("TRIAL_REWRITE_VERSION", crate::simplify::TRIAL_VERSION)?;
+    module.add("TRIAL_REWRITE_RULES", crate::simplify::TRIAL_RULES.to_vec())?;
     module.add("REWRITE_VERSION", crate::simplify::VERSION)?;
     module.add("STRUCTURAL_REWRITE_VERSION", crate::simplify::STRUCTURAL_VERSION)?;
     module.add("STRUCTURAL_REWRITE_RULES", crate::simplify::STRUCTURAL_RULES.to_vec())?;
@@ -735,6 +856,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(binding_identity, module)?)?;
     module.add_function(wrap_pyfunction!(evaluation_identity, module)?)?;
     module.add_function(wrap_pyfunction!(stateful_witness, module)?)?;
+    module.add_function(wrap_pyfunction!(edit_chain, module)?)?;
     module.add_function(wrap_pyfunction!(edits, module)?)?;
     module.add("VISIBLE_INDEX_FORMAT", crate::matching::FORMAT)?;
     module.add_class::<VisibleIndexBuilder>()?;
@@ -750,6 +872,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<crate::retained_loops::LoopPool>()?;
     module.add_class::<GrammarBatch>()?;
     module.add_class::<CatalogReader>()?;
+    module.add_class::<ComparisonWindow>()?;
     module.add_function(wrap_pyfunction!(guest_bytes, module)?)?;
     module.add_function(wrap_pyfunction!(build_revision, module)?)?;
     module.add_function(wrap_pyfunction!(tokens, module)?)?;
@@ -760,9 +883,11 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PreparedRow>()?;
     module.add_function(wrap_pyfunction!(make_features, module)?)?;
     module.add_function(wrap_pyfunction!(pack_features, module)?)?;
+    module.add_function(wrap_pyfunction!(fit_trial, module)?)?;
     module.add_function(wrap_pyfunction!(fit_batch, module)?)?;
     module.add_function(wrap_pyfunction!(solver_work_limit, module)?)?;
     module.add_function(wrap_pyfunction!(visible_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(score::current_band, module)?)?;
     module.add_function(wrap_pyfunction!(execute, module)?)?;
     module.add_function(wrap_pyfunction!(execute_frozen, module)?)?;
     Ok(())

@@ -592,6 +592,36 @@ pub fn accumulator_edit(p: &Program, seed: u64, budget: usize) -> Result<String,
     checked_edit(&edited, budget)
 }
 
+/// Build a complete proposal before asking for any constants or visible scores.
+/// Inputs contain only typed syntax and independent per-step seeds. A failed
+/// final edit must never fall back to fitting an intermediate structure.
+pub fn edit_chain(parent: &Program, steps: &[(&str, u64)], budget: usize) -> Result<Vec<String>, String> {
+    if !(2..=3).contains(&steps.len()) || budget > 128 {
+        return Err("invalid coordinated edit depth or budget".into());
+    }
+    let mut program = parent.clone();
+    let mut path = Vec::with_capacity(steps.len());
+    for &(kind, seed) in steps {
+        let source = match kind {
+            "expression" => edit(&program, seed, 16)?,
+            "insert" => accumulator_edit(&program, seed, budget)?,
+            "refine" => refined_accumulator_edit(&program, seed, budget)?,
+            _ => return Err("unknown coordinated edit".into()),
+        };
+        if source == program.source {
+            return Err("unchanged edit".into());
+        }
+        if source == parent.source || path.contains(&source) {
+            return Err("duplicate edit".into());
+        }
+        program = parse(&source, true)?;
+        checked_edit(&program, budget)?;
+        path.push(source);
+    }
+    crate::fit::dependence::validate(&program)?;
+    Ok(path)
+}
+
 fn checked_edit(edited: &Program, budget: usize) -> Result<String, String> {
     let program = parse(&canonical_source(edited), true)?;
     let tokens = encode(&program)?;

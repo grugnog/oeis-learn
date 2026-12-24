@@ -751,3 +751,150 @@ fn sinking_charges_every_use_of_a_renumbered_slot() {
         }
     }
 }
+
+#[test]
+fn repeated_stores_need_an_unchanged_dominator_on_every_path() {
+    let rules = ["dominated-store"];
+    let convert = "(to_control $index)";
+    let store = format!("(set $c0 {convert})");
+    let make = |body: &str| format!("(program (local $c0 control) {body} (return $index))");
+    for proof in [
+        store.clone(),
+        format!("(loop $c0 {convert} )"),
+        format!("(if (lt $index (int 0)) (then {store}) (else {store}))"),
+    ] {
+        let src = make(&format!("{proof} {store}"));
+        assert_eq!(checked_target(&src, &rules, &[]).0, make(&proof));
+        assert_eq!(checked_target(&src, &[], &[]).0, src);
+    }
+    for conditionally in [
+        format!("(if (lt $index (int 0)) (then {store}) (else ))"),
+        format!("(loop $c1 (control 0) {store})"),
+        format!("(loop $c1 (to_control (int 0)) (loop $c2 (control 1) {store}))"),
+    ] {
+        let mut src = make(&format!("{conditionally} {store}"));
+        if src.contains("$c1") {
+            let extra = if src.contains("$c2") { " (local $c2 control)" } else { "" };
+            src = src.replace("(local $c0 control)", &format!("(local $c0 control) (local $c1 control){extra}"));
+        }
+        assert_eq!(checked_target(&src, &rules, &[]).0, src);
+    }
+    for source in [
+        "(program (local $b0 bigint) (local $c0 control) (set $c0 (to_control (get $b0))) (set $b0 $index) (set $c0 (to_control (get $b0))) (return $index))",
+        "(program (local $c0 control) (set $c0 (to_control $index)) (set $c0 (control 1)) (set $c0 (to_control $index)) (return (to_bigint (get $c0))))",
+        "(program (local $b0 bigint) (local $c0 control) (local $c1 control) (set $c0 (to_control (get $b0))) (loop $c1 (control 1) (set $b0 $index)) (set $c0 (to_control (get $b0))) (return $index))",
+    ] {
+        assert_eq!(checked_target(source, &rules, &[]).0, source);
+    }
+}
+
+#[test]
+fn bound_absolute_conversion_requires_both_bounds_on_each_refit() {
+    let expression = |x: &str| format!("(select (lt {x} (int 0)) (sub (int 0) {x}) {x})");
+    let make = |x: &str| format!("(program (return (to_bigint (to_control {}))))", expression(x));
+    let source = make("(param.get p0)");
+    let rules = ["bound-conversion"];
+    let reduced = format!("(program (return {}))", expression("(param.get p0)"));
+    for (value, safe) in [("-2147483648", false), ("-2147483647", true), ("0", true),
+                          ("2147483647", true), ("2147483648", false)] {
+        let out = checked_target(&source, &rules, &[value]);
+        assert_eq!(out.0, if safe { &reduced } else { &source }.as_str());
+        assert_eq!(out.2, [0]);
+    }
+    for unchanged in [make("$index"), make("(to_bigint (to_control $index))")] {
+        assert_eq!(checked_target(&unchanged, &rules, &[]).0, unchanged);
+    }
+    let add = "(program (return (to_bigint (to_control (add (param.get p0) (int 1))))))";
+    assert_eq!(checked_target(add, &rules, &["2147483647"]).0, add);
+    assert_ne!(checked_target(add, &rules, &["2147483646"]).0, add);
+}
+
+#[test]
+fn eager_equal_arms_keep_test_traps_and_first_evaluation() {
+    let bad = "(to_bigint (to_control $index))";
+    let original = format!("(select (eq {bad} (int 0)) $index $index)");
+    assert_eq!(result(&original, "same-arm"), format!("(program (return {original}))"));
+    let redundant = format!("(select (lt $index (int 0)) {bad} {bad})");
+    assert_eq!(result(&redundant, "same-arm"), format!("(program (return {bad}))"));
+    let repeated = format!("(sub {bad} {bad})");
+    assert_eq!(result(&repeated, "repeated-term"), format!("(program (return {repeated}))"));
+    assert_eq!(result("(sub $index (sub $index (int 1)))", "repeated-term"),
+               "(program (return (int 1)))");
+}
+
+#[test]
+fn invariant_stores_preserve_zero_trip_values_and_final_counter() {
+    let rules = ["invariant-store"];
+    let program = |before: &str, bound: &str, rhs: &str| format!(
+        "(program (local $b0 bigint) (local $c0 control){before} (loop $c0 {bound} (set $b0 {rhs})) (return (add (get $b0) (to_bigint (get $c0)))))");
+    let known = program(" (set $b0 (mul $index $index))", "(to_control $index)", "(mul $index $index)");
+    let short = checked_target(&known, &rules, &[]).0;
+    assert_eq!(short.matches("(set $b0").count(), 1);
+    assert!(short.contains("(loop $c0 (to_control $index) )"));
+    for rhs in ["$index", "(add (get $b0) $index)", "(to_bigint (get $c0))"] {
+        let src = program("", "(to_control $index)", rhs);
+        assert_eq!(checked_target(&src, &rules, &[]).0, src);
+    }
+    let unused = "(program (local $b0 bigint) (local $c0 control) (local $c1 control) (loop $c0 (control 1) ) (return (to_bigint (get $c0))))";
+    let out = checked_target(unused, &["unused-local"], &[]).0;
+    assert!(!out.contains("$c1") && out.contains("$b0"));
+}
+
+#[path = "support/rewrites.rs"]
+mod rewrites;
+
+#[test]
+fn seeded_typed_rewrites_respect_limits_slots_and_lazy_paths() {
+    use oeis_core::{comparison::compare, lowering::lower, runtime::Runtime, GUEST};
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let rules = ["dominated-store", "bound-conversion", "same-arm", "repeated-term",
+                 "unused-local", "invariant-store"];
+    let inputs = ["-2147483648", "-1", "0", "1", "2147483647", "2147483648"].map(String::from);
+    for seed in 1..=32 {
+        let source = rewrites::program(seed);
+        for value in ["-1", "2147483647", "2147483648"] {
+            let (target, _, _) = checked_target(&source, &rules, &[value]);
+            if source == target { continue; }
+            let package = |s: &str| {
+                let ground = s.replace("(param.get p0)", &format!("(int {value})"));
+                lower(&parse(&ground, false).unwrap()).unwrap()
+            };
+            let (mut a, mut b) = (package(&source), package(&target));
+            for (fuel, memory) in [(16_000_000, 64 << 20), (500, 64 << 20), (16_000_000, 4096)] {
+                for program in [&mut a, &mut b] {
+                    program.rules.fuel = fuel;
+                    program.rules.memory_bytes = memory;
+                }
+                let left = rt.run(&a, &inputs).unwrap();
+                let right = rt.run(&b, &inputs).unwrap();
+                for (i, (x, y)) in inputs.iter().zip(left.into_iter().zip(right)) {
+                    let result = compare(std::slice::from_ref(i), |_| (x.clone(), y.clone()));
+                    assert_ne!(result.disposition, "rejected",
+                        "seed={seed}, value={value}, index={i}, fuel={fuel}, memory={memory}, {source} -> {target}");
+                    if fuel == 16_000_000 && memory == 64 << 20 {
+                        assert_eq!(x, y);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reduced_control_witnesses_preserve_both_invalid_boundaries() {
+    use oeis_core::{lowering::lower, runtime::Runtime, GUEST};
+    let mut rt = Runtime::new(GUEST).unwrap();
+    for line in include_str!("simplifier-boundaries.jsonl").lines() {
+        let witness: serde_json::Value = serde_json::from_str(line).unwrap();
+        if witness["entry"] != "synthetic" { continue; }
+        let source = witness["original"].as_str().unwrap();
+        let index = witness["index"].as_str().unwrap().to_string();
+        let rule = witness["rule"].as_str().unwrap();
+        let (rewritten, _, _) = checked_target(source, &[rule], &[]);
+        for side in [source, &rewritten] {
+            let lowered = lower(&parse(side, false).unwrap()).unwrap();
+            let actual = rt.run(&lowered, std::slice::from_ref(&index)).unwrap();
+            assert_eq!(actual[0].outcome, witness["outcomes"][0], "{line}");
+        }
+    }
+}

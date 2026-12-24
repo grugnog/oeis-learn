@@ -1,0 +1,436 @@
+//! Full-source authorization precedes execution. Only byte ranges and one
+//! decoded chunk survive a scan. A seek never takes an offset from a caller.
+use super::{
+    file_stamp, hex_digest, number, row, Catalog, FileStamp, IBig, SourceError, Terms, SELECT,
+};
+use crate::identity;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::VecDeque,
+    fs::File,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+const PARSER: &str = "oeis-signed-pairs/v1";
+const CHUNK_PAIRS: usize = 512;
+const CHUNK_BYTES: u64 = 32 * 1024;
+type Diagnostic = (&'static str, String);
+type Pair = (String, String);
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceReceipt {
+    pub entry: String,
+    pub revision: String,
+    pub context: String,
+    pub source_id: String,
+    pub parser: String,
+    pub pair_digest: String,
+    pub count: usize,
+    pub verified_end: bool,
+    pub prompt_start: usize,
+    pub visible_count: usize,
+    pub chain: String,
+}
+
+impl SourceReceipt {
+    /// Pairs before the main entry offset are reserved as well.
+    pub fn held_out(&self, matched: usize) -> usize {
+        matched
+            - matched
+                .saturating_sub(self.prompt_start)
+                .min(self.visible_count)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChunkReceipt {
+    pub start: usize,
+    pub end: usize,
+    pub offset: u64,
+    pub bytes: u64,
+    pub sha256: String,
+    pub previous: String,
+    pub commitment: String,
+}
+
+pub(super) fn parse_pair(line: &str) -> Result<Option<(IBig, IBig)>, String> {
+    let mut fields = line.split('#').next().unwrap().split_whitespace();
+    let Some(i) = fields.next() else {
+        return Ok(None);
+    };
+    let i = number(i)?;
+    let v = number(fields.next().ok_or("unpaired b-file index")?)?;
+    if fields.next().is_some() {
+        return Err("invalid original b-file".into());
+    }
+    Ok(Some((i, v)))
+}
+
+fn sha256(hash: Sha256) -> String {
+    format!("sha256:{}", hex_digest(&hash.finalize()))
+}
+
+#[derive(Default)]
+pub(super) struct Recorder {
+    chunks: Vec<ChunkReceipt>,
+    pairs: Sha256,
+    content: Sha256,
+    offset: u64,
+    bytes: u64,
+    count: usize,
+    start: usize,
+    before: usize,
+    previous: String,
+}
+
+impl Recorder {
+    pub(super) fn observe(
+        &mut self,
+        line: &[u8],
+        pair: Option<&(IBig, IBig)>,
+        offset: &IBig,
+    ) -> Result<(), String> {
+        if let Some((i, v)) = pair {
+            // Split just before the next row. A trailing comment belongs
+            // to the last chunk, without creating an empty terminal range.
+            if self.count > self.start
+                && (self.count - self.start >= CHUNK_PAIRS
+                    || self.bytes.saturating_add(line.len() as u64) > CHUNK_BYTES)
+            {
+                self.close()?;
+            }
+            self.count = self.count.checked_add(1).ok_or("pair count overflow")?;
+            self.before += usize::from(i < offset);
+            self.pairs.update(format!("{i} {v}\n"));
+        }
+        self.bytes = self
+            .bytes
+            .checked_add(line.len() as u64)
+            .ok_or("chunk overflow")?;
+        self.content.update(line);
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        let content = sha256(std::mem::take(&mut self.content));
+        let record = identity::encode(
+            "original-chunk/v1",
+            &[
+                self.previous.as_bytes(),
+                &(self.start as u64).to_be_bytes(),
+                &(self.count as u64).to_be_bytes(),
+                &self.offset.to_be_bytes(),
+                &self.bytes.to_be_bytes(),
+                content.as_bytes(),
+            ],
+        )?;
+        let commitment = format!("sha256:{}", identity::digest(&record, None)?);
+        self.chunks.push(ChunkReceipt {
+            start: self.start,
+            end: self.count,
+            offset: self.offset,
+            bytes: self.bytes,
+            sha256: content,
+            previous: std::mem::replace(&mut self.previous, commitment.clone()),
+            commitment,
+        });
+        self.start = self.count;
+        self.offset = self
+            .offset
+            .checked_add(self.bytes)
+            .ok_or("source length overflow")?;
+        self.bytes = 0;
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Original {
+    root: PathBuf,
+    relative: String,
+    stamp: FileStamp,
+}
+
+impl Original {
+    fn verify(&self) -> Result<(), SourceError> {
+        let current = file_stamp(&self.root, &self.relative)
+            .ok_or_else(|| SourceError::retry("missing original b-file"))?;
+        if self.stamp != current {
+            return Err(SourceError::Integrity("changed original b-file".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Workers may reopen a Catalog between two short slices. Retain only
+/// immutable directories for unchanged originals. Never cache an unavailable
+/// source, a recovered main blob or a partially authenticated scan.
+struct Directory {
+    key: Vec<u8>,
+    original: Original,
+    receipt: SourceReceipt,
+    chunks: Arc<[ChunkReceipt]>,
+    bytes: usize,
+}
+
+static DIRECTORIES: Mutex<VecDeque<Directory>> = Mutex::new(VecDeque::new());
+
+impl Directory {
+    fn retain(self) {
+        const CACHE_BYTES: usize = 16 << 20;
+        if self.bytes > CACHE_BYTES {
+            return;
+        }
+        let mut cache = DIRECTORIES.lock().unwrap();
+        if cache
+            .iter()
+            .any(|hit| hit.original == self.original && hit.key == self.key)
+        {
+            return;
+        }
+        cache.push_front(self);
+        let mut total: usize = cache.iter().map(|item| item.bytes).sum();
+        while total > CACHE_BYTES || cache.len() > 256 {
+            total -= cache.pop_back().unwrap().bytes;
+        }
+    }
+}
+
+pub struct PublishedSource {
+    receipt: SourceReceipt,
+    chunks: Arc<[ChunkReceipt]>,
+    original: Option<Original>,
+    first: usize,
+    decoded: Terms,
+}
+
+impl Catalog {
+    pub fn published_source(
+        &self,
+        id: &str,
+        prompt: &Terms,
+    ) -> Result<PublishedSource, Diagnostic> {
+        self.authenticate(id, prompt)
+            .map_err(SourceError::diagnostic)
+    }
+
+    fn authenticate(&self, id: &str, prompt: &Terms) -> Result<PublishedSource, SourceError> {
+        let r = self
+            .db
+            .query_row(&format!("{SELECT} WHERE e.aid=?"), [id], row)
+            .map_err(SourceError::retry)?;
+        let processed = r
+            .processed
+            .as_deref()
+            .ok_or_else(|| SourceError::Unavailable("missing processed row".into()))?;
+        let p: serde_json::Value = serde_json::from_str(processed).map_err(|e| e.to_string())?;
+        let row_identity = identity::encode(
+            "original-source/v1",
+            &[
+                PARSER.as_bytes(),
+                self.revision.as_bytes(),
+                id.as_bytes(),
+                r.entry_oid.as_deref().unwrap_or_default().as_bytes(),
+                r.meta.as_bytes(),
+                r.main.as_bytes(),
+                r.error.as_deref().unwrap_or_default().as_bytes(),
+                processed.as_bytes(),
+            ],
+        )?;
+        let context = format!("sha256:{}", identity::digest(&row_identity, None)?);
+        let original = if let Some(relative) = p["raw_path"].as_str() {
+            let stamp = file_stamp(&self.root, relative)
+                .ok_or_else(|| SourceError::retry("missing original b-file"))?;
+            Some(Original {
+                root: self.root.clone(),
+                relative: relative.into(),
+                stamp,
+            })
+        } else {
+            None
+        };
+        let cacheable = r.error.is_none() && original.is_some();
+        let key = if cacheable {
+            let key = identity::encode(
+                "original-directory/v1",
+                &[
+                    &row_identity,
+                    &identity::prompt(id, PARSER, prompt)?,
+                    &[u8::from(self.has_objects)],
+                ],
+            )?;
+            let hit = DIRECTORIES
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|hit| Some(&hit.original) == original.as_ref() && hit.key == key)
+                .map(|hit| (hit.receipt.clone(), Arc::clone(&hit.chunks)));
+            if let Some((receipt, chunks)) = hit {
+                self.validate_object(id, &p)?;
+                return Ok(PublishedSource {
+                    receipt,
+                    chunks,
+                    original,
+                    first: 0,
+                    decoded: Vec::new(),
+                });
+            }
+            Some(key)
+        } else {
+            None
+        };
+        let mut recorder = Recorder {
+            previous: context.clone(),
+            ..Recorder::default()
+        };
+        let file = self.scan_source(r, super::ReadMode::Complete, Some(&mut recorder))?;
+        if prompt.is_empty()
+            || file.visible_count != prompt.len()
+            || !file.terms.starts_with(prompt)
+        {
+            return Err("changed visible split".into());
+        }
+        let decoded = if let Some(raw) = &original {
+            raw.verify()?;
+            recorder.close()?;
+            if recorder.offset != raw.stamp.length || file.source_limited {
+                return Err("unverified original end".into());
+            }
+            Vec::new()
+        } else {
+            if !file.source_limited {
+                return Err("unconfirmed b-file absence".into());
+            }
+            // A confirmed main-only record has no original file to seek.
+            // It can describe agreement, but never a verified end.
+            for (i, v) in &file.terms {
+                recorder.pairs.update(format!("{i} {v}\n"));
+            }
+            recorder.count = file.terms.len();
+            file.terms
+        };
+        let source = PublishedSource {
+            receipt: SourceReceipt {
+                entry: id.into(),
+                revision: self.revision.clone(),
+                context,
+                source_id: file.source_id,
+                parser: PARSER.into(),
+                pair_digest: sha256(recorder.pairs),
+                count: recorder.count,
+                verified_end: original.is_some(),
+                prompt_start: recorder.before,
+                visible_count: file.visible_count,
+                chain: recorder.previous,
+            },
+            chunks: recorder.chunks.into(),
+            original,
+            first: 0,
+            decoded,
+        };
+        if let (Some(key), Some(original)) = (key, &source.original) {
+            let bytes = std::mem::size_of::<Directory>()
+                + key.capacity()
+                + original.relative.capacity()
+                + original.root.capacity()
+                + source
+                    .chunks
+                    .iter()
+                    .map(|c| {
+                        std::mem::size_of::<ChunkReceipt>()
+                            + c.sha256.capacity()
+                            + c.previous.capacity()
+                            + c.commitment.capacity()
+                    })
+                    .sum::<usize>()
+                + source.receipt.revision.capacity()
+                + 512;
+            Directory {
+                key,
+                original: original.clone(),
+                receipt: source.receipt.clone(),
+                chunks: source.chunks.clone(),
+                bytes,
+            }
+            .retain();
+        }
+        Ok(source)
+    }
+}
+
+impl PublishedSource {
+    pub fn receipt(&self) -> &SourceReceipt {
+        &self.receipt
+    }
+
+    pub fn chunk_ranges(&self) -> &[ChunkReceipt] {
+        &self.chunks
+    }
+
+    pub fn verify_current(&self) -> Result<(), Diagnostic> {
+        if let Some(raw) = &self.original {
+            raw.verify().map_err(SourceError::diagnostic)?;
+        }
+        Ok(())
+    }
+
+    pub fn read_chunk(&self, expected: &ChunkReceipt) -> Result<Terms, Diagnostic> {
+        let slot = self.chunks.partition_point(|c| c.end <= expected.start);
+        if self.chunks.get(slot) != Some(expected) {
+            return Err(("source_conflict", "untrusted original range".into()));
+        }
+        self.load(expected).map_err(SourceError::diagnostic)
+    }
+
+    fn load(&self, chunk: &ChunkReceipt) -> Result<Terms, SourceError> {
+        let raw = self.original.as_ref().ok_or("no original file")?;
+        raw.verify()?;
+        let mut file = File::open(raw.root.join(&raw.relative)).map_err(SourceError::retry)?;
+        file.seek(SeekFrom::Start(chunk.offset))
+            .map_err(SourceError::retry)?;
+        let mut input = BufReader::new(file.take(chunk.bytes));
+        let mut line = String::new();
+        let mut hash = Sha256::new();
+        let mut pairs = Terms::with_capacity(chunk.end - chunk.start);
+        loop {
+            line.clear();
+            if input.read_line(&mut line).map_err(SourceError::retry)? == 0 {
+                break;
+            }
+            hash.update(line.as_bytes());
+            if let Some((i, v)) = parse_pair(&line)? {
+                pairs.push((i.to_string(), v.to_string()));
+            }
+        }
+        raw.verify()?;
+        if pairs.len() != chunk.end - chunk.start || sha256(hash) != chunk.sha256 {
+            return Err(SourceError::Integrity("changed original range".into()));
+        }
+        Ok(pairs)
+    }
+
+    pub fn pair(&mut self, ordinal: usize) -> Result<Pair, Diagnostic> {
+        self.verify_current()?;
+        self.pinned_pair(ordinal)
+    }
+
+    /// The verifier checks the file stamp at each handoff and terminal
+    /// observation. Reuse the verified decoded range within the slice.
+    pub(crate) fn pinned_pair(&mut self, ordinal: usize) -> Result<Pair, Diagnostic> {
+        if ordinal >= self.receipt.count {
+            return Err(("source_conflict", "ordinal outside original".into()));
+        }
+        if ordinal < self.first || ordinal - self.first >= self.decoded.len() {
+            let slot = self.chunks.partition_point(|c| c.end <= ordinal);
+            let chunk = &self.chunks[slot];
+            self.decoded = self.load(chunk).map_err(SourceError::diagnostic)?;
+            self.first = chunk.start;
+        }
+        Ok(self.decoded[ordinal - self.first].clone())
+    }
+}

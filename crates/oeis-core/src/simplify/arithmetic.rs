@@ -98,6 +98,15 @@ pub(super) fn expression(p: &Pass, op: &str, a: &[Expr]) -> Option<(&'static str
             }
         }
     }
+    if op == "sub" && p.enabled("repeated-term") && p.total(l) {
+        // x - (x - y). Keep y in its original evaluation order. Expressions
+        // are pure and this tree contains no intervening statement boundary.
+        if let Expr::Call(inner, args, Type::Big) = r {
+            if inner == "sub" && &args[0] == l {
+                return Some(("repeated-term", args[1].clone()));
+            }
+        }
+    }
     if op == "sub" && p.enabled("cancel") && p.total(r) {
         if l == r {
             return Some(("cancel", Expr::Int("0".into())));

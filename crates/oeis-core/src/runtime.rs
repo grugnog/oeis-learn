@@ -1,4 +1,5 @@
 //! Final WASM execution. Compiled code is reusable, an arena belongs to one input.
+mod budget;
 use crate::{
     identity,
     lowering::{validate_candidate, Lowered},
@@ -253,6 +254,8 @@ pub struct ExecutionOwner {
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct OwnerStats {
     pub calls: u64,
+    pub retries: u64,
+    pub fuel_used: u64,
     pub hits: u64,
     pub restored: u64,
     pub interrupted: u64,
@@ -262,6 +265,7 @@ pub struct OwnerStats {
 #[derive(Default)]
 struct Ledger {
     stats: OwnerStats,
+    retries: HashMap<String, Vec<(u64, Execution)>>,
     results: HashMap<String, Execution>,
     // Only interruptions can precede a completed same-budget execution.
     // Store their count, avoiding a growing list of identical errors.
@@ -326,7 +330,10 @@ impl ExecutionOwner {
             ));
         }
         ledger.stats.calls += 1;
-        let result = self.prepared.execute(index);
+        let (result, fuel) = self
+            .prepared
+            .execute_budget(index, self.prepared.rules.fuel);
+        ledger.stats.fuel_used = ledger.stats.fuel_used.saturating_add(fuel);
         if reusable(&result) {
             ledger.results.insert(index.into(), result.clone());
         } else {
@@ -369,6 +376,7 @@ impl ExecutionOwner {
     pub fn release(&self, index: &str) {
         let mut ledger = self.ledger.lock().unwrap();
         ledger.results.remove(index);
+        ledger.retries.remove(index);
         ledger.interruptions.remove(index);
     }
 }
@@ -604,11 +612,15 @@ impl Prepared {
     }
 
     pub fn execute(&self, index: &str) -> Execution {
+        self.execute_budget(index, self.rules.fuel).0
+    }
+
+    fn execute_budget(&self, index: &str, fuel: u64) -> (Execution, u64) {
         let Some(profile) = &self.profile else {
-            return self.run_input(index);
+            return self.run_input(index, fuel);
         };
         let start = Instant::now();
-        let answer = self.run_input(index);
+        let answer = self.run_input(index, fuel);
         profile
             .execute_ns
             .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
@@ -616,7 +628,7 @@ impl Prepared {
         answer
     }
 
-    fn run_input(&self, index: &str) -> Execution {
+    fn run_input(&self, index: &str, fuel: u64) -> (Execution, u64) {
         let mut s = Store::new(
             &self.engine,
             Limits {
@@ -626,7 +638,7 @@ impl Prepared {
         );
         s.limiter(|l| l);
         let term = (|| {
-            s.set_fuel(self.rules.fuel).map_err(trap)?;
+            s.set_fuel(fuel).map_err(trap)?;
             let guest = self.instantiate(&mut s, &self.guest, &[])?;
             let init = guest
                 .get_typed_func::<(), i32>(&mut s, "host_init")
@@ -673,11 +685,14 @@ impl Prepared {
                 Err(e) => (None, e),
             }
         };
-        Execution {
-            index: index.to_owned(),
-            value,
-            outcome,
-        }
+        (
+            Execution {
+                index: index.to_owned(),
+                value,
+                outcome,
+            },
+            fuel.saturating_sub(s.get_fuel().unwrap_or(0)),
+        )
     }
 }
 

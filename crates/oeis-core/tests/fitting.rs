@@ -184,3 +184,58 @@ fn affine_and_quadratic_fits_match_exhaustive_integer_search() {
         }
     }
 }
+
+#[test]
+fn alternative_fits_recheck_each_ground_program_and_retry_without_a_partial_binding() {
+    use oeis_core::{fit::{fit_with_limit, CHECK_WORK_LIMIT}, lowering::lower, runtime::Runtime, GUEST};
+
+    let p = parse("(program (return (mul (param.get p0) (param.get p0))))", true).unwrap();
+    let rows = vec![("0".to_string(), "81".to_string()), ("1".into(), "81".into())];
+    let mut runtime = Runtime::new(GUEST).unwrap();
+    let mut checked = Vec::new();
+    for argument in [-9, 9, 8] {
+        let program = format!("(program (return (mul (int {argument}) (int {argument}))))");
+        let ground = lower(&parse(&program, false).unwrap()).unwrap();
+        let indices: Vec<_> = rows.iter().map(|(x, _)| x.clone()).collect();
+        let outputs = runtime.run(&ground, &indices).unwrap();
+        if outputs.iter().zip(&rows).all(|(actual, (_, y))| actual.value.as_ref() == Some(y)) {
+            checked.push(argument.to_string());
+        }
+    }
+    assert_eq!(checked, ["-9", "9"]);
+    let (deferred, _) = fit_with_limit(&p, &rows, true, 1);
+    assert_eq!(deferred.outcome, "resource_exhausted");
+    assert!(deferred.ground.is_none());
+    let (recovered, _) = fit_with_limit(&p, &rows, true, CHECK_WORK_LIMIT);
+    assert!(checked.contains(&recovered.assignment[0]));
+    let unsupported = "(program (return (select (lt (param.get p0) $index) (int 1) (int 0))))";
+    assert_eq!(solve(unsupported, &[(1, 1)]).outcome, "unsupported");
+    assert_eq!(solve(&p.source, &[(0, 17)]).outcome, "inconsistent");
+}
+
+#[test]
+fn trial_simple_fit_checks_all_rows_and_falls_back_on_overflow() {
+    use oeis_core::fit::{trial, CHECK_WORK_LIMIT};
+    let p = parse("(program (return (add (mul (param.get p0) $index) (param.get p1))))", true).unwrap();
+    for placement in ["control", "simple-first", "simple-second"] {
+        let mut rows = vec![("1".into(), "6".into()), ("2".into(), "9".into())];
+        let result = trial(&p, &rows, placement, CHECK_WORK_LIMIT).unwrap();
+        assert_eq!(result.fit.assignment, ["3", "3"]);
+        assert_eq!(result.solver, if placement == "simple-first" { "simple" } else { "fast" });
+        rows.push(("3".into(), "13".into()));
+        assert_eq!(trial(&p, &rows, placement, CHECK_WORK_LIMIT).unwrap().fit.outcome, "inconsistent");
+        let huge = "1".to_owned() + &"0".repeat(55);
+        let large = vec![("0".into(), huge.clone()), ("1".into(), huge.clone())];
+        let result = trial(&p, &large, placement, CHECK_WORK_LIMIT).unwrap();
+        assert_ne!(result.solver, "simple");
+        assert_eq!(result.fit.assignment, ["0", &huge]);
+    }
+    let square = parse("(program (return (mul (param.get p0) (param.get p0))))", true).unwrap();
+    let rows = vec![("1".into(), "81".into()), ("2".into(), "81".into())];
+    let answer = trial(&square, &rows, "simple-second", 1).unwrap();
+    assert_eq!(answer.solver, "simple");
+    assert_eq!(answer.fit.assignment, ["9"]);
+    let deferred = trial(&square, &rows, "control", 1).unwrap();
+    assert_eq!(deferred.fit.outcome, "resource_exhausted");
+    assert!(deferred.fit.ground.is_none());
+}

@@ -198,12 +198,44 @@ impl Evaluation {
         self.owner.identity().to_vec()
     }
 
+    fn snapshot(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyBytes>> {
+        let bytes = py.detach(|| {
+            let ledger = self.owner.snapshot().map_err(error)?;
+            let recipients = serde_json::to_vec(&self.survivors).map_err(error)?;
+            crate::identity::encode("evaluation-slice/v1", &[&self.key, &recipients, &ledger])
+                .map_err(error)
+        })?;
+        Ok(pyo3::types::PyBytes::new(py, &bytes).unbind())
+    }
+
+    fn restore(&mut self, data: &[u8]) -> PyResult<()> {
+        let fields = crate::identity::decode("evaluation-slice/v1", data).map_err(error)?;
+        if fields.len() != 3 || fields[0] != self.key {
+            return Err(error("incompatible evaluation slice"));
+        }
+        let survivors: Vec<String> = serde_json::from_slice(fields[1]).map_err(error)?;
+        if survivors.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(error("invalid visible membership"));
+        }
+        self.owner.import(fields[2]).map_err(error)?;
+        self.survivors = survivors;
+        Ok(())
+    }
+
+    fn stats(&self) -> PyResult<String> {
+        serde_json::to_string(&self.owner.stats()).map_err(error)
+    }
+
+    #[pyo3(signature=(root,revision,entries,*,checkpoint=None,escalating=false,release_completed=false))]
     fn check(
         &self,
         py: Python<'_>,
         root: &str,
         revision: &str,
         entries: Vec<String>,
+        checkpoint: Option<&str>,
+        escalating: bool,
+        release_completed: bool,
     ) -> PyResult<Verification> {
         py.detach(|| {
             let mut requests = BTreeMap::new();
@@ -222,11 +254,22 @@ impl Evaluation {
             if catalog.revision != revision {
                 return Err(error("changed catalog revision"));
             }
-            Ok(Verification(score::checks::Checks::new(
-                self.owner.clone(),
-                &catalog,
-                requests,
-            )))
+            let mut checks = match checkpoint {
+                None => score::checks::Checks::new(self.owner.clone(), &catalog, requests),
+                Some(saved) => {
+                    score::checks::Checks::restore(self.owner.clone(), &catalog, requests, saved)
+                        .map_err(error)?
+                }
+            };
+            if checkpoint.is_some()
+                && (checks.release_completed != release_completed
+                    || checks.escalating != escalating && !(escalating && checks.is_suspended()))
+            {
+                return Err(error("incompatible verifier settings"));
+            }
+            checks.escalating = escalating;
+            checks.release_completed = release_completed;
+            Ok(Verification(checks))
         })
     }
 
@@ -325,6 +368,14 @@ pub(crate) struct Verification(score::checks::Checks);
 
 #[pymethods]
 impl Verification {
+    fn checkpoint(&self) -> PyResult<String> {
+        self.0.checkpoint().map_err(error)
+    }
+
+    fn probe(&mut self, entry: &str, ordinal: usize) -> PyResult<()> {
+        self.0.probe(entry, ordinal).map_err(error)
+    }
+
     fn advance(&mut self, py: Python<'_>, budget: usize) -> PyResult<String> {
         if budget == 0 {
             return Err(error("zero verification slice"));

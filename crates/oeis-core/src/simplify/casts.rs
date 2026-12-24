@@ -22,6 +22,15 @@ pub(super) fn expression(p: &Pass, op: &str, a: &[Expr]) -> Option<(&'static str
             }
         }
     }
+    if p.enabled("bound-conversion") && op == "to_bigint" {
+        if let Expr::Call(inner, args, _) = &a[0] {
+            if inner == "to_control"
+                && proven_range(p, &args[0]).is_some_and(|(lo, hi)| lo >= 0 && hi <= MAX)
+            {
+                return Some(("bound-conversion", args[0].clone()));
+            }
+        }
+    }
     if p.enabled("range-proof") && op == "to_bigint" {
         if let Expr::Call(inner, args, _) = &a[0] {
             if inner == "to_control"
@@ -103,4 +112,64 @@ pub(super) fn neutral_loads(before: &str, after: &str, slots: &[usize]) -> bool 
             after.matches(&format!("(param.get p{new})")).count()
                 <= before.matches(&format!("(param.get p{old})")).count()
         })
+}
+
+/// Unlike the v5 conditional interval, every intermediate conversion must
+/// already be safe, including both eager arms. In particular a nonnegative
+/// result alone cannot certify abs(index) at either signed control boundary.
+fn proven_range(pass: &Pass, e: &Expr) -> Option<(i64, i64)> {
+    if let Some(s) = pass.integer(e) {
+        let v = s.parse::<i64>().ok()?;
+        return (-MAX..=MAX).contains(&v).then_some((v, v));
+    }
+    let Expr::Call(op, a, _) = e else {
+        return interval(e);
+    };
+    let bounds = |e: &Expr| proven_range(pass, e);
+    let (lo, hi) = match op.as_str() {
+        "to_control" | "to_bigint" => {
+            let (l, h) = bounds(&a[0])?;
+            if l < 0 {
+                return None;
+            }
+            (l, h)
+        }
+        "increment" => {
+            let (l, h) = bounds(&a[0])?;
+            (l + 1, h + 1)
+        }
+        "select" => {
+            let (l, h) = bounds(&a[1])?;
+            let (x, y) = bounds(&a[2])?;
+            if let (Expr::Call(test, cmp, _), Expr::Call(neg, args, _)) = (&a[0], &a[1]) {
+                if matches!(test.as_str(), "lt" | "le")
+                    && neg == "sub"
+                    && cmp[0] == a[2]
+                    && args[1] == a[2]
+                    && pass.integer(&cmp[1]) == Some("0")
+                    && pass.integer(&args[0]) == Some("0")
+                {
+                    return Some((0, h.max(y)));
+                }
+            }
+            if !pass.total(&a[0]) {
+                return None;
+            }
+            (l.min(x), h.max(y))
+        }
+        "add" | "sub" | "mul" => {
+            let (l, h) = bounds(&a[0])?;
+            let (x, y) = bounds(&a[1])?;
+            match op.as_str() {
+                "add" => (l + x, h + y),
+                "sub" => (l - y, h - x),
+                _ => {
+                    let products = [l * x, l * y, h * x, h * y];
+                    (*products.iter().min()?, *products.iter().max()?)
+                }
+            }
+        }
+        _ => return None,
+    };
+    (lo >= -MAX && hi <= MAX).then_some((lo, hi))
 }

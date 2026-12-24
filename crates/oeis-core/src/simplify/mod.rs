@@ -14,6 +14,27 @@ use std::collections::BTreeSet;
 pub const VERSION: &str = "typed-rewrite/v4";
 // The v4 path (including the original five trials) remains replayable unchanged.
 pub const STRUCTURAL_VERSION: &str = "typed-rewrite/v5";
+
+/// Kept separate from RULES. A study may request these by name but ordinary
+/// selection and historical v4/v5 replay cannot activate them.
+pub const TRIAL_VERSION: &str = "typed-rewrite/v6-trial";
+pub const TRIAL_RULES: &[&str] = &[
+    "dominated-store", // A prior evaluation covers all reaching paths, no operand is stale.
+    "invariant-store", // Repeated unchanged value, including zero-trip and loop-carried reads.
+    "bound-conversion", // Both control bounds and totality, rederived at every refit.
+    "same-arm",        // Evaluate the retained arm once, discard only a total condition.
+    "repeated-term",   // Cancel the same total read version in a nested difference.
+    "unused-local",    // Unreferenced native controls/booleans, never bigint initialization.
+    "disjoint-literals", // Neutral fallback is unreachable when control-literal is enabled.
+];
+
+fn known_rule(name: &str) -> bool {
+    RULES.contains(&name) || TRIAL_RULES.contains(&name)
+}
+
+fn trial(names: &[String]) -> bool {
+    names.iter().any(|s| TRIAL_RULES.contains(&s.as_str()))
+}
 // VERSION covers switch order and semantics. Keep the audit beside the switches
 // so adding a family also requires describing its guard. Integer and range facts
 // derived from parameters expire on refit. Totality excludes language errors only:
@@ -240,7 +261,7 @@ pub fn normalize(
     let Some(names) = selected.filter(|_| structural(selected)) else {
         return stable(source, selected, binding);
     };
-    if let Some(name) = names.iter().find(|s| !RULES.contains(&s.as_str())) {
+    if let Some(name) = names.iter().find(|s| !known_rule(s)) {
         return Err(format!("unknown rewrite rule {name}"));
     }
     let defaults: Vec<_> = names
@@ -250,7 +271,9 @@ pub fn normalize(
         .collect();
     // Establish the best target without the speculative literal first. A
     // rejected load must not veto independent improvements in other families.
-    let mut best = if names.iter().any(|n| n == "literal-neutral") {
+    let disjoint = names.iter().any(|n| n == "disjoint-literals")
+        && names.iter().any(|n| n == "control-literal");
+    let mut best = if !disjoint && names.iter().any(|n| n == "literal-neutral") {
         let mut prior: Vec<_> = names
             .iter()
             .filter(|n| *n != "literal-neutral")
@@ -263,9 +286,14 @@ pub fn normalize(
     } else {
         stable(source, Some(&defaults), binding)?
     };
-    best.version = STRUCTURAL_VERSION;
+    best.version = if trial(names) {
+        TRIAL_VERSION
+    } else {
+        STRUCTURAL_VERSION
+    };
     best.rules = RULES
         .iter()
+        .chain(TRIAL_RULES)
         .filter(|r| names.iter().any(|n| n == **r))
         .map(|r| r.to_string())
         .collect();
@@ -309,7 +337,7 @@ pub fn normalize(
 }
 
 fn structural(names: Option<&[String]>) -> bool {
-    names.is_some_and(|r| r.iter().any(|s| STRUCTURAL_RULES.contains(&s.as_str())))
+    names.is_some_and(|r| trial(r) || r.iter().any(|s| STRUCTURAL_RULES.contains(&s.as_str())))
 }
 
 fn stable(
@@ -350,12 +378,13 @@ fn normalize_once(
         crate::score::grounded(&p.source, values)?;
     }
     if let Some(names) = selected {
-        if let Some(name) = names.iter().find(|s| !RULES.contains(&s.as_str())) {
+        if let Some(name) = names.iter().find(|s| !known_rule(s)) {
             return Err(format!("unknown rewrite rule {name}"));
         }
     }
     let rules = RULES
         .iter()
+        .chain(TRIAL_RULES)
         .filter(|n| {
             selected.map_or_else(
                 || DEFAULT_RULES.contains(n),
@@ -391,6 +420,9 @@ fn normalize_once(
         let mut live = BTreeSet::new();
         locals::reads(&p.result, &mut live);
         locals::prune(&mut p.body, &mut live, &mut pass);
+        if pass.enabled("dominated-store") || pass.enabled("invariant-store") {
+            locals::dominated(&mut p, &mut pass);
+        }
         if pass.enabled("typed-default") {
             locals::substitute_defaults(&mut p, &mut pass);
         }
@@ -418,6 +450,9 @@ fn normalize_once(
         if before != p.locals.len() {
             pass.record("compact");
         }
+    }
+    if pass.enabled("unused-local") {
+        locals::unused_native(&mut p, &mut pass);
     }
     let mut slot_map = Vec::new();
     body_slots(&mut p.body, &mut slot_map);

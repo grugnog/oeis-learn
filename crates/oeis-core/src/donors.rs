@@ -105,3 +105,262 @@ mod tests {
         }
     }
 }
+
+/// These typed views are namespaced features, never input to lowering or execution.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
+pub struct Feature {
+    pub field: &'static str,
+    pub view: &'static str,
+    pub value: String,
+}
+
+pub type Features = BTreeMap<Feature, Vec<String>>;
+
+use crate::language::{Expr, Program, Statement, Type, parse};
+use std::collections::BTreeSet;
+
+struct Extract<'a> {
+    program: &'a Program,
+    view: &'static str,
+    names: BTreeMap<String, String>,
+    holes: BTreeMap<(char, String), usize>,
+    features: &'a mut Features,
+}
+
+fn reads(expr: &Expr, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Get(name) => {
+            out.insert(name.clone());
+        }
+        Expr::Call(_, args, _) => args.iter().for_each(|e| reads(e, out)),
+        _ => (),
+    }
+}
+
+fn writes(body: &[Statement], out: &mut BTreeSet<String>) {
+    for statement in body {
+        match statement {
+            Statement::Set(name, _) => {
+                out.insert(name.clone());
+            }
+            Statement::Loop(counter, _, nested) => {
+                out.insert(counter.clone());
+                writes(nested, out);
+            }
+            Statement::If(_, left, right) => {
+                writes(left, out);
+                writes(right, out);
+            }
+        }
+    }
+}
+
+impl Extract<'_> {
+    fn record(&mut self, path: &str, field: &'static str, value: String) {
+        self.features
+            .entry(Feature {
+                field,
+                view: self.view,
+                value,
+            })
+            .or_default()
+            .push(path.into());
+    }
+
+    // The checker has already resolved references and prohibited shadowing.
+    // Number definitions and uses in traversal order within each type, so
+    // permuting declarations of two registers leaves the features unchanged.
+    fn name(&mut self, name: &str) -> String {
+        if let Some(role) = self.names.get(name) {
+            return role.clone();
+        }
+        let prefix = match self.program.locals[name] {
+            Type::Big => "big",
+            Type::Control => "ctrl",
+            Type::Bool => "bool",
+        };
+        let n = self
+            .names
+            .values()
+            .filter(|s| s.starts_with(prefix))
+            .count();
+        let role = format!("{prefix}{n}");
+        self.names.insert(name.into(), role.clone());
+        role
+    }
+
+    fn literal(&mut self, kind: char, value: String) -> String {
+        if self.view == "literal" {
+            return format!("{kind}:{value}");
+        }
+        let n = self.holes.keys().filter(|(k, _)| *k == kind).count();
+        let id = self.holes.entry((kind, value)).or_insert(n);
+        format!("?{kind}{id}")
+    }
+
+    fn expression(&mut self, expr: &Expr, path: &str) -> String {
+        let value = match expr {
+            Expr::Index => "index".into(),
+            Expr::Get(name) => self.name(name),
+            Expr::Int(n) => self.literal('b', n.clone()),
+            Expr::Control(n) => self.literal('c', n.to_string()),
+            Expr::Param(n) => self.literal('p', n.to_string()),
+            Expr::Bool(b) => b.to_string(),
+            Expr::Call(op, args, ty) => {
+                let children = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| self.expression(e, &format!("{path}/{i}")))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("({ty:?}.{op} {children})")
+            }
+        };
+        self.record(path, "subtree", value.clone());
+        value
+    }
+
+    fn body(&mut self, body: &[Statement], path: &str, depth: usize) -> String {
+        let mut output = Vec::new();
+        for (i, statement) in body.iter().enumerate() {
+            let p = format!("{path}/{i}");
+            output.push(match statement {
+                Statement::Set(name, expr) => {
+                    let role = self.name(name);
+                    let rhs = self.expression(expr, &format!("{p}/rhs"));
+                    let update = format!("{role} <- {rhs}");
+                    self.record(
+                        &p,
+                        if depth == 0 {
+                            "initialization"
+                        } else {
+                            "update"
+                        },
+                        update.clone(),
+                    );
+                    format!("({update})")
+                }
+                Statement::If(test, yes, no) => {
+                    let condition = self.expression(test, &format!("{p}/condition"));
+                    self.record(&p, "control", format!("if@{depth} {condition}"));
+                    let a = self.body(yes, &format!("{p}/then"), depth);
+                    let b = self.body(no, &format!("{p}/else"), depth);
+                    format!("(if {condition} (then {a}) (else {b}))")
+                }
+                Statement::Loop(counter, bound, nested) => {
+                    let role = self.name(counter);
+                    let count = self.expression(bound, &format!("{p}/bound"));
+                    self.record(&p, "bound", count.clone());
+                    self.record(&p, "control", format!("loop@{depth} {role}"));
+                    let children = self.body(nested, &format!("{p}/body"), depth + 1);
+                    self.record(&p, "body", children.clone());
+                    // Compute potential loop-carried reads separately from
+                    // reads definitely reached by a definition this iteration.
+                    let mut written = BTreeSet::new();
+                    writes(nested, &mut written);
+                    let mut defined = BTreeSet::from([counter.clone()]);
+                    self.dependencies(
+                        nested,
+                        &format!("{p}/body"),
+                        depth + 1,
+                        &written,
+                        &mut defined,
+                    );
+                    format!("(loop {role} {count} {children})")
+                }
+            });
+        }
+        output.join(" ")
+    }
+
+    fn dependencies(
+        &mut self,
+        body: &[Statement],
+        path: &str,
+        depth: usize,
+        written: &BTreeSet<String>,
+        defined: &mut BTreeSet<String>,
+    ) {
+        for (i, s) in body.iter().enumerate() {
+            let p = format!("{path}/{i}");
+            let (destination, expr) = match s {
+                Statement::Set(name, expr) => (self.name(name), expr),
+                Statement::Loop(name, bound, _) => (format!("bound({})", self.name(name)), bound),
+                Statement::If(test, _, _) => ("condition".into(), test),
+            };
+            let mut sources = BTreeSet::new();
+            reads(expr, &mut sources);
+            for source in sources {
+                let edge = if defined.contains(&source) {
+                    "local"
+                } else if written.contains(&source) {
+                    "carried"
+                } else {
+                    "external"
+                };
+                let role = self.name(&source);
+                self.record(
+                    &p,
+                    "dependency",
+                    format!("{edge}@{depth} {role} -> {destination}"),
+                );
+            }
+            match s {
+                Statement::Set(name, _) => {
+                    defined.insert(name.clone());
+                }
+                Statement::If(_, a, b) => {
+                    let mut other = defined.clone();
+                    self.dependencies(a, &format!("{p}/then"), depth, written, defined);
+                    self.dependencies(b, &format!("{p}/else"), depth, written, &mut other);
+                    defined.retain(|role| other.contains(role));
+                }
+                Statement::Loop(counter, _, nested) => {
+                    // A nested loop may execute zero times.
+                    let mut inner = defined.clone();
+                    inner.insert(counter.clone());
+                    self.dependencies(nested, &format!("{p}/body"), depth, written, &mut inner);
+                }
+            }
+        }
+    }
+}
+
+pub fn features(source: &str) -> Result<Features, String> {
+    let program = parse(source, true)?;
+    let mut features = Features::new();
+    for view in ["literal", "abstract"] {
+        let mut visitor = Extract {
+            program: &program,
+            view,
+            names: BTreeMap::new(),
+            holes: BTreeMap::new(),
+            features: &mut features,
+        };
+        let ordered = visitor.body(&program.body, "body", 0);
+        let result = visitor.expression(&program.result, "return");
+        visitor.record("return", "return", result.clone());
+        visitor.record("program", "program", format!("{ordered} (return {result})"));
+    }
+    Ok(features)
+}
+
+/// Shape and exact visible agreement for the independent live proposal pool.
+pub fn neighbors(
+    target: Terms,
+    candidates: Vec<(String, Terms)>,
+    n: usize,
+) -> Result<Vec<String>, String> {
+    let prompt = Profile::new(target)?;
+    let mut ranked = Vec::with_capacity(candidates.len());
+    for (id, terms) in candidates {
+        let candidate = Profile::new(terms)?;
+        let score = (
+            candidate.bucket == prompt.bucket,
+            candidate.similarity(&prompt),
+        );
+        ranked.push((std::cmp::Reverse(score), id));
+    }
+    ranked.sort_unstable();
+    Ok(ranked.into_iter().take(n).map(|(_, id)| id).collect())
+}

@@ -1,5 +1,19 @@
 use std::collections::{HashMap, VecDeque};
 
+mod obligation;
+pub use obligation::{Obligation, Spans};
+
+const QUEUES: [&str; 5] = ["fresh", "group", "check", "rare", "maintenance"];
+
+/// Reserve one turn per class and one for the oldest waiting head. The
+/// publisher falls back to that head whenever a reserved class is empty.
+/// Save the turn with the claim so restart cannot bias service to fresh work.
+pub fn reserved_queue(turn: u64) -> Option<&'static str> {
+    QUEUES
+        .get((turn % (QUEUES.len() as u64 + 1)) as usize)
+        .copied()
+}
+
 pub type Batch = (usize, String, Vec<u64>);
 
 fn stage_index(stage: &str) -> usize {

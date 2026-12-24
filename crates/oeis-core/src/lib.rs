@@ -7,6 +7,7 @@ pub mod fit;
 pub mod grammar;
 pub mod identity;
 pub mod language;
+pub mod related;
 pub mod lowering;
 pub mod runtime;
 pub mod score;

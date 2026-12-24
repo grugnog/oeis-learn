@@ -412,3 +412,122 @@ pub(super) fn sink_once(program: &mut Program, pass: &mut Pass) {
         }
     }
 }
+
+/// Facts hold only after normal completion. Failed paths cannot reach the later
+/// expression. A write invalidates both the old target and all dependent reads.
+#[derive(Clone, Default)]
+struct Available {
+    computed: Vec<Expr>,
+    values: Facts,
+}
+
+impl Available {
+    fn observe(&mut self, expr: &Expr) {
+        if !self.computed.contains(expr) {
+            self.computed.push(expr.clone());
+        }
+    }
+
+    fn write(&mut self, name: &str) {
+        self.computed.retain(|expr| uses(expr, name) == 0);
+        self.values
+            .retain(|n, expr| n != name && uses(expr, name) == 0);
+    }
+
+    fn intersect(&mut self, other: &Self) {
+        self.computed.retain(|expr| other.computed.contains(expr));
+        self.values.retain(|n, e| other.values.get(n) == Some(e));
+    }
+}
+
+/// The backward pass over-approximates branch and loop demands. The forward
+/// pass intersects facts at joins and forgets all possible loop writes before
+/// entry, including the reset counter. No body evaluation proves an exit fact.
+fn remove_repeated(
+    body: &mut Vec<Statement>,
+    live: &Names,
+    facts: &mut Available,
+    pass: &mut Pass,
+) {
+    let mut live = live.clone();
+    let mut exits = Vec::with_capacity(body.len());
+    for stmt in body.iter().rev() {
+        exits.push(live.clone());
+        match stmt {
+            Statement::Set(n, e) => {
+                live.remove(n);
+                reads(e, &mut live);
+            }
+            Statement::If(..) | Statement::Loop(..) => {
+                loop_reads(std::slice::from_ref(stmt), &mut live);
+            }
+        }
+    }
+    body.retain_mut(|stmt| {
+        let mut after = exits.pop().unwrap();
+        match stmt {
+            Statement::Set(n, e) => {
+                if pass.enabled("dominated-store")
+                    && !after.contains(n)
+                    && facts.computed.contains(e)
+                {
+                    pass.record("dominated-store");
+                    return false;
+                }
+                if pass.enabled("invariant-store") && facts.values.get(n) == Some(e) {
+                    pass.record("invariant-store");
+                    return false;
+                }
+                facts.observe(e);
+                facts.write(n);
+                if uses(e, n) == 0 {
+                    facts.values.insert(n.clone(), e.clone());
+                }
+            }
+            Statement::If(test, yes, no) => {
+                facts.observe(test);
+                let mut other = facts.clone();
+                remove_repeated(yes, &after, facts, pass);
+                remove_repeated(no, &after, &mut other, pass);
+                facts.intersect(&other);
+            }
+            Statement::Loop(counter, bound, inner) => {
+                facts.observe(bound);
+                facts.write(counter);
+                if pass.enabled("invariant-store") {
+                    if let [Statement::Set(n, e)] = inner.as_slice() {
+                        if facts.values.get(n) == Some(e) {
+                            inner.clear();
+                            pass.record("invariant-store");
+                        }
+                    }
+                }
+                visit_writes(inner, &mut |n| facts.write(n));
+                loop_reads(inner, &mut after);
+                remove_repeated(inner, &after, &mut facts.clone(), pass);
+            }
+        }
+        true
+    });
+}
+
+pub(super) fn dominated(program: &mut Program, pass: &mut Pass) {
+    let mut live = Names::new();
+    reads(&program.result, &mut live);
+    remove_repeated(&mut program.body, &live, &mut Available::default(), pass);
+}
+
+/// Bigint locals execute from_i64 at entry even when no explicit use survives.
+/// Do not drop that allocation. Native controls and booleans start at zero.
+pub(super) fn unused_native(program: &mut Program, pass: &mut Pass) {
+    let mut used = Names::new();
+    mentions(&program.body, &mut used);
+    reads(&program.result, &mut used);
+    program.locals.retain(|n, ty| {
+        if *ty == Type::Big || used.contains(n) {
+            return true;
+        }
+        pass.record("unused-local");
+        false
+    });
+}

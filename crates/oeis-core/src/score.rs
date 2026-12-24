@@ -38,6 +38,21 @@ pub struct Qualification {
     pub detail: Option<String>,
 }
 
+/// Reporting bands for authenticated, current-policy evidence. These
+/// thresholds never end a check or establish eligibility.
+#[cfg_attr(feature = "pyo3", pyo3::pyfunction)]
+pub fn current_band(matched: usize) -> Option<&'static str> {
+    match matched {
+        0..=19 => None,
+        20..=99 => Some("20-99"),
+        100..=999 => Some("100-999"),
+        1_000..=9_999 => Some("1000-9999"),
+        10_000..=99_999 => Some("10000-99999"),
+        _ => Some("100000+"),
+    }
+}
+
+/// Capped indexed-prefix evidence retains its original band schema.
 pub fn match_band(matched: usize) -> Option<&'static str> {
     match matched {
         20..=99 => Some("20-99"),

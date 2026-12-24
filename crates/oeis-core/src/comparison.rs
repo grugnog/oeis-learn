@@ -1,8 +1,14 @@
 //! Compare frozen behaviors on published indices plus explicitly supported domain inputs.
-use crate::{catalog::QUALIFICATION_CAP, runtime::Execution};
+use crate::{
+    catalog::{PublishedSource, SourceReceipt, QUALIFICATION_CAP},
+    identity,
+    lowering::Lowered,
+    runtime::{Execution, Indexed, Runtime},
+};
 use dashu_int::IBig;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 #[derive(Serialize)]
 pub struct Inputs {
@@ -66,14 +72,39 @@ pub struct Comparison {
     pub first_difference: Option<(Execution, Execution)>,
 }
 
-pub fn frozen(rt: &mut crate::runtime::Runtime, a: &crate::lowering::Lowered,
-              b: &crate::lowering::Lowered, indices: &[String]) -> Result<Comparison, String> {
+pub fn frozen(
+    rt: &mut crate::runtime::Runtime,
+    a: &crate::lowering::Lowered,
+    b: &crate::lowering::Lowered,
+    indices: &[String],
+) -> Result<Comparison, String> {
     if a.rules != b.rules {
         return Err("different comparison limits".into());
     }
     let (a, b) = (rt.indexed(a)?, rt.indexed(b)?);
     let (mut left, mut right) = (a.stream(), b.stream());
     Ok(compare(indices, |i| (left(i), right(i))))
+}
+
+enum Relation {
+    Equal,
+    SameInvalid,
+    Recovered,
+    Unknown(&'static str),
+    Different,
+}
+
+fn relation(a: &Execution, b: &Execution) -> Relation {
+    match (a.outcome.as_str(), b.outcome.as_str()) {
+        ("value", "value") if a.value == b.value => Relation::Equal,
+        ("invalid_operation", "invalid_operation") => Relation::SameInvalid,
+        ("fuel_exhausted" | "memory_exhausted", "value") => Relation::Recovered,
+        ("worker_failure", _) | (_, "worker_failure") => Relation::Unknown("worker_failure"),
+        ("fuel_exhausted" | "memory_exhausted", "fuel_exhausted" | "memory_exhausted") => {
+            Relation::Unknown("dual_exhaustion")
+        }
+        _ => Relation::Different,
+    }
 }
 
 pub fn compare(
@@ -93,24 +124,20 @@ pub fn compare(
     for index in indices {
         let (a, b) = execute(index);
         r.executed += 1;
-        match (a.outcome.as_str(), b.outcome.as_str()) {
-            ("value", "value") if a.value == b.value => r.numeric += 1,
-            ("invalid_operation", "invalid_operation") => r.equal_errors += 1,
-            ("fuel_exhausted" | "memory_exhausted", "value") => {
+        match relation(&a, &b) {
+            Relation::Equal => r.numeric += 1,
+            Relation::SameInvalid => r.equal_errors += 1,
+            Relation::Recovered => {
                 r.improvements += 1;
                 r.recoveries.push(b);
             }
-            (x, y) => {
-                r.stop_reason = match (x, y) {
-                    ("worker_failure", _) | (_, "worker_failure") => "worker_failure",
-                    ("fuel_exhausted" | "memory_exhausted", "fuel_exhausted" | "memory_exhausted") => {
-                        "dual_exhaustion"
-                    }
-                    _ => {
-                        r.disposition = "rejected";
-                        "difference"
-                    }
-                };
+            result => {
+                if let Relation::Unknown(reason) = result {
+                    r.stop_reason = reason;
+                } else {
+                    r.stop_reason = "difference";
+                    r.disposition = "rejected";
+                }
                 r.first_difference = Some((a, b));
                 return r;
             }
@@ -125,4 +152,287 @@ pub fn compare(
         };
     }
     r
+}
+
+/// Both complete bindings, including executable limits, participate in the
+/// comparison identity. Revalidate the lowering before compiling either side.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundProgram {
+    pub structure: String,
+    pub assignment: Vec<String>,
+    pub executable: Lowered,
+}
+
+impl BoundProgram {
+    fn key(&self, runtime: &mut Runtime) -> Result<String, String> {
+        let owner = runtime.owner(&self.structure, &self.assignment, &self.executable)?;
+        identity::digest(owner.identity(), None)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Side {
+    pub binding: String,
+    pub matched: usize,
+    pub held_out: usize,
+    pub first_stop: Option<Execution>,
+    pub numeric: usize,
+    pub invalid: usize,
+    pub exhausted: usize,
+    pub digest: String,
+}
+
+fn extend(previous: &str, input: &impl Serialize) -> Result<String, String> {
+    let bytes = serde_json::to_vec(input).map_err(|e| e.to_string())?;
+    let record = identity::encode("pair-observation/v1", &[previous.as_bytes(), &bytes])?;
+    identity::digest(&record, None)
+}
+
+impl Side {
+    fn observe(
+        &mut self,
+        source: &SourceReceipt,
+        expected: &str,
+        answer: &Execution,
+    ) -> Result<(), String> {
+        match answer.outcome.as_str() {
+            "value" => self.numeric += 1,
+            "invalid_operation" => self.invalid += 1,
+            "fuel_exhausted" | "memory_exhausted" => self.exhausted += 1,
+            _ => return Err("interrupted pair execution".into()),
+        }
+        if self.first_stop.is_none() {
+            if answer.value.as_deref() == Some(expected) {
+                self.matched += 1;
+                self.held_out = source.held_out(self.matched);
+            } else {
+                self.first_stop = Some(answer.clone());
+            }
+        }
+        self.digest = extend(&self.digest, answer)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Witness {
+    pub supplemental: bool,
+    /// Zero-based in the indicated input stream.
+    pub ordinal: usize,
+    pub original: Execution,
+    pub replacement: Execution,
+}
+
+/// Bound the receipt independently of file length and number of disagreements.
+/// The source and ordered outcome commitments permit deterministic replay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairEvidence {
+    pub identity: String,
+    pub source: SourceReceipt,
+    pub published: usize,
+    pub supplemental: usize,
+    pub supplemental_digest: String,
+    pub original: Side,
+    pub replacement: Side,
+    pub first_difference: Option<Witness>,
+    pub first_inconclusive: Option<Witness>,
+    pub first_recovery: Option<Witness>,
+    pub complete: bool,
+    pub disposition: String,
+}
+
+impl PairEvidence {
+    fn observe(
+        &mut self,
+        expected: Option<&str>,
+        a: Execution,
+        b: Execution,
+    ) -> Result<(), String> {
+        let supplemental = expected.is_none();
+        let ordinal = if supplemental {
+            self.supplemental
+        } else {
+            self.published
+        };
+        let target = match relation(&a, &b) {
+            Relation::Unknown("worker_failure") => return Err("interrupted pair execution".into()),
+            Relation::Unknown(_) => Some(&mut self.first_inconclusive),
+            Relation::Different => Some(&mut self.first_difference),
+            Relation::Recovered => Some(&mut self.first_recovery),
+            _ => None,
+        };
+        if let Some(expected) = expected {
+            self.original.observe(&self.source, expected, &a)?;
+            self.replacement.observe(&self.source, expected, &b)?;
+            self.published += 1;
+        } else {
+            self.supplemental_digest = extend(&self.supplemental_digest, &(&a, &b))?;
+            self.supplemental += 1;
+        }
+        if let Some(slot) = target {
+            if slot.is_none() {
+                *slot = Some(Witness {
+                    supplemental,
+                    ordinal,
+                    original: a,
+                    replacement: b,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn seal(&self) -> Result<String, String> {
+        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        identity::digest(&identity::encode("pair-progress/v1", &[&bytes])?, None)
+    }
+}
+
+pub struct FullWindow {
+    source: PublishedSource,
+    original: Arc<Indexed>,
+    replacement: Arc<Indexed>,
+    supplemental: Vec<String>,
+    state: PairEvidence,
+}
+
+fn diagnostic((reason, detail): (&str, String)) -> String {
+    format!("{reason}: {detail}")
+}
+
+impl FullWindow {
+    pub fn new(
+        runtime: &mut Runtime,
+        mut source: PublishedSource,
+        original: &BoundProgram,
+        replacement: &BoundProgram,
+        policy: &str,
+        supplemental: Vec<String>,
+    ) -> Result<Self, String> {
+        if original.executable.rules != replacement.executable.rules {
+            return Err("different comparison limits".into());
+        }
+        let receipt = source.receipt().clone();
+        if policy.is_empty() || receipt.count == 0 {
+            return Err("missing comparison policy or inputs".into());
+        }
+        if !supplemental.is_empty() {
+            let last = source.pair(receipt.count - 1).map_err(diagnostic)?.0;
+            let mut previous: IBig = last.parse().map_err(|_| "invalid published index")?;
+            for input in &supplemental {
+                let next: IBig = input.parse().map_err(|_| "invalid supplemental index")?;
+                if previous >= next || next.to_string() != *input {
+                    return Err("invalid supplemental input order".into());
+                }
+                previous = next;
+            }
+        }
+        let left = original.key(runtime)?;
+        let right = replacement.key(runtime)?;
+        let material = serde_json::to_vec(&(&receipt, policy, &left, &right, &supplemental))
+            .map_err(|e| e.to_string())?;
+        let identity =
+            identity::digest(&identity::encode("full-comparison/v1", &[&material])?, None)?;
+        let state = PairEvidence {
+            identity,
+            source: receipt,
+            original: Side {
+                binding: left,
+                ..Side::default()
+            },
+            replacement: Side {
+                binding: right,
+                ..Side::default()
+            },
+            published: 0,
+            supplemental: 0,
+            supplemental_digest: String::new(),
+            first_difference: None,
+            first_inconclusive: None,
+            first_recovery: None,
+            complete: false,
+            disposition: "inconclusive".into(),
+        };
+        Ok(Self {
+            source,
+            original: runtime.indexed(&original.executable)?,
+            replacement: runtime.indexed(&replacement.executable)?,
+            supplemental,
+            state,
+        })
+    }
+
+    pub fn checkpoint(&self) -> Result<String, String> {
+        serde_json::to_string(&(self.state.seal()?, &self.state)).map_err(|e| e.to_string())
+    }
+
+    pub fn restore(&mut self, checkpoint: &str) -> Result<(), String> {
+        let (seal, saved): (String, PairEvidence) =
+            serde_json::from_str(checkpoint).map_err(|e| e.to_string())?;
+        self.source.verify_current().map_err(diagnostic)?;
+        if self.state.published != 0
+            || self.state.identity != saved.identity
+            || self.state.source != saved.source
+            || self.state.original.binding != saved.original.binding
+            || self.state.replacement.binding != saved.replacement.binding
+            || saved.published > saved.source.count
+            || saved.supplemental > self.supplemental.len()
+            || saved.supplemental != 0 && saved.published != saved.source.count
+            || saved.complete
+                != (saved.published == saved.source.count
+                    && saved.supplemental == self.supplemental.len())
+            || saved.seal()? != seal
+        {
+            return Err("incompatible comparison checkpoint".into());
+        }
+        self.state = saved;
+        Ok(())
+    }
+
+    /// A shared wrong prediction stops neither side of a differential check.
+    /// Commit the slice only after the original has remained current throughout.
+    pub fn advance(&mut self, limit: usize) -> Result<&PairEvidence, String> {
+        if limit == 0 {
+            return Err("empty comparison allowance".into());
+        }
+        self.source.verify_current().map_err(diagnostic)?;
+        let mut next = self.state.clone();
+        let (mut left, mut right) = (self.original.stream(), self.replacement.stream());
+        for _ in 0..limit {
+            if next.published < next.source.count {
+                let (i, value) = self
+                    .source
+                    .pinned_pair(next.published)
+                    .map_err(diagnostic)?;
+                next.observe(Some(&value), left(&i), right(&i))?;
+            } else if let Some(i) = self.supplemental.get(next.supplemental) {
+                next.observe(None, left(i), right(i))?;
+            } else {
+                break;
+            }
+        }
+        self.source.verify_current().map_err(diagnostic)?;
+        next.complete =
+            next.published == next.source.count && next.supplemental == self.supplemental.len();
+        next.disposition = if next.first_difference.is_some() {
+            "rejected"
+        } else if !next.complete || !next.source.verified_end || next.first_inconclusive.is_some() {
+            "inconclusive"
+        } else if next
+            .first_recovery
+            .as_ref()
+            .is_some_and(|r| !r.supplemental)
+        {
+            "improvement"
+        } else {
+            "agreement"
+        }
+        .into();
+        self.state = next;
+        Ok(&self.state)
+    }
 }

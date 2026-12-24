@@ -4,6 +4,11 @@ use dashu_int::IBig;
 use std::cmp::Ordering;
 
 pub(super) fn expression(p: &Pass, op: &str, a: &[Expr]) -> Option<(&'static str, Expr)> {
+    // The eager first arm is still evaluated on every path. If it traps,
+    // the second arm was unreachable. A failing test must remain observable.
+    if op == "select" && p.enabled("same-arm") && a[1] == a[2] && p.total(&a[0]) {
+        return Some(("same-arm", a[1].clone()));
+    }
     if op == "select" && p.enabled("select") {
         if let Expr::Bool(b) = a[0] {
             let keep = if b { 1 } else { 2 };

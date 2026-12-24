@@ -13,6 +13,9 @@ use std::{
     sync::Arc,
 };
 
+mod published;
+pub use published::{ChunkReceipt, PublishedSource, SourceReceipt};
+
 pub type Terms = Vec<(String, String)>;
 pub const QUALIFICATION_CAP: usize = 10_001;
 
@@ -21,8 +24,6 @@ pub const QUALIFICATION_CAP: usize = 10_001;
 pub struct Window {
     pub terms: Terms,
     pub visible_count: usize,
-    #[serde(skip)]
-    pub(crate) prompt_start: usize,
     pub source_id: String,
     pub projection_receipt: Option<String>,
     /// True if all admissible rows of the authenticated source fit in this window.
@@ -648,25 +649,6 @@ impl Catalog {
         }).map(|(w, _)| w).map_err(SourceError::diagnostic)
     }
 
-    /// Keep the historical window cache separate. Its keys did not promise
-    /// pre-offset rows or an authenticated end beyond the reporting window.
-    pub(crate) fn complete_source(&self, id: &str, prompt: &Terms)
-        -> std::result::Result<Window, (&'static str, String)> {
-        let r = self.db.query_row(&format!("{SELECT} WHERE e.aid=?"), [id], row)
-            .map_err(|e| ("source_unavailable", e.to_string()))?;
-        let file = self.read_source(r, ReadMode::Complete)
-            .map_err(SourceError::diagnostic)?;
-        let signed = file.terms.len().checked_sub(file.visible_count)
-            .ok_or_else(|| ("source_conflict", "short original".to_string()))?;
-        // Number of pre-offset pairs is recorded independently of the prompt length.
-        let start = file.prompt_start;
-        if start > signed || file.visible_count != prompt.len()
-            || file.terms[start..start + prompt.len()] != prompt[..] {
-            return Err(("source_conflict", "changed visible split".into()));
-        }
-        Ok(file)
-    }
-
     fn validate_object(&self, id: &str, p: &Value) -> std::result::Result<(), SourceError> {
         let _span = self.observe("validation_ns");
         if self.has_objects {
@@ -689,9 +671,14 @@ impl Catalog {
     }
 
     fn read_source(&self, r: Row, mode: ReadMode) -> std::result::Result<Window, SourceError> {
+        self.scan_source(r, mode, None)
+    }
+
+    fn scan_source(&self, r: Row, mode: ReadMode, mut chunks: Option<&mut published::Recorder>)
+        -> std::result::Result<Window, SourceError> {
         let _span = self.observe("source_ns");
         self.count("source_reads", 1);
-        let limit = match mode {
+        let mut limit = match mode {
             ReadMode::Prompt => 100,
             ReadMode::Complete => usize::MAX,
             _ => QUALIFICATION_CAP,
@@ -752,6 +739,11 @@ impl Catalog {
         let count = p["available_terms"].as_u64().ok_or("missing term count")?;
         let projected = &terms;
         let has_bfile = !p["bfile"].is_null() || p["raw_path"].is_string();
+        if chunks.is_some() && has_bfile {
+            // Keep only the rows needed to authenticate the split. The
+            // original file is always read through EOF, including earlier rows.
+            limit = 40;
+        }
         if mode != ReadMode::Prompt && has_bfile
             && !p["bfile"]["oid"].as_str().is_some_and(|oid|
                 oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit())) {
@@ -801,7 +793,6 @@ impl Catalog {
             ReadMode::Projection | ReadMode::PinnedProjection(_) => !can_start_from_receipt,
             ReadMode::Original | ReadMode::Complete => true,
         };
-        let mut earlier = Vec::new();
         let mut admissible = 0usize;
         let mut selected = if !has_bfile {
             if mode == ReadMode::Complete && (!reasons.iter().any(|r| r == "no_bfile_main_terms_only")
@@ -834,28 +825,25 @@ impl Catalog {
             let mut original_count = 0u64;
             let mut confirmed_projection = 0;
             read_original(&path, expected, |line| {
-                let mut fields = line.split('#').next().unwrap().split_whitespace();
-                let Some(i) = fields.next() else { return Ok(()); };
-                let i = number(i)?;
-                let v = number(fields.next().ok_or("unpaired b-file index")?)?;
-                if fields.next().is_some() || previous.as_ref().is_some_and(|last| last >= &i) {
+                let pair = published::parse_pair(line)?;
+                if let Some(recorder) = chunks.as_deref_mut() {
+                    recorder.observe(line.as_bytes(), pair.as_ref(), &offset)?;
+                }
+                let Some((i, v)) = pair else { return Ok(()); };
+                if previous.as_ref().is_some_and(|last| last >= &i) {
                     return Err("invalid original b-file".into());
                 }
                 previous = Some(i.clone());
                 original_count += 1;
                 confirmed_projection += usize::from(projected.contains_key(&i));
-                if projected
-                    .get(&i)
-                    .or_else(|| original_main.get(&i))
-                    .is_some_and(|x| *x != v)
+                if projected.get(&i).is_some_and(|x| *x != v)
+                    || original_main.get(&i).is_some_and(|x| *x != v)
                 {
                     return Err("catalog source conflict".into());
                 }
                 if i >= offset {
                     admissible += 1;
                     if selected.len() < limit { selected.insert(i, v); }
-                } else if mode == ReadMode::Complete {
-                    earlier.push((i.to_string(), v.to_string()));
                 }
                 Ok(())
             })?;
@@ -923,10 +911,8 @@ impl Catalog {
                 (!has_bfile || (original_main.len() <= selected.len() && original_main.keys().all(|i| selected.contains_key(i)))) &&
                 (meta["domain"] == "infinite" || *last - *first == IBig::from(selected.len() - 1)))
             .map(|(_, (last, _))| (last + IBig::ONE).to_string());
-        let prompt_start = earlier.len();
-        let mut terms = earlier;
-        terms.extend(selected.into_iter().take(limit)
-            .map(|(i, v)| (i.to_string(), v.to_string())));
+        let terms = selected.into_iter().take(limit)
+            .map(|(i, v)| (i.to_string(), v.to_string())).collect();
         let source_limited = !has_bfile;
         let domain = if finite {
             "finite"
@@ -937,7 +923,6 @@ impl Catalog {
         };
         Ok(Window {
             domain,
-            prompt_start,
             visible_count,
             source_end: !source_limited && admissible <= limit && (!has_bfile || needs_original),
             source_limited, source_id, terms, projection_only, next_unpublished,

@@ -148,3 +148,29 @@ fn reversible_writer_cost() {
     assert!(decode_bits("000000").is_err());
     assert!(decode_bits("").is_err());
 }
+
+#[test]
+fn coordinated_edits_do_not_require_a_good_intermediate() {
+    use oeis_core::grammar::edit_chain;
+    let p = parse("(program (return (sub $index (int 0))))", true).unwrap();
+    let steps = [("expression", 10), ("expression", 21)];
+    let path = edit_chain(&p, &steps, 128).unwrap();
+    assert_eq!(path, [
+        "(program (return (sub (int 0) (int 0))))",
+        "(program (return (sub (int 0) $index)))",
+    ]);
+    // The intermediate returns zero everywhere. Both leaves must change
+    // before a refit of this path can recover a nonconstant negation.
+    let final_child = parse(path.last().unwrap(), true).unwrap();
+    let rows = vec![("1".to_string(), "-1".to_string()), ("2".into(), "-2".into())];
+    assert_eq!(oeis_core::fit::fit(&final_child, &rows, true).outcome, "fitted");
+    assert!(edit_chain(&p, &[steps[0]], 128).is_err());
+    assert!(edit_chain(&p, &[steps[0], ("invalid", 1)], 128).is_err());
+    assert!(edit_chain(&p, &[steps[0], ("insert", 0)], 12).is_err());
+    let path = edit_chain(&p, &[steps[0], steps[1], ("insert", 1)], 128).unwrap();
+    assert_eq!(path.len(), 3);
+    assert!(path[2].contains("(loop "));
+    assert!((0..32).any(|seed| {
+        edit_chain(&p, &[("insert", seed), ("refine", seed + 1)], 128).is_ok()
+    }));
+}
