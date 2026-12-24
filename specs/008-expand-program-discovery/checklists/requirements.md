@@ -20,7 +20,7 @@
 - [x] Every story has an independent test and acceptance scenarios.
 - [x] Edge cases address missing positions, failure semantics, source changes, interrupted work and duplicate credit.
 - [x] Scope excludes unrelated architecture changes, automatic retraining and unapproved policy adoption.
-- [x] Dependencies cover historical replay, policy amendment, source authentication and hardware evidence.
+- [x] Dependencies cover migration, historical replay, policy amendment, source authentication and conditional hardware evidence.
 
 ## Feature Readiness
 
@@ -31,11 +31,18 @@
 
 ## Notes
 
-The first pass exposed two misleading measures. “100 distinct program evaluations”
-could hide repeated calls, so SC-002 counts actual calls. Measuring backlog
-“at the selected operating rate” allowed choosing an arbitrarily slow input.
-SC-008 now fixes the incoming trace and requires review of lost capacity.
-SC-009 makes recovery, monitoring and cleanup independently observable.
+The [scope review](../scoping.md#scope-review-against-the-original-discussion)
+maps the original discussion to requirements and checks. Universal evaluation
+supersedes the proposed interim admission policy. Coverage, scientific validity,
+safe execution and recoverability are firm requirements. The design can replace
+existing formats, subsystems and policies through a reviewed migration.
+
+SC-002 counts actual calls. SC-006 uses controlled examples and reports quality
+on real families without a fixed ranking cutoff. SC-008 compares common work
+and exposes backlog without requiring a peak-rate search. SC-009 verifies
+interfaces and recovery without multiplying device runs. SC-010 separates
+experiment validity from candidate selection and checks preservation of
+useful results after overruns, missing signals and interruption.
 
 | Requirements | Acceptance evidence |
 | --- | --- |
@@ -43,7 +50,8 @@ SC-009 makes recovery, monitoring and cleanup independently observable.
 | FR-007–011 | Stories 2, 3 and 5 and SC-001, SC-003–004 cover late divergence, eligibility, continuous weighting and historical evidence. |
 | FR-012–016 | Stories 3 and 6 and SC-004–005 cover optional maintenance, retry, rollback and full bound comparisons. |
 | FR-017–020 | Stories 4 and 5 and SC-006–007 cover search, explanations, independent transfer tests, diversity and attribution. |
-| FR-021–022 | Stories 1, 3 and 5 and SC-008–009 cover pressure, recovery, profiling, trade-offs and retirement. |
+| FR-021–023 | Stories 1, 3 and 5 and SC-007–009 cover pressure, recovery, profiling, trade-offs, migration and retirement. |
+| FR-024–025 | SC-008–010 cover evidence quality, operator controls, restart, local validation and justification of any device time. |
 
 Checked items indicate specification quality only. The maintainer still reviews
 the proposed constitutional amendment, historical activation and policy choices

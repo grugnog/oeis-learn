@@ -7,16 +7,66 @@ The overnight data have not been analyzed yet.
 
 ## Recommendation
 
-Use one evaluation per fitted program, starting with every usable entry. Keep
-visible elimination separate from independent qualification and share execution
-within each stage. Carry an answer across the boundary only if it is the same
-frozen computation. Every recipient retains its own source, split and result.
+Start with the highest-risk change. Treat the catalog as the input to each
+fitted program. Keep evaluating until no entry needs another value or work has
+been saved for continuation. Let the original prompt identify who proposed
+the program. Give each qualifying recipient its own evidence and a chance to
+teach the model, including when the program fails the prompt.
 
-**Compare implementations on the same exact matches.**
-Start on CPU. Include queueing,
-program execution and preparation in the cost. A faster index can lose overall
-if it forces even a few expensive extra evaluations. Reserve HIP for the effect
-on concurrent training after reducing the field locally.
+Choose the design that resolves the most useful work at equal coverage. Include
+preparation, queueing, execution and publication. A faster lookup can lose
+overall if it forces even a few expensive extra evaluations. A slower submission
+rate can be worthwhile if it resolves more discoveries or removes false successes.
+
+## Scope review against the original discussion
+
+| Work from the discussion | Commitment in the draft | Acceptance evidence |
+| --- | --- | --- |
+| Universal multi-sequence evaluation | Replace separate admission paths. Cover every fitted program, recipient and layout. | FR-001–006, SC-001–003 |
+| Concurrent corpus access | Compare replacement storage and indexing designs, including a shared tree and bulk query engines. | FR-022, SC-008 |
+| Shared qualification and feedback | Reuse execution and simplification. Report independent outcomes, credit and actual training use. | FR-003–006, FR-010, SC-002, SC-007 |
+| Long b-files and progressive fuel | Probe for late failures, resume ordered verification to source end and retry expensive terms. | FR-007–011, SC-003 |
+| Historical discoveries | Deliver both an on-demand audit and ongoing opt-in requalification and re-simplification. | FR-011–014, SC-004 |
+| Weight-based discovery | Implement encoder similarity and writer likelihood, explain related entries and programs in the CLI and generate proposals. | FR-017–019, SC-006–007 |
+| Structural cousins | Index shared computation across the archive and transfer, refit and edit relatives. | FR-017–019, SC-006–007 |
+| Independent draws | Keep bootstrap exploration. Reclaim mature capacity and measure direct and indirect effects. | FR-020, SC-007 |
+| Stateful mutation | Try more edits and children requiring multiple coordinated changes before fitting. | FR-019–020, SC-007 |
+| Simplification | Analyze current discoveries, implement safe reductions, resolve redundant rules and test on reserved bindings. | FR-015–016, SC-005 |
+| Fitting and proposal normalization | Revisit costly fit families and the cost of preparing proposals under changed traffic. | FR-022, SC-007–008 |
+| Memory, checkpoints and caches | Measure allocation, persistence, reuse and duplicate work together with their consumers. | FR-021–023, SC-008–009 |
+| Integrated validation and removal of old paths | Migrate valuable state, retire replaced code, retain useful measurements and minimize device time. | FR-021–025, SC-009–010 |
+
+**What survives a redesign.** Keep discovery evidence, trained weights, complete
+recovery, scientific controls, CPU and GPU operation, the three decoders, worker
+sizing controls, monitoring and detailed `profile-hip`. A one-time migration and
+historical replay at a pinned revision are acceptable. Test the migration on a
+copy and keep the old save usable until the new one is durable. Old queue
+boundaries, cache layouts, direct-only and limited matching modes, schemas and
+configuration names have no claim on the new design. Document what replaces
+each retired control. Avoid assumptions about unified CPU/GPU memory.
+
+### Limits to revisit in the merged learner
+
+- **Recipient coverage.** The [index](../../crates/oeis-core/src/matching.rs)
+  truncates examination to a budget. [Admission](../../src/oeis_learn/run.py)
+  then skips recipients after four submissions per probe or when the available
+  share of [eight slots](../../src/oeis_learn/__init__.py) fills. Replacing just one
+  of these limits still loses work. Bound work in flight and retain the
+  continuation for every unfinished group. A cache eviction must be harmless.
+- **Length.** The 10,001 ceiling affects [source reads](../../crates/oeis-core/src/catalog.rs),
+  [comparison inputs](../../crates/oeis-core/src/comparison.rs),
+  [worker messages](../../src/oeis_learn/native_workers.py) and
+  [saved evidence checks](../../src/oeis_learn/qualification.py). The old
+  bands also affect [score](../../crates/oeis-core/src/score.rs), admission,
+  [monitoring](../../scripts/monitor-progress.py) and
+  [profile review](../../scripts/profile_review.py). Trace a long success
+  and a late failure all the way through these responsibilities. A local
+  chunk size may bound work in memory without limiting total coverage.
+- **Scientific and safety boundaries.** The fixed visible split, 20 consecutive
+  matches, held-out support, independent verification and candidate containment
+  follow the constitution. Keep them. Extending the qualifying window requires
+  a versioned amendment. Scope fuel and memory limits to candidate execution.
+  No observed fuel tier sets a study deadline.
 
 ## What the sources support
 
@@ -187,46 +237,120 @@ contains no uploaded archive records, training weights or exported prompts.
 | Older rewrite sample | `bbdefdabddedc60cdf7dca97f234fafd45618a457ca61b3d015642db7bf56ca5` |
 | Older catalog sample | `230d82937496bf1abf9e66923614e14b759caadf016e5049a5d3fa36d04a20e3` |
 
-## Comparisons still needed
+## Local comparisons still needed
 
-1. **Universal checks first.** Freeze an exact independent oracle. Compare
-   grouped layout lookups, a shared-position tree and a compact inverted index
-   with direct row checks for small survivors. Compare small sorted postings
-   with dense and Roaring representations. Include DuckDB and Polars in bulk
-   replay with preparation counted. Treat the current limited matcher as a cost
-   reference only. Include missing positions, large integers, constant outputs,
-   high fan-out, failures and expensive rare groups. Measure first-probe survival,
-   work after target outputs, time per stage, peak memory, traffic, latency
-   percentiles, cache reuse and outstanding work under concurrent load.
-2. **Independent qualification.** Compare single and grouped checks with the
-   same frozen programs and sources, cold and warm. Include progressive fuel,
-   ordered continuation, late witnesses, safe suspension, changed bindings,
-   stale reviews and restarts. Measure new checks per unit of work. Prioritize
-   resolving promising long matches over maximizing submissions.
-3. **Structural retrieval.** Test exact loop updates, weighted subtree overlap
-   and sparse ranking. Compare with learned sequence similarity and writer
-   likelihood separately, then combine. Start with A397776/A345887 and
-   A277614/A362276/A362281 as hypotheses. Validate family labels independently.
-   Freeze donors before the withheld discoveries and exclude related bindings
-   that would reveal the answer. A model trained on those solutions cannot
-   establish blind rediscovery. Track recall at 20, distinct families, time,
-   explanation accuracy and verified gains per 1,000 fits versus current donors.
-4. **Policy and simplification.** Establish overnight deltas by settings period.
-   On equal-work replays try mature independent draws around 5–10% versus the
-   current 100%, retaining bootstrap exploration. Test stateful edits at 12.5%,
-   25% and 50% of eligible opportunities and two or occasionally three coordinated
-   changes on 5–10% of attempts. Treat these numbers as trial candidates.
-   Revisit long loops and simplifier opportunities on the new sample before
-   opening the reserved partition. Require full bound comparisons for changed
-   rules. Reopen [fitting](../007-optimize-discovery-throughput/solver-results.md),
-   normalization, checkpointing and [caching](../007-optimize-discovery-throughput/shared-execution.md)
-   when costs change materially.
-5. **Workstation last.** Use the same inputs and alternate run order. Keep CPU
-   time, wall time and noise estimates separate. If workstation contention can
-   reverse the local choices, combine finalists in one resumable command and
-   one upload, targeting 5–10 measured steady-state minutes per necessary arm.
-   Report ramp separately and include routine pauses. Use normal training to
-   observe longer-term yield. No extended independent-draw trial is proposed.
+### Universal evaluation and qualification first
+
+Use independent per-entry checks under the proposed policy as the correctness
+reference. Compare candidate designs on identical fitted programs and sources.
+Use the existing SQLite-backed Rust matcher to quantify today's costs and
+omissions. Its admission policy skips work and cannot establish equal coverage.
+
+- Compare grouped exact lookups, a shared-position tree with internal
+  terminals and an inverted index with direct checks for small survivor sets.
+  Test sorted lists, dense masks and Roaring where the distribution warrants.
+  Include resident or memory-mapped visible data and frequently used source
+  terms. Compare DuckDB and Polars with preparation included. Consider a native
+  serving index plus separate bulk analytics if the access patterns differ.
+- Test concurrent readers, duplicate requests and cold and warm caches. Include
+  constant zero, huge groups, signed sparse layouts, wide values, expensive
+  outliers and no matches. Compare ordered, high-index and cost-aware probes.
+  Measure eliminations per probe, additional calls beyond the prompt, queue
+  age, completion latency, memory traffic, peak memory and time by stage.
+- Compare grouped work with independently scheduled checks. Reuse current
+  verdicts, suppress duplicate in-flight work and share identical frozen outputs
+  from visible scoring where safe. Vary grouping and scheduling to protect new
+  discoveries and make progress on deferred groups. Test worker loss, changed
+  bindings, stale reviews, interrupted saves and replay.
+- Compare ordered verification with deterministic geometric or adaptive tail
+  probes. Measure mismatches found early, actual first failures, additional
+  verified terms and resolved versus exhausted attempts per fuel increase.
+  Include correct expensive controls. Sparse success never fills a gap.
+
+### Discovery and feedback
+
+Compare normalized loop fingerprints, weighted subtree overlap and sparse
+ranking across the archive. Normalize local names and parameter numbering.
+Recognize common accumulator updates with different initial conditions,
+constants or returns. Algebraically related fragments can suggest neighbors.
+They cannot justify a rewrite. Test encoder similarity and writer likelihood
+alone and together with structure. Treat A397776/A345887 and
+A277614/A362276/A362281 as hypotheses to label independently.
+
+Measure donor availability, rank, recall at useful result depths, explanation
+quality, latency and verified gains against current donors. Freeze donors and
+weights before the withheld discoveries. Exclude bindings that reveal the
+answer. A model trained on those solutions cannot establish blind rediscovery.
+Include unsolved targets, stale weights and searches with no model available.
+
+Use overnight deltas by settings period to select a few informative CPU replays.
+Compare fixed versus maturity-aware independent draws and redirect effort to
+stateful edits and structural transfer. Use the same saved parents and seeded
+edits. Fit the final child even when an intermediate edit would score poorly.
+The suggested 5–10% mature draw rate, 25% or 50% stateful share and occasional
+two or three edits are hypotheses. Choose values from observed costs. Avoid a
+full grid or extended independent-draw study. Separate ancestry, proposal
+source and recipient route. Count actual training use alongside eligibility.
+
+### Simplification and system costs
+
+Survey uniform and targeted samples, including long extensions and complex
+loops, before opening the reserved partition. Test interval and sign proofs
+for absolute-value idioms and intermediate expressions, loop liveness, unused
+declarations, repeated assignments and literal-rule consolidation. Include the
+named examples in the collector. Check both bounds of conversions and changes
+in initialization fuel. Compare every changed binding over its full window.
+
+Revisit [fitting](../007-optimize-discovery-throughput/solver-results.md) on
+expensive incoming families. Compare a targeted native fitter with fallback
+against the current fitter and Z3. Measure overhead, avoided solver work and the
+effect of different valid constants on qualification. Reassess Rust proposal
+normalization after allocation changes, retained-state allocation, incremental
+save and restore, decoded data reuse and [duplicate execution](../007-optimize-discovery-throughput/shared-execution.md).
+Use measured costs to decide which prototypes warrant building. Record why
+each change was kept, replaced or dropped. A local slowdown can enable a larger
+combined gain. Retire experimental code after selection.
+
+## How to judge evidence
+
+| Situation | Required response |
+| --- | --- |
+| Contradiction with independent execution, hidden-data leakage, lost work, duplicate credit or unsafe rewrite | Block the affected change. Preserve the counterexample and unaffected results. Correctness takes precedence over speed. |
+| Bounded candidate exhausts fuel or a group fills the available queue | Record the reason and make unfinished work recoverable. Apply backpressure and continue other work. Never convert exhaustion to a wrong answer or a success. |
+| Actual safety hazard, corrupt input or mismatched identities | Stop the affected work safely. Keep trustworthy observations separate and identify which conclusions are unavailable. |
+| Time or space estimate exceeded, low utilization, growing backlog, noisy timing, small sample, no new solves or slower result | Report actuals and uncertainty. A completed measurement stays complete. Avoid automatic failure, extension or repetition. |
+| Operator stops early or an optional signal is missing | Save the completed portions and mark gaps. Limit claims to the available evidence. Resume only compatible work if the missing answer matters. |
+
+Only correctness, integrity, safe execution and operator controls justify hard
+stops. Continue independent work where safe. Record the basis and scope of
+any new bound before implementing it. Use the existing measurement tools where
+possible. These checks do not require building a new benchmark controller.
+Fixture sizes, historical limits, trial values and suggested durations never
+become automatic acceptance checks. An inconclusive comparison cannot justify
+a new default on its own. Present the benefits, costs and uncertainty for review.
+
+## Minimize workstation time
+
+1. **Default to no dedicated HIP run.** Use existing captures, CPU tests,
+   matched replay and synthetic stress cases. Separate CPU time, elapsed time
+   and noise. Use one workstation CPU replay only if local data cannot resolve
+   a full-corpus question. Bundle it with any necessary device check.
+2. **Identify the decision first.** For example, could CPU memory traffic starve
+   the GPU enough to reverse a selection? Reuse comparable inputs, settings,
+   hardware and prior measurements. For changed device behavior, try a focused
+   smoke test. For contention, use the shortest replay that exercises overlap.
+   Run only the selected path unless a fresh control is necessary to interpret
+   it. Avoid a full decoder matrix, profiling sweep or saturation search.
+3. **If device evidence is needed**, combine the remaining questions in one resumable
+   command and one compact upload. Estimate setup, restore, warm-up and measured
+   time separately. The earlier 5–10 minutes was a rough estimate for the
+   combined steady-state window. Use less when sufficient. Report startup
+   separately, include routine pauses and show progress, backlog, worker
+   pressure, GPU use, completed checks and update rates. Save partial results.
+4. **Stop when the question is answered.** Use ordinary training for longer-term
+   yield. Before requesting another run, identify the unresolved decision,
+   why existing evidence cannot answer it, expected added time and the shortest
+   discriminating test. A slow or inconclusive result triggers no automatic rerun.
 
 ## Collect the overnight run
 
@@ -266,4 +390,9 @@ together when finalizing held-back sets. Keep qualification outcomes, the length
 histogram and file 05 out of search. Archive cases do not sample failed incoming
 fits. Retain the earlier incoming request panel as a separate population.
 Do not infer missing hardware utilization or per-job service timings from
-ordinary progress. Remove the collector at closeout once its role is complete.
+ordinary progress. The collection sizes limit sampling and transfer only.
+Use the manifest to describe coverage. The temporary exporter skips a scoring
+companion over 20 MiB and stops export for a single JSON record over 25 MiB.
+An export problem can be addressed from the same saved inputs. Missing samples
+narrow the relevant analysis without requiring a fresh training run. Remove
+the collector at closeout once its role is complete.

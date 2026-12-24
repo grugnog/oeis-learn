@@ -12,6 +12,14 @@ old discoveries current and use relationships between programs to guide new
 discoveries. Start with universal matching. Protect the quality of training
 evidence, favor local replay and consult the maintainer before changing defaults.
 
+**Design goal** Replace separate direct and cross-target checks with one
+catalog-wide evaluation. Aim to find more distinct verified entries per hour
+and catch false successes, even if that means checking fewer proposals. Build
+both structural and learned search into discovery. The current learner supplies
+a comparison point. Its storage, worker boundaries, search heuristics and file
+formats are open to replacement. Keep the scientific and recovery guarantees
+below with one production path for each responsibility.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Discover every recipient of a fitted program (Priority: P1)
@@ -42,6 +50,10 @@ little worker capacity, duplicates, interrupted work and a different worker coun
 4. **Given** B and C require the same value and B ends earlier, **when** both pass
    the shared checks, **then** B records its verified end and C continues alone.
    Once no recipient needs another value, evaluation for that group stops.
+5. **Given** the same binding arrives twice and one recipient has a current
+   verdict, **when** the remaining recipients qualify, **then** existing evidence
+   is reused, each eligible recipient can contribute to learning and the report
+   distinguishes new evidence from repeats and actual training use.
 
 ### User Story 2 - Trust long and expensive discoveries (Priority: P1)
 
@@ -123,6 +135,9 @@ on a frozen archive with the target's solutions excluded.
 3. **Given** a retrieved template, **when** fitting or mutating it for another
    target, **then** only visible evidence guides the attempt. It must earn its own
    qualification before use as a verified training example or donor.
+4. **Given** a related-program proposal that fails its intended target,
+   **when** it fits another entry, **then** the ordinary discovery process can
+   publish that result with its donor, retrieval method and edits recorded.
 
 ### User Story 5 - Spend search time on useful proposals (Priority: P2)
 
@@ -185,6 +200,9 @@ zero-iteration loops and programs near resource limits.
   also have several bindings, recipients and historical versions.
 - A catalog update, training save or worker loss can coincide with maintenance,
   changed scoring weights or a large unfinished group of checks.
+- A comparison can finish with no first solves, overrun an estimate, lose an
+  optional metric or stop partway through. A changed catalog on resume can
+  invalidate a comparison without invalidating the original observations.
 
 ## Requirements *(mandatory)*
 
@@ -192,24 +210,28 @@ zero-iteration loops and programs near resource limits.
 
 #### Universal evaluation
 
-- **FR-001** Every successfully bound program from every proposal source MUST be
-  considered against every usable entry of the pinned catalog, including when the
-  intended target fails. Account separately for unusable entries. Preserve the
-  intended target's complete visible score, including nonconsecutive hits.
+- **FR-001** Evaluate every successfully bound program from every proposal
+  source against every usable entry of the pinned catalog in one workflow.
+  The intended target identifies origin and receives a complete visible score,
+  including nonconsecutive hits. Its failure cannot prevent other discoveries.
+  Account separately for unusable entries.
 - **FR-002** Matching MUST use each entry's fixed visible positions and exact
   signed integers. Missing positions impose no test. An early rejection requires
   conclusive evidence for that entry. A visible match requires every visible pair.
   A filter rejection need not produce a complete near-miss report for other entries.
-- **FR-003** The learner MUST reuse identical calculations across recipients in a
-  joint evaluation. Reuse across stages, workers or saves requires matching
-  executable, binding, input and applicable execution rules. A failed lower-budget
-  attempt cannot settle a higher-budget request. Sharing verdicts also requires
+- **FR-003** Resolve applicable verdicts first. Share simplification for the same
+  binding and preconditions, and compute each required value once in a joint
+  evaluation. Reuse visible results in qualification only for the identical
+  frozen execution. Across stages, workers and saves check executable, binding,
+  input, execution rules and budget compatibility. A failed lower-budget
+  attempt cannot settle a higher-budget request. Verdict reuse also requires
   identical source, split, entry and qualification policy.
 - **FR-004** Scheduling MUST preserve all unresolved recipients under pressure,
   bound outstanding work, expose backlog and age, and provide fair progress on
-  new and deferred work. Exhausting a time slice, queue or examination allowance
-  cannot silently discard a recipient. Recover interrupted work and publish each
-  distinct earned result once.
+  new and deferred work, including rare layouts and very large groups. Defer
+  or slow intake under pressure. No recipient count, queue size, time slice or
+  examination limit may discard a match. Recover interrupted work and publish
+  each distinct earned result once.
 - **FR-005** Search, fitting, edit choice, transfer ranking and visible filtering
   MUST use only visible evidence and permitted saved training information.
   Reserve hidden terms for independent qualification and reporting. Do not leak
@@ -218,8 +240,10 @@ zero-iteration loops and programs near resource limits.
 - **FR-006** For each visible survivor, independently establish the selected
   executable's outcome at the original positions. Preserve target, recipient,
   proposal source, ancestry, program and rule identities. Distinguish first
-  solutions, repeats, new alternatives and improvements. An unchanged cached
-  result cannot multiply credit for the same discovery.
+  solutions, repeats, new alternatives and improvements. Make every independently
+  eligible recipient available to training. Measure distinct recipients offered,
+  sampled and used in updates, with their weights. Repeated publication cannot
+  multiply credit for the same discovery.
 
 #### Extended qualification and learning
 
@@ -227,20 +251,23 @@ zero-iteration loops and programs near resource limits.
   terms to the authenticated end, first disagreement or definitive execution
   failure. Record unresolved work separately. Preserve exact consecutive count,
   held-out support, first failure when known, source identity and stop reason.
-  Keep historical bands comparable and report longer coverage explicitly.
+  Carry longer results through comparison, publication, recovery, training,
+  monitoring and profiling. Keep historical bands comparable and report longer
+  coverage explicitly.
 - **FR-008** Larger-index probes MAY be used for early filtering and
   counterexamples. Favor positions that eliminate many remaining entries for their cost.
-  Record sparse observations separately. Only an unbroken run
-  of checked published pairs in source order contributes to consecutive evidence.
+  Record sparse observations separately. Only an unbroken run of checked
+  published pairs in source order contributes to consecutive evidence.
   A mismatch rules out full agreement immediately. Resolve the earliest failure
   in order without assuming disagreement persists at later indices.
 - **FR-009** Give longer verified prefixes access to larger, bounded per-input
-  fuel budgets. Retry fuel exhaustion under a documented, reproducible schedule.
+  fuel budgets. Calibrate and record a reproducible retry schedule using observed
+  recovery and cost. Contain time, work and memory per attempt. Exhausting the
+  schedule leaves an unresolved check that can resume with a revised allowance.
   A speculative probe that exhausts its budget must not eliminate a recipient
   that could succeed under its ordered allowance. Do not escalate wrong answers
   or invalid operations. Distinguish resource limits, interrupted work and
-  incomplete sources. Save progress, budget history and the applicable limits
-  so expensive checks can resume.
+  incomplete sources. Save progress, budget history and the applicable limits.
 - **FR-010** Verified training and donor status MUST require at least 20
   consecutive exact terms, at least one held-out match and agreement throughout
   the qualifying window. Under the proposed extended policy that window ends
@@ -248,10 +275,10 @@ zero-iteration loops and programs near resource limits.
   eligible evidence. A failed, pending or inconclusive result earns no new verified
   credit. Visible near misses remain available for correction.
 - **FR-011** Preserve previous evidence and replay under its original policy.
-  Identify pending historical review explicitly. On activation of a new policy,
-  distinguish historical eligibility from current verification, withdraw
-  disproved bindings from future use and keep independently valid alternatives.
-  Report any temporary change in training coverage before switching a saved run.
+  On activation, distinguish historical eligibility from current verification.
+  Pending review confers no current verified status. Withdraw disproved bindings
+  from future verified use and keep independently valid alternatives. Report
+  any temporary change in training coverage before switching a saved run.
 
 #### Maintenance and simplification
 
@@ -271,48 +298,76 @@ zero-iteration loops and programs near resource limits.
   review of unchanged inputs idempotent. Expose unresolved history and rollback.
 - **FR-015** Measure simplification opportunities on recent and historical
   programs, including hard loops, redundant control assignments, unused locals,
-  repeated updates and overlapping literal rules. Keep only justified, measurable
-  improvements. Preserve traps, binding restrictions and returned values at
+  repeated updates and overlapping literal rules. Implement and test promising
+  rules. Preserve traps, binding restrictions and returned values at
   resource boundaries. Keep the original on rejected or inconclusive comparison.
 - **FR-016** New or changed rules MUST undergo review, regression and seeded
   differential tests, including every changed pair over its full comparison
-  window on representative and independently reserved programs. Preserve ordinary
-  opt-in pair comparison and distinguish unchecked, fresh and reused evidence.
+  window on representative and independently reserved programs. Include published
+  positions beyond the old cap. Supplemental test inputs cannot earn credit.
+  Preserve opt-in pair comparison during ordinary training and distinguish
+  unchecked, fresh and reused evidence.
   Always qualify the selected executable. Support disabling suspect rules and
   finding affected records for requalification.
 
 #### Related programs and discovery policy
 
-- **FR-017** Provide a reproducible command-line search from a saved entry or
-  program, with a result limit, human-readable explanations and machine-readable
-  output. Support structural similarity, learned sequence similarity, model
-  likelihood of a proposed structure, and a combined view when available.
-  Show related IDs, program forms, shared and differing parts, score components,
-  model and archive versions. Explain absent inputs and ties.
+- **FR-017** Provide reproducible command-line search across the saved archive
+  by entry or program, with a caller-selected result count, human-readable
+  explanations and machine-readable output. Support structural similarity,
+  learned sequence similarity, model likelihood of a proposed structure and
+  a combined view when available.
+  Show related IDs, program forms, fitted constants, shared and differing parts,
+  score components, model and archive versions. Explain absent inputs and ties.
+  Display qualification evidence separately after ranking.
 - **FR-018** Structural similarity MUST account for reusable computation across
   renaming, constants, initialization and return differences, while distinguishing
   state dependencies and control. Treat similarity as a hypothesis. A retrieval
   representation alone cannot authorize an executable rewrite. Invalidate or
   refresh stale model-dependent results.
-- **FR-019** Evaluate related-program transfer, refitting and edits as search
-  proposals. Compare against existing donor selection and simpler baselines on
-  held-back families and time-separated examples. Exclude target solutions,
-  later information and evaluation labels from retrieval and fitting.
+- **FR-019** Generate real proposals by transferring, refitting and editing
+  retrieved structures. Send them through universal evaluation. Compare with
+  existing donor selection and simpler baselines on held-back families and
+  time-separated examples. Exclude target solutions, later information and
+  evaluation labels from retrieval and fitting.
 - **FR-020** Evaluate reduced mature independent sampling, increased stateful
   edits and occasional coordinated edits separately before combining them.
-  Preserve nonzero fresh legal exploration, strong bootstrap coverage, reproducible
-  settings, ancestry and recovery. Compare distinct verified gains, diversity and
-  cost at comparable discovery time and fitting effort.
+  Redirect freed capacity to stateful edits and related-program proposals.
+  Compare fixed and maturity-aware allocations. Maintain independent legal
+  exploration, strong bootstrap coverage, reproducible settings, ancestry and
+  recovery. Compare distinct verified gains, diversity and cost at comparable
+  discovery time and fitting effort.
+
+#### Operations, replacement and validation
+
 - **FR-021** Expose steady-state monitoring and detailed profiling of candidate
   counts, eliminated groups, execution reuse, checks per recipient, outstanding
   work, maintenance costs, evidence changes, proposal sources and resource
   pressure. Keep expensive diagnostics opt-in. Preserve CPU and accelerator
   operation, all three decoding choices, automatic and fixed worker sizing,
   existing trained models, archives and complete checkpoint recovery.
-- **FR-022** Reassess fitting, proposal normalization, retained memory,
-  checkpointing and caching only against measured costs in the revised workflow.
-  Evaluate enabling changes together with their dependents. Document trade-offs,
-  remove unsuccessful experiments and avoid permanent competing production paths.
+- **FR-022** Compare genuinely different designs for concurrent catalog access,
+  joint evaluation and work distribution on equal coverage. Reassess fitting,
+  proposal normalization, retained memory, checkpointing and caching against
+  costs in the revised workflow. Record a decision for each. Evaluate enabling
+  changes with their dependents, including any local slowdown.
+- **FR-023** A migration may replace existing formats and policies. Demonstrate
+  recovery from a current save and rollback to the untouched prior save. Preserve
+  replay of historical evidence with versioned inputs and the producing revision
+  where needed. Retire superseded modes, flags, readers and experiments from the
+  live system. Document migration, operator controls and any changed behavior.
+- **FR-024** Report the validity of evidence separately from the decision to
+  adopt a change. Estimates of elapsed time, storage, throughput, utilization,
+  backlog, sample size or yield MUST NOT reject, abort or invalidate a study.
+  Show elapsed time, completed and pending work, actual resource use, warnings
+  and stop reasons. Support a clean operator stop, retain valid results and
+  resume compatible unfinished work.
+  Isolate unsafe or corrupt work and exclude unsupported conclusions.
+- **FR-025** Resolve comparisons locally with tests, existing evidence and
+  replay first. Request accelerator time only for an identified decision that
+  depends on the device. Combine unresolved checks in one resumable command
+  with one compact upload. Prefer the shortest representative replay over live
+  training. Justify any additional run to the maintainer before scheduling it.
 
 ### Key Entities
 
@@ -331,19 +386,26 @@ zero-iteration loops and programs near resource limits.
 
 ### Measurable Outcomes
 
+The tests below separate correctness from benefit. A wrong result blocks the
+affected change. A slow, short or negative experiment can still answer a
+question. Record what the evidence supports, what remains uncertain and which
+decision it informs. Counts in regression examples describe fixtures.
+
 - **SC-001** On the agreed exhaustive comparison panel, every visible match and
   each survivor's final qualification, stop reason, first failure and eligibility
   agree with independent checks under the same policy. Zero lost recipients,
   false admissions or duplicate training credits after draining and restarting.
-- **SC-002** In an uninterrupted joint check, 100 recipients requesting the same
-  100 positions under identical conditions require at most 100 program calls
-  at one budget, starting with an empty cache. Report extra probes,
-  escalations and interrupted retries separately. No additional recipient
-  evaluation follows exhaustion of the group.
-- **SC-003** Recover the correct late failure on all five long regressions,
-  complete the expensive positive control, and award zero contiguous matches for
-  unchecked gaps. Changing only hidden terms cannot change visible decisions in
-  a replay with frozen weights, proposals and donor set.
+- **SC-002** Count actual program calls in an uninterrupted joint check. For
+  the same executable, binding, rules and budget, evaluate each required index
+  at most once regardless of recipient count. Include overlapping layouts and
+  warm verdicts. Report speculative calls, escalations and interrupted retries
+  separately. Request no further values once no recipient needs them.
+- **SC-003** Locate the late failure on all five long regressions. Qualify a
+  correct expensive control beyond 10,001 terms and recover its exact count,
+  eligibility and weight after restart. Detect a rewrite differing only beyond
+  the old cap. Award zero contiguous matches for unchecked gaps. Changing only
+  hidden terms cannot change visible decisions in a replay with frozen weights,
+  proposals and donor set.
 - **SC-004** In a mixed maintenance replay, account for every affected record.
   Uninterrupted and restarted reviews reach the same current eligibility and
   provenance. A second unchanged pass creates zero new verdicts or credits.
@@ -351,32 +413,42 @@ zero-iteration loops and programs near resource limits.
   zero checks.
 - **SC-005** On the independently reserved simplification panel, accepted changes
   produce zero changed integers, changed invalid operations or lost returned
-  values. Demonstrate a net reduction in total encoded program bits or execution
-  work for each retained change or dependent group and report both measures.
+  values. Report encoded bits, execution cost, recovered values and rejected
+  changes per rule and in combination. Justify retention by measured benefit
+  to the combined system, safety or removal of redundant behavior.
 - **SC-006** Repeated related searches at the same versions return the same
-  ordered IDs and explanations. Recover a known relative among the first 20
-  results for each of at least two independently confirmed example families.
-  Report broader retrieval quality, latency and rediscovery against baselines.
+  ordered IDs and explanations. Recover the expected structural relations on
+  controlled examples. On independently labeled families report archive coverage,
+  ranks, recall at stated result depths, latency and verified rediscovery versus
+  baselines. Separate absent donors from ranking misses.
 - **SC-007** Compare strategies using distinct newly verified entries per
-  active hour and per 1,000 fits on held-back work, with alternative programs,
-  first solutions, indirect contributions and diversity separated. Require
-  better verified yield at matched effort on independent held-back work before
-  changing a proposal default. Report uncertainty and losses in diversity. Bring
-  conflicting rates or trade-offs to the maintainer. Preserve the current choice
-  for inconclusive comparisons.
-- **SC-008** Replay a fixed arrival trace at the measured baseline fitted-program
-  rate. Report outstanding counts and oldest age throughout, time to drain and
-  the highest rate at which work completes as fast as it arrives. If that rate
-  falls below baseline, require explicit review. Compare total time,
-  completed programs and recipients per second, worker pressure, save and restore
-  costs, and model updates against the current learner and an equal-coverage
-  baseline. Disclose any speed cost paid for added coverage. A short throughput
-  test cannot establish a long-term discovery gain.
-- **SC-009** A save and resume on each supported device and decoding choice
-  preserves the frozen program, remaining checks, active policies and model
-  identities. The same completed discoveries and eligibility are recoverable
-  with ordinary monitoring and detailed profiling. The final review accounts
-  for all experiments and removes unselected paths and temporary diagnostics.
+  active hour, including routine pauses, and per 1,000 fits on held-back work
+  under the same qualification policy. Break out direct and other-entry
+  discoveries, improved solutions, alternatives, indirect contributions,
+  training use and diversity. Report raw counts, costs and uncertainty.
+  For a new default, show a benefit at comparable effort against an objective
+  set before the comparison and review trade-offs with the maintainer. A short
+  replay alone cannot establish long-term yield.
+- **SC-008** Replay the same arrivals for each design. Use measured fitted-program
+  arrivals where available, otherwise a labeled workload with explicit assumptions.
+  Report backlog and oldest age over time, drain time or remaining work, elapsed
+  time, completed programs and recipients per second, worker pressure, save and
+  restore costs and model updates where observable. Compare against independent
+  equal-coverage checks. Use the current restricted learner to quantify the cost
+  of changing coverage. Report any lost capacity and any gain in resolved checks.
+- **SC-009** Demonstrate save, restart, rollback and any migration on local fixtures.
+  Recover frozen programs, outstanding work, model and optimizer state, random
+  and data order state, policy identities and eligibility. Verify the supported
+  device, decoding, worker, monitoring and profiling interfaces using shared
+  tests and applicable prior evidence. Exercise changed device behavior where
+  needed. Account for each experiment and remove superseded production code
+  and temporary diagnostics.
+- **SC-010** In local validation, exceed an estimate, finish a sample with no
+  new solutions, omit an optional metric and interrupt a comparison. Preserve
+  valid observations in each case. Resume only missing compatible work. Changing
+  the source on resume must prevent combining incompatible observations. Inject
+  a wrong result and verify that its candidate cannot be selected. Record any
+  device time requested and used, its purpose and what it resolved or left open.
 
 ## Assumptions
 
@@ -384,9 +456,9 @@ zero-iteration loops and programs near resource limits.
   evidence. Its 10,001-term stop and band definitions require an explicit
   amendment and migration decision before activation. This draft proposes the
   policy, without ratifying it or changing a running learner.
-- Universal coverage is the intended discovery behavior. Preserve the meaning of
-  existing restricted modes for historical replay. No old sampling or capacity
-  restriction can silently narrow a run advertised as universal.
+- Universal coverage replaces restricted matching modes. Preserve historical
+  data, policy identity and independent reproducibility. Retaining old search
+  paths, admission limits or identical future proposal streams is unnecessary.
 - Review is prospective. Withdrawing a discovery does not undo prior training
   updates. No automatic retraining, catalog downloading, mathematical proof,
   new instruction language, model architecture change or new accelerator
@@ -394,7 +466,7 @@ zero-iteration loops and programs near resource limits.
 - Keep partially correct programs out of positive training by default. A separate
   offline study may assess visible-only guidance. Any live behavioral change,
   migration trade-off or different evidence standard needs maintainer review.
-- Prefer local, reproducible component tests and replay. Aim for one short,
-  consolidated workstation check only where concurrent training can change the
-  choice. See [evidence and open comparisons](scoping.md) for provisional
-  measurements, sources and collection instructions.
+- Plan for zero dedicated HIP runs. If device evidence is necessary, aim for
+  one short combined check. Use routine training to observe long-term outcomes.
+  See [evidence and open comparisons](scoping.md) for the scope review, sources
+  and collection instructions.
