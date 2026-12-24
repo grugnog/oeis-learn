@@ -138,12 +138,12 @@ inputs for investigating a changed result.
 
 ## Governance
 
-This draft starts the new project’s version history. The maintainer adopts a version explicitly
-and records its ratification date here. Propose amendments with the reason and any effect on
+The maintainer adopts a version explicitly and records its ratification date here.
+Propose amendments with the reason and any effect on
 existing discoveries or saved runs. Review each feature specification against these principles
 and identify how historical evidence and checkpoints can be replayed. Use a major version for
 incompatible changes to principles, a minor version for compatible additions, and a patch for
 clarifications. The previous project’s
 rules remain available in the [legacy constitution](https://github.com/grugnog/oeis-learn/blob/9e066e3198d190a3436075d93d22456ee73298ea/.specify/memory/constitution.md).
 
-**Version**: 4.0.0-draft.1 | **Ratified**: Pending | **Last Amended**: 2026-12-24
+**Version**: 4.0.0 | **Ratified**: 2026-12-24 | **Last Amended**: 2026-12-24
