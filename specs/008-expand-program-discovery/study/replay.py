@@ -106,21 +106,35 @@ def measure(action):
     if "cgroup_usage_usec" in cost:
         own = sum(end[k] - outer[k] for k in ("process_s", "children_s"))
         cost["other_cpu_s"] = cost["cgroup_usage_usec"] / 1e6 - own
-    # Allow one accounting tick for sampling skew. This only requests a
-    # fresh paired timing. It never invalidates a scientific observation.
-    cost["contaminated"] = False
-    cost["warnings"] = []
-    if "other_cpu_s" not in cost:
-        cost["warnings"].append("cgroup CPU accounting unavailable")
-    elif cost["other_cpu_s"] > 1 / os.sysconf("SC_CLK_TCK"):
-        cost["contaminated"] = True
-        cost["warnings"].append("other CPU activity during sampling")
-    if cost.get("cgroup_nr_throttled") or cost.get("cgroup_throttled_usec"):
-        cost["contaminated"] = True
-        cost["warnings"].append("cgroup CPU throttling during sampling")
-    elif "cgroup_nr_throttled" not in cost and "cgroup_throttled_usec" not in cost:
-        cost["warnings"].append("CPU throttling counters unavailable")
+    cost["contaminated"], cost["warnings"] = isolation(cost)
     return value, cost
+
+
+def isolation(cost):
+    """Retry observed interference. Missing counters leave time unverified."""
+    # Allow one accounting tick for sampling skew.
+    tick = 1 / os.sysconf("SC_CLK_TCK")
+    retry = False
+    warnings = []
+    if "other_cpu_s" not in cost:
+        warnings.append("cgroup CPU accounting unavailable")
+    elif cost["other_cpu_s"] < -tick:
+        warnings.append("process and cgroup CPU accounting disagree")
+    elif cost["other_cpu_s"] > tick:
+        retry = True
+        warnings.append("other CPU activity during sampling")
+    if cost.get("cgroup_nr_throttled") or cost.get("cgroup_throttled_usec"):
+        retry = True
+        warnings.append("cgroup CPU throttling during sampling")
+    elif "cgroup_nr_throttled" not in cost and "cgroup_throttled_usec" not in cost:
+        warnings.append("CPU throttling counters unavailable")
+    return retry, warnings
+
+
+def timing_verified(pair):
+    """Require observability in the preflight and every arm, including on resume."""
+    costs = [pair["preflight"], *(arm["cost"] for arm in pair["observations"])]
+    return all(not warnings for _, warnings in map(isolation, costs))
 
 
 def observe(unit, arm, execute):
@@ -273,10 +287,14 @@ def run(root, receipts, settings, units, execute, *, setup=None, estimate_s=None
         if stop:
             status, cause = "paused", stop[0]
         summary = progress(None, status, cause)
-        clean = [k for k, pair in pairs.items() if not pair["contaminated"]]
+        # Unavailable counters are different from observed interference.
+        # Keep the completed work without rerunning it on an uninstrumented host.
+        retry = {k for k, pair in pairs.items() if pair["contaminated"]}
+        clean = [k for k, pair in pairs.items() if k not in retry and timing_verified(pair)]
         arms = {arm["arm"] for pair in pairs.values() for arm in pair["observations"]}
         summary.update(pending=[k for k in plan if k not in pairs], timing_pairs=clean,
-                       retry_timing=sorted(pairs.keys() - set(clean)),
+                       retry_timing=sorted(retry),
+                       unverified_timing=sorted(pairs.keys() - retry - set(clean)),
                        unsafe=sorted(unsafe), eligible=sorted(arms - unsafe))
         capture.write(root / "summary.json", summary)
         return dict(summary, pairs=pairs)

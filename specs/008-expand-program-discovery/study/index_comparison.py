@@ -191,7 +191,7 @@ def benchmark(pack, destination, groups, export):
 
     summary = run(destination, receipts, settings, units, execute)
     capture.write(destination / "samples.json", dict(study=summary["study"], groups=report(summary)))
-    print(json.dumps({k: summary[k] for k in ("completed", "pending", "unsafe", "retry_timing")}))
+    print(json.dumps({k: summary[k] for k in ("completed", "pending", "unsafe", "retry_timing", "unverified_timing")}))
 
 
 if __name__ == "__main__":

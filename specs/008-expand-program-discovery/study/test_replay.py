@@ -13,11 +13,15 @@ SETTINGS = dict(qualification="full", workers=1)
 UNITS = [Unit("cold", 8, ("a", "b")), Unit("warm", 19, ("b", "a"))]
 
 
+def quiet():
+    return {"cgroup_usage_usec": 0, "cgroup_nr_throttled": 0}
+
+
 @pytest.fixture(autouse=True)
 def local(monkeypatch, tmp_path):
     # Keep correctness tests independent of other processes and real clocks.
     monkeypatch.setattr(replay, "LOCK", tmp_path / "lock")
-    monkeypatch.setattr(replay, "snapshot", lambda: {})
+    monkeypatch.setattr(replay, "snapshot", quiet)
     monkeypatch.setattr(replay.time, "sleep", lambda seconds: None)
 
 
@@ -120,7 +124,7 @@ def test_exclusive_across_destinations(tmp_path):
 def test_competition_keeps_raw_evidence_and_repeats_only_affected_pair(tmp_path, monkeypatch, sample):
     snapshots = iter(range(100))
     monkeypatch.setattr(replay, "snapshot",
-                        lambda: {"cgroup_usage_usec": 1_000_000 * (next(snapshots) >= sample)})
+                        lambda: {**quiet(), "cgroup_usage_usec": 1_000_000 * (next(snapshots) >= sample)})
     seen = []
 
     def record(unit, arm):
@@ -183,12 +187,12 @@ def test_synthetic_controls_and_order():
 
 def test_persistent_interference_defers_only_timings(tmp_path, monkeypatch):
     samples = iter(range(100))
-    monkeypatch.setattr(replay, "snapshot", lambda: {"cgroup_usage_usec": next(samples) * 10**6})
+    monkeypatch.setattr(replay, "snapshot", lambda: {**quiet(), "cgroup_usage_usec": next(samples) * 10**6})
     noisy = compare(tmp_path)
     assert noisy["completed"] == 2 and not noisy["timing_pairs"]
     assert len(noisy["retry_timing"]) == 2
     assert len(list((tmp_path / "study/units").glob("*/*.json"))) == 4
-    monkeypatch.setattr(replay, "snapshot", lambda: {})
+    monkeypatch.setattr(replay, "snapshot", quiet)
     clean = compare(tmp_path)
     assert len(clean["timing_pairs"]) == 2 and not clean["retry_timing"]
 
@@ -210,10 +214,9 @@ def test_each_arm_has_independent_setup_and_frozen_observations(tmp_path):
 def test_throttled_pair_is_annotated_and_rechecked(tmp_path, monkeypatch):
     samples = iter(range(100))
     monkeypatch.setattr(replay, "snapshot",
-                        lambda: {"cgroup_nr_throttled": int(next(samples) >= 3)})
+                        lambda: {**quiet(), "cgroup_nr_throttled": int(next(samples) >= 3)})
     summary = compare(tmp_path)
     assert "throttl" in str(summary["warnings"])
-    assert "unavailable" in str(summary["warnings"])
     attempts = [json.loads(p.read_text()) for p in (tmp_path / "study/units").glob("*/*.json")]
     assert len(attempts) == 3 and len(summary["timing_pairs"]) == 2
     noisy, = [pair for pair in attempts if pair["contaminated"]]
@@ -227,7 +230,6 @@ def test_parallel_driver_process_cannot_start_second_clock(tmp_path):
 
     script = """
 import fcntl
-import os
 import sys
 with open(sys.argv[1], "r+") as f:
     try:
@@ -245,3 +247,35 @@ with open(sys.argv[1], "r+") as f:
     with replay.exclusive():
         assert start() == "blocked"
     assert start() == "acquired"
+
+
+@pytest.mark.parametrize("drop", ["cgroup_usage_usec", "cgroup_nr_throttled"])
+@pytest.mark.parametrize("sample", [1, 3, 5])
+def test_missing_isolation_counters_do_not_qualify_timing(tmp_path, monkeypatch, drop, sample):
+    samples = iter(range(100))
+
+    def clipped():
+        counters = quiet()
+        if next(samples) == sample:
+            del counters[drop]
+        return counters
+
+    monkeypatch.setattr(replay, "snapshot", clipped)
+    first = compare(tmp_path)
+    resumed = compare(tmp_path, lambda *_: pytest.fail("unexpected repeat of completed work"))
+    for summary in (first, resumed):
+        assert summary["completed"] == 2 and not summary["pending"]
+        assert summary["eligible"] == ["a", "b"] and "unavailable" in str(summary["warnings"])
+        assert not summary["retry_timing"]
+        key, = summary["unverified_timing"]
+        assert summary["pairs"][key]["unit"]["name"] == "cold"
+        assert set(summary["timing_pairs"]) == summary["pairs"].keys() - {key}
+
+
+def test_unaligned_process_and_group_accounting_does_not_qualify_timing(tmp_path, monkeypatch):
+    times = iter(range(100))
+    monkeypatch.setattr(replay, "resources", lambda: dict(
+        process_s=next(times), children_s=0, peak_process_rss_bytes=0))
+    summary = compare(tmp_path)
+    assert not summary["timing_pairs"] and len(summary["unverified_timing"]) == 2
+    assert len(list((tmp_path / "study/units").glob("*/*.json"))) == 2

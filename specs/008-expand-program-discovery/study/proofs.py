@@ -79,7 +79,7 @@ def compare(binary, panel, validation, directory):
 
     units = paired(["archived-loops"], ["direct", "simple", "proof"])
     result = run(directory, inputs, dict(fuel=16_000_000, case_count=64, probes=92), units, arm)
-    print(json.dumps({k: result[k] for k in ("timing_pairs", "retry_timing", "unsafe")}))
+    print(json.dumps({k: result[k] for k in ("timing_pairs", "retry_timing", "unverified_timing", "unsafe")}))
 
 
 if __name__ == "__main__":

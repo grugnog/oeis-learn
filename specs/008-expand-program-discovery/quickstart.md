@@ -56,6 +56,10 @@ themselves** after builds and tests have finished. Each paired run locks
 across all destinations for the same user on that machine. A lock cannot
 stop unrelated processes. Check the preflight, the measured cgroup
 deltas and the list of eligible timing pairs before comparing speed.
+Use only `timing_pairs` with correct answers. Observed interference
+appears in `retry_timing` after a noisy repeat. Missing or inconsistent
+CPU counters put the comparison in `unverified_timing`. Both retain
+correctness results. Resume requires an unchanged driver and inputs.
 
 Use [the private panel instructions](comparisons.md) to create
 `PACK`. With the original exports in `EXPORT`, provide a fresh private

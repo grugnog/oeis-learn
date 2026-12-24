@@ -285,3 +285,18 @@ interrupted writes and input checks, the Rust workspace passed again,
 97 focused application and 22 study tests passed together under two
 workers, and the 22 study tests passed again after pinning the source
 manifest. No device measurement or live learner activation took place.
+
+### Timing isolation audit
+
+A comparison needs both cgroup CPU usage and a throttling counter in
+the preflight and every arm. Missing counters, resets or a process total
+exceeding cgroup usage by more than one accounting tick leave its timing
+unverified. Retain completed observations across resume. Observed CPU
+interference or throttling still triggers a paired retry. The guard cannot
+exclude activity outside the cgroup or contention below its resolution.
+
+Rechecking the saved 100 index and 32 arithmetic preflights and arm
+records returned exactly the original five eligible index groups and zero
+arithmetic groups. No result above changed. The study suite passed all
+29 tests with two workers. Existing measurement directories are pinned
+to the original driver. For new comparisons use a fresh directory.
