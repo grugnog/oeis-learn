@@ -1,6 +1,12 @@
 """Prepare the revision-scoped visible index while holding the run's writer lock."""
 
+import filecmp
+import hashlib
+import json
 import os
+import re
+import tempfile
+from pathlib import Path
 import sqlite3
 import sys
 from contextlib import closing
@@ -53,3 +59,110 @@ def prepare_index(catalog, root, revision, stopped):
         os.replace(staging, path)
         fsync_directory(root)
     return str(path), metadata
+
+
+SPLIT = "visible-first-half-up-to-20/v1"
+PARSER = "catalog-signed-decimal/v1"
+
+
+def _digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _stamp(path):
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _inputs(root):
+    # A digest of the main database cannot attest to outstanding WAL pages.
+    paths = [root / "snapshot.json", root / "inventory.sqlite"]
+    for suffix in ("-journal", "-wal"):
+        sidecar = root / ("inventory.sqlite" + suffix)
+        if sidecar.exists() and sidecar.stat().st_size:
+            raise ValueError("uncommitted catalog inventory")
+    if (root / "result.json").exists():
+        paths.append(root / "result.json")
+    return {p.name: _stamp(p) for p in paths}
+
+
+def _publish(staging, target):
+    # Immutable segments. Compare contents on collision including when a
+    # previous build has been damaged. Never replace an existing reader's data.
+    try:
+        os.link(staging, target)
+    except FileExistsError:
+        if target.is_symlink() or not filecmp.cmp(staging, target, shallow=False):
+            raise ValueError("conflicting projection at content address")
+
+
+def project_catalog(catalog, root, *, stopped=lambda: False):
+    """Build under the publisher lock. Only pass the visible file to search."""
+    catalog, root = Path(catalog), Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    before = _inputs(catalog)
+    reader = _native.CatalogReader(str(catalog))
+    inventory = _digest(catalog / "inventory.sqlite")
+    objects = None
+    if "result.json" in before:
+        receipt = json.loads((catalog / "result.json").read_bytes())
+        if (receipt["snapshot"]["commit"] != reader.revision or receipt["status"] != "COMPLETE"
+                or receipt["objects_verified"] is not True
+                or receipt["inventory"]["sha256"] != "sha256:" + inventory):
+            raise ValueError("catalog inventory receipt mismatch")
+        objects = _digest(catalog / "result.json")
+    cursor = ""
+    missing = {}
+    seen = 0
+    with tempfile.TemporaryDirectory(dir=root) as directory:
+        stage = Path(directory)
+        projection = stage / "visible"
+        with projection.open("xb") as f:
+            while True:
+                if stopped():
+                    raise InterruptedError("visible build interrupted")
+                cursor, data, unavailable, count = reader.project_page(cursor)
+                if not count:
+                    break
+                f.write(bytes(data))
+                seen += count
+                missing.update(unavailable)
+            f.flush()
+            os.fsync(f.fileno())
+        if before != _inputs(catalog):
+            raise ValueError("changed catalog during projection")
+        name = _digest(projection)
+        _publish(projection, root / name)
+        manifest = dict(revision=reader.revision, parser=PARSER, split=SPLIT,
+                        inventory=inventory, objects=objects, visible=name,
+                        coverage=dict(available=seen - len(missing), unavailable=missing))
+        manifest["snapshot"] = _manifest_digest(manifest)
+        with (stage / "manifest").open("xb") as f:
+            f.write(json.dumps(manifest, sort_keys=True).encode())
+            f.flush()
+            os.fsync(f.fileno())
+        fsync_directory(root)
+        os.replace(stage / "manifest", root / "projection.json")
+        fsync_directory(root)
+    return manifest
+
+
+def _manifest_digest(manifest):
+    fields = {k: v for k, v in manifest.items() if k != "snapshot"}
+    payload = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(b"visible-projection/v1\x00" + payload).hexdigest()
+
+
+def read_projection(root, *, expected=None):
+    root = Path(root)
+    manifest = json.loads((root / "projection.json").read_bytes())
+    if (manifest.get("snapshot") != _manifest_digest(manifest)
+            or expected is not None and expected != manifest["snapshot"]):
+        raise ValueError("catalog snapshot mismatch")
+    name = manifest["visible"]
+    if (manifest["parser"] != PARSER or manifest["split"] != SPLIT
+            or not re.fullmatch("[a-f0-9]{64}", name) or (root / name).is_symlink()
+            or _digest(root / name) != name):
+        raise ValueError("incompatible projection policy or digest")
+    return manifest

@@ -85,3 +85,38 @@ Keep all numbered parts private. ZIP size controls segmentation only. It
 reports main-only, unavailable and conflicting sources independently. Test
 coverage includes reconstructed multi-part data and refusal to replace an
 existing output. Collection is for verification only.
+
+## Foundations
+
+- The public serial oracle reopens the original, authenticates the entire
+  stream, and executes the supplied frozen WASM independently per recipient.
+  The Rust projection builder accepts only the visible view. Its publication
+  is addressed by exact projected bytes, with separate inventory and snapshot
+  receipts for the owner. Missing prompts get explicit reasons. The generation
+  29 export lacks identifiers for its 451 omissions, so it can only supply
+  geometry and partial coverage. Do not use it as a production snapshot.
+- With a fixed learner and donor, swapping hidden sentinels and lengths left
+  the projection, decoded tokens and subsequent RNG unchanged across cache
+  temperatures. The serial oracle distinguished the hidden mismatch and
+  changed credit. The corruption, interruption and incomplete-source tests
+  preserve unknowns. These checks cover the isolated inputs. Repeat after
+  integration with completion and recovery ordering varied.
+- For correctness only, run `python -m pytest -q study` here and the
+  repository admission, provenance and visible-index groups. Synthetic
+  fault injection uses a lock per test. The study runner uses one shared
+  advisory lock across output directories. It records per-arm and preflight
+  cgroup deltas, flags competing CPU and quota throttling, rechecks noisy
+  pairs and keeps all receipts. With Rust compiling, an idle 300 ms negative
+  control saw 0.896 other CPU seconds and was flagged. No performance
+  inference uses this control. CPU pressure and bandwidth counters may be
+  unavailable, and host-level interference can remain undetected.
+
+On the locked release build the Rust runtime contract passed 13 cases.
+The public study, admission and visible-index checks passed 32 cases using
+two independent pytest workers. The stopped-publication replay and historical
+receipt checks use external inputs. Ordinary tests do not require them.
+For supplemental verification, pass the original ZIP directory and all
+numbered source parts to `python study/verification.py`. Check the ID set,
+part sequence and digests before consuming original bytes. The supplied
+digest is an export receipt, not an independent full inventory replay.
+The five provenance checks passed against the rebuilt Python extension.

@@ -1,4 +1,4 @@
-"""Independent model checks and offline recovery of the retired predecessor."""
+"""Evidence identities, independent model checks and predecessor recovery."""
 
 import hashlib
 import json
@@ -16,6 +16,23 @@ from . import _native
 from .archive_reader import open_reader, publication
 from .learning import Learner, targets
 from .state import check_model_receipt
+
+
+def binding_identity(structure, assignment, executable, guest):
+    """Return canonical binding bytes only after checking the supplied artifact."""
+    if isinstance(executable, dict):
+        executable = json.dumps(executable)
+    return _native.binding_identity(structure, assignment, executable, guest)
+
+
+def evaluation_identity(selected, snapshot, policy):
+    """Share a selection across origins within one visible snapshot and policy."""
+    return _native.evaluation_identity(selected, snapshot, policy)
+
+
+def identity_digest(content, *, stored=None):
+    """Address immutable bytes. Supply the stored bytes on every digest hit."""
+    return _native.identity_digest(content, stored)
 
 
 @torch.no_grad()

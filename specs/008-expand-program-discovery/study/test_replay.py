@@ -1,0 +1,220 @@
+"""Fault injection on small local observations. No historical inputs or timing assertions."""
+import json
+import signal
+
+import pytest
+
+import replay
+from replay import Result, Unit, run
+
+RECEIPTS = dict(catalog="fixture-v1", code="control-v1", panel="two", split="fixed",
+                guest=None, model=None, features=None)
+SETTINGS = dict(qualification="full", workers=1)
+UNITS = [Unit("cold", 8, ("a", "b")), Unit("warm", 19, ("b", "a"))]
+
+
+@pytest.fixture(autouse=True)
+def local(monkeypatch, tmp_path):
+    # Keep correctness tests independent of other processes and real clocks.
+    monkeypatch.setattr(replay, "LOCK", tmp_path / "lock")
+    monkeypatch.setattr(replay, "snapshot", lambda: {})
+    monkeypatch.setattr(replay.time, "sleep", lambda seconds: None)
+
+
+def zero(unit, arm):
+    return Result({"submitted": 8}, {"first": 0}, missing={"fuel": "not instrumented"})
+
+
+def compare(tmp_path, execute=zero, **kw):
+    return run(tmp_path / "study", RECEIPTS, SETTINGS, UNITS, execute, **kw)
+
+
+def test_overrun_missing_counter_and_zero_yield_are_evidence(tmp_path, capsys):
+    summary = compare(tmp_path, estimate_s=0)
+    assert summary["status"] == "completed" and not summary["pending"]
+    assert summary["completed"] == 2 and len(summary["timing_pairs"]) == 2
+    assert "estimate" in str(summary["warnings"])
+    for pair in summary["pairs"].values():
+        for arm in pair["observations"]:
+            assert arm["validity"] == "valid" and arm["completeness"] == "partial"
+            assert arm["missing"]["fuel"] and arm["outcomes"]["first"] == 0
+            assert arm["selection"] == "inconclusive"
+    progress = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert progress["elapsed_s"] >= 0 and progress["last_completion_ns"]
+    assert progress["resources"]["process_s"] >= 0 and progress["stop_cause"]
+
+
+@pytest.mark.parametrize("clean", [False, True])
+def test_resume_only_missing_pairs(tmp_path, clean):
+    seen = []
+
+    def stop(unit, arm):
+        if clean and unit.name == "cold" and arm == "b":
+            signal.raise_signal(signal.SIGINT)
+        elif unit.name == "warm":
+            raise KeyboardInterrupt
+        return zero(unit, arm)
+
+    before = compare(tmp_path, stop)
+    assert before["status"] == ("paused" if clean else "interrupted")
+    assert before["completed"] == len(before["pending"]) == 1
+    saved = next(iter(before["pairs"].values()))
+
+    def record(unit, arm):
+        seen.append((unit.name, arm))
+        return zero(unit, arm)
+
+    after = compare(tmp_path, record)
+    assert seen == [("warm", "b"), ("warm", "a")]
+    assert saved in after["pairs"].values() and not after["pending"]
+    assert compare(tmp_path, lambda *_: pytest.fail("unexpected repeat"))["completed"] == 2
+
+
+def test_changed_receipt_or_configuration_refuses_mixed_resume(tmp_path):
+    compare(tmp_path)
+    for receipts, settings in [(dict(RECEIPTS, catalog="changed"), SETTINGS),
+                               (RECEIPTS, dict(SETTINGS, workers=4))]:
+        with pytest.raises(ValueError, match="incompatible"):
+            run(tmp_path / "study", receipts, settings, UNITS, zero)
+    assert compare(tmp_path, lambda *_: pytest.fail("lost earlier pairs"))["completed"] == 2
+
+
+def test_corrupt_unit_only_is_quarantined(tmp_path):
+    before = compare(tmp_path)
+    bad, good = before["pairs"]
+    path, = (tmp_path / "study" / "units" / bad).glob("*.json")
+    path.write_text('{"broken":1}')
+    seen = []
+
+    def record(unit, arm):
+        seen.append(unit.name)
+        return zero(unit, arm)
+
+    after = compare(tmp_path, record)
+    assert after["quarantined"] and path.read_text() == '{"broken":1}'
+    assert after["pairs"][good] == before["pairs"][good]
+    assert seen == [before["pairs"][bad]["unit"]["name"]] * 2
+
+
+def test_one_wrong_result_excludes_the_arm_even_after_restart(tmp_path):
+    def wrong(unit, arm):
+        ids = [1, 3] if arm == "b" and unit.name == "warm" else [1, 2]
+        return Result({"lookups": 2}, {"ids": ids}, expected={"ids": [1, 2]})
+
+    first = compare(tmp_path, wrong)
+    for summary in (first, compare(tmp_path)):
+        assert summary["unsafe"] == ["b"] and summary["eligible"] == ["a"]
+        assert summary["completed"] == 2
+
+
+def test_exclusive_across_destinations(tmp_path):
+    def overlap(unit, arm):
+        with pytest.raises(BlockingIOError):
+            compare(tmp_path / "other")
+        return zero(unit, arm)
+
+    assert compare(tmp_path, overlap)["completed"] == 2
+
+
+@pytest.mark.parametrize("sample", [1, 5])  # preflight or second arm of first pair
+def test_competition_keeps_raw_evidence_and_repeats_only_affected_pair(tmp_path, monkeypatch, sample):
+    snapshots = iter(range(100))
+    monkeypatch.setattr(replay, "snapshot",
+                        lambda: {"cgroup_usage_usec": 1_000_000 * (next(snapshots) >= sample)})
+    seen = []
+
+    def record(unit, arm):
+        seen.append(unit.name)
+        return zero(unit, arm)
+
+    summary = compare(tmp_path, record)
+    assert seen.count("cold") == 4 and seen.count("warm") == 2
+    assert len(summary["timing_pairs"]) == 2
+    attempts = [json.loads(p.read_text()) for p in (tmp_path / "study/units").glob("*/*.json")]
+    noisy, = [pair for pair in attempts if pair["contaminated"]]
+    assert all(arm["validity"] == "valid" for arm in noisy["observations"])
+
+
+def test_discovery_windows_keep_counter_checks(tmp_path):
+    endpoint = dict(run_id="fixture", proposal_sources={}, save_generation=1,
+                    training_metrics={"optimizer_steps": 0}, elapsed_seconds=0,
+                    discovery_clock=dict(from_generation=1, scope="active", active_seconds=0,
+                                         save_stalls=0),
+                    discovery_events=dict(first_ids=0, first_by_band={}, first_by_route={},
+                                          first_by_source={}))
+
+    def measured(unit, arm):
+        return Result({}, {}, interval=(endpoint, endpoint))
+
+    row = next(iter(compare(tmp_path, measured)["pairs"].values()))["observations"][0]
+    assert row["work"]["interval"]["first_ids"] == 0
+    assert row["work"]["interval"]["undefined"]["per_active_hour"] == "zero denominator"
+
+
+def test_observed_order_and_duplicates_take_precedence():
+    from workloads import Arrival, slices
+    first = Arrival(10, "A000001", "(program (return $index))")
+    events = (first, first, Arrival(11, "A000002", first.program))
+    cold, warm = slices(observed=events)
+    assert (cold.cache, warm.cache) == ("cold", "warm")
+    assert cold.arrivals == warm.arrivals == events and cold.source == "observed"
+    with pytest.raises(ValueError, match="order"):
+        list(slices(observed=events[::-1]))
+
+
+def test_synthetic_controls_and_order():
+    from workloads import LOOP, controls, paired, slices
+    catalog = controls()
+    assert sum(all(i == v for i, v in pairs) for pairs in catalog.values()) >= 1000
+    assert any(pairs[-1][0] - pairs[-2][0] > 10_001 for pairs in catalog.values())
+    loads = {s.name: s for s in slices() if s.cache == "cold"}
+    assert all(s.source.startswith("synthetic") for s in loads.values())
+    typical = loads["591/s"].arrivals
+    assert len(typical) == 591 and typical[-1].ns < 10**9
+    assert loads["lighter"].arrivals[-1].ns > typical[-1].ns > loads["heavier"].arrivals[-1].ns
+    assert loads["burst"].arrivals[0].ns == loads["burst"].arrivals[1].ns
+    assert any(a.program == LOOP and catalog[a.origin][0][0] > 1_000_000 for a in typical)
+    assert len({(a.origin, a.program) for a in typical}) < len(typical)
+    assert all([(a.origin, a.program) for a in s.arrivals] ==
+               [(a.origin, a.program) for a in typical] for s in loads.values())
+    ab, ba = paired(["cold"], ("a", "b"), seeds=[8, 19])
+    assert ab.order == ba.order[::-1] and ab.seed == 8 and ba.seed == 19
+
+
+def test_persistent_interference_defers_only_timings(tmp_path, monkeypatch):
+    samples = iter(range(100))
+    monkeypatch.setattr(replay, "snapshot", lambda: {"cgroup_usage_usec": next(samples) * 10**6})
+    noisy = compare(tmp_path)
+    assert noisy["completed"] == 2 and not noisy["timing_pairs"]
+    assert len(noisy["retry_timing"]) == 2
+    assert len(list((tmp_path / "study/units").glob("*/*.json"))) == 4
+    monkeypatch.setattr(replay, "snapshot", lambda: {})
+    clean = compare(tmp_path)
+    assert len(clean["timing_pairs"]) == 2 and not clean["retry_timing"]
+
+
+def test_each_arm_has_independent_setup_and_frozen_observations(tmp_path):
+    buffer = []
+
+    def setup(unit, arm):
+        buffer[:] = [arm]
+
+    def execute(unit, arm):
+        return Result({}, {"answer": buffer}, expected={"answer": [arm]})
+
+    summary = compare(tmp_path, execute, setup=setup)
+    for pair in summary["pairs"].values():
+        assert [r["outcomes"]["answer"][0] for r in pair["observations"]] == pair["unit"]["order"]
+
+
+def test_throttled_pair_is_annotated_and_rechecked(tmp_path, monkeypatch):
+    samples = iter(range(100))
+    monkeypatch.setattr(replay, "snapshot",
+                        lambda: {"cgroup_nr_throttled": int(next(samples) >= 3)})
+    summary = compare(tmp_path)
+    assert "throttl" in str(summary["warnings"])
+    assert "unavailable" in str(summary["warnings"])
+    attempts = [json.loads(p.read_text()) for p in (tmp_path / "study/units").glob("*/*.json")]
+    assert len(attempts) == 3 and len(summary["timing_pairs"]) == 2
+    noisy, = [pair for pair in attempts if pair["contaminated"]]
+    assert noisy["observations"][0]["cost"]["cgroup_nr_throttled"] == 1

@@ -2,6 +2,7 @@ use crate::{
     catalog::{Catalog, Terms},
     features, fit,
     grammar::{self, Prefix, VOCAB},
+    identity,
     language::parse,
     lowering::{lower, Lowered},
     matching::{Builder, Index},
@@ -289,6 +290,10 @@ impl CatalogReader {
         py.detach(|| json(&self.catalog.lock().unwrap().page(after, size)?))
             .map_err(err)
     }
+    fn project_page(&self, py: Python<'_>, after: &str)
+        -> PyResult<(String, Vec<u8>, Vec<(String, String)>, usize)> {
+        py.detach(|| self.catalog.lock().unwrap().project_page(after)).map_err(err)
+    }
     fn prompt(&self, entry: &str) -> PyResult<String> {
         let c = self.catalog.lock().unwrap();
         c.with_visible_prompt(entry, json).flatten().map_err(err)
@@ -458,16 +463,38 @@ fn validate_assignment(structure: &str, assignment: Vec<String>, ground: Option<
 
 #[pyfunction]
 fn validate_frozen(structure: &str, assignment: Vec<String>, wasm: &[u8], literals: Vec<String>) -> PyResult<()> {
-    let (program, ground) = score::grounded(structure, &assignment).map_err(err)?;
-    grammar::encode(&program).map_err(err)?;
-    if program.source != structure {
-        return Err(err("noncanonical archived structure"));
-    }
-    let expected = lower(&parse(&ground, false).map_err(err)?).map_err(err)?;
-    if expected.wasm != wasm || expected.literals != literals {
-        return Err(err("misaligned_binding"));
-    }
+    identity::validate_frozen(structure, &assignment, wasm, &literals).map_err(err)?;
     Ok(())
+}
+
+#[pyfunction]
+fn identity_bytes(domain: &str, fields: Vec<Bytes<'_>>) -> PyResult<Vec<u8>> {
+    let fields = fields.iter().map(|b| b.as_bytes()).collect::<Vec<_>>();
+    identity::encode(domain, &fields).map_err(err)
+}
+
+#[pyfunction(signature = (content, stored=None))]
+fn identity_digest(content: &[u8], stored: Option<&[u8]>) -> PyResult<String> {
+    identity::digest(content, stored).map_err(err)
+}
+
+#[pyfunction]
+fn prompt_identity(entry: &str, split: &str, terms: InputTerms) -> PyResult<Vec<u8>> {
+    identity::prompt(entry, split, &terms_from(terms)).map_err(err)
+}
+
+#[pyfunction]
+fn binding_identity(py: Python<'_>, structure: &str, assignment: Vec<String>, executable: &str,
+                    guest: &[u8]) -> PyResult<Vec<u8>> {
+    py.detach(|| {
+        let exe: Lowered = serde_json::from_str(executable).map_err(|e| e.to_string())?;
+        identity::binding(structure, &assignment, &exe, guest)
+    }).map_err(err)
+}
+
+#[pyfunction]
+fn evaluation_identity(binding: &[u8], snapshot: &str, policy: &str) -> PyResult<Vec<u8>> {
+    identity::evaluation(binding, snapshot, policy).map_err(err)
 }
 
 #[pyfunction(signature = (structure, assignment, indices, guest=None, rules=None))]
@@ -600,6 +627,15 @@ fn visible_batch(py: Python<'_>, jobs: Vec<(String, InputTerms)>, perfect_only: 
     })
     .map_err(err)
 }
+/// Replay the supplied artifact and limits, with a fresh execution per position.
+#[pyfunction]
+fn execute_frozen(py: Python<'_>, executable: &str, guest: &[u8], indices: Vec<String>) -> PyResult<String> {
+    py.detach(|| {
+        let exe: Lowered = serde_json::from_str(executable).map_err(|e| e.to_string())?;
+        with_runtime(guest, |rt| json(&rt.run(&exe, &indices)?))
+    }).map_err(err)
+}
+
 #[pyfunction(signature = (ground, indices))]
 fn execute(py: Python<'_>, ground: &str, indices: Vec<String>) -> PyResult<String> {
     py.detach(|| {
@@ -686,6 +722,11 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(threshold_observations, module)?)?;
     module.add_function(wrap_pyfunction!(validate_frozen, module)?)?;
+    module.add_function(wrap_pyfunction!(identity_bytes, module)?)?;
+    module.add_function(wrap_pyfunction!(identity_digest, module)?)?;
+    module.add_function(wrap_pyfunction!(prompt_identity, module)?)?;
+    module.add_function(wrap_pyfunction!(binding_identity, module)?)?;
+    module.add_function(wrap_pyfunction!(evaluation_identity, module)?)?;
     module.add_function(wrap_pyfunction!(stateful_witness, module)?)?;
     module.add_function(wrap_pyfunction!(edits, module)?)?;
     module.add("VISIBLE_INDEX_FORMAT", crate::matching::FORMAT)?;
@@ -710,5 +751,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(solver_work_limit, module)?)?;
     module.add_function(wrap_pyfunction!(visible_batch, module)?)?;
     module.add_function(wrap_pyfunction!(execute, module)?)?;
+    module.add_function(wrap_pyfunction!(execute_frozen, module)?)?;
     Ok(())
 }

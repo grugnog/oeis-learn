@@ -4,6 +4,7 @@ pub mod donors;
 pub mod features;
 pub mod fit;
 pub mod grammar;
+pub mod identity;
 pub mod language;
 pub mod lowering;
 pub mod runtime;

@@ -416,6 +416,29 @@ impl Catalog {
         }
         Ok(page)
     }
+    /// Only the builder owns the catalog connection. An index consumer gets
+    /// the signed projection, never a catalog handle or a verifier cursor.
+    #[cfg(feature = "pyo3")]
+    pub(crate) fn project_page(&self, after: &str) -> Result<(String, Vec<u8>, Vec<(String, String)>, usize)> {
+        let page = self.scan_page(after, 256)?;
+        let mut cursor = String::new();
+        let mut bytes = Vec::new();
+        let mut unavailable = Vec::new();
+        let size = page.len();
+        for row in page {
+            cursor = row.entry;
+            if let Some(p) = row.prompt {
+                let (indices, values): (Vec<_>, Vec<_>) = p.terms.into_iter().unzip();
+                serde_json::to_writer(&mut bytes, &(&cursor, indices, values))
+                    .map_err(|e| e.to_string())?;
+                bytes.push(b'\n');
+            } else {
+                unavailable.push((cursor.clone(), row.error.ok_or("missing coverage reason")?));
+            }
+        }
+        Ok((cursor, bytes, unavailable, size))
+    }
+
     /// The derived index owns this reader. Release each page and never mark a
     /// transient object/read failure as a completed inventory row.
     #[cfg(feature = "pyo3")]

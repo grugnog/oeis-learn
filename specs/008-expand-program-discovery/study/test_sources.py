@@ -40,3 +40,9 @@ def test_collect_full_sources_and_report_omissions(tmp_path):
     assert recovered == content
     with pytest.raises(FileExistsError):
         write(root, out, list(records))
+    from verification import originals
+    assert list(originals(parts, records)) == [("A000001", content)]
+    with pytest.raises(ValueError, match="digest"):
+        list(originals(parts[:1], records))
+    with pytest.raises(ValueError, match="membership"):
+        list(originals(parts, []))

@@ -218,3 +218,127 @@ fn resolved_imports_preserve_fresh_outcomes_and_never_reuse_transient_failure() 
     let answer = runtime.indexed(&exe).unwrap().execute("-4");
     assert_eq!(answer.value.as_deref(), Some("-1"));
 }
+
+#[test]
+fn identity_frames_reject_wrong_domains_versions_and_lengths() {
+    use oeis_core::identity::{decode, encode};
+    let fields: &[&[u8]] = &[b"-24", b"", b"\0\xff"];
+    let key = encode("test/v1", fields).unwrap();
+    assert_eq!(decode("test/v1", &key).unwrap(), fields);
+    assert_ne!(key, encode("test/v1", &[b"-2", b"4", b"\0\xff"]).unwrap());
+    assert_ne!(key, encode("test/v2", fields).unwrap());
+    assert!(decode("test/v2", &key).is_err());
+    assert!(encode("", fields).is_err());
+    for end in 0..key.len() {
+        assert!(decode("test/v1", &key[..end]).is_err());
+    }
+    let mut extra = key.clone();
+    extra.push(0);
+    assert!(decode("test/v1", &extra).is_err());
+    let mut version = key.clone();
+    version[7] += 1;
+    assert!(decode("test/v1", &version).is_err());
+    // Domain size, field count and first field size must be checked before allocation.
+    for offset in [8, 16 + "test/v1".len(), 24 + "test/v1".len()] {
+        let mut broken = key.clone();
+        broken[offset..offset + 8].fill(255);
+        assert!(decode("test/v1", &broken).is_err());
+    }
+}
+
+#[test]
+fn prompt_identities_preserve_exact_order_and_detect_collisions() {
+    use oeis_core::identity::{digest, prompt};
+    let wide = format!("-1{}", "0".repeat(512));
+    let terms = [("-3".to_owned(), wide), ("17".to_owned(), "0".into())];
+    let a = prompt("A000001", "s1", &terms).unwrap();
+    let b = prompt("A000002", "s1", &terms).unwrap();
+    assert_ne!(a, b);
+    assert_ne!(a, prompt("A000001", "s2", &terms).unwrap());
+    let mut changed = terms.clone();
+    changed.reverse();
+    assert_ne!(a, prompt("A000001", "s1", &changed).unwrap());
+    changed.reverse();
+    changed[1].1 = "-1".into();
+    assert_ne!(a, prompt("A000001", "s1", &changed).unwrap());
+    changed[1].0 = "-3".into();
+    assert!(prompt("A000001", "s1", &changed).is_err());
+    assert!(prompt("A000001", "s1", &[]).is_err());
+    // Force a colliding digest lookup. Only the bytes can establish equality.
+    let address = |_: &[u8]| [0u8; 32];
+    let objects = std::collections::HashMap::from([(address(&a), a.as_slice())]);
+    let resolve = |bytes: &[u8]| digest(bytes, objects.get(&address(bytes)).copied());
+    assert_eq!(resolve(&a), digest(&a, None));
+    assert!(resolve(&b).is_err());
+}
+
+#[test]
+fn integer_aliases_never_enter_prompt_or_binding_identities() {
+    use oeis_core::identity::{binding, prompt};
+    let source = "(program (return (param.get p0)))";
+    let exe = lower(&parse("(program (return (int 0)))", false).unwrap()).unwrap();
+    for alias in ["", "+0", "-0", "00", " 0", "0 ", "0_0", "٠"] {
+        assert!(binding(source, &[alias.into()], &exe, GUEST).is_err());
+        assert!(prompt("A000001", "s", &[(alias.into(), "0".into())]).is_err());
+        assert!(prompt("A000001", "s", &[("0".into(), alias.into())]).is_err());
+    }
+    assert!(binding(source, &[], &exe, GUEST).is_err());
+    assert!(binding(source, &["0".into(), "0".into()], &exe, GUEST).is_err());
+    assert!(binding(
+        "(program (return (param.get p9)))",
+        &["0".into()],
+        &exe,
+        GUEST
+    )
+    .is_err());
+    let non_writer = "(program (return (int 9)))";
+    let exe = lower(&parse(non_writer, false).unwrap()).unwrap();
+    assert!(binding(non_writer, &[], &exe, GUEST).is_err());
+}
+
+#[test]
+fn binding_identity_checks_artifacts_slots_limits_and_guest() {
+    use oeis_core::identity::{binding, decode, evaluation};
+    let distinct = "(program (return (sub (param.get p0) (param.get p1))))";
+    let shared = "(program (return (sub (param.get p0) (param.get p0))))";
+    let ground = "(program (return (sub (int 3) (int 3))))";
+    let mut exe = lower(&parse(ground, false).unwrap()).unwrap();
+    let pair = ["3".to_owned(), "3".to_owned()];
+    let a = binding(distinct, &pair, &exe, GUEST).unwrap();
+    let b = binding(shared, &pair[..1], &exe, GUEST).unwrap();
+    assert_ne!(
+        a, b,
+        "one shared slot and two slots give the same WASM and literals"
+    );
+    let fields = decode("binding/v1", &a).unwrap();
+    assert_eq!(fields[1], distinct.as_bytes());
+    assert_eq!(
+        decode("parameters/v1", fields[2]).unwrap(),
+        [b"bigint".as_slice(), b"3", b"bigint", b"3"]
+    );
+    assert_eq!(fields[3], ground.as_bytes());
+    assert_eq!(fields[5], exe.wasm.as_slice());
+    let evaluation_a = evaluation(&a, "visible", "policy").unwrap();
+    assert_ne!(evaluation_a, evaluation(&b, "visible", "policy").unwrap());
+    assert_ne!(evaluation_a, evaluation(&a, "revised", "policy").unwrap());
+    assert_ne!(evaluation_a, evaluation(&a, "visible", "v2").unwrap());
+    assert!(evaluation(&evaluation_a, "visible", "policy").is_err());
+    assert_ne!(
+        a,
+        binding(distinct, &pair, &exe, b"different guest").unwrap()
+    );
+    exe.rules.fuel -= 1;
+    assert_ne!(a, binding(distinct, &pair, &exe, GUEST).unwrap());
+    exe.rules = Rules::default();
+    exe.rules.memory_bytes /= 2;
+    assert_ne!(a, binding(distinct, &pair, &exe, GUEST).unwrap());
+    exe.rules.abi = "unrecognized".into();
+    assert!(binding(distinct, &pair, &exe, GUEST).is_err());
+    exe.rules = Rules::default();
+    exe.literals[1] = "-4".into();
+    assert!(binding(distinct, &pair, &exe, GUEST).is_err());
+    assert!(binding(distinct, &["-4".into(), "3".into()], &exe, GUEST).is_err());
+    assert_ne!(a, binding(distinct, &exe.literals, &exe, GUEST).unwrap());
+    exe.wasm[0] ^= 1;
+    assert!(binding(distinct, &exe.literals, &exe, GUEST).is_err());
+}
