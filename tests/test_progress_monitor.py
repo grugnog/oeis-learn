@@ -278,6 +278,21 @@ def test_rewrite_alerts_distinguish_numeric_from_resource_failures():
     assert "57 skipped" in lines
 
 
+def test_current_rewrite_alerts_separate_rule_failures_and_fuel_effects():
+    frame = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["frame"]
+    row = sample(20, 1, 2, 3, 4)
+    counters = dict(comparisons=4, reused=1, unavailable=0, visible_events=0,
+                    effects=dict(fuel_triggered=2, fuel_resolved=3),
+                    by_rule={"unused-local": dict(effects=dict(fuel_triggered=2))})
+    row["rewrite_checks"] = {"training": counters}
+    lines = "\n".join(frame(row, row, row, 0, False))
+    assert "Rewrites (training)" in lines and "fuel_triggered=2" in lines and "fuel_resolved=3" in lines
+    assert "unused-local" in lines and "ALERT" not in lines
+    row["rewrite_checks"]["maintenance"] = dict(counters, effects={"invalid_change": 1})
+    lines = "\n".join(frame(row, row, row, 0, False))
+    assert "Rewrites (maintenance)" in lines and "ALERT" in lines and "invalid_change=1" in lines
+
+
 def test_original_bands_measure_complete_sources_across_all_boundaries():
     from oeis_learn import qualification
 

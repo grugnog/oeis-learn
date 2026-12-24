@@ -13,7 +13,7 @@ from pathlib import Path
 import sqlite3
 import zlib
 
-from . import _native, matching, native_workers, qualification, rewrite_failures
+from . import _native, matching, native_workers, qualification, rewrite, rewrite_failures, rewrite_metrics
 from .compact import publication_transaction
 from .tested import encode, TestedStore
 from .timing import record_sample
@@ -81,18 +81,20 @@ class EvaluationWorker:
         # Once matching finishes, late verifier responses cannot change
         # the correction candidates or the visible match classification.
         comparisons = []
-        if "comparing" in state:
-            from .rewrite import advance_comparison
+        comparison_positions = visible_positions = 0
+        fallback = False
+        if "probes" in state:
+            delta = state["comparing"]
+        elif "comparing" in state:
             delta = state["comparing"]
             group.recipients = tuple(delta["survivors"])
-            info = advance_comparison(self.verifier.reader, group, delta, state.get("pair"),
-                                      lease.limit, cache=self.store)
+            info = rewrite.advance_comparison(self.verifier.reader, group, delta, state.get("pair"),
+                                              lease.limit, cache=self.store)
+            comparison_positions = info["positions"]
             comparisons = info["comparisons"]
             state["pair"] = info["checkpoint"]
             if info["complete"]:
-                if not info["accepted"]:
-                    return native_workers.frame_advance(lease, pack(
-                        dict(fallback=True, comparisons=comparisons, counts=dict(slices=1))))
+                fallback = not info["accepted"] or state.pop("probe_failed", False)
                 state["visible"] = published = state.pop("comparing")
                 state.pop("pair")
         elif delta is None:
@@ -106,15 +108,44 @@ class EvaluationWorker:
             if review and not review.get("universal"):
                 delta["survivors"] = [e for e in delta["survivors"] if e == review["entry"]]
             stalled = not delta["complete"] and delta["new_calls"] == 0
-            if payload.get("compare") and (delta["complete"] or stalled):
-                state["comparing"] = delta
-            elif delta["complete"] or stalled:
-                published = delta
-                state["visible"] = delta
+            if delta["complete"] or stalled:
+                changed = any(map(rewrite.changed, group.proposals))
+                # Every changed candidate reaching qualification gets a full
+                # paired check. Pure training misses need no b-file scan.
+                full = bool(payload.get("compare") or delta["survivors"])
+                probes = rewrite.visible_probes(group, delta, answers, full) if changed else None
+                if changed and (probes or full):
+                    state["comparing"] = delta
+                    if probes:
+                        state["probes"] = probes
+                else:
+                    state["visible"] = published = delta
             if stalled:
                 unresolved["visible"] = "execution"
         else:
             group.recipients = tuple(delta["survivors"])
+        if "probes" in state:
+            group.recipients = tuple(delta["survivors"])
+            probes = state["probes"]
+            result, visible_positions = rewrite.advance_probes(group, probes, lease.limit)
+            if result is not None:
+                del state["probes"]
+                comparisons = result
+                failed = any(row["evidence"]["disposition"] != "improvement" for row in result)
+                if probes["full"]:
+                    state["probe_failed"] = failed
+                else:
+                    fallback = failed
+                    state["visible"] = published = state.pop("comparing")
+        if fallback or (review and review.get("stage_only") and published is not None):
+            # A failed selection must never leak its visible deltas. Stage-only
+            # maintenance records a choice but cannot publish a recipient.
+            stats = json.loads(group.work.stats())
+            counts = dict(slices=1, maintenance_slices=int(bool(review)),
+                          guest_calls=stats["calls"], fuel=stats["fuel_used"], retries=stats["retries"],
+                          comparison_positions=comparison_positions, visible_comparison_positions=visible_positions)
+            return native_workers.frame_advance(lease, pack(dict(
+                fallback=fallback, comparisons=comparisons, counts=counts)))
         stage = "group"
         if "visible" in state:
             stage = "check"
@@ -173,7 +204,8 @@ class EvaluationWorker:
             for retry in check.get("retries", []):
                 for limit, _ in retry["attempts"]:
                     observations[f"tier_{limit}"] += retry["end"] - retry["start"]
-        observations["maintenance_slices"] = int(bool(review))
+        observations.update(maintenance_slices=int(bool(review)), comparison_positions=comparison_positions,
+                            visible_comparison_positions=visible_positions)
         observations["programs"] = int(status == "finished")
         payload = pack(dict(publication=batch, comparisons=comparisons, visible=published, status=status, stage=stage,
                             progress=state if status != "finished" else None,
@@ -197,7 +229,7 @@ class FittedReplay:
         self.root = Path(root)
         self.catalog = Path(catalog)
         self.root.mkdir(parents=True, exist_ok=True)
-        self.rules = tuple(_native.REWRITE_RULES if rules is None else rules)
+        self.rules = tuple(_native.DISCOVERY_REWRITE_RULES if rules is None else rules)
         self.compare_rewrites = compare_rewrites
         self.saved = None
         self.generation = 0
@@ -252,6 +284,9 @@ class FittedReplay:
                 CREATE TABLE IF NOT EXISTS proposals_seen(id TEXT PRIMARY KEY, digest TEXT, failed BLOB);
                 CREATE TABLE IF NOT EXISTS evaluation_counts(key TEXT PRIMARY KEY, n INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS comparison_log(key TEXT PRIMARY KEY,data BLOB);
+                CREATE TABLE IF NOT EXISTS rewrite_counts(
+                    channel TEXT,rule TEXT,metric TEXT,n INTEGER NOT NULL,PRIMARY KEY(channel,rule,metric)
+                ) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS visible_behaviors(id BLOB PRIMARY KEY) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS visible_delivery(seq INTEGER PRIMARY KEY, request BLOB, delta BLOB);
             """)
@@ -367,11 +402,25 @@ class FittedReplay:
                     self.ledger.finish(lease)
                     self.service.finish(target["job"], target["number"], {}, "stale")
                     return checksum
+                channel = "maintenance" if target else "training"
                 for row in reply["comparisons"]:
+                    row["channel"] = channel
+                    if target:
+                        row["job"] = target["job"]
                     self.db.execute("INSERT INTO comparison_log VALUES(?,?)", (row["key"], pack(row)))
                     rewrite_failures.revoke_on_difference(self, row)
+                rewrite_metrics.record(self.db, channel, reply["comparisons"])
+                if target and target.get("stage_only") and "fallback" in reply:
+                    proposals = unpack(lease.results[0])["proposals"]
+                    original = reply["fallback"] or rewrite_failures.affected_selection(self.db, proposals)
+                    staged = proposals[0]["rewrite"]["original" if original else "selected"]
+                    self.ledger.finish(lease)
+                    self.service.finish(target["job"], target["number"], dict(staged=staged), "done")
+                    self.count(spill_bytes=spilled, **reply["counts"])
+                    return checksum
                 batch = reply.get("publication")
                 if reply.get("fallback") or batch and rewrite_failures.affected_selection(self.db, batch["proposals"]):
+                    self.count(spill_bytes=spilled, **reply["counts"])
                     self._restore_originals(lease)
                     return checksum
                 if reply["status"] == "finished":
@@ -492,6 +541,13 @@ class FittedReplay:
             pool.close()
             self.ledger.recover()
 
+    def rewrite_settings(self):
+        return dict(rewrite_rules=list(self.rules), rewrite_guard="validation",
+                    comparison_rate=100 if self.compare_rewrites else 0)
+
+    def rewrite_report(self):
+        return rewrite_metrics.report(self.db)
+
     def stats(self):
         data = Counter(dict(self.db.execute("SELECT key,n FROM evaluation_counts")), **self.ledger.stats())
         data["offered"], data["sampled"], data["used"] = self.db.execute(
@@ -499,6 +555,11 @@ class FittedReplay:
         data["pending_checks"] = data["visible_recipients"] + data["resumed"] - data["checked"]
         data["exhausted"] = data["stop_fuel_exhausted"]
         data["source_limited"] = data["stop_source_limited"]
+        # Expose bounded counter names to the portable profiler. Keep the
+        # individual traces and per-rule breakdown in the local archive.
+        for channel, metric, n in self.db.execute(
+                "SELECT channel,metric,n FROM rewrite_counts WHERE rule=''"):
+            data[f"rewrite.{channel}.{metric}"] = n
         return data
 
     def save(self, bundle):

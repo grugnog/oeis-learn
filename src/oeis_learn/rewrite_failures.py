@@ -29,14 +29,17 @@ def case_identity(rewrite):
     comparison = rewrite.get("comparison") or {}
     pair = comparison.get("first_difference")
     disposition = rewrite["disposition"]
-    if disposition not in FAILURES:
-        raise ValueError("expected a failed rewrite")
     if pair:
         if len(pair) != 2 or pair[0]["index"] != pair[1]["index"] or not rewrite.get("proposed"):
             raise ValueError("invalid first difference")
         qualification.integer_key(pair[0]["index"])
     elif disposition == "rejected" or comparison.get("stop_reason") == "dual_exhaustion":
         raise ValueError("missing first difference")
+    if disposition not in FAILURES and not (
+        disposition == "improvement" and pair and pair[1]["outcome"] == "value"
+        and pair[0]["outcome"] in ("fuel_exhausted", "memory_exhausted")
+    ):
+        raise ValueError("expected a rewrite failure or recovery")
     # The original comparison policy recorded both outcomes without a stop_reason.
     replayable = bool(pair and comparison["disposition"] == disposition
                       and all(side["outcome"] != "worker_failure" for side in pair))
@@ -95,7 +98,7 @@ def write_cases(archive, rows, guests):
                 occurrences += 1
                 if key not in seen:
                     seen.add(key)
-                    reason = failure_reason(rewrite)
+                    reason = event.get("effect") or failure_reason(rewrite)
                     reasons[reason] += 1
                     diagnostics += int(not replayable)
                     cases.write(encoded(dict(event, reason=reason, replayable=replayable, rewrite=rewrite)))
@@ -195,14 +198,12 @@ def replay_failures(path):
                 if not replayable:
                     diagnostics += 1
                     continue
-                if rewrite["policy"] not in ("frozen-comparison/v1", "frozen-comparison/v2", "full-comparison/v1"):
+                if rewrite["policy"] not in ("frozen-comparison/v1", "frozen-comparison/v2",
+                                             "full-comparison/v1", "full-comparison/v2"):
                     raise ValueError(f"unsupported comparison policy at {key}")
                 expected = rewrite["comparison"]
                 index = expected["first_difference"][0]["index"]
-                result = json.loads(_native.compare_frozen(
-                    frozen_program(rewrite["original"]), frozen_program(rewrite["proposed"]),
-                    guests[digest], [index],
-                ))
+                result = replay_pair(rewrite, guests[digest], index)
                 if (result["disposition"] != expected["disposition"]
                         or result["first_difference"] != expected["first_difference"]
                         or ("stop_reason" in expected and result["stop_reason"] != expected["stop_reason"])):
@@ -250,7 +251,20 @@ def run_command(args):
         return 1
 
 
-def full_replay(row):
+def replay_pair(saved, guest, index):
+    from . import _native
+
+    programs = [frozen_program(saved[key]) for key in ("original", "proposed")]
+    result = json.loads(_native.compare_frozen(*programs, guest, [index]))
+    if result["disposition"] == "improvement":
+        # The short comparison API stores only the recovered value. Recheck
+        # both sides so the original kind of exhaustion is authenticated too.
+        result["first_difference"] = [
+            json.loads(_native.execute_frozen(p, guest, [index]))[0] for p in programs]
+    return result
+
+
+def full_replay(row, witness=None):
     """Reproduce one full-window witness independently of current catalog data."""
     from . import _native, rewrite
 
@@ -259,7 +273,7 @@ def full_replay(row):
     if (saved["policy"] != rewrite.FULL_COMPARISON
             or hashlib.sha256(guest).hexdigest() != saved["guest_sha256"]):
         raise ValueError("incompatible comparison policy or guest")
-    witness = evidence.get("first_difference") or evidence.get("first_inconclusive")
+    witness = witness or evidence.get("first_difference") or evidence.get("first_inconclusive")
     if witness is None:
         if evidence.get("disposition") == "rejected":
             raise ValueError("missing comparison difference")
@@ -268,8 +282,7 @@ def full_replay(row):
     if left["index"] != right["index"]:
         raise ValueError("inconsistent comparison inputs")
     qualification.integer_key(left["index"])
-    observed = json.loads(_native.compare_frozen(
-        frozen_program(saved["original"]), frozen_program(saved["proposed"]), guest, [left["index"]]))
+    observed = replay_pair(saved, guest, left["index"])
     if (observed["disposition"] != evidence["disposition"]
             or observed["first_difference"] != [left, right]):
         raise ValueError("could not reproduce archived comparison")
@@ -342,7 +355,20 @@ def revoke_on_difference(session, row):
             raise ValueError("conflicting comparison receipt")
     if row["evidence"]["disposition"] != "rejected":
         return 0
-    full_replay(row)
+    # Only a definite semantic change warrants revoking other bindings.
+    # A resource loss still rejects this selection. A later wrong integer
+    # takes precedence even if the first difference was an exhausted call.
+    effects = row["evidence"]["effects"]
+    for kind in ("numeric_disagreement", "invalid_change"):
+        if kind in effects:
+            witness = effects[kind]["first"]
+            observed = full_replay(row, witness)
+            left, right = (s["outcome"] for s in observed["first_difference"])
+            if {left, right} not in ({"value"}, {"value", "invalid_operation"}):
+                raise ValueError("invalid semantic difference")
+            break
+    else:
+        return 0
     version = row["replay"]["version"]
     trace = sorted(set(row["replay"]["trace"]))
     if not trace or not set(trace) <= set(row["rules"]):
@@ -370,10 +396,23 @@ def revoke_on_difference(session, row):
         return len(withdrawn)
 
 
+def comparison_events(evidence):
+    effects = evidence.get("effects", {})
+    yield from effects.items()
+    if not effects and evidence["disposition"] in FAILURES:
+        # Older saves have a single witness and no per-position counts.
+        first = evidence["first_difference"] or evidence["first_inconclusive"]
+        if first:
+            yield None, dict(first=first, count=None)
+        else:
+            yield "comparison_unavailable", dict(first=None, count=0)
+
+
 def _export_current(state, since, stream):
     """Subtract the saved comparison keys at the requested lower boundary."""
     from . import _native
     from .evaluation import unpack
+    from .rewrite import effect_disposition
     from .state import RecoveryPoints
 
     points = RecoveryPoints(state)
@@ -398,7 +437,7 @@ def _export_current(state, since, stream):
                 row = unpack(raw)
                 evidence = row["evidence"]
                 disposition = evidence["disposition"]
-                if disposition not in FAILURES:
+                if disposition not in FAILURES and not evidence.get("effects"):
                     continue
                 if row["key"] != key:
                     raise ValueError("changed comparison key")
@@ -407,17 +446,23 @@ def _export_current(state, since, stream):
                 if hashlib.sha256(guest).hexdigest() != saved["guest_sha256"]:
                     raise ValueError("missing recorded guest")
                 guests[saved["guest_sha256"]] = guest
-                first = evidence["first_difference"] or evidence["first_inconclusive"]
-                pair = [first["original"], first["replacement"]] if first else None
-                comparison = dict(disposition=disposition, first_difference=pair)
-                if pair:
-                    comparison["stop_reason"] = "difference" if disposition == "rejected" else "dual_exhaustion"
-                rewrite = dict(saved, rules=row["rules"], disposition=disposition,
-                               comparison=comparison, inputs=evidence)
-                case, replayable = case_identity(rewrite)
-                event = dict(case_id=case, entry=row["entry"], audit_id=key, proposal=row["proposal"],
-                             observed_through=head)
-                yield event, rewrite, replayable
+                for kind, item in comparison_events(evidence):
+                    first = item["first"]
+                    pair = [first["original"], first["replacement"]] if first else None
+                    disposition = effect_disposition(kind) if kind and pair else evidence["disposition"]
+                    comparison = dict(disposition=disposition, first_difference=pair)
+                    if kind == "worker_failure":
+                        comparison["stop_reason"] = "worker_failure"
+                    elif pair:
+                        comparison["stop_reason"] = {"rejected": "difference", "improvement": "complete",
+                                                     "inconclusive": "dual_exhaustion"}[disposition]
+                    rewrite = dict(saved, rules=row["rules"], disposition=disposition,
+                                   comparison=comparison, inputs=evidence)
+                    case, replayable = case_identity(rewrite)
+                    event = dict(case_id=case, entry=row["entry"], audit_id=key, proposal=row["proposal"],
+                                 observed_through=head, channel=row.get("channel"), scope=row.get("scope"),
+                                 status=row["status"], effect=kind, positions=item["count"], job=row.get("job"))
+                    yield event, rewrite, replayable
 
         with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             report = write_cases(archive, rows(), guests)

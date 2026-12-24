@@ -1055,6 +1055,11 @@ def test_migration_resume_rebuild_and_activate(stopped_publication, tmp_path, mo
     with CurrentArchive(publication.catalog, destination) as current:
         assert current.verified_structures == 3
         assert len(current.entry_ids) == 1
+        summary = current.saved["summary"]
+        assert summary["rewrite_guard"] == "validation"
+        assert summary["rewrite_rules"] == list(current.rules)
+        assert summary["rewrite_checks"] == current.rewrite_report()
+        assert "rewrite_metrics" in summary["historical"]
         check_predictions(current.db)
         assert current.db.execute("SELECT count(*) FROM historical_audits").fetchone() == (5,)
         saved = current.saved["bundle"]

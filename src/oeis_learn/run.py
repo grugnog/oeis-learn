@@ -293,7 +293,7 @@ class Run:
             seed_state = bundle["rng"]["search"] if bundle else self.rng.getstate()
             self.allocation, self.archive_transfer = restore_allocation(
                 bundle, prior, seed_state, self.allocation_policy, self.requested_transfer)
-            settings.update(archive_transfer=self.archive_transfer,
+            settings.update(self.archive.rewrite_settings(), archive_transfer=self.archive_transfer,
                             discovery_policy=self.allocation.identity, allocation=self.allocation.report()["policy"],
                             independent_draw_rate=self.allocation.policy.independent_floor)
             settings.pop("trial_allocations", None)
@@ -1538,9 +1538,8 @@ class Run:
             discovery = self.current_discovery.report()
             counts.update(current_progress(self.archive.db, self.archive.stats(), live=self.archive,
                                            events=self.current_discovery.membership))
-            counts.update(current_discovery=discovery,
-                          comparison_rate=100 if self.archive.compare_rewrites else 0,
-                          rewrite_rules=list(self.archive.rules),
+            counts.update(self.archive.rewrite_settings(), current_discovery=discovery,
+                          rewrite_checks=self.archive.rewrite_report(),
                           discovery_policy=self.allocation.identity, allocation=self.allocation.report(),
                           independent_draw_rate=self.allocation.policy.independent_floor)
             if self.archive.detailed:

@@ -847,13 +847,21 @@ mod rewrites;
 fn seeded_typed_rewrites_respect_limits_slots_and_lazy_paths() {
     use oeis_core::{comparison::compare, lowering::lower, runtime::Runtime, GUEST};
     let mut rt = Runtime::new(GUEST).unwrap();
-    let rules = ["dominated-store", "bound-conversion", "same-arm", "repeated-term",
-                 "unused-local", "invariant-store"];
+    let isolated = [
+        "dominated-store",
+        "bound-conversion",
+        "same-arm",
+        "repeated-term",
+        "unused-local",
+        "invariant-store",
+    ];
+    let current = oeis_core::simplify::discovery_rules();
+    let enabled = current.iter().map(String::as_str).collect::<Vec<_>>();
     let inputs = ["-2147483648", "-1", "0", "1", "2147483647", "2147483648"].map(String::from);
-    for seed in 1..=32 {
+    for (seed, rules) in (1..=32).flat_map(|i| [(i, isolated.as_slice()), (i, enabled.as_slice())]) {
         let source = rewrites::program(seed);
         for value in ["-1", "2147483647", "2147483648"] {
-            let (target, _, _) = checked_target(&source, &rules, &[value]);
+            let (target, _, _) = checked_target(&source, rules, &[value]);
             if source == target { continue; }
             let package = |s: &str| {
                 let ground = s.replace("(param.get p0)", &format!("(int {value})"));
@@ -901,7 +909,7 @@ fn reduced_control_witnesses_preserve_both_invalid_boundaries() {
 
 #[test]
 fn disjoint_literal_dispatch_retains_old_policy_and_guard() {
-    use oeis_core::simplify::{RULES, TRIAL_RULES, TRIAL_VERSION};
+    use oeis_core::simplify::{DISCOVERY_VERSION, RULES, TRIAL_RULES};
     let source = "(program (return (add (param.get p0) (to_bigint (control 1)))))";
     let binding = ["7".to_string()];
     let run = |names: &[&str]| {
@@ -914,7 +922,7 @@ fn disjoint_literal_dispatch_retains_old_policy_and_guard() {
     assert_eq!(baseline.assignment, trial.assignment);
     assert_eq!(baseline.slot_map, trial.slot_map);
     assert_eq!(baseline.trace, trial.trace);
-    assert_eq!(trial.version, TRIAL_VERSION);
+    assert_eq!(trial.version, DISCOVERY_VERSION);
     assert_eq!(trial.trace, ["control-literal"]);
     assert_eq!(run(&["literal-neutral", "disjoint-literals"]).structure, source);
     assert_eq!(run(&["disjoint-literals"]).structure, source);
@@ -959,4 +967,27 @@ fn literal_dispatch_and_native_locals_use_real_lowering_and_guest_fuel() {
         if i == "844" { assert_eq!(bad.outcome, "fuel_exhausted"); }
         eprintln!("A096053 index={i} original={fuel} native={after} unsafe={unsafe_cost} wasm={bytes}/{size}");
     }
+}
+
+#[test]
+fn discovery_rules_preserve_previous_selection_and_apply_proven_reductions() {
+    use oeis_core::simplify::{discovery_rules, normalize, DISCOVERY_VERSION};
+    let rules = discovery_rules();
+    let src = "(program (local $b0 bigint) (local $c0 control) (local $c1 control) (loop $c0 (to_control $index) (set $b0 (add (get $b0) $index))) (set $c1 (to_control $index)) (return (get $b0)))";
+    let target = normalize(src, Some(&rules), Some(&[])).unwrap();
+    assert_eq!(target.version, DISCOVERY_VERSION);
+    assert_eq!(target.rules, rules);
+    assert!(target.trace.iter().any(|s| s == "dominated-store"));
+    assert!(target.trace.iter().any(|s| s == "unused-local"));
+    assert!(!target.structure.contains("$c1"));
+    assert!(target.structure.contains("(to_control $index)"));
+    assert_eq!(
+        normalize(&target.structure, Some(&rules), Some(&[]))
+            .unwrap()
+            .structure,
+        target.structure
+    );
+    assert!(!rules
+        .iter()
+        .any(|s| matches!(s.as_str(), "same-arm" | "repeated-term" | "invariant-store")));
 }

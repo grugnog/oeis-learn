@@ -334,7 +334,11 @@ def test_rebuild_verification_review_preserves_units_and_redacts_private_data(tm
     import profile_review as review
 
     m, tables = synthetic(review, 0)
-    w = profile_cli.report.training([published(), published(15, 3)])
+    end = published(15, 3)
+    end["verification"].update({"rewrite.training.effects.fuel_triggered": 2,
+                                "rewrite.maintenance.windows.invalid_change": 1,
+                                "rewrite.training.effects.PRIVATE-canary": 99})
+    w = profile_cli.report.training([published(), end])
     tables["windows"] = [review.window_record("system", w)]
     tables["opportunities"] = review.findings(tables["windows"])
     review.pack(tmp_path, m, tables)
@@ -347,6 +351,8 @@ def test_rebuild_verification_review_preserves_units_and_redacts_private_data(tm
     summary = review.rebuild(path, tmp_path / "portable")
     report = summary["windows"]["system"]["verification"]
     assert report["net"] == -2 and report["rates"]["calls_per_check"] == 1.5
+    assert report["counters"]["rewrite.training.effects.fuel_triggered"] == 2
+    assert report["counters"]["rewrite.maintenance.windows.invalid_change"] == 1
     assert summary["windows"]["system"]["first_ids"] == 2
     assert report["rates"]["first_current_per_1000_fits"] == 250
     assert report["rates"]["pairs_per_active_second"] == 16 / 5

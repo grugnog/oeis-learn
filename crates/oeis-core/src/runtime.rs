@@ -273,6 +273,11 @@ struct Ledger {
 }
 
 impl ExecutionOwner {
+    #[cfg(feature = "pyo3")]
+    pub(crate) fn same_limits(&self, rules: &Rules) -> bool {
+        self.prepared.rules == *rules
+    }
+
     pub fn identity(&self) -> &[u8] {
         &self.key
     }

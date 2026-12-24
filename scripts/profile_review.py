@@ -177,6 +177,8 @@ def window_record(name, w):
     record["settings"] = numbers(w.get("settings", {}).get("settings", {}), ("training_batch_size",
         "proposal_batch_size", "independent_draw_rate", "solver_fit_seconds", "fast_workers",
         "check_workers", "solver_workers", "comparison_rate"))
+    if w.get("settings", {}).get("settings", {}).get("rewrite_guard") == "validation":
+        record["settings"]["rewrite_guard"] = "validation"
     return record
 
 

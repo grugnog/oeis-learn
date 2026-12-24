@@ -845,6 +845,14 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(program_bits, module)?)?;
     module.add("TRIAL_REWRITE_VERSION", crate::simplify::TRIAL_VERSION)?;
     module.add("TRIAL_REWRITE_RULES", crate::simplify::TRIAL_RULES.to_vec())?;
+    module.add(
+        "DISCOVERY_REWRITE_VERSION",
+        crate::simplify::DISCOVERY_VERSION,
+    )?;
+    module.add(
+        "DISCOVERY_REWRITE_RULES",
+        crate::simplify::discovery_rules(),
+    )?;
     module.add("REWRITE_VERSION", crate::simplify::VERSION)?;
     module.add("STRUCTURAL_REWRITE_VERSION", crate::simplify::STRUCTURAL_VERSION)?;
     module.add("STRUCTURAL_REWRITE_RULES", crate::simplify::STRUCTURAL_RULES.to_vec())?;

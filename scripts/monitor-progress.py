@@ -203,6 +203,20 @@ def worker_lines(row, previous=None, compact=False):
 
 
 def rewrite_lines(row, ink):
+    for channel, counts in row.get("rewrite_checks", {}).items():
+        effects = counts["effects"]
+        if not (counts["comparisons"] or counts["unavailable"] or effects):
+            continue
+        yield (f"Rewrites ({channel})   {counts['comparisons']:,} windows   ·   {counts['reused']:,} reused"
+               f"   ·   {counts['unavailable']:,} unavailable   ·   {counts['visible_events']:,} visible events")
+        if effects:
+            changes = failure_counts(effects)
+            if effects.get("numeric_disagreement") or effects.get("invalid_change"):
+                yield ink(f"  ALERT  Changed behavior   {changes}", "1;31")
+            else:
+                yield f"  Resource outcomes   {changes}"
+            rules = sorted(rule for rule, detail in counts["by_rule"].items() if detail["effects"])
+            yield "  Rules in affected traces   " + ", ".join(rules)
     for key, phase in (("rewrite_metrics", "saved"), ("pending_rewrite_metrics", "in progress")):
         metrics = row.get(key)
         if not metrics:

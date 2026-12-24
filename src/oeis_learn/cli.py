@@ -48,7 +48,8 @@ def main(argv=None):
             command.add_argument("--archive-transfer", action="store_true", default=None,
                                  help="enable verified donor edits on a new run, preserved on resume")
             command.add_argument("--compare-rewrites", action="store_true",
-                                 help="test simplification by comparing changed programs against their originals before qualification")
+                                 help="extend paired testing to full origin files on visible misses "
+                                      "(enables pairing on legacy runs)")
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
             command.add_argument("--writer-backend", choices=("reference", "device"), default="reference",
                                  help="select the reference writer or request the HIP writer")
@@ -111,7 +112,7 @@ def main(argv=None):
     restore.add_argument("--state", required=True)
     restore.add_argument("--destination", required=True, help="new directory for the archive and its history")
     restore.add_argument("--manifest-sha256", required=True, help="trusted SHA-256 from the maintenance receipt")
-    export = commands.add_parser("export-rewrite-failures", help="export distinct published simplifier failures")
+    export = commands.add_parser("export-rewrite-failures", help="export published simplifier failures and recoveries")
     export.add_argument("--state", required=True)
     export.add_argument("--since-generation", type=int, required=True, metavar="N",
                         help="include saves strictly after N, or 0 for all completed saves")

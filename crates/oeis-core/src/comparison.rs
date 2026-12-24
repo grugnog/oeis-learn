@@ -8,7 +8,7 @@ use crate::{
 use dashu_int::IBig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Serialize)]
 pub struct Inputs {
@@ -226,6 +226,61 @@ pub struct Witness {
     pub replacement: Execution,
 }
 
+/// A fuel loss early in a sequence must never hide a semantic error later on.
+/// Keep one reproducer per effect and count every affected position, even in
+/// rejected or inconclusive windows. A limit is not an invalid operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Effect {
+    pub count: usize,
+    pub first: Witness,
+}
+
+pub type Effects = BTreeMap<String, Effect>;
+
+fn effect(a: &Execution, b: &Execution) -> Option<&'static str> {
+    Some(match (a.outcome.as_str(), b.outcome.as_str()) {
+        ("worker_failure", _) | (_, "worker_failure") => "worker_failure",
+        ("value", "value") if a.value != b.value => "numeric_disagreement",
+        ("value", "invalid_operation") | ("invalid_operation", "value") => "invalid_change",
+        ("fuel_exhausted", "fuel_exhausted") => "dual_fuel",
+        ("memory_exhausted", "memory_exhausted") => "dual_memory",
+        ("fuel_exhausted", "memory_exhausted") | ("memory_exhausted", "fuel_exhausted") => {
+            "mixed_limits"
+        }
+        ("value", "fuel_exhausted") => "fuel_triggered",
+        ("fuel_exhausted", "value") => "fuel_resolved",
+        ("value", "memory_exhausted") => "memory_triggered",
+        ("memory_exhausted", "value") => "memory_resolved",
+        ("invalid_operation", "fuel_exhausted") => "invalid_to_fuel",
+        ("invalid_operation", "memory_exhausted") => "invalid_to_memory",
+        ("fuel_exhausted", "invalid_operation") => "fuel_to_invalid",
+        ("memory_exhausted", "invalid_operation") => "memory_to_invalid",
+        _ => return None,
+    })
+}
+
+pub(crate) fn record_effect(
+    effects: &mut Effects,
+    a: &Execution,
+    b: &Execution,
+    supplemental: bool,
+    ordinal: usize,
+) {
+    if let Some(kind) = effect(a, b) {
+        let item = effects.entry(kind.to_owned()).or_insert_with(|| Effect {
+            count: 0,
+            first: Witness {
+                supplemental,
+                ordinal,
+                original: a.clone(),
+                replacement: b.clone(),
+            },
+        });
+        item.count += 1;
+    }
+}
+
 /// Bound the receipt independently of file length and number of disagreements.
 /// The source and ordered outcome commitments permit deterministic replay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +296,7 @@ pub struct PairEvidence {
     pub first_difference: Option<Witness>,
     pub first_inconclusive: Option<Witness>,
     pub first_recovery: Option<Witness>,
+    pub effects: Effects,
     pub complete: bool,
     pub disposition: String,
 }
@@ -258,6 +314,7 @@ impl PairEvidence {
         } else {
             self.published
         };
+        record_effect(&mut self.effects, &a, &b, supplemental, ordinal);
         let target = match relation(&a, &b) {
             Relation::Unknown("worker_failure") => return Err("interrupted pair execution".into()),
             Relation::Unknown(_) => Some(&mut self.first_inconclusive),
@@ -354,6 +411,7 @@ impl FullWindow {
             first_difference: None,
             first_inconclusive: None,
             first_recovery: None,
+            effects: Effects::new(),
             complete: false,
             disposition: "inconclusive".into(),
         };
@@ -434,5 +492,44 @@ impl FullWindow {
         .into();
         self.state = next;
         Ok(&self.state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn independent_effects_keep_counts_and_late_validation_errors() {
+        let mut effects = Effects::new();
+        for (i, (l, r)) in [
+            ("value", "fuel_exhausted"),
+            ("fuel_exhausted", "value"),
+            ("value", "fuel_exhausted"),
+            ("fuel_exhausted", "fuel_exhausted"),
+            ("memory_exhausted", "value"),
+            ("invalid_operation", "value"),
+            ("value", "invalid_operation"),
+            ("value", "value"),
+            ("worker_failure", "value"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let answer = |outcome: &str, n: &str| Execution {
+                index: i.to_string(),
+                outcome: outcome.into(),
+                value: (outcome == "value").then(|| n.to_owned()),
+            };
+            record_effect(&mut effects, &answer(l, "1"), &answer(r, "2"), false, i);
+        }
+        assert_eq!(effects["fuel_triggered"].count, 2);
+        assert_eq!(effects["fuel_triggered"].first.ordinal, 0);
+        assert_eq!(effects["fuel_resolved"].count, 1);
+        assert_eq!(effects["dual_fuel"].count, 1);
+        assert_eq!(effects["memory_resolved"].count, 1);
+        assert_eq!(effects["invalid_change"].count, 2);
+        assert_eq!(effects["numeric_disagreement"].first.ordinal, 7);
+        assert_eq!(effects["worker_failure"].first.ordinal, 8);
     }
 }

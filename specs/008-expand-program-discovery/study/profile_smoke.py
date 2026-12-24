@@ -41,7 +41,7 @@ def exercise(directory):
             solver_workers=1, check_workers=1) as run:
         first, _, other = run.page()
         reports.append(sample(run))
-        run.submit(other, "(program (return $index))")
+        run.submit(other, "(program (return (add $index (int 0))))")
         run.drain()
         run.update_learner(1)
         reports.append(sample(run))
@@ -78,6 +78,7 @@ def smoke(root):
     restored = review.rebuild(archive, root / "summary")
     work = restored["windows"]["system"]["verification"]
     if (work["net"] != 2 or work["gauges"]["pending"][-1] or work["counters"]["checked"] != 4
+            or work["counters"].get("rewrite.training.comparisons", 0) < 3
             or not any(k.endswith(".sqlite_ns") for k in work["details"])):
         raise ValueError("unexpected publication, pending work or missing detailed counters")
     return dict(net=work["net"], pending=work["gauges"]["pending"][-1],

@@ -255,7 +255,7 @@ class FittedBatch:
         self.index = index
         self.snapshot = snapshot["snapshot"]
         self.revision = snapshot["revision"]
-        self.rules = tuple(_native.REWRITE_RULES if rules is None else rules)
+        self.rules = tuple(_native.DISCOVERY_REWRITE_RULES if rules is None else rules)
         self.policy = policy
         self.failed = []
         self._guest = _native.guest_bytes()
@@ -324,13 +324,15 @@ class FittedBatch:
 
 def reopen_group(index, snapshot, payload):
     """Reopen a frozen selection. Never invoke the simplifier during recovery."""
+    from . import rewrite
+
     proposals, policy = payload["proposals"], payload["policy"]
     binding = proposals[0]["rewrite"]["selected"]
     if index.projection != snapshot["visible"] or json.loads(policy)[0] != snapshot["snapshot"]:
         raise ValueError("stale visible inputs")
     entries = sorted({p["prompt"]["entry"] for p in proposals})
     work = index.start(binding["structure"], binding["assignment"], json.dumps(binding["executable"]),
-                       entries, policy=policy)
+                       entries, policy=policy, probe=any(map(rewrite.changed, proposals)))
     identity = bytes(_native.evaluation_identity(bytes(work.identity), snapshot["snapshot"], policy))
     if _native.identity_digest(identity) != payload["identity"]:
         raise ValueError("changed execution identity")

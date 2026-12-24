@@ -582,8 +582,12 @@ def test_current_run_real_fits_optimizer_order_and_pending_recovery(catalog, tmp
         prompt = json.loads(run.reader.page("", 1))[0]["prompt"]
         for op in attribution.OPERATIONS:
             if op != "unknown":
-                run.submit(prompt, IDENTITY, tags=attribution.origin(op))
+                source = "(program (return (add $index (int 0))))" if op == "model" else IDENTITY
+                run.submit(prompt, source, tags=attribution.origin(op))
         run.drain()
+        checks = run.progress()["rewrite_checks"]
+        assert checks["training"]["comparisons"] == 3  # Origin and both recipients.
+        assert checks["maintenance"]["comparisons"] == 0
         assert set(run.archive.entry_ids) == {"A000002", "A000003"}
         assert run.counts.get("A000001") == 19
         assert run.archive.publisher.learning()["used"] == ["A000002","A000003"]
@@ -593,6 +597,7 @@ def test_current_run_real_fits_optimizer_order_and_pending_recovery(catalog, tmp
         run.maybe_save()
     with Run(root, state, "cpu", **opts) as run:
         assert run.writer.version == 1
+        assert run.progress()["rewrite_checks"] == checks
         assert run.rng.getstate() == rng and run.learning_rng.getstate() == trained
         assert set(run.archive.entry_ids) == {"A000002", "A000003"}
         run.drain()

@@ -330,8 +330,12 @@ def latency_lines(detail):
 def render(w):
     lines = verification_lines(w["verification"]) if "verification" in w else []
     if "comparison_rate" in w["settings"]:
-        lines += ["", f"Configured comparison rate for changed executables is {w['settings']['comparison_rate']:g}%. "
-                  "The selected program always requires independent qualification."]
+        rate = w["settings"]["comparison_rate"]
+        if "rewrite_guard" in w["settings"]:
+            lines += ["", f"Validation compares changed programs. Full comparisons on misses are set to {rate:g}%."]
+        else:
+            lines += ["", f"Configured comparison rate for changed executables is {rate:g}%. "
+                      "The selected program always requires independent qualification."]
     if "solver_cutoffs" in w:
         lines.extend(solver_lines(w))
     if "qualification" in w:
@@ -372,7 +376,7 @@ GAUGES = ("pending", "pending_checks", "ready", "leased", "parked", "bytes", "ol
 REVIEWS = ("completed", "remaining", "unavailable", "stale", "reserved")
 WORK = set("""guest_calls fuel positions pairs checked retries reused slices arrivals failed_fits
 groups programs visible_recipients exclusions unresolved sparse spill_bytes pressure_events
-extension_calls extension_reused extension_failures
+extension_calls extension_reused extension_failures comparison_positions visible_comparison_positions
 maintenance_slices offered sampled used first_historical first_current restoration withdrawal
 improvement alternative repeat losses reclassifications exhausted source_limited""".split())
 STOPS = {"stop_" + key for key in """source_end source_limited invalid_operation mismatch
@@ -388,7 +392,20 @@ edit_opportunities stateful_selected coordinated_opportunities coordinated fit_a
 chain_valid unused_after_release""".split())
 
 
+REWRITE_METRICS = {"comparisons", "published", "fresh", "reused", "unavailable", "visible_events",
+                   "agreement", "improvement", "rejected", "inconclusive"}
+REWRITE_EFFECTS = {"numeric_disagreement", "invalid_change", "fuel_triggered", "fuel_resolved",
+                   "dual_fuel", "dual_memory", "mixed_limits", "memory_triggered", "memory_resolved", "worker_failure",
+                   "invalid_to_fuel", "fuel_to_invalid", "invalid_to_memory", "memory_to_invalid"}
+
+
 def work_key(key):
+    if key.startswith("rewrite."):
+        _, channel, *parts = key.split(".")
+        return (channel in ("training", "maintenance")
+                and (len(parts) == 1 and parts[0] in REWRITE_METRICS or
+                     len(parts) == 2 and parts[0] in ("effects", "windows", "reused_effects")
+                     and parts[1] in REWRITE_EFFECTS))
     fuel = key.removeprefix("tier_")
     return key in WORK or key in STOPS or (key != fuel and len(fuel) <= 20 and fuel.isascii()
                                           and fuel.isdigit() and not fuel.startswith("0"))

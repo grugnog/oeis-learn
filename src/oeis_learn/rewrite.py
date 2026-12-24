@@ -10,6 +10,10 @@ COMPARISON_POLICY = "frozen-comparison/v2"
 
 
 def rule_version(rules):
+    if any(rule not in _native.REWRITE_RULES for rule in rules):
+        if not set(rules).issubset(_native.DISCOVERY_REWRITE_RULES):
+            raise ValueError("unknown rewrite rule in " + repr(rules))
+        return _native.DISCOVERY_REWRITE_VERSION
     if any(rule in _native.STRUCTURAL_REWRITE_RULES for rule in rules):
         return _native.STRUCTURAL_REWRITE_VERSION
     return _native.REWRITE_VERSION
@@ -114,8 +118,6 @@ def select_bound(
     enabled = list(_native.REWRITE_RULES if rules is None else rules)
     lineage = dict(version=rule_version(enabled), rules=enabled,
                    original=original, trace=[], policy=COMPARISON_POLICY)
-    if any(rule not in _native.REWRITE_RULES for rule in lineage["rules"]):
-        raise ValueError("unknown rewrite rule in " + repr(rules))
     if detail:
         detail.finish("prepare")
     candidate = original
@@ -300,7 +302,7 @@ class FullComparison:
                 or history.get("guest_sha256") != hashlib.sha256(_native.guest_bytes()).hexdigest()
                 or not history.get("proposed")):
             raise ValueError("incompatible comparison lineage")
-        policy = encode(["full-comparison/v1", group.snapshot, group.policy,
+        policy = encode([FULL_COMPARISON, group.snapshot, group.policy,
                          history["version"], history["rules"]]).decode()
         self._window = reader.comparison_window(
             entry, proposal["prompt"]["revision"], group.index.prompt(entry),
@@ -314,7 +316,95 @@ class FullComparison:
         return self._window.checkpoint()
 
 
-FULL_COMPARISON = "full-comparison/v1"
+FULL_COMPARISON = "full-comparison/v2"
+
+
+def changed(proposal):
+    history = proposal["rewrite"]
+    return history["selected"] != history["original"]
+
+
+def _receipt(group, proposal, entry, status, result, scope):
+    from .tested import encode
+
+    history = proposal["rewrite"]
+    replay = {k: history[k] for k in ("original", "proposed", "trace", "version", "guest_sha256")}
+    replay.update(policy=FULL_COMPARISON, snapshot=group.snapshot, evaluation_policy=group.policy)
+    key = [FULL_COMPARISON, scope, proposal["id"], entry, group.policy,
+           result.get("identity"), replay["version"], history["rules"]]
+    return dict(proposal=proposal["id"], entry=entry, status=status, evidence=result,
+                replay=replay, rules=history["rules"], scope=scope,
+                key=hashlib.sha256(encode(key)).hexdigest())
+
+
+def visible_probes(group, delta, answers, full):
+    """Visible demands outside the recipient and origin comparison windows."""
+    remaining = {a["index"] for a in answers if a["outcome"] != "worker_failure"}
+    if full:
+        origins = {p["prompt"]["entry"] for p in group.proposals if changed(p)}
+        # An origin window belongs only to its own proposal. The survivors
+        # are common to the group. Never assume another proposal covers it.
+        entries = list(origins) if len(origins) == 1 else []
+        for entry in (*entries, *delta["survivors"]):
+            remaining.difference_update(i for i, _ in group.index.prompt(entry))
+            if not remaining:
+                break
+    if remaining:
+        return dict(indices=sorted(remaining, key=qualification.integer_key), offset=0, effects={}, full=full)
+
+
+DUAL_LIMITS = {"dual_fuel", "dual_memory", "mixed_limits"}
+RECOVERIES = {"fuel_resolved", "memory_resolved"}
+
+
+def effect_disposition(kind):
+    if kind in DUAL_LIMITS or kind == "worker_failure":
+        return "inconclusive"
+    return "improvement" if kind in RECOVERIES else "rejected"
+
+
+def advance_probes(group, pending, limit):
+    """Share the extra calls by original, including on a resumed lease."""
+    originals = {}
+    for proposal in group.proposals:
+        if changed(proposal):
+            history = proposal["rewrite"]
+            originals.setdefault(history["preconditions"]["original"], []).append(proposal)
+    indices, start = pending["indices"], pending["offset"]
+    keys = tuple(originals)
+    stop = min(start + limit, len(keys) * len(indices))
+    offset = start
+    while offset < stop:
+        number, first = divmod(offset, len(indices))
+        key = keys[number]
+        original = originals[key][0]["rewrite"]["original"]["executable"]
+        chunk = indices[first:first + stop - offset]
+        result = json.loads(group.work.visible_effects(json.dumps(original), chunk, first))
+        if result:
+            totals = pending["effects"].setdefault(key, {})
+            for kind, effect in result.items():
+                if kind in totals:
+                    totals[kind]["count"] += effect["count"]
+                else:
+                    totals[kind] = effect
+        offset += len(chunk)
+    pending["offset"] = stop
+    if stop < len(originals) * len(indices):
+        return None, stop - start
+    rows = []
+    for key, effects in pending["effects"].items():
+        first = {}
+        for kind, item in effects.items():
+            mode = effect_disposition(kind)
+            if mode not in first or first[mode]["ordinal"] > item["first"]["ordinal"]:
+                first[mode] = item["first"]
+        result = dict(complete=True, effects=effects, published=0, supplemental=len(indices),
+                      first_difference=first.get("rejected"), first_inconclusive=first.get("inconclusive"),
+                      first_recovery=first.get("improvement"),
+                      disposition=next(k for k in ("rejected", "inconclusive", "improvement") if k in first))
+        for proposal in originals[key]:
+            rows.append(_receipt(group, proposal, proposal["prompt"]["entry"], "fresh", result, "visible"))
+    return rows, stop - start
 
 
 def _comparison_pairs(group, delta):
@@ -380,8 +470,6 @@ def advance_comparison(reader, group, delta, state, limit, *, cache=None):
     """
     from itertools import islice
 
-    from .tested import encode
-
     if type(limit) is not int or limit < 1:
         raise ValueError("empty comparison allowance")
     cursor, accepted, pending = 0, True, None
@@ -396,7 +484,6 @@ def advance_comparison(reader, group, delta, state, limit, *, cache=None):
         if positions >= limit or len(rows) >= limit:
             checkpoint = dict(cursor=cursor, accepted=accepted, pending=pending)
             break
-        history = proposal["rewrite"]
         try:
             result, status, count, continuation = _compare_slice(
                 reader, group, proposal, entry, pending, limit - positions, cache)
@@ -413,13 +500,7 @@ def advance_comparison(reader, group, delta, state, limit, *, cache=None):
             break
         accepted &= result["disposition"] in ("agreement", "improvement")
         reused += status == "reused"
-        replay = {k: history[k] for k in ("original", "proposed", "trace", "version", "guest_sha256")}
-        replay.update(policy=FULL_COMPARISON, snapshot=group.snapshot, evaluation_policy=group.policy)
-        row = dict(proposal=proposal["id"], entry=entry, status=status, evidence=result,
-                   replay=replay, rules=history["rules"])
-        key = [FULL_COMPARISON, row["proposal"], entry, group.policy,
-               result.get("identity"), replay["version"], row["rules"]]
-        rows.append(dict(row, key=hashlib.sha256(encode(key)).hexdigest()))
+        rows.append(_receipt(group, proposal, entry, status, result, "published"))
         cursor += 1
         pending = None
     if checkpoint is not None:

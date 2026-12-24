@@ -444,13 +444,14 @@ def _prepare(source, target, destination, archive_transfer):
     summary["historical"] = {key: summary.pop(key) for key in (
         "discovery_events", "qualified_entries_by_band", "qualification_policy", "qualification_stop_reasons",
         "training_seal", "verification", "historical", "rewrite_metrics", "pending_rewrite_metrics",
-        "current_discovery")
+        "current_discovery", "rewrite_checks", "rewrite_rules", "rewrite_guard", "comparison_rate")
         if key in summary}
     summary["historical"].update(historical)
     bundle.pop("training_snapshot", None)
     bundle.pop("discovery_events", None)
     bundle["loop_pool"] = None
     summary.update(qualification.current_progress(db, target.stats()))
+    summary.update(target.rewrite_settings(), rewrite_checks=target.rewrite_report())
     summary["current_discovery"] = attribution.CurrentDiscovery(db).report()
     summary["discovery_events"] = attribution.DiscoveryEvents().summary()
     summary.update(catalog_revision=revision, solved_full=target.full, solved_short=target.short,

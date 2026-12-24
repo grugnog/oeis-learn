@@ -49,9 +49,9 @@ For each index, the module stores the index, constants and intermediate results 
 
 If the solver sets `b = 0` in `a * n + b`, the [simplifier](crates/oeis-core/src/simplify/mod.rs) can drop the addition. The writer can then learn `a * n`. With `b = 5`, the addition stays.
 
-By default the learner [simplifies the program](src/oeis_learn/rewrite.py) and independently checks the selected executable against the sequence. This applies to both direct and cross-target matches. The archive records a changed program as `unchecked` when it skipped the equivalence comparison. The program still has to pass qualification to earn training credit.
+The learner [simplifies each fitted program](src/oeis_learn/rewrite.py) and independently checks the selected executable against each matching sequence. New programs start with 16 million fuel per input and a 64 MiB memory limit. Replay and pending admissions retain the limits recorded for their executables.
 
-New programs use 16 million fuel per input and a 64 MiB memory limit. The default policy enables all 27 simplification rules. Replay and pending admissions retain the limits recorded for their executables.
+The current discovery path uses `typed-rewrite/v6`. It can remove a redundant assignment after the same calculation succeeded on every path, remove unused control and boolean locals in loops, and omit a round trip through a control value when both bounds are proven. It also skips a redundant literal pass. The older format-6 learner retains its 27 switches. A new run with `--maintenance off` selects the current path without starting background review. Use the [migration procedure](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore) for a stopped older save.
 
 See [Track and replay simplifier failures](#track-and-replay-simplifier-failures) to inspect a comparison.
 
@@ -149,7 +149,7 @@ can pin an older image with different defaults.
 | Maximum examples per update (8, 16 or 32) | `--training-batch-size 8` | `OEIS_TRAINING_BATCH_SIZE=32` |
 | [Matching other sequences](#matching-other-sequences) | `--cross-target-mode disabled` | `OEIS_CROSS_TARGET_MODE=full` |
 | Use verified donors for edits | `--archive-transfer` off by default | On |
-| [Compare original and simplified programs](#track-and-replay-simplifier-failures) | `--compare-rewrites` off by default | `OEIS_COMPARE_REWRITES=0`, set to `1` for testing |
+| [Compare original and simplified programs](#track-and-replay-simplifier-failures) | Current runs check rewritten matches and re-simplifications automatically. `--compare-rewrites` extends full checks to misses. | `OEIS_COMPARE_REWRITES=0`, set to `1` for testing |
 | [Program writer](specs/005-device-resident-grammar/quickstart.md#select-a-writer) | `--writer-backend reference` | Rust reference |
 | Save JSONL reports in `STATE/progress/` | `--log-progress` off by default | On |
 | Training duration | Continuous unless given `--run-seconds N` | Continuous until stopped |
@@ -373,31 +373,42 @@ Both listings accept repeated `--include-keyword` and `--exclude-keyword`. All i
 
 ## Track and replay simplifier failures
 
-When testing simplifier changes, pass `--compare-rewrites` to
-`oeis-learn run` or set `OEIS_COMPARE_REWRITES=1` for `scripts/run-hip.sh`
-or `scripts/profile-hip.py`. This compares each changed executable with the
-original under the same limits. Answers and invalid operations must agree,
-but the rewrite may recover an answer where the original exhausted resources.
-Ordinary runs skip this extra comparison, so a simplification that loses
-a valid result will not automatically fall back to the original.
+Current CPU and HIP runs compare changed bindings with their originals
+under equal limits before qualification. A visible match triggers checks at
+every published position for the origin and matching sequences. The same
+checks run during both kinds of re-simplification. A simplify-only job stages
+its choice without granting credit. A training miss normally compares only
+the visible inputs used in matching. Pass `--compare-rewrites` or set
+`OEIS_COMPARE_REWRITES=1` to check the full origin file even on a miss.
+This can add considerable work on long files.
 
-CPU and HIP training record rewrite outcomes automatically. On the Podman
-workstation, use `scripts/run-hip.sh --monitor` to see the saved and in-progress
-generations. For CPU runs the same monitor accepts the progress log on standard input.
-Numeric disagreements and resource exhaustion have separate alerts. A rejected
-proposal or an inconclusive comparison leaves the original program subject to
-its own qualification check.
+A different integer or a change between an integer and an invalid operation
+raises an alert. The publisher reproduces the error, disables the rules in
+the suspect trace and withdraws dependent evidence. If a replacement runs
+out of fuel where the original returned, the original is retained for that
+case. Other uses of the rule stay enabled. An unresolved comparison also
+keeps its original. Recovering a value still requires independent qualification.
 
-`oeis-learn status --state STATE` reports the latest save in `rewrite_metrics`.
-Live JSON reports also include `pending_rewrite_metrics` for the next save.
-Each newly recorded audit counts once, including attempts that earned no
-training example. For each generation, `comparisons` counts decisions backed by
-fresh or reused evidence. `attempts` also counts inconclusive attempts without
-a comparison result. Identical executables and unchecked proposals are separate.
-`by_reason` describes failures. Each rule in `by_rule` counts once per trace,
-even if repeated. A multi-rule trace alone cannot establish which rule caused a failure.
+Use `scripts/run-hip.sh --monitor` or pipe CPU progress to
+`scripts/monitor-progress.py`. Live JSON and `oeis-learn status --state STATE`
+include cumulative `rewrite_checks.training` and `rewrite_checks.maintenance`.
 
-To capture every recorded failure since the start of this run, choose a fresh
+* `comparisons` counts completed proposal and recipient windows. `fresh`,
+  `reused` and `unavailable` distinguish new checks, exact reuse and missing
+  evidence. `visible_events` counts additional visible comparisons with an effect.
+* `effects` counts affected positions and `windows` counts comparisons showing
+  each effect. `reused_effects` identifies the cached subset. See
+  `numeric_disagreement`, `invalid_change`, `fuel_triggered`, `fuel_resolved`
+  and `dual_fuel`. Memory limits and transitions involving invalid operations
+  are separate. These counts include outcomes in later rejected windows.
+* `by_rule` counts each rule once per trace. Several rules can participate in
+  one change. Inspect the reproducer before attributing the cause to a rule.
+
+Format-6 runs keep the previous opt-in comparison policy. They report
+`rewrite_metrics` for the latest save and `pending_rewrite_metrics` during
+training. A changed pair without a comparison is marked `unchecked`.
+
+To capture recorded failures and current-run recoveries, choose a fresh
 output filename and run the following while the container is running.
 
 ```bash
@@ -420,7 +431,7 @@ oeis-learn replay-rewrite-failures --input rewrite-failures.zip
 ```
 
 Replay rebuilds both programs with the saved bindings, checks their bytes,
-and runs them at the first differing index with the archived guest and limits.
+and runs them at the first recorded index for each effect with the archived guest and limits.
 It compares both exact outcomes, including error kinds. A mismatch returns
 a nonzero exit code. Interruptions without a deterministic result are counted
 as `diagnostic_only` and excluded from `reproduced`. Replay checks the recorded
@@ -431,8 +442,8 @@ The ZIP contains a manifest, guest binaries and three JSONL files.
 | File | Contents |
 |---|---|
 | `cases.jsonl` | One reproducer per distinct bound pair, runtime, policy and first difference in the requested window. Stable case IDs link recurrences across exports. |
-| `occurrences.jsonl` | Every matching audit ID, generation, entry, source context and rule trace, linked by case ID. |
-| `generations.jsonl` | Checkpoint and code revisions, failure totals and any saved comparison metrics. Older saves can lack metrics. |
+| `occurrences.jsonl` | Every matching audit and trace, linked by case ID. Current records include the channel, job, scope, effect and number of affected positions. |
+| `generations.jsonl` | Saved generation and publication identity. Format-6 records also include failure totals and any saved comparison metrics. |
 
 ## Workstation operations
 

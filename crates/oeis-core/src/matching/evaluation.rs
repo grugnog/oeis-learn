@@ -117,7 +117,7 @@ impl CatalogIndex {
         })
     }
 
-    #[pyo3(signature = (structure, assignment, executable, origins, *, policy="ordinary/v1"))]
+    #[pyo3(signature = (structure, assignment, executable, origins, *, policy="ordinary/v1", probe=false))]
     fn start(
         &self,
         py: Python<'_>,
@@ -126,6 +126,7 @@ impl CatalogIndex {
         executable: &str,
         origins: Vec<String>,
         policy: &str,
+        probe: bool,
     ) -> PyResult<Evaluation> {
         py.detach(|| {
             let exe: Lowered = serde_json::from_str(executable).map_err(error)?;
@@ -145,7 +146,13 @@ impl CatalogIndex {
             // additional policy versions in the evaluation policy.
             let key = crate::identity::evaluation(owner.identity(), &self.0.projection, policy)
                 .map_err(error)?;
-            let reused = self.1.lock().unwrap().get(&key);
+            // A survivor list alone omits the inputs that excluded other
+            // recipients. A different original can disagree on those inputs.
+            let reused = if probe {
+                None
+            } else {
+                self.1.lock().unwrap().get(&key)
+            };
             Ok(Evaluation {
                 cache: self.1.clone(),
                 key,
@@ -224,6 +231,44 @@ impl Evaluation {
 
     fn stats(&self) -> PyResult<String> {
         serde_json::to_string(&self.owner.stats()).map_err(error)
+    }
+
+    /// Compare only visible demands already answered by this binding. An
+    /// excluded recipient can reveal a lost match even when another survived.
+    fn visible_effects(
+        &self,
+        py: Python<'_>,
+        original: &str,
+        indices: Vec<String>,
+        offset: usize,
+    ) -> PyResult<String> {
+        use crate::comparison::{record_effect, Effects};
+
+        py.detach(|| {
+            let exe: Lowered = serde_json::from_str(original).map_err(error)?;
+            if !self.owner.same_limits(&exe.rules) {
+                return Err(error("different comparison limits"));
+            }
+            let indexed = with_runtime(GUEST, |rt| rt.indexed(&exe)).map_err(error)?;
+            let mut execute = indexed.stream();
+            let mut effects = Effects::new();
+            for (ordinal, index) in indices.iter().enumerate() {
+                let answer = self
+                    .owner
+                    .known(index)
+                    .ok_or_else(|| error("missing visible answer"))?;
+                // A transient failure leaves the original in force. Preserve
+                // independent counterexamples in the rest of this slice.
+                record_effect(
+                    &mut effects,
+                    &execute(index),
+                    &answer,
+                    true,
+                    offset + ordinal,
+                );
+            }
+            serde_json::to_string(&effects).map_err(error)
+        })
     }
 
     #[pyo3(signature=(root,revision,entries,*,checkpoint=None,escalating=false,release_completed=false))]

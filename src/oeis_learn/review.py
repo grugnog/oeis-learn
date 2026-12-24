@@ -165,6 +165,7 @@ def command(action, state, *, catalog=None, operation="both", scope="once", iden
                        reserved_terms_verified=session.reserved)
         from .qualification import current_progress
         summary.update(current_progress(session.db, session.stats()))
+        summary.update(session.rewrite_settings(), rewrite_checks=session.rewrite_report())
         summary["current_discovery"] = attribution.CurrentDiscovery(session.db).report()
         session.publish(saved["bundle"], summary, lambda: summary.get("elapsed_seconds", 0))
         return service.report(identity)
@@ -239,7 +240,8 @@ class Service:
     def account(self, job, counts):
         self.db.executemany("""INSERT INTO review_usage VALUES(?,?,?)
             ON CONFLICT(id,key) DO UPDATE SET n=n+excluded.n""",
-            ((job, k, counts.get(k, 0)) for k in ("slices", "guest_calls", "pairs", "fuel", "reused")))
+            ((job, k, counts.get(k, 0)) for k in ("slices", "guest_calls", "pairs", "fuel", "reused",
+                                                 "comparison_positions", "visible_comparison_positions")))
 
     def report(self, job):
         row = self.inbox.execute("SELECT * FROM requests WHERE id=?", (job,)).fetchone()
@@ -285,18 +287,22 @@ class Service:
         original = selected if op == "qualify" else history.get("original", selected)
         batch = matching.FittedBatch(self.session.index, self.session.snapshot,
                     policy=self.session.configuration["policy"], rules=() if revoked or op == "qualify" else self.session.rules)
-        batch.register(run="review/" + receipt, cursor=number, entry=entry, origin=attribution.origin("unknown"),
+        # Canceling a job can leave completed comparisons but no final review
+        # receipt. Give a later job its own proposal and comparison links.
+        batch.register(run=f"review/{row['id']}/{receipt}", cursor=number, entry=entry,
+                       origin=attribution.origin("unknown"),
                        model_version=0, solver="review", policy=op, rng_ref=receipt,
                        structure=original["structure"], assignment=original["assignment"], executable=original["executable"])
         group, = batch.start()
-        if op == "simplify":
+        if op == "simplify" and group.binding == original:
             self.finish(row["id"], number, dict(staged=group.binding), "done")
             return True
         target = dict(job=row["id"], number=number, entry=entry, generation=self.session.publisher.generation,
+                      stage_only=op == "simplify",
                       checkpoint=data.get("checkpoint") if op == "qualify" else None,
                       universal=revoked or group.binding != selected)
         request = pack(dict(group_payload(group, group.proposals), review=target,
-                            compare=self.session.compare_rewrites and op == "both" and not revoked,
+                            compare=op in ("simplify", "both") and not revoked,
                             epoch=self.session.publisher.epoch))
         size = len(request)
         if size > space:
@@ -350,7 +356,7 @@ class Service:
                             self.finish(job, number, {}, "canceled")
                     self.db.execute("UPDATE review_items SET state='canceled' WHERE id=? AND state='queued'", (job,))
                 elif row["requested"] == "running":
-                    # Staged simplifications and missing inputs do not occupy a worker.
+                    # Unchanged simplifications and missing inputs do not occupy a worker.
                     # Bound them too so live reviews yield back to training.
                     for _ in range(row["workers"]):
                         count, used = self.db.execute("""SELECT count(*),coalesce(sum(reserved),0)

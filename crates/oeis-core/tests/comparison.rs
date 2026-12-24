@@ -352,6 +352,8 @@ fn compare_all_original_pairs_beyond_qualification_and_the_old_cap() {
     assert_eq!(expected.disposition, "rejected");
     assert_eq!((expected.published, expected.supplemental), (10005, 1));
     let first = expected.first_difference.as_ref().unwrap();
+    assert_eq!(expected.effects["numeric_disagreement"].count, 1);
+    assert_eq!(expected.effects["numeric_disagreement"].first, *first);
     assert_eq!(first.original.index, "11362");
     assert_eq!(first.original.value.as_deref(), Some("-7"));
     assert_eq!(first.replacement.value.as_deref(), Some("11362"));

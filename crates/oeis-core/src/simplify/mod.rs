@@ -15,8 +15,25 @@ pub const VERSION: &str = "typed-rewrite/v4";
 // The v4 path (including the original five trials) remains replayable unchanged.
 pub const STRUCTURAL_VERSION: &str = "typed-rewrite/v5";
 
-/// Kept separate from RULES. A study may request these by name but ordinary
-/// selection and historical v4/v5 replay cannot activate them.
+/// Keep v4/v5 membership fixed for archived programs and old training saves.
+/// Only the additions below can enter a new discovery policy.
+pub const DISCOVERY_VERSION: &str = "typed-rewrite/v6";
+pub const DISCOVERY_ADDITIONS: &[&str] = &[
+    "dominated-store",
+    "bound-conversion",
+    "unused-local",
+    "disjoint-literals",
+];
+
+pub fn discovery_rules() -> Vec<String> {
+    RULES
+        .iter()
+        .chain(DISCOVERY_ADDITIONS)
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// All candidates in the original comparison, including the ones retained above.
 pub const TRIAL_VERSION: &str = "typed-rewrite/v6-trial";
 pub const TRIAL_RULES: &[&str] = &[
     "dominated-store", // A prior evaluation covers all reaching paths, no operand is stale.
@@ -286,8 +303,13 @@ pub fn normalize(
     } else {
         stable(source, Some(&defaults), binding)?
     };
-    best.version = if trial(names) {
+    best.version = if names
+        .iter()
+        .any(|s| TRIAL_RULES.contains(&s.as_str()) && !DISCOVERY_ADDITIONS.contains(&s.as_str()))
+    {
         TRIAL_VERSION
+    } else if trial(names) {
+        DISCOVERY_VERSION
     } else {
         STRUCTURAL_VERSION
     };
