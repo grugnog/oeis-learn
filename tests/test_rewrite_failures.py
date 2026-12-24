@@ -373,6 +373,15 @@ def test_rejected_window_revokes_only_dependent_membership_and_reviews_original(
         assert restored.publisher.training().entry_ids == [entry, late]
 
 
+def historical_candidate(session, entry, binding, history):
+    from oeis_learn.migration import create_history
+
+    create_history(session.db)
+    data = json.dumps(dict(binding=binding, history=history))
+    session.db.execute("INSERT INTO historical_audits VALUES('h',1,?,1,'pending','cap',0,10001,?,NULL)",
+                       (entry, data))
+
+
 def test_universal_review_keeps_earlier_recipients_across_restart(catalog, tmp_path):
     from oeis_learn import review as maintenance
     from oeis_learn.evaluation import FittedReplay, unpack
@@ -384,11 +393,7 @@ def test_universal_review_keeps_earlier_recipients_across_restart(catalog, tmp_p
     original = dict(structure=source, assignment=[], executable=json.loads(_native.frozen_package(source, [])))
     options = dict(rules=["add-zero"], slice_limit=8)
     with FittedReplay(root, state, **options) as session:
-        session.db.execute("""CREATE TABLE historical_audits(
-            id TEXT PRIMARY KEY, entry, representative, status, reason, data TEXT)""")
-        body = dict(binding=original, history=dict(original=original))
-        session.db.execute("INSERT INTO historical_audits VALUES(?,?,1,'pending','cap',?)",
-                           ("h", short, json.dumps(body)))
+        historical_candidate(session, short, original, dict(original=original))
         service = maintenance.Service(session)
         maintenance.request(service.inbox, "both", root, session.snapshot["snapshot"], "both", "once", 1, 1 << 20)
         assert service.tick() == 1
@@ -425,10 +430,7 @@ def test_rejected_review_restarts_universally_under_the_original_binding(catalog
                                                     rules=rules)
     assert selected != history["original"]
     with FittedReplay(root, tmp_path / "state", rules=rules, compare_rewrites=True) as session:
-        session.db.execute("""CREATE TABLE historical_audits(
-            id TEXT PRIMARY KEY, entry, representative, status, reason, data TEXT)""")
-        data = json.dumps(dict(binding=selected, history=history))
-        session.db.execute("INSERT INTO historical_audits VALUES('h',?,1,'pending','cap',?)", (entry, data))
+        historical_candidate(session, entry, selected, history)
         service = maintenance.Service(session)
         maintenance.request(service.inbox, "both", root, session.snapshot["snapshot"], "both", "once", 1, 1 << 20)
         assert service.tick() == 1

@@ -2,15 +2,14 @@
 
 import json
 
-from oeis_learn import _native, attribution, review
+from oeis_learn import _native, attribution, migration, review
 from oeis_learn.evaluation import CurrentArchive
 
 PROGRAM = "(program (return $index))"
 
 
 def add_history(session, count=1, missing=False):
-    session.db.execute("""CREATE TABLE historical_audits(
-        id TEXT PRIMARY KEY, generation, entry, representative, status, reason, prefix, matched, data TEXT, verdict TEXT)""")
+    migration.create_history(session.db)
     original = dict(structure=PROGRAM, assignment=[],
                     executable=json.loads(_native.frozen_package(PROGRAM, [])))
     for i in range(count):
@@ -128,6 +127,16 @@ def test_migrated_fit_drains_and_training_advances(stopped_publication, tmp_path
     assert main([*args, "--preview"]) == 0
     digest = json.loads(capsys.readouterr().out)["digest"]
     assert main([*args, "--apply", digest]) == 0
+
+    def score(state, generation):
+        capsys.readouterr()
+        assert main(["score-model", "--state", str(state), "--generation", str(generation)]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    before, after = score(old.state, 2), score(new, 1)
+    assert before["score"] == after["score"]
+    assert before["compact_weights_sha256"] == after["compact_weights_sha256"]
+    assert after["generation"] == 1 and after["model_version"] == before["model_version"]
     with Run(old.catalog, new, "cpu", current=True, fast_workers=1, solver_workers=1, check_workers=1,
              training_batch_size=8) as run:
         version = run.writer.version

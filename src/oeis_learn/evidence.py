@@ -15,7 +15,7 @@ import torch
 from . import _native
 from .archive_reader import open_reader, publication
 from .learning import Learner, targets
-from .state import check_model_receipt
+from .state import RecoveryPoints, check_model_receipt
 
 
 def binding_identity(structure, assignment, executable, guest):
@@ -45,6 +45,20 @@ def score_model(state, generation, checkpoint):
 
 
 def _score_model(state, generation, checkpoint):
+    torch.set_num_threads(1)
+    if checkpoint is None and (state / "recovery").is_dir():
+        points = RecoveryPoints(state)
+        record, _ = points.record(generation, require_learner=False)
+        learner, weight_digest, status = points.scoring_model(record)
+        if learner is None:
+            raise ValueError("generation has no published learner")
+        if status.get("catalog_snapshot") != record["inputs"]["configuration"]["snapshot"]:
+            raise ValueError("inconsistent model catalog snapshot")
+        return dict(generation=record["generation"], checkpoint_digest=record["work"],
+                    catalog_revision=status["catalog_revision"], run_id=status["run_id"],
+                    source_revision=status.get("source_revision"), model_version=learner.writer.version,
+                    compact_weights_sha256=weight_digest, file=record["learner"], sha256=record["learner"],
+                    score=_probe(learner, status["catalog_revision"]))
     if checkpoint is None:
         with closing(open_reader(state)) as db:
             db.execute("BEGIN")
@@ -65,7 +79,6 @@ def _score_model(state, generation, checkpoint):
         weight_digest = expected.pop("compact_weights_sha256")
     if path.is_symlink():
         raise ValueError("refusing a redirected model")
-    torch.set_num_threads(1)
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if checkpoint and digest != matches[0]["sha256"]:
@@ -75,7 +88,12 @@ def _score_model(state, generation, checkpoint):
     check_model_receipt(model, expected, weight_digest)
     learner = Learner(torch.device("cpu"))
     learner.load_compact(model)
-    prompt = dict(entry="A001477", revision=expected["catalog_revision"],
+    return dict(expected, compact_weights_sha256=weight_digest, file=path.name, sha256=digest,
+                score=_probe(learner, expected["catalog_revision"]))
+
+
+def _probe(learner, revision):
+    prompt = dict(entry="A001477", revision=revision,
                   terms=[[str(i), str(i)] for i in range(20)])
     memory, padding = learner.encode([prompt])
     inputs, labels = targets([json.loads(_native.tokens("(program (return $index))"))], "cpu")
@@ -85,7 +103,7 @@ def _score_model(state, generation, checkpoint):
         raise ValueError("non-finite model score")
     score = dict(entry=prompt["entry"], tokens=labels.numel(), loss=loss,
                  correct=logits.argmax(-1).eq(labels).sum().item())
-    return dict(expected, compact_weights_sha256=weight_digest, file=path.name, sha256=digest, score=score)
+    return score
 
 
 def restore_evidence(state, destination, digest):

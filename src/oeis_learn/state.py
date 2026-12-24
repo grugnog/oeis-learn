@@ -1205,6 +1205,29 @@ class RecoveryPoints:
             return row, reasons
         raise ValueError(f"no valid recovery point: {reasons}")
 
+    def scoring_model(self, record):
+        """Load only the committed model at the requested generation, on CPU."""
+        from .learning import Learner
+
+        path = self.root / record["learner"]
+        if not path.is_file():
+            return None, None, None
+        if path.is_symlink() or self.digest(path) != record["learner"]:
+            raise ValueError("corrupt learner segment")
+        saved = torch.load(path, map_location="cpu", weights_only=True)
+        model = saved.get("bundle", {}).get("learner")
+        if model is None:
+            return None, None, None
+        summary = saved["summary"]
+        if (summary["save_generation"] != record["generation"]
+                or summary["model_version"] != model["version"]):
+            raise ValueError("incompatible learner publication")
+        compact = compact_model(model, dict(model_version=model["version"]))
+        with torch.random.fork_rng(devices=[]):
+            learner = Learner("cpu")
+            learner.load_compact(compact)
+        return learner, compact_weights_digest(compact), summary
+
     @contextmanager
     def publication(self, generation=None):
         """Open a specific immutable generation, independent of live work."""

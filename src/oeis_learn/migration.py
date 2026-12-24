@@ -241,13 +241,17 @@ def _reattest(target, source, identity, entry, data, check):
     return target.publisher.publish(prepared)[entry]
 
 
-def _rebuild(source, target, reader):
-    db = target.db
+def create_history(db):
     db.execute("""CREATE TABLE historical_audits(
         id TEXT PRIMARY KEY, generation INTEGER, entry TEXT, representative INTEGER,
         status TEXT, reason TEXT, prefix INTEGER, matched INTEGER, data TEXT, verdict TEXT)""")
     db.execute("CREATE INDEX audit_verdict ON historical_audits(verdict)")
     db.execute("CREATE INDEX audit_queue ON historical_audits(status,entry)")
+
+
+def _rebuild(source, target, reader):
+    db = target.db
+    create_history(db)
     events = _active_events if source.publisher else _legacy_events
     reasons, statuses = Counter(), Counter()
     decisions = hashlib.sha256()
