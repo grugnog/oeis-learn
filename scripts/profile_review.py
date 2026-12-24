@@ -465,12 +465,17 @@ def render(summary):
                       f"{row['steps_per_second']:.3f} steps/s over {row['active_seconds']:.3f} active seconds.",
                       f"{row['proposals']} submissions, {row['decoded_tokens']} generated tokens and "
                       f"{row['optimizer_steps']} updates. Save stalls account for {row['save_stalls']:.3f} s.",
-                      f"{row['first_ids']} new qualifications · {row['per_active_hour']:.3f} per active hour · "
+                      f"Newly solved entries across all routes · {row['first_ids']} total · "
+                      f"{row['per_active_hour']:.3f} per active hour · "
                       + (f"{row['per_million']:.3f} per million submissions." if row["proposals"] else
-                         "per-million rate undefined with zero submissions."),
-                      "", "| Pool | Assigned | In service |", "| --- | --- | --- |"]
-            for pool, stats in sorted(row["occupancy"].items()):
-                lines.append(f"| {pool} | {stats.get('assigned', 'unknown')} | {stats.get('service', 'unknown')} |")
+                         "per-million rate undefined with zero submissions.")]
+            if row["occupancy"]:
+                lines += ["", "| Worker pool | Assigned | In service |", "| --- | ---: | ---: |"]
+                for pool, stats in sorted(row["occupancy"].items()):
+                    assigned, service = (f"{stats[k]:.1%}" if k in stats else "—" for k in ("assigned", "service"))
+                    lines.append(f"| {pool} | {assigned} | {service} |")
+                lines += ["", "Both percentages use available worker time. Assignment runs from dispatch to collection. "
+                          "Service counts time inside jobs, including waits. A dash means the measurement is unavailable."]
             if clear := row.get("between_pauses"):
                 lines += ["", f"Between full collections and periodic saves, {clear['proposals_per_second']:.2f} "
                           f"proposals/s across {clear['intervals']} whole reports ({clear['wall_s']:.3f} wall s). "
@@ -727,7 +732,7 @@ def findings(windows):
         if w["id"] != "system" or not w["active_seconds"]:
             continue
         durations = {}
-        for phase, (wall, cpu) in w["phase_ns"].items():
+        for phase, (wall, _) in w["phase_ns"].items():
             nested = w["gc_main_ns"].get(phase, (0, 0))[0]
             durations[phase] = max(0, wall-nested)
             durations["gc"] = durations.get("gc", 0)+nested

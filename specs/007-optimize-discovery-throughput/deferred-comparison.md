@@ -127,7 +127,8 @@ pairs as `unchecked` and makes no claim about their equivalence. Testing
 simplifier changes with `--compare-rewrites` restores full comparison before
 qualification. [FR-006](spec.md#what-must-remain-true) and the
 [proposed draft amendment](../../.specify/memory/constitution.md#evidence-for-a-simplified-program)
-record this policy change. Its effect on throughput and yield remains unmeasured.
+record this policy change. The [short solver profile](results.md#short-solver-profile)
+ran with comparisons off. It did not isolate their effect on throughput or yield.
 
 This changes which solutions can be found. In the [A361374 regression
 fixture](../../tests/test_rewrite_failures.py) the original returns a

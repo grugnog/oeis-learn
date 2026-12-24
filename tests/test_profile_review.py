@@ -166,6 +166,7 @@ def test_worker_and_storage_counters_are_portable(profile_cli, tmp_path):
     m, t = synthetic(review, count=0)
     window = t["windows"].pop()
     window.update(timeline=[], cross_target_mode="visible-only", balance={"stages": {}, "flow": {}},
+                  occupancy={"check": {"assigned": 0.875, "service": 0.25}, "fast": {"assigned": 0.5}},
                   tested_signatures={"shared.hits": 71, "shared.writes": 5, "shared.bypasses": 2,
                                      "shared.private": 9},
                   counters={"dispatch_slots": 19, "drain_slots": 18, "lane_count_slots": 3, "wakeups": 2,
@@ -183,7 +184,10 @@ def test_worker_and_storage_counters_are_portable(profile_cli, tmp_path):
     assert w["tested_signatures"] == {k: v for k, v in window["tested_signatures"].items() if "private" not in k}
     assert w["counters"] == {k: v for k, v in window["counters"].items() if "private" not in k}
     assert detail["counts"] == {k: v for k, v in window["handoffs"]["counts"].items() if "private" not in k}
-    assert "visible-only" in (tmp_path / "review.md").read_text()
+    report = (tmp_path / "review.md").read_text()
+    assert "visible-only" in report
+    assert "| check | 87.5% | 25.0% |" in report
+    assert "| fast | 50.0% | — |" in report
     w["cross_target_mode"] = "disabled"
     with pytest.raises(ValueError):
         review.validate(manifest, saved)
@@ -238,11 +242,15 @@ def test_solver_deadlines_follow_fits_across_reports(profile_cli, tmp_path):
     assert limits[5000]["timeout_seconds"] == 25
     assert 30000 not in limits
     report = (tmp_path / "review.md").read_text()
-    assert "Solver deadlines" in report and "2 returned assignments" in report
-    from profile_workload import solver_cutoffs
+    assert "Solver deadlines" in report and "2 total · 1 matched all visible terms" in report
+    assert "| Direct | 1 | 0 |" in report and "| Cross-target | 1 | 1 |" in report
+    from profile_workload import solver_cutoffs, solver_lines
     shorter = solver_cutoffs(dict(w, settings={"solver_fit_seconds": 5}))
     assert shorter[-1]["limit_ms"] == 3000
     assert shorter[-1]["timeout_seconds"] == 2
+    minimum = dict(w, settings={"solver_fit_seconds": 0.001})
+    minimum["solver_cutoffs"] = solver_cutoffs(minimum)
+    assert "Late replies" not in "\n".join(solver_lines(minimum))
     assert profile_cli.report.solver_buckets([rows[0], rows[2]]) is None
     t["windows"][0]["solver_buckets"][0]["inconsistent"] = 1
     with pytest.raises(ValueError, match="Solver buckets|Inconsistent solver duration"):

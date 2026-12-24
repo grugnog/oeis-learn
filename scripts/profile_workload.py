@@ -189,16 +189,21 @@ def solver_lines(w):
              f"Limit {w['settings']['solver_fit_seconds']:g} s per started fit. "
              f"{stage['completed']} replies, {timeouts} fit timeouts, {stage['timeout'] - timeouts} transport timeouts, "
              f"{stage['lost']} worker losses and {stage['failed']} handler failures.", "",
-             f"Completed attempts used {total['service_ns']/1e9:.3f} worker seconds. "
-             f"{total['fitted']} returned assignments used {total['fitted_ns']/1e9:.3f} seconds, "
-             f"and {total['full_visible']} matched all visible terms. "
-             f"Direct checks produced {total['admit.eligible']} eligible programs and {total['admit.first']} first solutions. "
-             f"Cross-target checks produced {total['cross_admit.eligible']} and {total['cross_admit.first']} respectively.", "",
-             "Each row counts replies later than the proposed limit, excluding queue time. "
-             "Eligible and first solutions show direct / cross-target publications by the end of the window. "
-             "One fit can supply several recipients.", "",
-             "| Limit | Late replies | Fits | Full visible | Inconsistent | Eligible | First | Reply s above limit | Timeout s above limit |",
-             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+             f"Completed attempts used {total['service_ns']/1e9:.3f} worker seconds, "
+             f"including {total['fitted_ns']/1e9:.3f} for fits that returned assignments. "
+             f"Returned assignments · {total['fitted']} total · {total['full_visible']} matched all visible terms.", "",
+             "The solver tables count a check only when both the solver reply and the publication "
+             "fall inside this window. One fit can supply several recipients. Eligibility includes repeats.", "",
+             "| Checks from solver replies | Eligible publications | First solutions |",
+             "| --- | ---: | ---: |",
+             f"| Direct | {total['admit.eligible']} | {total['admit.first']} |",
+             f"| Cross-target | {total['cross_admit.eligible']} | {total['cross_admit.first']} |", ""]
+    if not w["solver_cutoffs"]:
+        return [*lines, "No recorded duration boundary is shorter than the configured deadline."]
+    lines += ["Each row below counts replies later than the proposed limit, excluding queue time. "
+              "Eligible and First show direct / cross-target counts.", "",
+              "| Limit | Late replies | Fits | Full visible | Inconsistent | Eligible | First | Reply s above limit | Timeout s above limit |",
+              "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for row in w["solver_cutoffs"]:
         eligible, first = row["later_eligible"], row["later_first"]
         lines.append(f"| {row['limit_ms']} ms | {row['later_replies']} | {row['later_fits']} | "

@@ -34,6 +34,8 @@ Rust from the existing format-6 save.
 ## Run on HIP or profile a stopped save
 
 Use the [HIP launcher and monitor](../../README.md#getting-started).
+The [configuration table](../../README.md#configuration) lists the CLI
+flags, environment variables and defaults.
 It defaults to automatic startup sizing and full cross-target matching.
 Explicit worker counts hold the allocation fixed. The ordinary writer
 uses the Rust grammar. The [three device variants](../005-device-resident-grammar/quickstart.md#select-a-writer)
@@ -42,10 +44,9 @@ solver, verification and checkpoint code.
 
 The current default is five seconds per started solver fit. The learner
 qualifies the simplified program on its own. Enable `--compare-rewrites`
-(`OEIS_COMPARE_REWRITES=1` on HIP) to test equivalence as well. To examine
-longer fits, set `OEIS_SOLVER_FIT_SECONDS=30` on the profile command and
-use a fresh output directory. The review compares shorter deadlines
-against the observed replies.
+(`OEIS_COMPARE_REWRITES=1` on HIP) to test equivalence as well. The
+[short solver profile](results.md#short-solver-profile) used a 30-second
+override to estimate the cost and yield of longer fits.
 
 For a [detailed profile](../../README.md#profiling-a-stopped-run), first
 stop the learner and use a new output directory outside its data.
@@ -74,7 +75,8 @@ python3 scripts/monitor-progress.py --help
 oeis-learn run --help
 ```
 
-The [CPU workflow](../../.github/workflows/cpu.yml) also installs a
+See [test suites](../../tests/README.md) for parallel, serial and offline
+kernel checks. The [CPU workflow](../../.github/workflows/cpu.yml) also installs a
 release wheel outside the checkout and checks the bundled guest, a
 discovery, list, replay, score and resume. The [decoder tests](../005-device-resident-grammar/quickstart.md#cpu-validation)
 include optional kernel checks.

@@ -4,7 +4,7 @@ oeis-learn explores whether a model can learn the *mathematical structure* behin
 
 Learning is fully unsupervised. The model starts from scratch, with no formulas or example WebAssembly programs to imitate. It learns from programs the search discovers and checks against the published terms. The program writer can add, subtract, multiply, compare, branch and loop. It has no built-in instructions for division, modulo or factorial. To compute a factorial, for example, it has to discover how to multiply successive integers in a loop.
 
-[Get started on CPU or HIP](#getting-started) or [resume the selected workstation installation](specs/004-harden-discovery/quickstart.md#resume-the-selected-installation).
+[Get started on CPU or HIP](#getting-started) · [Configuration](#configuration) · [Resume the workstation](#workstation-operations) · [Profile a stopped run](#profiling-a-stopped-run)
 
 ## What the model learns
 
@@ -114,7 +114,6 @@ Omit `--run-seconds 60` for continuous training. Pipe the JSON lines into
 **HIP.** On Linux with an AMD driver, access to `/dev/kfd` and a render node,
 Podman and crun, use the [launcher](scripts/run-hip.sh). For a new run it builds
 the [workstation image](Dockerfile) from this checkout and verifies its revision.
-Set `OEIS_RENDER_NODE` if the render node differs from `/dev/dri/renderD128`.
 
 ```bash
 export OEIS_CATALOG="$HOME/data/oeis-corpus-001"
@@ -124,26 +123,61 @@ scripts/run-hip.sh --monitor
 ```
 
 Exit the attached monitor with Ctrl+C. To stop a detached run, use
-`podman stop --time -1 oeis-discovery` and allow the final save to complete.
+`podman stop --time -1 "${OEIS_CONTAINER:-oeis-discovery}"` and allow the final save to complete.
 For foreground training run `scripts/run-hip.sh` and press Ctrl+C once to stop.
 Training saves roughly hourly. Repeating the start command resumes the same run.
 
-[Automatic startup sizing](specs/004-harden-discovery/quickstart.md#automatic-worker-counts)
-keeps two fast workers, adds solvers and checkers under pressure, then holds
-the split until restart. Any explicit worker count selects fixed sizing.
+### Configuration
 
-The solver gets **5 seconds per started fit**. Queue time, transport timeouts
-and Z3's internal work limit are separate. Use `--solver-fit-seconds` with
-`oeis-learn run` or set `OEIS_SOLVER_FIT_SECONDS` for the HIP launcher and
-profiler. Resuming with a different deadline starts a new settings period.
-This can change future fits and retries. Existing solutions stay in the archive.
+These defaults apply to this checkout. Pass flags to `oeis-learn run`
+on either CPU or HIP. Set environment variables in the shell that starts
+`scripts/run-hip.sh`. The [profiler](#profiling-a-stopped-run) shares
+the launcher's training settings. A [managed installation](#workstation-operations)
+can pin an older image with different defaults.
+
+| Setting | Direct CLI and default | HIP launcher and default |
+|---|---|---|
+| Writable state | `--state PATH` required | `OEIS_RUN=$HOME/oeis-state` |
+| Read-only catalog | `--catalog PATH` required | `OEIS_CATALOG=$HOME/oeis-corpus-001` unless selected by `launch.json` |
+| Device | `--device cpu` or `--device hip` required | HIP with `/dev/kfd` and `OEIS_RENDER_NODE=/dev/dri/renderD128` |
+| Worker sizing | `--auto-workers` by default, `--no-auto-workers` for fixed counts | `OEIS_AUTO_WORKERS=1` by default, `0` for fixed counts |
+| Fast fitters, fixed | `--fast-workers 1` | `OEIS_FAST_WORKERS=2` |
+| Solver processes, fixed | `--solver-workers 2` | `OEIS_SOLVER_WORKERS=16` |
+| Check workers, fixed | `--check-workers 2` | `OEIS_CHECK_WORKERS=12` |
+| Seconds per started solver fit | `--solver-fit-seconds 5` | `OEIS_SOLVER_FIT_SECONDS=5` |
+| Maximum programs sampled together | `--proposal-batch-size 64` | `OEIS_PROPOSAL_BATCH_SIZE=64` |
+| Maximum examples per update (8, 16 or 32) | `--training-batch-size 8` | `OEIS_TRAINING_BATCH_SIZE=32` |
+| [Matching other sequences](#matching-other-sequences) | `--cross-target-mode disabled` | `OEIS_CROSS_TARGET_MODE=full` |
+| Use verified donors for edits | `--archive-transfer` off by default | On |
+| [Compare original and simplified programs](#track-and-replay-simplifier-failures) | `--compare-rewrites` off by default | `OEIS_COMPARE_REWRITES=0`, set to `1` for testing |
+| [Program writer](specs/005-device-resident-grammar/quickstart.md#select-a-writer) | `--writer-backend reference` | Rust reference |
+| Save JSONL reports in `STATE/progress/` | `--log-progress` off by default | On |
+| Training duration | Continuous unless given `--run-seconds N` | Continuous until stopped |
+| Podman container name | — | `OEIS_CONTAINER=oeis-discovery` |
+| Podman image | — | Use the managed pin if present. Otherwise build the checkout or set `OEIS_HIP_IMAGE` to a matching image. |
+
+[Automatic sizing](specs/004-harden-discovery/quickstart.md#automatic-worker-counts)
+keeps two fast fitters, adds solvers and checkers under pressure during
+startup, then holds the split until restart. **Any explicit worker count
+fixes all three pools.** Unspecified counts take the fixed defaults above.
+For example, `OEIS_CHECK_WORKERS=14 scripts/run-hip.sh` starts 2 fast
+fitters, 16 solvers and 14 checkers. Explicitly requesting automatic
+sizing together with a count is an error.
+
+The solver deadline accepts positive, finite seconds. Queue time,
+transport timeouts and Z3's internal work limit are separate. Changing
+the deadline on resume starts a new settings period and can change
+future fits and retries. Existing solutions stay in the archive.
+
+To select a HIP decoder directly, use `--writer-backend device` with
+`--writer-variant compiled` (the device default), `rust-expanded-graph`
+or `triton-fused-graph`. CPU runs use the Rust reference.
 
 ### Matching other sequences
 
-The HIP launcher uses full matching by default. The direct CLI enables
-it with `--cross-target-matching` or `--cross-target-mode full` and
-otherwise defaults to disabled. Choose one CLI option. To change a HIP
-launch, set `OEIS_CROSS_TARGET_MODE` to one of the following values.
+Choose a mode with `--cross-target-mode` or `OEIS_CROSS_TARGET_MODE`.
+The CLI also accepts `--cross-target-matching` as shorthand for
+`--cross-target-mode full`.
 
 | Mode | Behavior on new matches |
 |---|---|
@@ -168,25 +202,36 @@ Choose a stable output directory outside the state and catalog trees.
 python3 scripts/profile-hip.py --output "$HOME/oeis-profile"
 ```
 
-The profiler uses the launcher's `OEIS_CROSS_TARGET_MODE` setting
-(`full` by default, `visible-only` or `disabled`). It records the choice
-and repeats it with the settled worker counts in the trace passes.
-Changing the mode requires a fresh output directory.
+The profiler uses the [launcher settings](#configuration) for workers,
+batches, matching, rewrite comparisons and solver deadlines. It repeats the
+settled worker counts in the trace passes. On HIP it checks the image
+against the checkout revision even when the state has a pinned image.
+Use `--state`, `--catalog` and `--render-node` to supply paths directly.
+A managed catalog must match `launch.json`.
 
-The solver table in `review.md` shows how much worker time fell above
+The solver tables in `review.md` show how much worker time fell above
 each shorter deadline and which replies produced fits, full visible
 matches, eligible programs and first solutions. The last two counts
 separate direct and cross-target checks. `summary.json` includes the
-duration buckets and outcomes. To measure the tail beyond five seconds,
-run once with the previous deadline in a fresh directory.
+duration buckets and outcomes.
+
+For a **short solver profile**, run just the system pass with two minutes
+of warm-up and ten minutes of measurement. The 30-second override lets
+you observe fits beyond the normal five-second deadline. Omit the override
+to measure the current default.
 
 ```bash
-OEIS_SOLVER_FIT_SECONDS=30 python3 scripts/profile-hip.py --output "$HOME/oeis-profile-solver-budgets"
+OEIS_SOLVER_FIT_SECONDS=30 python3 scripts/profile-hip.py \
+  --mode system --warmup-seconds 120 --system-seconds 600 \
+  --output "$HOME/oeis-profile-solver-short"
 ```
 
-These estimates hold requests fixed and count checks published by the
-end of the window. They cannot predict changes in retries or scheduling,
-or what would have happened after a timeout.
+Allow extra time for setup, recovery and saving. Expect `limited` for
+this short interval. It skips the stack and device traces and may miss
+periodic saves. Keep the default `--ordinary-timing summary` for solver
+data. The deadline estimates hold requests fixed and count checks published
+by the end of the window. They cannot predict changes in retries or
+scheduling, or what would have happened after a timeout.
 
 Read the ordinary pass for sustained throughput, qualification rates per
 second and per page, and checkpoint costs. Later training draws count
@@ -196,10 +241,10 @@ times overlap. Shared cache transfers are logical bytes, and SQLite
 off-CPU time can include scheduling and storage waits. The normal
 launcher leaves the extra collectors off.
 
-The ordinary pass measures at least 65 active minutes. Separate copies
-collect idle-inclusive Python stacks, native user CPU samples, ROCm
-activity and a PyTorch training trace. Each learner warms up for five
-minutes after recovery. Allow about 98 minutes of scheduled intervals and
+The **full profile** measures at least 65 active minutes in the ordinary
+pass. Separate copies collect idle-inclusive Python stacks, native user
+CPU samples, ROCm activity and a PyTorch training trace. Each learner
+warms up for five minutes after recovery. Allow about 98 minutes of scheduled intervals and
 default calibration, plus image preparation, copying, recovery, settling,
 saves and analysis. Host `perf` and `py-spy` are optional. Missing tools
 or permissions limit attribution. No extra host privileges are required.
@@ -249,7 +294,9 @@ config="$PWD/configs/catalog.json"
 (cd "$HOME" && oeis-learn build-catalog --config "$config")
 ```
 
-The default `cache` is `data/oeis-corpus-001` relative to the working directory.
+The default `cache` is `data/oeis-corpus-001` relative to the working
+directory. This command builds `$HOME/data/oeis-corpus-001`, the path
+exported in the [getting started examples](#getting-started).
 Wait for `COMPLETE`. Rerun the same command after an interruption. To pin a
 specific OEIS commit, set `revision` before building into a fresh directory.
 
@@ -393,11 +440,6 @@ For the [selected HIP installation](specs/004-harden-discovery/quickstart.md#res
 start training with `~/oeis-state/operations/scripts/run-hip.sh --detach`
 and follow it with `~/oeis-state/operations/scripts/run-hip.sh --monitor`.
 The installed launcher uses the image and paths recorded in `launch.json`.
-
-The writer uses the Rust grammar by default. Use `--writer-backend device`
-and `--writer-variant` with `oeis-learn run` to select one of the
-[three HIP decoders](specs/005-device-resident-grammar/quickstart.md#select-a-writer).
-The CPU path uses the Rust reference.
 
 To **build and run updated code on that same state**, stop any active writer,
 update the checkout, then run `bash scripts/run-hip.sh --rebuild` from the

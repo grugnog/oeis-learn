@@ -5,9 +5,12 @@
 **Current status.** The maintainer selected D after the
 [sustained comparison](#sustained-comparison-and-selection). Keep all
 three matching policies. Read recipient inputs on demand and retain
-the shared execution and verdict caches. The [consolidated implementation](#phase-23-consolidation)
-has local validation. The measured 25.54% gain belongs to C on the
-workstation, with one fresh reference and one candidate observation.
+the shared execution and verdict caches. The measured 25.54% gain belongs
+to C on the workstation, with one fresh reference and one candidate
+observation. The [consolidated implementation](#phase-23-consolidation)
+has local validation and a [short solver profile](#short-solver-profile).
+The combined effect of the current defaults on sustained throughput
+and discovery yield remains open.
 
 ## Study history
 
@@ -2436,7 +2439,44 @@ unprivileged CPU container trained, replaced a killed worker and resumed.
 A save from `95d7f3a6` reopened at model version 2 and reached version 4
 on `0f83a7a1`. The older wheel continued from that save to version 5.
 
-Native attribution used symbol fixtures locally. Real host perf,
-ROCm activity, hardware counters and sustained behavior on the
-workstation remain unmeasured on this build. The diagnostic run is
-separate from release acceptance.
+Native attribution used symbol fixtures locally. These checks did not
+measure host perf, ROCm activity, hardware counters or sustained behavior
+on the workstation.
+
+## Short solver profile
+
+The [system-only command](../../README.md#profiling-a-stopped-run) used
+revision `fb57407c` and a **30-second override** to observe the tail
+beyond the five-second default. The source verified and all six queue
+balances closed. The profile ID was
+`fc15ca7c30618ada2faf66407052cf6a812c42c6b06bf12e3ece4caa3b85c527`.
+
+After 120.6 seconds of warm-up the learner used 2 fast fitters, 12
+solvers and 12 checkers. Full cross-target matching was on. Rewrite
+comparisons were off. Each selected program still needed independent
+qualification. Over 602.609 active seconds, the learner submitted 797,023
+programs (1,322.62/s), made 8,443 updates (14.01/s) and solved five new
+entries. No periodic save occurred. This interval cannot establish a
+sustained rate or isolate the effect of the [rewrite policy](deferred-comparison.md#post-profile-policy).
+
+Of 471,398 solver replies, 33,847 returned assignments and 5,575 matched
+all visible terms. Checks attributed to these replies yielded 831 direct
+and 38 cross-target eligible publications, including repeats. One of the
+five first solutions traced to these replies. Its fit took at most 1 ms.
+
+| Proposed deadline | Later replies | Later fits | Eligible publications from later fits | First solutions from later fits | Estimated worker time above limit |
+|---|---:|---:|---:|---:|---:|
+| 1 s | 122 | 66 | 15 | 0 | 63.59% |
+| 2 s | 78 | 52 | 11 | 0 | 57.63% |
+| 3 s | 19 | 6 | 3 | 0 | 54.45% |
+| 5 s | 13 | 2 | 2 | 0 | 49.29% |
+| 10 s | 3 | 0 | 0 | 0 | 38.36% |
+
+Completed replies used 1,019.128 worker seconds. Charging 44 fit timeouts
+at 30 seconds each adds 1,320 seconds. With the same requests, a five-second
+limit would remove 52.895 seconds from late replies and 1,100 seconds
+from timeouts. Both later eligible publications were on previously solved
+entries. This supports keeping five seconds as the default. Workers overlap,
+and different deadlines can change retries, scheduling and future proposals.
+The 49.29% estimate applies only to this solver work. A live five-second
+run would be needed to measure the effect on throughput and yield.
