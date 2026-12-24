@@ -11,7 +11,7 @@ from rewrites import cohort, digest, normalize, registration, require_freeze
 DISPOSITIONS = ("agreement", "improvement", "rejected", "inconclusive")
 
 
-def audit(lines, counts, expected=None):
+def audit(lines, counts, expected=None, *, positions=None):
     """Require each declared case, including unavailable recipients, exactly once."""
     seen = set()
     found = defaultdict(Counter)
@@ -59,6 +59,21 @@ def audit(lines, counts, expected=None):
                 raise ValueError("inconsistent side coverage")
             totals[side + "_invalid"] += detail["invalid"]
             totals[side + "_exhausted"] += detail["exhausted"]
+        if disposition == "rejected":
+            # A first difference cannot establish any later recovery count.
+            found[key]["positions_in_rejected_windows"] += n
+        else:
+            # Successful windows have only equal values, equal invalid operations,
+            # exhaustion on both sides, or a replacement value after exhaustion.
+            before, after = record["original"], record["replacement"]
+            recovered = after["numeric"] - before["numeric"]
+            if (recovered < 0 or recovered != before["exhausted"] - after["exhausted"]
+                    or bool(recovered) != bool(record["first_recovery"])
+                    or bool(after["exhausted"]) != (disposition == "inconclusive")
+                    or bool(after["exhausted"]) != bool(record["first_inconclusive"])
+                    or disposition == "agreement" and recovered):
+                raise ValueError("inconsistent recovery or dual exhaustion")
+            found[key].update(recovered_positions=recovered, dual_exhausted_positions=after["exhausted"])
         found[key].update(recipient_pairs=1, published=n)
         found[key][disposition] += 1
     if active is not None and origin not in entries:
@@ -73,6 +88,9 @@ def audit(lines, counts, expected=None):
         if (reported.get("kept_original", 0) + reported.get("complete_agreement_or_recovery", 0)
                 != summary["changed"]):
             raise ValueError("missing binding decision")
+        if positions is not None:
+            positions[name] = {k: summary[k] for k in (
+                "recovered_positions", "dual_exhausted_positions", "positions_in_rejected_windows")}
         totals.update(summary)
     return dict(totals)
 
@@ -112,9 +130,11 @@ def receipt(args):
         records = cohort(data, split, cohort_name)
         expected, work = expected_bindings(records, frozen["trials"])
         require_freeze({size}, {row["calls"] for row in work.values()})
+        positions = {}
         with (args.private / (cohort_name + ".jsonl")).open() as log:
-            totals = audit(log, counts, expected)
-        report[cohort_name] = dict(rows=size, totals=totals, normalization=work, trials=counts)
+            totals = audit(log, counts, expected, positions=positions)
+        report[cohort_name] = dict(rows=size, totals=totals, normalization=work, trials=counts,
+                                   positions=positions)
     return report
 
 

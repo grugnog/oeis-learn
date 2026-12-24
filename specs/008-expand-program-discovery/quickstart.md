@@ -1,7 +1,8 @@
 # Validation quickstart
 
-The setup and fixed-input evaluation sections run on this branch.
-The later migration and training examples describe the planned interface.
+The setup, evaluation and migration exercises run on this branch.
+Use the explicit current path for new checks. The historical comparison
+path remains available pending selection.
 Use temporary directories and stopped copies. Never enroll a live training
 installation in a study.
 
@@ -112,13 +113,13 @@ python "$D/verification.py" "$EXPORT" "$SOURCES"/07-sources-*.zip
 Expect 756 verified originals and 55 main-only entries. This checks
 membership and prompt agreement without executing any held-back program.
 
-## Proposed end-to-end validation after implementation
+## End-to-end validation
 
 ### 1. Prove universal evaluation locally
 
-Extend the shared [signed fixture builder](../../tests/fixtures/catalog.py)
-and [stopped publication fixture](../../tests/conftest.py). The following
-test modules are proposed. Keep independent reference checks in the tests.
+Use the shared [signed fixture builder](../../tests/fixtures/catalog.py)
+and [stopped publication fixture](../../tests/conftest.py). Keep independent
+reference checks in the tests.
 
 ```bash
 cargo test --locked -p oeis-core --test qualification
@@ -158,6 +159,7 @@ unsupported inputs and changes to donor and training availability. Then set
 oeis-learn migrate --state "$OLD" --catalog "$CATALOG" --destination "$new" \
   --apply "${PREVIEW:?use the reviewed preview digest}"
 oeis-learn status --state "$new"
+oeis-learn score-model --state "$new" --generation 1
 set -o pipefail
 oeis-learn run --state "$new" --catalog "$CATALOG" --device cpu \
   --maintenance off --log-progress --run-seconds 60 | python scripts/monitor-progress.py
@@ -217,5 +219,45 @@ cost and yield. Test a deliberate overrun, missing optional metric, zero-gain
 sample, corrupt unit, clean stop and incompatible resume. Check that supported
 results survive. Re-run the complete CPU and offline kernel groups, historical
 rollback and CLI/configuration tests after removing prototypes. Confirm the
-README, monitor and profile review match the shipped interface. No HIP
-workstation command is required at this stage.
+README, monitor and profile review match the shipped interface.
+
+## Single workstation check before selection
+
+Run from the repository root with the ordinary format-6 installation
+stopped. The command uses `OEIS_RUN` (default `$HOME/oeis-state`) and
+the managed catalog, or `OEIS_CATALOG` (default `$HOME/oeis-corpus-001`).
+Keep the checkout at the study revision until the command finishes.
+
+```bash
+python3 specs/008-expand-program-discovery/study/worker_profile.py
+```
+
+The wrapper validates the latest compact model against the completed
+publication in a pinned image. It opens the stopped source and catalog
+read-only, projects the catalog once and writes a private seed with
+the same weights, a fresh optimizer, empty training history and seed 8.
+It reuses that image for a single system pass of `profile-hip.py` on a
+copy of the seed. Automatic worker sizing overrides fixed counts for
+this question. The last used writer is requested unless overridden by
+the ordinary writer environment. Maintenance and comparison are off.
+No live activation, migration, archive sweep, traces or extra passes
+are scheduled.
+
+Allow 75 seconds for warmup and at least the time needed for automatic
+sizing to settle, then 90 seconds for measurement. Image preparation,
+catalog checks, loading, exit save and verification add wall time.
+Use Ctrl-C to stop and the identical command to resume the same study.
+A completed pass is reusable. A partial pass gets a fresh copy. A changed
+model or build needs a new output directory. Keep the private seed and
+logs on the workstation. Inspect the summary, then share only
+`$HOME/oeis-worker-profile/profile/review.zip`. Short windows are
+expected to say **limited**. The [decision record](results.md#workstation-decision)
+explains what to check before drawing conclusions.
+
+For a local mechanics check use the stopped fixture and a fresh output.
+
+```bash
+python specs/008-expand-program-discovery/study/worker_profile.py \
+  --device cpu --state "$OLD" --catalog "$CATALOG" --output "$sandbox/overlap" \
+  --warmup-seconds 0 --system-seconds 8
+```

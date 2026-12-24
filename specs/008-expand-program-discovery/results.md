@@ -71,8 +71,9 @@ Report deterministic counts separately. Re-run contaminated units before selecti
 | Retrieval and fitting | Same eligible family, current donor and fast plus Z3 | Verified rediscoveries at matched fit and time, different valid answers and refresh cost |
 | Allocation, balancing and system changes | Fixed controls in contract, identical opportunities, optimizer work and seeds | Distinct gains per active hour and per 1,000 fits, diversity, exposure and combined cost |
 
-No device time requested or consumed. Pending evidence does not authorize
-a live policy change.
+The initial budget was zero device minutes. The [workstation decision](#workstation-decision)
+records the remaining overlap question after CPU validation. No live policy
+change or migration has been activated.
 
 ### Supplemental data for the sealed reserve
 
@@ -151,7 +152,8 @@ source, a mismatch preceding the offset, sparse and short sources, different
 stops, coalesced demands and a later call for an unverified sibling.
 The independent per-recipient oracle agreed. This first fixed-input path
 materializes the authenticated streams for the requested batch. Bounded
-streaming, escalating budgets and production cutover remain in US2.
+streaming and escalating budgets are covered in the
+[full-source checks](#universal-evaluation-original-sources-and-worker-replay).
 
 On the optimized Python extension, 32 admission, index, universal evaluation
 and shared execution tests passed under two pytest workers. The native
@@ -539,3 +541,289 @@ TRITON_INTERPRET=1 python -m pytest -q -n 2 --dist=worksteal -m 'triton and not 
   cannot be inferred from that window. The 422 stored origin rows sampled
   during collection averaged 5,039 bytes. This motivates a separate
   lossless storage comparison.
+
+## Work ownership, sampling and retention
+
+The c2eab15a CPU release and the overlap study committed at 41dd57d5 used the same library thread limits as above,
+one Rayon thread and CPU affinity 0–2. With other builds, test runners and
+the rewrite survey paused, run each foreground command on its own.
+
+```bash
+taskset -c 0-2 python study/store_controls.py "$PRIVATE/store"
+taskset -c 0-2 python study/intake.py "$PRIVATE/intake"
+taskset -c 0-2 python study/overlap.py "$PRIVATE/overlap"
+```
+
+Storage receipt `78beaccbed8d7a721af1e570dd4438c7e4d7ba131fcc6be45ba33c16b7b86034`
+retained all 20 timing pairs, four seeds per question with alternating orders. Numbers below
+are arm medians. Neither the CPU clock nor filesystem traffic measures
+physical memory bandwidth or the workstation's unified memory pressure.
+
+* On four frozen inputs the joint owner and independent reader reached
+  all 32 entries. Guest calls fell from 4,080 to 274. Inclusive elapsed
+  times were 391 and 335 ms respectively. The restricted four-extra
+  simulation took 107 ms for only 17 entries. The joint arm wrote more
+  filesystem bytes (5.09 MB vs 0.98 MB independent). These are short
+  synthetic panels with different persistence requirements.
+* Six eight-example updates from 24 offered entries consumed 48 examples
+  in every arm. Cycling covered 24 distinct entries compared with 23
+  for independent entry draws. The highest entry share of weighted mass
+  fell from 10.70% to 5.49%. Total weight changed from 11.075 to 11.079
+  with median masses by family of 2.38/2.90/2.77/2.98 and
+  2.65/2.74/2.80/2.89 respectively, under the unchanged full-source gate and held-out formula. Average
+  log probability on unseen offsets changed from −2.815 to −2.820.
+  Over six updates the coverage benefit supplies no evidence of a
+  learning gain. Keep the ordinary entry sampler without adding a second
+  checkpointed draw state.
+* Batched Rust normalization gave equal ordered receipts across all
+  seeds. Median preparation fell from 46.83 to 37.38 ms for 151,224
+  source bytes. Whole-arm times were 77.40 and 64.14 ms. This bounds
+  an isolated conversion opportunity. It does not establish the cost
+  of waiting for a batch on the live proposal stream.
+* One transaction for 128 updates reduced time spent beginning writes
+  from 3.33 to 0.09 ms and elapsed update time from 360 to 8.27 ms
+  on the native representation. Keep atomic grouped publication.
+  There was one writer and no competing writer lock benchmark. Inline
+  vs native GC took 242 vs 231 ms. Native alone showed little overall
+  gain (355 vs 362 ms). Keep the existing native representation with
+  no new traversal layer. An incremental save used 476,064 bytes vs
+  2,495,232, but required a 2,490,368-byte parent. Save/restore fell
+  from 8.30/3.01 to 2.98/2.47 ms. Avoid another recovery dependency
+  without a representative chain and corruption test.
+* For 1,024 proposals with half the inputs drawn from eight repeating
+  executables, exact round trips took 5,203,968 bytes in JSON,
+  3,366,912 with rewrite interning and 1,810,432 with low-level
+  compression. Write/read times in ms were 122/195, 133/313 and
+  182/208 respectively. Compression saves about 65% of this component
+  at a write cost. Existing withdrawal and review queries read fields
+  directly from the JSON. Retain queryable lineage pending a measured
+  design for indexing those fields. Do not project the file sizes
+  directly to a mature save.
+
+Intake receipt `a1508cf5117631bba9584ada48793e064a0fcaa145579ab1af533036332222b3`
+retained both reverse orders. One fast, one solver and one check worker
+processed four real submissions through training, publication and restore.
+The restricted implementation verified 12 of 32 eligible entries. The
+new path verified 32 with 518 calls and 3,696 indexed comparisons.
+Both consumed eight examples, completed one update and restored the
+same per-arm membership, learner version and learning RNG with no pending
+work or worker failure. Active time rose from 1.01 to 3.68 s. Setup
+fell from 1.13 to 0.10 s, and some startup work falls inside the drain.
+Inclusive elapsed rose from 2.56 to 4.22 s. Save/restore times were
+104/269 and 104/272 ms. The result quantifies the wider coverage cost
+on a small fixture. It does not attribute the difference to the index
+or establish sustainable arrivals.
+
+### Pressure during learner work
+
+One deliberately isolated attempt at a 30-second system window on the
+three-entry fixture completed its private save. The cgroup nevertheless
+showed 0.775 s of CPU beyond reported child and coordinator consumption.
+Keep the counts and exclude the timing. One check worker took in 2,523
+grounded proposals as 1,725 groups. Another 972 fits failed before intake.
+425 groups completed, leaving 1,449 pending from 149 at opening. The oldest
+age rose from 155 to 2,395 ticks. There were 219 checks with 196 reuses
+and 247 checks pending. No worker loss or unresolved fuel failure was
+observed. The backlog is durable. A real accelerator can change the
+relative pace of learning and replies.
+
+The old measurement clock started after a check had already waited in
+the durable queue. A deterministic test now includes the entire 30 ms
+foreground interval, a fresh 2 ms after interruption, no paused review
+time and no offline time. Sizing drops the observer when settled unless
+detailed handoffs are requested. The affected worker and ledger group
+passed 90 tests.
+
+The intake allowed just one check per seat even though the native scheduler
+can dispatch eight. The overlap study froze 128 arrivals in 16 waves,
+16 repeated checks and 112 misses. Each wave includes an eight-example
+optimizer update on a fixed training snapshot. Across four seeds and
+their retries every configuration finished all 128 groups, consumed
+128 examples, checked 16 recipients, kept the same eight eligible entries
+and drained to zero. At the last learner update the one-item window still
+had 101 groups outstanding. Four items left 18–40 pending. Eight left
+1–3. Peak observed age fell from 129 to 17 ticks. All timing pairs
+showed other cgroup CPU in at least one arm. Use the queue counts only.
+Receipt `68f4b0488cc3b7e028ff41c71fdd490eb6a3df22975b57197537b31e53c9b349`.
+
+Stage one native batch per seat for the integrated check. This bounds
+outstanding handoffs without limiting total coverage. A real process
+restart with eight leased and two waiting recovered ten distinct verdicts
+exactly once. Revert the dispatch multiplier to one if servicing long
+owners in a batch delays unrelated work. The intake pressure check now
+reads only count and bytes between reports.
+
+## Simplification, transfer and proposal decisions
+
+* [Rule evidence](rewrites.md) and the [aggregate receipt](rewrite-receipt.json)
+  cover eleven frozen trials on 128 representative and 410 reserved
+  bindings. All 18 available representative windows agreed. The reserve
+  contained 189 changed trials. Of 172 available windows, 159 agreed and
+  13 remained inconclusive. The 350,311 published positions included
+  84,482 dual exhaustions. A literal interaction recovered 347 values
+  across four still-inconclusive windows. Missing inputs and unresolved
+  windows prevent promotion. Retain every original and leave the default
+  rules and disabled pairing unchanged. Repeated refits and rollback
+  provide no demonstrated donor advantage.
+* [Transfer evidence](related-evidence.md) distinguishes verified gains
+  from rank. Across two chronological cuts the existing donor found two
+  entries on each. Shape found three and two, with the extra gain confined
+  to scale. The live shortlist found one other-entry gain on each cut
+  and lost a useful donor. Neither adaptation gained a verified entry.
+  Keep learned channels for inspection. Keep the incumbent live donor.
+  Four of eight pairs supported timing.
+* [Fitting and allocation](policy-evidence.md) reproduce both fitter
+  placements on archived and visible-only generated requests. The
+  accepted entry sets were the same with no clear general-solver
+  reduction. Keep fast fitting then Z3. Mature related refits gained
+  54 firsts across seeds vs 33 for control at 272 attempts each. The
+  union was 17 vs 15 entries and one family contributed 16 of the 21
+  gains. All mature timings were contaminated on both attempts.
+  Cold-start protection worked. Neither a maturity switch nor a new
+  mutation rate is justified yet. Keep the current defaults.
+* These are separate controlled comparisons with the common evaluator.
+  No optional combination established a gain robust enough to change
+  the live policy. The shared owner enables exact coverage despite the
+  larger intake cost. Complete proof and separate training membership
+  remain mandatory. Keep the most promising challengers reproducible
+  through selection. Neither the small-panel fit counts nor held-out
+  scores predict sustained learning yield.
+
+## Operational rehearsal on a migrated save
+
+The [CPU quickstart](quickstart.md#end-to-end-validation) used the
+stopped fixture above and an independently sealed destination. The first
+trial and its fresh-process continuation each requested 60 active seconds.
+The fixed run started at the same migrated publication with explicit
+comparison enabled. Counts are cumulative within a copy. The runs
+overlapped correctness tests. Do not compare their speeds or yields.
+
+| Copy | Workers | Save | Model | Fitted / failed | Groups / completed | Pending groups | Checks / pending checks | Used examples |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Auto | 2/2/1 | 2 | 270 | 514 / 211 | 461 / 320 | 141 | 152 / 55 | 268 |
+| Auto resumed | 2/2/1 | 3 | 425 | 847 / 342 | 768 / 567 | 201 | 301 / 80 | 423 |
+| Fixed, paired | 1/1/1 | 2 | 129 | 209 / 98 | 186 / 84 | 102 | 18 / 4 | 127 |
+
+Group intake minus completion equals pending in all three cases. The
+fixed save included 98 ready and four leased groups. All other pending
+groups were ready. No parked work, exhausted checks, worker failures,
+losses or proposal deferrals were reported. Each monitor stream showed
+the active bands and one eligible entry. SHA-256 inventories of the
+original save and catalog were unchanged. The full-source review on an
+independent copy completed five items using 128 guest calls over nine
+slices. The unchanged repeat completed zero items and issued no calls.
+The CLI replayed four records for A000001. Combined and program-only
+queries worked. Asking for A000002 outside this catalog correctly failed.
+The three-entry fixture supplied a real unsolved query for A000003.
+
+The CLI score probe initially tried the old archive after migration.
+Sharing the committed CPU learner reader with related search preserved
+both the full weight digest and the A001477 probe exactly across format-6
+generation 2 and new generation 1. Seven model and query tests passed.
+Two hand-built review tables lacked the matched prefix field used in
+priority ordering. The tests now use the migration schema and its
+indexes. The 14 affected migration and review cases passed.
+
+### Final local matrix before selection
+
+The full regular repeat first passed 843 cases and failed the two
+review fixtures described above plus one subprocess import that exceeded
+20 seconds while other CPU work was running. Keep the original timeout.
+After the schema fix, build a clean installation from
+`1c7c1908ce53abf5945fa34b4a8fa045024fedca` and run the study and
+regular groups consecutively, with no other test processes or builds.
+The wheel SHA-256 was
+`e5cda8363d4b32b5934b173ab50bd8239d3cc134bc57ac333a3363f5b228570e`.
+The clean environment reused installed Python dependencies. The package
+and extension both came from the wheel. Run the following from the
+repository root with an empty wheel output and the CPU dependencies
+already installed in the test environment.
+
+```bash
+export OEIS_CODE_REVISION=$(git rev-parse HEAD)
+maturin build --release --locked --compatibility linux --out "$DIST" --interpreter "$VIRTUAL_ENV/bin/python"
+uv pip install --offline --no-deps "$DIST"/oeis_learn*.whl
+cp tests/test_installed_guest.py "$DIST"
+(cd "$DIST" && env -u PYTHONPATH -u LD_LIBRARY_PATH OEIS_EXPECT_REVISION="$OEIS_CODE_REVISION" python -I test_installed_guest.py)
+```
+
+The standalone installed check passed. With the commands in
+[integrated validation](#integrated-cpu-validation-before-selection)
+the final study passed 53 and the regular installed group passed 846
+including the clean-process case. The separate serial group passed 23,
+the offline AMD compiler passed one with a Triton FP-fusion default
+warning and the interpreter passed five. The two HIP-only tests were
+excluded. The Rust sources are unchanged since the 125-test passes.
+No timing inference uses any of these intervals.
+
+## Workstation decision
+
+**One question depends on the workstation.** Can a full native batch per
+check worker and automatic sizing service the new foreground queue while
+the HIP writer and optimizer share memory bandwidth with CPU checks?
+The result can change the dispatch depth and the way the producer slows
+when checks fall behind. It cannot justify dropping obligations, changing
+credit or selecting a new solver.
+
+* The [overnight baseline](measurements.md) settled at 2/12/12 workers.
+  At roughly 1,199 submissions/s about 86% of check capacity was
+  assigned, including waiting. Earlier [workstation comparisons](../007-optimize-discovery-throughput/results.md)
+  also found high cross-target service demand. Both used restricted
+  coverage. They cannot show the cost of today's wider queue.
+* The CPU controls demonstrated correct restart and less outstanding
+  work with deeper batching on short owners. Real CPU runs also showed
+  backlog growth. A small CPU catalog and CPU-only decoding cannot
+  settle the balance on Strix Halo. There is no device choice left
+  for arithmetic, qualification ordering, offline retrieval or fitting.
+  There is no need to repeat the writer competition or run a long
+  discovery-yield study.
+* Request one [system pass](quickstart.md#single-workstation-check-before-selection)
+  with 75 s warmup including worker settling where possible and 90 s
+  of measurement. Budget **2.75 minutes of scheduled windows, zero HIP
+  minutes used locally**. Startup, extra settling and shutdown depend
+  on the machine. Duration is an observation target. Use the first
+  settled sample as control and check the end of the same window on
+  the same private input. This is an absolute capacity and compatibility
+  screen. It has no second HIP arm or claim of relative speed.
+* Verify the build, profile identity, source seal, device, effective
+  writer, split, generation advance and clock segments. Reconcile
+  arrivals, failures, groups completed, pending change, oldest age,
+  ready vs leased work, pending recipients, deferrals and losses.
+  Compare worker occupancy and CPU pressure with GPU busy, proposals
+  and optimizer updates. Persistent growing age with saturated checks
+  argues for earlier pacing. Growing ready depth with idle seats points
+  to dispatch or publisher stalls. Stable depth with active learning
+  supports keeping the current batch. If little work overlaps, retain
+  the observed limits and leave the question open. No utilization,
+  elapsed time or yield threshold invalidates a completed observation.
+* The private seed contains the stopped model weights and current
+  catalog projection. It deliberately starts without old examples,
+  parents, optimizer moments, in-flight work or historical review. It
+  measures startup overlap after automatic sizing and cannot estimate
+  mature archive growth, live migration time, sustained yield or
+  effects of repeated saves.
+
+### Controller rehearsal
+
+On the CPU fixture an interrupt during measurement produced exit 130
+and a valid 2,456-byte review. Repeating the command ran attempt 2
+from the same seed. The next invocation reused that attempt. The reader
+verified the 42,575-byte archive, including the interrupted history,
+source seal, CPU split 2/2/1 and generation 1 to 2. During the short
+window 61 groups entered and 72 completed, bringing the pending count
+from 70 to 59. There were nine optimizer updates and zero worker losses.
+The profile was correctly labeled limited. These observations overlap
+the CPU suite and carry no timing claim. The review contained aggregate
+assignment counts, no bound programs, weights, local paths or databases.
+The mount test exercises the read-only source and catalog, private
+destination, revision and image pinning and changed-build rejection.
+No HIP image or device was available for local execution.
+
+A final run on the installed 1c7c1908 wheel with no other test jobs
+verified generation 2 again. The 41,807-byte review passed the bounded
+reader and redaction check. Its eight-second target window recorded
+582 proposals, 430 fitted arrivals, 322 new groups, 273 completions,
+175 recipient checks, 48 updates and no worker loss. Pending groups
+increased from 129 to 178. Both this increase and the earlier decrease
+reconcile exactly. The direction is sensitive to the CPU workload and
+window. Neither count projects to a settled HIP rate.

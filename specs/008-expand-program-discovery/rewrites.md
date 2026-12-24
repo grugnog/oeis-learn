@@ -1,5 +1,12 @@
 # Simplification evidence
 
+**Keep the current rules.** The combined trial saved 2,442 writer bits
+and 941 lowered bytes across 74 changed bindings in the reserve. It
+could establish full paired outcomes for only 66 of 9,028 recipient
+pairs, and three of those windows were inconclusive. No trial demonstrated
+additional donor reuse. Keep all seven new switches outside ordinary
+sampling and maintenance.
+
 ## Registration and scope
 
 The [frozen registration](rewrite-freeze.json) records all seven isolated trials, three
@@ -58,6 +65,13 @@ separately proves that every path already evaluated the same expression
 with unchanged operands and that the target is dead. A branch-only or
 zero-trip-only prior evaluation cannot support deletion.
 
+All eight exploration records for A342168 had unused declarations. Seven
+ended with an unread control store and four used the absolute-value
+conversion there. Of the 23 records for A096053, seven had unused
+declarations and seven had trailing stores. Only one A342168 and two
+A096053 records met the narrower repeated-expression test. These counts
+describe candidate sites and do not establish safety.
+
 On the uniform subset the existing 27 rules reproduced every archived
 selection and assignment. Removing `literal-neutral` changed no final triple
 of structure, assignment and slot map across all 18,800 records. Removing
@@ -92,6 +106,116 @@ allocation. It spent only 3,555 fuel at zero, then exhausted all 10,000,000
 at 844 while the original returned a value. Keep the initialization and
 require paired evidence at equal limits. These cases cannot justify a
 global literal threshold.
+
+## Confirmation outcomes
+
+The [aggregate receipt](rewrite-receipt.json) includes the exploration strata,
+writer costs, lowered sizes, visible fuel and all rule combinations. The
+[independent log check](study/rewrite_receipt.py) enumerates the frozen changes
+again and checks the per-side counts, complete input coverage for available
+windows, presence of the original entry, recipient uniqueness and every
+trial denominator. Each rule and combination has its own denominator. A
+binding can appear in several trials. The receipt SHA-256 is
+`8e97146853a806ae1415e8d5b1702626c124d26b4a05b515ba276ed175637e42`.
+
+| Panel | Bound rows | Changed trials | Recipient pairs | Missing originals | Full windows | Published positions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Representative | 128 | 18 | 871 | 853 | 18 | 12,911 |
+| Reserved | 410 | 189 | 22,280 | 22,108 | 172 | 350,311 |
+
+The representative panel takes the first recorded binding for each of the
+128 entries in the existing seed-8 order. The reserve uses every one of
+the 410 rows in its connected split. Fuel saved below is the difference
+between the two visible searches under the same limits. The audit records
+full paired outcomes separately. Missing means that an original was
+unavailable in the supplied panel. Unresolved counts sum the unresolved
+visible searches on each side and can count an entry twice. All 18 changed
+representative trials and 189 changed reserved trials retained the original.
+A row with zero changes provides no paired safety evidence.
+
+### Representative panel
+
+| Trial | Changed | Full windows | Missing | Unresolved | Bits saved | WASM bytes saved | Visible fuel saved | Originals kept |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dominated-store` | 3 | 3 | 102 | 202 | 96 | 18 | 21,462 | 3 |
+| `invariant-store` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `bound-conversion` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `same-arm` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `repeated-term` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `unused-local` | 5 | 5 | 304 | 410 | 48 | 21 | 0 | 5 |
+| `disjoint-literals` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Dominance and invariant stores | 3 | 3 | 102 | 202 | 96 | 18 | 21,462 | 3 |
+| Conversions, equal arms and repeated terms | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Both literal rules with disjoint dispatch | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Combined trial | 7 | 7 | 345 | 524 | 156 | 51 | 21,462 | 7 |
+
+### Reserved panel
+
+| Trial | Changed | Full windows | Missing | Unresolved | Bits saved | WASM bytes saved | Visible fuel saved | Originals kept |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dominated-store` | 31 | 30 | 2,639 | 2,180 | 1,692 | 591 | 1,804,926 | 31 |
+| `invariant-store` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `bound-conversion` | 1 | 1 | 134 | 84 | 12 | 5 | 13,929 | 1 |
+| `same-arm` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `repeated-term` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `unused-local` | 45 | 37 | 6,926 | 2,892 | 474 | 213 | 0 | 45 |
+| `disjoint-literals` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Dominance and invariant stores | 31 | 30 | 2,639 | 2,180 | 1,692 | 591 | 1,804,926 | 31 |
+| Conversions, equal arms and repeated terms | 1 | 1 | 134 | 84 | 12 | 5 | 13,929 | 1 |
+| Both literal rules with disjoint dispatch | 6 | 7 | 674 | 478 | 60 | 10 | 464,284,551 | 6 |
+| Combined trial | 74 | 66 | 8,962 | 4,956 | 2,442 | 941 | 1,818,855 | 74 |
+
+### Full-window outcomes and normalization
+
+Cells give **representative / reserved** counts. The trace column counts
+rule applications recorded by the normalizer. Each trial ran once per
+binding, including unchanged bindings. The receipt breaks down traces
+by switch and includes slot removals and any declined steps. Neither
+trace length nor lowered size measures elapsed time.
+
+| Trial | Trace steps | Agreement | Improvement | Rejected | Inconclusive | Recovered positions | Dual exhaustion positions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dominated-store` | 3 / 34 | 3 / 30 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| `invariant-store` | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| `bound-conversion` | 0 / 1 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 1 | 0 / 0 | 0 / 819 |
+| `same-arm` | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| `repeated-term` | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| `unused-local` | 5 / 52 | 5 / 35 | 0 / 0 | 0 / 0 | 0 / 2 | 0 / 0 | 0 / 9,934 |
+| `disjoint-literals` | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| Dominance and invariant stores | 3 / 34 | 3 / 30 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| Conversions, equal arms and repeated terms | 0 / 1 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 1 | 0 / 0 | 0 / 819 |
+| Both literal rules with disjoint dispatch | 0 / 10 | 0 / 1 | 0 / 0 | 0 / 0 | 0 / 6 | 0 / 347 | 0 / 62,157 |
+| Combined trial | 11 / 120 | 7 / 63 | 0 / 0 | 0 / 0 | 0 / 3 | 0 / 0 | 0 / 10,753 |
+
+Full-window outcomes count recipient windows. The last two columns count
+published positions in windows without a first difference. At equal limits,
+every replacement value beyond the original numeric count recovers an
+exhausted input. Every remaining replacement exhaustion occurred on both
+sides. A single such position makes the whole window inconclusive even
+if the replacement recovered other positions.
+
+### Decision under SC-005
+
+All 18 representative windows agreed. In the reserve, 159 agreed and 13
+were inconclusive. There were no observed changes of value, changes in
+invalid operation or lost returns in either panel. The two sides exhausted
+their limits together at 84,482 reserved positions. Four windows recovered
+347 values, all in the literal interaction. Each of those windows also
+had dual exhaustion. No recovery justified replacing an original.
+
+The literal interaction recorded ten `control-literal` applications and
+saved 464,284,551 visible fuel. Its isolated dispatch switch changed no
+binding. The study cannot attribute the savings to the dispatch change.
+The combined trial recorded 34 dominance steps, one conversion and 85
+unused-local removals on the reserve. No trial dropped a fitted slot or
+changed a known visible survivor set. Unresolved searches and missing
+originals leave the full recipient sets unverified.
+
+The frozen decision requires both complete evidence and independently
+demonstrated donor benefit. No trial met those conditions. No candidate
+entered the donor pool, training view or ordinary review inventory. The
+study supplies no estimate of downstream discovery gains. The existing
+inventory remains in use for normal sampling and staged review.
 
 ## Review and replay
 

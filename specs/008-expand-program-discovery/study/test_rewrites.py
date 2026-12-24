@@ -125,3 +125,26 @@ def test_normalization_counts_include_unchanged_inputs():
     assert work["dominated-store"]["trace"] == {"dominated-store": 1}
     assert work["unused-local"]["trace"] == {}
     assert all(row["calls"] == 2 for row in work.values())
+
+
+def test_receipt_counts_recoveries_even_when_dual_exhaustion_blocks_selection():
+    import json
+    from rewrite_receipt import audit
+
+    header = dict(row=1, origin="A000001", original={}, proposed={}, rules=["unit"], trace=["unit"], missing=[])
+    original = dict(matched=0, numeric=0, invalid=1, exhausted=5, held_out=0)
+    proposed = dict(matched=0, numeric=3, invalid=1, exhausted=2, held_out=0)
+    record = dict(row=1, recipient="A000001", rules=["unit"],
+                  evidence=dict(source=dict(entry="A000001", verified_end=True, count=6),
+                                published=6, supplemental=0, complete=True, disposition="inconclusive",
+                                original=original, replacement=proposed, first_difference=None,
+                                first_inconclusive={"ordinal": 5}, first_recovery={"ordinal": 0}))
+    counts = dict(unit=dict(rows=1, changed=1, recipient_pairs=1, missing=0, published=6,
+                            inconclusive=1, kept_original=1))
+    outcomes = {}
+    totals = audit(map(json.dumps, [header, record]), counts, positions=outcomes)
+    assert totals["recovered_positions"] == outcomes["unit"]["recovered_positions"] == 3
+    assert outcomes["unit"]["dual_exhausted_positions"] == 2
+    record["evidence"]["first_recovery"] = None
+    with pytest.raises(ValueError, match="recovery"):
+        audit(map(json.dumps, [header, record]), counts)
