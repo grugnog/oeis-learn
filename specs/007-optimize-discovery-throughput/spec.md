@@ -12,6 +12,12 @@ controls, monitoring and detailed profiling. Keep each recipient's
 qualification independent. Joint qualification across multiple recipients
 is outside this spec. Historical comparisons remain available by revision.
 
+**Post-profile defaults.** At the maintainer's request, new fits have a
+five-second deadline and equivalence testing is opt-in. See the
+[policy change and rollback](deferred-comparison.md#post-profile-policy).
+These settings differ from the measured trials. No throughput or yield
+result from those trials establishes their effect.
+
 **Feature Branch** `007-optimize-discovery-throughput` (from `main` at `a7d03d9f`)
 
 **Created** 2026-12-20
@@ -262,10 +268,13 @@ inspect the surviving path and restart from an existing save.
   at original positions through the qualifying window of up to 10,001 terms.
   Preserve stopping reasons, match bands, full-window and held-out eligibility
   for training and donors, and historical evidence under its original policy.
-- **FR-006** Account for every changed pair of bound programs over the full
-  comparison window. Reuse only evidence valid for the same inputs, binding,
-  rules, limits and source. Invalidate dependent results on change, including
-  when weights change. Keep originals on disagreement or inconclusive checks.
+- **FR-006** Retain both bound programs. By default, qualify the simplified
+  executable and record the pair as unchecked. When testing simplification,
+  compare every changed pair over the full comparison window. Keep originals
+  on disagreement or inconclusive checks. Both modes require FR-005.
+  Reuse only evidence valid for the same inputs, binding, rules, limits
+  and source. Invalidate dependent results on change, including when
+  weights change.
 - **FR-007** Bound work, time and memory per candidate. Keep workers independently
   terminable. Preserve completed work, report the affected failure separately
   from wrong answers and requeue untouched jobs once in order. Prevent

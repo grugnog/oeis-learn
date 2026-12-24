@@ -40,6 +40,13 @@ uses the Rust grammar. The [three device variants](../005-device-resident-gramma
 remain selectable in `oeis-learn run`. CPU and HIP use the same worker,
 solver, verification and checkpoint code.
 
+The current default is five seconds per started solver fit. The learner
+qualifies the simplified program on its own. Enable `--compare-rewrites`
+(`OEIS_COMPARE_REWRITES=1` on HIP) to test equivalence as well. To examine
+longer fits, set `OEIS_SOLVER_FIT_SECONDS=30` on the profile command and
+use a fresh output directory. The review compares shorter deadlines
+against the observed replies.
+
 For a [detailed profile](../../README.md#profiling-a-stopped-run), first
 stop the learner and use a new output directory outside its data.
 

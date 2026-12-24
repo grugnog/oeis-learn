@@ -1,9 +1,10 @@
 # Phase 21 — Should a failed qualification cancel simplification?
 
-**Keep the full comparison.** Checking the original first added work.
+**Phase 21 kept the full comparison.** Checking the original first added work.
 Skipping comparisons on a wrong integer saved executions in a private
 stress test, but changed the saved program for every skipped case and
-would hide some rewrite regressions. No training switch enables this.
+would hide some rewrite regressions. Neither shortcut shipped. See the
+[later decision](#post-profile-policy) on skipping equivalence testing.
 
 ## Two different questions
 
@@ -110,13 +111,35 @@ neither a throughput gain nor a reason for a HIP run.
 
 ## Decision
 
-Discard both experimental paths. Reuse exact results and share
-execution while completing every required comparison. An unchecked
-mode would need a change to [FR-006](spec.md#what-must-remain-true),
-review of the changed archive semantics and explicit maintainer approval
-under FR-012. The [constitution](../../.specify/memory/constitution.md#evidence-for-a-simplified-program)
-also requires a rule-specific trust review, seeded and held-back
-checks, measured system benefit, a detection plan and rollback. Known
-regressions, untrusted rules and cases requiring comparison to justify
-a binding still require full coverage. None of the private trial
-outputs enters an archive, training, search or a shared cache.
+Phase 21 discarded both experimental paths and kept full comparison
+with exact reuse and shared execution. At the time, FR-006 and draft 1
+of the constitution required full coverage. The trial did not establish
+the rule-specific trust, detection delay or end-to-end benefit needed
+to reduce that coverage. None of its private outputs entered an archive,
+training, search or a shared cache.
+
+## Post-profile policy
+
+The maintainer requested that ordinary training spend its check capacity
+on independent qualification of the selected program. The learner still
+saves both versions, their bindings and the rewrite trace. It marks changed
+pairs as `unchecked` and makes no claim about their equivalence. Testing
+simplifier changes with `--compare-rewrites` restores full comparison before
+qualification. [FR-006](spec.md#what-must-remain-true) and the
+[proposed draft amendment](../../.specify/memory/constitution.md#evidence-for-a-simplified-program)
+record this policy change. Its effect on throughput and yield remains unmeasured.
+
+This changes which solutions can be found. In the [A361374 regression
+fixture](../../tests/test_rewrite_failures.py) the original returns a
+value at index 1979 but the simplified version exhausts fuel. The default
+declines that candidate. Comparison mode catches the regression and the
+original qualifies. The frequency of such losses in training is unknown.
+Ordinary runs cannot detect disagreements on supplemental inputs.
+
+For the next launch, set `OEIS_COMPARE_REWRITES=1` to restore comparison
+and `OEIS_SOLVER_FIT_SECONDS=30` to restore the earlier solver deadline.
+The CLI equivalents are `--compare-rewrites --solver-fit-seconds 30`.
+Prior evidence keeps its original policy. Changing settings cannot
+recover past missed solutions or retroactively verify an unchecked pair.
+Use the saved lineage to investigate suspect rules and requalify affected
+programs before trusting them again.
