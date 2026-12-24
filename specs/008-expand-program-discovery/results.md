@@ -73,3 +73,15 @@ Report deterministic counts separately. Re-run contaminated units before selecti
 
 No device time requested or consumed. Pending evidence does not authorize
 a live policy change.
+
+### Supplemental data for the sealed reserve
+
+The standard-library collector `python3 study/sources.py` uses the exact
+generation 29 ZIPs and an unchanged read-only pinned catalog. If they moved,
+supply `--export DIR --catalog DIR`. It selects 811 distinct IDs before consulting
+source availability, including the 363 held-back IDs, the 335 later queries
+and a seeded sample of 128 uniform development IDs, with overlaps removed.
+Keep all numbered parts private. ZIP size controls segmentation only. It
+reports main-only, unavailable and conflicting sources independently. Test
+coverage includes reconstructed multi-part data and refusal to replace an
+existing output. Collection is for verification only.

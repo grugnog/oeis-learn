@@ -5,7 +5,6 @@ import json
 import zipfile
 from pathlib import Path
 
-from oeis_learn.discovery_windows import window
 
 RUN = "07e09abfbd8a4aa0ad6df4ef88d59a11"
 REVISION = "57bbd254e161585873f56950ff19ba6dc4aeb66c"
@@ -73,6 +72,7 @@ class Export:
 
     def verify(self, catalog, earlier=None):
         import torch
+        from oeis_learn.discovery_windows import window
         from oeis_learn.learning import Learner
         from oeis_learn.state import check_model_receipt
 
