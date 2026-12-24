@@ -293,3 +293,123 @@ if os.environ.get("OEIS_LONG_SCALE") == "1":
                 checks = work.check(str(root), revision, entries, checkpoint=cursor, **options)
         assert not entries and calls == sizes[long]
         assert pairs == sum(sizes.values()) + 1
+
+
+def test_reactivated_owner_resumes_last_unresolved_pair(catalog, tmp_path, monkeypatch):
+    from oeis_learn import attribution, qualification
+    from oeis_learn.evaluation import FittedReplay
+
+    root = catalog({"A000001": [(i, i) for i in range(32)] + [(50000, 50000)]})
+    state = tmp_path / "work"
+    start = qualification.OriginalVerifier.start
+
+    def fixed(self, group, **options):
+        return start(self, group, **dict(options, escalating=False))
+
+    with FittedReplay(root, state, rules=[], slice_limit=50) as replay:
+        replay.enqueue([dict(run="recheck", cursor=1, entry="A000001", solver="fast", model_version=2,
+                             policy="fit", origin=attribution.origin("model"), rng_ref="sealed/1",
+                             structure=COUNT, assignment=[])])
+        with monkeypatch.context() as patch:
+            patch.setattr(qualification.OriginalVerifier, "start", fixed)
+            replay.drain()
+        assert not replay.publisher.training().entry_ids
+        assert replay.stats()["parked"] == 1
+        replay.save(dict(position=32))
+    with FittedReplay(root, state, rules=[], restore=True, slice_limit=50) as replay:
+        work, = replay.db.execute("SELECT id FROM work_items").fetchone()
+        assert replay.ledger.activate(work)
+        before = replay.stats()
+        replay.drain()
+        assert replay.stats()["pairs"] - before["pairs"] == 1
+        assert replay.stats()["guest_calls"] - before["guest_calls"] == 1
+        assert replay.publisher.training().entry_ids == ["A000001"]
+        assert not replay.ledger.pending()
+
+
+def test_extension_projection_is_separate_reusable_and_uncapped(catalog, tmp_path, monkeypatch, capsys):
+    import sqlite3
+    from oeis_learn import attribution, cli, qualification
+    from oeis_learn.evaluation import FittedReplay
+
+    rows = {"A000001": [(-i, -i) for i in range(10002, 0, -1)],
+            "A000002": [(i, i) for i in range(-19, 0)],
+            "A000003": [(i, i) for i in (1, 3, 5)],
+            "A000004": [(i, i) for i in (1, 3, 5)],
+            "A000005": [(i, i) for i in range(25)],
+            "A000006": [(i, i) for i in range(100)],
+            "A000007": [(i, i) for i in range(21)],
+            "A000008": CatalogEntry([(i, i) for i in range(30)], source="main"),
+            "A000009": [(i, i) for i in range(20)] + [(20, -1)]}
+    root = catalog(rows)
+    with sqlite3.connect(root / "inventory.sqlite") as db:
+        for entry, domain in (("A000004", "infinite"), ("A000005", "finite")):
+            db.execute("UPDATE entries SET metadata=json_set(metadata,'$.domain',?) WHERE aid=?", (domain, entry))
+        db.execute("UPDATE entries SET main_terms=? WHERE aid='A000006'", (json.dumps(list(map(str, range(101)))),))
+        db.execute("UPDATE entries SET metadata=json_set(metadata,'$.keywords',json_array('full')) WHERE aid='A000007'")
+    state = tmp_path / "state"
+    proposal = dict(run="observer", cursor=1, entry="A000001", solver="fast", model_version=0,
+                    policy="fixed", origin=attribution.origin("model"), rng_ref="seed/0",
+                    structure=IDENTITY, assignment=[])
+    with FittedReplay(root, state, rules=[], slice_limit=128) as session:
+        session.enqueue([proposal])
+        assert session.step() and session.step()
+        assert session.stats()["pending_checks"] > 0
+        session.save({})
+    with FittedReplay(root, state, rules=[], restore=True, slice_limit=128) as session:
+        session.drain()
+        counts = session.stats()
+        assert counts["extension_calls"] == 2 and counts["extension_reused"] == 1
+        assert counts["extension_failures"] == 0
+        assert qualification.current_progress(session.db, counts)["possible_extensions"] == 3
+        ids = dict(session.db.execute("SELECT entry,id FROM recipient_verdicts"))
+        assert session.publisher.verdict(ids["A000001"])["check"]["executed"] == 10002
+        assert session.publisher.verdict(ids["A000002"])["check"]["eligible"] is False
+        first = session.publisher.roots()
+        session.enqueue([dict(proposal, cursor=2)])
+        session.drain()
+        assert session.stats()["extension_calls"] == 2 and session.stats()["extension_reused"] == 4
+        assert session.publisher.verify()["membership"] == first["membership"]
+        session.save({})
+        session.publisher.publish(withdraw=[ids["A000001"]])
+        assert qualification.current_progress(session.db, session.stats())["possible_extensions"] == 2
+        session.save({})
+
+    monkeypatch.setattr(_native, "execute_frozen", lambda *_: pytest.fail("listing executed an extension"))
+    def listed(generation, kind, category):
+        capsys.readouterr()
+        assert cli.main(["list", kind, "--state", str(state), "--generation", str(generation),
+                         "--format", "jsonl", "--category", category]) == 0
+        return {r["entry"]: r for r in map(json.loads, capsys.readouterr().out.splitlines())}
+
+    programs = listed(2, "programs", "possible-extension")
+    assert {k: p["possible_extension"] for k, p in programs.items()} == {
+        "A000001": dict(index="0", value="0"), "A000002": dict(index="0", value="0"),
+        "A000004": dict(index="6", value="6")}
+    assert programs["A000001"]["audit_id"] == ids["A000001"]
+    assert programs["A000001"]["matched"] == 10002
+    assert programs["A000001"]["source_id"].startswith("sha256:")
+    current = listed(3, "sequences", "possible-extension")
+    assert set(current) == {"A000002", "A000004"} and all(r["possible_extension"] for r in current.values())
+    full = listed(2, "sequences", "full-match")
+    assert set(full) == set(rows) - {"A000009"}
+    assert {k for k, v in full.items() if v["possible_extension"]} == set(programs)
+
+
+def test_failed_successor_observation_keeps_full_evidence(catalog, tmp_path):
+    from oeis_learn import attribution, qualification
+    from oeis_learn.evaluation import FittedReplay
+
+    root = catalog({"A000001": [(n, -n) for n in range(-23, 1)]})
+    program = "(program (return (to_bigint (to_control (sub (int 0) $index)))))"
+    with FittedReplay(root, tmp_path / "state", rules=[]) as session:
+        session.enqueue([dict(run="observer", cursor=1, entry="A000001", solver="fast", model_version=0,
+                              policy="fixed", origin=attribution.origin("model"), rng_ref="seed/0",
+                              structure=program, assignment=[])])
+        session.drain()
+        stats = session.stats()
+        assert stats["guest_calls"] == 24
+        assert stats["extension_calls"] == stats["extension_failures"] == 1
+        verdict, = session.db.execute("SELECT verdict FROM current_examples").fetchone()
+        assert qualification.read_extension(session.db, verdict) is None
+        assert session.publisher.verdict(verdict)["check"]["matched"] == 24

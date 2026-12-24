@@ -154,7 +154,11 @@ class CurrentTraining:
 
     def refresh(self, entries, generation):
         # Read a complete delta before changing references held by the learner.
+        from bisect import bisect_left, insort
+
         changed = CurrentTraining(self._db, self._snapshot, self._epoch, generation, entries)
+        removed = {entry for entry in entries if entry in self.examples and entry not in changed.examples}
+        added = [entry for entry in changed.entry_ids if entry not in self.examples]
         for entry in entries:
             for structure, row in self.examples.pop(entry, {}).items():
                 del self.support[entry, structure], self._receipts[entry, id(row)]
@@ -164,7 +168,15 @@ class CurrentTraining:
         self.training_rows.update(changed.training_rows)
         self.support.update(changed.support)
         self._receipts.update(changed._receipts)
-        self.entry_ids = sorted(self.examples)
+        # Most updates only change the supported binding for a known entry.
+        # Preserve the sampler's list reference and avoid sorting every entry.
+        if len(added) + len(removed) > BLOCK_SIZE:
+            self.entry_ids[:] = sorted(self.examples)
+        else:
+            for entry in removed:
+                self.entry_ids.pop(bisect_left(self.entry_ids, entry))
+            for entry in added:
+                insort(self.entry_ids, entry)
         self.revision = changed.revision or self.revision
         self.generation = generation
 
@@ -179,6 +191,7 @@ class CurrentTraining:
             self._db.executemany("""UPDATE learning_use SET sampled=sampled+1,sampled_generation=?
                                     WHERE verdict=?""",
                                  ((self.generation, self.receipt(*draw)) for draw in draws))
+            self._db.execute("UPDATE learning_state SET sampled=sampled+?", (len(draws),))
         return iter(draws)
 
     def apply(self, sampled, version, optimizer_step):
@@ -205,7 +218,8 @@ class CurrentTraining:
                            for v in counts)):
                 return False
             optimizer_step()
-            db.execute("UPDATE learning_state SET step=?,version=?", (step + 1, version + 1))
+            db.execute("UPDATE learning_state SET step=?,version=?,used=used+?",
+                       (step + 1, version + 1, sum(counts.values())))
             db.executemany("""UPDATE learning_use SET used=used+?,applied_generation=?,
                               step=?,model_version=? WHERE verdict=?""",
                            ((n, self.generation, step + 1, version + 1, v) for v, n in counts.items()))

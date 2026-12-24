@@ -978,7 +978,7 @@ def _unchanged_files(path):
             for file in path.rglob("*") if file.is_file()}
 
 
-def test_migration_binds_stopped_publication_and_destination(stopped_publication, tmp_path, capsys):
+def test_migration_binds_stopped_publication_and_destination(stopped_publication, catalog, tmp_path, capsys):
     import fcntl
 
     publication = stopped_publication
@@ -1003,6 +1003,12 @@ def test_migration_binds_stopped_publication_and_destination(stopped_publication
     with pytest.raises(ValueError, match="digest"):
         _migrate(publication, destination, "--apply", "0" * 64)
     assert not destination.exists()
+    from types import SimpleNamespace
+    changed = catalog({"A000001": [(i, i) for i in range(33)]}, name="changed")
+    updated = SimpleNamespace(state=publication.state, catalog=changed)
+    with pytest.raises(ValueError, match="digest"):
+        _migrate(updated, destination, "--apply", preview["digest"])
+    assert not destination.exists()
     destination.mkdir()
     (destination / "retained").write_text("untouched")
     with pytest.raises(ValueError, match="destination"):
@@ -1014,7 +1020,7 @@ def test_migration_binds_stopped_publication_and_destination(stopped_publication
 def test_migration_resume_rebuild_and_activate(stopped_publication, tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
 
-    from oeis_learn import archive_reader, migration
+    from oeis_learn import archive_reader, migration, qualification
     from oeis_learn.evaluation import CurrentArchive
 
     publication = stopped_publication
@@ -1039,9 +1045,17 @@ def test_migration_resume_rebuild_and_activate(stopped_publication, tmp_path, mo
     assert result["digest"] == preview["digest"]
     assert result["reconciled"]["current"] == preview["current"]
     assert _unchanged_files(publication.state) == before
+
+    def check_predictions(db):
+        verdicts = [v for v, in db.execute("SELECT verdict FROM current_support")]
+        assert len(verdicts) == 4
+        for verdict in verdicts:
+            assert qualification.read_extension(db, verdict) == {"index": "32", "value": "32"}
+
     with CurrentArchive(publication.catalog, destination) as current:
         assert current.verified_structures == 3
         assert len(current.entry_ids) == 1
+        check_predictions(current.db)
         assert current.db.execute("SELECT count(*) FROM historical_audits").fetchone() == (5,)
         saved = current.saved["bundle"]
         assert not saved["pending_search"]["pending_training_examples"]
@@ -1059,3 +1073,15 @@ def test_migration_resume_rebuild_and_activate(stopped_publication, tmp_path, mo
         assert run.archive.verified_structures == 3
         assert run.archive.publisher.epoch == 2
         assert not run.pending_training_draws
+        check_predictions(run.archive.db)
+
+    # An online command may have arrived after the stopped publisher's
+    # last save and therefore have no corresponding review_items row yet.
+    from contextlib import closing
+    from oeis_learn import review
+    with closing(review.controls(destination)) as inbox:
+        review.request(inbox, "outstanding", publication.catalog, preview["target"]["snapshot"],
+                       "both", "once", 1, 4096)
+    pending = migration.migrate(destination, publication.catalog, tmp_path / "blocked")
+    assert pending["pending"]["blockers"]["drain_or_cancel_requests"] == 1
+    assert "requests.sqlite" in pending["rollback"]["assets"]

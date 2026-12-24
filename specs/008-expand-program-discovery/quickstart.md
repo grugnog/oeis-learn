@@ -33,6 +33,31 @@ python -m pytest -q -m 'not hip and not (serial or triton or triton_jit)' \
 python -m pytest -q -m 'serial and not hip' -n 0
 ```
 
+## Recover a synthetic CPU profile
+
+Use an installed development build. The fixture creates its own temporary
+catalog, trains on two verified entries with one worker per pool and checks
+two committed saves. It then removes that state and rebuilds an offline
+review solely from the compact archive.
+
+```bash
+D=specs/008-expand-program-discovery/study
+scratch=$(mktemp -d)
+python "$D/profile_smoke.py" "$scratch/profile"
+cat "$scratch/profile/summary/review.md"
+python -m pytest -n 0 -q tests/test_status.py tests/test_autoscale.py \
+  tests/test_decoder_variants.py -k 'current_writer or current_profile_preserves or documented_container_command'
+```
+
+Expect a net gain of two entries, four completed recipient checks, zero
+pending work and separate worker and SQLite distributions. This short,
+instrumented exercise is unsuitable for rate comparisons. The tests also
+check automatic sizing after a fixed-worker save, a changed writer request
+and unchanged proposal streams. Both HIP wrappers accept
+`OEIS_WRITER_BACKEND=device` with `OEIS_WRITER_VARIANT` set to
+`compiled`, `rust-expanded-graph` or `triton-fused-graph`. CPU runs use the
+reference writer. Device throughput requires a separate HIP run.
+
 ## Fixed-input evaluation
 
 Build the extension from this checkout. These tests run without private
@@ -181,6 +206,8 @@ different initialization with a common update, missing-channel explanations
 and refresh after a model change. Fit a related child on visible inputs only
 and confirm a different recipient can win. Compare independently held-back
 families and chronological controls before recommending any live policy.
+See [controlled transfer and the eligibility audit](related-evidence.md)
+for the runnable synthetic exercise and historical limitations.
 
 ### 5. Reproduce decisions and retire experiments
 

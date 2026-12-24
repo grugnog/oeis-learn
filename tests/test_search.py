@@ -704,3 +704,26 @@ def test_policy_receipt_resumes_and_hidden_suffix_cannot_change_allocations(cata
             streams.append([resumed.allocation.model(True) for _ in range(128)])
             assert streams[-1] == expected
     assert streams[0] == streams[1]
+
+
+def test_saved_allocation_and_transfer_cannot_change_implicitly(catalog, tmp_path):
+    from contextlib import closing
+    from oeis_learn.allocation import Policy
+
+    root = catalog({"A000001": [(n, n) for n in range(24)]})
+    path = tmp_path / "alloc-state"
+    with closing(Run(root, path, "cpu", current=True, archive_transfer=True, seed=11)) as run:
+        prompt, = run.page()
+        run.submit(prompt, "(program (return $index))", source="model")
+        run.drain(learn=False)
+        report = run.progress()
+        assert report["current_discovery"]["first_current"] == 1
+        assert report["current_discovery"]["behaviors"] == 1
+        assert report["allocation"]["counts"]["fit_attempts"] == 1
+        run.save()
+    with closing(Run(root, path, "cpu", current=True)) as run:
+        assert run.archive_transfer and run.progress()["allocation"] == report["allocation"]
+    with pytest.raises(ValueError, match="migration"):
+        Run(root, path, "cpu", current=True, allocation_policy=Policy(independent_floor=0.25))
+    with pytest.raises(ValueError, match="migrate"):
+        Run(root, path, "cpu", current=True, archive_transfer=False)

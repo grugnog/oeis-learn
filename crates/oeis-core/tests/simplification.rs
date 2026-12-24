@@ -898,3 +898,65 @@ fn reduced_control_witnesses_preserve_both_invalid_boundaries() {
         }
     }
 }
+
+#[test]
+fn disjoint_literal_dispatch_retains_old_policy_and_guard() {
+    use oeis_core::simplify::{RULES, TRIAL_RULES, TRIAL_VERSION};
+    let source = "(program (return (add (param.get p0) (to_bigint (control 1)))))";
+    let binding = ["7".to_string()];
+    let run = |names: &[&str]| {
+        let names: Vec<_> = names.iter().map(|n| n.to_string()).collect();
+        normalize(source, Some(&names), Some(&binding)).unwrap()
+    };
+    let baseline = run(&["control-literal", "literal-neutral"]);
+    let trial = run(&["control-literal", "literal-neutral", "disjoint-literals"]);
+    assert_eq!(baseline.structure, trial.structure);
+    assert_eq!(baseline.assignment, trial.assignment);
+    assert_eq!(baseline.slot_map, trial.slot_map);
+    assert_eq!(baseline.trace, trial.trace);
+    assert_eq!(trial.version, TRIAL_VERSION);
+    assert_eq!(trial.trace, ["control-literal"]);
+    assert_eq!(run(&["literal-neutral", "disjoint-literals"]).structure, source);
+    assert_eq!(run(&["disjoint-literals"]).structure, source);
+    assert!(TRIAL_RULES.iter().all(|r| !RULES.contains(r)));
+}
+
+#[test]
+fn literal_dispatch_and_native_locals_use_real_lowering_and_guest_fuel() {
+    use oeis_core::{lowering::lower, runtime::Runtime, GUEST};
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let mut run = |s: &str, n: &str| {
+        let mut exe = lower(&parse(s, false).unwrap()).unwrap();
+        exe.rules.fuel = 10_000_000;
+        let owner = rt.owner(s, &[], &exe).unwrap();
+        let answer = owner.execute(n);
+        (answer, owner.stats().fuel_used, exe.wasm.len(), exe.literals.len())
+    };
+    let source = "(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (add (get $b0) (to_bigint (control 1))))) (return (get $b0)))";
+    let (literal, _, _) = checked_target(source, &["control-literal"], &[]);
+    let mut deltas = Vec::new();
+    for i in ["0", "1", "32"] {
+        let (left, before, bytes, constants) = run(source, i);
+        let (right, after, size, count) = run(&literal, i);
+        assert_eq!(left, right);
+        assert_eq!(count, constants + 1);
+        deltas.push(i128::from(after) - i128::from(before));
+        eprintln!("literal index={i} before={before} after={after} wasm={bytes}/{size}");
+    }
+    assert_ne!(deltas[0], deltas[2]);
+    let archived = include_str!("g52-boundaries.jsonl").lines().map(|line| {
+        serde_json::from_str::<serde_json::Value>(line).unwrap()
+    }).find(|row| row["entry"] == "A096053").unwrap();
+    let original = archived["original"].as_str().unwrap();
+    let rejected = archived["proposal"].as_str().unwrap();
+    let (guarded, _, _) = checked_target(original, &["unused-local"], &[]);
+    assert!(guarded.contains("$b1") && !guarded.contains("$c1"));
+    for i in ["0", "844"] {
+        let (old, fuel, bytes, _) = run(original, i);
+        let (trial, after, size, _) = run(&guarded, i);
+        let (bad, unsafe_cost, _, _) = run(rejected, i);
+        assert_eq!(old, trial);
+        if i == "844" { assert_eq!(bad.outcome, "fuel_exhausted"); }
+        eprintln!("A096053 index={i} original={fuel} native={after} unsafe={unsafe_cost} wasm={bytes}/{size}");
+    }
+}

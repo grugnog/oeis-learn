@@ -387,3 +387,30 @@ def test_full_comparison_restarts_with_the_same_pair_and_verified_source(catalog
     next((root / "git-bfiles").iterdir()).write_bytes(b"0 0\n")
     with pytest.raises(ValueError, match="changed"):
         stale.advance(41)
+
+
+def test_current_discovery_rates_include_pauses_separate_losses_and_reject_resets():
+    from oeis_learn.discovery_windows import allocation_window
+
+    def endpoint(t, attempts, first):
+        return dict(run_id="trial", policy_epoch=1, discovery_policy="policy", catalog_snapshot="catalog",
+                    allocation=dict(counts=dict(fit_attempts=attempts, fitted=attempts // 2)),
+                    current_discovery=dict(first_current=first, by_route={"original": first},
+                                           by_strategy={"model": first}, reclassifications=2),
+                    discovery_clock=dict(active_seconds=t, save_stalls=t / 4, from_generation=1,
+                                         scope="dispatch through commit, including saves"))
+
+    initial = endpoint(10, 100, 1)
+    final = endpoint(130, 600, 3)
+    report = allocation_window(initial, final)
+    assert report["per_active_hour"] == 60
+    assert report["per_1000_fits"] == 4
+    assert report["active_seconds"] == 120 and report["save_stalls"] == 30
+    assert report["events"]["reclassifications"] == 0
+    assert report["events"]["by_route"] == {"original": 2}
+    assert allocation_window(initial, endpoint(130, 600, 1))["per_1000_fits"] == 0
+    assert allocation_window(initial, initial)["per_active_hour"] is None
+    with pytest.raises(ValueError, match="reset"):
+        allocation_window(final, initial)
+    with pytest.raises(ValueError, match="period"):
+        allocation_window(initial, dict(final, policy_epoch=2))

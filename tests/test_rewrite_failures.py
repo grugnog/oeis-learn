@@ -359,3 +359,135 @@ def test_rejected_window_revokes_only_dependent_membership_and_reviews_original(
         service.tick()
         assert service.report("retry")["completed"] == 1
         assert session.publisher.training().entry_ids == [entry, late]
+        session.save(dict(model_version=0))
+        archive = tmp_path / "failures.zip"
+        with archive.open("wb") as stream:
+            summary = export_failures(state, 0, stream)
+        assert summary["replayable"] == 1
+        assert replay_failures(archive)["reproduced"] == 1
+        with io.BytesIO() as empty:
+            assert export_failures(state, 1, empty)["cases"] == 0
+    with FittedReplay(root, state, restore=True, rules=list(_native.DEFAULT_REWRITE_RULES)) as restored:
+        assert restored.compare_rewrites
+        assert set(failure["replay"]["trace"]).isdisjoint(restored.rules)
+        assert restored.publisher.training().entry_ids == [entry, late]
+
+
+def test_universal_review_keeps_earlier_recipients_across_restart(catalog, tmp_path):
+    from oeis_learn import review as maintenance
+    from oeis_learn.evaluation import FittedReplay, unpack
+
+    short, long = "A000001", "A000002"
+    root = catalog({short: [(i, i) for i in range(24)], long: [(i, i) for i in range(135)]})
+    state = tmp_path / "state"
+    source = "(program (return (add $index (int 0))))"
+    original = dict(structure=source, assignment=[], executable=json.loads(_native.frozen_package(source, [])))
+    options = dict(rules=["add-zero"], slice_limit=8)
+    with FittedReplay(root, state, **options) as session:
+        session.db.execute("""CREATE TABLE historical_audits(
+            id TEXT PRIMARY KEY, entry, representative, status, reason, data TEXT)""")
+        body = dict(binding=original, history=dict(original=original))
+        session.db.execute("INSERT INTO historical_audits VALUES(?,?,1,'pending','cap',?)",
+                           ("h", short, json.dumps(body)))
+        service = maintenance.Service(session)
+        maintenance.request(service.inbox, "both", root, session.snapshot["snapshot"], "both", "once", 1, 1 << 20)
+        assert service.tick() == 1
+        while not session.stats()["checked"]:
+            assert session.step()
+        assert session.stats()["checked"] == 1
+        assert session.publisher.training().entry_ids == []
+        session.save(dict(model_version=1))
+    with FittedReplay(root, state, restore=True, **options) as resumed:
+        service = maintenance.Service(resumed)
+        while resumed.step():
+            pass
+        service.tick()
+        assert service.report("both")["completed"] == 1
+        assert resumed.stats()["checked"] == 2
+        assert resumed.publisher.training().entry_ids == [short, long]
+        evidence, = resumed.db.execute("SELECT data FROM review_history").fetchone()
+        assert sorted(unpack(evidence)) == [short, long]
+        assert resumed.publisher.generation == 1
+
+
+def test_rejected_review_restarts_universally_under_the_original_binding(catalog, tmp_path):
+    from oeis_learn import review as maintenance, rewrite
+    from oeis_learn.evaluation import FittedReplay, unpack
+
+    entry, sibling = "A015936", "A015937"
+    root = catalog({entry: [*[(i, 1) for i in range(24)], (1226, 1)], sibling: [(i, 1) for i in range(24)]})
+    executable = json.loads(_native.frozen_package(HISTORICAL, []))
+    executable["rules"]["fuel"] = 10_000_000
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt(entry))
+    rules = list(_native.DEFAULT_REWRITE_RULES)
+    selected, history, _, _ = rewrite.select_bound(prompt, HISTORICAL, [], executable, _native.guest_bytes(),
+                                                    rules=rules)
+    assert selected != history["original"]
+    with FittedReplay(root, tmp_path / "state", rules=rules, compare_rewrites=True) as session:
+        session.db.execute("""CREATE TABLE historical_audits(
+            id TEXT PRIMARY KEY, entry, representative, status, reason, data TEXT)""")
+        data = json.dumps(dict(binding=selected, history=history))
+        session.db.execute("INSERT INTO historical_audits VALUES('h',?,1,'pending','cap',?)", (entry, data))
+        service = maintenance.Service(session)
+        maintenance.request(service.inbox, "both", root, session.snapshot["snapshot"], "both", "once", 1, 1 << 20)
+        assert service.tick() == 1
+        while session.step():
+            pass
+        service.tick()
+        assert service.report("both")["completed"] == 1
+        assert session.publisher.training().entry_ids == [entry, sibling]
+        evidence, = session.db.execute("SELECT data FROM review_history").fetchone()
+        for identity in unpack(evidence).values():
+            assert session.publisher.verdict(identity)["binding"] == history["original"]
+            pair, = session.publisher.comparisons(identity)
+            assert pair["entry"] == entry
+            assert pair["evidence"]["disposition"] == "rejected"
+
+
+def test_dual_exhaustion_is_insufficient_for_cache_or_rule_rejection(catalog, tmp_path):
+    from oeis_learn import attribution, matching, rewrite
+    from oeis_learn.tested import TestedStore
+
+    entry = "A000001"
+    root = catalog({entry: [(i, i) for i in range(22)]})
+    reader = _native.CatalogReader(str(root))
+    store = tmp_path / "prompts"
+    snapshot = matching.project_catalog(root, store)
+    ranges = matching.build_ranges(store, snapshot)
+    with matching.open_ranges(store, ranges) as path:
+        index = _native.CatalogIndex(path, ranges["digest"])
+    source = "(program (return (add $index (int 0))))"
+    executable = json.loads(_native.frozen_package(source, []))
+    executable["rules"]["fuel"] = 1
+    batch = matching.FittedBatch(index, snapshot, rules=["add-zero"])
+    batch.register(run="both", cursor=0, entry=entry, origin=attribution.origin("model"),
+                   model_version=0, solver="fast", policy="sample", rng_ref="seed/8",
+                   structure=source, assignment=[], executable=executable)
+    group, = batch.start()
+    delta = group.advance(32)
+    with closing(TestedStore(tmp_path / "tested.sqlite")) as cache:
+        for _ in range(2):
+            tested = rewrite.advance_comparison(reader, group, delta, None, 64, cache=cache)
+            assert tested["complete"] and not tested["accepted"]
+            assert tested["positions"] == 22 and tested["reused"] == 0
+            result, = tested["comparisons"]
+            evidence = result["evidence"]
+            assert evidence["disposition"] == "inconclusive"
+            assert evidence["first_difference"] is None and evidence["first_inconclusive"]
+
+
+def test_rule_revocation_survives_a_switch_to_an_earlier_inventory():
+    from types import SimpleNamespace
+    from oeis_learn import rewrite_failures
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        session = SimpleNamespace(configuration={"rules": ["add-zero", "control-small"]},
+                                  db=db, compare_rewrites=False)
+        rewrite_failures.restore_revocations(session)
+        assert session.rules == ("add-zero", "control-small") and not session.compare_rewrites
+        db.executemany("INSERT INTO rewrite_revocations VALUES(?,?,?)", [
+            (_native.STRUCTURAL_REWRITE_VERSION, "control-small", "first"),
+            (_native.REWRITE_VERSION, "add-zero", "later")])
+        rewrite_failures.restore_revocations(session)
+        assert not session.rules and session.compare_rewrites

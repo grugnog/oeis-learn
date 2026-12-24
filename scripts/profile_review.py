@@ -62,12 +62,13 @@ RESOURCE = re.compile(
     r"(?:(?:fast|solver|check|coordinator)\.)?(?:cpu|memory|io|host|cgroup|other_host|gpu|mem|"
     r"power|temp|freq|fan|wal|state|pss|rss|shared|private|free|minor|major|main|read|write|rchar|"
     r"wchar|missing|unclassified|blocked|running|runnable|cores|MemTotal|MemAvailable|SwapFree|Dirty|"
-    r"Writeback|archive.sqlite|visible-index.sqlite|tested-v2.sqlite|lineage.sqlite)[a-z0-9_.]{0,64}")
+    r"Writeback|archive.sqlite|visible-index.sqlite|tested-v2.sqlite|lineage.sqlite|"
+    r"current\.sqlite|cache\.sqlite|requests\.sqlite|recovery_bytes|prompts_bytes)[a-z0-9_.]{0,64}")
 ROLES = (*POOLS, "coordinator", "other", "unresolved", "background")
 SITES = ("allocation", "qualification", "simplification", "solving", "fitting", "execution", "data",
          "supervision", "scheduling", "shared_execution", "retained", "sqlite", "z3_integer", "anonymous", "extension",
          "worker", "training", "generation", "wait", "unresolved")
-LANES = ("fast", "solver", "visible", "admit", "cross_admit", "stateful")
+LANES = ("fast", "solver", "visible", "admit", "cross_admit", "stateful", "evaluation")
 PHASES = set("""other recovery recovery_worker_shutdown archive_activation activate_compact bundle_checks bundle_load deserialize_bundle
 unpack_parents membership_checks membership_joins read_bundle decode_training_snapshot verify_training_snapshot
 restore_loops restore_visible novelty_attach learner_restore pending_dispatch save_selection capture_loops
@@ -77,10 +78,12 @@ seal_training_snapshot publication rotate export_model export_serialize export_f
 stateful_input encode sample decode release_page worker_poll handle_results worker_select worker_drain
 worker_dispatch training_draw prepare_input upload_input forward_loss targets prediction loss clear_gradients
 backward optimizer chunk_encoding sequence_encoding grammar_mask grammar_step decode_step prefill update_to_input
-sample_choice compact_rows deferred wait sampling apply_choice worker_wake worker_results""".split())
+sample_choice compact_rows deferred wait sampling apply_choice worker_wake worker_results
+related_refresh related_query review verification evaluation evaluation_enqueue evaluation_publish
+sqlite_write sqlite_backup checkpoint_owner""".split())
 SOURCES = set("""archive_transfer independent edit model unattributed unknown transfer_refit cross original
 direct cross_target expression_mutation stateful_mutation constant_refit transfer_mutation requalification
-20-99 100-999 1000-10001""".split())
+20-99 100-999 1000-10001 1000-9999 10000-99999 100000+""".split())
 WINDOW_FIELDS = (*RATES.values(), "active_seconds", "first_ids", "save_stalls", "wait_pct", "worker_failures",
                  "decoder_steps", "residual_ns", "input_gaps", "proposal_deferral_seconds")
 
@@ -127,6 +130,9 @@ def sample_records(rows):
 
 def window_record(name, w):
     record = dict(id=name, **numbers(w, WINDOW_FIELDS))
+    if "verification" in w:
+        workload.validate_verification(w["verification"])
+        record["verification"] = w["verification"]
     if "cross_target_mode" in w:
         record["cross_target_mode"] = w["cross_target_mode"]
     if "draws" in w:
@@ -397,7 +403,8 @@ def between_pauses(window, timeline):
 def summarize(manifest, tables, overrides=None):
     result = dict(passes=manifest["passes"], windows={}, source_verified=manifest["source_verified"],
                   revision=manifest["revision"], analysis_revision=sha(Path(__file__).read_bytes() +
-                                                                    Path(workload.__file__).read_bytes()),
+                                                                    Path(workload.__file__).read_bytes() +
+                                                                    Path(__file__).with_name("profile_roofline.py").read_bytes()),
                   diagnostics=tables["diagnostics"], capacity=capacities(tables["capacity"]),
                   device=manifest["device"], ranking=[], findings={}, coverage={})
     for window in tables["windows"]:
@@ -851,6 +858,9 @@ def validate(manifest, tables):
             check(type(entry["start_ns"]) is int and type(entry["end_ns"]) is int and entry["end_ns"] >= entry["start_ns"])
         for item in entry["raw"]:
             check(type(item["size"]) is int and item["size"] >= 0 and re.fullmatch("[0-9a-f]{64}", item["sha256"]))
+    epochs = {(q["policy"], q["epoch"], q["snapshot"]) for w in tables["windows"]
+              if (q := w.get("verification"))}
+    check(len(epochs) <= 1)
     ids = set()
     for w in tables["windows"]:
         key = w["id"]

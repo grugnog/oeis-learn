@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 from collections import Counter, namedtuple
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
 import torch
@@ -167,7 +167,67 @@ def saved_status(state, entry=None, *, immutable=False):
                     alternatives=records[1:], qualifications=audits)
 
 
+def replay_current(catalog, state, entry, generation):
+    """Re-execute the saved selection from its original inputs, with a private empty cache."""
+    from . import evaluation, matching
+
+    points = RecoveryPoints(state)
+    directory = Path(state) / "prompts"
+    rows = []
+    with points.publication(generation) as (record, publisher):
+        inputs = record["inputs"]["configuration"]
+        if inputs["guest"] != evaluation.address(_native.guest_bytes()):
+            raise ValueError("use the original guest to replay this generation")
+        snapshot = matching.read_projection(directory, expected=inputs["snapshot"])
+        with matching.open_ranges(directory, inputs["visible"]) as mapping, tempfile.TemporaryDirectory() as scratch:
+            index = _native.CatalogIndex(mapping, inputs["visible"]["digest"])
+            for identity, in publisher.db.execute(
+                    "SELECT id FROM recipient_verdicts WHERE entry=? ORDER BY id", (entry,)):
+                proof = publisher.verdict(identity)
+                check = proof["check"]
+                row = dict(audit_id=identity, generation=record["generation"], recorded=check,
+                           structure=proof["binding"]["structure"], assignment=proof["binding"]["assignment"],
+                           ordinals=proof["ordinals"])
+                payload = dict(identity=proof["evaluation"], proposals=proof["proposals"], policy=proof["policy"])
+                group = matching.reopen_group(index, snapshot, payload)
+                if group.binding != proof["binding"] or list(map(list, index.prompt(entry))) != proof["prompt"]:
+                    raise ValueError("wrong frozen selection or visible prompt")
+                if proof["conflicts"]:
+                    rows.append(dict(row, outcome="conflict"))
+                    continue
+                # Authenticate the visible match again before entering the
+                # verifier. Recheck the entire original from ordinal zero.
+                while entry not in (group.recipients or ()):
+                    visible = group.advance(256)
+                    if visible["complete"] or not visible["new_calls"]:
+                        break
+                if entry not in group.recipients:
+                    rows.append(dict(row, outcome="different", detail="visible membership changed"))
+                    continue
+                group.recipients = (entry,)
+                with closing(evaluation.TestedStore(Path(scratch) / identity)) as empty:
+                    verifier = qualification.OriginalVerifier(catalog, snapshot, empty)
+                    cursor = verifier.start(group, escalating=True, exclusive=True)
+                    while True:
+                        delta = cursor.advance(256)
+                        if entry in delta["checks"]:
+                            break
+                        if not delta["pending"] or not delta["positions"]:
+                            raise ValueError("recipient replay made no progress")
+                    actual = delta["checks"][entry]
+                row.update(executed=actual["executed"], outcome="pass" if actual == check else "different")
+                if actual != check:
+                    row["actual"] = actual
+                rows.append(row)
+    if not rows:
+        raise ValueError("no saved discovery for " + entry)
+    return rows
+
+
 def replay(catalog, state, entry, *, generation=None):
+    if (Path(state) / "recovery").is_dir():
+        return replay_current(catalog, state, entry, generation)
+
     from .workers import RecoveryWorker
 
     with RecoveryWorker(str(catalog), lambda: False) as worker, closing(open_reader(state)) as db:
@@ -1144,6 +1204,21 @@ class RecoveryPoints:
                 continue
             return row, reasons
         raise ValueError(f"no valid recovery point: {reasons}")
+
+    @contextmanager
+    def publication(self, generation=None):
+        """Open a specific immutable generation, independent of live work."""
+        from .publication import Publisher
+
+        record, _ = self.record(generation, require_learner=False)
+        uri = (self.root / record["work"]).resolve().as_uri() + "?immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
+            owner = Publisher(db, snapshot, epoch)
+            if (record["inputs"]["configuration"]["snapshot"] != snapshot
+                    or owner.verify() != record["inputs"]["roots"]):
+                raise ValueError("wrong publication roots")
+            yield record, owner
 
     def restore(self, db, expected):
         row, reasons = self.record()

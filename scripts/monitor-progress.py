@@ -47,6 +47,7 @@ ORIGINAL = (
     *QUALIFIED[1:],
 )
 CURRENT_METRICS = ORIGINAL + (
+    ("Possible extensions", "possible_extensions", "/h"),
     ("First current IDs", "first_current", "/h"),
     ("Restored IDs", "restoration", "/h"),
     ("Lost IDs", "losses", "/h"),
@@ -260,7 +261,7 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
                         f"   ·   membership {current['membership_generation']}   ·   v4")
     for label, key, unit in (CURRENT_METRICS if original else METRICS):
         value, old = total.get(key), before.get(key)
-        signed = original and key in (*CURRENT_BANDS, "sequences_solved", "verified_structures")
+        signed = original and key in (*CURRENT_BANDS, "sequences_solved", "verified_structures", "possible_extensions")
         comparable = window > 0 and old is not None and value is not None and (signed or value >= old)
         change = f"{value - old:+,}" if comparable else "—"
         number = f"{value:,}" if value is not None else "—"
@@ -275,6 +276,26 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
                      f"   ·   obligations {verification.get('pending', '—')}"
                      f"   ·   parked {verification.get('parked', '—')}"
                      f"   ·   oldest {verification.get('oldest_age', '—')} ticks")
+        if "arrivals" in verification:
+            checks = verification.get("checked", 0)
+            calls = verification.get("guest_calls", 0)
+            ratio = f"{calls / checks:,.2f}" if checks else "—"
+            lines.append(f"Fitted {verification['arrivals']:,}   ·   groups {verification.get('groups', 0):,}"
+                         f"   ·   exclusions {verification.get('exclusions', 0):,}"
+                         f"   ·   reused {verification.get('reused', 0):,}   ·   calls/check {ratio}")
+            lines.append(f"Offered {verification.get('offered', 0):,} proofs"
+                         f"   ·   sampled {verification.get('sampled', 0):,} draws"
+                         f"   ·   used {verification.get('used', 0):,} draws"
+                         f"   ·   pressure events {verification.get('pressure_events', 0):,}")
+        if "extension_calls" in verification:
+            lines.append(f"Extension calls {verification['extension_calls']:,}"
+                         f"   ·   reused {verification.get('extension_reused', 0):,}"
+                         f"   ·   failed {verification.get('extension_failures', 0):,}")
+        if "maintenance" in current:
+            control = current["maintenance"]
+            remaining = sum(r.get("remaining", 0) for r in current.get("reviews", []))
+            lines.append(f"Maintenance {control['mode']}   ·   remaining {remaining:,}"
+                         f"   ·   slices {verification.get('maintenance_slices', 0):,}")
         details = (("stale", "Stale"), ("missing_source", "Unavailable"), ("source_limited", "Limited"),
                    ("exhausted", "Exhausted"), ("restoration", "Restored"))
         line = "   ·   ".join(f"{label} {verification[key]:,}" for key, label in details

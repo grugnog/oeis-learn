@@ -1,9 +1,11 @@
 """Host-only ownership and restart protocol for isolated profile attempts."""
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 import fcntl
 import hashlib
 import json
 import os
+import re
+import sqlite3
 from pathlib import Path
 import shutil
 import signal
@@ -170,11 +172,12 @@ def space(directory, required=0):
 @contextmanager
 def locked(state, catalog, out):
     roots = (state, catalog, out)
+    guard = state / ('publisher.lock' if (state / 'recovery').is_dir() else 'writer.lock')
     if (not catalog.is_dir() or any(p.is_symlink() or p.resolve() != p.absolute() for p in roots)
             or any(x.is_relative_to(y) for i, x in enumerate(roots) for j, y in enumerate(roots) if i != j)
-            or (state / "writer.lock").is_symlink()):
+            or guard.is_symlink()):
         raise ValueError("Expected disjoint, unredirected output, state and catalog")
-    with (state / "writer.lock").open("rb") as lock:
+    with guard.open("rb") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError as exc:
@@ -202,9 +205,15 @@ def files_digest(state, files):
 
 def source_identity(state, catalog, files):
     launch = state / "launch.json"
-    return dict(state=str(state), root=str(catalog), catalog=catalog_identity(catalog),
-                launch=file_digest(launch) if launch.exists() else None,
-                files=files_digest(state, files))
+    source = dict(state=str(state), root=str(catalog), catalog=catalog_identity(catalog),
+                  launch=file_digest(launch) if launch.exists() else None,
+                  files=files_digest(state, files))
+    if (state / "recovery").is_dir():
+        record, required = committed_files(state)
+        if not set(required).issubset(files):
+            raise ValueError("Current generation changed before profile lock")
+        source["publication"] = current_identity(state, record)
+    return source
 
 
 def history(root, kind):
@@ -494,3 +503,66 @@ class Perf:
                 result["limitations"].append("limited perf coverage")
         else:
             result["limitations"].append("perf unavailable")
+
+
+def committed_files(state):
+    """Select the exact current recovery point on a host with only the stdlib."""
+    directory, prompts = state / "recovery", state / "prompts"
+    if directory.is_symlink() or prompts.is_symlink():
+        raise ValueError("Redirected recovery or prompt directory")
+    markers = sorted(p for p in directory.glob("*.commit")
+                     if re.fullmatch(r"[0-9]{16}-[0-9a-f]{64}\.commit", p.name))
+    if not markers:
+        raise ValueError("No current publication")
+    latest = markers[-1]
+    if (len(markers) > 1 and latest.name[:16] == markers[-2].name[:16]
+            or latest.is_symlink() or file_digest(latest) != latest.stem[17:]):
+        raise ValueError("Ambiguous or corrupt recovery receipt")
+    record = json.loads(latest.read_bytes())
+    if record["format"] != 1 or record["generation"] != int(latest.name[:16]):
+        raise ValueError("Incompatible current generation")
+    files = [latest]
+    configuration = record["inputs"]["configuration"]
+    for folder, key in ((directory, record["work"]), (directory, record["learner"]),
+                        (prompts, configuration["visible"]["projection"]),
+                        (prompts, configuration["visible"]["digest"])):
+        if not re.fullmatch("[0-9a-f]{64}", key):
+            raise ValueError("Invalid current segment address")
+        path = folder / key
+        if path.is_symlink() or not path.is_file() or file_digest(path) != key:
+            raise ValueError("Missing or corrupt current segment")
+        files.append(path)
+    projection, ranges = prompts / "projection.json", prompts / "ranges.json"
+    if any(p.is_symlink() or not p.is_file() for p in (projection, ranges)):
+        raise ValueError("Missing or redirected projection")
+    manifest = json.loads(projection.read_bytes())
+    snapshot = manifest.pop("snapshot")
+    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    if (snapshot != configuration["snapshot"]
+            or hashlib.sha256(b"visible-projection/v1\0" + raw).hexdigest() != snapshot
+            or manifest["visible"] != configuration["visible"]["projection"]
+            or json.loads(ranges.read_bytes()) != configuration["visible"]):
+        raise ValueError("Incomplete or incompatible visible projection")
+    return record, [*files, projection, ranges]
+
+
+def current_identity(state, record):
+    """Work and learner digests are both bound by the verified commit marker."""
+    path = state / "recovery" / record["work"]
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        snapshot, epoch, generation = db.execute(
+            "SELECT snapshot,epoch,generation FROM discovery_epoch").fetchone()
+        status = db.execute("SELECT summary FROM training_status").fetchone()
+        if not status:
+            raise ValueError("No completed training summary")
+        summary = json.loads(status[0])
+    if (record["inputs"]["configuration"]["snapshot"] != snapshot
+            or summary["save_generation"] != record["generation"]
+            or summary["catalog_snapshot"] != snapshot or summary["policy_epoch"] != epoch
+            or record["inputs"]["roots"]["generation"] != generation
+            or summary["membership_generation"] != generation):
+        raise ValueError("Current training publication has stale receipts")
+    return dict(generation=record["generation"], checkpoint_digest=record["work"],
+                learner_digest=record["learner"], **{k: summary[k] for k in (
+                    "catalog_snapshot", "catalog_revision", "policy_epoch", "qualification_policy",
+                    "membership_generation", "run_id", "model_version")})

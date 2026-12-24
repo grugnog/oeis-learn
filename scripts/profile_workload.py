@@ -11,7 +11,8 @@ SOLVER_FIELDS = (*SOLVER_OUTCOMES, "service_ns", "fitted_ns", "full_visible",
 OUTCOMES = ("first", "reactivated", "alternative", "replacement", "unchanged")
 PAYLOAD = ("bundle_bytes", "parent_entries", "parent_block_bytes", "loop_records",
            "loop_text_bytes", "training_row_block_bytes")
-MEMORY = ("pss_bytes", "rss_sum_bytes", "state_bytes", "wal_bytes", "memory.current",
+MEMORY = ("current.sqlite_bytes", "cache.sqlite_bytes", "requests.sqlite_bytes", "recovery_bytes", "prompts_bytes",
+          "pss_bytes", "rss_sum_bytes", "state_bytes", "wal_bytes", "memory.current",
           "shared_execution_allocated_bytes", "private_bytes", "coordinator.private_bytes",
           "fast.private_bytes", "solver.private_bytes", "check.private_bytes")
 
@@ -41,6 +42,8 @@ def resources(meta, samples):
 
 
 def validate(window):
+    if "verification" in window:
+        validate_verification(window["verification"])
     if "solver_buckets" in window:
         validate_solver(window)
     if "draws" in window:
@@ -157,9 +160,11 @@ def checkpoint(event, recovery):
 
 
 def describe(w, meta, tables):
+    if "verification" in w:
+        w["verification"] = verification_summary(w["verification"], w["active_seconds"])
     if "solver_buckets" in w:
         w["solver_cutoffs"] = solver_cutoffs(w)
-    if "recipient.capacity_sample_ns" in w["counters"]:
+    if "verification" not in w and "recipient.capacity_sample_ns" in w["counters"]:
         w["qualification"] = qualification(w)
     if "supervisor" in meta:
         w["supervisor"] = meta["supervisor"]
@@ -323,7 +328,7 @@ def latency_lines(detail):
 
 
 def render(w):
-    lines = []
+    lines = verification_lines(w["verification"]) if "verification" in w else []
     if "comparison_rate" in w["settings"]:
         lines += ["", f"Configured comparison rate for changed executables is {w['settings']['comparison_rate']:g}%. "
                   "The selected program always requires independent qualification."]
@@ -358,4 +363,258 @@ def render(w):
         lines += ["", "Rates cover bundle serialization or deserialization. Parent sizes use encoded blocks. "
                   "Loop text counts logical UTF-8 bytes. Private memory changes use the first and last samples. "
                   "Shared cache size counts allocated file blocks. A dash indicates missing evidence."]
+    return lines
+
+
+# Keep this reader usable under Python -I -S on a machine without the learner.
+BANDS = ("20-99", "100-999", "1000-9999", "10000-99999", "100000+")
+GAUGES = ("pending", "pending_checks", "ready", "leased", "parked", "bytes", "oldest_age", "possible_extensions")
+REVIEWS = ("completed", "remaining", "unavailable", "stale", "reserved")
+WORK = set("""guest_calls fuel positions pairs checked retries reused slices arrivals failed_fits
+groups programs visible_recipients exclusions unresolved sparse spill_bytes pressure_events
+extension_calls extension_reused extension_failures
+maintenance_slices offered sampled used first_historical first_current restoration withdrawal
+improvement alternative repeat losses reclassifications exhausted source_limited""".split())
+STOPS = {"stop_" + key for key in """source_end source_limited invalid_operation mismatch
+source_conflict source_unavailable memory_exhausted fuel_exhausted worker_interrupted""".split()}
+QUEUES = {"fresh", "group", "visible", "check", "rare", "maintenance", "catalog", "review", "compare"}
+MEASURES = set("""worker_ns publish_ns enqueue_ns queue_ns index_ns request_bytes reply_bytes
+continuation_bytes guest_calls pairs positions fuel retries refresh_ns sqlite_ns save_ns""".split())
+STRATEGY = set("""original model independent expression_mutation constant_refit transfer_refit
+transfer_mutation unknown stateful_mutation cross_target requalification coordinated""".split())
+ALLOCATION = set("""model_opportunities visible_parents independent released released_stateful
+released_related unused donor_unavailable transfer_disabled transfer_opportunities transfer_selected
+edit_opportunities stateful_selected coordinated_opportunities coordinated fit_attempts
+chain_valid unused_after_release""".split())
+
+
+def work_key(key):
+    fuel = key.removeprefix("tier_")
+    return key in WORK or key in STOPS or (key != fuel and len(fuel) <= 20 and fuel.isascii()
+                                          and fuel.isdigit() and not fuel.startswith("0"))
+
+
+def detail_key(key):
+    queue, _, field = key.partition(".")
+    return queue in QUEUES and field in MEASURES
+
+
+def natural(n):
+    return type(n) is int and n >= 0
+
+
+def band_delta(first, last):
+    if set(first) != set(BANDS) or set(last) != set(BANDS) or not all(
+            natural(n) for n in (*first.values(), *last.values())):
+        raise ValueError("Invalid current qualification bands")
+    return {key: last[key] - first[key] for key in BANDS}
+
+
+def counters_between(a, b):
+    out = {}
+    for key in a.keys() | b.keys():
+        if not work_key(key):
+            continue
+        old, new = a.get(key, 0), b.get(key)
+        if not natural(old) or not natural(new) or new < old:
+            raise ValueError("Verification counter reset")
+        out[key] = new - old
+    return out
+
+
+HISTOGRAM_KEYS = frozenset(map(str, range(129)))
+
+
+def hist_valid(row):
+    bins = row["bins"]
+    if (set(row) != {"count", "total", "bins"} or not natural(row["count"])
+            or not natural(row["total"]) or not all(k in HISTOGRAM_KEYS
+                                                    and natural(n) for k, n in bins.items())
+            or sum(bins.values()) != row["count"]):
+        raise ValueError("Invalid evaluation histogram")
+    lo = sum((1 << (int(k)-1)) * n for k, n in bins.items() if k != "0")
+    hi = sum(((1 << int(k)) - 1) * n for k, n in bins.items())
+    if not lo <= row["total"] <= hi:
+        raise ValueError("Inconsistent evaluation histogram units")
+
+
+def profile_delta(before, after):
+    if before is None or after is None:
+        return None
+    result = {}
+    for key in sorted(before.keys() | after.keys()):
+        if not detail_key(key):
+            continue
+        old = before.get(key, dict(count=0, total=0, max=0, bins={}))
+        new = after.get(key)
+        if not new or new["max"] < old["max"]:
+            raise ValueError("Reset evaluation histogram")
+        for item in (old, new):
+            hist_valid({k: item[k] for k in ("count", "total", "bins")})
+            if (not natural(item["max"]) or item["max"] > item["total"] or
+                    item["max"].bit_length() != max(map(int, item["bins"]), default=0)):
+                raise ValueError("Invalid histogram maximum")
+        bins = Counter(new["bins"])
+        bins.subtract(old["bins"])
+        delta = dict(count=new["count"]-old["count"], total=new["total"]-old["total"],
+                     bins={k: n for k, n in bins.items() if n})
+        hist_valid(delta)
+        result[key] = delta
+    return result
+
+
+def verification_period(a, b):
+    if "verification" not in a and "verification" not in b:
+        return
+    if (any(k not in a or a[k] != b.get(k) for k in
+            ("qualification_policy", "policy_epoch", "catalog_snapshot"))
+            or "verification" not in a or "verification" not in b
+            or b["membership_generation"] < a["membership_generation"]):
+        raise ValueError("Changed verification period")
+    counters_between(a["verification"], b["verification"])
+
+
+def verification(rows, current=None):
+    """Signed membership counts are gauges. Work counters never decrease."""
+    a, b = rows[0], rows[-1]
+    bounds = [row["qualified_entries_by_band"] for row in (a, b)]
+    changes = band_delta(*bounds)
+    gauges = {key: [row["verification"][key] for row in (a, b)]
+              for key in GAUGES if all(key in row["verification"] for row in (a, b))}
+    if all("possible_extensions" in row for row in (a, b)):
+        gauges["possible_extensions"] = [a["possible_extensions"], b["possible_extensions"]]
+    reviews = {}
+    if all("reviews" in row for row in (a, b)):
+        reviews["jobs"] = [len(row["reviews"]) for row in (a, b)]
+        for key in REVIEWS:
+            if all(natural(item.get(key)) for row in (a, b) for item in row["reviews"]):
+                reviews[key] = [sum(job[key] for job in row["reviews"]) for row in (a, b)]
+    details = None
+    if all("evaluation_profile" in row for row in rows):
+        if len(rows) > 2:
+            for start, end in zip(rows, rows[1:]):
+                profile_delta(start["evaluation_profile"], end["evaluation_profile"])
+        details = profile_delta(a["evaluation_profile"], b["evaluation_profile"])
+    result = dict(policy=a["qualification_policy"], epoch=a["policy_epoch"], snapshot=a["catalog_snapshot"],
+                  generations=[a["membership_generation"], b["membership_generation"]],
+                  counters=counters_between(a["verification"], b["verification"]),
+                  bands=bounds, changes=changes, net=sum(changes.values()), gauges=gauges,
+                  details=details, reviews=reviews)
+    if current:
+        events = current["events"]
+        result["discovery"] = dict(
+            counts={k: v for k, v in current["counts"].items() if k in ALLOCATION},
+            events={k: v for k, v in events.items() if k in WORK or k in (
+                "structures", "behaviors", "inherited", "retried")},
+            **{key: {k: v for k, v in events[key].items() if k in STRATEGY}
+               for key in ("by_route", "by_strategy", "indirect", "earlier")})
+    validate_verification(result)
+    return result
+
+
+def validate_verification(q):
+    fields = {"policy", "epoch", "snapshot", "generations", "counters", "bands", "changes",
+              "net", "gauges", "details", "reviews"}
+    if (set(q) - {"discovery"} != fields or q["policy"] != "oeis-original-pairs/v4"
+            or not natural(q["epoch"]) or q["epoch"] < 1 or len(q["snapshot"]) != 64
+            or set(q["snapshot"]) - set("0123456789abcdef")
+            or len(q["generations"]) != 2 or not all(map(natural, q["generations"]))
+            or q["generations"][0] > q["generations"][1]
+            or not all(work_key(k) and natural(n) for k, n in q["counters"].items())):
+        raise ValueError("Invalid verification identity or work counters")
+    if (len(q["bands"]) != 2 or q["changes"] != band_delta(*q["bands"])
+            or any(type(n) is not int for n in q["changes"].values())
+            or type(q["net"]) is not int or sum(q["changes"].values()) != q["net"]):
+        raise ValueError("Invalid signed verification changes")
+    for name, keys in (("gauges", GAUGES), ("reviews", (*REVIEWS, "jobs"))):
+        if any(key not in keys or len(pair) != 2 or not all(map(natural, pair))
+               for key, pair in q[name].items()):
+            raise ValueError("Invalid verification gauge")
+    if q["details"] is not None:
+        for key, row in q["details"].items():
+            if not detail_key(key):
+                raise ValueError("Unknown verification histogram")
+            hist_valid(row)
+    if "discovery" in q:
+        detail = q["discovery"]
+        names = {"counts": ALLOCATION, "events": WORK | {"structures", "behaviors", "inherited", "retried"},
+                 **dict.fromkeys(("by_route", "by_strategy", "indirect", "earlier"), STRATEGY)}
+        if (set(detail) != set(names) or any(
+                key not in names[group] or not natural(n)
+                for group, counts in detail.items() for key, n in counts.items())
+                or any(sum(detail[k].values()) != detail["events"]["first_current"]
+                       for k in ("by_route", "by_strategy"))):
+            raise ValueError("Invalid current discovery counters")
+
+
+def percentiles(row):
+    if not row["count"]:
+        return {}
+    def bounds(fraction):
+        total = 0
+        for k, n in sorted(row["bins"].items(), key=lambda x: int(x[0])):
+            total += n
+            if 100 * total >= row["count"] * fraction:
+                return [1 << (int(k) - 1), (1 << int(k)) - 1] if int(k) else [0, 0]
+    return {"p" + str(p): bounds(p) for p in (50, 95, 99)}
+
+
+def verification_summary(q, seconds):
+    if __package__:
+        from .profile_roofline import verification_traffic
+    else:
+        from profile_roofline import verification_traffic
+
+    c = q["counters"]
+    def per(key, divisor, scale=1):
+        return ratio(c[key] * scale, divisor) if key in c else None
+    result = dict(q)
+    rates = result["rates"] = dict(
+        calls_per_check=per("guest_calls", c.get("checked")), sparse_per_check=per("sparse", c.get("checked")),
+        pairs_per_active_second=per("pairs", seconds), fuel_per_call=per("fuel", c.get("guest_calls")),
+        exclusions_per_group=per("exclusions", c.get("groups")),
+        programs_per_active_second=per("programs", seconds),
+        maintenance_share=per("maintenance_slices", c.get("slices")))
+    if "discovery" in q:
+        d = q["discovery"]
+        rates.update(first_current_per_active_hour=ratio(3600 * d["events"]["first_current"], seconds),
+                     first_current_per_1000_fits=ratio(1000 * d["events"]["first_current"],
+                                                       d["counts"].get("fit_attempts")))
+    result["traffic"] = verification_traffic(q, seconds)
+    result["percentiles"] = {k: percentiles(v) for k, v in (q["details"] or {}).items()}
+    return result
+
+
+def verification_lines(q):
+    lines = ["", "### Original-source verification", "",
+             f"Epoch {q['epoch']} · membership generations {q['generations'][0]}–{q['generations'][1]} "
+             f"· net current entries {q['net']:+d}.",
+             "Band changes  " + ", ".join(f"{key} {q['changes'][key]:+d}" for key in BANDS),
+             "", "Rates use active time including routine saves. A dash marks unavailable data or a zero denominator.",
+             "Queue age uses scheduler ticks. Traffic counts logical bytes and can overlap across categories."]
+    for name, values in (("Work", q["counters"]), ("Rates", q["rates"])):
+        lines += ["", f"| {name} | Value |", "| --- | ---: |"]
+        lines.extend(f"| {key} | {value(v)} |" for key, v in sorted(values.items()))
+    if "discovery" in q:
+        d = q["discovery"]
+        lines.extend(["", "| First current entries | Count |", "| --- | ---: |"])
+        for group in ("by_route", "by_strategy"):
+            lines.extend(f"| {group} · {key} | {n} |" for key, n in sorted(d[group].items()))
+    if q["traffic"]:
+        lines.extend(["", "| Traffic | Logical bytes | Bytes / active second |", "| --- | ---: | ---: |"])
+        for key, row in sorted(q["traffic"].items()):
+            lines.append(f"| {key} | {row['logical_bytes']} | {value(row['bytes_per_active_second'])} |")
+    for name, gauges in (("Reported totals", q["gauges"]), ("Review jobs", q["reviews"])):
+        if gauges:
+            lines += ["", f"| {name} | Opening | Closing |", "| --- | ---: | ---: |"]
+            lines.extend(f"| {key} | {a} | {b} |" for key, (a, b) in sorted(gauges.items()))
+    if q["details"]:
+        lines += ["", "The bounds below come from power-of-two bins in the indicated units.",
+                  "", "| Stage and unit | Count | Total | p50 | p95 | p99 |", "| --- | ---: | ---: | ---: | ---: | ---: |"]
+        for key, row in sorted(q["details"].items()):
+            bounds = q["percentiles"][key]
+            cells = ["–".join(map(str, bounds[k])) if k in bounds else "—" for k in ("p50", "p95", "p99")]
+            lines.append(f"| {key} | {row['count']} | {row['total']} | " + " | ".join(cells) + " |")
+    else:
+        lines += ["", "Slice distributions unavailable in this interval."]
     return lines

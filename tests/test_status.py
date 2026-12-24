@@ -270,11 +270,12 @@ def launcher_env(**settings):
     return {k: v for k, v in os.environ.items() if not k.startswith("OEIS_")} | settings
 
 
-@pytest.mark.parametrize(("render_node", "build_status", "solver_workers"), [
-    (None, 0, None), ("/dev/dri/renderD130", 0, 4), (None, 23, None),
+@pytest.mark.parametrize(("render_node", "build_status", "solver_workers", "variant"), [
+    (None, 0, None, None), ("/dev/dri/renderD130", 0, 4, None), (None, 23, None, None),
+    (None, 0, None, "compiled"), (None, 0, 4, "rust-expanded-graph"), (None, 0, None, "triton-fused-graph"),
 ])
 def test_documented_container_command_matches_entrypoint_and_cli(
-    tmp_path, profile_cli, render_node, build_status, solver_workers
+    tmp_path, profile_cli, render_node, build_status, solver_workers, variant
 ):
     from pathlib import Path
     import re
@@ -288,6 +289,8 @@ def test_documented_container_command_matches_entrypoint_and_cli(
     catalog, state = tmp_path / "catalog with spaces", tmp_path / "new state"
     catalog.mkdir()
     env = launcher_env(OEIS_CATALOG=str(catalog), OEIS_RUN=str(state))
+    if variant is not None:
+        env.update(OEIS_WRITER_BACKEND="device", OEIS_WRITER_VARIANT=variant)
     if render_node is not None:
         env["OEIS_RENDER_NODE"] = render_node
     if solver_workers is not None:
@@ -341,6 +344,8 @@ if [ "$1" = build ]; then exit {build_status}; fi
         assert cli.main(argv[image+1:]) == 0
         args = dispatch.call_args.args[0]
         assert (args.command, args.catalog, args.state, args.device) == ("run", "/catalog", "/state", "hip")
+        assert args.writer_backend == ("device" if variant else "reference")
+        assert args.writer_variant == variant
         assert args.auto_workers == (solver_workers is None)
         assert args.fast_workers == (3 if solver_workers is not None else None)
         assert args.solver_workers == solver_workers
@@ -470,3 +475,39 @@ def test_same_band_reports_completion_and_partial_separately(catalog, tmp_path):
         assert item["representative"] == (expected == "source_end")
         actual, = replay(root, destination, entry)
         assert actual["stop_reason"] == expected and actual["first_failure"] == q["first_failure"]
+
+
+@pytest.mark.parametrize(("backend", "variant"), [
+    ("reference", "compiled"), ("device", "unknown"), ("invalid", ""),
+])
+def test_current_writer_settings_fail_before_launch(tmp_path, profile_cli, backend, variant):
+    from pathlib import Path
+    import subprocess
+    from unittest.mock import patch
+
+    state = tmp_path / "state"
+    project = Path(__file__).resolve().parents[1]
+    env = launcher_env(OEIS_RUN=str(state), OEIS_CATALOG=str(tmp_path),
+                       OEIS_WRITER_BACKEND=backend, OEIS_WRITER_VARIANT=variant)
+    cmd = subprocess.run(["scripts/run-hip.sh"], cwd=project, env=env, text=True, capture_output=True)
+    assert cmd.returncode == 2 and "OEIS_WRITER" in cmd.stderr
+    assert not state.exists()
+    with patch.dict(os.environ, env, clear=True), pytest.raises(ValueError, match="OEIS_WRITER"):
+        profile_cli.learner_options(state, tmp_path, "cpu")
+
+
+def test_current_profile_preserves_saved_transfer_and_review_settings(tmp_path, profile_cli):
+    from unittest.mock import patch
+    from oeis_learn import cli
+
+    (tmp_path / "recovery").mkdir()
+    env = launcher_env(OEIS_WRITER_BACKEND="device", OEIS_WRITER_VARIANT="compiled",
+                       OEIS_MAINTENANCE="off", OEIS_REVIEW_WORKERS="1", OEIS_REVIEW_BYTES="32768")
+    with patch.dict(os.environ, env, clear=True), patch("oeis_learn.run.dispatch_command", return_value=0) as run:
+        options = profile_cli.learner_options(tmp_path, "/catalog", "cpu", [1, 2, 3])
+        assert cli.main(["run", *options]) == 0
+        args = run.call_args.args[0]
+        assert args.archive_transfer is None and not args.auto_workers
+        assert (args.fast_workers, args.solver_workers, args.check_workers) == (1, 2, 3)
+        assert (args.maintenance, args.review_workers, args.review_bytes) == ("off", 1, 32768)
+        assert args.writer_backend == "device" and args.writer_variant == "compiled"

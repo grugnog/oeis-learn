@@ -141,7 +141,7 @@ def test_recovery_accounts_for_timeout_loss_and_handler_fault_without_losing_pee
         assert sorted(answer for _, _, answer, error in results if error is None) == [3, 4, 5]
         failed = [row for row in results if row[-1] is not None]
         timing.solver.complete(2, 100, "fitted")
-        owner = SimpleNamespace(workers=pool, timing=timing, timeout_receipts=[], worker_failure_causes=Counter(),
+        owner = SimpleNamespace(workers=pool, timing=timing, current=False, timeout_receipts=[], worker_failure_causes=Counter(),
                                 worker_failures=0, execution_failures=Counter())
         Run.accept_results(owner, failed)
         assert not timing.solver.pending

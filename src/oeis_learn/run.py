@@ -23,7 +23,7 @@ from . import (
     DEFAULT_PROPOSAL_BATCH_SIZE, DEFAULT_SOLVER_FIT_SECONDS, DEFAULT_SOLVER_WORKERS, DISCOVERY_ALLOCATIONS,
     DISCOVERY_SETTINGS, TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE, _native, retained, validate_solver_fit_seconds,
 )
-from .attribution import CROSS, OPERATIONS, Attribution, DiscoveryEvents, historical, origin, reference, validate, validate_history
+from .attribution import CROSS, OPERATIONS, Attribution, CurrentDiscovery, DiscoveryEvents, historical, origin, reference, validate, validate_history
 from .learning import Learner
 from .evaluation import CurrentArchive, FittedReplay
 from .obligations import WorkPressure
@@ -131,7 +131,7 @@ class Run:
             raise ValueError("versioned allocations require a current run")
         self.review_options = maintenance, review_workers, review_bytes
         self.ready_fits = []
-        self.archive = (CurrentArchive(self.catalog_path, state) if current else
+        self.archive = (CurrentArchive(self.catalog_path, state, detailed=self.timing.details) if current else
                         Archive(state, self.reader.revision, request_stateful=self.request_stateful, timing=self.timing))
         if current:
             self.archive.compare_rewrites |= compare_rewrites
@@ -297,6 +297,7 @@ class Run:
                             discovery_policy=self.allocation.identity, allocation=self.allocation.report()["policy"],
                             independent_draw_rate=self.allocation.policy.independent_floor)
             settings.pop("trial_allocations", None)
+            self.current_discovery = CurrentDiscovery(self.archive.db)
         if self.cross_target_mode == "visible-only":
             # Only this mode needs more than the saved on/off field to distinguish it.
             settings["cross_target_mode"] = self.cross_target_mode
@@ -515,6 +516,9 @@ class Run:
                     raise ValueError("incompatible pending job")
                 if "origin" in job:
                     validate(job["origin"])
+                    edits = job["origin"].get("edits")
+                    if edits and edits[-1]["structure"] != job["structure"]:
+                        raise ValueError("pending chain has a different final child")
                 if "probe_serial" in job and (type(job["probe_serial"]) is not int or
                         not 0 < job["probe_serial"] <= self.match_metrics["grounded"]):
                     raise ValueError("invalid matching probe serial")
@@ -798,7 +802,7 @@ class Run:
                         pending.append((i, prompt, tags))
                         self.transfer_metrics["mutations"] += 1
                         continue
-                    if self.current and (forced or self.allocation.policy.release_to in ("related", "both")):
+                    if self.current and forced:
                         selected = self.related_edit(prompt, [proposals[i]] if proposals and proposals[i] else [])
                         if selected:
                             structure, tags = selected
@@ -806,8 +810,8 @@ class Run:
                             self.transfer_metrics["refits"] += 1
                             edits[i] = prompt, (structure, None), tags
                             continue
-                        if entry not in self.parents:
-                            continue
+                        self.allocation.counts["unused_after_release"] += 1
+                        continue
                     donor = self.donors.choose(entry, prompt["terms"], self.rng.getrandbits(64))
                     if donor is not None:
                         structure = self.rng.choice(sorted(self.archive.examples[donor]))
@@ -837,6 +841,7 @@ class Run:
                 kind = "refine" if refine else "insert" if stateful else "expression"
                 steps = self.allocation.chain(kind)
                 if steps:
+                    tags["edit_parent"] = dict(structure=parent["structure"], assignment=parent["assignment"])
                     edits[i] = prompt, self.allocation.edit(job[0], steps, tags, job[1]), tags
                     continue
             if stateful:
@@ -917,6 +922,9 @@ class Run:
                     self.last_worker_failure = dict(stage=stage, cursor=job["cursor"])
                     if error != "worker_failure":
                         self.last_worker_failure["detail"] = error
+                if self.current and stage in ("fast", "solver"):
+                    self.allocation.counts["fit_attempts"] += 1
+                    self.allocation.counts["timeouts" if "timeout" in cause else "fit_failures"] += 1
                 selected = job.get("audit_selected", {})
                 completed = selected.get("completed_audit")
                 retrying = False
@@ -947,6 +955,11 @@ class Run:
                     self.archive.record_stateful(job["cursor"], job["structure"], job["audit_id"])
             elif stage in ("fast", "solver"):
                 outcome = result["outcome"]
+                if self.current:
+                    self.allocation.counts[stage + "_calls"] += 1
+                    if outcome != "needs_solver":
+                        self.allocation.counts["fit_attempts"] += 1
+                        self.allocation.counts["fitted"] += outcome == "fitted"
                 transfer = job.get("proposal_source") == "archive_transfer"
                 if transfer and stage == "solver" and outcome == "fitted":
                     self.transfer_metrics["solver_fits"] += 1
@@ -958,6 +971,7 @@ class Run:
                             self.solver_capacity_skips += 1
                             if self.current:
                                 self.allocation.counts["solver_deferrals"] += 1
+                                self.allocation.counts["fit_attempts"] += 1
                             if transfer:
                                 self.transfer_metrics["solver_capacity_skips"] += 1
                             continue
@@ -974,6 +988,9 @@ class Run:
                         subset = sorted(self.rng.sample(job["subset"], size))
                     if self.timing.enabled:
                         self.timing.counters["proposal.subset_retry." + stage] += 1
+                    if self.current:
+                        self.allocation.counts["subset_retries"] += 1
+                        job = dict(job, origin=dict(job["origin"], retry=True))
                     self.workers.submit(stage, dict(job, subset=subset))
                 elif self.current:
                     self.ready_fits.append(dict(
@@ -1065,6 +1082,7 @@ class Run:
                 try:
                     self.archive.enqueue(self.ready_fits[:n])
                 except WorkPressure:
+                    self.archive.count(pressure_events=1)
                     if n == 1 and not self.archive.ledger.pending():
                         raise
                     n //= 2
@@ -1358,14 +1376,23 @@ class Run:
         if self.current:
             destinations = [self.allocation.model(i in rows, related=self.transfer_available(prompt["entry"]))
                             for i, prompt in enumerate(prompts)]
-        draw_inputs = {i: (self.budget(), self.rng.getrandbits(64)) for i, choice in enumerate(destinations)
-                       if choice == "independent"}
+        # Pair the random budget and grammar seed at the same model position
+        # even when a comparison arm releases some independent opportunities.
+        opportunities = [(self.budget(), self.rng.getrandbits(64)) for _ in prompts]
+        draw_inputs = {i: opportunities[i] for i, choice in enumerate(destinations) if choice == "independent"}
         draws = dict(zip(draw_inputs, _native.draws(list(draw_inputs.values())), strict=True))
         if detail:
             detail.finish("draws")
         edits = self.edit_proposals(prompts, rows, proposals=model) if self.current else self.edit_proposals(prompts, rows)
         released = {i: choice for i, choice in enumerate(destinations) if choice in ("related", "stateful")}
-        extra = self.edit_proposals(prompts, released, forced=released, proposals=model) if released else {}
+        extra = {}
+        if released:
+            ordinary = self.rng
+            self.rng = self.allocation.streams["release"]
+            try:
+                extra = self.edit_proposals(prompts, released, forced=released, proposals=model)
+            finally:
+                self.rng = ordinary
         if detail:
             detail.finish("edits")
         for i, (prompt, structure) in enumerate(zip(prompts, model, strict=True)):
@@ -1502,9 +1529,16 @@ class Run:
             counts["timeout_receipts"] = list(self.timeout_receipts)
         if self.current:
             from .qualification import current_progress
-            counts.update(current_progress(self.archive.db, self.archive.stats()))
-            counts.update(discovery_policy=self.allocation.identity, allocation=self.allocation.report(),
+            discovery = self.current_discovery.report()
+            counts.update(current_progress(self.archive.db, self.archive.stats(), live=self.archive,
+                                           events=self.current_discovery.membership))
+            counts.update(current_discovery=discovery,
+                          comparison_rate=100 if self.archive.compare_rewrites else 0,
+                          rewrite_rules=list(self.archive.rules),
+                          discovery_policy=self.allocation.identity, allocation=self.allocation.report(),
                           independent_draw_rate=self.allocation.policy.independent_floor)
+            if self.archive.detailed:
+                counts["evaluation_profile"] = self.archive.profile
             counts["maintenance"] = self.maintenance
             counts["reviews"] = [self.service.report(job) for job, in
                                  self.archive.db.execute("SELECT id FROM review_jobs WHERE state!='complete'")]

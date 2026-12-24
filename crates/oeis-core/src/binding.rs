@@ -490,6 +490,19 @@ fn normalize(structure:&str, rules:Option<Vec<String>>, assignment:Option<Vec<St
     json(&crate::simplify::normalize(structure,rules.as_deref(),assignment.as_deref()).map_err(err)?).map_err(err)
 }
 
+/// Compare the same novelty keys with a single conversion per proposal page.
+#[pyfunction]
+fn normalize_draws(py: Python<'_>, sources: Vec<String>) -> Vec<Option<(String, bool)>> {
+    py.detach(|| {
+        let loop_rules = ["compact".to_owned(), "commute".to_owned()];
+        let simple_rules = [loop_rules[0].clone(), loop_rules[1].clone(), "add-zero".to_owned()];
+        sources.iter().map(|raw| {
+            let rules = if raw.contains("(loop ") { &loop_rules[..] } else { &simple_rules[..] };
+            crate::simplify::normalize(raw, Some(rules), None).ok().map(|value| (value.structure, value.raw_fast_path))
+        }).collect()
+    })
+}
+
 #[pyfunction]
 fn frozen_package(structure:&str, assignment:Vec<String>)->PyResult<String> {
     let (_,ground)=score::grounded(structure,&assignment).map_err(err)?;
@@ -842,6 +855,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(tested_stats, module)?)?;
     module.add_function(wrap_pyfunction!(clear_tested, module)?)?;
     module.add_function(wrap_pyfunction!(normalize, module)?)?;
+    module.add_function(wrap_pyfunction!(normalize_draws, module)?)?;
     module.add_function(wrap_pyfunction!(configure_indexed, module)?)?;
     module.add_function(wrap_pyfunction!(indexed_work, module)?)?;
     module.add_function(wrap_pyfunction!(clear_indexed, module)?)?;

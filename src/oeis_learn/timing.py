@@ -393,3 +393,16 @@ class WorkerResources:
         busy = (used - self.initial) / elapsed if used is not None and self.initial is not None and elapsed else None
         return dict(peak_rss=self.peak, minimum_available_bytes=self.available, cpu_capacity=cores,
                     cpu_headroom=max(0., cores - busy) if busy is not None and cores else None)
+
+
+def record_sample(profile, stage, **measurements):
+    """Fixed-cardinality distributions for an explicitly profiled session."""
+    for name, value in measurements.items():
+        if value is None:
+            continue
+        hist = profile.setdefault(f"{stage}.{name}", dict(count=0, total=0, max=0, bins={}))
+        hist["count"] += 1
+        hist["total"] += value
+        hist["max"] = max(hist["max"], value)
+        bucket = str(value.bit_length())
+        hist["bins"][bucket] = hist["bins"].get(bucket, 0) + 1

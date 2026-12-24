@@ -384,10 +384,15 @@ impl Checks {
         }
         let mut sparse = Vec::new();
         for mut stream in std::mem::take(&mut this.requests).into_values().flatten() {
-            let p = state
+            let mut p = state
                 .pending
                 .remove(stream.entry())
                 .ok_or("unexpected recipient")?;
+            // Pre-observer checkpoints carry the same full source and
+            // authenticated metadata. Rebuild only this derived index.
+            if p.receipt.next_unpublished.is_none() {
+                p.receipt.next_unpublished = stream.source.receipt().next_unpublished.clone();
+            }
             if p.receipt != *stream.source.receipt()
                 || p.matched >= p.receipt.count
                 || p.held_out != p.receipt.held_out(p.matched)

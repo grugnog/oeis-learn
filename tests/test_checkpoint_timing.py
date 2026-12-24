@@ -367,3 +367,35 @@ def test_elapsed_includes_both_durable_writes_once(catalog, tmp_path, monkeypatc
             assert r.progress()["elapsed_seconds"] == 60
             assert r.progress()["new_full_solves_per_hour"] == 60
             assert r.writer.version == 1 and r.learner.optimizer.state
+
+
+def test_periodic_current_save_restores_last_step_after_uncommitted_update(catalog, tmp_path):
+    import json
+    from oeis_learn.state import saved_status
+    from oeis_learn.run import Run
+
+    clock = Clock()
+    root = catalog({"A000001": [(i, i + (i == 9)) for i in range(24)],
+                    "A000002": [(i, i) for i in range(30)]})
+    state = tmp_path / "new"
+    options = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1, clock=clock,
+                   training_batch_size=8)
+    run = Run(root, state, "cpu", seed=3, **options)
+    try:
+        prompt = json.loads(run.reader.prompt("A000001"))
+        run.submit(prompt, "(program (return $index))")
+        run.drain()
+        clock.advance(3601)
+        assert run.maybe_save()
+        assert saved_status(state)["sequences_solved"] == 1
+        sealed = run.archive.publisher.verify()
+        version = run.writer.version
+        run.update_learner(1)
+        assert run.writer.version == version + 1
+    finally:
+        run.close()
+    with Run(root, state, "cpu", **options) as resumed:
+        assert resumed.writer.version == version and resumed.archive.publisher.verify() == sealed
+        resumed.update_learner(1)
+        assert resumed.writer.version == version + 1
+    assert saved_status(state)["save_generation"] == 2

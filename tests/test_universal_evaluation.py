@@ -681,3 +681,146 @@ def test_compare_each_recipient_before_publication(catalog, tmp_path, monkeypatc
         assert replay.db.execute("SELECT count(*) FROM comparison_log").fetchone()[0] == 2
         assert list(replay.publisher.training().examples["A000001"]) == [program if rejected else IDENTITY]
         assert replay.publisher.verify()
+
+
+@pytest.mark.parametrize("detailed", [False, True])
+def test_evaluation_progress_is_per_session_and_replay_safe(catalog, tmp_path, detailed):
+    from oeis_learn.evaluation import FittedReplay
+
+    root = catalog({"A000001": [(i, i) for i in range(35)],
+                    "A000002": [(i, i + (i == 34)) for i in range(35)]})
+    fits = list(replay_fits())
+    with FittedReplay(root, tmp_path / "state", slice_limit=16, detailed=detailed) as replay:
+        replay.enqueue(fits)
+        replay.enqueue(fits)
+        assert replay.stats()["arrivals"] == len(fits)
+        assert replay.stats()["groups"] == 1
+        replay.drain(workers=1)
+        counts = replay.stats()
+        assert counts["programs"] == counts["offered"] == 1
+        assert counts["visible_recipients"] == counts["checked"] == 2
+        assert counts["guest_calls"] == 35 and counts["pairs"] == 70
+        assert counts["stop_source_end"] == counts["stop_mismatch"] == 1
+        assert counts["pending_checks"] == counts["used"] == 0
+        assert bool(replay.profile) == detailed
+        if detailed:
+            assert replay.profile["check.worker_ns"]["max"] > 0
+            for hist in replay.profile.values():
+                assert sum(hist["bins"].values()) == hist["count"]
+            assert sum(v["total"] for k,v in replay.profile.items() if k.endswith(".guest_calls")) == 35
+        replay.save({})
+    with FittedReplay(root, tmp_path / "state", restore=True) as replay:
+        assert replay.stats()["guest_calls"] == 35
+        assert not replay.profile
+
+
+def test_stalled_slice_replaces_owner_and_resumes_the_whole_stream(catalog, tmp_path, monkeypatch):
+    import os
+    import signal
+    import time
+
+    from oeis_learn.evaluation import FittedReplay
+    from oeis_learn import workers
+
+    root = catalog({"A000001": [(i, i) for i in range(241)]})
+    with FittedReplay(root, tmp_path / "work", slice_limit=7) as session:
+        session.enqueue([next(replay_fits())])
+        pool = workers.Workers(str(root), fast_workers=1, solver_workers=1, check_workers=1)
+        try:
+            original = next(s.process.pid for s in pool.slots if s.lane == "check")
+            os.kill(original, signal.SIGSTOP)
+            with monkeypatch.context() as patch:
+                patch.setattr(workers, "TRANSPORT_SECONDS", 0.3)
+                session.dispatch(pool, 1)
+            deadline = time.monotonic() + 45
+            failures = []
+            while session.ledger.pending() or pool.depth():
+                assert time.monotonic() < deadline, session.stats()
+                for _, job, result, error in pool.poll(0.1):
+                    if error:
+                        failures.append(error["cause"])
+                    session.complete(job, result, error)
+                session.dispatch(pool, 1)
+            assert failures == ["transport_timeout"]
+            assert next(s.process.pid for s in pool.slots if s.lane == "check") != original
+            assert session.stats()["guest_calls"] == 241
+            assert session.publisher.training().entry_ids == ["A000001"]
+        finally:
+            pool.close()
+
+
+def test_crash_before_first_save_quarantines_unsaved_work(catalog, tmp_path):
+    from oeis_learn.evaluation import CurrentArchive
+
+    root = catalog({"A000001": [(i, i) for i in range(30)]})
+    state = tmp_path / "training"
+    with CurrentArchive(root, state) as archive:
+        archive.enqueue([next(replay_fits())])
+        archive.drain()
+        assert archive.publisher.training().entry_ids == ["A000001"]
+        with pytest.raises(BlockingIOError):
+            CurrentArchive(root, state)
+    with CurrentArchive(root, state) as recovered:
+        assert not recovered.generation and not recovered.entry_ids
+        assert not recovered.ledger.pending()
+        assert recovered.stats()["arrivals"] == 0
+        assert len(list(state.glob("uncommitted-*/current.sqlite"))) == 1
+
+
+def test_regular_monitor_uses_incremental_aggregates(catalog, tmp_path):
+    from oeis_learn.run import Run
+
+    root = catalog({f"A{i:06}": [(n, n) for n in range(95 + 5*i)] for i in range(1, 4)})
+    state = tmp_path / "metrics"
+    options = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1)
+    with Run(root, state, "cpu", seed=8, **options) as run:
+        run.submit(json.loads(run.reader.prompt("A000001")), IDENTITY)
+        run.drain()
+        run.progress()
+        archive = run.archive
+        expected = qualification.current_progress(archive.db, archive.stats())
+        statements = []
+        archive.db.set_trace_callback(statements.append)
+        now = run.progress()
+        archive.db.set_trace_callback(None)
+        for key in ("qualified_entries_by_band", "sequences_solved", "verified_structures", "verification"):
+            assert now[key] == expected[key]
+        assert now["verification"]["used"] == 3
+        assert now["current_discovery"]["structures"] == 1
+        queries = " ".join(" ".join(s.lower().split()) for s in statements)
+        for query in ("from current_support", "from membership_events group by",
+                      "from learning_use", "count(distinct structure)"):
+            assert query not in queries
+    with Run(root, state, "cpu", **options) as run:
+        resumed = run.progress()
+        for key in ("qualified_entries_by_band", "current_discovery", "sequences_solved", "verified_structures"):
+            assert resumed[key] == now[key]
+        assert resumed["verification"]["used"] == 3
+
+
+def test_replay_current_generation_reruns_frozen_recipient_without_training_cache(catalog, tmp_path, capsys):
+    from oeis_learn.cli import main
+    from oeis_learn.evaluation import CurrentArchive
+    from oeis_learn.state import replay
+
+    root = catalog({"A000001": [(n, n + (n == 1)) for n in range(41)],
+                    "A000002": [(n, n) for n in range(261)],
+                    "A000003": [(n, n + (n == 260)) for n in range(261)]})
+    state = tmp_path / "training"
+    with CurrentArchive(root, state) as archive:
+        archive.enqueue([next(replay_fits())])
+        archive.drain()
+        archive.publish(dict(model_version=0), {}, lambda: 0)
+        archive.publish(dict(model_version=1), {}, lambda: 1)
+    before = {p: p.stat().st_mtime_ns for p in state.rglob("*") if p.is_file()}
+    assert main(["replay", "--state", str(state), "--catalog", str(root), "--entry", "A000002",
+                 "--generation", "1"]) == 0
+    row, = json.loads(capsys.readouterr().out)
+    assert row["outcome"] == "pass" and row["generation"] == 1 and row["ordinals"] == [0, 261]
+    assert row["recorded"]["eligible"] and row["executed"] == 261
+    failed, = replay(root, state, "A000003")
+    assert failed["outcome"] == "pass" and failed["generation"] == 2
+    assert failed["recorded"]["stop_reason"] == "mismatch" and not failed["recorded"]["eligible"]
+    assert {p: p.stat().st_mtime_ns for p in state.rglob("*") if p.is_file()} == before
+    with pytest.raises(ValueError):
+        replay(root, state, "A000002", generation=3)

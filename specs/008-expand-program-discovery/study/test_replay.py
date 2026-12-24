@@ -279,3 +279,43 @@ def test_unaligned_process_and_group_accounting_does_not_qualify_timing(tmp_path
     summary = compare(tmp_path)
     assert not summary["timing_pairs"] and len(summary["unverified_timing"]) == 2
     assert len(list((tmp_path / "study/units").glob("*/*.json"))) == 2
+
+
+def test_real_evaluation_retains_work_through_pressure_and_refuses_bad_arm(tmp_path, local):
+    from pathlib import Path
+    import sys
+    from oeis_learn import attribution, evaluation
+    from oeis_learn.obligations import WorkPressure
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests"))
+    from fixtures.catalog import fixture_catalog
+    catalog = fixture_catalog(tmp_path)({"A000001": [(n, n) for n in range(30)]})
+    proposal = dict(run="fault", cursor=1, entry="A000001", solver="fast", model_version=5,
+                    policy="fixed", origin=attribution.origin("model"), rng_ref="seed",
+                    structure="(program (return $index))", assignment=[])
+
+    def execute(unit, arm):
+        root = tmp_path / f"{unit.name}-{arm}"
+        with evaluation.FittedReplay(catalog, root, slice_limit=10, max_pending=1) as run:
+            run.enqueue([proposal])
+            assert run.step()
+            old = run.claim()
+            with pytest.raises(WorkPressure):
+                run.enqueue([dict(proposal, cursor=2)])
+            run.save({"seed": unit.seed})
+            frames = run.execute(old)
+        with evaluation.FittedReplay(catalog, root, restore=True, slice_limit=10, max_pending=1) as run:
+            with pytest.raises(ValueError):
+                run.receive(old, frames)
+            run.drain()
+            program = run.publisher.training().entry_ids
+            if arm == "b":
+                # Suppress one actual recipient to check candidate exclusion.
+                program.pop()
+            return Result(dict(calls=run.stats()["guest_calls"]), dict(entries=program),
+                          expected=dict(entries=["A000001"]), missing={"memory": "absent"})
+
+    results = compare(tmp_path, execute=execute, estimate_s=0)
+    assert results["unsafe"] == ["b"] and results["eligible"] == ["a"]
+    assert compare(tmp_path, execute=pytest.fail, estimate_s=0)["completed"] == 2
+    with pytest.raises(ValueError):
+        run(tmp_path / "study", dict(RECEIPTS, catalog="different"), SETTINGS, UNITS, pytest.fail)

@@ -196,3 +196,28 @@ def test_regroup_existing_traces_without_restarting(profile_cli, tmp_path):
     (root/"attempts/training/0001/training/activity.json").write_text("changed")
     cmd[-1] = str(tmp_path / "other")
     assert subprocess.run(cmd, capture_output=True).returncode and not (tmp_path/"other").exists()
+
+
+def test_recover_current_projection_matches_commit_and_rejects_mixed_epochs(failed_profile, profile_cli):
+    from fixtures.profile import published
+    import profile_recovery as recovery
+
+    prof = failed_profile
+    summary, folder, inputs = recovery.selected(prof, prof.parent / "recovered")
+    key = "c"*64
+    inputs["source"]["files"] = {f"recovery/{7:016}-{key}.commit": dict(sha256=key)}
+    rows = [published(10, 1), published(15, 2), published(40, 3)]
+    path = folder / "progress.jsonl"
+
+    def recover():
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return recovery.interval(summary, folder, inputs)["training"]
+
+    assert recover()["verification"]["net"] == -2
+    rows[-1]["policy_epoch"] += 1
+    with pytest.raises(ValueError):
+        recover()
+    rows[-1]["policy_epoch"] -= 1
+    inputs["source"]["files"].clear()
+    with pytest.raises(ValueError, match="generation"):
+        recover()

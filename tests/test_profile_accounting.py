@@ -118,3 +118,42 @@ def test_native_work_is_attributed_once(profile_cli):
     assert report["by_role_ns"]["coordinator"] == {
         k: v * 100 for k, v in Counter(symbols.values()).items()}
     assert report["sampled_ns"] == len(symbols) * 100
+
+
+def test_verification_window_signed_changes_gauges_and_unavailable_counters(profile_cli):
+    from fixtures.profile import published
+
+    a, b = published(), published(15, 3)
+    a["possible_extensions"], b["possible_extensions"] = 2, 1
+    a["verification"].update(extension_calls=1, extension_failures=0, extension_reused=0)
+    b["verification"].update(extension_calls=4, extension_failures=1, extension_reused=3)
+    report = profile_cli.report
+    w = report.training([a, b])
+    q = w["verification"]
+    assert q["net"] == -2 and q["changes"]["20-99"] == -4
+    assert q["counters"]["guest_calls"] == 6 and q["counters"]["pairs"] == 16
+    assert q["counters"]["extension_calls"] == 3
+    assert q["counters"]["extension_failures"] == 1 and q["counters"]["extension_reused"] == 3
+    assert q["gauges"]["possible_extensions"] == [2, 1]
+    assert q["counters"]["tier_64000000"] == 2 and q["counters"]["stop_mismatch"] == 2
+    assert q["gauges"]["pending"] == [9, 7] and "pending" not in q["counters"]
+    assert q["details"]["check.worker_ns"]["total"] == 16
+    assert q["details"]["rare.reply_bytes"]["count"] == 2
+    assert "private.raw" not in q["details"]
+    assert "stop_private" not in q["counters"]
+    del b["evaluation_profile"]
+    missing = report.training([a, b])["verification"]
+    assert missing["details"] is None and "sparse" not in missing["counters"]
+
+
+def test_profile_detects_stale_epoch_resets_and_invalid_histograms(profile_cli):
+    from fixtures.profile import published
+
+    a, b = published(), published(15, 3)
+    r = profile_cli.report
+    for invalid in (dict(b, policy_epoch=9), dict(b, catalog_snapshot="b"*64),
+                    dict(b, membership_generation=0), dict(b, verification=dict(b["verification"], fuel=0))):
+        assert len(r.segment([a, invalid])) == 2
+    b["evaluation_profile"]["check.worker_ns"]["count"] += 1
+    with pytest.raises(ValueError, match="histogram"):
+        r.training([a, b])

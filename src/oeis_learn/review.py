@@ -32,31 +32,39 @@ def exists(db, table):
     return db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (table,)).fetchone() is not None
 
 
-def sources(db, operation):
+def sources(db, operation, after=(0, 0, 0)):
     """Put first alternatives for distinct entries ahead of second alternatives."""
+    historical, verdicts, revocations = after
     if operation == "both" and exists(db, "revoked_proposals"):
         # Contrary evidence queues the archived original, including bindings
         # whose selected version has already been withdrawn from membership.
         yield from db.execute("""SELECT 'revoked/'||r.proposal,
             json_extract(p.data,'$.prompt.entry'),'revoked' FROM revoked_proposals r
-            JOIN fitted_proposals p ON p.id=r.proposal ORDER BY 2,1""")
+            JOIN fitted_proposals p ON p.id=r.proposal WHERE r.rowid>? ORDER BY 2,1""", (revocations,))
     if exists(db, "historical_audits"):
         status = "status!='reusable'" if operation == "qualify" else "1"
-        yield from db.execute(f"""WITH inputs AS (
-            SELECT id,entry,status,reason,row_number() OVER(
-                PARTITION BY entry ORDER BY (reason LIKE '%cap%') DESC, representative DESC,id) AS ordinal
-            FROM historical_audits WHERE {status})
-            SELECT id,entry,status FROM inputs
-            ORDER BY ordinal,(reason LIKE '%cap%') DESC,entry,id""")
+        yield from db.execute(f"""WITH eligible AS (
+            SELECT id,entry,status,representative,
+                CASE WHEN reason LIKE '%cap%' AND json_extract(data,'$.coverage.count')>matched THEN 2
+                     WHEN reason LIKE '%cap%' OR reason='extension' THEN 1 ELSE 0 END AS priority
+            FROM historical_audits WHERE rowid>? AND {status}),
+            inputs AS (
+            SELECT *,row_number() OVER(
+                PARTITION BY entry ORDER BY priority DESC,representative DESC,id) AS ordinal FROM eligible)
+            SELECT id,entry,status FROM inputs ORDER BY ordinal,priority DESC,entry,id""", (historical,))
     if operation != "qualify":
         # A present-day binding is already independently checked. Only revisit
         # it when it was selected under another rule inventory.
         yield from db.execute("""SELECT 'current/'||v.id,v.entry,'current'
             FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id=v.evaluation
-            WHERE json_extract(e.rules,'$[1]') != json('[]')
+            WHERE v.rowid>? AND json_extract(e.rules,'$[1]') != json('[]')
                 AND json_extract(e.rules,'$[1]') != json_extract(
                 (SELECT config FROM replay_inputs WHERE id=1),'$.rules')
-            ORDER BY v.entry,v.id""")
+            ORDER BY v.entry,v.id""", (verdicts,))
+
+
+def review_identity(config, epoch, operation):
+    return address(encode([config["snapshot"], epoch, config, operation]))
 
 
 def preview(state, catalog, operation):
@@ -75,7 +83,13 @@ def preview(state, catalog, operation):
     uri = (points.root / saved["work"]).resolve().as_uri() + "?immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         available = unavailable = 0
-        for _, _, status in sources(db, operation):
+        epoch, = db.execute("SELECT epoch FROM discovery_epoch").fetchone()
+        identity = review_identity(saved["inputs"]["configuration"], epoch, operation)
+        history = exists(db, "review_history")
+        for source, _, status in sources(db, operation):
+            if history and db.execute("SELECT 1 FROM review_history WHERE receipt=?",
+                                      (address(encode([identity, source])),)).fetchone():
+                continue
             if status in ("unavailable", "quarantined"):
                 unavailable += 1
             else:
@@ -137,9 +151,11 @@ def command(action, state, *, catalog=None, operation="both", scope="once", iden
         # Offline reviews service only their own maintenance jobs. No training,
         # unrelated pending fits or model updates can run here.
         while True:
-            service.tick(only=identity)
+            started = service.tick(only=identity)
             lease = session.claim("offline", only_review=identity)
             if lease is None:
+                if started:
+                    continue
                 break
             session.receive(lease, session.execute(lease))
         session.refresh()
@@ -149,6 +165,7 @@ def command(action, state, *, catalog=None, operation="both", scope="once", iden
                        reserved_terms_verified=session.reserved)
         from .qualification import current_progress
         summary.update(current_progress(session.db, session.stats()))
+        summary["current_discovery"] = attribution.CurrentDiscovery(session.db).report()
         session.publish(saved["bundle"], summary, lambda: summary.get("elapsed_seconds", 0))
         return service.report(identity)
 
@@ -162,10 +179,27 @@ class Service:
         session._resources.callback(self.inbox.close)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS review_jobs(id TEXT PRIMARY KEY, input TEXT, state TEXT);
+            CREATE TABLE IF NOT EXISTS review_watermarks(
+                id TEXT PRIMARY KEY, historical INTEGER, verdicts INTEGER, revoked INTEGER, next_number INTEGER);
+            CREATE TABLE IF NOT EXISTS review_runnable(id TEXT,work TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS review_totals(
+                id TEXT,key TEXT,n INTEGER NOT NULL,PRIMARY KEY(id,key));
+            CREATE TABLE IF NOT EXISTS review_usage(
+                id TEXT,key TEXT,n INTEGER NOT NULL,PRIMARY KEY(id,key));
             CREATE TABLE IF NOT EXISTS review_items(
                 id TEXT, number INTEGER, source TEXT, entry TEXT, receipt TEXT, state TEXT, work TEXT UNIQUE,
                 reserved INTEGER DEFAULT 0, PRIMARY KEY(id,number));
             CREATE INDEX IF NOT EXISTS review_ready ON review_items(id,state,number);
+            CREATE TRIGGER IF NOT EXISTS enroll_review AFTER INSERT ON review_items BEGIN
+                INSERT INTO review_totals VALUES(NEW.id,NEW.state,1)
+                    ON CONFLICT(id,key) DO UPDATE SET n=n+1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS advance_review AFTER UPDATE OF state ON review_items
+                WHEN NEW.state!=OLD.state BEGIN
+                UPDATE review_totals SET n=n-1 WHERE id=OLD.id AND key=OLD.state;
+                INSERT INTO review_totals VALUES(NEW.id,NEW.state,1)
+                    ON CONFLICT(id,key) DO UPDATE SET n=n+1;
+            END;
             CREATE TABLE IF NOT EXISTS review_history(
                 receipt TEXT PRIMARY KEY, source TEXT, operation TEXT, data BLOB);
         """)
@@ -176,30 +210,51 @@ class Service:
         job = row["id"]
         if row["snapshot"] != self.session.snapshot["snapshot"]:
             raise ValueError("changed maintenance inputs")
-        identity = address(encode([row["snapshot"], self.session.publisher.epoch, self.session.configuration,
-                                   row["operation"]]))
+        identity = review_identity(self.session.configuration, self.session.publisher.epoch, row["operation"])
         prior = self.db.execute("SELECT input FROM review_jobs WHERE id=?", (job,)).fetchone()
         if prior:
             if prior[0] != identity:
                 raise ValueError("review belongs to an older policy epoch")
+            if row["scope"] != "follow" or row["requested"] != "running":
+                return
+        else:
+            self.db.execute("INSERT INTO review_jobs VALUES(?,?,'running')", (job, identity))
+        old = self.db.execute("SELECT historical,verdicts,revoked,next_number FROM review_watermarks WHERE id=?",
+                              (job,)).fetchone() or (0,0,0,0)
+        marks = tuple(self.db.execute(f"SELECT coalesce(max(rowid),0) FROM {name}").fetchone()[0]
+                      if exists(self.db, name) else 0
+                      for name in ("historical_audits", "recipient_verdicts", "revoked_proposals"))
+        if marks == old[:3]:
             return
-        self.db.execute("INSERT INTO review_jobs VALUES(?,?,'running')", (job, identity))
-        for number, (source, entry, state) in enumerate(sources(self.db, row["operation"])):
+        number = old[-1]
+        for source, entry, state in sources(self.db, row["operation"], old[:3]):
             receipt = address(encode([identity, source]))
             if not self.db.execute("SELECT 1 FROM review_history WHERE receipt=?", (receipt,)).fetchone():
                 ready = "unavailable" if state in ("quarantined", "unavailable") else "queued"
                 self.db.execute("INSERT INTO review_items VALUES(?,?,?,?,?,?,NULL,0)",
                                 (job, number, source, entry, receipt, ready))
+                number += 1
+        self.db.execute("INSERT OR REPLACE INTO review_watermarks VALUES(?,?,?,?,?)", (job, *marks, number))
+
+    def account(self, job, counts):
+        self.db.executemany("""INSERT INTO review_usage VALUES(?,?,?)
+            ON CONFLICT(id,key) DO UPDATE SET n=n+excluded.n""",
+            ((job, k, counts.get(k, 0)) for k in ("slices", "guest_calls", "pairs", "fuel", "reused")))
 
     def report(self, job):
         row = self.inbox.execute("SELECT * FROM requests WHERE id=?", (job,)).fetchone()
         info = self.db.execute("SELECT state FROM review_jobs WHERE id=?", (job,)).fetchone()
         if info is None:
             return status(row)
-        counts = dict(self.db.execute("SELECT state,count(*) FROM review_items WHERE id=? GROUP BY state", (job,)))
-        cursor, space = self.db.execute("""SELECT max(CASE WHEN state='done' THEN number END),sum(reserved)
-                                           FROM review_items WHERE id=?""", (job,)).fetchone()
-        report = dict(state=info[0], cursor=cursor, completed=counts.get("done", 0),
+        counts = dict(self.db.execute("SELECT key,n FROM review_totals WHERE id=?", (job,)))
+        cost = dict(self.db.execute("SELECT key,n FROM review_usage WHERE id=?", (job,)))
+        latest = self.db.execute("""SELECT number,receipt FROM review_items WHERE id=? AND state='done'
+                                    ORDER BY number DESC LIMIT 1""", (job,)).fetchone()
+        space, = self.db.execute("SELECT sum(reserved) FROM review_items WHERE id=? AND state='sent'",
+                                 (job,)).fetchone()
+        report = dict(state=info[0], cursor=latest[0] if latest else None, completed=counts.get("done", 0),
+                      last_commit=latest[1] if latest else None, active=counts.get("sent", 0), cost=cost,
+                      stage=row["operation"] if info[0]=="running" else info[0],
                       remaining=counts.get("queued", 0) + counts.get("sent", 0),
                       unavailable=counts.get("unavailable", 0), stale=counts.get("stale", 0),
                       reserved=space or 0, waiting=self.waiting.get(job))
@@ -260,6 +315,8 @@ class Service:
                 SELECT receipt, source, ?, ? FROM review_items WHERE id=? AND number=?""",
                 (self.inbox.execute("SELECT operation FROM requests WHERE id=?", (job,)).fetchone()[0],
                  pack(evidence), job, number))
+        self.db.execute("DELETE FROM review_runnable WHERE work=(SELECT work FROM review_items WHERE id=? AND number=?)",
+                        (job, number))
         self.db.execute("UPDATE review_items SET state=?,reserved=0,work=NULL WHERE id=? AND number=?",
                         (status, job, number))
 
@@ -293,7 +350,9 @@ class Service:
                             self.finish(job, number, {}, "canceled")
                     self.db.execute("UPDATE review_items SET state='canceled' WHERE id=? AND state='queued'", (job,))
                 elif row["requested"] == "running":
-                    while True:
+                    # Staged simplifications and missing inputs do not occupy a worker.
+                    # Bound them too so live reviews yield back to training.
+                    for _ in range(row["workers"]):
                         count, used = self.db.execute("""SELECT count(*),coalesce(sum(reserved),0)
                             FROM review_items WHERE id=? AND state='sent'""", (job,)).fetchone()
                         if count >= row["workers"]:
@@ -314,6 +373,16 @@ class Service:
                         except (ValueError, KeyError, TypeError):
                             self.finish(job, item[0], {}, "unavailable")
                         started += 1
+                self.db.execute("DELETE FROM review_runnable WHERE id=?", (job,))
+                if row["requested"] == "running":
+                    room = row["budget"]
+                    for work, cost in self.db.execute("""SELECT work,reserved FROM review_items
+                            WHERE id=? AND state='sent' ORDER BY number LIMIT ?""", (job, row["workers"])):
+                        if cost > room:
+                            self.waiting[job] = "space"
+                            continue
+                        self.db.execute("INSERT INTO review_runnable VALUES(?,?)", (job,work))
+                        room -= cost
             self.report(job)
         return started
 
@@ -359,6 +428,11 @@ def configure(session, saved, mode, workers, budget):
     identity = "follow-" + session.snapshot["snapshot"]
     if mode == "follow":
         if inbox.execute("SELECT 1 FROM requests WHERE id=?", (identity,)).fetchone():
+            # An explicit new opt-in may resume the automatic service. Do not
+            # resurrect canceled manual requests or redo successful receipts.
+            with publication_transaction(session.db):
+                session.db.execute("UPDATE review_items SET state='queued' WHERE id=? AND state='canceled'",
+                                   (identity,))
             inbox.execute("""UPDATE requests SET workers=?,budget=?,requested=CASE WHEN requested='paused'
                              THEN requested ELSE 'running' END WHERE id=?""", (workers, budget, identity))
         else:

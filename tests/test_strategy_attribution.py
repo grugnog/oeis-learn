@@ -99,3 +99,34 @@ def test_first_event_survives_restart_and_requalification(catalog, tmp_path):
             assert current["first_ids"] == 1
             assert current["repeats"] == visit
     assert saved_status(state)["discovery_events"] == current
+
+
+def test_current_routes_one_first_and_indirect_credit(catalog, tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from fixtures.publication import SHORT, LONG, evaluated
+    from oeis_learn import attribution, publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(sqlite3.connect(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        counters = attribution.CurrentDiscovery(db)
+        group, checks = evaluate(1, origin=SHORT)
+        tags = group.proposals[0]["origin"]
+        tags.update(parents=["expression_mutation", "independent"], retry=True)
+        batch = publication.prepare(group, checks)
+        first = publisher.publish(batch)
+        assert publisher.publish(batch) == first
+        publisher.publish(publication.prepare(*evaluate(2, assignment=["40", "3"])))
+        a = counters.report()
+        assert a["first_current"] == 2
+        assert a["by_route"] == {"original": 1, "cross_target": 1}
+        assert a["by_strategy"] == {"model": 2}
+        assert a["indirect"] == {"expression_mutation": 2, "independent": 2}
+        assert a["retried"] == 2
+        assert a["alternative"] + a["improvement"] == 2
+        assert counters.report() == a
+        publisher.publish(withdraw=[first[LONG]])
+        assert counters.report()["first_current"] == 2
+        assert attribution.CurrentDiscovery(db).report() == counters.report()

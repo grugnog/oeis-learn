@@ -112,6 +112,8 @@ def write_cases(archive, rows, guests):
 
 
 def export_failures(state, since, stream):
+    if (Path(state) / "recovery").is_dir():
+        return _export_current(Path(state), since, stream)
     with ExitStack() as stack:
         db = stack.enter_context(closing(open_reader(state)))
         db.execute("BEGIN")
@@ -193,7 +195,7 @@ def replay_failures(path):
                 if not replayable:
                     diagnostics += 1
                     continue
-                if rewrite["policy"] not in ("frozen-comparison/v1", "frozen-comparison/v2"):
+                if rewrite["policy"] not in ("frozen-comparison/v1", "frozen-comparison/v2", "full-comparison/v1"):
                     raise ValueError(f"unsupported comparison policy at {key}")
                 expected = rewrite["comparison"]
                 index = expected["first_difference"][0]["index"]
@@ -279,16 +281,26 @@ def restore_revocations(session):
     from . import rewrite
 
     db = session.db
+    db.execute("""CREATE TABLE IF NOT EXISTS comparison_links(
+        key TEXT PRIMARY KEY REFERENCES comparison_log(key), proposal TEXT NOT NULL,
+        entry TEXT NOT NULL, digest TEXT NOT NULL)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS comparisons_by_proposal
+        ON comparison_links(proposal,entry)""")
     db.execute("""CREATE TABLE IF NOT EXISTS rewrite_revocations(
         version TEXT, rule TEXT, witness TEXT NOT NULL, PRIMARY KEY (version,rule))""")
     db.execute("""CREATE TABLE IF NOT EXISTS revoked_proposals(
         proposal TEXT PRIMARY KEY REFERENCES fitted_proposals(id), witness TEXT NOT NULL)""")
-    configured = session.configuration["rules"]
-    version = rewrite.rule_version(configured)
-    disabled = {name for name, in db.execute(
-        "SELECT rule FROM rewrite_revocations WHERE version=?", (version,))}
-    session.rules = tuple(rule for rule in configured if rule not in disabled)
-    if disabled:
+    # Removing the last structural rule can select the v4 inventory.
+    # Respect earlier revocations in that inventory before activating it.
+    session.rules = tuple(session.configuration["rules"])
+    while session.rules:
+        version = rewrite.rule_version(session.rules)
+        disabled = {name for name, in db.execute(
+            "SELECT rule FROM rewrite_revocations WHERE version=?", (version,))}
+        enabled = tuple(rule for rule in session.rules if rule not in disabled)
+        if enabled == session.rules:
+            break
+        session.rules = enabled
         session.compare_rewrites = True
 
 
@@ -317,10 +329,20 @@ def revoke_on_difference(session, row):
     Only a replayed counterexample can disable a rule. An inconclusive window
     still requires original fallback for its own binding.
     """
+    from .tested import encode
+
+    # A failed selection may be replaced by the original before any verdict
+    # exists. Link by proposal, independently of the eventual recipient set.
+    db = session.db
+    link = row["proposal"], row["entry"], hashlib.sha256(encode(row)).hexdigest()
+    if not db.execute("INSERT OR IGNORE INTO comparison_links VALUES(?,?,?,?)",
+                      (row["key"], *link)).rowcount:
+        if db.execute("SELECT proposal,entry,digest FROM comparison_links WHERE key=?",
+                      (row["key"],)).fetchone() != link:
+            raise ValueError("conflicting comparison receipt")
     if row["evidence"]["disposition"] != "rejected":
         return 0
     full_replay(row)
-    db = session.db
     version = row["replay"]["version"]
     trace = sorted(set(row["replay"]["trace"]))
     if not trace or not set(trace) <= set(row["rules"]):
@@ -346,3 +368,60 @@ def revoke_on_difference(session, row):
             session.publisher.publish(withdraw=withdrawn)
         restore_revocations(session)
         return len(withdrawn)
+
+
+def _export_current(state, since, stream):
+    """Subtract the saved comparison keys at the requested lower boundary."""
+    from . import _native
+    from .evaluation import unpack
+    from .state import RecoveryPoints
+
+    points = RecoveryPoints(state)
+    current, _ = points.record(require_learner=False)
+    head = current["generation"]
+    if not 0 <= since <= head:
+        raise ValueError(f"--since-generation must be between 0 and {head}")
+
+    def uri(record):
+        return (points.root / record["work"]).resolve().as_uri() + "?mode=ro&immutable=1"
+
+    guests = {}
+    with closing(sqlite3.connect(uri(current), uri=True)) as db:
+        query = "SELECT key,data FROM comparison_log"
+        if since:
+            previous, _ = points.record(since, require_learner=False)
+            db.execute("ATTACH DATABASE ? AS prior", (uri(previous),))
+            query += " WHERE key NOT IN (SELECT key FROM prior.comparison_log)"
+
+        def rows():
+            for key, raw in db.execute(query + " ORDER BY key"):
+                row = unpack(raw)
+                evidence = row["evidence"]
+                disposition = evidence["disposition"]
+                if disposition not in FAILURES:
+                    continue
+                if row["key"] != key:
+                    raise ValueError("changed comparison key")
+                saved = row["replay"]
+                guest = _native.guest_bytes()
+                if hashlib.sha256(guest).hexdigest() != saved["guest_sha256"]:
+                    raise ValueError("missing recorded guest")
+                guests[saved["guest_sha256"]] = guest
+                first = evidence["first_difference"] or evidence["first_inconclusive"]
+                pair = [first["original"], first["replacement"]] if first else None
+                comparison = dict(disposition=disposition, first_difference=pair)
+                if pair:
+                    comparison["stop_reason"] = "difference" if disposition == "rejected" else "dual_exhaustion"
+                rewrite = dict(saved, rules=row["rules"], disposition=disposition,
+                               comparison=comparison, inputs=evidence)
+                case, replayable = case_identity(rewrite)
+                event = dict(case_id=case, entry=row["entry"], audit_id=key, proposal=row["proposal"],
+                             observed_through=head)
+                yield event, rewrite, replayable
+
+        with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            report = write_cases(archive, rows(), guests)
+            report.update(since_generation=since, through_generation=head, publication=current["work"])
+            archive.writestr("manifest.json", encoded(report))
+            archive.writestr("generations.jsonl", encoded(dict(generation=head, work=current["work"])))
+            return report

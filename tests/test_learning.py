@@ -535,3 +535,40 @@ def test_current_offers_draws_withdrawals_and_committed_use(catalog, tmp_path, m
         assert restored.update(publisher.training(), rng, (2,)) == 1
         assert publisher.learning()["step"] == restored.writer.version == 2
         assert publisher.learning()["used"] == [LONG]
+
+
+def test_entry_draw_does_not_multiply_family_mass_by_bindings(catalog, tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from random import Random
+
+    from fixtures.publication import LONG, SHORT, evaluated
+    from oeis_learn import learning, publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(sqlite3.connect(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        first = publication.prepare(*evaluate())
+        publisher.publish(first)
+        publisher.publish(first)
+        # A separate successful template for SHORT reaches only the first
+        # 20 positions of LONG and fails at the following index.
+        extra = publication.prepare(*evaluate(2, assignment=["20", "0"]))
+        assert extra["checks"][SHORT]["eligible"]
+        assert not extra["checks"][LONG]["eligible"]
+        publisher.publish(extra)
+        summary = publisher.learning()
+        assert summary["offered"] == [SHORT, LONG]
+        assert len(summary["by_verdict"]) == 3
+        view = publisher.training()
+        assert len(view.examples[SHORT]) == 2 and len(view.examples[LONG]) == 1
+        rng = Random(913)
+        for _ in range(8):
+            draws = dict(view.sample_examples(rng, 8))
+            assert set(draws) == {SHORT, LONG}
+            assert draws[SHORT][2] < draws[LONG][2]
+            assert draws[LONG][2] == learning.evidence_weight(20)
+        sampled = publisher.learning()["by_verdict"]
+        assert {entry: sum(x["sampled"] for x in sampled.values() if x["entry"] == entry)
+                for entry in (SHORT, LONG)} == {SHORT: 8, LONG: 8}
+        assert not publisher.learning()["used"]

@@ -97,8 +97,11 @@ def test_chain_dispatch_and_restart_keep_only_final_fit(catalog, tmp_path):
         _native.edit_chain(parent, [steps[0], ("insert", 0)], budget=12)
     labels = attribution.origin("expression_mutation", parent=dict(
         reference=attribution.reference("A000001", parent, [])))
+    labels["edit_parent"] = dict(structure=parent, assignment=[])
     labels["edits"] = [dict(kind=kind, seed=seed, structure=structure)
                        for (kind, seed), structure in zip(steps, (intermediate, child))]
+    with pytest.raises(ValueError, match="ancestry"):
+        attribution.validate(dict(labels, edits=[labels["edits"][0], dict(labels["edits"][1], structure=parent)]))
     root = catalog({"A000001": [(i, -i) for i in range(32)]})
     state = tmp_path / "chain"
     with closing(Run(root, state, "cpu", current=True)) as run:

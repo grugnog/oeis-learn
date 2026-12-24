@@ -420,3 +420,76 @@ Review tests cover a submitted request to a live owner, pause, lowered
 byte availability, resumed scheduling, cancellation with a leased reply,
 missing inputs, staged simplification and a second unchanged pass.
 Replaying an already committed review added no guest calls or credit.
+
+### Ownership, changes during review and first-save recovery
+
+Stopping a real check process with SIGSTOP before its first reply
+reproduced a transport timeout which had been propagated as a fatal
+application error. The revised transport retires that process, leaves the
+last published cursor intact and reschedules only the outstanding slice.
+With a seven-position quantum the replacement completed all 241 positions
+in 241 calls, with exactly one timeout and one eligible entry. A separate
+parked check resumed at the exact missing position when a larger allowance
+became available. In the absence of a first durable commit, a restarted
+trainer retains the uncommitted work image separately under the publisher
+lock. It cannot pair uncommitted membership with fresh weights.
+
+The review service rotates entries before alternatives and prioritizes a
+capped audit with a confirmed longer source. A fixed watermark bounds a
+finite pass. The follow service takes new rows from the activated epoch.
+Lowering a budget below the current staging cost preserved the waiting
+identity. A delayed reply after a newer membership change produced one
+stale disposition and no change to the newer roots. The per-review cost
+report accrues actual worker calls, fuel and comparisons in the publication
+transaction. Live staging yields to the trainer between batches. The
+offline runner drains a finite simplify-only pass even without a lease.
+Two successful reviews of the same input left zero stale items in the
+qualify preview. One missing item remained explicitly unavailable.
+
+## Operational integration before selection
+
+Regular monitoring reads the current training view, incrementally counts
+membership events and uses committed optimizer usage counters. The test
+compares a warm report with an independent recount and with the next
+restored report. The short CPU profile exercised four checks, 88 pair
+comparisons, 48 merged positions, 68 verifier calls, two new alternate
+entries and four consumed examples. Both publications restored. The
+portable summary rebuilt from the archive after removing its state.
+Detailed collection added SQLite, handoff and fuel distributions without
+changing the discovery totals. This smoke test establishes instrumentation
+and recovery, with no claim about sustained throughput.
+
+The [chronology audit and controlled transfer fixture](related-evidence.md)
+separate prior exposure from retrieval quality. A live refit of a donor
+for 3n + 4 produced a fresh independently checked binding for 5n + 2.
+An earlier writer, membership root or prompt invalidates dispatch. The
+[rewrite registration and survey](rewrites.md) describe the frozen limits
+and comparison rule. Candidate rewrites remain outside normal selection
+pending review.
+
+### Read-only replay and possible extensions
+
+The current replay command originally opened the predecessor database.
+It now uses the same generation-pinned publication reader as listing,
+validates the visible projection again and verifies the saved program
+without simplifying it or consulting the training cache. A fresh reader
+reproduced all 261 positions of an alternate entry and a second recipient's
+mismatch at ordinal 260. Every saved file retained its modification time.
+An absent generation is rejected.
+
+The authenticated source scan carries a successor index only when the
+domain, main entry, spacing and end support it. A separate worker observation
+can share one prediction across identical inputs and recover a saved
+prediction when the binding and source agree. Unsupported or failed
+predictions cannot change qualification. The projection follows withdrawal
+and conflict events, with an independent offline recount. Four predictions
+survived both predecessor migration and a second current activation. The
+24 archived fits used to initialize the warm controls issued 100,223
+qualification calls across 425 slices and 24 separate extension calls.
+All 24 completed without an invalid assignment.
+
+A second rehearsal invoked the actual profile controller on a disposable
+generation 2 CPU save. The system-only window requested five seconds with
+fixed workers 1/1/1, verified generation 3 on the copy and emitted a 32 KiB
+review marked limited. The system and ordinary suite were busy concurrently.
+Use this rehearsal for compatibility and isolation only.

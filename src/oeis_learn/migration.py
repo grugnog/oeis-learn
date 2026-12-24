@@ -109,6 +109,21 @@ def _current(root, stack):
     source = Source(root, db, receipt, saved["bundle"], summary, {}, publisher=publisher)
     for name in (row["learner"], row["work"], points._records()[0].name):
         _asset(source, Path("recovery") / name)
+    if (root / "requests.sqlite").exists():
+        with closing(archive_reader.immutable_image(_asset(source, "requests.sqlite"))) as inbox:
+            # The command inbox is durable independently of the publisher.
+            # Compare against the *saved* job states, never a live report.
+            jobs = dict(db.execute("SELECT id,state FROM review_jobs")) if _has(db, "review_jobs") else {}
+            waiting = 0
+            for job, mode in inbox.execute("SELECT id,requested FROM requests WHERE requested!='canceled'"):
+                if jobs.get(job) == "complete":
+                    continue
+                if (job == "follow-" + config["snapshot"] and mode == "running"
+                        and summary.get("maintenance", {}).get("mode") == "follow"):
+                    # The saved operator setting subscribes to the activated epoch.
+                    continue
+                waiting += 1
+            receipt["outstanding_requests"] = waiting
     return source
 
 
@@ -176,6 +191,16 @@ def _active_events(source):
     db = source.db
     guest = bytes(_native.guest_bytes())
     guest_id = hashlib.sha256(guest).hexdigest()
+
+    def historical_check(verdict, record):
+        # Optional predictions belong to a separate receipt. The immutable
+        # verdict must retain its original bytes and evidence identity.
+        check = dict(record["check"])
+        prediction = qualification.read_extension(db, verdict)
+        if prediction is not None:
+            check["possible_extension"] = prediction
+        return check
+
     where = ""
     if _has(db, "historical_audits"):
         where = "WHERE NOT EXISTS(SELECT 1 FROM historical_audits h WHERE h.verdict=v.id)"
@@ -185,7 +210,7 @@ def _active_events(source):
             if prior:
                 record = source.publisher.verdict(prior)
                 revoked = not db.execute("SELECT 1 FROM current_support WHERE verdict=?", (prior,)).fetchone()
-                data.update(qualification=record["check"], prompt=record["prompt"], revoked=revoked)
+                data.update(qualification=historical_check(prior, record), prompt=record["prompt"], revoked=revoked)
             yield row[:4], data, guest if data["guest_sha256"] == guest_id else b"", data.get("revoked", False)
     for identity, gen, representative, revoked in db.execute(f"""
             SELECT v.id,coalesce((SELECT min(generation) FROM membership_events WHERE verdict=v.id),0),
@@ -195,7 +220,7 @@ def _active_events(source):
         record = source.publisher.verdict(identity)
         proposal = record["proposals"][0]
         data = dict(binding=record["binding"], prompt=record["prompt"], history=proposal["rewrite"],
-                    origin=proposal["origin"], qualification=record["check"], rule=record["rules"],
+                    origin=proposal["origin"], qualification=historical_check(identity, record), rule=record["rules"],
                     guest_sha256=proposal["rewrite"]["guest_sha256"], attempt=proposal,
                     revoked=bool(revoked))
         yield (identity, gen, record["entry"], representative), data, guest, revoked
@@ -211,6 +236,7 @@ def _reattest(target, source, identity, entry, data, check):
     if group.binding != data["binding"]:
         raise ValueError("attestation would change the selected executable")
     group.recipients = (entry,)
+    qualification.restore_extension(group, entry, check, data["qualification"].get("possible_extension"))
     prepared = publication.prepare(group, {entry: check}, epoch=target.publisher.epoch)
     return target.publisher.publish(prepared)[entry]
 
@@ -240,6 +266,8 @@ def _rebuild(source, target, reader):
         # of this audit alone. Independent verified alternatives still count.
         if not prompt:
             status, reason = "unavailable", "prompt_unavailable"
+        elif reason in {"incompatible_history", "changed_guest", "missing_selection", "changed_execution"}:
+            status = "quarantined"
         verdict = None
         if status == "reusable":
             verdict = _reattest(target, source, identity, entry, data, result["check"])
@@ -250,7 +278,9 @@ def _rebuild(source, target, reader):
         reasons[reason] += 1
         statuses[status] += 1
     return dict(events=statuses.total(), classification=dict(statuses), reasons=dict(reasons),
-                digest=decisions.hexdigest(), missing_originals=reasons["missing_history"])
+                digest=decisions.hexdigest(), missing_originals=reasons["missing_history"],
+                changed_splits=reasons["changed_split"], extensions=reasons["extension"] + reasons["legacy_cap"],
+                quarantined=statuses["quarantined"])
 
 
 def _pending(source, target):
@@ -275,6 +305,13 @@ def _pending(source, target):
             prompt["revision"] = target.snapshot["revision"]
 
     if source.publisher:
+        if source.receipt.get("outstanding_requests"):
+            blockers["drain_or_cancel_requests"] = source.receipt["outstanding_requests"]
+        if _has(source.db, "review_items"):
+            active, = source.db.execute(
+                "SELECT count(*) FROM review_items WHERE state IN ('sent','queued')").fetchone()
+            if active:
+                blockers["drain_or_cancel_review"] = active
         for table in ("work_items", "visible_delivery"):
             count, = source.db.execute(f"SELECT count(*) FROM {table}").fetchone()
             if count:
@@ -348,11 +385,28 @@ def _counts(db):
     return dict(entries=entries, programs=programs, bindings=bindings)
 
 
+def _continuation(bundle):
+    """Bind optimizer state, continuation seeds and the exact pending order."""
+    def encode_tensor(tensor):
+        if isinstance(tensor, torch.Tensor):
+            octets = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+            return [str(tensor.dtype), list(tensor.shape), hashlib.sha256(bytes(octets.tolist())).hexdigest()]
+        if isinstance(tensor, bytes):
+            return {"bytes": hashlib.sha256(tensor).hexdigest()}
+        raise TypeError("unrecognized learner continuation")
+
+    data = [bundle["learner"]["optimizer"], bundle["rng"], bundle["catalog_order_cursor"],
+            bundle["pending_search"], bundle.get("allocation")]
+    raw = json.dumps(data, default=encode_tensor, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 def _reconcile(target, bundle):
     search = bundle["pending_search"]
     model = bundle["learner"]
     return dict(current=_counts(target.db), roots=target.publisher.verify(),
                 model_version=model["version"], compact_weights_sha256=learning.compact_weights_digest(model),
+                continuation=_continuation(bundle),
                 jobs=len(search["jobs"]), ready_fits=len(search.get("ready_fits", ())),
                 discarded=not search.get("pending_training_examples"),
                 pending=target.ledger.pending(), audits=target.db.execute(
@@ -385,13 +439,16 @@ def _prepare(source, target, destination, archive_transfer):
     # series by relabelling its capped tiers or carrying over its first events.
     summary["historical"] = {key: summary.pop(key) for key in (
         "discovery_events", "qualified_entries_by_band", "qualification_policy", "qualification_stop_reasons",
-        "training_seal", "verification", "historical", "rewrite_metrics", "pending_rewrite_metrics")
+        "training_seal", "verification", "historical", "rewrite_metrics", "pending_rewrite_metrics",
+        "current_discovery")
         if key in summary}
     summary["historical"].update(historical)
     bundle.pop("training_snapshot", None)
     bundle.pop("discovery_events", None)
     bundle["loop_pool"] = None
     summary.update(qualification.current_progress(db, target.stats()))
+    summary["current_discovery"] = attribution.CurrentDiscovery(db).report()
+    summary["discovery_events"] = attribution.DiscoveryEvents().summary()
     summary.update(catalog_revision=revision, solved_full=target.full, solved_short=target.short,
                    first_verified_entry=target.entry_ids[0] if target.entry_ids else None,
                    visible_terms_matched=sum(bundle["best_visible"].values()), reserved_terms_verified=target.reserved)
@@ -426,7 +483,9 @@ def _validate_restore(catalog, root):
             # No proposal, worker, gradient or save belongs to the dry run.
             self.result = _reconcile(self.archive, bundle)
 
-    run = Restore(catalog, root, "cpu", current=True)
+    # A saved follow policy takes effect on the operator's next launch.
+    # Probing a staged publication must never enroll maintenance.
+    run = Restore(catalog, root, "cpu", current=True, maintenance="off")
     try:
         return run.result
     finally:
@@ -457,12 +516,16 @@ def _retained(source, stage):
         state.fsync_directory(dest.parent)
 
 
-def _compatible(path, digest):
+def _compatible(path, report):
     marker = path / "migration.json"
     if (path.is_symlink() or marker.is_symlink() or not marker.is_file()
-            or json.loads(marker.read_bytes()).get("digest") != digest):
+            or marker.read_bytes() != encode(report)):
         raise ValueError("incompatible migration destination")
-    return marker
+    for relative, expected in report["rollback"]["assets"].items():
+        retained = path / "history" / f'epoch-{report["source"]["epoch"]}' / relative
+        if (not retained.resolve().is_relative_to(path) or retained.is_symlink()
+                or state.RecoveryPoints.digest(retained) != expected):
+            raise ValueError("damaged retained migration evidence")
 
 
 def _install(source, catalog, staged, destination, report):
@@ -473,13 +536,16 @@ def _install(source, catalog, staged, destination, report):
     try:
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
-            _compatible(destination, report["digest"])
-            record, _ = state.RecoveryPoints(destination).record()
-            if record["generation"] != 1:
-                raise ValueError("migration destination has advanced")
+            _compatible(destination, report)
+            with _read(destination) as saved:
+                if saved.receipt["generation"] != 1:
+                    raise ValueError("migration destination has advanced")
+                if (saved.publisher.verify() != report["expected"]["roots"]
+                        or _continuation(saved.bundle) != report["expected"]["continuation"]):
+                    raise ValueError("changed migration destination")
             return report["expected"]
         if partial.exists() or partial.is_symlink():
-            _compatible(partial, report["digest"])
+            _compatible(partial, report)
         else:
             _retained(source, staged)
             with (staged / "migration.json").open("xb") as out:

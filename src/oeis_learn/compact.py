@@ -381,8 +381,10 @@ CREATE VIEW current_support AS
 CREATE TABLE current_examples(entry TEXT NOT NULL, structure TEXT NOT NULL,
     verdict TEXT NOT NULL UNIQUE REFERENCES recipient_verdicts, PRIMARY KEY(entry,structure));
 CREATE TABLE qualification_changes(key TEXT PRIMARY KEY, n INTEGER NOT NULL CHECK(n>=0));
+CREATE TABLE fitted_shapes(digest BLOB PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE learning_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-    step INTEGER NOT NULL, version INTEGER);
+    step INTEGER NOT NULL, version INTEGER, offered INTEGER NOT NULL DEFAULT 0,
+    sampled INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE learning_use(verdict TEXT PRIMARY KEY REFERENCES recipient_verdicts,
     offered_generation INTEGER NOT NULL, sampled INTEGER NOT NULL DEFAULT 0, sampled_generation INTEGER,
     used INTEGER NOT NULL DEFAULT 0, applied_generation INTEGER, step INTEGER, model_version INTEGER);
@@ -395,7 +397,7 @@ def current_schema(db, snapshot, epoch):
             if statement.strip():
                 db.execute(statement)
         db.execute("INSERT INTO discovery_epoch VALUES(1,?,?,0)", (snapshot, epoch))
-        db.execute("INSERT INTO learning_state VALUES(1,0,NULL)")
+        db.execute("INSERT INTO learning_state(singleton,step) VALUES(1,0)")
     if db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone() != (snapshot, epoch):
         raise ValueError("incompatible publication snapshot or policy epoch")
 
@@ -410,8 +412,9 @@ def refresh_example(db, entry, structure, generation):
         return None
     db.execute("""INSERT INTO current_examples VALUES(?,?,?)
         ON CONFLICT(entry,structure) DO UPDATE SET verdict=excluded.verdict""", (*key, *winner))
-    db.execute("INSERT OR IGNORE INTO learning_use(verdict,offered_generation) VALUES(?,?)",
-               (*winner, generation))
+    if db.execute("INSERT OR IGNORE INTO learning_use(verdict,offered_generation) VALUES(?,?)",
+                  (*winner, generation)).rowcount:
+        db.execute("UPDATE learning_state SET offered=offered+1")
     return winner[0]
 
 

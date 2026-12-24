@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import ExitStack
 import fcntl
 import tempfile
+import time
 from dataclasses import replace
 import hashlib
 import json
@@ -15,6 +16,7 @@ import zlib
 from . import _native, matching, native_workers, qualification, rewrite_failures
 from .compact import publication_transaction
 from .tested import encode, TestedStore
+from .timing import record_sample
 
 
 def pack(value):
@@ -62,7 +64,18 @@ class EvaluationWorker:
         checks = {}
         checkpoint = None
         positions = pairs = reused = 0
+        extensions = {}
         unresolved = state.get("blocked", {})
+        # Only explicit reactivation can lease a parked owner. Reopen one
+        # suspended stream at its authenticated gap, keeping sibling evidence.
+        resumed = False
+        if lease.queue == "rare" and not state.get("checkpoint"):
+            for entry, blocked in list(unresolved.items()):
+                if isinstance(blocked, dict) and blocked.get("cursor"):
+                    state["checkpoint"] = blocked["cursor"]
+                    del unresolved[entry]
+                    resumed = True
+                    break
         published = None
         pending = {}
         # Once matching finishes, late verifier responses cannot change
@@ -84,7 +97,12 @@ class EvaluationWorker:
                 state.pop("pair")
         elif delta is None:
             delta = group.advance(lease.limit)
-            delta.pop("answers")
+            answers = delta.pop("answers")
+            if not review and delta["complete"]:
+                # The diversity signature includes only actual origin positions.
+                by_index = {row["index"]: (row["outcome"], row.get("value")) for row in answers}
+                delta["behaviors"] = sorted({address(encode([(i, by_index[i]) for i, _ in self.index.prompt(entry)]))
+                                              for entry in delta["origins"]})
             if review and not review.get("universal"):
                 delta["survivors"] = [e for e in delta["survivors"] if e == review["entry"]]
             stalled = not delta["complete"] and delta["new_calls"] == 0
@@ -109,6 +127,7 @@ class EvaluationWorker:
                                                    exclusive=delta["complete"] and not review)
                     result = checking.advance(lease.limit)
                     checks = result["checks"]
+                    extensions = qualification.observe_extensions(self.store, group, checks)
                     positions = result["positions"]
                     pairs = result.get("pairs", 0)
                     reused = len(result["reused"])
@@ -129,23 +148,52 @@ class EvaluationWorker:
             state.update(owner=base64.b64encode(group.work.snapshot()).decode(),
                          verified=sorted(set(done) | {e for e in checks if e not in unresolved}),
                          checkpoint=checkpoint, blocked=unresolved)
-        batch = prepare(group, checks, epoch=payload["epoch"]) if checks or published else None
+        if review and review.get("universal"):
+            # The review cursor and all recipients are one publication. Save
+            # earlier settlements in the lease instead of losing the short
+            # sources while a later recipient continues over several slices.
+            settled = state.setdefault("review_settled", {})
+            if set(settled) != set(done) or settled.keys() & checks.keys():
+                raise ValueError("inconsistent staged review evidence")
+            settled.update((entry, check) for entry, check in checks.items() if entry not in unresolved)
+            batch = None
+            if status == "finished":
+                group.recipients = tuple(delta["survivors"])
+                if set(settled) != set(group.recipients):
+                    raise ValueError("missing universal review recipient")
+                batch = prepare(group, settled, epoch=payload["epoch"])
+        else:
+            batch = prepare(group, checks, epoch=payload["epoch"]) if checks or published else None
+        observations = Counter(extensions, resumed=int(resumed))
+        if published is not None:
+            observations.update(visible_recipients=len(published["survivors"]),
+                                exclusions=published["excluded"], unresolved=published["unresolved"])
+        for check in checks.values():
+            observations["stop_" + check["stop_reason"]] += 1
+            for retry in check.get("retries", []):
+                for limit, _ in retry["attempts"]:
+                    observations[f"tier_{limit}"] += retry["end"] - retry["start"]
+        observations["maintenance_slices"] = int(bool(review))
+        observations["programs"] = int(status == "finished")
         payload = pack(dict(publication=batch, comparisons=comparisons, visible=published, status=status, stage=stage,
                             progress=state if status != "finished" else None,
                             counts=dict(guest_calls=stats["calls"], fuel=stats["fuel_used"],
                                         retries=stats["retries"], positions=positions, pairs=pairs,
-                                        reused=reused, checked=len(checks), slices=1)))
+                                        reused=reused, checked=len(checks), slices=1, **observations)))
         return native_workers.frame_advance(lease, payload)
 
 
 class FittedReplay:
     """Own proposal admission, visible delivery and publication at one boundary."""
 
-    def __init__(self, catalog, root, *, restore=False, rules=None, epoch=None, compare_rewrites=False, **limits):
+    def __init__(self, catalog, root, *, restore=False, rules=None, epoch=None, compare_rewrites=False, detailed=False, **limits):
         from .obligations import WorkLedger
         from .publication import Publisher
         from .state import RecoveryPoints
 
+        self.profile = {}
+        self.detailed = detailed
+        index_start = time.monotonic_ns() if detailed else None
         self.root = Path(root)
         self.catalog = Path(catalog)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -158,6 +206,19 @@ class FittedReplay:
         with ExitStack() as stack:
             guard = stack.enter_context((self.root / "publisher.lock").open("a+b"))
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if restore is None:
+                # Training can recover only an acknowledged pair of work and learner.
+                # Decide under the publisher lock, including on the very first start.
+                restore = bool(self.points._records())
+                if not restore:
+                    if (self.root / "archive.sqlite").exists():
+                        raise ValueError("migrate the stopped archive before continuing")
+                    tails = [self.root / ("current.sqlite" + suffix) for suffix in ("", "-wal", "-shm", "-journal")]
+                    if any(p.exists() for p in tails):
+                        quarantine = Path(tempfile.mkdtemp(prefix="uncommitted-", dir=self.root))
+                        for tail in tails:
+                            if tail.exists():
+                                tail.rename(quarantine / tail.name)
             directory = self.root / "prompts"
             if not (directory / "projection.json").exists():
                 matching.project_catalog(catalog, directory)
@@ -175,6 +236,8 @@ class FittedReplay:
             self.worker = EvaluationWorker(*self.worker_args)
             stack.callback(self.worker.close)
             self.index = self.worker.index
+            if detailed:
+                record_sample(self.profile, "catalog", index_ns=time.monotonic_ns() - index_start)
             self.configuration = dict(snapshot=self.snapshot["snapshot"], rules=list(self.rules),
                                       visible=ranges, policy="prefix-fuel/v1",
                                       guest=address(_native.guest_bytes()))
@@ -189,6 +252,7 @@ class FittedReplay:
                 CREATE TABLE IF NOT EXISTS proposals_seen(id TEXT PRIMARY KEY, digest TEXT, failed BLOB);
                 CREATE TABLE IF NOT EXISTS evaluation_counts(key TEXT PRIMARY KEY, n INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS comparison_log(key TEXT PRIMARY KEY,data BLOB);
+                CREATE TABLE IF NOT EXISTS visible_behaviors(id BLOB PRIMARY KEY) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS visible_delivery(seq INTEGER PRIMARY KEY, request BLOB, delta BLOB);
             """)
             db.execute("INSERT OR IGNORE INTO replay_inputs VALUES(1,?)", (encode(self.configuration),))
@@ -218,6 +282,7 @@ class FittedReplay:
 
     def enqueue(self, proposals):
         """Idempotent by the producing run and cursor. A retry cannot change a fit."""
+        start = time.monotonic_ns() if self.detailed else None
         batch = matching.FittedBatch(self.index, self.snapshot, rules=self.rules,
                                     policy=self.configuration["policy"])
         for proposal in proposals:
@@ -233,10 +298,10 @@ class FittedReplay:
                             (p["id"], address(raw), raw if failed else None))
             return True
 
-        count = 0
+        count = failures = admitted = 0
         with publication_transaction(self.db):
             for failure in batch.failed:
-                unseen(failure, True)
+                failures += unseen(failure, True)
             for group in batch.start():
                 new = [p for p in group.proposals if unseen(p)]
                 if new:
@@ -245,7 +310,15 @@ class FittedReplay:
                     self.ledger.submit(key, key.encode(), [(0, self.snapshot["coverage"]["available"])],
                                        results=(request,), execution_key=group.identity)
                     count += 1
+                    admitted += len(new)
+            self.count(arrivals=admitted, failed_fits=failures, groups=count)
+        if self.detailed:
+            record_sample(self.profile, "fresh", enqueue_ns=time.monotonic_ns() - start)
         return count
+
+    def count(self, **values):
+        self.db.executemany("""INSERT INTO evaluation_counts VALUES(?,?)
+            ON CONFLICT(key) DO UPDATE SET n=n+excluded.n""", ((k, n) for k, n in values.items() if n))
 
     def _restore_originals(self, lease):
         batch = matching.FittedBatch(self.index, self.snapshot, rules=(), policy=self.configuration["policy"])
@@ -262,13 +335,17 @@ class FittedReplay:
             restored = dict(group_payload(group, group.proposals), epoch=self.publisher.epoch)
             target = payload.get("review")
             if target:
-                restored["review"] = dict(target, checkpoint=None)
+                # The old selected executable and its survivor set no longer
+                # apply. Bind the replacement work to the post-withdrawal view.
+                restored["review"] = dict(target, checkpoint=None, universal=True,
+                                          generation=self.publisher.generation)
             data = pack(restored)
             key = address(data)
             self.ledger.submit(key, key.encode(), lease.spans, queue="maintenance" if target else "fresh",
                                results=(data,), execution_key=group.identity)
             if target:
                 self.db.execute("UPDATE review_items SET work=? WHERE work=?", (key, lease.work_id))
+                self.db.execute("UPDATE review_runnable SET work=? WHERE work=?", (key, lease.work_id))
 
     def claim(self, owner="local", *, only_review=None):
         return self.ledger.claim(owner, review=hasattr(self, "service"), only_review=only_review)
@@ -276,22 +353,26 @@ class FittedReplay:
     def execute(self, lease):
         return self.worker.advance(lease)
 
-    def receive(self, lease, frames):
+    def receive(self, lease, frames, *, spilled=0):
+        start = time.monotonic_ns() if self.detailed else None
         def commit(payload, checksum):
             reply = unpack(payload)
             self.worker.verifier.validate()
+            sql_start = time.monotonic_ns() if self.detailed else None
             with publication_transaction(self.db):
+                target = unpack(lease.results[0])["review"] if lease.queue == "maintenance" else None
+                if target:
+                    self.service.account(target["job"], reply["counts"])
+                if target and not self.service.valid(target):
+                    self.ledger.finish(lease)
+                    self.service.finish(target["job"], target["number"], {}, "stale")
+                    return checksum
                 for row in reply["comparisons"]:
                     self.db.execute("INSERT INTO comparison_log VALUES(?,?)", (row["key"], pack(row)))
                     rewrite_failures.revoke_on_difference(self, row)
                 batch = reply.get("publication")
                 if reply.get("fallback") or batch and rewrite_failures.affected_selection(self.db, batch["proposals"]):
                     self._restore_originals(lease)
-                    return checksum
-                target = unpack(lease.results[0])["review"] if lease.queue == "maintenance" else None
-                if target and not self.service.valid(target):
-                    self.ledger.finish(lease)
-                    self.service.finish(target["job"], target["number"], {}, "stale")
                     return checksum
                 if reply["status"] == "finished":
                     self.ledger.finish(lease)
@@ -314,10 +395,18 @@ class FittedReplay:
                         self.db.execute("UPDATE review_items SET reserved=? WHERE work=?",
                             (len(lease.results[0]) + len(pack(reply["progress"])), lease.work_id))
                 elif reply["visible"] is not None:
+                    self.db.executemany("INSERT OR IGNORE INTO visible_behaviors VALUES(?)",
+                                        ((bytes.fromhex(d),) for d in reply["visible"].pop("behaviors", ())))
                     self.db.execute("INSERT INTO visible_delivery(request,delta) VALUES(?,?)",
                                     (lease.results[0], pack(reply["visible"])))
-                self.db.executemany("""INSERT INTO evaluation_counts VALUES(?,?)
-                    ON CONFLICT(key) DO UPDATE SET n=n+excluded.n""", reply["counts"].items())
+                self.count(spill_bytes=spilled, **reply["counts"])
+            if self.detailed:
+                record_sample(self.profile, lease.queue, publish_ns=time.monotonic_ns() - start,
+                              sqlite_ns=time.monotonic_ns() - sql_start,
+                              request_bytes=sum(map(len, lease.results)), reply_bytes=len(payload),
+                              continuation_bytes=len(pack(reply["progress"])) if reply["progress"] else 0,
+                              **{k: reply["counts"].get(k, 0) for k in
+                                 ("guest_calls", "pairs", "fuel", "positions", "retries")})
             return checksum
 
         return native_workers.receive_advance(lease, frames, commit)
@@ -356,7 +445,7 @@ class FittedReplay:
             packed = [(len(v), address(v)) for v in lease.results]
             lease = replace(lease, results=())
         return dict(evaluation=self.worker_args, cursor=lease.cursor, lease=lease,
-                    staging=path, packed=packed)
+                    staging=path, packed=packed, sent_ns=time.monotonic_ns() if self.detailed else None)
 
     def complete(self, job, result, error):
         issued = job["lease"]
@@ -365,13 +454,21 @@ class FittedReplay:
             raise ValueError("stale worker reply")
         path = job["staging"]
         try:
+            if error == "worker_failure" or isinstance(error, dict) and error.get("cause") == "transport_timeout":
+                # Transport expiry loses the owner, not the evidence accumulated before dispatch.
+                self.ledger.interrupt(lease)
+                return
             if error:
                 raise RuntimeError(f"{native_workers.advance_context(lease)}: {error}")
-            self.receive(lease, native_workers.read_frames(path) if result is None else result)
+            if job.get("sent_ns") is not None:
+                result, queue_ns, worker_ns = result
+                record_sample(self.profile, lease.queue, queue_ns=queue_ns, worker_ns=worker_ns)
+            spilled = (sum(map(len, lease.results)) if job.get("packed") else 0)
+            if result is None:
+                spilled += path.stat().st_size
+            self.receive(lease, native_workers.read_frames(path) if result is None else result, spilled=spilled)
         except BaseException:
             self.ledger.interrupt(lease)
-            if error == "worker_failure":
-                return
             raise
         finally:
             path.unlink(missing_ok=True)
@@ -396,7 +493,13 @@ class FittedReplay:
             self.ledger.recover()
 
     def stats(self):
-        return Counter(dict(self.db.execute("SELECT key,n FROM evaluation_counts")), **self.ledger.stats())
+        data = Counter(dict(self.db.execute("SELECT key,n FROM evaluation_counts")), **self.ledger.stats())
+        data["offered"], data["sampled"], data["used"] = self.db.execute(
+            "SELECT offered,sampled,used FROM learning_state").fetchone()
+        data["pending_checks"] = data["visible_recipients"] + data["resumed"] - data["checked"]
+        data["exhausted"] = data["stop_fuel_exhausted"]
+        data["source_limited"] = data["stop_source_limited"]
+        return data
 
     def save(self, bundle):
         return self.points.save(self.db, dict(configuration=self.configuration,
@@ -405,6 +508,7 @@ class FittedReplay:
 def worker_slice(worker, job):
     lease = job["lease"]
     path = job["staging"]
+    start = time.monotonic_ns() if job.get("sent_ns") is not None else None
     if job["packed"]:
         with path.with_suffix(".request").open("rb") as f:
             results = []
@@ -416,22 +520,18 @@ def worker_slice(worker, job):
             if f.read(1):
                 raise ValueError("trailing input data")
             lease = replace(lease, results=tuple(results))
-    return native_workers.stage_frames(path, worker.advance(lease))
+    result = native_workers.stage_frames(path, worker.advance(lease))
+    if start is not None:
+        return result, start - job["sent_ns"], time.monotonic_ns() - start
+    return result
 
 
 class CurrentArchive(FittedReplay):
     """One committed work image alongside each learner and its search position."""
 
-    def __init__(self, catalog, root, *, epoch=None):
-        from .state import RecoveryPoints
-
-        records = RecoveryPoints(root)._records()
-        if not records and (Path(root) / "archive.sqlite").exists():
-            raise ValueError("migrate the stopped archive before continuing")
-        super().__init__(catalog, root, restore=bool(records), slice_limit=256, epoch=epoch)
+    def __init__(self, catalog, root, *, epoch=None, detailed=False):
+        super().__init__(catalog, root, restore=None, slice_limit=256, epoch=epoch, detailed=detailed)
         try:
-            if not records and self.db.execute("SELECT 1 FROM proposals_seen LIMIT 1").fetchone():
-                raise ValueError("uncommitted training state without a recovery point")
             self.staging = self.db
             self.db.executescript("""
                 CREATE TABLE IF NOT EXISTS proposal_templates(period TEXT,digest TEXT,generation INTEGER,
@@ -451,6 +551,7 @@ class CurrentArchive(FittedReplay):
             self.view = self.publisher.training()
             changed = self.view.entry_ids
             self.lengths = {}
+            self.bands = dict.fromkeys(qualification.CURRENT_BANDS, 0)
             self.full = self.reserved = 0
             prior = set()
         else:
@@ -465,6 +566,8 @@ class CurrentArchive(FittedReplay):
         self.verified_structures = len(self.view.support)
         for entry in changed:
             matched, held = self.lengths.pop(entry, (0, 0))
+            if matched:
+                self.bands[qualification.current_band(matched)] -= 1
             self.full -= matched >= 100
             self.reserved -= held
         for entry, matched, held in self.db.execute("""
@@ -472,6 +575,7 @@ class CurrentArchive(FittedReplay):
                 FROM current_support c JOIN recipient_verdicts v ON v.id=c.verdict
                 WHERE c.entry IN (SELECT value FROM json_each(?)) GROUP BY c.entry""",(json.dumps(changed),)):
             self.lengths[entry] = matched, held
+            self.bands[qualification.current_band(matched)] += 1
             self.full += matched >= 100
             self.reserved += held
         self.short = len(self.entry_ids) - self.full

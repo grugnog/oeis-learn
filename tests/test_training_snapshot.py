@@ -216,9 +216,11 @@ def test_incremental_training_view_tracks_only_changed_entries(catalog, tmp_path
         assert publisher.changed_entries(current.generation) == [LONG]
         assert publisher.refresh_training(current) is current
         previous = current.training_rows[LONG][0]
+        entry_ids = current.entry_ids
         ids = publisher.publish(publication.prepare(group, checks))
         assert publisher.changed_entries(current.generation) == [SHORT]
         publisher.refresh_training(current)
+        assert current.entry_ids is entry_ids
         assert current.entry_ids == [SHORT, LONG] and current.training_rows[LONG][0] is previous
         assert current.support == publisher.training().support
         new, repeated = evaluate(2)

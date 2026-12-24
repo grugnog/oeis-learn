@@ -252,3 +252,40 @@ def test_profile_requires_verified_terminal_publication(profile_cli):
             for g, n in [(1, 0), (2, 10), (2, 11)]]
     assert not profile_cli.continued(rows[:2])
     assert profile_cli.continued(rows)
+
+
+def test_profile_selects_committed_current_inputs_and_lock(catalog, tmp_path, profile_cli):
+    from contextlib import closing
+    import fcntl
+    import profile_capture as capture
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(x, x) for x in range(40)]})
+    state = tmp_path / "state"
+    with closing(Run(root, state, "cpu", current=True, seed=3, fast_workers=1,
+                     solver_workers=1, check_workers=1)) as run:
+        run.save()
+        assert "evaluation_profile" not in run.progress()
+    before = inventory(state, root)
+    _, files = profile_cli.source_files(state)
+    names = {p.relative_to(state).as_posix() for p in files}
+    assert "prompts/projection.json" in names and "prompts/ranges.json" in names
+    assert any(name.endswith(".commit") for name in names)
+    assert "current.sqlite" not in names and "cache.sqlite" in names
+    with (state / "publisher.lock").open("rb") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        with pytest.raises(ValueError, match="Stop training"):
+            with capture.locked(state, root, tmp_path / "profile"):
+                pytest.fail()
+    with capture.locked(state, root, tmp_path / "profile"):
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        profile_cli.prepare(state, files, clone)
+        identity = profile_cli.checkpoint(state)
+        assert profile_cli.checkpoint(clone) == identity and identity["generation"] == 1
+        assert identity["policy_epoch"] == 1
+        assert inventory(state, root) == before
+        receipt = next((clone / "recovery").glob("*.commit"))
+        receipt.write_text("{}")
+        with pytest.raises(ValueError):
+            profile_cli.checkpoint(clone)

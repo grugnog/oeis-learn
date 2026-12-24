@@ -186,7 +186,9 @@ def test_execution_owner_keeps_a_single_live_binding_across_slices(pages):
     with ThreadPoolExecutor(8) as workers:
         rows = list(workers.map(demand, [owner, joined] * 4))
     assert all([item["value"] for item in row] == ["-188", "16", "20", "-188"] for row in rows)
-    assert json.loads(owner.stats()) == dict(calls=3, hits=29, restored=0, interrupted=0, pinned=3)
+    metrics = json.loads(owner.stats())
+    assert metrics.pop('fuel_used') > 0
+    assert metrics == dict(calls=3, hits=29, restored=0, interrupted=0, pinned=3, retries=0)
     assert owner.identity() == native.binding_identity(source, ["-12"], exe, guest)
     # A restarted worker imports only validated, committed outcomes.
     native.configure_indexed(pages)

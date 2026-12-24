@@ -83,6 +83,15 @@ def validate(tags):
     history = tags["earlier"]
     if history is not None:
         validate_history(history)
+    if "edits" in tags:
+        from . import _native
+
+        parent, edits = tags["edit_parent"], tags["edits"]
+        if not ref or ref != reference(ref["entry"], parent["structure"], parent["assignment"]):
+            raise ValueError("wrong edit parent")
+        steps = [(edit["kind"], edit["seed"]) for edit in edits]
+        if _native.edit_chain(parent["structure"], steps) != [edit["structure"] for edit in edits]:
+            raise ValueError("changed edit ancestry")
 
 
 class Attribution:
@@ -344,3 +353,49 @@ def related_origin(row, target, generation, parent, milestones):
                              version=row["model_version"], generation=generation, rank=row["rank"],
                              scores=row["scores"], channels=row["signals"], selection=row["selection"])
     return tags
+
+
+class CurrentDiscovery:
+    """Read each immutable admission once and attribute only its first receipt."""
+
+    def __init__(self, db):
+        self.db = db
+        self.cursor = 0
+        self.events = Counter()
+        self.membership = Counter()
+        self.breakdown = {k: Counter() for k in ("by_route", "by_strategy", "indirect", "earlier", "by_band")}
+
+    def report(self):
+        from .qualification import current_band
+
+        for rowid, entry, kind, encoded, length in self.db.execute("""
+                SELECT m.rowid, v.entry, m.kind, p.data, json_extract(v.result,'$.matched')
+                FROM membership_events m JOIN recipient_verdicts v ON m.verdict=v.id
+                JOIN fitted_proposals p ON m.proposal=p.id
+                WHERE m.rowid>? ORDER BY m.rowid""", (self.cursor,)):
+            proposal = json.loads(encoded)
+            self.cursor = rowid
+            self.membership[kind] += 1
+            if proposal["solver"] == "reattest" and kind != "withdrawal":
+                self.events["inherited"] += kind == "first_current"
+                continue
+            self.events[kind] += 1
+            if kind != "first_current":
+                continue
+            tags = proposal["origin"]
+            self.breakdown["by_band"][current_band(length)] += 1
+            self.breakdown["by_route"][recipient_route(proposal, entry)] += 1
+            self.breakdown["by_strategy"][tags["operation"]] += 1
+            self.breakdown["indirect"].update(set(tags["parents"]))
+            self.breakdown["earlier"].update(set(tags.get("earlier") or ()))
+            self.events["retried"] += bool(tags.get("retry"))
+            self.events["coordinated"] += bool(tags.get("edits"))
+        counts = {k: self.events[k] for k in (
+            "first_historical", "first_current", "retried", "restoration", "withdrawal",
+            "improvement", "alternative", "repeat", "inherited", "coordinated")}
+        counts.update(self.db.execute("SELECT key,n FROM qualification_changes"))
+        counts.update({k: dict(v) for k, v in self.breakdown.items()})
+        counts["structures"], = self.db.execute("SELECT count(*) FROM fitted_shapes").fetchone()
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='visible_behaviors'").fetchone():
+            counts["behaviors"], = self.db.execute("SELECT count(*) FROM visible_behaviors").fetchone()
+        return counts

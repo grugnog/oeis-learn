@@ -174,3 +174,42 @@ def test_unsupported_score_dtype_uses_reference_before_any_draw(monkeypatch):
     monkeypatch.setattr(writer, "_sample_device", lambda *_: pytest.fail("unsupported fused dtype"))
     writer.sample(torch.zeros(1, 1, 64, dtype=torch.float64), torch.zeros(1, 1, dtype=torch.bool), [4])
     assert writer.last_sample_backend == "reference" and "float32" in writer.last_sample_fallback
+
+
+def test_current_writer_restored_cpu_draws_ignore_requested_device_variant(monkeypatch):
+    import json
+    from random import Random
+    from oeis_learn import _native
+    from oeis_learn.learning import Learner
+
+    terms = [[str(i), str(i)] for i in range(20)]
+    prompt = dict(entry="A000001", revision="fixture", terms=terms)
+
+    class Archive:
+        revision, examples = prompt["revision"], 1
+
+        def sample_examples(self, rng, size):
+            assert size == 1
+            yield prompt["entry"], (terms, json.loads(_native.tokens("(program (return $index))")), 20)
+
+    monkeypatch.setattr("oeis_learn.writer.grammar_factory", lambda _: pytest.fail("device grammar on CPU"))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        base = Learner("cpu")
+        assert base.update(Archive(), Random(8), (1,)) == 1
+        saved = base.capture()
+        torch.manual_seed(31)
+        draw = base.writer.sample(*base.encode([prompt]), [8])
+        final_rng = torch.get_rng_state()
+        assert set(VARIANTS) == {"compiled", "rust-expanded-graph", "triton-fused-graph"}
+        for variant in VARIANTS:
+            restored = Learner("cpu")
+            restored.writer.backend, restored.writer.variant = "device", variant
+            restored.restore(saved, trained=True)
+            torch.manual_seed(31)
+            assert restored.writer.sample(*restored.encode([prompt]), [8]) == draw
+            assert torch.equal(torch.get_rng_state(), final_rng)
+            assert restored.writer.last_sample_backend == "reference"
+            assert "HIP" in restored.writer.last_sample_fallback
+            assert restored.writer.version == saved["version"] > 0
+            assert restored.writer.graphs is None

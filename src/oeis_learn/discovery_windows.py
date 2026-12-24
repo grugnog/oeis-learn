@@ -3,7 +3,8 @@
 CURRENT_BANDS = ("20-99", "100-999", "1000-9999", "10000-99999", "100000+")
 VERIFICATION_COUNTERS = ("pairs", "positions", "checked", "first_historical", "first_current",
                          "restoration", "withdrawal", "improvement", "alternative", "repeat",
-                         "losses", "reclassifications")
+                         "losses", "reclassifications", "extension_calls", "extension_reused",
+                         "extension_failures")
 
 SETTINGS = ("run_id", "catalog_revision", "source_revision", "fast_workers", "solver_workers",
             "check_workers", "proposal_batch_size", "training_batch_size", "solver_fit_seconds",
@@ -71,9 +72,15 @@ def window(start, end):
         active = delta(a["active_seconds"], b["active_seconds"])
         stalls = delta(a["save_stalls"], b["save_stalls"])
         scope = b["scope"]
-        left, right = start["discovery_events"], end["discovery_events"]
-        events = {k: difference(left[k], v) if isinstance(v, dict) else delta(left[k], v)
-                  for k, v in right.items()}
+        if "current_discovery" in start or "current_discovery" in end:
+            pair = allocation_window(start, end)["events"]
+            events = dict(first_ids=pair["first_current"], first_by_route=pair["by_route"],
+                          first_by_source=pair["by_strategy"], first_by_band=pair["by_band"],
+                          alternatives=pair["alternative"], retries=pair["retried"])
+        else:
+            left, right = start["discovery_events"], end["discovery_events"]
+            events = {k: difference(left[k], v) if isinstance(v, dict) else delta(left[k], v)
+                      for k, v in right.items()}
         first = events["first_ids"]
         short = events["first_by_band"].get("20-99", 0)
     else:
@@ -137,6 +144,8 @@ def benchmark_window(before, after):
                 raise ValueError(f"counter reset for {field}")
         seconds = result["active_seconds"]
         result["tokens_per_second"] = result["decoded_tokens"] / seconds if seconds else None
+        if "current_discovery" in before or "current_discovery" in after:
+            result["current"] = allocation_window(before, after)
         return result
     except (KeyError, TypeError) as exc:
         raise ValueError("incomplete benchmark counters") from exc
@@ -149,7 +158,49 @@ def benchmark(state, start, end):
 
     if start >= end:
         raise ValueError("expected a start generation earlier than the end")
-    with closing(open_reader(state)) as db:
-        db.execute("BEGIN")
-        before, after = (publication(db, n)[1] for n in (start, end))
+    from pathlib import Path
+
+    if (Path(state) / "recovery").is_dir():
+        import json
+        from .archive_reader import immutable_image
+        from .state import RecoveryPoints
+
+        points = RecoveryPoints(state)
+        def summary(generation):
+            row, _ = points.record(generation)
+            with closing(immutable_image(points.root / row["work"])) as db:
+                return json.loads(db.execute("SELECT summary FROM training_status").fetchone()[0])
+        before, after = summary(start), summary(end)
+    else:
+        with closing(open_reader(state)) as db:
+            db.execute("BEGIN")
+            before, after = (publication(db, n)[1] for n in (start, end))
     return benchmark_window(before, after)
+
+
+def allocation_window(start, end):
+    """Pair actual active time, including routine stalls, with terminal fit attempts."""
+    if any(start.get(k) != end.get(k) for k in SETTINGS):
+        raise ValueError("different proposal period")
+
+    def change(a, b):
+        if isinstance(b, dict):
+            return {key: change(a.get(key, 0), b.get(key, 0)) for key in sorted(a.keys() | b.keys())}
+        if b < a:
+            raise ValueError("discovery counter reset")
+        return b - a
+
+    before, after = start["discovery_clock"], end["discovery_clock"]
+    if any(before[key] != after[key] for key in ("from_generation", "scope")):
+        raise ValueError("different active clock period")
+    active = change(before["active_seconds"], after["active_seconds"])
+    stalls = change(before["save_stalls"], after["save_stalls"])
+    events = change(start["current_discovery"], end["current_discovery"])
+    counts = change(start["allocation"]["counts"], end["allocation"]["counts"])
+    first = events["first_current"]
+    if any(sum(events[k].values()) != first for k in ("by_route", "by_strategy")):
+        raise ValueError("unreconciled first current entries")
+    attempts = counts.get("fit_attempts", 0)
+    return dict(events=events, counts=counts, active_seconds=active, save_stalls=stalls,
+                per_active_hour=first * 3600 / active if active else None,
+                per_1000_fits=first * 1000 / attempts if attempts else None)

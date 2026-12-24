@@ -437,27 +437,35 @@ def track_bands(db, entries):
             ((key, n) for key, n in (("losses", losses), ("reclassifications", moves)) if n))
 
 
-def current_progress(db, stats):
+def current_progress(db, stats, *, live=None, events=None):
     """Build one reporting projection without returning recipient data to search."""
     from .compact import publication_transaction
     from .evidence import ORIGINAL_POLICY
 
+    # A surrounding write transaction could still roll back its rowids.
+    monitor = None if db.in_transaction else live
     with publication_transaction(db):
         snapshot, epoch, generation = db.execute("SELECT snapshot,epoch,generation FROM discovery_epoch").fetchone()
-        bands = dict.fromkeys(CURRENT_BANDS, 0)
-        lengths = _CURRENT_LENGTHS + " GROUP BY c.entry"
-        for matched, count in db.execute(f"SELECT n,count(*) FROM ({lengths}) GROUP BY n"):
-            band = current_band(matched)
-            if band is None:
-                raise ValueError("below-minimum current membership")
-            bands[band] += count
-        examples = db.execute("SELECT count(*) FROM current_examples").fetchone()[0]
+        if live is not None and live.view.generation == generation:
+            bands = live.bands.copy()
+            examples = live.verified_structures
+        else:
+            bands = dict.fromkeys(CURRENT_BANDS, 0)
+            lengths = _CURRENT_LENGTHS + " GROUP BY c.entry"
+            for matched, count in db.execute(f"SELECT n,count(*) FROM ({lengths}) GROUP BY n"):
+                band = current_band(matched)
+                if band is None:
+                    raise ValueError("below-minimum current membership")
+                bands[band] += count
+            examples = db.execute("SELECT count(*) FROM current_examples").fetchone()[0]
         work = dict.fromkeys(("first_historical", "first_current", "restoration", "withdrawal", "improvement",
                               "alternative", "repeat", "losses", "reclassifications"), 0)
         work.update(stats)
-        work.update(db.execute("SELECT kind,count(*) FROM membership_events GROUP BY kind"))
+        work.update(events if events is not None else
+                    db.execute("SELECT kind,count(*) FROM membership_events GROUP BY kind"))
         work.update(db.execute("SELECT key,n FROM qualification_changes"))
         return dict(qualification_policy=ORIGINAL_POLICY, catalog_snapshot=snapshot, policy_epoch=epoch,
+                    possible_extensions=_extension_total(db, monitor),
                     membership_generation=generation, qualified_entries_by_band=bands, verification=work,
                     sequences_solved=sum(bands.values()), verified_structures=examples)
 
@@ -474,3 +482,189 @@ def authenticated_prefix(reader, entry, prompt, previous, binding_id, old_reader
     if source["revision"] != reader.revision or source["entry"] != entry:
         raise ValueError("inconsistent published source identity")
     return source, count, checkpoint
+
+
+# Observations happen after the verifier delta is cached. Neither an absent
+# observation nor an unsuccessful guest call can change a source verdict.
+def validation_only(check):
+    if "extension_observation" not in check:
+        return check
+    result = check.copy()
+    del result["extension_observation"]
+    return result
+
+
+def _successor(entry, check):
+    source = check.get("coverage") or {}
+    index = source.get("next_unpublished")
+    if (index is None or check["stop_reason"] != "source_end" or not check["source_end"]
+            or not source["verified_end"] or entry != source["entry"]
+            or check["source_id"] != source["source_id"]
+            or check["matched"] != source["count"] or check["executed"] != check["matched"]
+            or check["first_unresolved"] is not None or check["first_failure"] is not None):
+        return None
+    integer_key(index)
+    return index
+
+
+def _observation(evaluation, entry, check, prediction):
+    from .evidence import receipt_key
+
+    if (not isinstance(prediction, dict) or prediction.keys() != {"index", "value"}
+            or prediction["index"] != _successor(entry, check)):
+        raise ValueError("invalid extension index or source")
+    integer_key(prediction["index"])
+    integer_key(prediction["value"])
+    seal = receipt_key("possible-extension/v1", evaluation.encode(), entry.encode(),
+                       encode(validation_only(check)).encode(), encode(prediction).encode())
+    return dict(prediction=prediction, seal=seal)
+
+
+def restore_extension(group, entry, check, prior):
+    """Reuse a prediction only after a complete binding and source reattestation."""
+    from . import _native
+
+    if prior and prior["index"] == _successor(entry, check):
+        check["extension_observation"] = _observation(_native.identity_digest(group.identity), entry, check, prior)
+
+
+def observe_extensions(store, group, checks):
+    """Worker-only post-verification observation, outside the visible execution owner."""
+    from collections import defaultdict
+    from itertools import batched
+    import sqlite3
+    from . import _native
+
+    counts = dict(extension_calls=0, extension_reused=0, extension_failures=0)
+    recipients = defaultdict(list)
+    for entry, check in checks.items():
+        index = _successor(entry, check)
+        if index is not None:
+            recipients[index].append(entry)
+    if not recipients:
+        return counts
+    identity = bytes(group.identity).hex()
+    evaluation = _native.identity_digest(group.identity)
+    executable = encode(group.binding["executable"])
+    guest = _native.guest_bytes()
+
+    def attach(index, prediction):
+        for entry in recipients[index]:
+            check = checks[entry]
+            check["extension_observation"] = _observation(evaluation, entry, check, prediction)
+
+    for chunk in batched(recipients, 128):
+        pending = []
+        for index in chunk:
+            try:
+                value = store.get("successor/v1", [identity, index])
+            except sqlite3.Error:
+                value = None
+            if isinstance(value, str) and DECIMAL.fullmatch(value):
+                attach(index, dict(index=index, value=value))
+                counts["extension_reused"] += len(recipients[index])
+            else:
+                pending.append(index)
+        if not pending:
+            continue
+        counts["extension_calls"] += len(pending)
+        counts["extension_reused"] += sum(len(recipients[i]) - 1 for i in pending)
+        try:
+            answers = json.loads(_native.execute_frozen(executable, guest, pending))
+        except (RuntimeError, ValueError, OSError):
+            counts["extension_failures"] += len(pending)
+            continue
+        if [answer["index"] for answer in answers] != pending:
+            counts["extension_failures"] += len(pending)
+            continue
+        for answer in answers:
+            index, value = answer["index"], answer.get("value")
+            if answer["outcome"] != "value" or not isinstance(value, str) or not DECIMAL.fullmatch(value):
+                counts["extension_failures"] += 1
+                continue
+            attach(index, dict(index=index, value=value))
+            try:
+                store.put("successor/v1", [identity, index], value)
+            except sqlite3.Error:
+                pass  # The optional cache owns no qualification evidence.
+    return counts
+
+
+def extension_projection(evaluation, entry, check, observed):
+    if observed is None:
+        return None
+    if (not isinstance(observed, dict)
+            or observed != _observation(evaluation, entry, check, observed.get("prediction"))):
+        raise ValueError("damaged extension observation")
+    return observed["prediction"]
+
+
+def has_extensions(db):
+    return db.execute("""SELECT 1 FROM sqlite_schema WHERE type='table'
+        AND name='extension_observations'""").fetchone() is not None
+
+
+ACTIVE_VERDICTS = """
+    NOT EXISTS (SELECT 1 FROM membership_events m WHERE m.verdict=v.id AND m.kind='withdrawal')
+    AND NOT EXISTS (SELECT 1 FROM verdict_conflicts c WHERE c.verdict=v.id)"""
+
+
+def _extension_total(db, live):
+    """Track distinct IDs independently of training, including unqualified short ends."""
+    if not has_extensions(db):
+        return 0
+    active = f"""FROM extension_observations x JOIN recipient_verdicts v ON x.verdict=v.id
+        WHERE {ACTIVE_VERDICTS}"""
+    if live is None:
+        return db.execute("SELECT count(DISTINCT v.entry) " + active).fetchone()[0]
+    # The three logs only append. Membership generation alone cannot signal
+    # an observation on an existing proof or a conflict on a short source.
+    end = db.execute("""SELECT
+        coalesce((SELECT max(rowid) FROM extension_observations),0),
+        coalesce((SELECT max(rowid) FROM membership_events),0),
+        coalesce((SELECT max(rowid) FROM verdict_conflicts),0)""").fetchone()
+    previous, entries = getattr(live, "_extension_totals", (None, None))
+    if previous is None or any(a > b for a, b in zip(previous, end)):
+        entries = {entry for entry, in db.execute("SELECT DISTINCT v.entry " + active)}
+    elif previous != end:
+        changes = db.execute(f"""WITH affected AS (
+            SELECT DISTINCT entry FROM recipient_verdicts WHERE id IN (
+                SELECT verdict FROM extension_observations WHERE rowid>?
+                UNION ALL SELECT verdict FROM membership_events WHERE rowid>? AND kind='withdrawal'
+                UNION ALL SELECT verdict FROM verdict_conflicts WHERE rowid>?
+            ))
+            SELECT a.entry, EXISTS(SELECT 1 {active} AND v.entry=a.entry) FROM affected a""", previous)
+        for entry, present in changes:
+            (entries.add if present else entries.discard)(entry)
+    live._extension_totals = end, entries
+    return len(entries)
+
+
+def publish_extension(db, verdict, check):
+    """Publish inside the same transaction, independently of membership and usage."""
+    observed = check.get("extension_observation")
+    if observed is None:
+        return
+    row = db.execute(f"""SELECT v.evaluation,v.entry,v.result FROM recipient_verdicts v
+        WHERE v.id=? AND {ACTIVE_VERDICTS}""", (verdict,)).fetchone()
+    if row is None:
+        return
+    evaluation, entry, raw = row
+    extension_projection(evaluation, entry, json.loads(raw), observed)
+    db.execute("""CREATE TABLE IF NOT EXISTS extension_observations(
+        verdict TEXT PRIMARY KEY REFERENCES recipient_verdicts, observation TEXT NOT NULL)""")
+    data = encode(observed)
+    added = db.execute("INSERT OR IGNORE INTO extension_observations VALUES(?,?)", (verdict, data))
+    if not added.rowcount and db.execute(
+            "SELECT observation FROM extension_observations WHERE verdict=?", (verdict,)).fetchone() != (data,):
+        raise ValueError("conflicting extension observation")
+
+
+def read_extension(db, verdict):
+    if has_extensions(db):
+        row = db.execute(f"""SELECT v.evaluation,v.entry,v.result,x.observation FROM recipient_verdicts v
+            JOIN extension_observations x ON x.verdict=v.id WHERE v.id=? AND {ACTIVE_VERDICTS}""",
+            (verdict,)).fetchone()
+        if row is not None:
+            return extension_projection(row[0], row[1], json.loads(row[2]), json.loads(row[3]))
+    return None

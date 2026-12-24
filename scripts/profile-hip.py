@@ -169,6 +169,10 @@ def write(path, result):
 
 
 def checkpoint(state):
+    if (state / "recovery").is_dir():
+        from profile_capture import committed_files, current_identity
+        record, _ = committed_files(state)
+        return current_identity(state, record)
     from oeis_learn.archive_reader import open_reader, publication
 
     with closing(open_reader(state)) as db:
@@ -449,7 +453,10 @@ def capture(args, options):
 def verify_exit(before, after, live, saved):
     if (not saved or not live or after["generation"] <= before["generation"]
             or after["generation"] < live["save_generation"] or after["generation"] != saved.get("save_generation")
-            or any(before[k] != after[k] for k in ("run_id", "catalog_revision"))
+            or any(before.get(k) != after.get(k) for k in ("run_id", "catalog_revision",
+                                                           "catalog_snapshot", "policy_epoch", "qualification_policy"))
+            or any(k in after and (after[k] != saved.get(k) or after[k] != live.get(k))
+                   for k in ("catalog_snapshot", "policy_epoch", "qualification_policy"))
             or any(after[k] != saved.get(k) for k in ("run_id", "catalog_revision", "checkpoint_digest", "model_version"))):
         raise ValueError("Missing or inconsistent terminal publication")
 
@@ -475,6 +482,17 @@ def source_files(state):
         raise ValueError("Missing managed launch selection")
     else:
         catalog = Path(os.getenv("OEIS_CATALOG", Path.home() / "oeis-corpus-001"))
+    if (state / "recovery").is_dir():
+        from profile_capture import committed_files
+        _, files = committed_files(state)
+        for name in ("cache.sqlite", "requests.sqlite"):
+            for suffix in ("", "-shm", "-wal", "-journal"):
+                path = state / (name + suffix)
+                if path.is_symlink() or path.exists() and not path.is_file():
+                    raise ValueError("Indirect current cache or requests")
+                if path.is_file():
+                    files.append(path)
+        return catalog, files
     files = list(state.glob("generation-*.pt"))
     if not files or not (state / "archive.sqlite").is_file():
         raise ValueError("Expected a stopped archive with a completed checkpoint")
@@ -492,18 +510,32 @@ def source_files(state):
     return catalog, files
 
 
-def learner_options(state, catalog, device, settled=None):
+def learner_options(state, catalog, device, settled=None, *, host_state=None):
     from profile_review import MATCHING_MODES
 
     matching = os.getenv("OEIS_CROSS_TARGET_MODE") or "full"
     if matching not in MATCHING_MODES:
         raise ValueError("OEIS_CROSS_TARGET_MODE must be full, visible-only or disabled")
     options = ["--state", str(state), "--catalog", str(catalog), "--device", device, "--log-progress",
-               "--archive-transfer", "--cross-target-mode", matching,
+               "--cross-target-mode", matching,
                "--proposal-batch-size", os.getenv("OEIS_PROPOSAL_BATCH_SIZE") or "64",
                "--training-batch-size", os.getenv("OEIS_TRAINING_BATCH_SIZE") or "32"]
-    if fit := os.getenv("OEIS_SOLVER_FIT_SECONDS"):
-        options += ["--solver-fit-seconds", fit]
+    # A mounted state may be named /state only inside the container.
+    if not (Path(host_state or state) / "recovery").is_dir():
+        options.append("--archive-transfer")
+    backend = os.getenv("OEIS_WRITER_BACKEND") or "reference"
+    variant = os.getenv("OEIS_WRITER_VARIANT")
+    if backend not in ("device", "reference"):
+        raise ValueError("OEIS_WRITER_BACKEND must be reference or device")
+    if backend == "device":
+        options += ["--writer-backend", backend]
+    if variant:
+        if backend != "device" or variant not in ("compiled", "rust-expanded-graph", "triton-fused-graph"):
+            raise ValueError("OEIS_WRITER_VARIANT requires a supported device writer")
+        options += ["--writer-variant", variant]
+    for name in ("solver-fit-seconds", "review-workers", "review-bytes", "maintenance"):
+        if value := os.getenv("OEIS_" + name.upper().replace("-", "_")):
+            options += ["--" + name, value]
     compare = os.getenv("OEIS_COMPARE_REWRITES") or "0"
     if compare == "1":
         options.append("--compare-rewrites")
@@ -604,7 +636,7 @@ def invocation(args, kind, clone, catalog, revision, image, settled=None):
             mount(spy, "/opt/py-spy")
             cmd += ["-e", "OEIS_PY_SPY=/opt/py-spy"]
     return [*cmd, "--entrypoint", "python3", image, "/tools/profile-hip.py", *inner,
-            "--output", f"/report/{kind}", "--", *learner_options("/state", "/catalog", "hip", settled)], env
+            "--output", f"/report/{kind}", "--", *learner_options("/state", "/catalog", "hip", settled, host_state=clone)], env
 
 
 def prepare(state, files, temp):
@@ -640,6 +672,12 @@ def collect(args):
         image = image_id(revision) if args.device == "hip" else None
         total = sum(f["size"] for f in identity["files"].values())
         reserve = max((f["size"] for k, f in identity["files"].items() if k.endswith(".pt")), default=0)
+        if "publication" in identity:
+            # A new writer database, plus the next sealed work and learner pair.
+            segments = identity["files"]
+            work = "recovery/" + identity["publication"]["checkpoint_digest"]
+            reserve = segments[work]["size"] + sum(
+                row["size"] for key, row in segments.items() if key.startswith("recovery/"))
         kinds = host.schedule(args.mode, args.device)
         runtime = dict(kernel=platform.release(), machine=platform.machine(), cpu_count=os.cpu_count(),
                        affinity=sorted(os.sched_getaffinity(0)), python=platform.python_version(),

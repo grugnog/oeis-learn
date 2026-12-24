@@ -1,5 +1,6 @@
 """Publish one fitted evaluation in the same transaction as its work lease."""
 
+import hashlib
 import json
 import re
 
@@ -113,9 +114,11 @@ class Publisher:
         if self.revision is not None and self.revision != revision:
             raise ValueError("incompatible catalog revision")
         evaluation, binding = batch["evaluation"], batch["binding"]
-        _insert(self.db, "fitted_evaluations", dict(
-            id=evaluation, revision=revision, policy=batch["policy"], rules=encode(rules),
-            binding=encode(binding).decode(), target=_native.tokens(binding["structure"])))
+        if _insert(self.db, "fitted_evaluations", dict(
+                id=evaluation, revision=revision, policy=batch["policy"], rules=encode(rules),
+                binding=encode(binding).decode(), target=_native.tokens(binding["structure"]))):
+            self.db.execute("INSERT OR IGNORE INTO fitted_shapes VALUES(?)",
+                            (hashlib.sha256(binding["structure"].encode()).digest(),))
         proposals = sorted(batch["proposals"], key=lambda p: (p["run"], p["cursor"], p["id"]))
         for p in proposals:
             if _insert(self.db, "fitted_proposals", dict(id=p["id"], evaluation=evaluation,
@@ -130,7 +133,8 @@ class Publisher:
     def _record(self, batch, entry, rules, proposal, generation):
         db = self.db
         evaluation = batch["evaluation"]
-        prompt, result = batch["prompts"][entry], batch["checks"][entry]
+        prompt = batch["prompts"][entry]
+        result = qualification.validation_only(batch["checks"][entry])
         verdict, digest = evidence.verdict_receipt(
             evaluation, rules, entry, prompt, result, policy=batch["policy"],
             revision=batch["proposals"][0]["prompt"]["revision"],
@@ -175,6 +179,7 @@ class Publisher:
                     rules, proposal = self._link(batch, generation - 1)
                     for entry in sorted(batch["checks"]):
                         receipts[entry], change = self._record(batch, entry, rules, proposal, generation)
+                        qualification.publish_extension(self.db, receipts[entry], batch["checks"][entry])
                         changed |= change
                 if changed:
                     self.db.execute("UPDATE discovery_epoch SET generation=?", (generation,))
@@ -205,6 +210,25 @@ class Publisher:
                     policy=policy, rules=rules, split=matching.SPLIT, qualification=evidence.ORIGINAL_POLICY,
                     coverage=result.get("coverage"), ordinals=[0, result["executed"]], digest=digest, check=result,
                     proposals=proposals, conflicts=conflicts)
+
+    def comparisons(self, identity):
+        """Load the paired decisions, including a decision that caused fallback."""
+        from .evaluation import unpack
+
+        if not self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='comparison_links'").fetchone():
+            return []
+        decisions = []
+        for key, proposal, entry, seal, data in self.db.execute("""
+                SELECT i.key,i.proposal,i.entry,i.digest,l.data FROM recipient_verdicts v
+                JOIN fitted_proposals p ON p.evaluation=v.evaluation
+                JOIN comparison_links i ON i.proposal=p.id LEFT JOIN comparison_log l ON l.key=i.key
+                WHERE v.id=? ORDER BY i.proposal,i.entry,i.key""", (identity,)):
+            row = unpack(data) if data else None
+            if (not row or (row["key"], row["proposal"], row["entry"]) != (key, proposal, entry)
+                    or evidence.identity_digest(encode(row)) != seal):
+                raise ValueError("damaged comparison receipt")
+            decisions.append(row)
+        return decisions
 
     def events(self):
         for generation, entry, verdict, kind, proposal in self.db.execute("""

@@ -327,3 +327,34 @@ def test_settled_evidence_roundtrip(profile_cli, tmp_path):
         review.validate(m, t)
     rows[1]["profile_draws"]["report"] += 1
     assert "draws" not in profile_cli.report.training(rows)
+
+
+def test_rebuild_verification_review_preserves_units_and_redacts_private_data(tmp_path, profile_cli):
+    from fixtures.profile import published
+    import profile_review as review
+
+    m, tables = synthetic(review, 0)
+    w = profile_cli.report.training([published(), published(15, 3)])
+    tables["windows"] = [review.window_record("system", w)]
+    tables["opportunities"] = review.findings(tables["windows"])
+    review.pack(tmp_path, m, tables)
+    path = tmp_path / "review.zip"
+    with ZipFile(path) as archive:
+        for name in archive.namelist():
+            raw = archive.read(name)
+            for secret in (b"PRIVATE-canary", b"private.raw", b"secret_terms", b"9191919191"):
+                assert secret not in raw
+    summary = review.rebuild(path, tmp_path / "portable")
+    report = summary["windows"]["system"]["verification"]
+    assert report["net"] == -2 and report["rates"]["calls_per_check"] == 1.5
+    assert summary["windows"]["system"]["first_ids"] == 2
+    assert report["rates"]["first_current_per_1000_fits"] == 250
+    assert report["rates"]["pairs_per_active_second"] == 16 / 5
+    assert report["rates"]["sparse_per_check"] is None
+    assert report["details"]["rare.reply_bytes"]["total"] == 8
+    text = (tmp_path / "portable" / "review.md").read_text()
+    assert "Original-source verification" in text and "scheduler ticks" in text
+    m, tables = review.read(path)
+    tables["windows"][0]["verification"]["changes"]["20-99"] += 1
+    with pytest.raises(ValueError):
+        review.validate(m, tables)

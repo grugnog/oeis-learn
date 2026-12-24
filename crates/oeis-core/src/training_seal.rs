@@ -142,7 +142,20 @@ fn current_seal(db: &Bound<'_, PyAny>, scope: &str) -> PyResult<String> {
     };
     let mut hash = Sha256::new();
     hash.update(format!("current-{domain}/v1\0"));
-    for query in std::iter::once("SELECT * FROM discovery_epoch").chain(queries.iter().copied()) {
+    // The optional observer owns no learning or membership state. Retain
+    // compatibility with sealed work images that predate observations.
+    let observations = scope == "evidence"
+        && !db
+            .call_method1(
+                "execute",
+                ("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='extension_observations'",),
+            )?
+            .call_method0("fetchone")?
+            .is_none();
+    for query in std::iter::once("SELECT * FROM discovery_epoch")
+        .chain(queries.iter().copied())
+        .chain(observations.then_some("SELECT * FROM extension_observations ORDER BY verdict"))
+    {
         let rows = db.call_method1("execute", (query,))?;
         let mut segment = Sha256::new();
         for (i, row) in rows.try_iter()?.enumerate() {

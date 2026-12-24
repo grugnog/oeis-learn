@@ -180,6 +180,8 @@ def test_early_checks_overlap_model_work_without_splitting_a_burst(mixed):
         app = Run.__new__(Run)
         app.workers, app.timing = pool, timer
         app.worker_scaler = None
+        app.current = False
+        app.ready_fits = []
         app.training_metrics = Counter()
         app.decoded_pages = []
         app.decode_pages = lambda: None

@@ -98,7 +98,21 @@ def interval(summary, folder, inputs):
         identity = (row["run_id"], row["catalog_revision"], row["worker_occupancy"]["session_start_ns"])
         if session is None:
             session = identity
-            if f"generation-{row['save_generation']:08d}.pt" not in inputs["source"]["files"]:
+            generation = row["save_generation"]
+            inventory = inputs["source"]["files"]
+            if "verification" in row:
+                candidates = [name for name, item in inventory.items()
+                              if name.startswith(f"recovery/{generation:016}-")
+                              and name.endswith(".commit") and len(item.get("sha256", "")) == 64
+                              and name == f"recovery/{generation:016}-{item['sha256']}.commit"]
+                if len(candidates) != 1:
+                    raise ValueError("Opening generation absent from the capture inventory")
+                publication = inputs["source"].get("publication")
+                if publication and (generation != publication.get("generation") or any(
+                        row.get(k) != publication.get(k) for k in (
+                            "run_id", "catalog_revision", "catalog_snapshot", "policy_epoch", "qualification_policy"))):
+                    raise ValueError("Opening generation has incompatible publication receipts")
+            elif f"generation-{generation:08d}.pt" not in inventory:
                 raise ValueError("Opening generation absent from the capture inventory")
         if terminal or session != identity or row["source_revision"] != summary["revision"]:
             raise ValueError("Mixed learner sessions or revisions")

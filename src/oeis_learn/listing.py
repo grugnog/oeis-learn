@@ -429,7 +429,8 @@ def _original_programs(db, generation, args, entries):
 
     if args.rank or args.min_savings is not None or args.min_ratio is not None:
         raise ValueError("bit ranking needs authenticated full-source values for this generation")
-    if args.category == "possible-extension":
+    extensions = qualification.has_extensions(db)
+    if args.category == "possible-extension" and not extensions:
         return
     reader = _native.CatalogReader(args.catalog) if args.catalog else None
     if (args.include_keyword or args.exclude_keyword) and not reader:
@@ -447,17 +448,23 @@ def _original_programs(db, generation, args, entries):
             raise ValueError("catalog revision mismatch")
         return keywords_pass(catalog_build.pinned_keywords(reader, entry)[1], include, exclude)
 
-    query = """SELECT v.entry,v.id,v.result,e.binding,e.revision,e.rules
-        FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id=v.evaluation
+    observation, link = "NULL", ""
+    if extensions:
+        observation = "x.observation"
+        how = "JOIN" if args.category == "possible-extension" else "LEFT JOIN"
+        link = f"{how} extension_observations x ON x.verdict=v.id"
+    query = f"""SELECT v.entry,v.id,v.result,e.binding,e.revision,e.rules,e.id,{observation}
+        FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id=v.evaluation {link}
         WHERE json_extract(v.result,'$.stop_reason') IN ('source_end','source_limited')
-        AND NOT EXISTS (SELECT 1 FROM membership_events m WHERE m.verdict=v.id AND m.kind='withdrawal')
-        AND NOT EXISTS (SELECT 1 FROM verdict_conflicts c WHERE c.verdict=v.id)"""
+        AND {qualification.ACTIVE_VERDICTS}"""
     values = []
     if entries is not None:
         query += " AND v.entry IN (SELECT value FROM json_each(?))"
         values.append(json.dumps(entries))
-    for entry, verdict, raw, encoded, revision, rules in db.execute(query + " ORDER BY v.entry,v.evaluation", values):
+    for row in db.execute(query + " ORDER BY v.entry,v.evaluation", values):
+        entry, verdict, raw, encoded, revision, rules, evaluation, observed = row
         check = json.loads(raw)
+        prediction = qualification.extension_projection(evaluation, entry, check, json.loads(observed) if observed else None)
         tier = qualification.current_band(check["matched"]) if check["eligible"] else None
         if ((args.category == "qualified" and tier is None) or (args.tier and tier not in args.tier)
                 or not allowed(entry, revision)):
@@ -466,38 +473,31 @@ def _original_programs(db, generation, args, entries):
         assignment = binding["assignment"]
         yield dict(generation=generation, entry=entry, tier=tier, matched=check["matched"],
                    held_out=check["held_out"], qualification_policy=ORIGINAL_POLICY, full_match=True,
-                   stop_reason=check["stop_reason"], possible_extension=None, audit_id=verdict,
+                   stop_reason=check["stop_reason"], possible_extension=prediction, audit_id=verdict,
                    source_id=check["source_id"], assignment=assignment, rule=json.loads(rules)[0],
                    program=_native.validate_assignment(binding["structure"], assignment))
 
 
 def _original_sequences(rows):
     for entry, group in groupby(rows, itemgetter("entry")):
-        best, count = None, 0
+        best, count, extension = None, 0, False
         for row in group:
             count += 1
+            extension |= row["possible_extension"] is not None
             if best is None or (bool(row["tier"]), row["matched"]) > (bool(best["tier"]), best["matched"]):
                 best = row
         yield dict(generation=best["generation"], entry=entry, tier=best["tier"], matched=best["matched"],
                    qualification_policy=best["qualification_policy"], program_count=count,
-                   full_match=True, possible_extension=False)
+                   full_match=True, possible_extension=extension)
 
 
 def _original_listing(args, entries):
-    from .publication import Publisher
     from .state import RecoveryPoints
 
     if set(args.tier) - set(qualification.CURRENT_BANDS):
         raise ValueError("tier does not belong to original-source evidence")
-    points = RecoveryPoints(args.state)
-    record, _ = points.record(args.generation)
-    uri = (points.root / record["work"]).resolve().as_uri() + "?immutable=1"
-    with closing(sqlite3.connect(uri, uri=True)) as db:
-        snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
-        if (record["inputs"]["configuration"]["snapshot"] != snapshot
-                or Publisher(db, snapshot, epoch).verify() != record["inputs"]["roots"]):
-            raise ValueError("wrong publication roots")
-        rows = _original_programs(db, record["generation"], args, entries)
+    with RecoveryPoints(args.state).publication(args.generation) as (record, owner):
+        rows = _original_programs(owner.db, record["generation"], args, entries)
         if args.kind == "sequences":
             rows = _original_sequences(rows)
         print_rows(args.kind, rows, args.format, args.limit)

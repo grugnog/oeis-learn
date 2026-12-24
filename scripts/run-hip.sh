@@ -35,6 +35,22 @@ case ${OEIS_AUTO_WORKERS:-$automatic} in
 esac
 
 run_options=()
+case ${OEIS_WRITER_BACKEND:-reference} in
+    reference)
+        if [[ -n ${OEIS_WRITER_VARIANT:-} ]]; then
+            echo "OEIS_WRITER_VARIANT requires OEIS_WRITER_BACKEND=device" >&2
+            exit 2
+        fi ;;
+    device)
+        run_options+=(--writer-backend device)
+        case ${OEIS_WRITER_VARIANT:-} in
+            "") ;;
+            compiled|rust-expanded-graph|triton-fused-graph)
+                run_options+=(--writer-variant "$OEIS_WRITER_VARIANT") ;;
+            *) echo "Unsupported OEIS_WRITER_VARIANT" >&2; exit 2 ;;
+        esac ;;
+    *) echo "OEIS_WRITER_BACKEND must be reference or device" >&2; exit 2 ;;
+esac
 case ${OEIS_COMPARE_REWRITES:-0} in
     0) ;;
     1) run_options+=(--compare-rewrites) ;;

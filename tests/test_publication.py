@@ -137,3 +137,50 @@ def test_extended_receipts_bind_source_end_split_and_ordered_ranges(catalog, tmp
         ids = publisher.publish(publication.prepare(group, checks))
         assert publisher.verdict(ids[LONG])["check"]["coverage"] == source
         assert publisher.verify() == publisher.roots()
+
+
+def test_optional_observation_cannot_change_training_or_rebind_a_verdict(catalog, tmp_path):
+    from types import SimpleNamespace
+    from oeis_learn import publication, qualification
+    from oeis_learn.tested import TestedStore
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    group, checks = evaluate(escalating=True)
+    picked = {entry: checks[entry] for entry in (LONG, SHORT)}
+    with closing(sqlite3.connect(":memory:")) as db, closing(TestedStore(tmp_path / "cache")) as store:
+        publisher = publication.Publisher(db, snapshot)
+        ids = publisher.publish(publication.prepare(group, picked))
+        before = publisher.verify()
+        assert qualification.read_extension(db, ids[LONG]) is None
+        calls = json.loads(group.work.stats())
+        assert qualification.observe_extensions(store, group, picked)["extension_calls"] == 2
+        assert json.loads(group.work.stats()) == calls
+        forged = dict(picked[SHORT], extension_observation=picked[LONG]["extension_observation"])
+        with pytest.raises(ValueError, match="extension"):
+            publisher.publish(publication.prepare(group, {SHORT: forged}))
+        assert publisher.verify() == before
+        assert publisher.publish(publication.prepare(group, picked)) == ids
+        after = publisher.verify()
+        assert before["evidence"] != after["evidence"]
+        assert {**before, "evidence": after["evidence"]} == after
+        assert qualification.read_extension(db, ids[LONG]) == dict(index="40", value="40")
+        assert "extension_observation" not in publisher.verdict(ids[LONG])["check"]
+        saved = qualification.validation_only(picked[SHORT])
+        qualification.restore_extension(group, SHORT, saved, dict(index="21", value="21"))
+        assert "extension_observation" not in saved
+        qualification.restore_extension(group, SHORT, saved, dict(index="20", value="20"))
+        assert saved["extension_observation"] == picked[SHORT]["extension_observation"]
+        live = SimpleNamespace()
+        assert qualification._extension_total(db, live) == qualification._extension_total(db, None) == 2
+        sql = []
+        db.set_trace_callback(sql.append)
+        assert qualification._extension_total(db, live) == 2
+        db.set_trace_callback(None)
+        assert not any("recipient_verdicts" in query for query in sql)
+        publisher.publish(withdraw=[ids[SHORT]])
+        assert qualification._extension_total(db, live) == qualification._extension_total(db, None) == 1
+        prior = publisher.roots()["evidence"]
+        db.execute("UPDATE extension_observations SET observation='{}' WHERE verdict=?", (ids[LONG],))
+        assert publisher.roots()["evidence"] != prior
+        with pytest.raises(ValueError, match="extension"):
+            qualification.read_extension(db, ids[LONG])

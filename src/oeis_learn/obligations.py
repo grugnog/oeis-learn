@@ -259,7 +259,14 @@ class WorkLedger:
                 if old.attempt or old.manifest.work_id != work_id or self.db.execute(
                         "SELECT 1 FROM work_items WHERE demand=? AND id!=?", (work_id, work_id)).fetchone():
                     raise WorkPressure("drain prior slices before extending their scope")
-                self._store(old, replace(old, manifest=old.manifest.combine(request)), values)
+                # The root can be pristine even when a split child has already
+                # finished. Only an unsplit scope may accept a larger request.
+                manifest = old.manifest
+                complete = _native.Obligation(work_id, versions, manifest.queue, manifest.cursor,
+                                              manifest.spans, manifest.refs)
+                if complete.to_bytes() != manifest.to_bytes():
+                    raise WorkPressure("drain the remaining split before extending its scope")
+                self._store(old, replace(old, manifest=manifest.combine(request)), values)
             else:
                 if self._draining(self.pending(), self._clock()[2]):
                     raise WorkPressure("drain outstanding work before intake")
@@ -297,8 +304,7 @@ class WorkLedger:
                                       WHERE other.execution=w.execution AND other.state='leased')"""
             args = ()
             if review:
-                active = """SELECT i.work FROM review_items i JOIN review_jobs j ON j.id=i.id
-                            WHERE j.state='running' AND i.state='sent'"""
+                active = "SELECT i.work FROM review_runnable i WHERE 1"
                 if only_review:
                     query += " AND w.id IN (" + active + " AND i.id=?)"
                     args = (only_review,)

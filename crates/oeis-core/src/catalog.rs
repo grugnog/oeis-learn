@@ -794,6 +794,7 @@ impl Catalog {
             ReadMode::Original | ReadMode::Complete => true,
         };
         let mut admissible = 0usize;
+        let mut successor = None;
         let mut selected = if !has_bfile {
             if mode == ReadMode::Complete && (!reasons.iter().any(|r| r == "no_bfile_main_terms_only")
                 || !p["raw_path"].is_null()) {
@@ -824,6 +825,8 @@ impl Catalog {
             let mut previous = None;
             let mut original_count = 0u64;
             let mut confirmed_projection = 0;
+            let mut first = None;
+            let mut confirmed_main = 0;
             read_original(&path, expected, |line| {
                 let pair = published::parse_pair(line)?;
                 if let Some(recorder) = chunks.as_deref_mut() {
@@ -833,11 +836,16 @@ impl Catalog {
                 if previous.as_ref().is_some_and(|last| last >= &i) {
                     return Err("invalid original b-file".into());
                 }
+                if first.is_none() && mode == ReadMode::Complete {
+                    first = Some(i.clone());
+                }
                 previous = Some(i.clone());
                 original_count += 1;
                 confirmed_projection += usize::from(projected.contains_key(&i));
+                let main_term = original_main.get(&i);
+                confirmed_main += usize::from(main_term.is_some());
                 if projected.get(&i).is_some_and(|x| *x != v)
-                    || original_main.get(&i).is_some_and(|x| *x != v)
+                    || main_term.is_some_and(|x| *x != v)
                 {
                     return Err("catalog source conflict".into());
                 }
@@ -852,6 +860,15 @@ impl Catalog {
             }
             if original_count < count || (!prefix_count && original_count != count) {
                 return Err("original b-file term count mismatch".into());
+            }
+            // The stream only retains the visible prefix. Derive the next
+            // index from the authenticated full span, including pre-offset
+            // pairs. A sparse list needs an explicit integer-domain promise.
+            if let Some((first, last)) = first.zip(previous) {
+                if confirmed_main == original_main.len() && (meta["domain"] == "infinite"
+                    || &last - first == IBig::from(original_count - 1)) {
+                    successor = Some((last + IBig::ONE).to_string());
+                }
             }
             selected
         } else {
@@ -905,12 +922,16 @@ impl Catalog {
         // A possible continuation needs a real source end below the reporting cap.
         // Ordinary consecutive listings provide a candidate successor. For sparse
         // listings use only the catalog's explicit integer-domain convention.
-        let next_unpublished = selected.first_key_value().zip(selected.last_key_value())
+        let next_unpublished = if mode == ReadMode::Complete {
+            if finite { None } else { successor }
+        } else {
+            selected.first_key_value().zip(selected.last_key_value())
             .filter(|((first, _), (last, _))| !projection_only && mode != ReadMode::Prompt &&
                 admissible < QUALIFICATION_CAP && !finite &&
                 (!has_bfile || (original_main.len() <= selected.len() && original_main.keys().all(|i| selected.contains_key(i)))) &&
                 (meta["domain"] == "infinite" || *last - *first == IBig::from(selected.len() - 1)))
-            .map(|(_, (last, _))| (last + IBig::ONE).to_string());
+            .map(|(_, (last, _))| (last + IBig::ONE).to_string())
+        };
         let terms = selected.into_iter().take(limit)
             .map(|(i, v)| (i.to_string(), v.to_string())).collect();
         let source_limited = !has_bfile;

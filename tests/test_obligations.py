@@ -319,3 +319,16 @@ def test_real_sqlite_full_preserves_lease_and_rollback(db):
     assert replacement.results == (RESULT,) and replacement.cursor == 1
     ledger.finish(replacement)
     assert ledger.stats()["bytes"] == 0
+
+
+def test_late_extension_cannot_replay_a_finished_child(db):
+    ledger = WorkLedger(db)
+    ledger.submit("root", VERSIONS, [(0, 16)])
+    ledger.split("root", "child", 8)
+    child = ledger.claim("worker")
+    assert child.work_id == "child"
+    ledger.finish(child)
+    assert not ledger.submit("root", VERSIONS, [(0, 16)])
+    with pytest.raises(WorkPressure, match="drain"):
+        ledger.submit("root", VERSIONS, [(0, 32)])
+    assert ledger.get("root").spans == ((0, 8),)

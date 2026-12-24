@@ -34,6 +34,9 @@ pub struct SourceReceipt {
     pub prompt_start: usize,
     pub visible_count: usize,
     pub chain: String,
+    /// Private to verification. The index alone never establishes a prediction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_unpublished: Option<String>,
 }
 
 impl SourceReceipt {
@@ -327,6 +330,7 @@ impl Catalog {
                 prompt_start: recorder.before,
                 visible_count: file.visible_count,
                 chain: recorder.previous,
+                next_unpublished: file.next_unpublished,
             },
             chunks: recorder.chunks.into(),
             original,
@@ -349,6 +353,11 @@ impl Catalog {
                     })
                     .sum::<usize>()
                 + source.receipt.revision.capacity()
+                + source
+                    .receipt
+                    .next_unpublished
+                    .as_ref()
+                    .map_or(0, String::capacity)
                 + 512;
             Directory {
                 key,

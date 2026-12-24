@@ -44,6 +44,7 @@ def test_disabled_review_offline_finite_and_repeat(catalog, tmp_path):
         assert session.entry_ids == ["A000001", "A000002"]
         roots = session.publisher.verify()
         calls = session.stats()["guest_calls"]
+    assert review.preview(state, root, "qualify")["stale"] == 0
     again = review.command("start", state, catalog=root, operation="qualify", scope="once")
     assert again["state"] == "complete" and again["completed"] == 0
     with CurrentArchive(root, state) as session:
@@ -137,3 +138,102 @@ def test_migrated_fit_drains_and_training_advances(stopped_publication, tmp_path
     with Run(old.catalog, new, "cpu", current=True, fast_workers=1, solver_workers=1, check_workers=1) as resumed:
         assert resumed.writer.version > version
         assert resumed.archive.publisher.verify()
+
+
+def test_follow_watermark_and_reduced_limit_preserve_ready_cursor(catalog, tmp_path):
+    root = catalog({f"A{i:06}": [(n,n) for n in range(70)] for i in (1, 2)})
+    state = tmp_path / "state"
+    with CurrentArchive(root, state) as run:
+        add_history(run)
+        service = review.Service(run)
+        save(run)
+        ident = review.command("start", state, catalog=root, operation="qualify", scope="follow")["id"]
+        service.tick()
+        run.drain()
+        service.tick()
+        assert service.report(ident)["state"] == "following"
+        run.db.execute("""INSERT INTO historical_audits SELECT 'p2',2,'A000002',representative,status,
+                       reason,prefix,matched,data,NULL FROM historical_audits WHERE id='p0'""")
+        assert service.tick() == 1
+        key, = run.db.execute("SELECT id FROM work_items").fetchone()
+        review.command("resume", state, identity=ident, budget=1)
+        service.tick()
+        assert run.claim() is None and run.ledger.pending() == 1
+        review.command("resume", state, identity=ident, budget=1 << 20)
+        service.tick()
+        lease = run.claim()
+        assert lease.work_id == key
+        run.receive(lease, run.execute(lease))
+        run.drain()
+        service.tick()
+        assert service.report(ident)["completed"] == 2
+
+
+def test_review_stale_reply_cannot_advance_newer_membership(catalog, tmp_path):
+    root = catalog({"A000001": [(n,n) for n in range(34)]})
+    state = tmp_path / "state"
+    with CurrentArchive(root, state) as run:
+        add_history(run)
+        service = review.Service(run)
+        save(run)
+        ident = review.command("start", state, catalog=root, operation="both")["id"]
+        service.tick()
+        lease = run.claim()
+        late = run.execute(lease)
+        run.enqueue([dict(run="new", cursor=1, entry="A000001", solver="fast", model_version=1,
+                          policy="live", origin=attribution.origin("model"), rng_ref="new/1",
+                          structure="(program (return (select (eq $index (param.get p0)) (int 0) $index)))", assignment=["40"])])
+        run.drain()
+        assert run.publisher.training().entry_ids == ["A000001"]
+        newer = run.publisher.verify()
+        run.receive(lease, late)
+        service.tick()
+        assert service.report(ident)["stale"] == 1
+        assert newer == run.publisher.verify()
+
+
+def test_live_simplification_returns_to_training_between_items(catalog, tmp_path):
+    root = catalog({f"A{i:06}": [(j, j) for j in range(25)] for i in range(1, 4)})
+    state = tmp_path / "review"
+    with CurrentArchive(root, state) as session:
+        add_history(session, 3)
+        service = review.Service(session)
+        save(session)
+        ident = review.command("start", state, catalog=root, operation="simplify", workers=1)["id"]
+        assert service.tick() == 1
+        assert service.report(ident)["remaining"] == 2
+        save(session)
+    result = review.command("resume", state, identity=ident)
+    assert result["state"] == "complete" and result["completed"] == 3
+
+
+def test_review_rotation_priority_and_per_job_cost(catalog, tmp_path):
+    root = catalog({f"A{i:06}": [(j, j) for j in range(27)] for i in range(1, 4)})
+    state = tmp_path / "rotation"
+    with CurrentArchive(root, state) as session:
+        add_history(session, 3)
+        db = session.db
+        db.execute("UPDATE historical_audits SET reason='incomplete_coverage' WHERE entry='A000002'")
+        db.execute("""UPDATE historical_audits SET data=json_set(data,'$.coverage.count',250000),
+                    reason='legacy_cap' WHERE entry='A000003'""")
+        db.execute("""INSERT INTO historical_audits SELECT 'p3',generation,entry,0,status,reason,
+                      prefix,matched,data,NULL FROM historical_audits WHERE id='p2'""")
+        assert [entry for _,entry,_ in review.sources(db, "qualify")] == [
+            "A000003", "A000001", "A000002", "A000003"]
+        service = review.Service(session)
+        save(session)
+        job = review.command("start", state, catalog=root, operation="qualify", workers=1)["id"]
+        service.tick()
+        lease = session.claim()
+        session.receive(lease, session.execute(lease))
+        busy = service.report(job)
+        assert busy["stage"] == "qualify"
+        assert busy["cost"]["slices"] == 1 and busy["cost"]["guest_calls"] == len(session.index.prompt("A000003"))
+        session.drain()
+        service.tick()
+        save(session)
+    done = review.command("resume", state, identity=job)
+    assert done["completed"] == 4 and done["stage"] == "complete"
+    assert done["cost"]["pairs"] == 3 * 27
+    assert done["cost"]["fuel"] > 0 and done["cost"]["slices"] >= 8
+    assert done["last_commit"] and done["reserved"] == 0
