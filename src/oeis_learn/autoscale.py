@@ -22,6 +22,7 @@ class StartupScaler:
         self.elapsed = 0.
         self.reason = self.error = None
         self.windows = []
+        self.observations = []
         self.resources = None
         self.seen = 0
 
@@ -34,6 +35,11 @@ class StartupScaler:
         return self.reason is not None
 
     def report(self):
+        # Late timestamps refine utilization for reporting. Never replay
+        # a growth decision after the owner has acted on it.
+        for window, rows in self.observations:
+            for lane, fields in window["pools"].items():
+                fields["busy"] = rows[lane]["busy"]
         return dict(budget=self.budget, split=list(self.split), elapsed_s=self.elapsed,
                     settled=self.settled, reason=self.reason, error=self.error,
                     windows=list(self.windows))
@@ -54,6 +60,7 @@ class StartupScaler:
         self.resources = WorkerResources()
         rows = {r["pool"]: r for r in list(metrics.windows)[-3:]}
         self.observe(rows, available, pool.add_worker)
+        self.observations.append((self.windows[-1], rows))
 
     def observe(self, rows, resources, add):
         if self.settled:

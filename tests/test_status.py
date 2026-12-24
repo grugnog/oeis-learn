@@ -1,8 +1,9 @@
 import json
+import os
 
 import pytest
 
-from conftest import command
+from fixtures.learner import command
 
 from oeis_learn.run import Run
 
@@ -138,7 +139,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     # A changed reserved projection cannot alter the frozen audit for its pinned source.
     with sqlite3.connect(root / "inventory.sqlite") as db:
         original, = db.execute("SELECT result FROM processed").fetchone()
-        from conftest import projection_digest
+        from fixtures.catalog import projection_digest
         changed = json.loads(original)
         changed["values"][11] = "99"
         changed["projections"]["terms"]["sha256"] = projection_digest(zip(changed["indices"], changed["values"]))
@@ -167,22 +168,23 @@ def test_solver_deadline_requires_positive_finite_seconds(tmp_path, limit):
     assert not (tmp_path / "state").exists()
 
 
-def test_policy_settings_start_at_the_first_affected_save(catalog, tmp_path, monkeypatch):
+def test_policy_settings_start_at_the_first_affected_save(catalog, tmp_path):
     from oeis_learn.state import saved_status
 
     root = catalog({"A000001": [(0, 0), (1, 1)]})
     state = tmp_path / "state"
     with Run(root, state, "cpu", seed=31) as first:
         rng = first.rng.getstate()
-    with Run(root, state, "cpu", solver_fit_seconds=7.5) as trial:
-        assert trial.rng.getstate() == rng
+    with Run(root, state, "cpu", solver_fit_seconds=7.5, compare_rewrites=True) as resumed:
+        assert resumed.rng.getstate() == rng
     with Run(root, state, "cpu") as restored:
         assert restored.rng.getstate() == rng
     history = saved_status(state)["settings_history"]
     assert [(p["from_generation"], p["settings"]["discovery_policy"]) for p in history] == [
         (1, "trial"), (2, "trial"), (3, "trial")]
-    assert history[0]["settings"]["solver_fit_seconds"] == history[2]["settings"]["solver_fit_seconds"] != 7.5
+    assert history[0]["settings"]["solver_fit_seconds"] == history[2]["settings"]["solver_fit_seconds"] == 5.0
     assert history[1]["settings"]["solver_fit_seconds"] == 7.5
+    assert [p["settings"]["comparison_rate"] for p in history] == [0, 100, 0]
     assert history[1]["settings"]["trial_allocations"]["reserved_recipient_slots"] == 2
 
 
@@ -263,12 +265,17 @@ def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_pat
     assert saved_status(dest)["verified_structures"] == 4
 
 
+def launcher_env(**settings):
+    # A workstation shell can have overrides exported for a real run.
+    return {k: v for k, v in os.environ.items() if not k.startswith("OEIS_")} | settings
+
 
 @pytest.mark.parametrize(("render_node", "build_status", "solver_workers"), [
     (None, 0, None), ("/dev/dri/renderD130", 0, 4), (None, 23, None),
 ])
-def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, render_node, build_status, solver_workers):
-    import os
+def test_documented_container_command_matches_entrypoint_and_cli(
+    tmp_path, profile_cli, render_node, build_status, solver_workers
+):
     from pathlib import Path
     import re
     import subprocess
@@ -280,22 +287,13 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, rende
     command = ["scripts/run-hip.sh", "--detach"]
     catalog, state = tmp_path / "catalog with spaces", tmp_path / "new state"
     catalog.mkdir()
-    env = dict(os.environ, OEIS_CATALOG=str(catalog), OEIS_RUN=str(state))
-    env.pop("OEIS_AUTO_WORKERS", None)
-    env.pop("OEIS_RENDER_NODE", None)
-    env.pop("OEIS_FAST_WORKERS", None)
-    env.pop("OEIS_SOLVER_WORKERS", None)
-    env.pop("OEIS_CHECK_WORKERS", None)
-    env.pop("OEIS_PROPOSAL_BATCH_SIZE", None)
-    env.pop("OEIS_TRAINING_BATCH_SIZE", None)
-    for name in ("OEIS_SOLVER_FIT_SECONDS", "OEIS_HIP_IMAGE"):
-        env.pop(name, None)
+    env = launcher_env(OEIS_CATALOG=str(catalog), OEIS_RUN=str(state))
     if render_node is not None:
         env["OEIS_RENDER_NODE"] = render_node
     if solver_workers is not None:
         env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
         env.update(OEIS_FAST_WORKERS="3", OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128", OEIS_TRAINING_BATCH_SIZE="16")
-        env.update(OEIS_SOLVER_FIT_SECONDS="42.5")
+        env.update(OEIS_SOLVER_FIT_SECONDS="42.5", OEIS_COMPARE_REWRITES="1", OEIS_CROSS_TARGET_MODE="visible-only")
     env.update(OEIS_CODE_REVISION="previous", OEIS_IMAGE_DIGEST="previous", OEIS_PHASE_TIMING="1")
     binary = tmp_path / "podman"
     binary.write_text(f"""#!/usr/bin/env bash
@@ -346,17 +344,21 @@ if [ "$1" = build ]; then exit {build_status}; fi
         assert args.auto_workers == (solver_workers is None)
         assert args.fast_workers == (3 if solver_workers is not None else None)
         assert args.solver_workers == solver_workers
-        assert args.archive_transfer and args.cross_target_matching
+        assert args.archive_transfer and args.cross_target_mode == ("visible-only" if solver_workers else "full")
         assert args.check_workers == (4 if solver_workers is not None else None)
         assert args.proposal_batch_size == (128 if solver_workers is not None else 64)
         assert args.training_batch_size == (16 if solver_workers is not None else 32)
         assert args.run_seconds is None
         assert args.log_progress
-        assert args.solver_fit_seconds == (42.5 if solver_workers else 30.0)
+        assert args.solver_fit_seconds == (42.5 if solver_workers else 5.0)
+        assert args.compare_rewrites is (solver_workers is not None)
+        # Compare effective options, including CLI defaults and equivalent spellings.
+        with patch.dict(os.environ, env, clear=True):
+            assert cli.main(["run", *profile_cli.learner_options("/state", "/catalog", "hip")]) == 0
+            assert dispatch.call_args.args[0] == args
 
 
 def test_workstation_wrapper_reuses_only_a_matching_pinned_image(tmp_path):
-    import os
     from pathlib import Path
     import subprocess
 
@@ -375,10 +377,17 @@ esac
 ''')
     stub.chmod(0o755)
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", OEIS_CATALOG=str(tmp_path / "catalog"),
-               OEIS_RUN=str(tmp_path / "state"), OEIS_HIP_IMAGE="test:immutable", TEST_IMAGE_REVISION=head)
+    env = launcher_env(PATH=f"{tmp_path}:{os.environ['PATH']}", OEIS_CATALOG=str(tmp_path / "catalog"),
+                       OEIS_RUN=str(tmp_path / "state"), OEIS_HIP_IMAGE="test:immutable", TEST_IMAGE_REVISION=head)
     first = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=env, text=True, capture_output=True, check=True)
     assert "fixed\nrun\n" in first.stdout
+    assert "--cross-target-matching" in first.stdout
+    for mode in ("visible-only", "disabled", "invalid"):
+        mode_run = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], text=True, capture_output=True,
+                                  env=dict(env, OEIS_CROSS_TARGET_MODE=mode))
+        assert mode_run.returncode == (2 if mode == "invalid" else 0)
+        assert "--cross-target-matching" not in mode_run.stdout
+        assert ("--cross-target-mode\nvisible-only" in mode_run.stdout) == (mode == "visible-only")
     assert "--auto-workers" in first.stdout
     fixed = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=dict(env, OEIS_AUTO_WORKERS="0"),
                            text=True, capture_output=True, check=True)

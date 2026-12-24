@@ -1,4 +1,4 @@
-"""Exercise normal training with a real resource regression from the G52 study."""
+"""Exercise both rewrite policies with a real resource regression."""
 
 import io
 import json
@@ -8,7 +8,7 @@ import zipfile
 from contextlib import closing
 
 import pytest
-from conftest import command
+from fixtures.learner import command
 
 from oeis_learn import _native
 from oeis_learn.rewrite import review
@@ -43,7 +43,7 @@ def test_historical_fuel_failure_remains_reproducible(catalog):
     package = json.loads(_native.frozen_package(HISTORICAL, []))
     package["rules"]["fuel"] = 10_000_000
     result = review(reader, prompt, HISTORICAL, [], package, _native.guest_bytes(),
-                    rules=list(_native.DEFAULT_REWRITE_RULES))
+                    rules=list(_native.DEFAULT_REWRITE_RULES), compare=True)
     assert result["structure"] == HISTORICAL and result["rewrite"]["disposition"] == "rejected"
     assert result["rewrite"]["comparison"]["first_difference"][1]["index"] == "1226"
 
@@ -82,8 +82,15 @@ def test_breakdown_and_denominators():
 def test_live_rejection_save_and_restart(catalog, tmp_path):
     root = catalog({"A361374": [(i, i) for i in range(24)] + [(1979, 1979)]})
     state = tmp_path / "state"
-    with closing(Run(root, state, "cpu")) as run:
+    with closing(Run(root, state, "cpu", compare_rewrites=True)) as run:
         prompt, = run.page()
+        # The default qualifies just the proposal. It cannot recover this original.
+        package = json.loads(_native.frozen_package(PROGRAM, []))
+        ordinary = review(run.reader, prompt, PROGRAM, [], package, _native.guest_bytes())
+        assert ordinary["rewrite"]["disposition"] == "unchecked"
+        assert ordinary["structure"] != PROGRAM
+        assert ordinary["qualification"]["stop_reason"] == "fuel_exhausted"
+        assert not ordinary["qualification"]["eligible"]
         run.submit(prompt, PROGRAM)
         run.drain()
         live = run.progress()["pending_rewrite_metrics"]
@@ -133,7 +140,7 @@ def failure_state(tmp_path, catalog, monkeypatch):
     broken["structure"] = "(program (return (int 0)))"
     with monkeypatch.context() as patch:
         patch.setattr(_native, "normalize", lambda *args: json.dumps(broken))
-        bad = review(reader, prompt, source, ["0"], package, _native.guest_bytes(), rules=["add-zero"])
+        bad = review(reader, prompt, source, ["0"], package, _native.guest_bytes(), rules=["add-zero"], compare=True)
     assert bad["rewrite"]["disposition"] == "rejected"
     state = tmp_path / "training"
     with closing(Run(root, state, "cpu")) as run:
@@ -208,7 +215,7 @@ def test_archived_dual_exhaustion_preserves_limits(catalog, tmp_path):
     source = "(program (return (add $index (int 0))))"
     package = json.loads(_native.frozen_package(source, []))
     package["rules"]["fuel"] = 1
-    data = review(reader, prompt, source, [], package, _native.guest_bytes())
+    data = review(reader, prompt, source, [], package, _native.guest_bytes(), compare=True)
     rewrite = data["rewrite"]
     assert rewrite["comparison"].pop("stop_reason") == "dual_exhaustion"
     rewrite.pop("guest_sha256")

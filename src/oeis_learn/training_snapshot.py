@@ -17,6 +17,7 @@ from .workers import WITNESS_POLICY
 
 VERSION = "ordered-training/v1"
 PARENT_FORMAT = "visible-parents/v1"
+BLOCK_SIZE = 512
 
 
 def policy():
@@ -25,12 +26,16 @@ def policy():
             list(_native.REWRITE_RULES), _native.DEFAULT_FUEL]
 
 
+def compress(data):
+    return base64.b64encode(zlib.compress(data, 1)).decode("ascii")
+
+
 def pack(rows):
     # Large object graphs are very expensive for the weights-only unpickler.
     # ASCII keeps the existing safe torch envelope, even without NumPy.
-    for batch in batched(rows, 512):
+    for batch in batched(rows, BLOCK_SIZE):
         data = json.dumps(batch, separators=(",", ":"), allow_nan=False).encode()
-        yield base64.b64encode(zlib.compress(data, 1)).decode("ascii")
+        yield compress(data)
 
 
 def unpack(blocks):
@@ -39,50 +44,6 @@ def unpack(blocks):
             yield from json.loads(zlib.decompress(base64.b64decode(block, validate=True)))
         except zlib.error as exc:
             raise ValueError("invalid compressed checkpoint block") from exc
-
-
-def parent_rows(search):
-    ties = search.get("tied_parents", {})
-    if ties.keys() - search["parents"].keys():
-        raise ValueError("orphaned tied parents")
-    for entry, (winner, witnesses) in search["parents"].items():
-        # Several positions typically point to exactly the same candidate.
-        candidates = {id(p): p for p in (winner, *witnesses.values(), *ties.get(entry, ()))}
-        ref = {key: i for i, key in enumerate(candidates)}
-        yield (entry, list(candidates.values()), [(i, ref[id(p)]) for i, p in witnesses.items()],
-               [ref[id(p)] for p in ties.get(entry, ())])
-
-
-def pack_search(bundle):
-    search = bundle.get("pending_search")
-    if not search or len(search.get("parents", {})) < 512:
-        return bundle
-    compact = dict(search, parent_blocks=list(pack(parent_rows(search))), parent_format=PARENT_FORMAT)
-    del compact["parents"]
-    compact.pop("tied_parents", None)
-    return dict(bundle, pending_search=compact)
-
-
-def unpack_search(bundle):
-    if not isinstance(bundle, dict) or not isinstance(bundle.get("pending_search"), dict):
-        return
-    search = bundle["pending_search"]
-    if "parent_format" not in search:
-        return
-    if search.pop("parent_format") != PARENT_FORMAT or "parents" in search or "tied_parents" in search:
-        raise ValueError("incompatible visible parent encoding")
-    parents, tied = {}, {}
-    for entry, candidates, positions, ties in unpack(search.pop("parent_blocks")):
-        if entry in parents or any(type(i) is not int or not 0 <= i < len(candidates)
-                                   for i in [*ties, *(i for _, i in positions)]):
-            raise ValueError("incompatible visible parent references")
-        by_position = {pos: candidates[i] for pos, i in positions}
-        if len(by_position) != len(positions):
-            raise ValueError("duplicate visible parent position")
-        parents[entry] = candidates[0], by_position
-        if ties:
-            tied[entry] = [candidates[i] for i in ties]
-    search.update(parents=parents, tied_parents=tied)
 
 
 def winners(archive):

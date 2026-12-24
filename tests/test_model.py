@@ -3,7 +3,7 @@ import math
 import pytest
 import torch
 
-from conftest import sample_tokens
+from fixtures.learner import sample_tokens
 from oeis_learn.encoder import Encoder, features, positions
 from oeis_learn.writer import BOS, Writer
 
@@ -54,8 +54,10 @@ with torch.no_grad():
     torch.testing.assert_close(torch.tensor(json.loads(result.stdout)), expected, atol=3e-5, rtol=3e-5)
 
 
-@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.hip)])
 def test_positional_table_reuses_storage_and_matches_uncached_offsets(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires a GPU")
     width = 24
     previous_dtype = torch.get_default_dtype()
     try:
@@ -235,3 +237,59 @@ def test_native_render_batch_replays_raw_history_and_rejects_partial_batches():
             _native.render_batch(budgets, [rows[0], incomplete])
     with pytest.raises(ValueError, match="batch size"):
         _native.render_batch(budgets, rows[:1])
+
+
+def test_resume_preserves_mixed_width_updates():
+    import json
+    import random
+    from copy import deepcopy
+
+    from fixtures.learner import same_checkpoint_value
+    from oeis_learn import _native
+    from oeis_learn.learning import Learner
+
+    class Examples:
+        revision = "fixture"
+        examples = 32
+
+        def sample_examples(self, rng, size):
+            for i in range(size):
+                n = rng.randrange(20)
+                target = json.loads(
+                    _native.tokens(
+                        "(program (return $index))"
+                        if i % 2
+                        else "(program (return (add (int 1) $index)))"
+                    )
+                )
+                terms = [(str(x - 3), str((-123456789) ** x)) for x in range(n + 1)]
+                yield str(n), (terms, target, i * 20)
+
+    with torch.random.fork_rng():
+        torch.manual_seed(731)
+        learner = Learner(torch.device("cpu"))
+        rng = random.Random(731)
+        learner.update(Examples(), rng, (8,))
+        state = deepcopy(learner.capture())
+        draw = rng.getstate()
+        saved = torch.random.get_rng_state()
+
+        def continued(model):
+            torch.random.set_rng_state(saved)
+            rng.setstate(draw)
+            steps = []
+            for sizes in ((8, 8), (8, 8, 8, 8)):
+                labels = []
+                model.update(Examples(), rng, sizes, observe=labels.append)
+                steps.append((labels, rng.getstate(), torch.random.get_rng_state()))
+                steps.append([t.grad.detach().clone() for t in model.parameters])
+            return steps, model.capture()
+
+        expected = continued(learner)
+        other = Learner(torch.device("cpu"))
+        other.restore(state, trained=True)
+        actual = continued(other)
+
+        assert same_checkpoint_value(expected, actual)
+        actual[0][-1][0].view(-1)[0] += 1
+        assert not torch.equal(expected[0][-1][0], actual[0][-1][0])

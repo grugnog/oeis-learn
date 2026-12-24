@@ -4,7 +4,7 @@ oeis-learn explores whether a model can learn the *mathematical structure* behin
 
 Learning is fully unsupervised. The model starts from scratch, with no formulas or example WebAssembly programs to imitate. It learns from programs the search discovers and checks against the published terms. The program writer can add, subtract, multiply, compare, branch and loop. It has no built-in instructions for division, modulo or factorial. To compute a factorial, for example, it has to discover how to multiply successive integers in a loop.
 
-[Get started on CPU or HIP](#getting-started) or [resume the selected workstation installation](specs/004-harden-discovery/quickstart.md#resume-the-selected-installation).
+[Get started on CPU or HIP](#getting-started) · [Configuration](#configuration) · [Resume the workstation](#workstation-operations) · [Profile a stopped run](#profiling-a-stopped-run)
 
 ## What the model learns
 
@@ -49,9 +49,9 @@ For each index, the module stores the index, constants and intermediate results 
 
 If the solver sets `b = 0` in `a * n + b`, the [simplifier](crates/oeis-core/src/simplify/mod.rs) can drop the addition. The writer can then learn `a * n`. With `b = 5`, the addition stays.
 
-The system [compares both versions](src/oeis_learn/rewrite.py) on the same inputs under the same limits. A rewrite must preserve every answer and agree on invalid operations. It can also recover an answer where the original ran out of resources. If the comparison fails or is inconclusive, the system keeps the original.
+By default the learner [simplifies the program](src/oeis_learn/rewrite.py) and independently checks the selected executable against the sequence. This applies to both direct and cross-target matches. The archive records a changed program as `unchecked` when it skipped the equivalence comparison. The program still has to pass qualification to earn training credit.
 
-New programs use 16 million fuel per input and a 64 MiB memory limit. The default policy enables all 27 simplification rules and compares every changed proposal. Replay and pending admissions retain the limits recorded for their executables.
+New programs use 16 million fuel per input and a 64 MiB memory limit. The default policy enables all 27 simplification rules. Replay and pending admissions retain the limits recorded for their executables.
 
 See [Track and replay simplifier failures](#track-and-replay-simplifier-failures) to inspect a comparison.
 
@@ -88,18 +88,22 @@ When sharing OEIS data, credit The On-Line Encyclopedia of Integer Sequences, li
 
 ## Getting started
 
-CPU and HIP use the same learner, simplifier, worker pools and archive format.
+CPU and HIP share the [same training implementation](specs/007-optimize-discovery-throughput/quickstart.md).
+Rust schedules isolated worker processes and manages retained search
+state. Workers reuse WebAssembly results in memory and store verified
+results in SQLite. Use Linux with `/proc`, `pidfd_open` and `memfd_create`.
 On HIP, the GPU handles the model and CPU workers fit and check programs.
 A new run needs a pinned [catalog](#building-a-catalog) and a writable state directory.
 Use a separate state directory for each independent run. The examples below
-use `~/oeis-trial` so they leave the selected workstation installation alone.
+use `~/oeis-smoke` so they leave the selected workstation installation alone.
+For development, see [running the test suites](tests/README.md).
 
 **CPU.** Follow the [installation steps](specs/004-harden-discovery/quickstart.md#install-on-cpu).
-From the repository root, start a one-minute trial.
+From the repository root, start a one-minute run.
 
 ```bash
 export OEIS_CATALOG="$HOME/data/oeis-corpus-001"
-export OEIS_RUN="$HOME/oeis-trial"
+export OEIS_RUN="$HOME/oeis-smoke"
 oeis-learn run --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --device cpu \
   --archive-transfer --cross-target-matching --log-progress --run-seconds 60
 ```
@@ -110,23 +114,81 @@ Omit `--run-seconds 60` for continuous training. Pipe the JSON lines into
 **HIP.** On Linux with an AMD driver, access to `/dev/kfd` and a render node,
 Podman and crun, use the [launcher](scripts/run-hip.sh). For a new run it builds
 the [workstation image](Dockerfile) from this checkout and verifies its revision.
-Set `OEIS_RENDER_NODE` if the render node differs from `/dev/dri/renderD128`.
 
 ```bash
 export OEIS_CATALOG="$HOME/data/oeis-corpus-001"
-export OEIS_RUN="$HOME/oeis-trial"
+export OEIS_RUN="$HOME/oeis-smoke"
 scripts/run-hip.sh --detach
 scripts/run-hip.sh --monitor
 ```
 
 Exit the attached monitor with Ctrl+C. To stop a detached run, use
-`podman stop --time -1 oeis-discovery` and allow the final save to complete.
+`podman stop --time -1 "${OEIS_CONTAINER:-oeis-discovery}"` and allow the final save to complete.
 For foreground training run `scripts/run-hip.sh` and press Ctrl+C once to stop.
 Training saves roughly hourly. Repeating the start command resumes the same run.
 
-[Automatic startup sizing](specs/004-harden-discovery/quickstart.md#automatic-worker-counts)
-keeps two fast workers, adds solvers and checkers under pressure, then holds
-the split until restart. Any explicit worker count selects fixed sizing.
+### Configuration
+
+These defaults apply to this checkout. Pass flags to `oeis-learn run`
+on either CPU or HIP. Set environment variables in the shell that starts
+`scripts/run-hip.sh`. The [profiler](#profiling-a-stopped-run) shares
+the launcher's training settings. A [managed installation](#workstation-operations)
+can pin an older image with different defaults.
+
+| Setting | Direct CLI and default | HIP launcher and default |
+|---|---|---|
+| Writable state | `--state PATH` required | `OEIS_RUN=$HOME/oeis-state` |
+| Read-only catalog | `--catalog PATH` required | `OEIS_CATALOG=$HOME/oeis-corpus-001` unless selected by `launch.json` |
+| Device | `--device cpu` or `--device hip` required | HIP with `/dev/kfd` and `OEIS_RENDER_NODE=/dev/dri/renderD128` |
+| Worker sizing | `--auto-workers` by default, `--no-auto-workers` for fixed counts | `OEIS_AUTO_WORKERS=1` by default, `0` for fixed counts |
+| Fast fitters, fixed | `--fast-workers 1` | `OEIS_FAST_WORKERS=2` |
+| Solver processes, fixed | `--solver-workers 2` | `OEIS_SOLVER_WORKERS=16` |
+| Check workers, fixed | `--check-workers 2` | `OEIS_CHECK_WORKERS=12` |
+| Seconds per started solver fit | `--solver-fit-seconds 5` | `OEIS_SOLVER_FIT_SECONDS=5` |
+| Maximum programs sampled together | `--proposal-batch-size 64` | `OEIS_PROPOSAL_BATCH_SIZE=64` |
+| Maximum examples per update (8, 16 or 32) | `--training-batch-size 8` | `OEIS_TRAINING_BATCH_SIZE=32` |
+| [Matching other sequences](#matching-other-sequences) | `--cross-target-mode disabled` | `OEIS_CROSS_TARGET_MODE=full` |
+| Use verified donors for edits | `--archive-transfer` off by default | On |
+| [Compare original and simplified programs](#track-and-replay-simplifier-failures) | `--compare-rewrites` off by default | `OEIS_COMPARE_REWRITES=0`, set to `1` for testing |
+| [Program writer](specs/005-device-resident-grammar/quickstart.md#select-a-writer) | `--writer-backend reference` | Rust reference |
+| Save JSONL reports in `STATE/progress/` | `--log-progress` off by default | On |
+| Training duration | Continuous unless given `--run-seconds N` | Continuous until stopped |
+| Podman container name | — | `OEIS_CONTAINER=oeis-discovery` |
+| Podman image | — | Use the managed pin if present. Otherwise build the checkout or set `OEIS_HIP_IMAGE` to a matching image. |
+
+[Automatic sizing](specs/004-harden-discovery/quickstart.md#automatic-worker-counts)
+keeps two fast fitters, adds solvers and checkers under pressure during
+startup, then holds the split until restart. **Any explicit worker count
+fixes all three pools.** Unspecified counts take the fixed defaults above.
+For example, `OEIS_CHECK_WORKERS=14 scripts/run-hip.sh` starts 2 fast
+fitters, 16 solvers and 14 checkers. Explicitly requesting automatic
+sizing together with a count is an error.
+
+The solver deadline accepts positive, finite seconds. Queue time,
+transport timeouts and Z3's internal work limit are separate. Changing
+the deadline on resume starts a new settings period and can change
+future fits and retries. Existing solutions stay in the archive.
+
+To select a HIP decoder directly, use `--writer-backend device` with
+`--writer-variant compiled` (the device default), `rust-expanded-graph`
+or `triton-fused-graph`. CPU runs use the Rust reference.
+
+### Matching other sequences
+
+Choose a mode with `--cross-target-mode` or `OEIS_CROSS_TARGET_MODE`.
+The CLI also accepts `--cross-target-matching` as shorthand for
+`--cross-target-mode full`.
+
+| Mode | Behavior on new matches |
+|---|---|
+| `full` | Keep exact visible hits as edit parents and queue independent checks when capacity permits. |
+| `visible-only` | Keep those parents without requesting new cross-target checks. Visible matches alone cannot earn training credit. |
+| `disabled` | Skip the cross-target probe. |
+
+A change takes effect at launch. Direct checks and pending work from the
+save continue. Progress reports include the mode. The counter
+`matching_metrics.policy_skips` records checks skipped by `visible-only`.
+Use full matching for bootstrapping.
 
 ### Profiling a stopped run
 
@@ -137,13 +199,52 @@ and room for a private state copy, new saves, WAL growth and raw traces.
 Choose a stable output directory outside the state and catalog trees.
 
 ```bash
-python3 scripts/profile-hip.py --output "$HOME/oeis-006-profile"
+python3 scripts/profile-hip.py --output "$HOME/oeis-profile"
 ```
 
-The ordinary pass measures at least 65 active minutes. Separate copies
-collect idle-inclusive Python stacks, native user CPU samples, ROCm
-activity and a PyTorch training trace. Each learner warms up for five
-minutes after recovery. Allow about 98 minutes of scheduled intervals and
+The profiler uses the [launcher settings](#configuration) for workers,
+batches, matching, rewrite comparisons and solver deadlines. It repeats the
+settled worker counts in the trace passes. On HIP it checks the image
+against the checkout revision even when the state has a pinned image.
+Use `--state`, `--catalog` and `--render-node` to supply paths directly.
+A managed catalog must match `launch.json`.
+
+The solver tables in `review.md` show how much worker time fell above
+each shorter deadline and which replies produced fits, full visible
+matches, eligible programs and first solutions. The last two counts
+separate direct and cross-target checks. `summary.json` includes the
+duration buckets and outcomes.
+
+For a **short solver profile**, run just the system pass with two minutes
+of warm-up and ten minutes of measurement. The 30-second override lets
+you observe fits beyond the normal five-second deadline. Omit the override
+to measure the current default.
+
+```bash
+OEIS_SOLVER_FIT_SECONDS=30 python3 scripts/profile-hip.py \
+  --mode system --warmup-seconds 120 --system-seconds 600 \
+  --output "$HOME/oeis-profile-solver-short"
+```
+
+Allow extra time for setup, recovery and saving. Expect `limited` for
+this short interval. It skips the stack and device traces and may miss
+periodic saves. Keep the default `--ordinary-timing summary` for solver
+data. The deadline estimates hold requests fixed and count checks published
+by the end of the window. They cannot predict changes in retries or
+scheduling, or what would have happened after a timeout.
+
+Read the ordinary pass for sustained throughput, qualification rates per
+second and per page, and checkpoint costs. Later training draws count
+only rows installed during the measured window. Detailed worker latency
+and Wasmtime timings come from the separate Python pass. Worker service
+times overlap. Shared cache transfers are logical bytes, and SQLite
+off-CPU time can include scheduling and storage waits. The normal
+launcher leaves the extra collectors off.
+
+The **full profile** measures at least 65 active minutes in the ordinary
+pass. Separate copies collect idle-inclusive Python stacks, native user
+CPU samples, ROCm activity and a PyTorch training trace. Each learner
+warms up for five minutes after recovery. Allow about 98 minutes of scheduled intervals and
 default calibration, plus image preparation, copying, recovery, settling,
 saves and analysis. Host `perf` and `py-spy` are optional. Missing tools
 or permissions limit attribution. No extra host privileges are required.
@@ -156,7 +257,7 @@ Keep the raw attempt directories private. Rebuild offline with Python's
 standard library in a checkout, using a new destination.
 
 ```bash
-python3 scripts/profile-hip.py --review "$HOME/oeis-006-profile/review.zip" --output review-006
+python3 scripts/profile-hip.py --review "$HOME/oeis-profile/review.zip" --output review-local
 ```
 
 To reanalyze a completed profile with the improved device attribution, use
@@ -165,7 +266,7 @@ This verifies the trace inputs and writes a separate review without
 starting training or requiring GPU access.
 
 ```bash
-python3 scripts/profile-hip.py --regroup "$HOME/oeis-006-profile" --output "$HOME/oeis-006-regrouped"
+python3 scripts/profile-hip.py --regroup "$HOME/oeis-profile" --output "$HOME/oeis-regrouped"
 ```
 
 If the system pass failed after measurement began, keep the profile
@@ -173,13 +274,12 @@ directory. Recover the observed interval offline into a fresh directory.
 This leaves the failed attempt and its resume state intact.
 
 ```bash
-python3 scripts/profile-hip.py --recover "$HOME/oeis-006-profile" --output "$HOME/oeis-006-recovered"
+python3 scripts/profile-hip.py --recover "$HOME/oeis-profile" --output "$HOME/oeis-recovered"
 ```
 
-See the [Spec 006 guide](specs/006-profile-whole-system/quickstart.md)
-for CPU checks, controls, failure recovery and interpretation. The
-[Spec 004 guide](specs/004-harden-discovery/profiling.md) documents the
-earlier three-pass collector.
+See the [whole-system profiling guide](specs/006-profile-whole-system/quickstart.md)
+for CPU checks, controls, failure recovery and interpretation. See the
+[earlier three-pass guide](specs/004-harden-discovery/profiling.md) for historical captures.
 
 ### Building a catalog
 
@@ -194,7 +294,9 @@ config="$PWD/configs/catalog.json"
 (cd "$HOME" && oeis-learn build-catalog --config "$config")
 ```
 
-The default `cache` is `data/oeis-corpus-001` relative to the working directory.
+The default `cache` is `data/oeis-corpus-001` relative to the working
+directory. This command builds `$HOME/data/oeis-corpus-001`, the path
+exported in the [getting started examples](#getting-started).
 Wait for `COMPLETE`. Rerun the same command after an interruption. To pin a
 specific OEIS commit, set `revision` before building into a fresh directory.
 
@@ -271,6 +373,14 @@ Both listings accept repeated `--include-keyword` and `--exclude-keyword`. All i
 
 ## Track and replay simplifier failures
 
+When testing simplifier changes, pass `--compare-rewrites` to
+`oeis-learn run` or set `OEIS_COMPARE_REWRITES=1` for `scripts/run-hip.sh`
+or `scripts/profile-hip.py`. This compares each changed executable with the
+original under the same limits. Answers and invalid operations must agree,
+but the rewrite may recover an answer where the original exhausted resources.
+Ordinary runs skip this extra comparison, so a simplification that loses
+a valid result will not automatically fall back to the original.
+
 CPU and HIP training record rewrite outcomes automatically. On the Podman
 workstation, use `scripts/run-hip.sh --monitor` to see the saved and in-progress
 generations. For CPU runs the same monitor accepts the progress log on standard input.
@@ -331,11 +441,6 @@ start training with `~/oeis-state/operations/scripts/run-hip.sh --detach`
 and follow it with `~/oeis-state/operations/scripts/run-hip.sh --monitor`.
 The installed launcher uses the image and paths recorded in `launch.json`.
 
-Training defaults to the Rust program writer. The [Spec 005 validation guide](specs/005-device-resident-grammar/quickstart.md#select-a-writer)
-describes the Rust graph, compiled tensor and fused Triton alternatives,
-how to compare one against the reference on a disposable HIP copy, and how
-to review earlier results.
-
 To **build and run updated code on that same state**, stop any active writer,
 update the checkout, then run `bash scripts/run-hip.sh --rebuild` from the
 repository root. Add `--detach` for a background run. This also works if
@@ -362,7 +467,7 @@ instead. A dash indicates unavailable data or a missing baseline.
 **Worker failures to date** includes earlier generations. The lines below
 show cumulative counts by cause, new occurrences in this window and their
 hourly rate. **Deadline** means a job hit a wall-clock limit, such as a solver
-fit reaching 30 seconds. **Error** covers handler exceptions, worker loss
+fit reaching its default of 5 seconds. **Error** covers handler exceptions, worker loss
 and transport timeouts. Rewrite fuel alerts have separate counters.
 
 For throughput use `oeis-learn benchmark --state "$OEIS_RUN" --start 1 --end 2`

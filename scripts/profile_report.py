@@ -141,6 +141,15 @@ def disks():
     return result
 
 
+def execution_allocation(pid):
+    """Count allocated memfd blocks once at the owner. Sparse file length overstates use."""
+    with suppress(OSError):
+        for fd in (Path("/proc") / pid / "fd").iterdir():
+            with suppress(OSError):
+                if os.readlink(fd) == "/memfd:oeis-indexed (deleted)":
+                    return fd.stat().st_blocks * 512
+
+
 def thread_state(roles):
     """Two or more samples during a long gap can distinguish running from sleeping."""
     threads = {}
@@ -189,6 +198,10 @@ class Samples:
                 continue  # Worker exited between reports.
             key = f"{pid}/{start}"
             processes[key] = dict(role=role, rss=rss, threads=threads, **counts)
+            if role == "coordinator":
+                allocated = execution_allocation(pid)
+                if allocated is not None:
+                    sums["shared_execution_allocated_bytes"] = allocated
             with suppress(OSError, ValueError, IndexError):
                 for line in (Path("/proc") / pid / "smaps_rollup").read_text().splitlines():
                     field = line.split(":")[0]
@@ -196,6 +209,8 @@ class Samples:
                         key_bytes = field.split("_")[0].lower()+"_bytes"
                         count = int(line.split()[1])*1024
                         sums[key_bytes] += count
+                        if key_bytes == "private_bytes":
+                            sums[f"{role}.{key_bytes}"] += count
                         processes[key][key_bytes] = processes[key].get(key_bytes, 0)+count
             sums["rss_sum_bytes"] += rss
             sums[f"{role}.rss_sum_bytes"] += rss
@@ -217,6 +232,9 @@ class Samples:
                     continue
                 for key, value in interval.items():
                     sums[row["role"]+"."+key] += value
+                    # Report a subset of the process, preserving its original totals.
+                    if row["role"] == "coordinator" and row["name"] == "oeis-worker-io":
+                        sums["supervisor."+key] += value
             sums["missing_threads"] = len(self.threads.keys() - snapshot.keys())
             sums["other_host_cores_estimate"] = max(0, (len(cpus)-1)*metrics["host_busy_pct"]/100 - sums["cores"])
         self.threads = snapshot
@@ -237,6 +255,44 @@ def phases(a, b, key):
     return {k: [x-y for x, y in zip(v, a[key].get(k, [0, 0]))] for k, v in b[key].items()}
 
 
+def installed_draws(rows, examples):
+    """Count draws of representatives installed after the selected opening report."""
+    opening = rows[0].get("profile_draws", {}).get("report")
+    if opening is None:
+        return
+    totals = dict(admit=0, cross_admit=0)
+    for index, row in enumerate(rows[1:], opening + 1):
+        draws = row.get("profile_draws", {})
+        if draws.get("report") != index:
+            return  # The missing interval could contain draws from either route.
+        for stage in totals:
+            for installation, count in draws[stage].items():
+                if not 0 <= int(installation) <= index or type(count) is not int or count < 0:
+                    raise ValueError("Invalid training draw interval")
+                if int(installation) > opening:
+                    totals[stage] += count
+    return dict(totals, existing=examples - sum(totals.values()))
+
+
+def solver_buckets(rows):
+    """Keep checks only when both the solver reply and publication fall in the selected window."""
+    opening = rows[0].get("profile_solver")
+    if opening is None:
+        return
+    limits = opening["limits_ms"]
+    bins = [Counter() for _ in range(len(limits) + 1)]
+    for index, row in enumerate(rows[1:], opening["report"] + 1):
+        observed = row.get("profile_solver", {})
+        if observed.get("report") != index or observed.get("limits_ms") != limits:
+            return  # Do not interpret a gap or settings change as zero late fits.
+        for origin, bucket, counts in observed["rows"]:
+            if not 0 <= origin <= index or not 0 <= bucket < len(bins):
+                raise ValueError("Invalid solver report interval or duration bucket")
+            if origin > opening["report"]:
+                bins[bucket].update(counts)
+    return [dict(counts, upper_ms=limit) for counts, limit in zip(bins, [*limits, None])]
+
+
 def training(rows, *, windows=None):
     if windows is None:
         from oeis_learn import discovery_windows as windows
@@ -253,6 +309,10 @@ def training(rows, *, windows=None):
     result["segments"] = [dict(start_ns=g[0]["monotonic_ns"], end_ns=g[-1]["monotonic_ns"],
                                reports=len(g), selected=g is rows) for g in groups]
     result["writer"] = last.get("model_writer", {})
+    if "cross_target_mode" in last:
+        if any(r.get("cross_target_mode") != last["cross_target_mode"] for r in rows):
+            raise ValueError("Matching policy changed within the measurement window")
+        result["cross_target_mode"] = last["cross_target_mode"]
     result["balance"] = work_balance(first, last)
     for key in ("solver_capacity_skips", "solver_capacity_recoveries"):
         if key in first and key in last:
@@ -262,6 +322,19 @@ def training(rows, *, windows=None):
     result["worker_failure_causes"] = {k: v for k, v in failure_window(first, last).items() if v}
     result["occupancy"] = occupancy_window(first, last)
     result["training_metrics"] = delta(first["training_metrics"], last["training_metrics"])
+    draws = installed_draws(rows, result["training_metrics"].get("examples", 0))
+    if draws is not None:
+        result["draws"] = draws
+    buckets = solver_buckets(rows)
+    if buckets is not None:
+        result["solver_buckets"] = buckets
+    if "matching_metrics" in first and "matching_metrics" in last:
+        result["matching"] = delta(first["matching_metrics"], last["matching_metrics"])
+    if "recipient_audits" in first and "recipient_audits" in last:
+        result["recipient_audits"] = {
+            lane: delta(first["recipient_audits"][lane], last["recipient_audits"][lane])
+            for lane in ("reserved", "general")
+        }
     result["tested_signatures"] = delta(first["tested_signatures"], last["tested_signatures"])
     result["decoder_steps"] = last["decoder_steps"] - first["decoder_steps"]
     result["tokens_per_decoder_step"] = (result["decoded_tokens"] / result["decoder_steps"]
@@ -302,6 +375,8 @@ def training(rows, *, windows=None):
                 result[k] = phases(a, b, k)
         result["startup"] = dict(phase_ns=a["phase_ns"], session_start_ns=a.get("session_start_ns"),
                                  first_update_ns=b.get("first_update_ns"))
+        result["startup"].update({k: v for k, v in a["counters"].items() if k.startswith("recovery_")})
+        result["startup"]["deserialize_calls"] = a["counters"].get("calls.deserialize_bundle")
         result["residual_ns"] = round(result["active_seconds"]*1e9)-sum(t[0] for t in result["phase_ns"].values())
         result["publications"] = [p for p in b.get("publications", []) if p["end_ns"] >= first["monotonic_ns"]]
         result["updates"] = list({u["batch"]: u for r in rows for u in r["coordinator_timing"].get("updates", [])
@@ -448,7 +523,10 @@ def segment(rows, benchmark_window=None):
 
 
 def work_balance(a, b):
-    flow = delta(a.get("profile_flow", {}), b.get("profile_flow", {}))
+    # Preserve explicit zeros for enabled collectors. A missing family
+    # means the collector wasn't available in this pass.
+    left = a.get("profile_flow", {})
+    flow = {key: value - left.get(key, 0) for key, value in b.get("profile_flow", {}).items()}
     stages = {}
     for name in a["pending_by_stage"].keys() | b["pending_by_stage"].keys():
         record = dict(opening=a["pending_by_stage"].get(name, 0), closing=b["pending_by_stage"].get(name, 0))
@@ -476,21 +554,36 @@ def endpoint(row):
 
 
 def delays(a, b):
+    bits = b.get("latency_bits", 0)
+    if bits not in (0, 5) or a.get("latency_bits", 0) != bits:
+        raise ValueError("Inconsistent worker histogram precision")
     result = {}
-    for k, hist in b["histograms"].items():
-        before = a["histograms"].get(k, {})
-        bins = [hist.get(str(i), 0) - before.get(str(i), 0) for i in range(64)]
-        if min(bins) < 0:
-            continue
-        n = sum(bins)
+    for k in sorted(a["histograms"].keys() | b["histograms"].keys()):
+        bins = Counter({int(i): v for i, v in b["histograms"].get(k, {}).items()})
+        bins.subtract({int(i): v for i, v in a["histograms"].get(k, {}).items()})
+        if any(v < 0 for v in bins.values()):
+            raise ValueError("Worker histogram reset within a measurement window")
+        n = sum(bins.values())
         if n:
             bucket = dict(n=n)
-            for p in (50, 95, 99):
-                i = next(i for i in range(64) if sum(bins[:i+1])*100 >= p*n)
-                bucket[f"p{p}"] = [i, i] if k.endswith("_items") else [
-                    1 << (i-1) if i else 0, (1 << i)-1 if i < 63 else None]
+            total = 0
+            for i, count in sorted(bins.items()):
+                total += count
+                for p in (50, 95, 99):
+                    if total * 100 >= p * n and f"p{p}" not in bucket:
+                        bucket[f"p{p}"] = delay_bounds(k, i, bits)
             result[k] = bucket
     return result
+
+
+def delay_bounds(key, index, bits):
+    if key.endswith("_items"):
+        return [index, index]
+    if bits and key.endswith("_ns"):
+        shift = max(0, (index >> bits) - 1)
+        low = (index - (shift << bits)) << shift
+        return [low, low + (1 << shift) - 1]
+    return [1 << (index - 1) if index else 0, (1 << index) - 1 if index < 63 else None]
 
 def scheduler(before, after, elapsed_ns):
     if before["start"] != after["start"] or "running_ns" not in before or "running_ns" not in after:
@@ -506,15 +599,27 @@ def scheduler(before, after, elapsed_ns):
 def site(symbol):
     """Stable groups for cross-checking wall stacks and user CPU samples."""
     symbol = symbol.lower()
+    # perf can leave Rust path components length-prefixed on the host.
+    if symbol.startswith(("_r", "_zn")) and "oeis_core" in symbol:
+        for component, group in (("supervisor", "supervision"), ("scheduler", "scheduling"),
+                                 ("shared_execution", "shared_execution"), ("retained", "retained"),
+                                 ("prepared", "execution")):
+            if component in symbol:
+                return group
     for label, parts in (
+        ("supervision", ("workers::supervisor", "workers::process", "oeis-worker-io")),
+        ("scheduling", ("workers::scheduler", "workers::binding::scheduler")),
+        ("shared_execution", ("shared_execution::",)),
+        ("retained", ("retained::", "retained_loops::", "parentpool", "looppool")),
+        ("sqlite", ("sqlite",)),
         ("allocation", ("alloc", "memcpy", "memmove", "dealloc")),
         ("qualification", ("qualif", "audit_job", "verified")),
         ("simplification", ("simplif", "rewrite")),
         ("solving", ("solver", "solve", "z3")),
         ("fitting", ("fit::", "fit_", "affine")),
-        ("execution", ("execute", "wasm", "interpret", "cranelift")),
-        ("data", ("sqlite", "catalog", "tested", "archive", "index", "lookup", "read_at")),
-        ("worker", ("recv", "send", "pickle", "collect_ready", "poll", "relay", "worker")),
+        ("execution", ("execute", "runtime::prepared", "wasm", "interpret", "cranelift")),
+        ("data", ("catalog", "tested", "archive", "index", "lookup", "read_at")),
+        ("worker", ("recv", "send", "pickle", "collect_ready", "collect_many", "poll", "supervisor", "worker")),
         ("training", ("backward", "adam", "torch", "aten", "forward", "optimizer", "encoder")),
         ("generation", ("writer", "decode", "sample", "grammar")),
         ("wait", ("sleep", "wait", "futex", "select")),
@@ -524,16 +629,34 @@ def site(symbol):
     return "unresolved"
 
 
+def native_site(symbol, library):
+    # The DSO disambiguates e.g. Z3's own rewriter from program simplification.
+    name = os.path.basename(library)
+    if name.startswith("libz3.so"):
+        return "z3_integer" if "mpn_manager::" in symbol or "mpz_manager<" in symbol else "solving"
+    if re.fullmatch(r"perf-\d+\.map", name) and symbol == "[unknown]":
+        return "anonymous"  # A JIT mapping alone cannot identify the runtime.
+    if name.startswith(("libsqlite3", "_sqlite3.")):
+        return "sqlite"
+    label = site(symbol)
+    if label == "unresolved" and name.startswith("_native."):
+        return "extension"
+    return label
+
+
 def native_sites(lines, roles):
     totals = defaultdict(Counter)
     lost = 0
     for line in lines:
         if "PERF_RECORD_LOST" in line:
             lost += 1
-        match = re.match(r"\s*(\d+)(?:/\d+)?\s+(\d+)\s+(.+)", line)
+            continue
+        # -G prints one instruction per sample. Discard addresses, symbols
+        # and paths after classification, including paths with spaces.
+        match = re.match(r"\s*(\d+)(?:/\d+)?\s+(\d+)\s+(?:0x)?[0-9a-fA-F]+\s+(.+?)\s+\((.*)\)\s*$", line)
         if match:
-            pid, period, symbol = match.groups()
-            totals[roles.get(pid, "unresolved")][site(symbol)] += int(period)
+            pid, period, symbol, library = match.groups()
+            totals[roles.get(pid, "unresolved")][native_site(symbol, library)] += int(period)
     return dict(by_role_ns=dict(totals), lost_records=lost,
                 sampled_ns=sum(sum(v.values()) for v in totals.values()))
 

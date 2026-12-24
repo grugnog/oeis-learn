@@ -84,25 +84,23 @@ A reusable rewrite must preserve meaning across its permitted bindings or establ
 preconditions again after each fit. Always qualify the selected executable independently
 against published catalog pairs. Only those pairs contribute to a qualification band.
 
-By default, compare every changed pair of bound programs over the full comparison window
-under the same execution rules and limits. Record fresh comparisons, exact reuse of prior
-evidence and unchecked pairs separately. Reject a changed integer, changed invalid-operation
-behavior or loss of a returned value. Keep the original on rejection or inconclusive evidence.
-Record recovery of a value from resource exhaustion as an improvement only when observed.
-An unchecked pair supplies no evidence of agreement or improvement.
+Ordinary training qualifies the simplified executable directly. Record unchecked pairs
+separately from fresh comparisons and exact reuse of prior evidence. An unchecked pair
+supplies no evidence of agreement or improvement. Qualification alone cannot detect every
+regression or recover an original that would have qualified. Keep the
+[decision and rollback](../../specs/007-optimize-discovery-throughput/deferred-comparison.md#post-profile-policy)
+with the evidence for the change.
 
-First improve comparison performance and reuse exact results. The maintainer may then
-authorize a lower comparison rate for a specific rule set and version only when both conditions
-hold.
+When testing simplification changes, compare every changed pair of bound programs over
+the full comparison window under the same execution rules and limits. Reject a changed
+integer, changed invalid-operation behavior or loss of a returned value. Keep the original
+on rejection or inconclusive evidence. Record recovery of a value from resource exhaustion
+as an improvement only when observed.
 
-- Matched workloads show a material remaining cost and a measurable end-to-end benefit
-  from reducing coverage. The decision records the rate, expected misses and detection delay.
-- Rule review, regression tests, seeded differential tests and full comparisons on both
-  representative and held-back programs establish trust with no unexplained discrepancies.
-
-Keep full comparisons for known regressions, any new, changed or untrusted rule and every
-case that depends on comparison to justify a binding. Changes affecting behavior invalidate
-trust. On contrary evidence, restore full checking, disable the suspect rules, fall back to
+Require rule review, regression tests, seeded differential tests and full comparisons on
+representative and held-back programs for new or changed rules. Do not rely on an
+unchecked comparison to justify a binding. Changes affecting behavior invalidate trust.
+On contrary evidence, restore full checking, disable the suspect rules, fall back to
 originals and identify and requalify affected discoveries. Preserve earlier results and
 checkpoints under the policies that produced them.
 
@@ -123,4 +121,4 @@ incompatible changes to principles, a minor version for compatible additions, an
 clarifications. The previous project’s
 rules remain available in the [legacy constitution](https://github.com/grugnog/oeis-learn/blob/9e066e3198d190a3436075d93d22456ee73298ea/.specify/memory/constitution.md).
 
-**Version**: 3.0.0-draft.1 | **Ratified**: Pending | **Last Amended**: 2026-12-13
+**Version**: 3.0.0-draft.2 | **Ratified**: Pending | **Last Amended**: 2026-12-24

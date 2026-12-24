@@ -270,8 +270,9 @@ def test_rewrite_alerts_distinguish_numeric_from_resource_failures():
     lines = "\n".join(frame(row, row, row, 0, False))
     assert "G3 (saved)   10 compared" in lines and "ALERT  Resource exhaustion   2" in lines
     assert "Numeric disagreement" not in lines and "select=2" in lines
-    row["pending_rewrite_metrics"] = dict(saved, generation=4, attempts=11, inconclusive=1,
+    row["pending_rewrite_metrics"] = dict(saved, generation=4, attempts=11, inconclusive=1, unchecked=57,
                                           alerts=dict(numeric_disagreement=1, resource_exhaustion=0))
     lines = "\n".join(frame(row, row, row, 0, False))
     assert "G4 (in progress)" in lines and "ALERT  Numeric disagreement   1" in lines
     assert "Attempts without comparison evidence   1" in lines
+    assert "57 skipped" in lines

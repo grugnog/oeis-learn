@@ -1,85 +1,93 @@
-"""Reproducible reference/device comparisons for Spec 005."""
+"""Differential decoder tests against Rust masks, draws, faults and saved continuation."""
 
-from collections import Counter
-from contextlib import ExitStack, closing, nullcontext
+from contextlib import ExitStack, closing
 import hashlib
 from itertools import zip_longest
 import json
 from math import isfinite
-from pathlib import Path
+import os
 import random
+import shutil
+from unittest.mock import patch
 
+import pytest
 import torch
 
 from oeis_learn import _native
 from oeis_learn.archive_reader import latest, open_reader, publication
-from oeis_learn.learning import Learner, compact_model, compact_weights_digest
-from oeis_learn.state import check_model_receipt, fsync_directory, load_checkpoint, saved_status
+from oeis_learn.device_grammar import DeviceGrammar, supported
+from oeis_learn.learning import Learner, compact_weights_digest
+from oeis_learn.state import check_model_receipt, saved_status
 from oeis_learn.writer import VOCAB
-from oeis_learn.writer_variants import DEFAULT_VARIANT, VARIANTS
+from oeis_learn.writer_variants import DEFAULT_VARIANT
 
-from .sampler_files import atomic_output, file_digest
-from .sampler_validation import FORBIDDEN, IncompleteEvidence, digest, fixed_layout, resume_release_evidence
+FORBIDDEN = (
+    ("pad", 4, (), "pad"),
+    ("bos", 4, (), "bos"),
+    ("negative_id", 4, (), -1),
+    ("out_of_range", 4, (), 37),
+    ("budget", 4, ("body", "return"), "add"),
+    ("exhausted_reference", 8, ("big_local", "body", "return", "get"), "next"),
+    ("set_active_counter", 128, ("ctrl_local", "body", "loop", "use", "ctrl0"), "set_ctrl"),
+    ("reuse_active_counter", 128, ("ctrl_local", "body", "loop", "use", "ctrl0"), "loop"),
+)
 
 
-def read_model(state, *, immutable=False):
-    """Check the selected compact model against its durable publication."""
-    state = Path(state)
-    with closing(open_reader(state, immutable=immutable)) as db:
-        db.execute("BEGIN")
-        head = latest(db)
-        if head is None:
-            raise ValueError("no completed sampler publication")
-        generation, _ = head
-        model_file = state / f"model-{generation:08d}.pt"
-        receipt, summary, bundle = publication(db, generation)
-        weights = summary.get("compact_weights_sha256")
-        if model_file.is_symlink():
-            raise ValueError("compact model points outside the selected head publication")
-        if model_file.is_file() and weights:
-            model = torch.load(model_file, map_location="cpu", weights_only=True)
-        else:
-            if bundle != f"generation-{generation:08d}.pt":
-                raise ValueError("invalid sampler checkpoint path")
-            saved = load_checkpoint(state / bundle, receipt["checkpoint_digest"])
-            if (saved["generation"], saved["revision"]) != (generation, receipt["catalog_revision"]):
-                raise ValueError("sampler checkpoint differs from its publication")
-            model = compact_model(saved["learner"], receipt)
-        if weights:
-            try:
-                check_model_receipt(model, receipt, weights)
-            except ValueError as error:
-                raise ValueError(f"compact model differs from the selected head publication: {error}") from error
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def variant_cases(names):
+    # Keep every Inductor replay in one process, including the compiled
+    # parameter in tests that also exercise the Rust and Triton variants.
+    marks = {"compiled": pytest.mark.serial, "triton-fused-graph": pytest.mark.triton}
+    return [pytest.param(name, marks=marks.get(name, ())) for name in names]
+
+
+def require_variant(name):
+    if name == "triton-fused-graph":
+        if os.environ.get("TRITON_INTERPRET") != "1":
+            pytest.skip("set TRITON_INTERPRET=1 for CPU kernel replay")
+        pytest.importorskip("triton")
+
+
+def check_device_shape(_memory, _padding, budgets):
+    """Exercise device code on CPU while retaining its batch and budget limits."""
+    return None if supported(budgets) else "unsupported shape"
+
+
+def fixed_layout():
+    rng = random.Random(9517)
+    return [("ordinary", start, [min(128, 4 + int(rng.expovariate(1 / 16))) for _ in range(64)])
+            for start in range(0, 256, 64)] + [
+        ("partial", 0, [4, 8, 12, 20, 36, 64, 128]),
+        ("singleton", 0, [128]),
+        ("simultaneous", 0, [4] * 8),
+        ("tail", 0, [4] * 31 + [128] + [4] * 32),
+    ]
+
+
+def read_model(state):
+    """Load the compact model exported by the test's latest completed save."""
+    with closing(open_reader(state)) as db:
+        generation, _ = latest(db)
+        receipt, summary, _ = publication(db, generation)
+    model = torch.load(state / f"model-{generation:08d}.pt", map_location="cpu", weights_only=True)
+    check_model_receipt(model, receipt, summary["compact_weights_sha256"])
     return model
 
 
-def visible_prompts(catalog, revision, count):
-    reader = _native.CatalogReader(str(catalog))
-    if reader.revision != revision:
-        raise ValueError("sampler catalog differs from the publication")
-    prompts, cursor = [], ""
-    while len(prompts) < count:
-        page = json.loads(reader.page(cursor, min(128, count - len(prompts))))
-        if not page:
-            raise ValueError(f"only {len(prompts)} usable prompts in the pinned catalog")
-        prompts.extend(row["prompt"] for row in page if row["prompt"] is not None)
-        cursor = page[-1]["entry"]
-    return prompts
-
-
-def fixed_cases(prompts):
-    if len(prompts) < 256:
-        raise ValueError("the replay panel needs 256 ordered prompts")
-    return [(kind, prompts[start:start + len(budgets)], budgets) for kind, start, budgets in fixed_layout()]
-
-
-def prepare(state, catalog, device, *, immutable=False):
-    model = read_model(state, immutable=immutable)
+def prepare(state, catalog, device):
+    model = read_model(state)
     learner = Learner(device)
     learner.load_compact(model)
-    prompts = visible_prompts(catalog, model["publication"]["catalog_revision"], 256)
+    reader = _native.CatalogReader(str(catalog))
+    assert reader.revision == model["publication"]["catalog_revision"]
+    prompts = [row["prompt"] for row in json.loads(reader.page("", 256))]
+    assert len(prompts) == 256 and all(prompts)
     cases = []
-    for index, (kind, rows, budgets) in enumerate(fixed_cases(prompts)):
+    for index, (kind, start, budgets) in enumerate(fixed_layout()):
+        rows = prompts[start:start + len(budgets)]
         memory, padding = learner.encode(rows)
         case = dict(kind=kind, prompts=rows, budgets=budgets, seed=95000 + index,
                     memory=memory, padding=padding)
@@ -92,23 +100,7 @@ def prepare(state, catalog, device, *, immutable=False):
             else:
                 raise ValueError("could not freeze a real late-middle-row replay")
         cases.append(case)
-    panels = []
-    with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
-        for case in cases:
-            torch.manual_seed(case["seed"])
-            panels.append(dict(panel_case(case), memory_sha256=tensor_digest(case["memory"]),
-                               padding_sha256=tensor_digest(case["padding"]),
-                               start_rng_sha256=digest(generator_states(device))))
-    identity = dict(publication=model["publication"], weights_sha256=compact_weights_digest(model), panels=panels,
-                    prompt_sha256=digest(prompts), vocabulary_sha256=digest(VOCAB),
-                    torch=str(torch.__version__), hip=torch.version.hip, device=str(device))
-    return learner, cases, identity
-
-
-def save_json(path, value):
-    with atomic_output(Path(path)) as stream:
-        stream.write((json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n").encode())
-    fsync_directory(Path(path).parent)
+    return learner, cases
 
 
 def numeric_values(tensor):
@@ -200,8 +192,6 @@ def check_forbidden(device, factory):
 
 def replay_difference(receipt, device, *, factory=None, writer=None, cases=None):
     """Recreate a grammar transition or rerun a real sample from its pinned inputs."""
-    from oeis_learn.device_grammar import DeviceGrammar
-
     device = torch.device(device)
     if "outcomes" in receipt and writer is not None and cases is not None:
         case = next((case for case in cases if panel_case(case) == receipt["case"]), None)
@@ -210,7 +200,7 @@ def replay_difference(receipt, device, *, factory=None, writer=None, cases=None)
         backend = receipt["backend"]
         try:
             compare_draws(observed_case(writer, case, "reference"), observed_case(writer, case, backend),
-                          case, receipt["model"], backend=backend)
+                          case, backend=backend)
         except ReplayDifference as error:
             return error.receipt
         raise ValueError("the pinned sample no longer reproduces the recorded difference")
@@ -230,53 +220,25 @@ def replay_difference(receipt, device, *, factory=None, writer=None, cases=None)
         return dict(receipt, **repeats)
     if "outcomes" in receipt:
         raise ValueError("load the frozen writer and encoded cases to replay this sample")
-    if "live_rows" in receipt:
-        try:
-            check_grammar(device, model_identity=receipt["model"], factory=factory, replay_panel=receipt["case"])
-        except ReplayDifference as error:
-            if digest(error.receipt) == digest(receipt):
-                return error.receipt
-            raise ValueError(f"frozen grammar panel produced a different first difference: {error}") from error
-        raise ValueError("the frozen grammar panel no longer reproduces the recorded difference")
-    native, grammar, rows = grammar_prefix(receipt["budget"], receipt["prefix"], device, factory or DeviceGrammar)
-    expected = native_mask(native, 1).to(device)
-    actual = grammar.options(rows).mask.clone()
-    if receipt["omitted_token"] is not None:
-        actual[0, receipt["omitted_token"]] = False
-    scores = torch.tensor([[float(value) for value in receipt["scores"]]], dtype=torch.float32, device=device)
-    replayed = dict(receipt, expected=expected[0].tolist(), actual=actual[0].tolist(),
-                    expected_probabilities=numeric_values(masked_probabilities(scores, expected)[0]),
-                    actual_probabilities=numeric_values(masked_probabilities(scores, actual)[0]))
-    if receipt["phase"] in ("transition", "render"):
-        token = receipt["selected"]
-        native.step([token])
-        grammar.advance(rows, grammar.options(rows), torch.tensor([token], device=device), len(receipt["prefix"]))
-        if receipt["phase"] == "transition":
-            replayed.update(expected_status=[native.minimums()[0], 0], actual_status=grammar.boundary(rows)[0].tolist())
-        else:
-            expected_history = receipt["prefix"] + [token]
-            actual_history = grammar.history[0, :len(expected_history)].tolist()
-            program, = native.finish()
-            try:
-                rendered, = _native.render_batch([receipt["budget"]], [actual_history])
-            except (OverflowError, ValueError) as error:
-                rendered = {"error": str(error)}
-            replayed.update(expected_history=expected_history, actual_history=actual_history,
-                            expected_program=program, actual_program=rendered)
-    return replayed
+    # Reproduce the entire batch. A fault may depend on the other live rows.
+    try:
+        check_grammar(device, factory=factory, replay_panel=receipt["case"])
+    except ReplayDifference as error:
+        if error.receipt == receipt:
+            return error.receipt
+        raise ValueError(f"frozen grammar panel produced a different first difference: {error}") from error
+    raise ValueError("the frozen grammar panel no longer reproduces the recorded difference")
 
 
 @torch.no_grad()
-def check_grammar(device, *, omit_choice=False, model_identity=None, factory=None, replay_panel=None):
-    from oeis_learn.device_grammar import DeviceGrammar
-
+def check_grammar(device, *, omit_choice=False, factory=None, replay_panel=None):
     factory = factory or DeviceGrammar
     fixed = directed_histories()
     cases = [(4, fixed[0])] if omit_choice else (
         [(budget, None) for budget in range(4, 129)] + [(len(row), row) for row in fixed]
     )
     checked, exact, budgets_seen = 0, set(), set()
-    prefixes_by_budget, seen, advanced = Counter(), Counter(), Counter()
+    seen, advanced = set(), set()
     panels = [(start, cases[start:start + 64]) for start in range(0, len(cases), 64)]
     if replay_panel is not None:
         start = replay_panel["panel"]
@@ -313,7 +275,7 @@ def check_grammar(device, *, omit_choice=False, model_identity=None, factory=Non
                 return ReplayDifference(dict(
                     phase=phase, case=case, row=start + row, step=step, live_rows=[start + i for i in alive],
                     budget=budgets[row], remaining=budgets[row] - step, prefix=histories[row].copy(),
-                    rng_state=[rng_version, list(rng_words), gaussian], model=model_identity,
+                    rng_state=[rng_version, list(rng_words), gaussian],
                     omitted_token=omitted, selected=chosen,
                     scores=numeric_values(scores[column]), expected=expected[column].tolist(),
                     actual=actual[column].tolist(), expected_probabilities=numeric_values(expected_probs[column]),
@@ -336,9 +298,8 @@ def check_grammar(device, *, omit_choice=False, model_identity=None, factory=Non
                 selected[row] = chosen
                 tokens.append(chosen)
                 seen.update(allowed)
-                advanced[chosen] += 1
+                advanced.add(chosen)
                 budgets_seen.add(budget)
-                prefixes_by_budget[str(budget)] += 1
                 if chosen == VOCAB.index("eos") and step + 1 == budget:
                     exact.add(budget)
             checked += len(alive)
@@ -381,9 +342,8 @@ def check_grammar(device, *, omit_choice=False, model_identity=None, factory=Non
         return
     return dict(budgets=sorted(budgets_seen), tokens=[VOCAB[token] for token in sorted(seen)], prefixes=checked,
                 advanced=[VOCAB[token] for token in sorted(advanced)],
-                families={VOCAB[token]: dict(allowed=n, advanced=advanced[token]) for token, n in sorted(seen.items())},
                 probabilities_checked=len(VOCAB) * checked, exact_four=4 in exact, exact_128=128 in exact,
-                prefixes_by_budget=dict(prefixes_by_budget), rejections=check_forbidden(device, factory))
+                rejections=check_forbidden(device, factory))
 
 
 def generator_states(device):
@@ -425,8 +385,7 @@ def open_replay_run(catalog, path, device, backend, variant=DEFAULT_VARIANT):
     run = Run(catalog, path, mode, writer_backend=backend, writer_variant=variant if backend == "device" else None, seed=953,
               proposal_batch_size=64, training_batch_size=8, fast_workers=1, solver_workers=1, check_workers=1)
     if mode == "cpu":
-        from oeis_learn.device_grammar import supported
-        run.writer.unsupported_device_batch = lambda _m, _p, budgets: None if supported(budgets) else "unsupported shape"
+        run.writer.unsupported_device_batch = check_device_shape
     return run
 
 
@@ -436,8 +395,6 @@ def model_row(prompt, program, version):
 
 def record_decode(run):
     """Observe each original row's budget and raw tokens before the archive stores rendered work."""
-    from unittest.mock import patch
-
     previous = run.writer.sample_observer
     sample = run.writer.sample
     receipts = []
@@ -467,9 +424,8 @@ def record_decode(run):
         receipts, (row for page in run.decoded_pages for row in page), strict=True)]
     pages = [[model_row(prompt, program, run.proposal_version) for prompt, program in page]
              for page in run.decoded_pages]
-    return dict(backend=run.writer.last_sample_backend, rows=len(work), tokens=sum(len(row["raw"]) for row in work),
+    return dict(rows=len(work), tokens=sum(len(row["raw"]) for row in work),
                 steps=run.writer.decoder_steps - steps_before, pages=pages,
-                inputs_sha256=digest([(row["entry"], row["prompt"], row["budget"]) for row in work]),
                 work_sha256=digest(work))
 
 
@@ -478,19 +434,41 @@ def evidence_seals(run):
         "SELECT entry, structure, digest FROM evidence_seals ORDER BY entry, structure")]
 
 
-def check_resume(catalog, work, device, *, entry, program, model=None, variant=DEFAULT_VARIANT):
-    """Compare independent executions to one uninterrupted reference stream."""
-    import shutil
-    from unittest.mock import patch
+def check_page_releases(row):
+    first, buffered, fresh = (row[key] for key in ("first_pages", "buffered_pages", "fresh_pages"))
+    if (len(first) != 1 or not buffered or not fresh or first + buffered != row["first_decode"]["pages"]
+            or fresh != row["fresh_decode"]["pages"]):
+        raise ValueError("released model pages differ from the decoded page boundaries or rows")
+    for key, version in (("first_decode", row["buffered_version"]), ("fresh_decode", row["fresh_version"])):
+        sample = row[key]
+        assert sample["rows"] == sum(map(len, sample["pages"]))
+        for page in sample["pages"]:
+            assert 1 <= len(page) <= 8 and all(entry and v == version for entry, _, _, v in page)
+    assert row["at_save"]["weights_sha256"] != row["initial"]["weights_sha256"]
+    assert row["end"]["version"] == row["fresh_version"]
+    for before, after, key, pages in (("initial", "at_save", "first_decode", first),
+                                      ("at_save", "end", "fresh_decode", buffered + fresh)):
+        a, b, decode = row[before], row[after], row[key]
+        assert b["released_pages"] - a["released_pages"] == len(pages)
+        assert b["decoded_tokens"] - a["decoded_tokens"] == decode["tokens"]
+        assert b["decoder_steps"] - a["decoder_steps"] == decode["steps"]
 
-    device = torch.device(device)
-    base = Path(work) / "sealed"
+
+def save_reference(catalog, work, device, entry, program):
+    base = work / "sealed"
     with closing(open_replay_run(catalog, base, device, "reference")) as run:
-        if model is not None:
-            run.learner.load_compact(model)
         run.submit(json.loads(run.reader.prompt(entry)), program)
         run.drain()
         run.save()
+        seals = evidence_seals(run)
+        assert seals, "recovery fixture has no sealed discovery"
+    return base, seals
+
+
+def check_resume(catalog, work, device, *, entry, program, variant=DEFAULT_VARIANT):
+    """Compare independent executions to one uninterrupted reference stream."""
+    device = torch.device(device)
+    base, _ = save_reference(catalog, work, device, entry, program)
 
     def release(run, *, first=False):
         proposals, pages = [], []
@@ -529,7 +507,7 @@ def check_resume(catalog, work, device, *, entry, program, model=None, variant=D
                     end=run_state(run))
 
     receipts = {}
-    trials = [
+    transitions = [
         ("uninterrupted", "reference", "reference"),
         ("reference-to-reference", "reference", "reference"),
         ("reference-to-device", "reference", "device"),
@@ -537,9 +515,9 @@ def check_resume(catalog, work, device, *, entry, program, model=None, variant=D
     ]
     if variant.endswith("-graph"):
         # Keep the same captured parameter addresses across a real update.
-        trials.append(("device-uninterrupted", "device", "device"))
-    for name, before, after in trials:
-        path = shutil.copytree(base, Path(work) / name)
+        transitions.append(("device-uninterrupted", "device", "device"))
+    for name, before, after in transitions:
+        path = shutil.copytree(base, work / name)
         python_rng = random.getstate()
         try:
             random.seed(953)
@@ -553,7 +531,7 @@ def check_resume(catalog, work, device, *, entry, program, model=None, variant=D
                     raise ValueError("replay needs one optimizer update with remaining buffered pages")
                 buffered_sha256 = digest(list(run.decoded_pages))
                 at_save = run_state(run)
-                receipt = dict(seed=953, initial=initial, first_decode=first_decode, first_pages=first_pages,
+                receipt = dict(initial=initial, first_decode=first_decode, first_pages=first_pages,
                                first_page_sha256=digest(page),
                                buffered_sha256=buffered_sha256, at_save=at_save)
                 if name in ("uninterrupted", "device-uninterrupted"):
@@ -567,15 +545,12 @@ def check_resume(catalog, work, device, *, entry, program, model=None, variant=D
                     receipt.update(finish(run))
         finally:
             random.setstate(python_rng)
-        resume_release_evidence(receipt)
+        check_page_releases(receipt)
         receipts[name] = receipt
     reference = receipts["uninterrupted"]
     for name, row in receipts.items():
         for key, expected in reference.items():
-            actual = row[key]
-            if key in ("first_decode", "fresh_decode"):
-                actual = dict(actual, backend="reference")
-            if actual != expected:
+            if row[key] != expected:
                 raise ValueError(f"{name} diverged from uninterrupted reference in {key}")
     return receipts
 
@@ -587,13 +562,11 @@ def sample_case(writer, case, backend, *, reset=True):
     before = writer.decoded_tokens, writer.decoder_steps
     programs = writer.sample(case["memory"], case["padding"], case["budgets"])
     return dict(programs=programs, tokens=writer.decoded_tokens - before[0], steps=writer.decoder_steps - before[1],
-                waits=writer.last_sample_waits, max_group=writer.last_sample_max_group,
+                waits=writer.last_sample_waits,
                 backend=writer.last_sample_backend, fallback=writer.last_sample_fallback)
 
 
 def observed_case(writer, case, backend):
-    from unittest.mock import patch
-
     device = case["memory"].device
     trace, attention = [], []
     visible = (~case["padding"]).cpu().tolist()
@@ -668,7 +641,7 @@ def correct_attention(step, case):
     )
 
 
-def compare_draws(reference, actual, case, identity, *, backend="device"):
+def compare_draws(reference, actual, case, *, backend="device"):
     expected, observed = reference[1], actual[1]
     want, got = reference[0], actual[0]
     prefixes = [[] for _ in case["budgets"]]
@@ -695,7 +668,7 @@ def compare_draws(reference, actual, case, identity, *, backend="device"):
                     for side, sample in (("reference", want), ("device", got))}
         return ReplayDifference(dict(
             phase=phase, case=panel_case(case), row=row, choice=index, prefix=prefix, budget=case["budgets"][row],
-            remaining=case["budgets"][row] - len(prefix), model=identity, backend=backend,
+            remaining=case["budgets"][row] - len(prefix), backend=backend,
             expected_draw=selected(left), actual_draw=selected(right), outcomes=outcomes,
             expected_pre_rng=pre_rng(left, want, expected), actual_pre_rng=pre_rng(right, got, observed), **extra,
         ))
@@ -725,7 +698,7 @@ def compare_draws(reference, actual, case, identity, *, backend="device"):
             prefixes[row].append(token)
     keys = ("programs", "tokens", "steps", "start_rng", "rng", "next_draw")
     if (any(want[k] != got[k] for k in keys) or want["backend"] != "reference" or got["backend"] != backend
-            or any(arm["error"] or arm["fallback"] for arm in (want, got))):
+            or any(sample["error"] or sample["fallback"] for sample in (want, got))):
         row = next((i for i, (a, b) in enumerate(zip_longest(want["programs"] or [], got["programs"] or []))
                     if a != b), 0)
         left = next((step for step in reversed(expected) if row in step["rows"]), None)
@@ -733,34 +706,22 @@ def compare_draws(reference, actual, case, identity, *, backend="device"):
         raise difference("finished output or fallback", row, left, right, len(expected), reference=want, device=got)
 
 
-def check_draws(writer, cases, identity):
-    receipts = []
+def check_draws(writer, cases):
+    results = []
     for case in cases:
-        observations = {key: observed_case(writer, case, backend)
-                        for key, backend in (("reference", "reference"), ("repeat", "reference"), ("device", "device"))}
-        reference = observations["reference"]
-        compare_draws(reference, observations["repeat"], case, identity, backend="reference")
-        compare_draws(reference, observations["device"], case, identity)
-        arms = {}
-        for name, (sample, trace) in observations.items():
-            arms[name] = dict(
-                backend=sample["backend"], tokens=sample["tokens"], steps=sample["steps"],
-                program_sha256=digest(sample["programs"]), start_rng_sha256=digest(sample["start_rng"]),
-                final_rng_sha256=digest(sample["rng"]), next_draw=sample["next_draw"],
-                draws_sha256=digest([(step["rows"], step["version"], step["draws"]) for step in trace]),
-                attention_sha256=digest([step["attention"] for step in trace]),
-                choice_widths=[len(step["rows"]) for step in trace],
-                middle_survivor_steps=sum(step["rows"] == [31] for step in trace),
-            )
-        if case["kind"] == "tail" and not arms["reference"]["middle_survivor_steps"]:
+        reference = observed_case(writer, case, "reference")
+        compare_draws(reference, observed_case(writer, case, "reference"), case, backend="reference")
+        compare_draws(reference, observed_case(writer, case, "device"), case)
+        sample, trace = reference
+        if case["kind"] == "tail" and not any(step["rows"] == [31] for step in trace):
             raise ValueError("the frozen tail sample did not have a lone middle survivor")
-        receipts.append(dict(panel_case(case), steps=arms["reference"]["steps"], arms=arms))
-    return receipts
+        # Retain a small signature to compare a later replay after graph capture.
+        results.append(dict(kind=case["kind"], steps=sample["steps"], sample=digest(sample),
+                            draws=digest([(s["rows"], s["version"], s["draws"], s["attention"]) for s in trace])))
+    return results
 
 
 def check_faults(writer, case):
-    from unittest.mock import patch
-
     reference = sample_case(writer, case, "reference")
     device = case["memory"].device
     expected_rng = generator_states(device)
@@ -792,22 +753,10 @@ def check_faults(writer, case):
     return dict(recoverable=retry["fallback"], unsupported=unsupported["fallback"])
 
 
-def check_run_faults(catalog, work, device, *, entry, program, model=None, variant=DEFAULT_VARIANT):
+def check_run_faults(catalog, work, device, *, entry, program, variant=DEFAULT_VARIANT):
     """Exercise retry and rollback through the coordinator on private sealed copies."""
-    import shutil
-    from unittest.mock import patch
-
-    work, device = Path(work), torch.device(device)
-    base = work / "sealed"
-    with closing(open_replay_run(catalog, base, device, "reference")) as run:
-        if model is not None:
-            run.learner.load_compact(model)
-        run.submit(json.loads(run.reader.prompt(entry)), program)
-        run.drain()
-        run.save()
-        seals = evidence_seals(run)
-        if not seals:
-            raise ValueError("recovery fixture has no sealed discovery")
+    device = torch.device(device)
+    base, seals = save_reference(catalog, work, device, entry, program)
     opening = saved_status(base, immutable=True)
     published = opening["save_generation"], opening["checkpoint_digest"]
     credit = ("solved_full", "solved_short", "verified_structures")
@@ -877,7 +826,8 @@ def check_run_faults(catalog, work, device, *, entry, program, model=None, varia
     with closing(open_replay_run(catalog, unsafe, device, "device", variant)) as run:
         stopped = step(run, "unsafe")
     current = saved_status(unsafe, immutable=True)
-    bundle_sha256 = file_digest(unsafe / f"generation-{published[0]:08d}.pt")
+    with (unsafe / f"generation-{published[0]:08d}.pt").open("rb") as stream:
+        bundle_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     stopped.update(save_generation=current["save_generation"], checkpoint_digest=current["checkpoint_digest"],
                    bundle_sha256=bundle_sha256)
     if (stopped["save_generation"], stopped["checkpoint_digest"], bundle_sha256) != (*published, published[1]):
@@ -895,228 +845,3 @@ def check_run_faults(catalog, work, device, *, entry, program, model=None, varia
                    prior_seals_sha256=digest(evidence_seals(run)), tokens=run.writer.decoded_tokens)
     return dict(publication=dict(generation=published[0], digest=published[1]), reference=reference, retry=retry,
                 unsafe=stopped, reference_restart=resumed, cpu_reopen=cpu, device=device.type)
-
-
-def warm_pair(writer, cases, *, repetitions=5):
-    import time
-    from .sampler_validation import alternating
-
-    device = cases[0]["memory"].device
-    began = time.monotonic_ns()
-    for mode in ("reference", "device"):
-        for case in cases:
-            warmup = sample_case(writer, case, mode)
-            if warmup["backend"] != mode or warmup["fallback"] is not None:
-                raise ValueError(f"{mode} fell back during sampler warm-up")
-
-    warmup_ns = time.monotonic_ns() - began
-    captures = writer.variant_stats()["captures"]
-
-    def time_arm(mode):
-        rows, details = {}, []
-        writer.backend = mode
-        for case in cases:
-            torch.manual_seed(case["seed"])
-            start_rng_sha256 = digest(generator_states(device))
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-            tokens, steps = writer.decoded_tokens, writer.decoder_steps
-            start = time.monotonic_ns()
-            programs = writer.sample(case["memory"], case["padding"], case["budgets"])
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-            elapsed = time.monotonic_ns() - start
-            if writer.last_sample_backend != mode or writer.last_sample_fallback:
-                raise ValueError(f"{mode} fell back in a timed sampler call")
-            row = rows.setdefault(case["kind"], dict(elapsed_ns=0, tokens=0, steps=0, waits=0,
-                                                    max_group=0, program_sha256=[]))
-            detail = dict(panel_case(case), elapsed_ns=elapsed, tokens=writer.decoded_tokens - tokens,
-                          steps=writer.decoder_steps - steps, backend=mode, waits=writer.last_sample_waits,
-                          max_group=writer.last_sample_max_group, program_sha256=digest(programs),
-                          start_rng_sha256=start_rng_sha256)
-            for key in ("elapsed_ns", "tokens", "steps", "waits"):
-                row[key] += detail[key]
-            row["max_group"] = max(row["max_group"], detail["max_group"])
-            row["program_sha256"].append(detail["program_sha256"])
-            details.append(detail)
-        return dict(rows, cases=details)
-
-    pairs = []
-    # An unexpected compilation would contaminate the warmed timings.
-    with torch.compiler.set_stance("fail_on_recompile") if writer.variant == "compiled" else nullcontext():
-        for index in range(1, repetitions + 1):
-            order = alternating(index)
-            arms = {mode: time_arm(mode) for mode in order}
-            for reference, candidate in zip(arms["reference"]["cases"], arms["device"]["cases"], strict=True):
-                if any(candidate[field] != reference[field] for field in ("tokens", "steps", "program_sha256")):
-                    raise ValueError(f"{reference['kind']} timed calls changed the reference output or work")
-            pairs.append(dict(order=order, **arms))
-    return dict(variant=writer.variant, pairs=pairs, warmup_ns=warmup_ns,
-                timed_captures=writer.variant_stats()["captures"] - captures)
-
-
-def require_writer(result, backend, phase):
-    if result["backend"] != backend or result["fallback"]:
-        raise ValueError(f"{backend} fell back during {phase}: {result['fallback']}")
-
-
-def sampler_work(result):
-    return {key: result[key] for key in ("backend", "fallback", "tokens", "steps")} | {
-        "program_sha256": digest(result["programs"])}
-
-
-def trace_case(writer, case, backend, output):
-    """Use the PyTorch ROCm activity collector on a separate warmed fixed batch."""
-    from oeis_learn.timing import CoordinatorTiming
-    from .sampler_validation import summarize_trace
-
-    device = case["memory"].device
-    gpu = torch.profiler.ProfilerActivity.CUDA  # PyTorch uses this activity name for HIP.
-    if gpu not in torch.profiler.supported_activities():
-        raise IncompleteEvidence("this PyTorch/ROCm build cannot collect kernel and HIP API events")
-    warmup = sample_case(writer, case, backend)
-    require_writer(warmup, backend, "trace warm-up")
-    torch.cuda.synchronize(device)
-    torch.cuda.reset_peak_memory_stats(device)
-    starting_bytes = torch.cuda.memory_allocated(device)
-    timer = CoordinatorTiming(True)
-    timer.trace = lambda phase: torch.profiler.record_function(f"oeis.{phase}")
-    previous = writer.timing
-    writer.timing = timer
-    torch.manual_seed(case["seed"])
-    try:
-        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU, gpu]) as profile:
-            with timer.span("sample"):
-                result = sample_case(writer, case, backend, reset=False)
-            with torch.profiler.record_function("oeis.harness_fence"):
-                torch.cuda.synchronize(device)
-    finally:
-        writer.timing = previous
-    profile.export_chrome_trace(str(output))
-    require_writer(result, backend, "traced sampler call")
-    receipt = summarize_trace(json.loads(output.read_text())["traceEvents"])
-    if (not receipt["kernels"] or receipt["completion_waits"] != result["waits"]
-            or receipt["observed_choices"] != result["steps"] or receipt["terminal_checks"] != 1):
-        raise IncompleteEvidence(f"incomplete {backend} ROCm trace: {receipt['completion_waits']} captured of "
-                                 f"{result['waits']} completion dependencies and {receipt['observed_choices']} "
-                                 f"choices of {result['steps']}")
-    receipt.update(steps=result["steps"], tokens=result["tokens"], warmup=sampler_work(warmup),
-                   scheduled_max_group=result["max_group"],
-                   scheduled_completion_waits=result["waits"], program_sha256=digest(result["programs"]),
-                   trace_sha256=file_digest(output),
-                   peak_extra_allocated_bytes=torch.cuda.max_memory_allocated(device) - starting_bytes,
-                   grammar_storage_bytes=timer.counters["decode_grammar_storage_bytes"],
-                   host_width_counts={k: v for k, v in timer.counters.items() if k.startswith("decode_rows_")})
-    return receipt
-
-
-def main(argv=None):
-    import argparse
-    from tempfile import TemporaryDirectory
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("checks", "trace", "fixed", "reproduce"))
-    parser.add_argument("--catalog", required=True, type=Path)
-    parser.add_argument("--state", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--immutable-source", action="store_true")
-    from oeis_learn.device_grammar import DeviceGrammar, grammar_factory
-    parser.add_argument("--variant", choices=VARIANTS, help="implementation pinned for comparison")
-    parser.add_argument("--receipt", type=Path, help="serialized first difference to reproduce")
-    parser.add_argument("--device", choices=("hip", "cpu"), default="hip",
-                        help="use cpu only for a first difference recorded on CPU")
-    args = parser.parse_args(argv)
-    if args.stage == "reproduce" and args.receipt is None:
-        parser.error("reproduce requires --receipt")
-    if args.stage != "reproduce" and (args.receipt is not None or args.device != "hip"):
-        parser.error("only reproduce accepts --receipt or a CPU device")
-    if args.device == "hip" and (not torch.version.hip or not torch.cuda.is_available()):
-        parser.error("the workstation replay needs PyTorch with an available HIP device")
-    torch.set_num_threads(1)
-    device = torch.device("cuda", torch.cuda.current_device()) if args.device == "hip" else torch.device("cpu")
-    args.output.mkdir(parents=True, exist_ok=True)
-    result = {}
-    check = None
-    try:
-        learner, cases, identity = prepare(args.state, args.catalog, device, immutable=args.immutable_source)
-        result["identity"] = identity
-        writer = learner.writer
-        receipt = json.loads(args.receipt.read_text()) if args.stage == "reproduce" else {}
-        variant = args.variant or receipt.get("writer_variant", DEFAULT_VARIANT)
-        writer.variant = result["variant"] = variant
-        # The Rust control still checks the portable grammar against the native masks.
-        factory = DeviceGrammar if variant == "rust-expanded-graph" else grammar_factory(variant)
-        if args.stage == "reproduce":
-            if receipt["model"] != identity:
-                raise ValueError("recorded model or frozen replay inputs differ from this publication and device")
-            observed = replay_difference({k: v for k, v in receipt.items() if k != "writer_variant"},
-                                         device, factory=factory, writer=writer, cases=cases)
-            if "writer_variant" in receipt:
-                observed["writer_variant"] = variant
-            if digest(observed) != digest(receipt):
-                raise ValueError("the pinned inputs did not reproduce the recorded first difference")
-            result.update(reproduced=True, first_difference=observed)
-        elif args.stage == "checks":
-            check = "grammar"
-            result["grammar_detail"] = check_grammar(device, model_identity=identity, factory=factory)
-            try:
-                check_grammar(device, omit_choice=True, model_identity=identity, factory=factory)
-            except ReplayDifference as omitted:
-                receipt = omitted.receipt
-                repeated = replay_difference(receipt, device, factory=factory)
-                if digest(repeated) != digest(receipt):
-                    raise ValueError("could not reproduce the deliberate missing legal option") from omitted
-                result["expected_missing_choice"] = receipt
-            else:
-                raise ValueError("the deliberately suppressed option did not trigger replay")
-            result[check] = True
-            check = "draws"
-            result["draw_receipts"] = check_draws(writer, cases, identity)
-            result[check] = True
-            check = "resume"
-            model = read_model(args.state, immutable=args.immutable_source)
-            with TemporaryDirectory(dir=args.output) as scratch:
-                result["resume_receipts"] = check_resume(
-                    args.catalog, scratch, device, entry="A000004",
-                    program="(program (return (int 0)))", model=model, variant=variant,
-                )
-            result[check] = True
-            check = "faults"
-            result["fault_receipts"] = check_faults(writer, cases[0])
-            with TemporaryDirectory(dir=args.output) as scratch:
-                result["run_fault_receipts"] = check_run_faults(
-                    args.catalog, scratch, device, entry="A000004", program="(program (return (int 0)))", model=model, variant=variant,
-                )
-            result[check] = True
-        elif args.stage == "trace":
-            def trace_sample(case, suffix):
-                return {mode: trace_case(writer, case, mode, args.output / f"{mode}{suffix}.trace.json")
-                        for mode in ("reference", "device")}
-
-            result["ordinary"] = [trace_sample(case, f".ordinary-{i}" if i else "") for i, case in enumerate(cases[:4])]
-            result["tail"] = trace_sample(cases[-1], ".tail")
-        else:
-            result.update(warm_pair(writer, cases))
-        result["runtime"] = writer.variant_stats()
-    except IncompleteEvidence as error:
-        result.update(incomplete=str(error), failed_check=check)
-    except ImportError as error:
-        result.update(incomplete=f"implementation unavailable: {error}", failed_check=check)
-    except Exception as error:
-        # Optional compiler and driver exceptions can inherit directly from
-        # Exception. Preserve them as disqualifications in the isolated process.
-        if check is not None:
-            result[check] = False
-            result["failed_check"] = check
-        result["failure"] = str(error) or type(error).__name__
-        if error.__cause__ is not None:
-            result["failure"] += "\n" + str(error.__cause__)
-        if isinstance(error, ReplayDifference):
-            result["first_difference"] = error.receipt
-            result["first_difference"]["writer_variant"] = result.get("variant")
-    save_json(args.output / "result.json", result)
-    return int("failure" in result)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

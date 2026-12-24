@@ -1,0 +1,115 @@
+"""Native visible edit parents and ordered visible-parents/v1 checkpoints."""
+
+import json
+import math
+from itertools import batched
+
+from . import _native, training_snapshot
+
+_encode = json.JSONEncoder(separators=(",", ":"), allow_nan=False).encode
+
+
+def perfect_encoder():
+    """One probe fixes structure, binding and origin. Only the visible length
+    can differ across its perfect scores. Even a reserved recipient that was
+    split out for scheduling can share this encoding. Never retain it across
+    probes or place it in a worker message or checkpoint.
+    """
+    records = {}
+
+    def encode(p):
+        length = p["score"]["exact"]
+        if length not in records:
+            records[length] = _encode(p)
+        return records[length]
+
+    return encode
+
+
+class Parents(_native.ParentPool):
+    """Rust owns the winners and ordered witnesses. Edits decode one record."""
+
+    __slots__ = ()
+
+    @classmethod
+    def from_checkpoint(cls, length, candidates, positions, ties):
+        # Check original Python types before conversion to unsigned indices.
+        if (any(type(pos) is not int or pos < 0 or type(ref) is not int or ref < 0
+                for pos, ref in positions)
+                or any(type(ref) is not int or ref < 0 for ref in ties)):
+            raise ValueError("incompatible visible parent references")
+        for candidate in candidates:
+            _native.validate_assignment(candidate["structure"], candidate["assignment"])
+            score = candidate["score"]
+            mask, errors = score["match_mask"], score["errors"]
+            if (
+                not length or len(mask) != length or len(errors) != length
+                or type(score["exact"]) is not int or score["exact"] != sum(mask)
+                or any(type(m) is not bool for m in mask)
+                or any(not 0 <= e <= 1 or (m and e != 0) for m, e in zip(mask, errors))
+                or not math.isclose(score["mean_error"], sum(errors) / length, rel_tol=1e-12)
+            ):
+                raise ValueError("incompatible parent score")
+        pool = cls()
+        # Use the same exact error comparison for restored and newly ranked parents.
+        pool.restore(candidates, [tuple(pair) for pair in positions], ties, _encode)
+        return pool
+
+    def add(self, candidate, previous_best=0, encoder=None):
+        return self.update(candidate, previous_best, encoder or _encode)
+
+    def choose(self, rng):
+        return json.loads(rng.choice(self.choice_records()))
+
+
+def capture(pools, timing):
+    with timing.span("pack_parents"):
+        rows = (p.row(entry) for entry, p in pools.items())
+        blocks = [training_snapshot.compress(("[" + ",".join(batch) + "]").encode())
+                  for batch in batched(rows, training_snapshot.BLOCK_SIZE)]
+    if timing.enabled:
+        timing.counters["parent_entries"] += len(pools)
+    return {"parent_format": training_snapshot.PARENT_FORMAT, "parent_blocks": blocks}
+
+
+def inline_batch(search):
+    # Format 6 also permits inline dictionaries for small saves. Restore the
+    # same row references as the block decoder, preserving distinct equal values.
+    parents, ties = search["parents"], search.get("tied_parents", {})
+    if ties.keys() - parents.keys():
+        raise ValueError("orphaned tied parents")
+    batch = {}
+    for entry, (winner, witnesses) in parents.items():
+        tied = ties.get(entry, ())
+        candidates = {id(p): p for p in (winner, *witnesses.values(), *tied)}
+        refs = {key: i for i, key in enumerate(candidates)}
+        batch[entry] = (list(candidates.values()), [(i, refs[id(p)]) for i, p in witnesses.items()],
+                        [refs[id(p)] for p in tied])
+    return batch
+
+
+def batches(search, timing):
+    if "parent_format" not in search:
+        if "parent_blocks" in search:
+            raise ValueError("missing visible parent format")
+        batch = inline_batch(search)
+        if timing.enabled:
+            timing.counters["recovery_parent_entries"] += len(batch)
+        yield batch
+        return
+    if search["parent_format"] != training_snapshot.PARENT_FORMAT or "parents" in search or "tied_parents" in search:
+        raise ValueError("incompatible visible parent encoding")
+    if timing.enabled:
+        timing.counters.setdefault("recovery_parent_entries", 0)
+        timing.counters.setdefault("recovery_parent_block_bytes", 0)
+    for block in search["parent_blocks"]:
+        with timing.span("unpack_parents"):
+            batch = {}
+            for entry, candidates, positions, ties in training_snapshot.unpack([block]):
+                if entry in batch:
+                    raise ValueError("incompatible visible parent references")
+                batch[entry] = candidates, positions, ties
+        if timing.enabled:
+            timing.counters["recovery_parent_entries"] += len(batch)
+            timing.counters["recovery_parent_block_bytes"] += len(block)
+        yield batch

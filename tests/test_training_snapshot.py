@@ -5,8 +5,9 @@ from contextlib import closing
 
 import pytest
 
-from conftest import admit_identity, training_signature
-from oeis_learn import _native, training_snapshot
+from fixtures.learner import admit_identity, training_signature
+from oeis_learn import _native, retained, training_snapshot
+from oeis_learn.timing import CoordinatorTiming
 from oeis_learn.run import Run
 from oeis_learn.state import Archive, load_checkpoint
 
@@ -107,18 +108,14 @@ def test_interrupted_sealing_never_publishes(catalog, tmp_path, monkeypatch):
         assert run.archive.db.execute("SELECT max(id) FROM generations").fetchone() == (1,)
 
 
-def test_safe_parent_graph_preserves_order_aliasing_and_integer_keys(tmp_path):
+def test_inline_parent_rows_preserve_aliases_and_integer_keys(tmp_path):
     parent = dict(structure="x", assignment=["0"], score={"exact": 1, "errors": [0.0, 0.1]})
-    search = dict(parents={str(i): (parent, {8: parent, 2: parent.copy()}) for i in range(600)},
-                  tied_parents={"2": [parent]})
+    search = dict(parents={"a": (parent, {8: parent, 2: parent.copy()})}, tied_parents={"a": [parent]})
     with closing(Archive(tmp_path, "revision")) as archive:
         path, digest = archive.write_bundle(1, {"pending_search": search})
     actual = load_checkpoint(tmp_path / path, digest)["pending_search"]
-    assert actual == search
-    winner, positions = actual["parents"]["2"]
-    assert list(positions) == [8, 2]
-    assert winner is positions[8] is actual["tied_parents"]["2"][0]
-    assert positions[2] is not winner
+    batch, = retained.batches(actual, CoordinatorTiming())
+    assert batch == {"a": ([parent, parent], [(8, 0), (2, 1)], [0])}
 
 
 def test_rehashed_wrong_training_view_cannot_replace_published_winners(catalog, tmp_path):
@@ -141,3 +138,21 @@ def test_rehashed_wrong_training_view_cannot_replace_published_winners(catalog, 
     with closing(Run(root, state, "cpu")) as run:
         assert run.archive.recovery_path == "direct"
         assert training_signature(run) == expected
+
+
+def test_parent_blocks_track_order_aliases_and_ties():
+    winner = {"structure": "(program (return $index))", "assignment": [],
+              "score": {"exact": 2, "errors": [0.0, 0.0], "mean_error": 0.0,
+                        "match_mask": [True, True], "error_ratio": ["0", "1"]}}
+    pool = retained.Parents()
+    pool.add(winner)
+    pools = dict.fromkeys(map(str, range(1025)), pool)
+    timing = CoordinatorTiming()
+    prior = retained.capture(pools, timing)
+    pools["512"] = retained.Parents.from_checkpoint(2, [winner, dict(winner)], [(0, 0), (1, 1)], [0])
+    other = retained.capture(pools, timing)
+    a, b = prior["parent_blocks"], other["parent_blocks"]
+    assert a[0] == b[0] and a[1] != b[1] and a[2] == b[2]
+    batches = list(retained.batches(other, timing))
+    assert [len(batch) for batch in batches] == [512, 512, 1]
+    assert batches[1]["512"] == ([winner, winner], [[0, 0], [1, 1]], [0])

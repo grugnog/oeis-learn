@@ -69,6 +69,8 @@ def exercise(root, state, interrupt):
 
 if __name__ == "__main__":
     import sys
+    # A fresh interpreter imports the injected gate by module name.
+    from worker_interrupt import exercise
     from workstation_smoke import check_pinned_main
 
     with tempfile.TemporaryDirectory() as temp:

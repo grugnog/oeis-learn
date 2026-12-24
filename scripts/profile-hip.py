@@ -23,6 +23,9 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 import profile_report as report  # noqa: E402
 
+# Match run-hip.sh when the operator fixes only some worker counts.
+FIXED_WORKERS = {"fast": "2", "solver": "16", "check": "12"}
+
 
 # rocprofv3 traces only calls between these two markers. Start after recovery
 # and the first live progress report, then stop through the normal save handler.
@@ -237,6 +240,9 @@ def capture(args, options):
     before = checkpoint(state)
     result = dict(before=before, options=options, cpu_capacity=WorkerResources.cpu_capacity(),
                   initial_files=report.footprint(state), device="hip" if hip else "cpu")
+    # Direct in-image traces can supply plain learner arguments and
+    # inherit the learner's default. Scheduled passes always pin the mode.
+    matching = options[options.index("--cross-target-mode") + 1] if "--cross-target-mode" in options else None
     rows, observed = [], {}
     spy = terminal = last_row = None
     result["limitations"] = []
@@ -311,6 +317,11 @@ def capture(args, options):
                         result["last_live_to_final_phase_ns"] = report.phases(
                             rows[-1]["coordinator_timing"], row["coordinator_timing"], "phase_ns")
                     continue
+                if matching is None:
+                    matching = row["cross_target_mode"]
+                if row["cross_target_mode"] != matching:
+                    raise ValueError("Learner matching policy differs from the profile request")
+                result["cross_target_mode"] = matching
                 last_row = row
                 last_live = time.monotonic()
                 if stage == "recovery":
@@ -335,7 +346,7 @@ def capture(args, options):
                         continue
                     measuring, stage, next_log = last_live, "measure", 0
                     result.update(warmup_s=measuring-live, start_ns=row["monotonic_ns"],
-                                  split=[row[k + "_workers"] for k in ("fast", "solver", "check")])
+                                  split=[row[k + "_workers"] for k in FIXED_WORKERS])
                     if gated:
                         os.kill(pid, signal.SIGUSR2)
                     if kind == "python":
@@ -482,27 +493,37 @@ def source_files(state):
 
 
 def learner_options(state, catalog, device, settled=None):
+    from profile_review import MATCHING_MODES
+
+    matching = os.getenv("OEIS_CROSS_TARGET_MODE") or "full"
+    if matching not in MATCHING_MODES:
+        raise ValueError("OEIS_CROSS_TARGET_MODE must be full, visible-only or disabled")
     options = ["--state", str(state), "--catalog", str(catalog), "--device", device, "--log-progress",
-               "--archive-transfer", "--cross-target-matching",
+               "--archive-transfer", "--cross-target-mode", matching,
                "--proposal-batch-size", os.getenv("OEIS_PROPOSAL_BATCH_SIZE") or "64",
                "--training-batch-size", os.getenv("OEIS_TRAINING_BATCH_SIZE") or "32"]
     if fit := os.getenv("OEIS_SOLVER_FIT_SECONDS"):
         options += ["--solver-fit-seconds", fit]
+    compare = os.getenv("OEIS_COMPARE_REWRITES") or "0"
+    if compare == "1":
+        options.append("--compare-rewrites")
+    elif compare != "0":
+        raise ValueError("OEIS_COMPARE_REWRITES must be 0 or 1")
     # Instrumentation changes pressure during startup. Replay the ordinary
     # split so stack and device attribution describe that worker capacity.
     if settled is not None:
-        for lane, count in zip(("fast", "solver", "check"), settled, strict=True):
+        for lane, count in zip(FIXED_WORKERS, settled, strict=True):
             options.extend([f"--{lane}-workers", str(count)])
         return options
-    pools = {lane: os.getenv(f"OEIS_{lane.upper()}_WORKERS") for lane in ("fast", "solver", "check")}
+    pools = {lane: os.getenv(f"OEIS_{lane.upper()}_WORKERS") for lane in FIXED_WORKERS}
     fixed = any(pools.values())
     auto = os.getenv("OEIS_AUTO_WORKERS") or ("0" if fixed else "1")
     if auto == "1" and not fixed:
         return [*options, "--auto-workers"]
     if auto != "0":
         raise ValueError("Set OEIS_AUTO_WORKERS to 0 or 1. Automatic and fixed counts conflict")
-    for (lane, value), default in zip(pools.items(), ("2", "16", "12")):
-        options.extend([f"--{lane}-workers", value or default])
+    for lane, value in pools.items():
+        options.extend([f"--{lane}-workers", value or FIXED_WORKERS[lane]])
     return options
 
 
@@ -609,6 +630,7 @@ def collect(args):
     state, out = args.state.expanduser().absolute(), args.output
     selected, files = source_files(state)
     catalog = (args.catalog or selected).expanduser().absolute()
+    settings = learner_options(state, catalog, args.device)
     if (state / "launch.json").exists() and selected.resolve() != catalog.resolve():
         raise ValueError("Managed catalog differs from requested catalog")
     with host.locked(state, catalog, out):
@@ -619,7 +641,6 @@ def collect(args):
         total = sum(f["size"] for f in identity["files"].values())
         reserve = max((f["size"] for k, f in identity["files"].items() if k.endswith(".pt")), default=0)
         kinds = host.schedule(args.mode, args.device)
-        settings = learner_options(state, catalog, args.device)
         runtime = dict(kernel=platform.release(), machine=platform.machine(), cpu_count=os.cpu_count(),
                        affinity=sorted(os.sched_getaffinity(0)), python=platform.python_version(),
                        threads={k: os.getenv(k) for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")})
@@ -643,7 +664,7 @@ def collect(args):
         if "python" in kinds:
             with suppress(OSError, ValueError, subprocess.SubprocessError):
                 args.spy = find_spy()
-            tools["python"] = host.helpers()["file_digest"](args.spy) if args.spy else None
+            tools["python"] = host.file_digest(args.spy) if args.spy else None
         perf = shutil.which("perf")
         tools["native"] = None
         if perf:
@@ -667,7 +688,7 @@ def collect(args):
                 folder = out / "attempts/python"
                 selection = json.loads((folder / "selected.json").read_text())
                 shape = folder / f"{selection['number']:04}" / "python/shapes.json"
-                if host.helpers()["file_digest"](shape) != path:
+                if host.file_digest(shape) != path:
                     raise ValueError("Shape digest changed")
                 shutil.copyfile(shape, attempt.path / "shapes.json")
                 cmd, env = invocation(local, kind, None, catalog, revision, image)

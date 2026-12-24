@@ -4,13 +4,15 @@ import shutil
 import pytest
 import torch
 
+from fixtures.decoder import (
+    ReplayDifference, check_device_shape, check_draws, compare_draws, observed_case, prepare, read_model,
+    replay_difference, sample_case,
+)
+from oeis_learn.run import Run
 from oeis_learn.writer import Writer
 
 
 def test_read_model_rejects_a_valid_earlier_companion(catalog, tmp_path):
-    from assessment.replay_sampler import read_model
-    from oeis_learn.run import Run
-
     root = catalog({"A000001": [(n, n) for n in range(24)]})
     with Run(root, tmp_path, "cpu", seed=953) as run:
         run.save()
@@ -19,13 +21,12 @@ def test_read_model_rejects_a_valid_earlier_companion(catalog, tmp_path):
     head = tmp_path / f"model-{earlier + 1:08d}.pt"
     assert read_model(tmp_path)["publication"]["generation"] == earlier + 1
     shutil.copyfile(old, head)
-    with pytest.raises(ValueError, match="selected head publication"):
+    with pytest.raises(ValueError, match="differs from its completed publication"):
         read_model(tmp_path)
 
 
+@pytest.mark.serial
 def test_real_draw_difference_round_trips_pre_draw_state(monkeypatch):
-    from assessment.replay_sampler import ReplayDifference, compare_draws, observed_case, replay_difference
-
     torch.manual_seed(21)
     writer = Writer().eval()
     monkeypatch.setattr(writer, "unsupported_device_batch", lambda *_: None)
@@ -43,7 +44,7 @@ def test_real_draw_difference_round_trips_pre_draw_state(monkeypatch):
 
     monkeypatch.setattr(writer, "prefill", skew)
     with pytest.raises(ReplayDifference) as result:
-        compare_draws(reference, observed_case(writer, case, "device"), case, {"id": "frozen"})
+        compare_draws(reference, observed_case(writer, case, "device"), case)
     receipt = json.loads(json.dumps(result.value.receipt))
     expected, actual = receipt["expected_draw"], receipt["actual_draw"]
     assert receipt["phase"] == "draw" and receipt["prefix"] == [] and receipt["remaining"] == 18
@@ -52,38 +53,13 @@ def test_real_draw_difference_round_trips_pre_draw_state(monkeypatch):
     assert replay_difference(receipt, "cpu") == receipt
 
 
-def test_wrong_live_order_replays_against_the_frozen_writer(monkeypatch):
-    from assessment.replay_sampler import ReplayDifference, compare_draws, observed_case, replay_difference
-
-    writer = Writer().eval()
-    monkeypatch.setattr(writer, "unsupported_device_batch", lambda *_: None)
-    case = dict(kind="partial", memory=torch.zeros(2, 3, 64), padding=torch.zeros(2, 3, dtype=torch.bool),
-                seed=1337, budgets=[4, 4], prompts=[{"entry": "A000001"}, {"entry": "A000002"}])
-    device_sample = writer._sample_device
-
-    def scrambled(*args):
-        observe = writer.sample_observer
-        try:
-            writer.sample_observer = lambda rows, *data: observe(rows[::-1], *data)
-            return device_sample(*args)
-        finally:
-            writer.sample_observer = observe
-
-    monkeypatch.setattr(writer, "_sample_device", scrambled)
-    with pytest.raises(ReplayDifference) as result:
-        compare_draws(observed_case(writer, case, "reference"), observed_case(writer, case, "device"), case, {})
-    receipt = json.loads(json.dumps(result.value.receipt))
-    assert receipt["phase"] == "live order" and receipt["row"] == 0
-    assert receipt["actual_draw"]["rows"] == [1, 0]
-    assert replay_difference(receipt, "cpu", writer=writer, cases=[case]) == receipt
-
-
 @pytest.mark.parametrize("budgets", [
     [4] * 31 + [128] + [4] * 32,
     [4, 8, 12, 20, 36, 64, 128],
     [128],
     [4] * 7,
 ])
+@pytest.mark.serial
 def test_same_device_real_draws_and_cache_shapes(budgets, monkeypatch):
     torch.manual_seed(21)
     writer = Writer().eval()
@@ -115,6 +91,7 @@ def test_same_device_real_draws_and_cache_shapes(budgets, monkeypatch):
 
 
 @pytest.mark.parametrize("invalid_token", [0, -1, 37])
+@pytest.mark.serial
 def test_device_retry_restores_draws_and_only_counts_reference_work(monkeypatch, invalid_token):
     writer = Writer().eval()
     memory = torch.zeros(2, 3, 64)
@@ -146,21 +123,30 @@ def test_device_retry_restores_draws_and_only_counts_reference_work(monkeypatch,
     assert torch.get_rng_state().tolist() == reference[2]
 
 
-@pytest.mark.parametrize("fault", ["missing-row", "abort"])
-def test_first_unpaired_draw_preserves_the_frozen_prefix(monkeypatch, fault):
-    from assessment.replay_sampler import ReplayDifference, compare_draws, observed_case, replay_difference
-
+@pytest.fixture
+def two_row_case(monkeypatch):
     writer = Writer().eval()
     monkeypatch.setattr(writer, "unsupported_device_batch", lambda *_: None)
     case = dict(kind="partial", memory=torch.zeros(2, 3, 64), padding=torch.zeros(2, 3, dtype=torch.bool),
                 seed=1337, budgets=[4, 4], prompts=[{"entry": "A000001"}, {"entry": "A000002"}])
+    return writer, case
+
+
+@pytest.mark.parametrize("fault", ["reversed", "missing-row", "abort"])
+@pytest.mark.serial
+def test_unpaired_draw_replays_the_first_difference(two_row_case, monkeypatch, fault):
+    writer, case = two_row_case
     sample = writer._sample_device
 
     def broken(*args):
         if fault == "abort":
             raise ValueError("aborted before first draw")
         observe = writer.sample_observer
-        writer.sample_observer = lambda rows, *data: observe(rows[:1], *data)
+
+        def change_rows(rows, *data):
+            observe(rows[::-1] if fault == "reversed" else rows[:1], *data)
+
+        writer.sample_observer = change_rows
         try:
             return sample(*args)
         finally:
@@ -168,26 +154,25 @@ def test_first_unpaired_draw_preserves_the_frozen_prefix(monkeypatch, fault):
 
     monkeypatch.setattr(writer, "_sample_device", broken)
     with pytest.raises(ReplayDifference) as result:
-        compare_draws(observed_case(writer, case, "reference"), observed_case(writer, case, "device"), case, {})
+        compare_draws(observed_case(writer, case, "reference"), observed_case(writer, case, "device"), case)
     receipt = json.loads(json.dumps(result.value.receipt))
     assert receipt["choice"] == 0 and receipt["prefix"] == [] and receipt["remaining"] == 4
     assert receipt["expected_draw"]["position"] == 1
     assert receipt["expected_pre_rng"] == receipt["actual_pre_rng"]
-    if fault == "missing-row":
+    if fault == "reversed":
+        assert receipt["phase"] == "live order" and receipt["row"] == 0
+        assert receipt["actual_draw"]["rows"] == [1, 0]
+    elif fault == "missing-row":
         assert receipt["row"] == 1 and receipt["actual_draw"]["rows"] == [0]
     else:
         assert receipt["actual_draw"] is None and "aborted" in receipt["outcomes"]["device"]["error"]
     assert replay_difference(receipt, "cpu", writer=writer, cases=[case]) == receipt
 
 
-def test_padded_self_attention_is_visible_even_with_the_same_logits(monkeypatch):
-    from assessment.replay_sampler import ReplayDifference, compare_draws, observed_case
-
-    writer = Writer().eval()
-    monkeypatch.setattr(writer, "unsupported_device_batch", lambda *_: None)
-    padding = torch.tensor([[False, True, True], [False, False, True]])
-    case = dict(kind="partial", memory=torch.zeros(2, 3, 64), padding=padding, seed=1337, budgets=[4, 4],
-                prompts=[{"entry": "A000001"}, {"entry": "A000002"}])
+@pytest.mark.serial
+def test_padded_self_attention_is_visible_even_with_the_same_logits(two_row_case, monkeypatch):
+    writer, case = two_row_case
+    case["padding"] = torch.tensor([[False, True, True], [False, False, True]])
     reference = observed_case(writer, case, "reference")
     layer = writer.layers[0]
     forward, attend = layer.forward, layer.attend
@@ -226,56 +211,28 @@ def test_padded_self_attention_is_visible_even_with_the_same_logits(monkeypatch)
     actual = observed_case(writer, case, "device")
     assert torch.equal(reference[1][0]["scores"], actual[1][0]["scores"])
     with pytest.raises(ReplayDifference, match="attention") as result:
-        compare_draws(reference, actual, case, {})
+        compare_draws(reference, actual, case)
     assert result.value.receipt["choice"] == 0
 
 
-def test_pinned_fixed_work_replays_before_whole_sampler_timing(catalog, tmp_path, monkeypatch):
-    from assessment.replay_sampler import check_draws, prepare, warm_pair
-    from oeis_learn.device_grammar import supported
-    from oeis_learn.run import Run
-
+@pytest.mark.serial
+def test_pinned_model_replays_same_draws_without_recompilation(catalog, tmp_path, monkeypatch):
     root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 257)})
     path = tmp_path / "state"
     with Run(root, path, "cpu", seed=953) as run:
         run.submit(run.page()[0], "(program (return $index))")
         run.drain()
-    learner, cases, identity = prepare(path, root, torch.device("cpu"))
-    monkeypatch.setattr(learner.writer, "unsupported_device_batch",
-                        lambda _m, _p, budgets: None if supported(budgets) else "unsupported shape")
-    assert identity["publication"]["model_version"] > 0
-    receipts = check_draws(learner.writer, cases, identity)
+    learner, cases = prepare(path, root, torch.device("cpu"))
+    monkeypatch.setattr(learner.writer, "unsupported_device_batch", check_device_shape)
+    assert learner.writer.version > 0
+    receipts = check_draws(learner.writer, cases)
     assert len(receipts) == 8
     assert {"ordinary", "partial", "singleton", "simultaneous", "tail"} == {row["kind"] for row in receipts}
     assert receipts[-1]["steps"] > 4
-    timing = warm_pair(learner.writer, cases, repetitions=1)
-    assert timing["variant"] == "compiled" and timing["timed_captures"] == 0
-    pair, = timing["pairs"]
-    assert pair["reference"]["ordinary"]["tokens"] == pair["device"]["ordinary"]["tokens"]
-    assert pair["device"]["ordinary"]["waits"] < pair["reference"]["ordinary"]["waits"]
-
-
-def test_reproduce_command_uses_the_sealed_publication(catalog, tmp_path):
-    from assessment.replay_sampler import ReplayDifference, check_grammar, main, prepare
-    from oeis_learn.run import Run
-
-    root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 257)})
-    state = tmp_path / "state"
-    with Run(root, state, "cpu", seed=953) as run:
-        run.submit(run.page()[0], "(program (return $index))")
-        run.drain()
-    _, _, identity = prepare(state, root, torch.device("cpu"), immutable=True)
-    with pytest.raises(ReplayDifference) as result:
-        check_grammar("cpu", omit_choice=True, model_identity=identity)
-    receipt = tmp_path / "difference.json"
-    receipt.write_text(json.dumps(result.value.receipt))
-    output = tmp_path / "reproduction"
-    args = ["reproduce", "--state", str(state), "--catalog", str(root), "--output", str(output),
-            "--immutable-source", "--receipt", str(receipt), "--device", "cpu"]
-    assert main(args) == 0
-    assert json.loads((output / "result.json").read_text())["reproduced"] is True
-    wrong = json.loads(receipt.read_text())
-    wrong["model"]["weights_sha256"] = "00" * 32
-    receipt.write_text(json.dumps(wrong))
-    assert main(args) == 1
-    assert "recorded model" in json.loads((output / "result.json").read_text())["failure"]
+    ordinary = cases[0]
+    with torch.compiler.set_stance("fail_on_recompile"):
+        baseline = sample_case(learner.writer, ordinary, "reference")
+        device = sample_case(learner.writer, ordinary, "device")
+    assert device["programs"] == baseline["programs"]
+    assert device["tokens"] == baseline["tokens"]
+    assert device["waits"] < baseline["waits"]

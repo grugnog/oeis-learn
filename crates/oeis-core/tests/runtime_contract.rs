@@ -1,6 +1,6 @@
 use oeis_core::{
     language::parse,
-    lowering::{lower, validate_candidate},
+    lowering::{lower, validate_candidate, Lowered},
     runtime::{Rules, Runtime},
     GUEST,
 };
@@ -98,13 +98,12 @@ fn prepared_calls_match_batch_and_reset_per_index() {
     let batch = rt.run(&exe, &inputs).unwrap();
     let prepared = rt.prepare(&exe).unwrap();
     let single: Vec<_> = inputs.iter().map(|index| prepared.execute(index)).collect();
-    assert_eq!(serde_json::to_value(&batch).unwrap(), serde_json::to_value(&single).unwrap());
+    assert_eq!(batch, single);
     assert_eq!(single[0].outcome, "invalid_operation");
     assert_eq!(single[1].value.as_deref(), Some("8"));
     assert_eq!(single[2].value.as_deref(), Some("0"));
     assert_eq!(single[3].value.as_deref(), Some("8"));
 }
-
 
 #[test]
 fn indexed_execution_has_exact_keys_and_fresh_limits() {
@@ -114,16 +113,108 @@ fn indexed_execution_has_exact_keys_and_fresh_limits() {
         match turn {
             1 => exe.literals[0] = "42".into(),
             2 => exe.rules.fuel = 2,
-            3 => { exe.rules = Rules::default(); exe.rules.memory_bytes = 4096; }
+            3 => {
+                exe.rules = Rules::default();
+                exe.rules.memory_bytes = 4096;
+            }
             _ => (),
         }
-        let raw = rt.prepare(&exe).unwrap();
-        let indexed = rt.indexed(&exe).unwrap();
-        for index in ["-2", "0", "999"] {
-            let expect = serde_json::to_value(raw.execute(index)).unwrap();
-            assert_eq!(serde_json::to_value(indexed.execute(index)).unwrap(), expect);
-            assert_eq!(serde_json::to_value(rt.indexed(&exe).unwrap().execute(index)).unwrap(), expect);
-        }
-        assert_eq!(indexed.stats(), (3, 3));
+        check_indexed(&mut rt, &exe, ["-2", "0", "999"]);
     }
+}
+
+fn check_indexed(rt: &mut Runtime, exe: &Lowered, inputs: [&str; 3]) {
+    let raw = rt.prepare(exe).unwrap();
+    let indexed = rt.indexed(exe).unwrap();
+    let (hits, executions) = rt.indexed_work();
+    for index in inputs {
+        let expected = raw.execute(index);
+        assert_eq!(indexed.execute(index), expected);
+        assert_eq!(rt.indexed(exe).unwrap().execute(index), expected);
+    }
+    assert_eq!(rt.indexed_work(), (hits + 3, executions + 3));
+}
+
+fn swapped_imports() -> Lowered {
+    let mut exe = lower(&parse("(program (return (sub $index (int 3))))", false).unwrap()).unwrap();
+    // Exchange same-signature imports, preserving the bytecode's call index.
+    let locate = |name: &[u8]| exe.wasm.windows(3).position(|w| w == name).unwrap();
+    let (add, sub) = (locate(b"add"), locate(b"sub"));
+    exe.wasm[add..add + 3].copy_from_slice(b"sub");
+    exe.wasm[sub..sub + 3].copy_from_slice(b"add");
+    exe
+}
+
+#[test]
+fn import_positions_survive_eviction_and_signed_replay() {
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let mut exe = swapped_imports();
+    let saved = rt.prepare(&exe).unwrap();
+    assert_eq!(saved.execute("-10").value.as_deref(), Some("-7"));
+    // Custom sections change the module key without changing behavior.
+    for tag in 0..129 {
+        let mut other = exe.clone();
+        other.wasm.extend_from_slice(&[0, 2, 0, tag]);
+        rt.prepare(&other).unwrap();
+    }
+    for p in [saved, rt.prepare(&exe).unwrap()] {
+        assert_eq!(p.execute("-4").value.as_deref(), Some("-1"));
+    }
+    exe.rules.fuel = 0;
+    exe.rules.memory_bytes = 0;
+    assert_eq!(
+        rt.prepare(&exe).unwrap().execute("-4").outcome,
+        "memory_exhausted"
+    );
+}
+
+#[test]
+fn bounded_reuse_tracks_exact_bindings_and_eviction() {
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let mut exe = lower(&parse("(program (return (int 0)))", false).unwrap()).unwrap();
+    for n in 0..32 {
+        exe.literals[0] = n.to_string();
+        let answer = rt.indexed(&exe).unwrap().execute("-9");
+        assert_eq!(answer.value, Some(n.to_string()));
+    }
+    // A second, overlapping window refreshes zero, so one is evicted first.
+    exe.literals[0] = "0".into();
+    let first = rt.indexed(&exe).unwrap();
+    first.execute("-9");
+    first.execute("-8");
+    for n in [32, 0, 1] {
+        exe.literals[0] = n.to_string();
+        assert_eq!(
+            rt.indexed(&exe).unwrap().execute("-9").value,
+            Some(n.to_string())
+        );
+    }
+    assert_eq!(rt.indexed_work(), (2, 35));
+    rt.clear_indexed();
+    first.execute("-8");
+    assert_eq!(rt.indexed_work(), (0, 0));
+}
+
+#[test]
+fn resolved_imports_preserve_fresh_outcomes_and_never_reuse_transient_failure() {
+    let mut runtime = Runtime::new(GUEST).unwrap();
+    let mut exe = swapped_imports();
+    for (fuel, memory_bytes) in [(100_000, 64 << 20), (0, 64 << 20), (0, 0)] {
+        exe.rules.fuel = fuel;
+        exe.rules.memory_bytes = memory_bytes;
+        check_indexed(
+            &mut runtime,
+            &exe,
+            ["-4", "18446744073709551617", "invalid"],
+        );
+    }
+    exe.rules = Rules::default();
+    let mut different = Runtime::new(&wat::parse_str("(module)").unwrap()).unwrap();
+    for _ in 0..2 {
+        let answer = different.indexed(&exe).unwrap().execute("-4");
+        assert_eq!(answer.outcome, "worker_failure");
+    }
+    assert_eq!(different.indexed_work(), (0, 2));
+    let answer = runtime.indexed(&exe).unwrap().execute("-4");
+    assert_eq!(answer.value.as_deref(), Some("-1"));
 }

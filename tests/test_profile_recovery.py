@@ -1,4 +1,4 @@
-"""Recover an interval from the original Spec 006 failure format, without a learner."""
+"""Recover an interval from an interrupted HIP profile, without a learner."""
 
 import json
 import subprocess
@@ -8,27 +8,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from fixtures.profile import inventory
-
-
-NS = 10**9
-REVISION = "a" * 40
-
-
-def live(t, n, generation=7):
-    return dict(monotonic_ns=t*NS, run_id="private-run", catalog_revision="private-revision",
-                source_revision=REVISION, save_generation=generation, elapsed_seconds=t,
-                fast_workers=2, check_workers=4, solver_workers=3,
-                worker_occupancy=dict(session_start_ns=2*NS, pools={}),
-                training_metrics=dict(optimizer_steps=n), decoded_tokens=n*20, decoder_steps=n*2,
-                proposal_sources={"model": {"submitted": n*10}}, pending_by_stage={"fast": 2},
-                queued_by_stage={"fast": 1}, profile_flow={"fast.entered": n, "fast.exited": n},
-                settings_history=[{}], worker_failures=0, proposal_deferral_seconds=0,
-                proposal_deferral_depths={"samples": 0}, tested_signatures={},
-                discovery_clock=dict(from_generation=7, active_seconds=t, save_stalls=generation-7,
-                                     scope="active"),
-                discovery_events=dict(first_ids=0, first_by_band={}, first_by_route={}, first_by_source={}),
-                example_ids=["private-example"])
+from fixtures.profile import NS, REVISION, inventory, live
 
 
 @pytest.fixture

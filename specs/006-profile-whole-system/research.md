@@ -20,7 +20,7 @@ already isolates passes, warms up after recovery and stops normally. Its
 20-minute ordinary default can miss an hourly save. The 65-minute target
 allows a publication and observation of the next update. Ten seconds of
 device activity can miss training. Arm the second gate at an update and
-use the [replay tracer](../../assessment/replay_sampler.py) as a precedent
+use the [replay tracer](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/replay_sampler.py) as a precedent
 for HIP activity under PyTorch. Capture shape summaries independently of
 whether py-spy attaches.
 
@@ -32,8 +32,8 @@ workstation visit solely for calibration would lose the common environment.
 
 **Decision.** Keep the collector's format-6 file selection and verify the
 exact publication on a private copy. Borrow digest, atomic output and
-receipt patterns from [sampler_files.py](../../assessment/sampler_files.py)
-and [Spec 005 validation](../../scripts/validate_005_hip.py). Bind each
+receipt patterns from [sampler_files.py](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/sampler_files.py)
+and [Spec 005 validation](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/scripts/validate_005_hip.py). Bind each
 pass to its source, runtime, schedule and actual dependencies. Rehash
 artifacts on resume. Keep immutable attempts and separate the expensive
 capture from repeatable reduction.

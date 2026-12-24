@@ -129,6 +129,8 @@ def check_selected(reader, prompt, executable, guest, guest_id, policy, report, 
     if result is not None and not compatible(result):
         cache.reject("qualification", key, result)
         result = None
+    # Own the final freshness check here. A hit has no intervening work
+    # before return, but a fresh result can block on another writer below.
     if result is not None and source == reader.reuse_identity(entry, revision):
         cache.stats["qualification.avoided_calls"] += result["executed"]
         return result, key, next_index
@@ -144,6 +146,8 @@ def check_selected(reader, prompt, executable, guest, guest_id, policy, report, 
         return result, None, None
     if key and source and compatible(result):
         cache.put("qualification", key, result)
+        if source != reader.reuse_identity(entry, revision):
+            return moving_source(result), None, None
         return result, key, next_index
     return result, None, None
 

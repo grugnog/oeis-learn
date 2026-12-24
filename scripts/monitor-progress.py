@@ -188,6 +188,7 @@ def rewrite_lines(row, ink):
         if not metrics:
             continue
         yield (f"Rewrites G{metrics['generation']} ({phase})   {metrics['comparisons']:,} compared"
+               f"   ·   {metrics.get('unchecked', 0):,} skipped"
                f"   ·   {metrics['rejected']:,} rejected   ·   {metrics['inconclusive']:,} inconclusive")
         unavailable = metrics["attempts"] - metrics["comparisons"]
         if unavailable:

@@ -19,7 +19,7 @@ settles the adoption decision for the tested candidate. No rerun is needed.
 ## Fixed sampler timing
 
 Each arm replayed the same four ordinary 64-row batches, totaling 4,792
-tokens in 254 decoder steps. The [timed calls](../../assessment/replay_sampler.py)
+tokens in 254 decoder steps. The [timed calls](https://github.com/grugnog/oeis-learn/blob/c97b217d4a63740413dafceacc7ffae907b3f7df/assessment/replay_sampler.py)
 include setup, final transfer and Rust rendering. Each pair uses the total
 elapsed time divided by its token count. Savings are
 `100 × (reference − device) / reference` on time per token.

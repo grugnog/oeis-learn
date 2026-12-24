@@ -79,10 +79,9 @@ fn recovery_and_shared_errors_do_not_hide_a_later_failure() {
 }
 
 // Freeze both sides, so fixing a rewrite cannot silently change the regression.
-// Each witness has one input, empty bindings and default G52 limits. Preserve the
-// loop and literal loads: even removing unused locals changes the fuel boundary.
+// Preserve loops and literal loads. Even removing unused locals changes the fuel boundary.
 #[test]
-fn g52_resource_boundaries_never_admit_the_proposal() {
+fn ground_rewrites_must_preserve_resource_outcomes() {
     use oeis_core::{language::parse, lowering::lower, runtime::Runtime, GUEST};
     #[derive(serde::Deserialize)]
     struct Witness {
@@ -100,7 +99,7 @@ fn g52_resource_boundaries_never_admit_the_proposal() {
         let indices = [w.index];
         let mut execute = |s| {
             let mut package = lower(&parse(s, false).unwrap()).unwrap();
-            package.rules.fuel = 10_000_000; // Historical G52 execution.
+            package.rules.fuel = 10_000_000; // Match the fuel budget of the recorded failure.
             rt.run(&package, &indices).unwrap().pop().unwrap()
         };
         let left = execute(&w.original);
@@ -127,11 +126,17 @@ fn shorter_target_does_not_override_a_late_resource_loss() {
     }
 }
 
-// Keep the actual, independently frozen pre-guard failures even if a later
-// implementation stops proposing a bad transformation. Arm IDs reference
-// specs/004-harden-discovery/experiments/simplifier/frozen-arms.txt.
+fn bind(source: &str, values: &[String]) -> String {
+    let mut bound = source.to_owned();
+    for (i, value) in values.iter().enumerate() {
+        bound = bound.replace(&format!("(param.get p{i})"), &format!("(int {value})"));
+    }
+    bound
+}
+
+// Replay both programs even when the simplifier no longer proposes the rewrite.
 #[test]
-fn phase12_resource_counterexamples_keep_their_originals() {
+fn resource_regressions_keep_the_original_program() {
     use oeis_core::{language::parse, lowering::lower, runtime::Runtime, GUEST};
     #[derive(serde::Deserialize)]
     struct Witness {
@@ -143,22 +148,20 @@ fn phase12_resource_counterexamples_keep_their_originals() {
         proposal: String,
         values: Vec<String>,
         outcomes: [String; 2],
-        arms: Vec<usize>,
-        #[serde(default)]
-        trials: Vec<String>,
+        #[serde(default, rename = "trials")]
+        rule_sets: Vec<String>,
         #[serde(default)]
         trace: Vec<String>,
         limits: Option<oeis_core::runtime::Rules>,
     }
     let mut rt = Runtime::new(GUEST).unwrap();
-    let mut combined = 0;
-    let mut failures = 0;
-    let mut portfolio = 0;
-    for line in include_str!("phase12-boundaries.jsonl").lines() {
+    let mut checked = 0;
+    let mut reproduced = 0;
+    for line in include_str!("simplifier-boundaries.jsonl").lines() {
         let w: Witness = serde_json::from_str(line).unwrap();
         let label = format!("{} {} at {}", w.entry, w.audit_id, w.index);
         let indices = [w.index];
-        if let Some(first) = w.trials.first() {
+        if let Some(first) = w.rule_sets.first() {
             use oeis_core::simplify::{normalize, DEFAULT_RULES, RULES};
             let rules: Vec<_> = RULES
                 .iter()
@@ -176,14 +179,10 @@ fn phase12_resource_counterexamples_keep_their_originals() {
             assert_eq!(proposed.trace, w.trace, "{label}");
             assert_eq!(proposed.structure, w.proposal, "{label}");
             assert_eq!(proposed.assignment.as_ref(), Some(&w.values), "{label}");
-            failures += 1;
-            portfolio += usize::from(w.trials.iter().any(|s| s == "combined"));
+            reproduced += 1;
         }
         let mut run = |src: &str, values: &[String]| {
-            let mut bound = src.to_owned();
-            for (i, v) in values.iter().enumerate() {
-                bound = bound.replace(&format!("(param.get p{i})"), &format!("(int {v})"));
-            }
+            let bound = bind(src, values);
             let mut package = lower(&parse(&bound, false).unwrap()).unwrap();
             package.rules.fuel = 10_000_000;
             if let Some(limits) = &w.limits {
@@ -196,16 +195,14 @@ fn phase12_resource_counterexamples_keep_their_originals() {
         let result = compare(&indices, |_| (old.clone(), new.clone()));
         assert_eq!(result.disposition, "rejected", "{label}");
         assert_eq!([old.outcome, new.outcome], w.outcomes, "{label}");
-        combined += usize::from(w.arms.contains(&37));
+        checked += 1;
     }
-    assert_eq!(combined, 16);
-    assert_eq!((failures, portfolio), (32, 12));
+    assert_eq!((checked, reproduced), (47, 32));
 }
 
-// Full and one-removed portfolios use the same signed input schedule.
-// Refit each raw tree and independently execute each distinct bound target.
+// Check all rules together and with each optional rule omitted in turn.
 #[test]
-fn seeded_structural_trials_match_signed_executions() {
+fn structural_rewrites_preserve_signed_executions() {
     use oeis_core::{grammar, language::parse, lowering::lower, runtime::Runtime, simplify, GUEST};
     use std::collections::BTreeSet;
     let mut rt = Runtime::new(GUEST).unwrap();
@@ -224,10 +221,7 @@ fn seeded_structural_trials_match_signed_executions() {
         "(program (local $b0 bigint) (if (lt $index (int 1)) (then (set $b0 (to_bigint (to_control (param.get p0))))) (else (set $b0 (int 0)))) (return (get $b0)))",
     ].map(str::to_string));
     let mut execute = |source: &str, fit: &[String]| {
-        let mut bound = source.to_string();
-        for (i, v) in fit.iter().enumerate() {
-            bound = bound.replace(&format!("(param.get p{i})"), &format!("(int {v})"));
-        }
+        let bound = bind(source, fit);
         let code = lower(&parse(&bound, false).unwrap()).unwrap();
         rt.run(&code, &indices).unwrap()
     };
@@ -262,4 +256,30 @@ fn seeded_structural_trials_match_signed_executions() {
         }
     }
     assert!(checked >= 9);
+}
+
+#[test]
+fn a_late_resource_loss_stops_comparison_after_earlier_recoveries() {
+    let inputs = select_inputs(vec!["-37".into(), "-2".into()], "infinite").unwrap();
+    for seed in 0..32 {
+        let stop = 2 + (seed * 617) % 9999;
+        let mut pos = 0;
+        let result = compare(&inputs.indices, |index| {
+            let p = pos;
+            pos += 1;
+            let (a, b) = if p == stop {
+                ("value", "memory_exhausted")
+            } else if p % 7 == 0 {
+                ("fuel_exhausted", "value")
+            } else {
+                ("value", "value")
+            };
+            (outcome(index, a), outcome(index, b))
+        });
+        assert_eq!(pos, stop + 1);
+        assert_eq!(
+            result.first_difference.unwrap().1.index,
+            inputs.indices[stop]
+        );
+    }
 }

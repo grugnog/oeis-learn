@@ -1,26 +1,19 @@
-"""Opt-in kernel experiments. CPU installs need neither Triton nor a GPU."""
+"""Check tensor and fused grammar kernels, decoder selection and graph ownership."""
 
 import os
 
 import pytest
 import torch
 
-from assessment.replay_sampler import check_grammar
+from fixtures.decoder import check_grammar, require_variant, variant_cases
 from oeis_learn import device_grammar as dg
 from oeis_learn.writer import Writer
 
 
-def factory(name):
-    if name.startswith("triton"):
-        if os.environ.get("TRITON_INTERPRET") != "1":
-            pytest.skip("set TRITON_INTERPRET=1 to run optional interpreted kernels")
-        pytest.importorskip("triton")
-    return dg.grammar_factory(name)
-
-
-@pytest.mark.parametrize("name", ["compiled", "triton-fused-graph"])
+@pytest.mark.parametrize("name", variant_cases(["compiled", "triton-fused-graph"]))
 def test_optimized_transitions_and_rejections(name):
-    implementation = factory(name)
+    require_variant(name)
+    implementation = dg.grammar_factory(name)
 
     class Checked(implementation):
         def __init__(self, budgets, device):
@@ -51,6 +44,7 @@ def test_optimized_transitions_and_rejections(name):
             g.advance(rows, options, options.mask.long().argmax(-1), 1)
 
 
+@pytest.mark.triton_jit
 def test_amd_kernels_compile_offline():
     if os.environ.get("TRITON_INTERPRET") == "1":
         pytest.skip("offline compilation requires the JIT")
@@ -96,14 +90,12 @@ def test_selection_surface(tmp_path):
     assert set(VARIANTS) == {"compiled", "rust-expanded-graph", "triton-fused-graph"}
     with pytest.raises(ValueError, match="require the device backend"):
         Run(tmp_path, tmp_path / "state", "cpu", writer_variant="compiled")
-    for retired in ("eager", "reuse", "compiled-graph", "rust-graph", "rust-bias", "rust-bias-graph",
-                    "triton", "triton-graph", "triton-expanded-graph"):
-        with pytest.raises(SystemExit) as exc:
-            cli.main(["run", "--catalog", ".", "--state", ".", "--device", "cpu",
-                      "--writer-backend", "device", "--writer-variant", retired])
-        assert exc.value.code == 2
-        with pytest.raises(ValueError, match="variant"):
-            Run(tmp_path, tmp_path / "state", "cpu", writer_backend="device", writer_variant=retired)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["run", "--catalog", ".", "--state", ".", "--device", "cpu",
+                  "--writer-backend", "device", "--writer-variant", "unknown"])
+    assert exc.value.code == 2
+    with pytest.raises(ValueError, match="variant"):
+        Run(tmp_path, tmp_path / "state", "cpu", writer_backend="device", writer_variant="unknown")
 
 
 @pytest.mark.hip
@@ -150,8 +142,10 @@ def test_graph_cache_ownership_and_exact_width(monkeypatch):
         assert len(observed) == 4
 
 
+@pytest.mark.triton
 def test_fused_triton_uses_exact_scores_and_reuses_live_scratch():
-    grammar = factory("triton-fused-graph")([128] * 64, "cpu")
+    require_variant("triton-fused-graph")
+    grammar = dg.grammar_factory("triton-fused-graph")([128] * 64, "cpu")
     oracle = dg.DeviceGrammar([128] * 64, "cpu")
     ptrs = set()
     for step, size in enumerate((64, 45, 17, 2, 1)):

@@ -4,13 +4,19 @@ use crate::{
     grammar::{self, Prefix, VOCAB},
     language::parse,
     lowering::{lower, Lowered},
-    runtime::{Execution, Runtime},
     matching::{Builder, Index},
-    score, GUEST,
+    runtime::{Execution, Runtime},
+    score,
+    shared_execution::Pages,
+    GUEST,
 };
 use pyo3::{buffer::PyBuffer, exceptions::PyValueError, prelude::*, types::PyBytes};
 use serde::Serialize;
-use std::{cell::RefCell, path::Path, sync::Mutex};
+use std::{
+    cell::RefCell,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 type InputTerms = Vec<[String; 2]>;
 fn terms_from(row: InputTerms) -> Terms {
@@ -22,7 +28,10 @@ fn err(e: impl ToString) -> PyErr {
 fn json<T: Serialize>(x: &T) -> Result<String, String> {
     serde_json::to_string(x).map_err(|e| e.to_string())
 }
-thread_local! {static ENGINE:RefCell<Option<(Vec<u8>,Runtime)>>=const{RefCell::new(None)};}
+thread_local! {
+    static ENGINE: RefCell<Option<(Vec<u8>, Runtime)>> = const { RefCell::new(None) };
+    static PAGES: RefCell<Option<Arc<Pages>>> = const { RefCell::new(None) };
+}
 fn with_runtime<T>(
     guest: &[u8],
     f: impl FnOnce(&mut Runtime) -> Result<T, String>,
@@ -30,7 +39,17 @@ fn with_runtime<T>(
     ENGINE.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.as_ref().is_none_or(|(g, _)| g.as_slice() != guest) {
-            *slot = Some((guest.to_vec(), Runtime::new(guest)?));
+            let mut runtime = Runtime::new(guest)?;
+            if guest == GUEST {
+                runtime.pages = PAGES.with(|p| p.borrow().clone());
+                if runtime.pages.is_some()
+                    && std::env::var("OEIS_PHASE_TIMING").as_deref() == Ok("1")
+                    && std::env::var("OEIS_HANDOFF_METRICS").as_deref() == Ok("1")
+                {
+                    runtime.profile = Some(Arc::default());
+                }
+            }
+            *slot = Some((guest.to_vec(), runtime));
         }
         f(&mut slot.as_mut().unwrap().1)
     })
@@ -194,9 +213,27 @@ fn clear_tested() {
 
 #[pyfunction]
 fn tested_stats() -> PyResult<String> {
-    let fit=FITS.with(|c| c.borrow().stats.clone());
-    let visible=VISIBLE.with(|c| c.borrow().stats.clone());
-    json(&serde_json::json!({"fit":fit,"visible":visible})).map_err(err)
+    let fit = FITS.with(|c| c.borrow().stats.clone());
+    let visible = VISIBLE.with(|c| c.borrow().stats.clone());
+    let mut stats = serde_json::json!({"fit": fit, "visible": visible});
+    PAGES.with(|p| {
+        if let Some(pages) = &*p.borrow() {
+            let (hits, writes, bypasses) = pages.stats();
+            stats["shared"] = serde_json::json!({"hits": hits, "writes": writes, "bypasses": bypasses});
+            if let Some(traffic) = pages.traffic() {
+                stats["profile.shared"] = traffic;
+                ENGINE.with(|slot| {
+                    if let Some((_, rt)) = &*slot.borrow() {
+                        stats["profile.indexed"] = serde_json::json!(rt.work.as_ref());
+                        if let Some(profile) = &rt.profile {
+                            stats["profile.wasm"] = serde_json::json!(profile.as_ref());
+                        }
+                    }
+                });
+            }
+        }
+    });
+    json(&stats).map_err(err)
 }
 
 fn cached_visible(rt:&mut Runtime, ground:&str, terms:&Terms) -> Result<(VisibleResult,bool),String> {
@@ -254,7 +291,7 @@ impl CatalogReader {
     }
     fn prompt(&self, entry: &str) -> PyResult<String> {
         let c = self.catalog.lock().unwrap();
-        json(&c.visible_prompt(entry).map_err(err)?).map_err(err)
+        c.with_visible_prompt(entry, json).flatten().map_err(err)
     }
     fn profile_stats(&self) -> PyResult<String> {
         let c = self.catalog.lock().unwrap();
@@ -272,13 +309,14 @@ impl CatalogReader {
         py.detach(|| with_runtime(GUEST, |rt| {
             let catalog = self.catalog.lock().unwrap();
             let mut index = self.index.lock().unwrap();
-            if index.is_none() {
-                *index = Some(Index::open(Path::new(path), &catalog.revision).map_err(|e| e.to_string())?);
+            let path = Path::new(path);
+            if index.as_ref().is_none_or(|i| i.file != path) {
+                *index = Some(Index::open(path, &catalog.revision).map_err(|e| e.to_string())?);
             }
             let terms = terms_from(terms);
             let ((exe,answers,score),hit)=cached_visible(rt,ground,&terms)?;
             if !hit { self.evaluations.fetch_add(1,std::sync::atomic::Ordering::Relaxed); }
-            let probe = index.as_ref().unwrap().probe(rt, &catalog, &exe, &answers, source, cursor, serial)
+            let probe = index.as_mut().unwrap().probe(rt, &catalog, &exe, &answers, source, cursor, serial)
                 .map_err(|e| e.to_string())?;
             let package = (score.exact == terms.len() || !probe.hits.is_empty()).then_some(exe);
             json(&(package, score, probe))
@@ -357,6 +395,16 @@ fn normalize(structure:&str, rules:Option<Vec<String>>, assignment:Option<Vec<St
 fn frozen_package(structure:&str, assignment:Vec<String>)->PyResult<String> {
     let (_,ground)=score::grounded(structure,&assignment).map_err(err)?;
     json(&lower(&parse(&ground,false).map_err(err)?).map_err(err)?).map_err(err)
+}
+
+// Attach the worker thread to its pool's private file. Reset compiled code
+// and local answers whenever the attachment changes.
+#[pyfunction]
+fn configure_indexed(path: Option<&str>) -> PyResult<()> {
+    let pages = path.map(Pages::open).transpose()?;
+    PAGES.with(|p| p.replace(pages));
+    ENGINE.with(|slot| slot.replace(None));
+    Ok(())
 }
 
 #[pyfunction]
@@ -616,6 +664,7 @@ impl BestCounts {
 }
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    crate::workers::binding::register(module)?;
     module.add_function(wrap_pyfunction!(crate::training_seal::training_seal, module)?)?;
     module.add("COST_VERSION", grammar::COST_VERSION)?;
     module.add_function(wrap_pyfunction!(program_bits, module)?)?;
@@ -629,6 +678,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(tested_stats, module)?)?;
     module.add_function(wrap_pyfunction!(clear_tested, module)?)?;
     module.add_function(wrap_pyfunction!(normalize, module)?)?;
+    module.add_function(wrap_pyfunction!(configure_indexed, module)?)?;
     module.add_function(wrap_pyfunction!(indexed_work, module)?)?;
     module.add_function(wrap_pyfunction!(clear_indexed, module)?)?;
     module.add_function(wrap_pyfunction!(compare_frozen, module)?)?;
@@ -642,6 +692,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<VisibleIndexBuilder>()?;
     module.add_class::<DonorIndex>()?;
     module.add_class::<BestCounts>()?;
+    module.add_class::<crate::retained::ParentPool>()?;
+    module.add_class::<crate::retained_loops::LoopPool>()?;
     module.add_class::<GrammarBatch>()?;
     module.add_class::<CatalogReader>()?;
     module.add_function(wrap_pyfunction!(guest_bytes, module)?)?;

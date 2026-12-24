@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from fixtures.profile import inventory
@@ -99,9 +101,24 @@ def test_learner_traceback_only_for_profile(profile_cli, tmp_path, monkeypatch, 
     assert "Traceback" in log and "in fail" in log and "RuntimeError: private failure" in log
 
 
+@pytest.fixture
+def profile_inputs(tmp_path):
+    state, catalog = tmp_path / "source", tmp_path / "catalog"
+    (state / "history").mkdir(parents=True)
+    catalog.mkdir()
+    for path in ("writer.lock", "archive.sqlite", "archive.sqlite-wal", "generation-00000002.pt",
+                 "model-00000002.pt", "visible-index.sqlite", "history/lineage.sqlite",
+                 "history/tested-v2.sqlite", "history/tested-v2.sqlite-shm"):
+        (state / path).write_text(path)
+    (catalog / "inventory.sqlite").write_bytes(b"fixed catalog")
+    (state / "launch.json").write_text(json.dumps(dict(state=str(state), catalog=str(catalog),
+                                                      history=str(state / "history"))))
+    return state, catalog
+
+
 def test_inventory_and_locking(profile_inputs, tmp_path, profile_cli):
     import profile_capture as c
-    state, catalog = profile_inputs()
+    state, catalog = profile_inputs
     before = inventory(state, catalog)
     def seal():
         return c.source_identity(state, catalog, profile_cli.source_files(state)[1])
@@ -157,16 +174,81 @@ def test_native_failure_and_requested_interrupt(tmp_path, profile_cli, monkeypat
     job.start, job.proc, job.roles = 42, Proc(), {"12":"solver"}
     job.data.write_bytes(b"data")
     def run(cmd, stdout, **kw):
-        stdout.write(" 12/13 800 oeis_core::fit::work\n")
+        assert cmd[:4] == ["perf", "script", "-G", "--show-lost-events"]
+        assert cmd[-2:] == ["-F", "pid,period,ip,sym,dso"]
+        stdout.write(" 12/13 800 7b940223f982 oeis_core::fit::work (/private dir/_native.abi3.so)\n"
+                     " 12 200 7faabb mpn_manager::mul(int, int) const (/private/libz3.so.5.4)\n"
+                     " 12 100 7faabc [unknown] (/tmp/perf-12.map)\n")
     monkeypatch.setattr(capture.subprocess, "run", run)
     job.stop()
     result = dict(limitations=[])
     job.reduce(result)
     assert result["perf"]["record_exit"] == -signal.SIGINT
-    assert result["native"]["by_role_ns"]["solver"]["fitting"] == 800
+    assert result["native"]["by_role_ns"]["solver"] == {"fitting": 800, "z3_integer": 200, "anonymous": 100}
+    assert result["native"]["sampled_ns"] == 1100
+    assert "private" not in str(result)
     result["perf"]["secret"] = "secret"
     data = dict(modes=["native"], revision="a"*40, device="hip", source_verified=True,
                 passes={"native": dict(status="completed",number=1)}, results={"native":result})
     m,t = review.portable(data)
     assert m["passes"]["native"]["perf"]["record_exit"] == -signal.SIGINT
     assert "secret" not in str(m)
+
+
+def test_matching_mode_follows_launcher_and_binds_resume(profile_cli, monkeypatch):
+    import profile_capture
+    from oeis_learn import CROSS_TARGET_MODES
+
+    keys = set()
+    for mode in (*CROSS_TARGET_MODES, ""):
+        monkeypatch.setenv("OEIS_CROSS_TARGET_MODE", mode)
+        for split in (None, [2, 12, 14]):
+            options = profile_cli.learner_options("/state", "/catalog", "hip", split)
+            assert options[options.index("--cross-target-mode") + 1] == (mode or "full")
+            if not split:
+                keys.add(profile_capture.manifest(dict(options=options))["id"])
+    assert len(keys) == len(CROSS_TARGET_MODES)
+    monkeypatch.setenv("OEIS_CROSS_TARGET_MODE", "unrecognized")
+    with pytest.raises(ValueError, match="OEIS_CROSS_TARGET_MODE"):
+        profile_cli.learner_options("/state", "/catalog", "cpu")
+
+
+def test_solver_deadline_and_rewrite_checks_follow_launch_settings(profile_cli, monkeypatch):
+    import profile_capture
+
+    for split in (None, [2, 12, 14]):
+        keys = set()
+        for seconds, compare in (("", "0"), ("30", "0"), ("30", "1")):
+            monkeypatch.setenv("OEIS_SOLVER_FIT_SECONDS", seconds)
+            monkeypatch.setenv("OEIS_COMPARE_REWRITES", compare)
+            options = profile_cli.learner_options("/state", "/catalog", "hip", split)
+            assert ("--compare-rewrites" in options) == (compare == "1")
+            assert ("--solver-fit-seconds" in options) == bool(seconds)
+            if seconds:
+                assert options[options.index("--solver-fit-seconds") + 1] == seconds
+            keys.add(profile_capture.manifest(dict(options=options))["id"])
+        assert len(keys) == 3
+    monkeypatch.setenv("OEIS_COMPARE_REWRITES", "unrecognized")
+    with pytest.raises(ValueError, match="OEIS_COMPARE_REWRITES"):
+        profile_cli.learner_options("/state", "/catalog", "cpu")
+
+
+def test_profile_requires_verified_terminal_publication(profile_cli):
+    head = dict(run_id="r", catalog_revision="c", generation=2, model_version=3, checkpoint_digest="d")
+    first = dict(head, generation=1)
+    saved = dict(head, save_generation=2)
+    live = dict(saved, queued_by_stage={})
+    profile_cli.verify_exit(first, head, live, saved)
+    profile_cli.verify_exit(first, dict(head, generation=3), live, dict(saved, save_generation=3))
+    for change in ({"run_id": "other"}, {"model_version": 4}, {"checkpoint_digest": "stale"},
+                   {"save_generation": 1}):
+        with pytest.raises(ValueError):
+            profile_cli.verify_exit(first, head, live, dict(saved, **change))
+    with pytest.raises(ValueError):
+        profile_cli.verify_exit(first, head, live, None)
+    with pytest.raises(ValueError):
+        profile_cli.verify_exit(head, head, live, saved)
+    rows = [dict(save_generation=g, training_metrics={"optimizer_steps": n})
+            for g, n in [(1, 0), (2, 10), (2, 11)]]
+    assert not profile_cli.continued(rows[:2])
+    assert profile_cli.continued(rows)

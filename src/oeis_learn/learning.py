@@ -48,6 +48,11 @@ def targets(rows, device):
     return torch.cat((start, labels[:, :-1]), dim=1), labels
 
 
+def prompt_key(prompt):
+    # Archived alternatives can have distinct ordered visible terms for one entry.
+    return prompt["revision"], prompt["entry"], tuple(map(tuple, prompt["terms"]))
+
+
 def evidence_weight(held_out):
     return held_out / (held_out + 80)
 
@@ -95,7 +100,7 @@ class Learner:
         if started is None:
             started = thread_time()
         with self.timing.span("prepare_input"):
-            keys = [(p["revision"], p["entry"]) for p in prompts]
+            keys = [prompt_key(p) for p in prompts]
             missing = {k: p["terms"] for k, p in zip(keys, prompts) if k not in self.prepared}
             if self.timing.enabled:
                 self.timing.counters["feature_requests"] += len(keys)
@@ -116,7 +121,7 @@ class Learner:
     def encode(self, prompts):
         if self.signature != self.parameter_versions():
             self.invalidate()
-        key = tuple((p["revision"], p["entry"]) for p in prompts)
+        key = tuple(map(prompt_key, prompts))
         if self.timing.enabled:
             self.timing.counters["encoder_requests"] += 1
             self.timing.counters["encoder_cache_hits"] += int(key in self.memories)
@@ -133,8 +138,10 @@ class Learner:
         started = thread_time()
         with self.timing.span("training_draw"):
             prompts, rows, weights = [], [], []
-            draws = (archive.sample_examples(rng, size) for size in draw_sizes)
-            for entry, (prompt, target, reserved) in chain.from_iterable(draws):
+            draws = chain.from_iterable(archive.sample_examples(rng, size) for size in draw_sizes)
+            if self.timing.enabled:
+                draws = self.timing.qualifications.observe(draws)
+            for entry, (prompt, target, reserved) in draws:
                 if observe is not None:
                     observe(target)
                 prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))
@@ -214,9 +221,9 @@ class Learner:
                 options = {key: group[key] for key in self.optimizer.defaults
                            if key != "decoupled_weight_decay"}  # AdamW sets this internally.
                 probe = torch.ones((), device=self.device, requires_grad=True)
-                trial = torch.optim.AdamW([probe], **options)
+                probe_optimizer = torch.optim.AdamW([probe], **options)
                 probe.grad = torch.ones_like(probe)
-                trial.step()
+                probe_optimizer.step()
                 valid = [torch.isfinite(probe.detach())]
                 keys = ["exp_avg", "exp_avg_sq"]
                 if group["amsgrad"]:

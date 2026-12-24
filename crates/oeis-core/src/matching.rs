@@ -4,11 +4,17 @@ use crate::{
     catalog::{Catalog, Terms},
     lowering::Lowered,
     runtime::{Execution, Runtime},
+    tested_cache::Cache,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, path::Path, time::Instant};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 pub(crate) const FORMAT: i64 = 2; // Includes the current catalog split and digest encoding.
 const EXAMINE: usize = 16;
@@ -115,8 +121,25 @@ impl Builder {
     }
 }
 
+// Materialize small groups on demand in each reader. The workers have
+// independent address spaces, so eager copies would multiply startup I/O
+// and resident size by the check-worker count. Large groups keep the two
+// bounded seeks. Only recipient IDs are cached, never evidence or prompts.
+const RESIDENT_LIMIT: usize = 256;
+fn group_cache() -> Cache<Arc<[String]>> {
+    Cache::new(4096, 4 << 20)
+}
+
+enum Members {
+    Resident(Arc<[String]>),
+    OnDisk(usize),
+}
+
 pub(crate) struct Index {
+    pub file: PathBuf,
     db: Connection,
+    data_version: i64,
+    groups: Cache<Arc<[String]>>,
     layouts: Vec<(Vec<String>, usize)>,
     by_indices: HashMap<Vec<String>, usize>,
 }
@@ -137,11 +160,12 @@ pub(crate) struct Probe {
 impl Index {
     pub fn open(file: &Path, revision: &str) -> Result<Self> {
         let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let (version, rev): (i64, String) =
+        let data_version = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        let (format, rev): (i64, String) =
             db.query_row("SELECT format,revision FROM metadata", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
-        if version != FORMAT || rev != revision {
+        if format != FORMAT || rev != revision {
             return Err("incompatible visible index".into());
         }
         let mut layouts = Vec::new();
@@ -160,14 +184,72 @@ impl Index {
             }
         }
         Ok(Self {
+            file: file.to_owned(),
             db,
+            data_version,
+            groups: group_cache(),
             layouts,
             by_indices,
         })
     }
 
+    fn members(&mut self, id: usize, hash: &[u8], catalog: &Catalog) -> Result<Option<Members>> {
+        let key = [hash, &id.to_le_bytes()].concat();
+        if let Some(entries) = self.groups.get(&key) {
+            // One version check replaces the count and ordinal seeks on a hit.
+            let version = self
+                .db
+                .prepare_cached("PRAGMA data_version")?
+                .query_row([], |row| row.get::<_, i64>(0))?;
+            if version == self.data_version {
+                catalog.count("group_hits", 1);
+                return Ok(Some(Members::Resident(entries)));
+            }
+            self.groups = group_cache();
+            self.data_version = version;
+        }
+        catalog.count("group_reads", 1);
+        let mut stmt = self.db.prepare_cached(
+            "SELECT format, revision, (SELECT n FROM groups WHERE layout=? AND digest=?) FROM metadata",
+        )?;
+        let mut rows = stmt.query(params![id as i64, hash])?;
+        let row = rows.next()?.ok_or("missing visible index metadata")?;
+        if row.get::<_, i64>(0)? != FORMAT || row.get_ref(1)?.as_str()? != catalog.revision {
+            return Err("incompatible visible index".into());
+        }
+        let Some(n) = row.get::<_, Option<i64>>(2)? else {
+            return Ok(None);
+        };
+        let n = usize::try_from(n)?;
+        if n == 0 {
+            return Err("empty visible index group".into());
+        }
+        if n > RESIDENT_LIMIT {
+            return Ok(Some(Members::OnDisk(n)));
+        }
+        let mut stmt = self.db.prepare_cached(
+            "SELECT ordinal,entry FROM members WHERE layout=? AND digest=? ORDER BY ordinal LIMIT ?",
+        )?;
+        let mut rows = stmt.query(params![id as i64, hash, n as i64])?;
+        let mut entries = Vec::with_capacity(n);
+        for ordinal in 0..n {
+            let row = rows.next()?.ok_or("incomplete visible index group")?;
+            if row.get::<_, i64>(0)? != ordinal as i64 {
+                return Err("invalid visible member ordinal".into());
+            }
+            entries.push(row.get::<_, String>(1)?);
+        }
+        let size = entries
+            .iter()
+            .map(|s| size_of::<String>() + s.capacity())
+            .sum();
+        let entries: Arc<[String]> = entries.into();
+        self.groups.put(key, entries.clone(), size, 0);
+        Ok(Some(Members::Resident(entries)))
+    }
+
     fn lookup(
-        &self,
+        &mut self,
         catalog: &Catalog,
         id: usize,
         pairs: Terms,
@@ -180,40 +262,50 @@ impl Index {
         catalog.count("lookups", 1);
         report.layouts.push((id, self.layouts[id].1));
         let hash = digest(pairs.iter().map(|(_, v)| v.as_str()));
-        let count: Option<i64> = self
-            .db
-            .prepare_cached("SELECT n FROM groups WHERE layout=? AND digest=?")?
-            .query_row(params![id as i64, hash], |r| r.get(0))
-            .optional()?;
-        let Some(n) = count else { return Ok(()) };
-        let n = usize::try_from(n)?;
-        if n == 0 {
-            return Err("empty visible index group".into());
-        }
+        let Some(group) = self.members(id, &hash, catalog)? else {
+            return Ok(());
+        };
+        let n = match &group {
+            Members::Resident(entries) => entries.len(),
+            Members::OnDisk(n) => *n,
+        };
         let limit = budget.min(n);
         report.truncated += n - limit;
         let start = (cursor % n as u64) as usize;
         let mut hits = Vec::new();
-        let mut stmt = self.db.prepare_cached(
-            "SELECT entry FROM members WHERE layout=? AND digest=?
-            AND ordinal>=? ORDER BY ordinal LIMIT ?",
-        )?;
-        let first = (n - start).min(limit);
-        for (at, count) in [(start, first), (0, limit - first)] {
-            if count == 0 {
-                continue;
-            }
-            let mut rows = stmt.query(params![id as i64, hash, at as i64, count as i64])?;
-            while let Some(row) = rows.next()? {
-                report.examined += 1;
-                let entry: String = row.get(0)?;
-                if entry == source {
-                    continue;
-                }
-                match catalog.visible_prompt(&entry) {
-                    Ok(prompt) if prompt.terms == pairs => hits.push(entry),
+        let mut examine = |entry: &str| {
+            report.examined += 1;
+            if entry != source {
+                match catalog.with_visible_prompt(entry, |prompt| prompt.terms == pairs) {
+                    Ok(true) => hits.push(entry.to_owned()),
                     Err(_) => report.recipient_read_errors += 1,
-                    _ => {} // A digest collision cannot become a candidate.
+                    Ok(false) => {} // A digest collision cannot become a candidate.
+                }
+            }
+        };
+        let first = (n - start).min(limit);
+        let spans = [(start, first), (0, limit - first)];
+        match group {
+            Members::Resident(entries) => {
+                for (at, count) in spans {
+                    for entry in &entries[at..at + count] {
+                        examine(entry);
+                    }
+                }
+            }
+            Members::OnDisk(_) => {
+                let mut stmt = self.db.prepare_cached(
+                    "SELECT entry FROM members WHERE layout=? AND digest=?
+                    AND ordinal>=? ORDER BY ordinal LIMIT ?",
+                )?;
+                for (at, count) in spans {
+                    if count == 0 {
+                        continue;
+                    }
+                    let mut rows = stmt.query(params![id as i64, hash, at as i64, count as i64])?;
+                    while let Some(row) = rows.next()? {
+                        examine(row.get_ref(0)?.as_str()?);
+                    }
                 }
             }
         }
@@ -224,7 +316,7 @@ impl Index {
     }
 
     pub fn probe(
-        &self,
+        &mut self,
         rt: &mut Runtime,
         catalog: &Catalog,
         exe: &Lowered,

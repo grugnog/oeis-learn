@@ -1,0 +1,228 @@
+"""Coordinator measurements must leave live work and saved continuation unchanged."""
+
+import json
+
+import pytest
+
+from oeis_learn.run import Run
+
+
+@pytest.fixture
+def stopped_profile(tmp_path, catalog):
+    """An actual publication, including a buffered page and a qualified item."""
+    root = catalog({f"A{i:06}": [(j, j) for j in range(100)] for i in range(1, 10)})
+    state = tmp_path / "state"
+    with Run(root, state, "cpu", seed=11, archive_transfer=True, cross_target_mode="full") as run:
+        run.submit(run.page()[0], "(program (return $index))")
+        run.drain()
+        run.decode_pages()
+    return state, root
+
+
+def test_coordinator_times_nested_work_and_the_next_input(monkeypatch):
+    from types import SimpleNamespace
+    from oeis_learn import timing
+
+    clock = [100, 10]
+    monkeypatch.setattr(timing, "time", SimpleNamespace(
+        monotonic_ns=lambda: clock[0], thread_time_ns=lambda: clock[1]))
+    times = timing.CoordinatorTiming(True)
+    markers = []
+    times.mark = markers.append
+    with times.span("optimizer"):
+        clock[:] = [110, 13]
+        times.optimizer_returned()
+    with times.span("worker_poll"):
+        clock[:] = [113, 15]
+        with times.span("worker_select"):
+            clock[:] = [123, 16]
+            interim = times.snapshot()
+            assert interim["input_gaps"] == 0
+            clock[:] = [128, 17]
+    with times.span("upload_input"):
+        clock[:] = [131, 19]
+        times.first_input()
+        times.first_input()  # Only the first transfer closes the gap.
+        clock[:] = [134, 20]
+    result = times.snapshot()
+    assert result["phase_ns"]["worker_poll"] == [3, 2]
+    assert result["phase_ns"]["worker_select"] == [15, 2]
+    gap = result["longest_input_gap"]
+    assert (gap["start_ns"], gap["end_ns"], gap["wall_ns"], gap["cpu_ns"]) == (110, 131, 21, 6)
+    assert sum(v[0] for v in gap["phases"].values()) == 21
+    assert gap["phases"] == result["input_gap_phase_ns"]
+    assert markers == [b"oeis.optimizer_return", b"oeis.first_input"]
+    assert times.snapshot()["longest_input_gap"] is None
+    with times.span("catalog_read"):
+        clock[:] = [1_000_000_136, 40]
+    assert times.snapshot()["slow"][-1] == dict(phase="catalog_read", start_ns=134, end_ns=clock[0], cpu_ns=20)
+
+
+def test_live_timing_covers_update_to_next_batch_without_persisting(catalog, tmp_path, monkeypatch, capsys):
+    from oeis_learn.state import saved_status
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
+    with Run(root, tmp_path / "timed", "cpu", seed=7) as run:
+        prompt = run.page()[0]
+        run.submit(prompt, "(program (return $index))")
+        run.drain()
+        run.update_learner(1)
+        run.decode_pages()
+        run.save()
+        run.report()
+        progress = json.loads(capsys.readouterr().out.splitlines()[-1])
+        times = progress["coordinator_timing"]
+        assert times["counters"]["measured_sample_batches"] >= 1
+        assert times["counters"]["decode_finished_rows"] > 0
+        assert times["sampled_shapes"]["inference_memory"]["version"] == run.writer.version
+        assert times["counters"]["bundle_written_bytes"] > 0
+        assert times["input_gaps"] > 0
+        assert times["input_gap_phase_ns"]["catalog_read"][0] > 0
+        assert times["phase_ns"]["prepare_input"][0] > 0
+        for phase in ("encode", "sample", "bundle_write", "bundle_hash", "compact_weights", "commit_generation"):
+            assert times["phase_ns"][phase][0] > 0
+        assert times["longest_input_gap"]["end_ns"] <= times["monotonic_ns"]
+    assert "coordinator_timing" not in saved_status(tmp_path / "timed")
+
+
+def test_coordinator_watchdog_and_slow_gc_are_scoped(monkeypatch):
+    from threading import Thread
+    from types import SimpleNamespace
+    from oeis_learn import timing
+
+    now = [10, 1]
+    calls = []
+    callbacks = []
+    monkeypatch.setattr(timing, "gc", SimpleNamespace(callbacks=callbacks))
+    monkeypatch.setattr(timing, "time", SimpleNamespace(
+        monotonic_ns=lambda: now[0], thread_time_ns=lambda: now[1]))
+    monkeypatch.setattr(timing.faulthandler, "dump_traceback_later", lambda timeout: calls.append(timeout))
+    monkeypatch.setattr(timing.faulthandler, "cancel_dump_traceback_later", lambda: calls.append("cancel"))
+    times = timing.CoordinatorTiming(True)
+
+    def collect():
+        observe = callbacks[-1]
+        observe("start", {"generation": 2})
+        now[:] = [1_000_000_011, 8]
+        observe("stop", {"generation": 2, "collected": 3, "uncollectable": 0})
+
+    with pytest.raises(RuntimeError), times.watch_stalls(), times.span("catalog_read"):
+        helper = Thread(target=collect)
+        helper.start()
+        helper.join()
+        short_start, _ = now
+        callbacks[-1]("start", {"generation": 2})
+        now[:] = [short_start + 10, 16]
+        callbacks[-1]("stop", {"generation": 2, "collected": 1, "uncollectable": 0})
+        times.heartbeat()
+        raise RuntimeError("stop capture")
+    assert callbacks == [] and calls == [10, 10, "cancel"]
+    slow = [span for span in times.slow if span["phase"] == "gc"]
+    assert slow == [dict(phase="gc", during="catalog_read", generation=2,
+                         start_ns=10, end_ns=short_start, cpu_ns=7, native_tid=helper.native_id,
+                         collected=3, uncollectable=0)]
+    assert times.snapshot()["full_gc"] == dict(collections=2, wall_ns=now[0] - 10, cpu_ns=15,
+                                              collected=4, uncollectable=0)
+
+
+def test_profile_fixed_continuation(stopped_profile, tmp_path, monkeypatch):
+    import random
+    import shutil
+    from contextlib import closing
+    from unittest.mock import patch
+    from fixtures.decoder import run_state, evidence_seals
+
+    state, root = stopped_profile
+    receipts = []
+    original = random.getstate()
+    for mode in ("0", "summary", "1"):
+        monkeypatch.setenv("OEIS_PHASE_TIMING", mode)
+        monkeypatch.setenv("OEIS_HANDOFF_METRICS", str(int(mode == "1")))
+        dest = shutil.copytree(state, tmp_path / mode)
+        def open_run():
+            return Run(root, dest, "cpu", fast_workers=1, solver_workers=1, check_workers=1,
+                       archive_transfer=True, cross_target_mode="full")
+        random.setstate(original)
+        rows = []
+        def record(prompt, structure, *args, source, **kw):
+            rows.append((source, prompt["entry"], structure, args, run.proposal_version))
+        with closing(open_run()) as run:
+            assert run.timing.enabled == (mode != "0")
+            with patch.object(run, "propose", record):
+                run.release_page()
+                run.drain()
+            for component in ("draws", "edits", "novelty", "submit"):
+                assert (run.timing.counters["proposal." + component + ".wall_ns"] > 0) == (mode == "1")
+            run.update_learner(1)
+            receipt = [run_state(run), list(run.decoded_pages), run.workers.pending(), run.events.summary()]
+            assert "coordinator_timing" not in run.progress()
+            run.save()
+        with closing(open_run()) as run:
+            assert run_state(run) == receipt[0]
+            with patch.object(run, "propose", record):
+                while run.decoded_pages:
+                    run.release_page()
+                run.decode_pages()
+                run.release_page()
+            receipts.append((receipt, rows, run_state(run), evidence_seals(run), run.events.summary()))
+    assert receipts[0] == receipts[1] == receipts[2]
+
+
+def test_profile_summary_gc_and_intervals():
+    import gc
+    from oeis_learn.timing import CoordinatorTiming
+    timer = CoordinatorTiming("summary")
+    with timer.watch_stalls():
+        assert not timer.watchdog
+        with timer.span("parent"):
+            with timer.span("child"):
+                gc.collect()
+        timer.optimizer_returned()
+        row = timer.snapshot()
+    assert sum(row["calls"]["parent"]["bins"]) == 1
+    assert row["gc_main_ns"]["child"][0] > 0
+    full = next(g for g in row["recent_gc"] if g["generation"] == 2)
+    assert full["owner"] and full["collected"] >= 0 and full["phase"] == "child"
+    assert row["gap_open"]
+    assert sum(n[0] for n in row["phase_ns"].values()) == row["monotonic_ns"]-row["session_start_ns"]
+
+
+def test_profile_snapshot_during_first_collection_in_phase():
+    import gc
+    from oeis_learn.timing import CoordinatorTiming
+
+    class CollectOnCopy(list):
+        def copy(self):
+            gc.collect(0)
+            return super().copy()
+
+    timer = CoordinatorTiming("summary")
+    timer.gc_main["decode"] = CollectOnCopy([3, 2])
+    # Force the first collection in "other" to happen inside the snapshot.
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with timer.watch_stalls():
+            first = timer.snapshot()
+            second = timer.snapshot()
+    finally:
+        if enabled:
+            gc.enable()
+    assert first["gc_main_ns"] == {"decode": [3, 2]}
+    assert "other" in second["gc_main_ns"]
+    timer.gc_main["decode"][0] += 1
+    assert second["gc_main_ns"]["decode"] == [3, 2]
+
+
+def test_profile_publication_after_return():
+    from oeis_learn.timing import CoordinatorTiming
+    t = CoordinatorTiming("summary")
+    with t.checkpoint(7):
+        with t.span("commit_generation"):
+            pass
+    snap = t.snapshot()["publications"][0]
+    assert snap["generation"] == 7 and snap["next_update_ns"] is None
+    assert snap["phases"]["commit_generation"][0] > 0
+    t.optimizer_returned()
+    assert t.snapshot()["publications"][0]["next_update_ns"] >= snap["end_ns"]

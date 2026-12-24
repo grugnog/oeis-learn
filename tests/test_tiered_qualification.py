@@ -5,6 +5,8 @@ from math import isqrt
 
 import pytest
 
+from fixtures.parents import parent_choices
+from fixtures.queues import take_job
 from oeis_learn import _native
 
 
@@ -122,7 +124,7 @@ def test_full_matches_include_short_listings_and_record_the_first_prediction(cat
     assert q["possible_extension"] == {"index": "0", "value": "0"}
     assert replay(root, state, "A000002")[0]["possible_extension"] == q["possible_extension"]
 
-    from conftest import command
+    from fixtures.learner import command
     from oeis_learn.qualification import BANDS
 
     summary = saved_status(state)
@@ -174,8 +176,10 @@ def test_lost_probe_and_historical_audits_do_not_invent_predictions(catalog, tmp
         job = dict(cursor=1, prompt=prompt, executable=evidence["executable"], fit=dict(structure=program, assignment=[]))
         run.workers.submit("admit", job)
         slot = next(s for s in run.workers.slots if s.lane == "check")
-        slot.stage = "admit"
-        slot.active.append(run.workers.queues["admit"].popleft())
+        from unittest.mock import patch
+        with patch.object(run.workers, "_send"):
+            run.workers.dispatch()
+        assert slot.stage == "admit"
         pending = run.workers.pending()
         run.workers.receive(slot, "audit_selected", {"completed_audit": completed}, None)
         assert "audit_selected" not in pending[0][1]
@@ -242,7 +246,7 @@ def test_live_shortcuts_remain_reportable_and_untrained(catalog, tmp_path):
             # Start at the ordinary visible worker with a fixed fit for reproducible counterexamples.
             ground = _native.validate_assignment(structure, assignment)
             run.submit(prompt, structure, source="independent")
-            job = run.workers.queues["fast"].pop()
+            job = take_job(run.workers, "fast")
             job["fit"] = dict(structure=structure, assignment=assignment, ground=ground, outcome="fitted")
             run.workers.submit("visible", job)
         run.drain()
@@ -333,6 +337,22 @@ def test_retry_keeps_source_failure_and_can_qualify(catalog, tmp_path):
     assert {r["audit_id"] for r in records} == {r["audit_id"] for r in audits}
 
 
+def test_replay_checks_the_recorded_projection_receipt(catalog):
+    from oeis_learn.workers import replay_evidence
+
+    entry = "A000001"
+    root = catalog({entry: [(n, n) for n in range(131)]})
+    reader = _native.CatalogReader(str(root))
+    prompt = json.loads(reader.prompt(entry))["terms"]
+    executable = compile_program("(program (return $index))")
+    guest = _native.guest_bytes()
+    observed = json.loads(reader.qualify(entry, reader.revision, executable, guest, prompt=prompt))
+    assert observed.pop("projection_receipt")
+    with pytest.raises(ValueError, match="differs from archived evidence"):
+        replay_evidence(reader, entry, reader.revision, guest=guest, qualification=observed,
+                        prompt=prompt, **json.loads(executable))
+
+
 def test_equivalent_bindings_keep_one_deterministic_representative(catalog, tmp_path):
     from oeis_learn.run import Run
     from oeis_learn.state import saved_status
@@ -392,7 +412,7 @@ def test_hidden_failure_position_does_not_change_correction(catalog, tmp_path):
             prompt, = run.page()
             run.submit(prompt, "(program (return $index))")
             run.drain(learn=False)
-            winner_and_edit.append((run.parents["A000001"].winner, run.edit_proposals([prompt], [0])))
+            winner_and_edit.append((parent_choices(run.parents["A000001"])[0], run.edit_proposals([prompt], [0])))
             assert not run.archive.entry_ids
         audit, = saved_status(destination, "A000001")["qualifications"]
         assert audit["qualification"]["first_failure"]["index"] == str(failure)
@@ -402,7 +422,7 @@ def test_hidden_failure_position_does_not_change_correction(catalog, tmp_path):
 def test_original_must_confirm_the_visible_projection(catalog):
     import sqlite3
 
-    from conftest import projection_digest
+    from fixtures.catalog import projection_digest
 
     root = catalog({"A000001": [(n, n) for n in range(131)]})
     with sqlite3.connect(root / "inventory.sqlite") as db:
@@ -470,7 +490,7 @@ def test_two_perfect_visible_parents_survive_resume(catalog, tmp_path):
                 run.submit(prompt, source)
                 run.drain(learn=False)
         with Run(root, state, "cpu") as run:
-            assert [p["structure"] for p in run.parents[prompt["entry"]].choices()] == structures
+            assert [p["structure"] for p in parent_choices(run.parents[prompt["entry"]])] == structures
             edits = [run.edit_proposals([prompt], [0])[0] for _ in range(32)]
             outcomes.append(edits)
             assert len({e[2]["parent"]["structure_binding_sha256"] for e in edits}) == 2
@@ -599,7 +619,7 @@ def test_long_references_through_live_worker_save_and_replay(catalog, tmp_path):
             structure = re.sub(r"\(int (\d+)\)", parameter, reference)
             ground = _native.validate_assignment(structure, slots)
             run.submit(prompt, structure, source="independent")
-            job = run.workers.queues["fast"].pop()
+            job = take_job(run.workers, "fast")
             job["fit"] = dict(structure=structure, assignment=slots, ground=ground, outcome="fitted")
             run.workers.submit("visible", job)
             bindings[entry] = (structure, slots)
@@ -640,7 +660,7 @@ def test_interrupted_live_check_records_progress_and_retries(catalog, tmp_path, 
         run.submit(healthy, source)
         run.drain(learn=False)
         run.submit(prompt, source)
-        job = run.workers.queues["fast"].pop()
+        job = take_job(run.workers, "fast")
         job.update(fit=dict(structure=source, assignment=[], ground=source, outcome="fitted"),
                    executable=json.loads(compile_program(source)))
         path.rename(tmp_path / "original")
@@ -699,19 +719,25 @@ def test_long_unpublished_receipts_have_bounded_resident_staging(catalog, tmp_pa
     assert len(saved_status(state, "A000001")["qualifications"]) == 32
 
 
-def test_audit_deadline_includes_a_blocked_dispatch():
-    import socket
+def test_audit_deadline_includes_a_blocked_dispatch(monkeypatch):
+    import os
+    import signal
     import time
-    from oeis_learn.workers import SolverConnection
+    from contextlib import closing
+    from oeis_learn import workers
 
-    sender, receiver = socket.socketpair()
-    with sender, receiver:
-        sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-        connection = SolverConnection(sender)
-        started = time.monotonic()
-        with pytest.raises(TimeoutError):
-            connection.send(b"x" * (1 << 20), started + 0.1)
-        assert sender.gettimeout() is None
+    monkeypatch.setattr(workers, "AUDIT_WALL_SECONDS", 0.1)
+    with closing(workers.Workers(None, check_workers=1)) as pool:
+        child = pool.slots[-1].process
+        os.kill(child.pid, signal.SIGSTOP)
+        os.waitpid(child.pid, os.WUNTRACED)
+        pool.submit("admit", dict(cursor=1, payload=b"x" * (2 << 20)))
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            if result := pool.poll(0.05):
+                break
+        assert result[0][3]["cause"] == "audit_wall_timeout"
+        assert not child.is_alive() and not pool.pending()
 
 
 def test_checked_indices_reuse_exact_vectors_only_within_one_operation(monkeypatch):

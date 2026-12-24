@@ -39,6 +39,20 @@ def test_warmup_sustained_pressure_cooldown_and_frozen_budget():
     assert len(calls) == 4 and a.elapsed == 65
 
 
+def test_sustained_check_pressure_stops_at_cpu_headroom_limit():
+    scaler = StartupScaler(32)
+    grown = []
+    for _ in range(6):
+        scaler.observe(frame(solver=.37, check=.76, wait=55., service=8.), FREE, grown.append)
+    assert grown == ["check", "check"]
+    for _ in range(4):
+        scaler.observe(frame(check=.76), FREE | {"cpu_headroom": .5}, pytest.fail)
+    assert scaler.split == (2, 12, 14) and scaler.reason == "headroom"
+    for _ in range(6):
+        scaler.observe(frame(check=.95, wait=250.), FREE, pytest.fail)
+    assert scaler.split == (2, 12, 14)
+
+
 @pytest.mark.parametrize("sample", [frame(.74, .74), frame(.95, wait=1., service=.5),
                                      frame(.98, wait=5., service=6.), frame(.99, wait=None),
                                      frame(check=None), frame(.95, service=None)])
@@ -174,16 +188,21 @@ def test_growth_and_pending_work_across_restart(tmp_path, catalog, monkeypatch):
         assert run.workers.depth() == 0 and run.archive.short == 1
 
 
-def test_inflight_timestamp_and_failure_survive_end_of_measurement():
+def test_inflight_timestamp_and_failure_survive_end_of_measurement(monkeypatch):
     from contextlib import closing
     from oeis_learn.timing import CoordinatorTiming
     from oeis_learn.workers import Workers
 
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
     with closing(Workers(None, solver_workers=1, check_workers=1, timing=CoordinatorTiming(True))) as pool:
         slot = next(s for s in pool.slots if s.lane == "check")
-        slot.stage = "visible"
-        slot.measured = True
-        slot.active.extend([dict(cursor=1), dict(cursor=2)])
+        sent = []
+        slot.process.send = lambda *args, **kw: sent.append(kw["measured"])
+        for i in (1, 2):
+            pool.submit("visible", dict(cursor=i))
+        pool.dispatch()
+        assert sent == [True]
+        pool.timing.handoffs = None
         # No diagnostics consumer remains for previously dispatched reply envelopes.
         [(stage, _, result, error)] = pool.receive(slot, "done", ["ok"], (1000, 7))
         assert (stage, result, error) == ("visible", "ok", None)

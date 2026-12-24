@@ -1,29 +1,23 @@
-"""Reusable CPU processes. The supervisor owns cursors until it receives a result."""
+"""Reusable CPU processes. Only the coordinator can complete a search cursor."""
 
 import hashlib
 import json
-import math
 import os
-import pickle
 import signal
 import sys
 import time
-from collections import Counter, deque
+from collections import Counter
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
-from itertools import batched
-from multiprocessing import get_context
-from queue import Empty, SimpleQueue
-from select import POLLIN, poll
+from itertools import batched, count
+from queue import Empty
 from selectors import DefaultSelector, EVENT_READ
-from socket import MSG_DONTWAIT, socketpair
-from struct import Struct
-from threading import Event, Lock, Thread
 from uuid import uuid4
 
 from . import (DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_SOLVER_FIT_SECONDS,
                DEFAULT_SOLVER_WORKERS, _native, validate_solver_fit_seconds)
 from .attribution import reference
+from .native_workers import Endpoint, completion_info
 from .timing import Substeps
 from . import qualification
 
@@ -31,105 +25,17 @@ AUDIT_WALL_SECONDS = 300.0
 TRANSPORT_SECONDS = 300.0  # Dispatch and reply watchdog, separate from native execution limits.
 
 
-class SolverConnection:
-    """Frame internal worker messages so the relay can time out a partial read."""
-
-    length = Struct("!Q")
-
-    def __init__(self, sock):
-        self.socket = sock
-        self.probe = False
-        self.worker_side = False
-        self.measurements = {}
-
-    def fileno(self):
-        return self.socket.fileno()
-
-    def close(self):
-        self.socket.close()
-
-    def send(self, message, deadline=None):
-        if self.probe:
-            started = time.monotonic_ns()
-            if self.worker_side:
-                if message[0] == "started":
-                    self.service_cpu = time.thread_time_ns()
-                if message[0] == "done" and hasattr(self, "service_cpu"):
-                    self.measurements["worker_cpu_ns"] = time.thread_time_ns() - self.service_cpu
-                message = (*message, self.measurements)
-                self.measurements = {}
-        data = pickle.dumps(message, protocol=pickle.HIGHEST_PROTOCOL)
-        frame = self.length.pack(len(data)) + data
-        if self.probe:
-            encoded = time.monotonic_ns()
-        if deadline is None:
-            self.socket.sendall(frame)
-            if self.probe:
-                # Encode and write costs piggyback on the next receipt.
-                self.measurements.update(reply_encode_ns=encoded-started, reply_send_ns=time.monotonic_ns()-encoded)
-            return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("audit dispatch expired")
-        previous = self.socket.gettimeout()
-        try:
-            self.socket.settimeout(remaining)
-            self.socket.sendall(frame)
-        finally:
-            self.socket.settimeout(previous)
-        if self.probe:
-            self.measurements.update(request_encode_ns=encoded-started, request_bytes=len(frame),
-                                     request_send_ns=time.monotonic_ns()-encoded, request_frames=1)
-
-    def read(self, size, deadline):
-        data = bytearray()
-        flags = MSG_DONTWAIT if deadline is not None else 0
-        while len(data) < size:
-            try:
-                chunk = self.socket.recv(size - len(data), flags)
-            except BlockingIOError:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("incomplete solver reply") from None
-                ready = poll()
-                ready.register(self.socket, POLLIN)
-                ready.poll(math.ceil(min(remaining, 3600) * 1000))
-                continue
-            if not chunk:
-                raise EOFError("worker closed the stream")
-            data.extend(chunk)
-        return data
-
-    def recv(self, deadline=None):
-        size, = self.length.unpack(self.read(self.length.size, deadline))
-        data = self.read(size, deadline)
-        if not self.probe:
-            return pickle.loads(data)
-        arrived = time.monotonic_ns()
-        msg = pickle.loads(data)
-        if self.worker_side:
-            self.measurements.update(request_decode_ns=time.monotonic_ns()-arrived)
-        else:
-            self.measurements.update(reply_bytes=size+self.length.size, reply_frames=1,
-                                     reply_decode_ns=time.monotonic_ns()-arrived)
-            if len(msg) == 4:
-                self.measurements.update(msg[-1])
-                msg = msg[:3]
-        return msg
-
-
 def fit_inputs(items):
-    return [(j["structure"], [j["prompt"]["terms"][i] for i in j["subset"]]) for j in items]
-
-
-def scoped_fit_inputs(items):
-    return [(source, selected, job["prompt"]["terms"], job["subset"])
-            for (source, selected), job in zip(fit_inputs(items), items)]
+    inputs = []
+    for job in items:
+        terms, subset = job["prompt"]["terms"], job["subset"]
+        inputs.append((job["structure"], [terms[i] for i in subset], terms, subset))
+    return inputs
 
 
 def native_stage(reader, stage, items):
     if stage in ("fast", "solver"):
-        return json.loads(_native.fit_batch(scoped_fit_inputs(items), stage == "solver"))
+        return json.loads(_native.fit_batch(fit_inputs(items), stage == "solver"))
     if stage == "stateful":
         return [archived_witness(job, None) for job in items]
     if stage == "visible":
@@ -183,7 +89,7 @@ def audit_job(reader, job, report=None, selected=None, cache=None, detail=None):
         return None, {"invalid_source": 1}
     evidence = review(reader, prompt, structure, assignment, executable, _native.guest_bytes(),
                       report=report, selected=selected, cache=cache, interrupted=job.get("rewrite_fallback"),
-                      validated_ground=ground, detail=detail)
+                      validated_ground=ground, compare=job.get("compare_rewrites", False), detail=detail)
     if detail:
         detail.finish("evidence")
     if evidence["qualification"]["eligible"] and "(loop " in evidence["structure"]:
@@ -221,21 +127,19 @@ def worker(pipe, catalog, handler):
     signal.signal(signal.SIGUSR1, signal.SIG_DFL)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    if isinstance(pipe, SolverConnection):
-        pipe.worker_side = True
-        pipe.probe = handler is not recovery_stage and os.environ.get("OEIS_HANDOFF_METRICS") == "1"
+    native = handler is native_stage
     reader = None
     cache = None
     previous = Counter()
     profile = os.environ.get("OEIS_PHASE_TIMING") in ("summary", "1")
     detailed = (os.environ.get("OEIS_PHASE_TIMING") == "1" and os.environ.get("OEIS_HANDOFF_METRICS") == "1")
     steps = Counter() if detailed else None
-    if handler is native_stage:
+    if native:
         _native.clear_tested()
         _native.clear_indexed()
 
     def metrics():
-        if handler is not native_stage:
+        if not native:
             return
         current = Counter({f"{stage}.{name}": n for stage, values in json.loads(_native.tested_stats()).items()
                            for name, n in values.items()})
@@ -243,8 +147,8 @@ def worker(pipe, catalog, handler):
             current.update(steps)
         if cache is not None:
             current.update(cache.stats)
-        if cache is not None and cache.observed is not None:
-            current.update({"profile.cache." + k: v for k, v in cache.observed.items()})
+            if cache.observed is not None:
+                current.update({"profile.cache." + k: v for k, v in cache.observed.items()})
         if reader is not None and profile:
             current.update({"profile.catalog." + k: v for k, v in json.loads(reader.profile_stats()).items()})
         delta = current - previous
@@ -253,14 +157,10 @@ def worker(pipe, catalog, handler):
         previous.update(delta)
     try:
         while True:
-            message = pipe.recv()
-            if message is None:
-                return
-            stage, jobs, *timed = message
-            traced = bool(timed)
+            stage, jobs, traced = pipe.recv()
             if traced:
                 pipe.send(("received", time.monotonic_ns(), None))
-            if stage == "fast" and handler is native_stage:
+            if stage == "fast" and native:
                 completed = 0
                 def report(index, encoded):
                     nonlocal completed
@@ -272,7 +172,7 @@ def worker(pipe, catalog, handler):
                         pipe.send(("done", [json.loads(encoded)], finished_ns))
                         completed = index + 1
                 try:
-                    _native.fit_batch(scoped_fit_inputs(jobs), False, report)
+                    _native.fit_batch(fit_inputs(jobs), False, report)
                     continue
                 except (ValueError, TypeError, KeyError, IndexError):
                     # A malformed batch argument can fail conversion before Rust
@@ -284,18 +184,18 @@ def worker(pipe, catalog, handler):
                 try:
                     if stage != "stateful" and reader is None and catalog is not None:
                         reader = _native.CatalogReader(catalog)
-                    indexed = traced and stage == "visible" and handler is native_stage and "index_path" in job
-                    admission = traced and handler is native_stage and stage in ("admit", "cross_admit")
+                    indexed = traced and stage == "visible" and native and "index_path" in job
+                    admission = traced and native and stage in ("admit", "cross_admit")
                     if admission:
                         before = _native.indexed_work()
                     if indexed:
                         evaluations_before = reader.visible_evaluations
-                    if cache is None and job.get("tested_path") and handler is native_stage:
+                    if cache is None and job.get("tested_path") and native:
                         from .tested import TestedStore
                         cache = TestedStore(job["tested_path"])
-                    if stage == "stateful" and handler is native_stage:
+                    if stage == "stateful" and native:
                         answer = archived_witness(job, cache)
-                    elif stage in ("admit", "cross_admit") and handler is native_stage:
+                    elif stage in ("admit", "cross_admit") and native:
                         def progress(source, receipt, indices):
                             pipe.send(("audit_progress", (source, receipt, indices), None))
                         detail = Substeps(steps, "profile." + stage) if detailed else None
@@ -319,146 +219,36 @@ def worker(pipe, catalog, handler):
         pipe.close()
 
 
-def completion_info(receipt):
-    """Decode the finish time, failure and optional diagnostic payload for either consumer."""
-    if isinstance(receipt, tuple):
-        stamp, detail = receipt
-        return (stamp, detail, None) if isinstance(detail, str) else (stamp, None, detail)
-    return receipt, None, None
+class Assignment:
+    """Owner view of the outstanding handles in one native incarnation."""
 
+    def __init__(self, owner, index, token):
+        self.scheduler, self.jobs = owner.scheduler, owner.jobs
+        self.index, self.token = index, token
 
-def solver_batch(pipe, jobs, publish, process, seconds, identity, kind="solver", measured=False):
-    for member, job in enumerate(jobs):
-        prompt = job.get("prompt", {})
-        attempt = dict(identity, member=member, cursor=job["cursor"], entry=prompt.get("entry"),
-                       catalog_revision=prompt.get("revision"), subset=job.get("subset"))
-        request = (kind, [job], True) if measured else (kind, [job])
-        sent = time.monotonic_ns()
-        deadline = sent / 1e9 + TRANSPORT_SECONDS
-        started = None
-        stage = "solver_fit" if kind == "solver" else "stateful_witness"
-        try:
-            pipe.send(request, deadline)
-            while True:
-                event, data, error = pipe.recv(deadline)
-                if event == "started":
-                    started = error
-                    deadline = started / 1e9 + seconds
-                    publish(event, data, error)
-                elif event in ("tested_metrics", "received"):
-                    publish(event, data, None)
-                elif event == "done":
-                    publish(event, data, error)
-                    break
-        except TimeoutError:
-            # Read all available bytes at the cutoff. An unfinished frame
-            # cannot keep this incarnation or its queued peers occupied.
-            cutoff = time.monotonic_ns()
-            elapsed = (cutoff - (started or sent)) / 1e9
-            if getattr(pipe, "profile_timeouts", False):
-                # The transport and owner share this local object. Keep diagnostics
-                # out of the timeout receipt, which may be checkpointed.
-                try:
-                    with open(f"/proc/{process.pid}/status") as status:
-                        for line in status:
-                            if line.startswith("VmHWM:"):
-                                pipe.peak_bytes = int(line.split()[1])*1024
-                                break
-                except (OSError, ValueError, IndexError):
-                    pass
-            process.kill()
-            cause = "solver_wall_timeout" if kind == "solver" else "stateful_wall_timeout"
-            if started is None:
-                cause = "transport_timeout"
-            publish("timeout", dict(attempt=attempt, elapsed_seconds=elapsed, stage=stage, cause=cause), cutoff)
-            return False
-    return True
+    def keys(self):
+        return self.scheduler.active(self.index, self.token)
 
+    def __len__(self):
+        return self.scheduler.active_len(self.index, self.token)
 
-def relay(pipe, requests, replies, notify, process, seconds, expired):
-    """One blocking transport per worker. Only the owner changes search state."""
-    def publish(event, data, error, fast=False):
-        if getattr(pipe, "probe", False):
-            meta, pipe.measurements = pipe.measurements, {}
-            meta["published"] = time.monotonic_ns()
-            replies.put((event, data, error, meta))
-        else:
-            replies.put((event, data, error))
-        # One producer per slot. A longer queue already has a wake or a drain
-        # in progress. If the owner consumed this reply, it needs no wake.
-        if not fast or replies.qsize() == 1:
-            wake = notify()
-            if wake:
-                pipe.measurements.update(wake)
-        elif getattr(pipe, "probe", False):
-            pipe.measurements["suppressed"] = 1
+    def __getitem__(self, index):
+        return self.jobs[self.keys()[index]]
 
-    try:
-        while (message := requests.get()) is not None:
-            if getattr(pipe, "probe", False):
-                pipe.measurements["dequeued"] = time.monotonic_ns()
-            if message[0] in ("solver", "stateful"):
-                kind, jobs, identity, measured = message
-                if not solver_batch(pipe, jobs, publish, process, seconds, identity, kind, measured):
-                    expired.set()
-                    return
-                continue
-            if message[0] in ("admit", "cross_admit"):
-                # Dispatch individually so each candidate has its own wall budget.
-                for job in message[1]:
-                    started = time.monotonic()
-                    deadline = started + AUDIT_WALL_SECONDS
-                    try:
-                        pipe.send((message[0], [job], *message[2:]), deadline)
-                        while True:
-                            event, data, error = pipe.recv(deadline)
-                            publish(event, data, error)
-                            if event == "done":
-                                break
-                    except TimeoutError:
-                        cutoff = time.monotonic_ns()
-                        process.kill()
-                        publish("timeout", dict(cause="audit_wall_timeout", stage=message[0],
-                                attempt={"cursor": job["cursor"]}, elapsed_seconds=cutoff / 1e9 - started), cutoff)
-                        expired.set()
-                        return
-                continue
-            stage, jobs = message[:2]
-            completed = 0
-            started = time.monotonic()
-            try:
-                pipe.send(message, started + TRANSPORT_SECONDS)
-                while completed < len(jobs):
-                    event, data, error = pipe.recv(started + TRANSPORT_SECONDS)
-                    if event == "done":
-                        completed += len(data)
-                        started = time.monotonic()
-                    publish(event, data, error, fast=stage == "fast")
-            except TimeoutError:
-                cutoff = time.monotonic_ns()
-                process.kill()
-                publish("timeout", dict(cause="transport_timeout", stage=stage,
-                        attempt={"cursor": jobs[completed]["cursor"]},
-                        elapsed_seconds=cutoff / 1e9 - started), cutoff)
-                expired.set()
-                return
-    except (OSError, EOFError):
-        publish("closed", None, None)
-    finally:
-        pipe.close()
+    def __iter__(self):
+        return (self.jobs[k] for k in self.keys())
+
+    def popleft(self):
+        key = self.scheduler.complete(self.index, self.token)
+        return self.jobs.pop(key)
 
 
 @dataclass
 class Slot:
     lane: str
-    process: object
-    pipe: object
-    requests: SimpleQueue
-    replies: SimpleQueue
-    transport: Thread
-    expired: Event
+    process: Endpoint
+    active: Assignment | tuple = ()
     stage: str = ""
-    active: deque = field(default_factory=deque)
     running: bool = False
     audit_source: str = ""
     projection_receipt: str | None = None
@@ -467,7 +257,8 @@ class Slot:
     incarnation: str = field(default_factory=lambda: uuid4().hex)
     batch: int = 0
     timeout: dict | None = None
-    measured: bool = False
+    cutoff_ns: int | None = None
+    received_ns: int | None = None
     metric_batch: int = 0
     metric_dispatch: int = 0
     metric_start: int | None = None
@@ -490,40 +281,6 @@ class Slot:
         totals["service_ns"] += self.service_ns + (now - self.serving_at if self.serving_at is not None else 0)
 
 
-def start_slot(lane, catalog, handler, notify, seconds=DEFAULT_SOLVER_FIT_SECONDS):
-    ctx = get_context("spawn")
-    parent, child = map(SolverConnection, socketpair())
-    process = ctx.Process(
-        target=worker, args=(child, catalog, handler), daemon=True
-    )
-    requests, replies = SimpleQueue(), SimpleQueue()
-    parent.probe = lane != "recovery" and os.environ.get("OEIS_HANDOFF_METRICS") == "1"
-    expired = Event()
-    transport = Thread(target=relay, args=(parent, requests, replies, notify, process, seconds, expired), daemon=True)
-    try:
-        process.start()
-        transport.start()
-    except BaseException:
-        parent.close()
-        if process.pid is not None:
-            process.kill()
-            process.join()
-        process.close()
-        raise
-    finally:
-        child.close()
-    return Slot(lane, process, parent, requests, replies, transport, expired)
-
-
-def stop_slot(slot):
-    slot.requests.put(None)
-    if slot.process.is_alive():
-        slot.process.kill()
-    slot.process.join()
-    slot.transport.join()
-    slot.process.close()
-
-
 def validate_worker_count(option, count):
     if type(count) is not int or count < 1:
         raise ValueError(f"{option} must be a positive integer")
@@ -531,6 +288,8 @@ def validate_worker_count(option, count):
 
 
 class Workers:
+    stages = ("fast", "solver", "visible", "admit", "cross_admit", "stateful")
+
     def __init__(self, catalog, *, fast_workers=DEFAULT_FAST_WORKERS, solver_workers=DEFAULT_SOLVER_WORKERS,
                  check_workers=DEFAULT_CHECK_WORKERS, handler=native_stage, on_verified=None, on_failures=None,
                  index_path=None, solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, run_id=None, timing=None):
@@ -549,67 +308,90 @@ class Workers:
         if self.timing is not None:
             self.timing.counters.setdefault("empty_reply_queues", 0)
             self.timing.counters.setdefault("results_on_wakeup", 0)
-        if self.timing is not None and os.environ.get("OEIS_HANDOFF_METRICS") == "1":
+            if handler is native_stage and os.environ.get("OEIS_PHASE_TIMING") in ("1", "summary"):
+                # Zero deltas do not travel over the wire. Mark enabled counters
+                # so an idle window remains distinguishable from a missing pass.
+                self.flow.update(dict.fromkeys((
+                    "indexed.local_hits", "indexed.shared_hits", "indexed.executions",
+                    "shared.reads", "shared.read_bytes", "shared.write_bytes",
+                    "catalog.group_hits", "catalog.group_reads",
+                ), 0))
+                if self.timing.details:
+                    self.flow.update(dict.fromkeys((
+                        "wasm.compilations", "wasm.compile_ns", "wasm.module_hits", "wasm.prepared_hits",
+                        "wasm.executions", "wasm.execute_ns", "wasm.guest_instances", "wasm.program_instances",
+                        "wasm.instance_ns", "wasm.warm_memory_reuses", "cache.read_offcpu_ns", "cache.write_offcpu_ns",
+                    ), 0))
+        # Startup sizing uses handoff counts too. Keep per-message profiling
+        # restricted to the requested profile, including on replacement workers.
+        self.profile_transport = self.timing is not None and os.environ.get("OEIS_HANDOFF_METRICS") == "1"
+        if self.profile_transport:
             from .handoffs import Handoffs
-            self.timing.handoffs = Handoffs()
+            self.timing.handoffs = Handoffs(detailed=True)
         self.run_id = run_id
         self.solver_fit_seconds = validate_solver_fit_seconds(solver_fit_seconds)
-        self.ordinary_since_optional = 0
         self.last_wake_reason = None
         self.pending_audits = Counter()
         self.reserved_recipients = set()
-        self.queues = {s: deque() for s in ("fast", "solver", "visible", "admit", "cross_admit", "stateful")}
+        self.scheduler = _native.Scheduler()
+        self.jobs, self.handles = {}, count()
         self.session_start_ns = time.monotonic_ns()
         self.retired_time = {lane: Counter() for lane in ("fast", "solver", "check")}
         self.slots = []
         self._resources = ExitStack()
-        self._wake_lock = Lock()
-        self._wake_pending = False
+        self._vacant = set()
+        self.pages = None
         try:
+            if handler is native_stage:
+                # Share only among workers in this run, including replacements.
+                # Anonymous RAM pages disappear even if the owner is killed.
+                fd = os.memfd_create("oeis-indexed")
+                self._resources.callback(os.close, fd)
+                os.fchmod(fd, 0o600)
+                self.pages = f"/proc/{os.getpid()}/fd/{fd}"
+            self.io = _native.Supervisor(measured=self.profile_transport)
             self._selector = self._resources.enter_context(DefaultSelector())
-            reader, writer = socketpair()
-            self._wake_reader = self._resources.enter_context(reader)
-            self._wake_writer = self._resources.enter_context(writer)
-            self._selector.register(reader, EVENT_READ)
-            for lane, count in (("fast", fast_workers), ("solver", solver_workers), ("check", check_workers)):
-                for _ in range(count):
+            self._selector.register(self.io, EVENT_READ)
+            for lane, size in (("fast", fast_workers), ("solver", solver_workers), ("check", check_workers)):
+                for _ in range(size):
                     self.slots.append(self._start(lane))
         except BaseException:
             self.close()
             raise
 
+    @property
+    def ordinary_since_optional(self):
+        return self.scheduler.ordinary
+
+    @ordinary_since_optional.setter
+    def ordinary_since_optional(self, value):
+        self.scheduler.ordinary = value
+
     def _start(self, lane):
-        slot = start_slot(lane, self.catalog, self.handler, self._notify, self.solver_fit_seconds)
-        if lane == "solver" and self.timing and self.timing.enabled:
-            slot.pipe.profile_timeouts = True
+        ep = Endpoint(self.io, worker, self.catalog, self.handler, pages=self.pages,
+                      probe=self.profile_transport)
         try:
-            self._selector.register(slot.process.sentinel, EVENT_READ, slot.process)
+            self._selector.register(ep.sentinel, EVENT_READ, ep)
+            index = self.scheduler.open(ep.id, lane)
+            return Slot(lane, ep, Assignment(self, index, ep.id))
         except BaseException:
-            stop_slot(slot)
+            ep.stop()
             raise
-        return slot
+
+    def _restore_slots(self):
+        # Native seats reuse the lowest vacant index. Preserve the original
+        # slot order and surface a persistent launch failure to the caller.
+        for index in sorted(self._vacant):
+            self.slots[index] = self._start(self.slots[index].lane)
+            self._vacant.remove(index)
 
     def add_worker(self, lane):
         """Append only after the transport and process sentinel are registered."""
         if lane not in ("solver", "check"):
             raise ValueError("only solver and check pools can grow")
+        if self._vacant:
+            self._restore_slots()
         self.slots.append(self._start(lane))
-
-    def _notify(self):
-        # All relays share one outstanding byte. A burst of replies needs only
-        # one wakeup, and an idle worker's exit wakes the same selector.
-        probe = self.timing and self.timing.handoffs
-        if probe:
-            start = time.monotonic_ns()
-        with self._wake_lock:
-            if probe:
-                locked, coalesced = time.monotonic_ns(), self._wake_pending
-            if not self._wake_pending:
-                self._wake_writer.send(b"x")
-                self._wake_pending = True
-        if probe:
-            return dict(wake_lock_ns=locked-start, notify_ns=time.monotonic_ns()-locked,
-                        coalesced=int(coalesced), notified=int(not coalesced))
 
     @staticmethod
     def audit_key(entry, fit):
@@ -627,10 +409,14 @@ class Workers:
                     self.reserved_recipients.add(recipient)
                 else:
                     self.reserved_recipients.remove(recipient)
+            if self.timing is not None and self.timing.enabled and stage == "cross_admit":
+                self.timing.qualifications.capacity(delta, len(self.reserved_recipients))
 
     def submit(self, stage, job):
         self.track_audit(stage, job, 1)
-        self.queues[stage].append(job)
+        key = next(self.handles)
+        self.scheduler.submit(stage, key)
+        self.jobs[key] = job
         if self.timing is not None:
             self.flow[stage + ".entered"] += 1
             if stage == "solver" and self.timing.enabled:
@@ -642,77 +428,84 @@ class Workers:
             self.timing.handoffs.transition(self)
 
     def dispatch(self, *, fast_only=False):
+        return self._dispatch_lane("fast" if fast_only else None)
+
+    def _dispatch_lane(self, lane):
+        if self._vacant:
+            self._restore_slots()
         if self.timing is None:
-            return self._dispatch(fast_only)
+            return self._dispatch(lane)
         with self.timing.span("worker_dispatch"):
             self.timing.counters["dispatch_slots"] += len(self.slots)
-            return self._dispatch(fast_only)
+            return self._dispatch(lane)
 
     def next_stage(self, lane):
-        if lane == "check":
-            stages = (("cross_admit", "admit", "visible") if self.ordinary_since_optional >= 8
-                      else ("admit", "visible", "cross_admit"))
-        elif lane == "solver":
-            stages = ("stateful", "solver")
-        else:
-            stages = (lane,)
-        return next((s for s in stages if self.queues[s]), None)
+        return self.scheduler.next_stage(lane)
 
-    def _dispatch(self, fast_only):
-        free = {}
-        for slot in self.slots:
-            if slot.active or (fast_only and slot.lane != "fast"):
-                continue
-            stage = self.next_stage(slot.lane)
-            if stage is None:
-                continue
-            queue = self.queues[stage]
-            if self.timing is not None:
-                self.timing.counters["assignments"] += 1
-            if slot.lane not in free:
-                free[slot.lane] = sum(s.lane == slot.lane and not s.active for s in self.slots)
-                if self.timing is not None:
-                    self.timing.counters["lane_count_slots"] += len(self.slots)
-            shared = free[slot.lane]
-            free[slot.lane] -= 1
-            count = min(8, (len(queue) + shared - 1) // shared)
-            if stage == "cross_admit":
-                count = 1 if self.queues["visible"] or self.queues["admit"] else count
-                self.ordinary_since_optional = 0
-            elif slot.lane == "check":
-                if self.queues["cross_admit"]:
-                    count = min(count, 8 - self.ordinary_since_optional)
-                self.ordinary_since_optional = min(8, self.ordinary_since_optional + count)
+    def dispatch_checks(self):
+        if self.next_stage("check") is not None:
+            self._dispatch_lane("check")
+
+    def _dispatch(self, lane):
+        assigned = self.scheduler.select(lane)
+        if self.timing is not None:
+            self.timing.counters["assignments"] += len(assigned)
+            self.timing.counters["lane_count_slots"] += len(self.slots) * len(
+                {self.slots[i].lane for i, _, _ in assigned}
+            )
+        for i, stage, handles in assigned:
+            slot = self.slots[i]
+            self.scheduler.assign(i, slot.active.token, stage, handles)
             slot.stage = stage
             slot.assigned_at = time.monotonic_ns()
-            slot.active.extend(queue.popleft() for _ in range(count))
-            # Receipts, including milestone snapshots, stay with the owner throughout the job.
-            batch = list(slot.active)
-            if self.timing is not None:
-                self.flow[stage + ".attempts"] += len(batch)
-            handoffs = self.timing.handoffs if self.timing is not None else None
-            slot.measured = bool(handoffs)
-            if handoffs:
-                handoffs.dispatched(slot, batch)
-                handoffs.transition(self)
-            if self.handler is native_stage:
-                batch = [job.copy() for job in batch]
-                for job in batch:
-                    job.pop("origin", None)
-                    if stage in ("admit", "cross_admit", "stateful") and self.tested_path:
-                        job["tested_path"] = self.tested_path
-            if stage == "visible" and self.index_path:
-                batch = [dict(job, index_path=self.index_path) if "probe_serial" in job else job for job in batch]
-            if handoffs:
-                handoffs.observe(stage, "prepare_ns", time.monotonic_ns()-slot.metric_dispatch)
-            if slot.lane == "solver":
-                slot.batch += 1
-                identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
-                slot.requests.put((stage, batch, identity, slot.measured))
-            elif slot.measured:
-                slot.requests.put((stage, batch, True))
-            else:
-                slot.requests.put((stage, batch))
+            token = slot.process.token
+            try:
+                self._send(slot, stage)
+            except BaseException:
+                if slot.process.token == token:
+                    # No request crossed the process boundary.
+                    self.scheduler.unsent(i, slot.active.token)
+                    slot.stage, slot.assigned_at = "", None
+                    if self.timing:
+                        self.flow[stage + ".requeued"] += len(handles)
+                else:
+                    # A send may have reached the child. Leave assignment ownership
+                    # intact until poll drains complete replies and retires the seat.
+                    slot.process.buffer.append(("closed", None, None))
+                    try:
+                        slot.process.kill()
+                    except ProcessLookupError:
+                        pass
+                raise
+
+    def _send(self, slot, stage):
+        # Receipts, including milestone snapshots, stay with the owner throughout the job.
+        batch = list(slot.active)
+        if self.timing is not None:
+            self.flow[stage + ".attempts"] += len(batch)
+        handoffs = self.timing.handoffs if self.timing is not None else None
+        measured = handoffs is not None
+        if handoffs:
+            handoffs.dispatched(slot, batch)
+            handoffs.transition(self)
+        if self.handler is native_stage:
+            batch = [job.copy() for job in batch]
+            for job in batch:
+                job.pop("origin", None)
+                if stage in ("admit", "cross_admit", "stateful") and self.tested_path:
+                    job["tested_path"] = self.tested_path
+        if stage == "visible" and self.index_path:
+            batch = [dict(job, index_path=self.index_path) if "probe_serial" in job else job for job in batch]
+        if handoffs:
+            handoffs.observe(stage, "prepare_ns", time.monotonic_ns()-slot.metric_dispatch)
+        if slot.lane == "solver":
+            slot.batch += 1
+            identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
+            slot.process.send(stage, batch, wall=TRANSPORT_SECONDS, fit=self.solver_fit_seconds,
+                              identity=identity, measured=measured)
+        else:
+            wall = AUDIT_WALL_SECONDS if stage in ("admit", "cross_admit") else TRANSPORT_SECONDS
+            slot.process.send(stage, batch, wall=wall, measured=measured)
 
     def publish_audit(self, stage, job, evidence):
         if self.timing is not None:
@@ -723,9 +516,11 @@ class Workers:
         if stage == "cross_admit" and "origin" in evidence:
             evidence["origin"]["audit_lane"] = "reserved" if job.get("reserved") else "general"
         if "proposal_source" in job:
-            self.on_verified(evidence, source=job["proposal_source"])
+            first = self.on_verified(evidence, source=job["proposal_source"])
         else:
-            self.on_verified(evidence)
+            first = self.on_verified(evidence)
+        if self.timing is not None and self.timing.enabled:
+            self.timing.solver.published(job.get("cursor"), stage, evidence["qualification"]["eligible"], first)
 
     def receive(self, slot, event, data, error):
         if event == "tested_metrics":
@@ -751,18 +546,18 @@ class Workers:
         handoffs = self.timing.handoffs if self.timing is not None else None
         stamp, failure, evaluations = completion_info(error) if event == "done" else (error, None, None)
         # The scaler may have finished while this measured batch was running.
-        if evaluations is not None and slot.measured:
-            if handoffs and slot.stage in ("admit", "cross_admit"):
+        if handoffs and evaluations is not None:
+            if slot.stage in ("admit", "cross_admit"):
                 hits, executions = evaluations
                 handoffs.counts[f"{slot.stage}.index_hits"] += hits
                 handoffs.counts[f"{slot.stage}.index_executions"] += executions
-            elif handoffs:
+            else:
                 handoffs.counts["indexed_probes_sampled"] += 1
                 handoffs.counts["indexed_evaluations_sampled"] += evaluations
         if handoffs:
             handoffs.reply(slot, event, data, stamp)
             if failure:
-                handoffs.counts[f"{slot.lane}.failure.handler_error"] += len(data)
+                handoffs.counts[f"{slot.lane}.failure.handler_error"] += 1
         if event == "received":
             return []
         slot.running = event == "started"
@@ -777,48 +572,52 @@ class Workers:
             if data != slot.active[0]["cursor"]:
                 raise ValueError("worker cursor mismatch")
             return []
-        results = []
+        # Every completion belongs to the head of the current assignment.
+        # Matching a single started frame keeps an interrupted suffix pending.
+        answer, = data
+        job = slot.active[0]
         if self.timing is not None:
-            self.flow[slot.stage + ".exited"] += len(data)
-            self.flow[slot.stage + (".failed" if failure else ".completed")] += len(data)
+            self.flow[slot.stage + ".exited"] += 1
+            self.flow[slot.stage + (".failed" if failure else ".completed")] += 1
             if slot.serving_at is not None:
                 duration = stamp - slot.serving_at
                 suffix = ".failed_service_ns" if failure else ".service_ns"
                 self.flow[slot.stage + suffix] += duration
-                if not failure and len(data) == 1:
-                    source = slot.active[0].get("proposal_source", "unknown")
+                if not failure:
+                    if slot.stage == "solver" and self.timing.enabled and self.handler is native_stage:
+                        self.timing.solver.complete(job["cursor"], duration, answer["outcome"])
+                    source = job.get("proposal_source", "unknown")
                     group = f"origin.{slot.stage}.{source}"
                     self.flow[group+".completed"] += 1
                     self.flow[group+".service_ns"] += duration
         slot.finish_service(stamp)
-        error = failure
-        for answer in data:
-            self.track_audit(slot.stage, slot.active[0], -1)
-            if slot.stage in ("admit", "cross_admit"):
-                if answer is not None and self.handler is native_stage:
-                    evidence, failures = answer
-                    if failures and self.on_failures is not None:
-                        self.on_failures(failures)
-                    if evidence is not None and self.on_verified is not None:
-                        self.publish_audit(slot.stage, slot.active[0], evidence)
-                elif answer is not None and self.on_verified is not None:
-                    self.on_verified(answer)
-                answer = None
-            job = slot.active.popleft()
-            if slot.stage == "solver" and getattr(self.timing, "solver_arrivals", None):
-                self.timing.solver_arrivals.pop(id(job), None)
-            if error and slot.stage in ("admit", "cross_admit"):
+        self.track_audit(slot.stage, job, -1)
+        if slot.stage in ("admit", "cross_admit"):
+            if answer is not None and self.handler is native_stage:
+                evidence, failures = answer
+                if failures and self.on_failures is not None:
+                    self.on_failures(failures)
+                if evidence is not None and self.on_verified is not None:
+                    self.publish_audit(slot.stage, job, evidence)
+                elif self.timing is not None and self.timing.enabled:
+                    self.timing.solver.pending.pop(job["cursor"], None)
+            elif answer is not None and self.on_verified is not None:
+                self.on_verified(answer)
+            answer = None
+            if failure:
                 job = dict(job, audit_selected=slot.audit_selected or {}, confirmed_indices=list(slot.matched_indices),
                            audit_source=slot.audit_source, projection_receipt=slot.projection_receipt)
-            slot.audit_selected = None
-            results.append((slot.stage, job, answer, error))
+        elif slot.stage == "solver" and self.timing is not None:
+            self.timing.solver_arrivals.pop(id(job), None)
+        slot.active.popleft()
+        slot.audit_selected = None
         if not slot.active:
             if slot.assigned_at is not None:
                 slot.assigned_ns += time.monotonic_ns() - slot.assigned_at
                 slot.assigned_at = None
             if handoffs:
                 handoffs.transition(self)
-        return results
+        return [(slot.stage, job, answer, failure)]
 
     def collect(self, slot):
         results = []
@@ -826,7 +625,7 @@ class Workers:
         saw_reply = False
         while True:
             try:
-                event, data, error, *metadata = slot.replies.get_nowait()
+                event, data, error, *metadata = slot.process.get_nowait()
             except Empty:
                 if self.timing is not None and not saw_reply:
                     self.timing.counters["empty_reply_queues"] += 1
@@ -851,15 +650,18 @@ class Workers:
                 if detail:
                     detail.observe(slot.stage, "handler_ns", time.monotonic_ns()-begin)
 
-    def retire(self, slot, *, stopping=False):
+    def _stop(self, slot):
         self._selector.unregister(slot.process.sentinel)
-        stop_slot(slot)
-        # Joining the relay makes every complete reply available, including a
+        slot.process.stop()
+
+    def retire(self, slot, *, stopping=False):
+        self._stop(slot)
+        # Stopping the endpoint makes every complete reply available, including a
         # started notification for a native call interrupted by external kill.
         # Retain the published pending work unless a watchdog outcome needs
         # reconciliation with the earlier replies on that slot.
         results = []
-        if not stopping or slot.expired.is_set():
+        if not stopping or slot.process.expired:
             results, _ = self.collect(slot)
         slot.account(self.retired_time[slot.lane], time.monotonic_ns())
         if self.timing and self.timing.handoffs and (slot.timeout or not stopping):
@@ -879,30 +681,51 @@ class Workers:
                     sample = dict(start_ns=end-elapsed, end_ns=end, cause=slot.timeout["cause"],
                                   structure_bytes=len(job.get("structure", "").encode()),
                                   subset=len(job.get("subset", ())), terms=len(job.get("prompt", {}).get("terms", ())),
-                                  work_limit=_native.solver_work_limit(), worker_peak_bytes=getattr(slot.pipe, "peak_bytes", None),
+                                  work_limit=_native.solver_work_limit(), worker_peak_bytes=slot.process.peak_bytes,
                                   member=slot.timeout.get("attempt", {}).get("member"))
                     if arrival is not None:
                         sample.update(age_ns=end-arrival, queue_ns=slot.assigned_at-arrival)
                     self.timing.timeouts.append(sample)
                     self.flow["solver.timeout_ns"] += elapsed
+                    if sample["cause"] == "solver_wall_timeout":
+                        self.flow["solver.wall_timeouts"] += 1
             if slot.running and slot.stage in ("admit", "cross_admit"):
                 job = dict(job, audit_selected=slot.audit_selected or {}, confirmed_indices=slot.matched_indices,
                            audit_source=slot.audit_source, projection_receipt=slot.projection_receipt)
             results.append((slot.stage, job, None, slot.timeout or "worker_failure"))
-        if slot.active:
-            if self.timing is not None:
-                self.flow[slot.stage + ".requeued"] += len(slot.active)
-            self.queues[slot.stage].extendleft(reversed(slot.active))
+        if slot.active and self.timing is not None:
+            self.flow[slot.stage + ".requeued"] += len(slot.active)
+        # Retirement requeues exactly the unconsumed suffix of this batch.
+        self.scheduler.retire(slot.active.index, slot.active.token)
+        slot.active = ()
         return results
 
     def cancel(self, index):
         start = time.monotonic_ns()
-        slot = self.slots.pop(index)
+        if index in self._vacant:
+            self._restore_slots()
+            return []
+        slot = self.slots[index]
         results = self.retire(slot)
-        self.slots.insert(index, self._start(slot.lane))
-        if (slot.stage == "solver" and slot.timeout and self.timing and self.timing.enabled
-                and self.timing.timeouts and self.timing.timeouts[-1]["end_ns"] == slot.cutoff_ns):
-            self.timing.timeouts[-1]["replacement_ns"] = time.monotonic_ns()-start
+        # Retire exactly once. Deliver the collected prefix and failure even
+        # if resources for a replacement are temporarily unavailable.
+        if self._vacant:
+            self._vacant.add(index)
+            return results
+        try:
+            self.slots[index] = self._start(slot.lane)
+        except Exception:
+            self._vacant.add(index)
+            if self.timing is not None:
+                self.flow[slot.lane + ".replacement_failed"] += 1
+            return results
+        if self.timing and self.timing.enabled:
+            elapsed = time.monotonic_ns() - start
+            self.flow[slot.lane + ".replacements"] += 1
+            self.flow[slot.lane + ".replacement_ns"] += elapsed
+            if (slot.stage == "solver" and slot.timeout and self.timing.timeouts
+                    and self.timing.timeouts[-1]["end_ns"] == slot.cutoff_ns):
+                self.timing.timeouts[-1]["replacement_ns"] = elapsed
         if self.timing is not None and self.timing.handoffs:
             self.timing.handoffs.observe(slot.stage, "replacement_ns", time.monotonic_ns()-start)
             self.timing.handoffs.transition(self)
@@ -911,8 +734,11 @@ class Workers:
     def quiesce(self):
         # Stop the watchdogs before publishing any late timeout receipts.
         results = []
-        while self.slots:
-            results.extend(self.retire(self.slots.pop(0), stopping=True))
+        for index, slot in enumerate(self.slots):
+            if index not in self._vacant:
+                results.extend(self.retire(slot, stopping=True))
+        self.slots.clear()
+        self._vacant.clear()
         return results
 
     def poll(self, timeout=0):
@@ -935,9 +761,7 @@ class Workers:
                 self.timing.counters["wakeups"] += 1
             # Clear before draining queues so a reply arriving during the
             # drain leaves the next poll a wakeup of its own.
-            with self._wake_lock:
-                self._wake_reader.recv(1)
-                self._wake_pending = False
+            os.read(self.io.fileno(), 4096)
         results = self.collect_ready(ready)
         if self.timing is not None and None in ready:
             self.timing.counters["results_on_wakeup"] += len(results)
@@ -951,8 +775,14 @@ class Workers:
             return self._collect_ready(ready)
 
     def _collect_ready(self, ready):
+        order = self.scheduler.order()
+        batches = self.io.collect_many([token for _, token in order])
         results = []
-        for i, slot in enumerate(self.slots):
+        for (i, token), batch in zip(order, batches, strict=True):
+            slot = self.slots[i]
+            if token != slot.process.id:
+                raise RuntimeError("stale worker incarnation")
+            slot.process.ingest(batch)
             done, closed = self.collect(slot)
             results.extend(done)
             if closed or slot.process in ready:
@@ -974,28 +804,30 @@ class Workers:
             if s.active
         ]
 
+    def queue_depths(self):
+        return {stage: self.scheduler.depth(stage) for stage in self.stages}
+
     def depth(self, *stages):
-        included = stages or self.queues
-        return sum(len(self.queues[s]) for s in included) + sum(
+        """Count waiting and assigned jobs, including uncollected replies."""
+        included = stages or self.stages
+        return sum(self.scheduler.depth(s) for s in included) + sum(
             len(s.active) for s in self.slots if s.stage in included
         )
 
-    def pending_probes(self):
-        active = [job for s in self.slots if s.stage == "stateful" for job in s.active]
-        return {job["audit_id"] for job in (*active, *self.queues["stateful"])}
-
     def pending(self):
-        # Work in a private process has no durable side effects. Requeue active
-        # items, including any unconsumed replies, at the same search cursor.
-        # Loop probes have no search cursor and are bound separately to their winner.
-        jobs = [(s.stage, j) for s in self.slots if s.stage != "stateful" for j in s.active]
-        jobs.extend((s, j) for s, q in self.queues.items() if s != "stateful" for j in q)
-        return sorted(jobs, key=lambda item: item[1]["cursor"])
+        handles = self.scheduler.pending([s for s in self.stages if s != "stateful"])
+        return sorted(((s, self.jobs[k]) for s, k in handles), key=lambda pair: pair[1]["cursor"])
+
+    def pending_probes(self):
+        return {self.jobs[k]["audit_id"] for _, k in self.scheduler.pending(["stateful"])}
 
     def close(self):
         while self.slots:
-            stop_slot(self.slots.pop())
+            slot = self.slots.pop()
+            if len(self.slots) not in self._vacant:
+                self._stop(slot)
         self._resources.close()
+        self.io = None
 
 
 def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, qualification, prompt):
@@ -1004,10 +836,7 @@ def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, quali
     if "possible_extension" in qualification and result["stop_reason"] == qualification["stop_reason"]:
         from .qualification import probe_extension
         result["possible_extension"] = probe_extension(reader, result, package, guest)
-    compared = dict(result)
-    if "projection_receipt" not in qualification:
-        compared.pop("projection_receipt", None)  # Pre-convergence v1 evidence.
-    if compared != qualification:
+    if result != qualification:
         operational = {"source_unavailable", "source_conflict", "worker_interrupted", "worker_failure"}
         if qualification["stop_reason"] in operational or result["stop_reason"] in operational:
             return dict(result, kind=result["band"], outcome="pass" if result["eligible"] else result["stop_reason"],
@@ -1053,7 +882,7 @@ class RecoveryWorker:
     def __exit__(self, *_):
         with self.timing.span("recovery_worker_shutdown") if self.timing else nullcontext():
             if self.slot is not None:
-                stop_slot(self.slot)
+                self.slot.stop()
 
     def check_stop(self):
         if self.slot is not None and self.stopped():
@@ -1075,14 +904,13 @@ class RecoveryWorker:
         if wall_seconds is None:
             wall_seconds = AUDIT_WALL_SECONDS
         if self.slot is None:
-            # Recovery waits on its own reply queue.
-            self.slot = start_slot("recovery", self.catalog, recovery_stage, lambda: None)
+            self.slot = Endpoint(_native.Supervisor(), worker, self.catalog, recovery_stage)
         self.check_stop()
         slot = self.slot
-        slot.requests.put((stage, [dict(payload, cursor=entry)]))
+        slot.send(stage, [dict(payload, cursor=entry)], wall=wall_seconds)
         deadline = time.monotonic() + wall_seconds
         def interrupted(message):
-            stop_slot(slot)
+            slot.stop()
             self.slot = None
             return RecoveryInterrupted(message)
 
@@ -1091,15 +919,17 @@ class RecoveryWorker:
             if time.monotonic() >= deadline:
                 raise interrupted(f"worker interrupted at {stage} for {entry}: wall deadline")
             if time.monotonic() >= self.next_report:
-                print(json.dumps(dict(active_workers=[dict(pid=slot.process.pid, stage=stage, entry=entry)])),
+                print(json.dumps(dict(active_workers=[dict(pid=slot.pid, stage=stage, entry=entry)])),
                       file=sys.stderr, flush=True)
                 self.next_report = time.monotonic() + 5
             try:
-                event, answers, error = slot.replies.get(timeout=0.1)
+                event, answers, error = slot.get(timeout=0.1)
             except Empty:
-                if slot.process.is_alive():
+                if slot.is_alive():
                     continue
                 event = "closed"
+            if event == "timeout":
+                raise interrupted(f"worker interrupted at {stage} for {entry}: wall deadline")
             if event == "closed":
                 raise interrupted(f"interrupted recovery worker at {stage} for {entry}; restart to retry")
             if event == "done":

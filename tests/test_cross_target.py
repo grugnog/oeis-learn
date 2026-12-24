@@ -1,11 +1,12 @@
 import hashlib
 import json
 import sqlite3
-from collections import deque
-from types import SimpleNamespace
+from contextlib import closing
 
 import pytest
 
+from fixtures.parents import parent_choices
+from fixtures.queues import take_handles, take_job, waiting
 from oeis_learn import _native
 from oeis_learn.matching import prepare_index
 from oeis_learn.run import Run
@@ -26,14 +27,14 @@ def test_source_miss_recipient_audits_and_recovery(catalog, tmp_path):
             run.submit(prompt, "(program (return (int 1)))", source="model")
         run.drain(learn=False)
         assert not run.archive.examples
-    with Run(root, dest, "cpu", cross_target_matching=True) as run:
+    with Run(root, dest, "cpu", cross_target_mode="full") as run:
         run.submit(a, IDENTITY, source="independent")
         while run.workers.depth("cross_admit") < 2:
             run.accept_results(run.workers.poll(.1))
             assert not run.worker_failures
         pending = run.workers.pending()
         assert len(pending) == 2 and run.ordinal == 5 and run.submitted == 3
-        assert run.parents[b["entry"]].winner["score"] == run.parents[c["entry"]].winner["score"]
+        assert parent_choices(run.parents[b["entry"]])[0]["score"] == parent_choices(run.parents[c["entry"]])[0]["score"]
         assert run.tags.rows["independent"]["hits_20"] == 0
     with Run(root, dest, "cpu") as run:
         assert run.workers.pending() == pending
@@ -44,7 +45,7 @@ def test_source_miss_recipient_audits_and_recovery(catalog, tmp_path):
         assert run.tags.rows["cross_target"]["contributed_full"] == 1
         assert run.tags.rows["independent"]["earlier_full"] == 0
         # Reusing the retained cross-target parent carries routing credit forward.
-        tags = run.child_origin("expression_mutation", b["entry"], run.parents[b["entry"]].winner)
+        tags = run.child_origin("expression_mutation", b["entry"], parent_choices(run.parents[b["entry"]])[0])
         assert tags["parents"] == ["cross_target", "independent"]
         run.submit(b, "(program (return (select (eq $index (int 0)) (int 1) $index)))",
                    source="edit", tags=tags)
@@ -158,24 +159,22 @@ def test_index_interruption_retry_and_revision_rebuild(catalog, tmp_path):
 
 
 @pytest.mark.parametrize("check_workers", [1, 4])
-def test_optional_checker_fairness_with_both_queues_ready(check_workers):
-    worker = object.__new__(Workers)
-    worker.timing = None
-    ordinary = deque({"cursor": i} for i in range(32))
-    optional = deque({"cursor": i} for i in range(32, 40))
-    worker.queues = dict(visible=ordinary, admit=deque(), cross_admit=optional)
-    worker.index_path = worker.handler = None
-    worker.ordinary_since_optional = 0
+def test_optional_checker_fairness_with_both_queues_ready(check_workers, monkeypatch):
     assigned = []
-    def receive(batch):
-        stage, jobs = batch
-        assigned.extend([stage] * len(jobs))
-    worker.slots = [SimpleNamespace(lane="check", active=deque(), requests=SimpleNamespace(put=receive))
-                    for _ in range(check_workers)]
-    for _ in range(6):
-        worker.dispatch()
-        for slot in worker.slots:
-            slot.active.clear()
+
+    # Keep the real dispatch and collection path, suppress only the write.
+    def send(self, slot, stage):
+        assigned.extend([stage] * len(slot.active))
+
+    monkeypatch.setattr(Workers, "_send", send)
+    with closing(Workers(None, check_workers=check_workers)) as worker:
+        for i in range(40):
+            worker.submit("visible" if i < 32 else "cross_admit", {"cursor": i})
+        for _ in range(6):
+            worker.dispatch()
+            for slot in worker.slots:
+                while slot.active:
+                    worker.receive(slot, "done", [None], 1000)
     assert assigned[:27] == (["visible"] * 8 + ["cross_admit"]) * 3
 
 
@@ -186,14 +185,14 @@ def test_fanout_capacity_and_pending_keys_include_the_binding(catalog, tmp_path)
     entries = {f"A{i:06}": rows for i in range(1, 19)}
     root = catalog(entries)
     structure = "(program (return (select (le $index (int 0)) (int 0) (mul $index (param.get p0)))))"
-    with Run(root, tmp_path / "state", "cpu", cross_target_matching=True) as run:
+    with Run(root, tmp_path / "state", "cpu", cross_target_mode="full") as run:
         prompt = json.loads(run.reader.prompt("A000018"))
         for binding in ("2", "2", "3", "4"):
             # All bindings agree throughout the ten nonpositive visible positions.
             ground = _native.validate_assignment(structure, [binding])
             fit = dict(structure=structure, ground=ground, assignment=[binding], outcome="fitted")
             run.submit(prompt, structure, source="model", tags=origin("model"))
-            job = dict(run.workers.queues["fast"].popleft(), fit=fit)
+            job = dict(take_job(run.workers, "fast"), fit=fit)
             exe, score, probe = json.loads(run.reader.indexed_visible(
                 run.workers.index_path, prompt["entry"], ground, prompt["terms"], 1, 1))
             run.accept_results([("visible", job, (exe, score, probe), None)])
@@ -205,12 +204,12 @@ def test_fanout_capacity_and_pending_keys_include_the_binding(catalog, tmp_path)
 
     # With room for both reservations, distinct frozen bindings on the same
     # structure/recipient compete. Only the one matching the continuation passes.
-    with Run(root, tmp_path / "other", "cpu", cross_target_matching=True) as run:
+    with Run(root, tmp_path / "other", "cpu", cross_target_mode="full") as run:
         for binding in ("2", "3", "3"):
             ground = _native.validate_assignment(structure, [binding])
             fit = dict(structure=structure, ground=ground, assignment=[binding], outcome="fitted")
             run.submit(prompt, structure, source="independent")
-            job = dict(run.workers.queues["fast"].popleft(), fit=fit)
+            job = dict(take_job(run.workers, "fast"), fit=fit)
             exe, _, probe = json.loads(run.reader.indexed_visible(
                 run.workers.index_path, prompt["entry"], ground, prompt["terms"], 1, 1))
             probe["hits"] = [(prompt["terms"], ["A000001"])]
@@ -246,24 +245,28 @@ def test_reservations_recover_a_full_historical_queue(catalog, tmp_path, monkeyp
             hit(baseline, entries[1:5])
             hit(baseline, entries[5:9])
         assert baseline.workers.depth("cross_admit") == 8
-    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as trial:
-        workers = trial.workers
+    with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
+        workers = run.workers
         # Hold the successors outside the slot while collecting one actual audit.
-        queue = workers.queues["cross_admit"]
-        inherited = [queue.pop() for _ in range(7)]
-        trial.drain(learn=False)
-        queue.extend(reversed(inherited))
-        assert trial.archive.entry_ids == [entries[1]] and workers.depth("cross_admit") == 7
+        first, *inherited = take_handles(workers, "cross_admit", 8)
+        workers.scheduler.submit("cross_admit", first)
+        run.drain(learn=False)
+        for handle in inherited:
+            workers.scheduler.submit("cross_admit", handle)
+        assert run.archive.entry_ids == [entries[1]] and workers.depth("cross_admit") == 7
         short = entries[-2]
-        hit(trial, [entries[1], entries[2], entries[3], entries[4], short, short, entries[-1]])
+        hit(run, [entries[1], entries[2], entries[3], entries[4], short, short, entries[-1]])
         assert workers.reserved_recipients == {short} and workers.depth("cross_admit") == 8
-        assert queue[-1]["prompt"]["entry"] == short and queue[-1]["reserved"]
-        assert trial.match_metrics["capacity_skips"] >= 1 and trial.match_metrics["pending_skips"] >= 4
+        reserved = waiting(workers, "cross_admit")[-1]
+        assert reserved["prompt"]["entry"] == short and reserved["reserved"]
+        assert run.match_metrics["capacity_skips"] >= 1 and run.match_metrics["pending_skips"] >= 4
         slot_index = next(i for i, s in enumerate(workers.slots) if s.lane == "check")
         slot = workers.slots[slot_index]
         os.kill(slot.process.pid, signal.SIGSTOP)
         os.waitpid(slot.process.pid, os.WUNTRACED)
-        queue.rotate(1)  # Place the reserved job first in this disposable interruption fixture.
+        # Force the reserved job to be interrupted before it can start.
+        for handle in take_handles(workers, "cross_admit", len(inherited)):
+            workers.scheduler.submit("cross_admit", handle)
         workers.dispatch()
         assert not workers.cancel(slot_index) and workers.reserved_recipients == {short}
         pending = workers.pending()
@@ -279,13 +282,12 @@ def test_reservations_recover_a_full_historical_queue(catalog, tmp_path, monkeyp
 
 
 def test_transfer_matching_fallback_restores_work_and_credit(catalog, tmp_path, monkeypatch):
-    from contextlib import closing
 
     line = "(program (return (add $index (param.get p0))))"
     data = {f"A{i:06}": [(n, n + offset) for n in range(100)]
             for i, offset in enumerate([3, 7, 7], start=1)}
     root, dest = catalog(data), tmp_path / "state"
-    with closing(Run(root, dest, "cpu", archive_transfer=True, cross_target_matching=True)) as run:
+    with closing(Run(root, dest, "cpu", archive_transfer=True, cross_target_mode="full")) as run:
         donor, target, other = run.page()
         run.submit(donor, line, source="independent")
         run.submit(target, "(program (return (int 0)))", source="model")
@@ -317,7 +319,7 @@ def test_transfer_matching_fallback_restores_work_and_credit(catalog, tmp_path, 
     assert replay(root, dest, other["entry"])[0]["outcome"] == "pass"
 
 
-def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalog, tmp_path, monkeypatch):
+def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalog, tmp_path):
     entries = [f"A{i:06}" for i in range(1, 11)]
     rows = [(n, 3 * max(n, 0)) for n in range(-9, 11)]
     root = catalog(dict.fromkeys(entries, rows))
@@ -329,7 +331,7 @@ def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalo
         prompt = json.loads(run.reader.prompt(source))
         ground = _native.validate_assignment(structure, [binding])
         run.submit(prompt, structure, source=producer)
-        job = run.workers.queues["fast"].pop()
+        job = take_job(run.workers, "fast")
         job["fit"] = dict(structure=structure, ground=ground, assignment=[binding], outcome="fitted")
         exe, _, probe = json.loads(run.reader.indexed_visible(
             run.workers.index_path, source, ground, prompt["terms"], job["cursor"], 1))
@@ -340,44 +342,47 @@ def test_first_hit_at_capacity_keeps_parent_and_later_binding_is_verified(catalo
         run.accept_hits(job, exe, probe, counts)
         run.counts.update(counts)
 
-    with Run(root, dest, "cpu", cross_target_matching=True) as run:
+    with Run(root, dest, "cpu", cross_target_mode="full") as run:
         hit(run, entries[:4], "2", "model")
         hit(run, entries[4:8], "2", "model")
         hit(run, [target], "2", "independent")
         assert run.match_metrics["capacity_skips"] == 3
         assert run.counts.total == 90 and run.workers.depth("cross_admit") == 6
-        first = run.parents[target].winner
+        first = parent_choices(run.parents[target])[0]
         assert first["assignment"] == ["2"] and first["origin"]["operation"] == "independent"
         prompt = json.loads(run.reader.prompt(source))
         miss = "(program (return (int 1)))"
         run.submit(prompt, miss)
-        ordinary = run.workers.queues["fast"].pop()
+        ordinary = take_job(run.workers, "fast")
         fit, = json.loads(_native.fit_batch([(miss, prompt["terms"])], False))
         run.accept_results([("fast", ordinary, fit, None)])
         pending = run.workers.pending()
         assert run.workers.depth("visible") == 1
 
-    with Run(root, dest, "cpu", cross_target_matching=True, fast_workers=2, check_workers=4) as run:
+    with Run(root, dest, "cpu", cross_target_mode="full", fast_workers=2, check_workers=4) as run:
         assert sum(slot.lane == "fast" for slot in run.workers.slots) == 2
         assert sum(slot.lane == "check" for slot in run.workers.slots) == 4
         assert run.workers.pending() == pending and run.workers.depth("cross_admit") == 6
         assert [p["settings"]["fast_workers"] for p in run.settings_history] == [1, 2]
         assert [p["settings"]["check_workers"] for p in run.settings_history] == [2, 4]
         pool = run.parents[target]
-        assert pool.perfect and pool.choices() == [first]
+        assert pool.perfect and parent_choices(pool) == [first]
         run.drain(learn=False)
         assert not run.archive.entry_ids
         # Equal visible matches keep their original edit parent even if only the
-        # later binding passes the reserved index. Never rank the repeats.
-        with monkeypatch.context() as patch:
-            patch.setattr(pool, "rank", lambda _: pytest.fail("reranked a perfect recipient"))
-            hit(run, [target], "2", "independent")
-            hit(run, [target], "3", "model")
-            hit(run, [target], "3", "model")
-            run.drain()
+        # later binding passes the reserved index. A duplicate must not
+        # change the winner, witnesses or the order of tied bindings.
+        original = pool.row(target)
+        hit(run, [target], "2", "independent")
+        assert pool.row(target) == original
+        hit(run, [target], "3", "model")
+        tied = pool.row(target)
+        hit(run, [target], "3", "model")
+        assert pool.row(target) == tied
+        run.drain()
         assert run.match_metrics["exact_hits"] == 12 and run.match_metrics["pending_skips"] == 1
-        assert run.counts.total == 90 and pool.choices()[0] == first
-        assert [p["assignment"] for p in pool.choices()] == [["2"], ["3"]]
+        assert run.counts.total == 90 and parent_choices(pool)[0] == first
+        assert [p["assignment"] for p in parent_choices(pool)] == [["2"], ["3"]]
     assert saved_status(dest, target)["first_solution"]["operation"] == "model"
     # The two checkers can publish in either order. Both bindings must replay.
     bad, good = sorted(replay(root, dest, target), key=lambda row: row["matched"])
@@ -512,3 +517,141 @@ def test_native_admission_meters_coverage_separately_from_execution(catalog):
         assert shared == isolated and [q["executed"] for q in shared] == [22, 40]
     finally:
         _native.clear_indexed()
+
+
+@pytest.mark.parametrize("mode, hits, audits", [("full", 1, 1), ("visible-only", 1, 0), ("disabled", 0, 0)])
+def test_cross_target_modes_keep_direct_checks_and_resume(catalog, tmp_path, mode, hits, audits):
+    rows = [(i, i) for i in range(-7, 24)]
+    root = catalog({"A000001": rows, "A000002": rows})
+    dest = tmp_path / "run"
+    with Run(root, dest, "cpu", cross_target_mode=mode) as run:
+        run.submit(run.page()[0], IDENTITY, source="independent")
+        run.drain()
+        assert run.match_metrics["exact_hits"] == hits
+        assert run.match_metrics["checks_submitted"] == run.match_metrics["checks_completed"] == audits
+        assert run.match_metrics.get("policy_skips", 0) == hits - audits
+        assert ("A000002" in run.parents) == bool(hits)
+        assert set(run.archive.entry_ids) == ({"A000001", "A000002"} if audits else {"A000001"})
+        assert run.progress()["cross_target_mode"] == mode
+        if mode == "visible-only":
+            assert run.settings_history[-1]["settings"]["cross_target_mode"] == mode
+    with Run(root, dest, "cpu", cross_target_mode="full") as run:
+        assert run.progress()["cross_target_mode"] == "full"
+        if hits:
+            assert run.parents["A000002"].perfect
+        assert run.match_metrics.get("policy_skips", 0) == hits - audits
+
+
+def test_cli_cross_target_default_modes_and_full_shortcut(tmp_path):
+    from unittest.mock import patch
+    from oeis_learn import cli
+
+    base = ["run", "--state", str(tmp_path), "--catalog", "unused", "--device", "cpu"]
+    with patch("oeis_learn.run.dispatch_command", return_value=0) as call:
+        cli.main(base)
+        assert call.call_args.args[0].cross_target_mode == "disabled"
+        for mode in ("full", "visible-only", "disabled"):
+            cli.main(base + ["--cross-target-mode", mode])
+            assert call.call_args.args[0].cross_target_mode == mode
+        cli.main(base + ["--cross-target-matching"])
+        assert call.call_args.args[0].cross_target_mode == "full"
+        with pytest.raises(SystemExit):
+            cli.main(base + ["--cross-target-mode", "disabled", "--cross-target-matching"])
+
+
+def test_qualification_draws_follow_the_installed_row(catalog, tmp_path, monkeypatch, capsys):
+    from oeis_learn.attribution import CROSS, origin
+    from oeis_learn.rewrite import review
+
+    root = catalog({"A000001": [(i, i) for i in range(32)]})
+    branch = "(program (return (select (lt $index (param.get p0)) $index (param.get p1))))"
+
+    def replay(mode):
+        monkeypatch.setenv("OEIS_PHASE_TIMING", mode)
+        state = tmp_path / mode
+        with closing(Run(root, state, "cpu", seed=73)) as run:
+            prompt, = run.page()
+            statements = []
+            for db in (run.archive.db, run.archive.staging):
+                db.set_trace_callback(lambda sql: statements.append(sql.split()[0]))
+
+            def publish(stage, source, *args):
+                exe = json.loads(_native.frozen_package(source, list(args)))
+                evidence = review(run.reader, prompt, source, list(args), exe, _native.guest_bytes(), rules=[])
+                tags = origin("model")
+                if stage == "cross_admit":
+                    tags.update(route=CROSS, source_entry="A000002", source_cursor=1)
+                run.workers.publish_audit(stage, dict(origin=tags), evidence)
+
+            def report():
+                capsys.readouterr()
+                run.report()
+                return json.loads(capsys.readouterr().out)
+
+            publish("admit", branch, "40", "2")
+            initial = report()
+            publish("cross_admit", branch, "40", "2")  # unchanged
+            run.update_learner(1)
+            publish("cross_admit", branch, "40", "1")  # replace with an equal-valued row
+            run.update_learner(1)
+            interim = report()
+            run.save()  # The live row keeps its owner across a periodic publication.
+            publish("admit", branch, "40", "2")  # cannot steal credit from the replacement
+            run.update_learner(1)
+            publish("admit", IDENTITY)
+            publish("cross_admit", "(program (return (int 0)))")
+            final = report()
+            if mode == "summary":
+                assert initial["profile_draws"] == dict(report=0, admit={}, cross_admit={})
+                assert interim["profile_draws"] == dict(report=1, admit={"0": 1}, cross_admit={"1": 1})
+                assert final["profile_draws"] == dict(report=2, admit={}, cross_admit={"1": 1})
+                counts = final["coordinator_timing"]["counters"]
+                assert counts["admit.eligible"] == 3
+                assert counts["admit.first"] == counts["admit.alternative"] == counts["admit.unchanged"] == 1
+                assert counts["cross_admit.eligible"] == 2
+                assert counts["cross_admit.ineligible"] == 1
+                assert counts["cross_admit.replacement"] == counts["cross_admit.unchanged"] == 1
+                live = run.archive.training_rows[prompt["entry"]]
+                assert set(run.timing.qualifications.installed) == set(map(id, live))
+            else:
+                assert "profile_draws" not in final and run.timing.qualifications is None
+            assert final["training_metrics"]["examples"] == 3
+            assert "profile_draws" not in run.progress()
+            outcome = (statements.copy(), run.archive.examples, run.events.snapshot(), run.learning_rng.getstate())
+            run.save()
+        with closing(Run(root, state, "cpu")) as run:
+            run.update_learner(1)
+            if mode == "summary":
+                assert report()["profile_draws"] == dict(report=0, admit={}, cross_admit={})
+        return outcome
+
+    assert replay("summary") == replay("0")
+
+
+def test_recipient_capacity_across_reports(monkeypatch):
+    from oeis_learn import DISCOVERY_ALLOCATIONS, OPTIONAL_AUDIT_CAPACITY
+    from oeis_learn.timing import CoordinatorTiming
+
+    timing = CoordinatorTiming("summary")
+    monkeypatch.setattr("oeis_learn.attribution.monotonic_ns", lambda: now)
+    with closing(Workers(None, timing=timing)) as workers:
+        now = 10
+        jobs = [dict(prompt=dict(entry=i), fit=dict(structure=IDENTITY, assignment=[]),
+                     reserved=i < DISCOVERY_ALLOCATIONS["reserved_recipient_slots"])
+                for i in range(OPTIONAL_AUDIT_CAPACITY)]
+        for job in jobs[1:]:
+            workers.track_audit("cross_admit", job, 1)
+        now = 20
+        workers.track_audit("cross_admit", jobs[0], 1)
+        now = 25
+        timing.qualifications.report()
+        assert timing.counters["recipient.capacity_full_ns"] == 5
+        assert timing.counters["recipient.general_full_ns"] == 15
+        now = 40
+        workers.track_audit("cross_admit", jobs[0], -1)
+        workers.track_audit("cross_admit", jobs[-1], -1)
+        now = 60
+        timing.qualifications.report()
+        assert timing.counters["recipient.capacity_sample_ns"] == 35
+        assert timing.counters["recipient.capacity_full_ns"] == 20
+        assert timing.counters["recipient.general_full_ns"] == 30

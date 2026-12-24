@@ -1,11 +1,12 @@
 //! Final WASM execution. Compiled code is reusable, an arena belongs to one input.
-use crate::lowering::{validate_candidate, Lowered, ABI};
+use crate::lowering::{validate_candidate, Lowered};
 use dashu_int::{IBig, UBig};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use wasmtime::{Config, Engine, Instance, Linker, Module, ResourceLimiter, Store, Trap, TypedFunc};
+use std::time::Instant;
+use wasmtime::{Config, Engine, Instance, Module, ResourceLimiter, Store, Trap, TypedFunc};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -23,7 +24,7 @@ impl Default for Rules {
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Execution {
     pub index: String,
     pub outcome: String,
@@ -120,68 +121,128 @@ pub fn compile_candidate(engine: &Engine, bytes: &[u8]) -> Result<Module, String
     validate_candidate(bytes)?;
     Module::new(engine, bytes).map_err(trap)
 }
+// An index belongs to one exact compiled module. Resolve only the immutable
+// metadata here. Each input still binds its own guest functions in a new Store.
+struct Resolved {
+    imports: Vec<wasmtime::ModuleExport>,
+    compute: wasmtime::ModuleExport,
+}
+
+impl Resolved {
+    fn new(guest: &Module, module: &Module) -> Option<Self> {
+        Some(Self {
+            // The validated ABI permits any order of the seven imports.
+            imports: module
+                .imports()
+                .map(|item| guest.get_export_index(item.name()))
+                .collect::<Option<_>>()?,
+            compute: module.get_export_index("compute")?,
+        })
+    }
+}
+
 /// Compiled modules and decoded constants shared across independent input arenas.
 pub struct Prepared {
+    profile: Option<Arc<WasmProfile>>,
     engine: Engine,
     guest: Module,
     module: Module,
+    resolved: Option<Resolved>,
     literals: Vec<IBig>,
     rules: Rules,
 }
 
 // Private to a runtime (one exact guest, engine configuration and build).
-// Four active programs, each with at most 4 MiB charged execution data.
+// Keep 32 programs with up to 4 MiB of charged execution data each.
 // Never retain oversized package keys or share mutable WASM stores.
 #[derive(Default)]
 struct Answers {
     values: HashMap<String, Execution>,
     bytes: usize,
-    hits: usize,
-    misses: usize,
 }
 
 // The owner can read totals even after individual packages have been evicted.
-#[derive(Default)]
-struct Work {
-    hits: AtomicU64,
+#[derive(Default, Serialize)]
+pub(crate) struct Work {
+    local_hits: AtomicU64,
+    shared_hits: AtomicU64,
     executions: AtomicU64,
+}
+
+// Only detailed worker diagnostics request clocks. A fresh store and both
+// instances still belong to one input. Only the allocator can reuse memory.
+#[derive(Default, Serialize)]
+pub(crate) struct WasmProfile {
+    compilations: AtomicU64,
+    compile_ns: AtomicU64,
+    module_hits: AtomicU64,
+    prepared_hits: AtomicU64,
+    executions: AtomicU64,
+    execute_ns: AtomicU64,
+    guest_instances: AtomicU64,
+    program_instances: AtomicU64,
+    instance_ns: AtomicU64,
+    warm_memory_reuses: AtomicU64,
 }
 
 pub struct Indexed {
     prepared: Prepared,
     work: Arc<Work>,
     answers: Mutex<Answers>,
+    #[cfg(feature = "pyo3")]
+    shared: Option<crate::shared_execution::Program>,
 }
 
 impl Indexed {
-    pub fn stats(&self) -> (usize, usize) {
-        let a = self.answers.lock().unwrap();
-        (a.hits, a.misses)
+    pub fn execute(&self, index: &str) -> Execution {
+        self.resolve(index, || (self.prepared.execute(index), false))
     }
 
-    pub fn execute(&self, index: &str) -> Execution {
-        let mut a = self.answers.lock().unwrap();
-        if let Some(answer) = a.values.get(index).cloned() {
-            self.work.hits.fetch_add(1, Relaxed);
-            a.hits += 1;
+    /// Keep a page across consecutive positions, including a partial page
+    /// on an early return. Use the local cache before touching shared state.
+    pub(crate) fn stream(&self) -> impl FnMut(&str) -> Execution + '_ {
+        #[cfg(feature = "pyo3")]
+        let mut pages = self.shared.as_ref().map(|program| program.stream());
+        move |index| {
+            #[cfg(feature = "pyo3")]
+            if let Some(stream) = &mut pages {
+                return self.resolve(index, || stream.get(index, || self.prepared.execute(index)));
+            }
+            self.execute(index)
+        }
+    }
+
+    fn resolve(&self, index: &str, compute: impl FnOnce() -> (Execution, bool)) -> Execution {
+        let mut answers = self.answers.lock().unwrap();
+        if let Some(answer) = answers.values.get(index).cloned() {
+            self.work.local_hits.fetch_add(1, Relaxed);
             return answer;
         }
-        self.work.executions.fetch_add(1, Relaxed);
-        a.misses += 1;
-        let result = self.prepared.execute(index);
+        let (result, shared) = compute();
+        if shared {
+            self.work.shared_hits.fetch_add(1, Relaxed);
+        } else {
+            self.work.executions.fetch_add(1, Relaxed);
+        }
         let cost = 256 + 2 * index.len() + result.value.as_ref().map_or(0, String::len);
-        if cost + a.bytes <= 4 * 1024 * 1024 && matches!(result.outcome.as_str(),
-            "value" | "invalid_operation" | "memory_exhausted" | "fuel_exhausted")
+        if cost + answers.bytes <= 4 * 1024 * 1024
+            && matches!(
+                result.outcome.as_str(),
+                "value" | "invalid_operation" | "memory_exhausted" | "fuel_exhausted"
+            )
         {
-            a.values.insert(index.to_owned(), result.clone());
-            a.bytes += cost;
+            answers.values.insert(index.to_owned(), result.clone());
+            answers.bytes += cost;
         }
         result
     }
 }
 
 pub struct Runtime {
-    work: Arc<Work>,
+    #[cfg(feature = "pyo3")]
+    pub(crate) pages: Option<Arc<crate::shared_execution::Pages>>,
+    pub(crate) work: Arc<Work>,
+    pub(crate) profile: Option<Arc<WasmProfile>>,
     recent: VecDeque<(Lowered, Arc<Indexed>)>,
     engine: Engine,
     guest: Module,
@@ -190,19 +251,36 @@ pub struct Runtime {
 impl Runtime {
     pub fn new(guest: &[u8]) -> Result<Self, String> {
         let mut config = Config::new();
+        // One input at a time uses two core instances, one memory and one
+        // table. Only the bundled guest has a known footprint. Don't apply
+        // its allocator limits to externally supplied verification guests.
+        if cfg!(target_pointer_width = "64") && guest == crate::GUEST {
+            let mut pool = wasmtime::PoolingAllocationConfig::default();
+            pool.total_core_instances(4)
+                .total_memories(2)
+                .total_tables(2);
+            config.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(pool));
+        }
         config.consume_fuel(true);
         let engine = Engine::new(&config).map_err(trap)?;
         let guest = Module::new(&engine, guest).map_err(|e| format!("guest module: {e}"))?;
         Ok(Self {
             engine,
             guest,
+            profile: None,
             modules: VecDeque::new(),
             recent: VecDeque::new(),
+            #[cfg(feature = "pyo3")]
+            pages: None,
             work: Arc::default(),
         })
     }
+
     pub fn indexed(&mut self, exe: &Lowered) -> Result<Arc<Indexed>, String> {
         if let Some(i) = self.recent.iter().position(|(key, _)| key == exe) {
+            if let Some(profile) = &self.profile {
+                profile.prepared_hits.fetch_add(1, Relaxed);
+            }
             let item = self.recent.remove(i).unwrap();
             let handle = item.1.clone();
             self.recent.push_front(item);
@@ -212,17 +290,25 @@ impl Runtime {
             prepared: self.prepare(exe)?,
             work: self.work.clone(),
             answers: Mutex::default(),
+            #[cfg(feature = "pyo3")]
+            shared: self
+                .pages
+                .as_ref()
+                .and_then(|p| crate::shared_execution::Program::new(p, exe)),
         });
         let bytes = exe.wasm.len() + exe.literals.iter().map(|s| 32 + s.len()).sum::<usize>();
         if bytes <= 1024 * 1024 {
             self.recent.push_front((exe.clone(), handle.clone()));
-            self.recent.truncate(4);
+            self.recent.truncate(32);
         }
         Ok(handle)
     }
 
     pub fn indexed_work(&self) -> (u64, u64) {
-        (self.work.hits.load(Relaxed), self.work.executions.load(Relaxed))
+        (
+            self.work.local_hits.load(Relaxed) + self.work.shared_hits.load(Relaxed),
+            self.work.executions.load(Relaxed),
+        )
     }
 
     pub fn clear_indexed(&mut self) {
@@ -235,12 +321,20 @@ impl Runtime {
             return Err("unsupported execution ABI".into());
         }
         let candidate = if let Some(at) = self.modules.iter().position(|(b, _)| b == &exe.wasm) {
+            if let Some(profile) = &self.profile {
+                profile.module_hits.fetch_add(1, Relaxed);
+            }
             self.modules.remove(at).unwrap()
         } else {
-            (
-                exe.wasm.clone(),
-                compile_candidate(&self.engine, &exe.wasm)?,
-            )
+            let start = self.profile.as_ref().map(|_| Instant::now());
+            let module = compile_candidate(&self.engine, &exe.wasm);
+            if let (Some(profile), Some(start)) = (&self.profile, start) {
+                profile.compilations.fetch_add(1, Relaxed);
+                profile
+                    .compile_ns
+                    .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+            }
+            (exe.wasm.clone(), module?)
         };
         let module = candidate.1.clone();
         self.modules.push_front(candidate);
@@ -251,8 +345,10 @@ impl Runtime {
             .map(|n| n.parse::<IBig>().map_err(|_| "invalid literal"))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Prepared {
+            profile: self.profile.clone(),
             engine: self.engine.clone(),
             guest: self.guest.clone(),
+            resolved: Resolved::new(&self.guest, &module),
             module,
             literals,
             rules: exe.rules.clone(),
@@ -261,12 +357,92 @@ impl Runtime {
 
     pub fn run(&mut self, exe: &Lowered, indices: &[String]) -> Result<Vec<Execution>, String> {
         let prepared = self.prepare(exe)?;
-        Ok(indices.iter().map(|index| prepared.execute(index)).collect())
+        Ok(indices
+            .iter()
+            .map(|index| prepared.execute(index))
+            .collect())
     }
 }
 
 impl Prepared {
+    fn instantiate(
+        &self,
+        store: &mut Store<Limits>,
+        module: &Module,
+        imports: &[wasmtime::Extern],
+    ) -> Result<Instance, String> {
+        let Some(profile) = &self.profile else {
+            return Instance::new(store, module, imports).map_err(trap);
+        };
+        // Only the guest has a linear memory. Each worker owns its engine
+        // exclusively, so a consumed warm slot measures actual allocator reuse.
+        let guest = imports.is_empty();
+        let pool = if guest {
+            self.engine.pooling_allocator_metrics()
+        } else {
+            None
+        };
+        let warm = pool.as_ref().map(|p| p.unused_warm_memories());
+        let start = Instant::now();
+        let result = Instance::new(store, module, imports);
+        profile
+            .instance_ns
+            .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        if result.is_ok() {
+            if guest {
+                profile.guest_instances.fetch_add(1, Relaxed);
+                if let (Some(pool), Some(before)) = (pool, warm) {
+                    if pool.unused_warm_memories() < before {
+                        profile.warm_memory_reuses.fetch_add(1, Relaxed);
+                    }
+                }
+            } else {
+                profile.program_instances.fetch_add(1, Relaxed);
+            }
+        }
+        result.map_err(trap)
+    }
+
+    fn compute(
+        &self,
+        s: &mut Store<Limits>,
+        guest: &Instance,
+    ) -> Result<TypedFunc<i32, i32>, String> {
+        // Missing guest exports are per-input failures, just like a
+        // mismatched signature or a trap during instantiation.
+        let resolved = self.resolved.as_ref().ok_or("worker_failure")?;
+        let imports = resolved
+            .imports
+            .iter()
+            .map(|key| {
+                guest
+                    .get_module_export(&mut *s, key)
+                    .ok_or("worker_failure")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let instance = self.instantiate(&mut *s, &self.module, &imports)?;
+        instance
+            .get_module_export(&mut *s, &resolved.compute)
+            .and_then(|item| item.into_func())
+            .ok_or("worker_failure")?
+            .typed::<i32, i32>(&*s)
+            .map_err(trap)
+    }
+
     pub fn execute(&self, index: &str) -> Execution {
+        let Some(profile) = &self.profile else {
+            return self.run_input(index);
+        };
+        let start = Instant::now();
+        let answer = self.run_input(index);
+        profile
+            .execute_ns
+            .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        profile.executions.fetch_add(1, Relaxed);
+        answer
+    }
+
+    fn run_input(&self, index: &str) -> Execution {
         let mut s = Store::new(
             &self.engine,
             Limits {
@@ -277,7 +453,7 @@ impl Prepared {
         s.limiter(|l| l);
         let term = (|| {
             s.set_fuel(self.rules.fuel).map_err(trap)?;
-            let guest = Instance::new(&mut s, &self.guest, &[]).map_err(trap)?;
+            let guest = self.instantiate(&mut s, &self.guest, &[])?;
             let init = guest
                 .get_typed_func::<(), i32>(&mut s, "host_init")
                 .map_err(trap)?;
@@ -295,15 +471,8 @@ impl Prepared {
             )?;
             calls.seal.call(&mut s, ()).map_err(trap)?;
             calls.check(&mut s)?;
-            let mut linker = Linker::new(&self.engine);
-            for op in ABI {
-                let f = guest.get_func(&mut s, op).ok_or("worker_failure")?;
-                linker.define(&s, "oeis.big.v1", op, f).map_err(trap)?;
-            }
-            let inst = linker.instantiate(&mut s, &self.module).map_err(trap)?;
-            let ans = inst
-                .get_typed_func::<i32, i32>(&mut s, "compute")
-                .map_err(trap)?
+            let ans = self
+                .compute(&mut s, &guest)?
                 .call(&mut s, h)
                 .map_err(trap)?;
             calls.check(&mut s)?;
@@ -335,5 +504,67 @@ impl Prepared {
             value,
             outcome,
         }
+    }
+}
+
+#[cfg(test)]
+mod pooling_tests {
+    use super::*;
+    use crate::{language::parse, lowering::lower, GUEST};
+
+    #[test]
+    fn pooled_stores_preserve_resource_failures_and_do_not_share_answers() {
+        assert!(Runtime::new(b"malformed").is_err());
+        let guest = wat::parse_str("(module)").unwrap();
+        let mut empty = Runtime::new(&guest).unwrap();
+        // An inert WASM custom section makes the bytes differ from the
+        // built-in guest. Compare the two allocators on identical semantics.
+        let mut external_guest = GUEST.to_vec();
+        external_guest.extend_from_slice(&[0, 2, 0, 1]);
+        let mut external = Runtime::new(&external_guest).unwrap();
+        let mut pooled = Runtime::new(GUEST).unwrap();
+        assert!(external.engine.pooling_allocator_metrics().is_none());
+        assert!(empty.engine.pooling_allocator_metrics().is_none());
+        assert_eq!(
+            pooled.engine.pooling_allocator_metrics().is_some(),
+            cfg!(target_pointer_width = "64")
+        );
+        let script = "(program (return (add (int -30000000000000000000000) (mul $index $index))))";
+        let mut module = lower(&parse(script, false).unwrap()).unwrap();
+        assert_eq!(
+            empty.prepare(&module).unwrap().execute("2").outcome,
+            "worker_failure"
+        );
+        let wide = (dashu_int::IBig::ONE << 600usize).to_string();
+        let indices = [
+            wide,
+            "-17".into(),
+            "invalid".into(),
+            "0".into(),
+            "33".into(),
+        ];
+        for (fuel, memory_bytes) in [
+            (16_000_000, 64 << 20),
+            (0, 0),
+            (0, 64 << 20),
+            (500, 64 << 20),
+            (16_000_000, 4096),
+            (16_000_000, 64 << 20),
+        ] {
+            module.rules.fuel = fuel;
+            module.rules.memory_bytes = memory_bytes;
+            assert_eq!(
+                external.run(&module, &indices).unwrap(),
+                pooled.run(&module, &indices).unwrap()
+            );
+            module.literals[0] = (fuel + 5).to_string();
+        }
+
+        let mut other = module.clone();
+        other.literals[0] = "0".into();
+        let compared =
+            crate::comparison::frozen(&mut pooled, &module, &other, &indices[1..]).unwrap();
+        assert_eq!((compared.executed, compared.stop_reason), (1, "difference"));
+        assert_eq!(pooled.indexed_work(), (0, 2));
     }
 }

@@ -10,6 +10,8 @@ from collections import Counter, deque
 from contextlib import contextmanager, nullcontext, suppress
 from threading import get_native_id
 
+from .attribution import QualificationProfile, SolverProfile
+
 
 class RecoveryTimer:
     """Accumulate consecutive wall-clock intervals without retaining per-row samples."""
@@ -67,6 +69,8 @@ class CoordinatorTiming:
         self.cpu = time.thread_time_ns()
         self.totals = {}
         self.counters = Counter()
+        self.qualifications = QualificationProfile(self.counters) if self.enabled else None
+        self.solver = SolverProfile() if self.enabled else None
         self.gap_totals = {}
         self.gap_phases = None
         self.gap_start = None
@@ -288,6 +292,9 @@ class CoordinatorTiming:
         initial = {k: v.copy() for k, v in self.totals.items()}
         before = self.counters["bundle_written_bytes"]
         exported = self.counters["export_written_bytes"]
+        payload = {k: self.counters[k] for k in (
+            "training_row_block_bytes", "parent_entries", "parent_block_bytes", "loop_records", "loop_text_bytes",
+        )}
         self._checkpoint = generation, self.wall
         outcome = "failed"
         try:
@@ -302,7 +309,8 @@ class CoordinatorTiming:
             self.publications.append(dict(generation=generation, start_ns=self._checkpoint[1],
                 end_ns=self.wall, phases=phases, outcome=outcome, last_update_ns=self.last_update,
                 next_update_ns=None, export_bytes=self.counters["export_written_bytes"]-exported,
-                bundle_bytes=self.counters["bundle_written_bytes"] - before))
+                bundle_bytes=self.counters["bundle_written_bytes"] - before,
+                **{k: self.counters[k] - n for k, n in payload.items()}))
             self._checkpoint = None
             if resume:
                 self.watchdog = True

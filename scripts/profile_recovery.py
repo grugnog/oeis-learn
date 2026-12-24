@@ -1,4 +1,4 @@
-"""Read-only recovery and trace regrouping from stopped Spec 006 captures."""
+"""Read-only recovery and trace regrouping from stopped HIP profiles."""
 
 import fcntl
 import hashlib

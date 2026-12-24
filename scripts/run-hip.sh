@@ -34,6 +34,19 @@ case ${OEIS_AUTO_WORKERS:-$automatic} in
     *) echo "OEIS_AUTO_WORKERS must be 0 or 1" >&2; exit 2 ;;
 esac
 
+run_options=()
+case ${OEIS_COMPARE_REWRITES:-0} in
+    0) ;;
+    1) run_options+=(--compare-rewrites) ;;
+    *) echo "OEIS_COMPARE_REWRITES must be 0 or 1" >&2; exit 2 ;;
+esac
+case ${OEIS_CROSS_TARGET_MODE:-full} in
+    full) run_options+=(--cross-target-matching) ;;
+    visible-only) run_options+=(--cross-target-mode visible-only) ;;
+    disabled) ;;
+    *) echo "OEIS_CROSS_TARGET_MODE must be full, visible-only or disabled" >&2; exit 2 ;;
+esac
+
 state=$(realpath -m -- "${OEIS_RUN:-$HOME/oeis-state}")
 mkdir -p -- "$state"
 if [[ -e $state/switch.pending || -L $state/launch.json || -L $state/history ]]; then
@@ -111,7 +124,6 @@ if [[ $(podman image inspect --format '{{ index .Config.Labels "org.opencontaine
     exit 1
 fi
 
-run_options=()
 if [[ -n ${OEIS_SOLVER_FIT_SECONDS:-} ]]; then
     run_options+=(--solver-fit-seconds "$OEIS_SOLVER_FIT_SECONDS")
 fi
@@ -123,7 +135,7 @@ command=(podman --runtime=crun run "${detach[@]}" --rm --init --name "$container
     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=sha256:$image" \
     "$image" run --catalog /catalog --state /state --device hip --log-progress \
     "${workers[@]}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
-    --training-batch-size "${OEIS_TRAINING_BATCH_SIZE:-32}" --archive-transfer --cross-target-matching \
+    --training-batch-size "${OEIS_TRAINING_BATCH_SIZE:-32}" --archive-transfer \
     "${run_options[@]}")
 if [[ ${#detach[@]} == 0 && -t 1 ]]; then
     # Podman forwards Ctrl-C to the learner. Keep draining its output through the final save.

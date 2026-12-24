@@ -18,6 +18,8 @@ def encode(obj):
 
 
 class TestedStore:
+    """Durable verdicts with a bounded worker-local cache."""
+
     def __init__(self, path, *, entries=256, budget=8 << 20, fingerprint=None):
         # SQLite can return BUSY immediately when two first-openers both try to
         # switch the journal mode. Only initialization takes this separate lock.
@@ -59,7 +61,11 @@ class TestedStore:
         self.observed[key] += wall
         if self.details and stage:
             prefix = stage + "." + key.removesuffix("_ns")
-            self.observed[prefix + "_cpu_ns"] += thread_time_ns() - cpu
+            cpu_elapsed = thread_time_ns() - cpu
+            # Waiting includes storage and descheduling as well as SQLite locks.
+            if key in ("read_ns", "write_ns"):
+                self.observed[key.removesuffix("_ns") + "_offcpu_ns"] += max(0, wall - cpu_elapsed)
+            self.observed[prefix + "_cpu_ns"] += cpu_elapsed
             self.observed[prefix + "_wall_ns"] += wall
             self.observed[prefix + "_calls"] += 1
             if size is not None:

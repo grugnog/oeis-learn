@@ -19,6 +19,8 @@ def test_installed_guest():
         import sys
 
         assert binary.is_relative_to(Path(sys.prefix).resolve())
+        for name in ("Scheduler", "ParentPool", "LoopPool", "configure_indexed"):
+            assert hasattr(_native, name), f"missing runtime component {name}"
         notices = ("THIRD_PARTY_NOTICES.md", "licenses/Binaryen-Apache-2.0.txt",
                    "licenses/egg-MIT.txt", "licenses/wasm-opt-rs-Apache-2.0.txt",
                    "licenses/wasm-opt-rs-MIT.txt")
