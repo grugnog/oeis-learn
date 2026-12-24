@@ -122,7 +122,7 @@ program witnesses, including their entry and binding identities. No result count
 
 Keep `--auto-workers` and explicit fixed counts, the CPU reference, device
 writer variants `compiled`, `rust-expanded-graph` and `triton-fused-graph`,
-the current paired rewrite test switch and detailed `profile-hip`. Carry
+the paired rewrite test switch for full checks on misses and detailed `profile-hip`. Carry
 settings through the launcher, checkpoint, status and profile receipts.
 Version the proposal policy with bootstrap, mature rate, stateful share,
 coordinated edit distribution, transfer allocation, eligibility definition,
@@ -147,6 +147,12 @@ entries, alternatives, stale, unavailable, source-limited and exhausted work.
 Keep partial and below-20 results in audit. Preserve historical totals with
 their original band schema. Split intervals at policy or counter resets.
 Do not present reclassification as discovery.
+
+Report cumulative `rewrite_checks` separately for training and maintenance.
+Split semantic errors from limit regressions, recoveries and joint exhaustion.
+Include distinct participating rules, affected positions, windows and reuse.
+The portable profile carries bounded work counters. The local comparison
+export retains the bindings and first reproducer of each effect.
 
 Normal counters cover bound arrivals, completed programs, distinct recipients,
 coverage, exclusions, executions, reuse, queue pressure, maintenance service,

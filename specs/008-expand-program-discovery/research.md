@@ -293,8 +293,9 @@ insufficient for rule validation.
 **Alternatives.** Reject unchecked global dead-store removal, automatic
 promotion of changed assignments and per-binding proof by sampled indices.
 Compare retiring `literal-neutral` to disjoint rule dispatch including
-individually disabled rules and old traces. Keep paired verification opt-in
-for ordinary unchanged training, mandatory across the complete changed-rule
+individually disabled rules and old traces. The [follow-up decision](rewrites.md#follow-up-decision-before-convergence)
+requires paired checks for changed matches and re-simplification. Full origin
+testing on training misses remains opt-in. Check every changed pair on the
 comparison panel. Reuse existing failure export and replay. Disable an
 implicated rule, restore original bindings, recheck affected results and
 restore full comparisons on contrary evidence.

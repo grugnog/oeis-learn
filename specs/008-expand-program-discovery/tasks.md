@@ -315,6 +315,16 @@ All three P2 stories have equal priority. US6 runs first within P2 so US4 and US
 
 **Checkpoint.** Release only the validated production paths. Keep the one-way migration boundary, necessary execution and solver fallbacks, CPU and HIP, all three device writers, both worker-sizing choices, review controls, optional paired comparison, independent tests, monitoring and detailed profiling.
 
+## Phase 10 — US6 · Guarded simplification before convergence
+
+The maintainer requested this follow-up to T097 before T142. Keep the frozen decision reproducible at f6b0645a. Allow a reviewed switch to address redundant work even without independent donor gains. Never accept a lost return for the affected binding.
+
+- [X] T160 [US6] Add differential tests in `crates/oeis-core/tests/comparison.rs`, `crates/oeis-core/tests/simplification.rs` and `tests/test_rewrite_failures.py` for the retained inventory, mixed outcomes, separate streams, restart, fallback, withdrawal and replay.
+- [X] T161 [US6] Version the reviewed rules in `crates/oeis-core/src/simplify/mod.rs` and check the exact selection against both existing CPU panels. Preserve historical inputs and independent requalification. Document evidence in `rewrites.md`.
+- [X] T162 [US6] Record per-kind counts and replayable witnesses across pair slices in `crates/oeis-core/src/comparison.rs`. Reserve global quarantine for confirmed correctness errors in `src/oeis_learn/rewrite_failures.py`. Keep the original on a loss or incomplete verification.
+- [X] T163 [US6] Guard changed validation candidates in `src/oeis_learn/evaluation.py` and both re-simplification operations in `src/oeis_learn/review.py`. Keep staging separate from qualification and opt-in full testing of misses. Preserve resource and source isolation.
+- [X] T164 [US6] Expose counts by origin and distinct trace rule, including fresh and reused comparisons, in status, monitor and replay exports. Exercise normal and maintenance workers, recovery, CPU tests and report costs and limitations.
+
 ## Dependencies and execution order
 
 The sequence below orders integration. Inside a phase follow task order except for the groups marked `[P]`. Complete setup and foundations first. Keep shared contract changes in one place and rerun affected story checks after integration.
@@ -344,7 +354,7 @@ Only overlap work in different files with settled inputs. Serialize edits to com
 | FR-001–006 | T012–T013, T023–T047, T066 | SC-001, SC-002, SC-003 and SC-008 at T047 and T067 |
 | FR-007–011 | T054–T067, T073–T077, T121 | SC-001, SC-003, SC-004 and SC-009 at T067, T083 and T158 |
 | FR-012–014 | T072–T083 | SC-004 and SC-009 at T083 and T137 |
-| FR-015–016 | T063, T088–T097 | SC-003 and SC-005 at T096 and T097 |
+| FR-015–016 | T063, T088–T097, T160–T164 | SC-003 and SC-005 at T096, T097 and the guarded follow-up |
 | FR-017–019 | T102–T112 | SC-006 and SC-007 at T111 and T112 |
 | FR-020 | T118–T130 | SC-007 at T125–T127 and T130 |
 | FR-021–023 | T065, T083, T128–T129, T134–T138, T145–T159 | SC-008 and SC-009 before and after cleanup |

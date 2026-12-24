@@ -308,10 +308,15 @@ zero-iteration loops and programs near resource limits.
   differential tests, including every changed pair over its full comparison
   window on representative and independently reserved programs. Include published
   positions beyond the old cap. Supplemental test inputs cannot earn credit.
-  Preserve opt-in pair comparison during ordinary training and distinguish
-  unchecked, fresh and reused evidence.
-  Always qualify the selected executable. Support disabling suspect rules and
-  finding affected records for requalification.
+  Compare changed programs during training and re-simplification. Check whole
+  windows on visible hits and maintenance. Compare the visible demands of
+  misses and retain opt-in full testing of their origins. Distinguish unchecked,
+  fresh, unavailable and reused evidence. Always qualify the selected executable.
+  Record replayable validation errors, newly exhausted inputs and recoveries by
+  participating rule and work source. A reproduced changed integer or changed
+  invalid-operation result requires quarantine and repair. A fuel loss retains
+  the original for that case and calls for a cost review of the rule. Support
+  disabling suspect rules and finding affected records for requalification.
 
 #### Related programs and discovery policy
 

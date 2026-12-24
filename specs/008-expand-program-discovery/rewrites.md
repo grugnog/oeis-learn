@@ -1,6 +1,10 @@
 # Simplification evidence
 
-**Keep the current rules.** The combined trial saved 2,442 writer bits
+**Current decision.** Use the [guarded v6 selection](#follow-up-decision-before-convergence)
+for current training and maintenance. The following frozen result describes
+the earlier decision at `f6b0645a`.
+
+**Original decision.** The combined trial saved 2,442 writer bits
 and 941 lowered bytes across 74 changed bindings in the reserve. It
 could establish full paired outcomes for only 66 of 9,028 recipient
 pairs, and three of those windows were inconclusive. No trial demonstrated
@@ -214,10 +218,10 @@ originals leave the full recipient sets unverified.
 The frozen decision requires both complete evidence and independently
 demonstrated donor benefit. No trial met those conditions. No candidate
 entered the donor pool, training view or ordinary review inventory. The
-study supplies no estimate of downstream discovery gains. The existing
-inventory remains in use for normal sampling and staged review.
+study supplies no estimate of downstream discovery gains. At that point
+the 27-switch inventory remained in use for sampling and staged review.
 
-## Review and replay
+## Review and replay at the frozen revision
 
 The A015936 historical witness returned a value in the original and exhausted
 fuel in the replacement at index 1,226. The test replayed the archived
@@ -238,7 +242,7 @@ in one membership generation. A canceled lease could publish neither.
 
 ## Reproduction
 
-Run from the repository root with the matching optimized native extension.
+Reproduce the frozen study at `f6b0645a` with its matching optimized native extension.
 Use private paths for the uploads, visible ranges, panel membership and
 per-binding logs. The checked-in registration is the fixed input to both
 confirmations. Creating a new registration after seeing outcomes cannot
@@ -259,4 +263,147 @@ python "$D/study/rewrite_receipt.py" "$D/rewrite-freeze.json" "$PANEL" "$EXPORT"
 cargo test --locked --release -p oeis-core --test comparison --test simplification
 cargo test --locked --release -p oeis-core --test simplification literal_dispatch_and_native_locals -- --nocapture
 python -m pytest "$D/study/test_rewrites.py" tests/test_rewrite_failures.py tests/test_comparison_rates.py
+```
+
+## Follow-up decision before convergence
+
+The maintainer requested another decision after the frozen comparison.
+The original registration, result and reproducer remain pinned at
+`f6b0645a`. This is a follow-up using previously seen panels. It cannot
+provide a second independent estimate of generalization.
+
+The new inventory adds four switches to the existing 27. Eliminating
+redundant work or representation is useful under SC-005 without a further
+claim of donor benefit.
+
+| Addition | What it does | Evidence and restriction |
+| --- | --- | --- |
+| `dominated-store` | Removes a dead assignment when the expression already ran on every reaching path and its operands have not changed. | 933 exploration traces gained this rule. An evaluation in a possibly skipped branch or loop cannot establish the proof. |
+| `unused-local` | Removes never-used native control and boolean locals, including in programs with loops. | 2,080 exploration traces gained this rule. Bigint initialization is preserved because allocation can affect later execution. |
+| `bound-conversion` | Removes a conversion to control and back when both bounds are proved. | One exploration trace gained this rule. Recheck after every fit. A nonnegative absolute value can still exceed the upper bound. |
+| `disjoint-literals` | Skips the redundant neutral-literal pass when the broader literal rule already handles it. | Removing this switch changed zero selected bindings and zero traces on all three panels. It has no independent claim to the earlier literal fuel savings. |
+
+Counts of participating rules overlap. The isolated invariant-store, equal-arm
+and repeated-term trials changed no confirmed binding. Those switches remain
+outside the current inventory.
+
+### Incremental effects of v6
+
+Start with each recorded **original** and fit. Normalize once with the 27
+switches and independently with all 31. Compare structures and assignments.
+Reapplying v6 to the previously selected program produced the same selection
+as v6 on the original in every row. All incremental changes reduced writer
+bits. Use separate denominators for each panel.
+
+| Panel | Rows | Previous selection differs from archive | v6 differs from archive | v6 differs from previous selection | Incremental bits saved |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Exploration | 18,800 | 955 | 2,807 | 2,144 | 60,000 |
+| Representative | 128 | 0 | 7 | 7 | 156 |
+| Reserved | 410 | 12 | 84 | 74 | 2,442 |
+
+A preliminary comparison against the archived selection mixed in earlier
+changes. It was stopped and omitted from the paired totals. Ten reserved
+rows had identical results under the two inventories despite changing from
+the archive. Two other rows changed both times. The comparison below starts
+at the 27-switch output, which isolates the incremental effect. The live
+guard always starts with the actual bound original, including when the
+previous inventory would also have changed it.
+
+For each incremental change on the two confirmation panels, run both
+visible searches, take their union with the origin and use the same pinned
+source files, full windows and equal limits as above. A missing or
+inconclusive comparison supplies no safety evidence for that case.
+
+| Panel | Recipient pairs | Missing files | Complete windows | Agreement | Inconclusive | Published positions | WASM bytes saved | Visible fuel saved |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Representative | 352 | 345 | 7 | 7 | 0 | 4,849 | 51 | 21,462 |
+| Reserved | 9,324 | 9,258 | 66 | 63 | 3 | 115,258 | 940 | 1,804,926 |
+
+No complete window contained a changed number, changed invalid operation,
+lost answer or recovered answer. Both programs exhausted fuel at the same
+positions on A261231 (8,541), A330633 (8,062) and A139128 (1,393). These
+17,996 positions represent three inconclusive windows. The comparison with
+the archive suggested 538 recovered answers on A330633. Rerunning the
+previous inventory already recovered all 538.
+
+The 74 reserve changes included 34 dominated-store applications in 31
+traces and 86 unused-local applications in 73 traces. All three joint
+exhaustions were in the latter group. No incremental conversion appeared
+on either confirmation panel. The dispatch switch changes the work of
+normalization and has no independent trace step. The reserved visible
+searches used 729,379,789,410 fuel before and 729,377,984,484 after.
+This small saving cannot establish a throughput improvement.
+
+Neither panel gained or lost a known visible recipient. The two searches
+reported 524 unresolved entries on the representative panel and 4,938
+on the reserve, counting both sides. The missing counts refer to
+binding/recipient pairs outside the uploaded original files. The study
+kept the original in **every** case because the complete recipient set
+could not be checked. The results support enabling candidates under a
+runtime guard. They do not certify the trial rows for import.
+
+A reproduced wrong integer or change between an invalid operation and
+a value requires a fix and quarantine. A fuel loss rejects the affected
+selection and is a reason to review the rule's costs. It does not by
+itself establish an algebraic error. Record recoveries even in windows
+that later fail. Never award credit for missing inputs or a comparison.
+
+### Runtime evidence
+
+* The A015936 regression now restores the original and finds both recipients,
+  keeping other uses of the rule enabled. A separate test introduces a wrong
+  integer or an invalid operation at index 1,226. Both variants reproduce the
+  error, withdraw the two dependent claims and retain independent evidence.
+* A staged re-simplification test deliberately recovers a value at index 24,
+  loses one at 25 and changes an integer at 26. All three witnesses replay.
+  The later error quarantines the trace. Staging awards no training credit.
+* Another test recovers 25 values under the same 1,800 fuel allowance in
+  ordinary training, simplify-only review and joint review. Each run retains
+  its counts across restart. A canceled job and a new request can share an
+  exact completed result while keeping their histories distinct.
+* An incorrect replacement can also lose the only match or lose a second
+  sequence while still matching the first. A survivor list cannot verify the
+  inputs used to exclude other recipients. Repeat those visible probes for
+  changed proposals, share identical original calls and save unfinished work.
+  Full origin tests on pure misses remain opt-in.
+
+The extra work depends on published lengths and how often changed programs
+match. Each uncached full position requires two executions before independent
+qualification. A visible probe reuses the candidate answer. The monitor
+separates affected positions from affected windows, with fresh and reused
+results split by work source. A rule name in a multi-step trace identifies a
+participant. Inspect the replay before deciding which rule needs a fix.
+
+### Reproducing the follow-up
+
+Use the study environment from the [quickstart](quickstart.md) with the
+same private files as the original confirmation. Keep the frozen registration
+unchanged. With the index and sources open as in `study/rewrites.py`, use
+this per panel. Set `path` to a new private log, `name` to `representative`
+or `reserved`, `data` to the export and `split` to the decoded panel file.
+The second assertion binds each incremental comparison to the program
+selected by the real policy.
+
+```python
+from oeis_learn import _native
+from rewrites import cohort, normalize, run_pairs
+from rewrite_receipt import audit, expected_bindings
+
+rules = list(_native.DISCOVERY_REWRITE_RULES)
+previous = list(_native.REWRITE_RULES)
+key = lambda row: (row["structure"], row["assignment"])
+changes = []
+for number, row in cohort(data, split, name):
+    original = row["rewrite"]["original"]
+    old = normalize(original, previous)
+    current = normalize(original, rules)
+    assert key(current) == key(normalize(row, rules))
+    if key(current) != key(old):
+        assert key(current) == key(normalize(old, rules))
+        changes.append((number, dict(row, structure=old["structure"], assignment=old["assignment"])))
+expected, _ = expected_bindings(changes, [rules])
+with path.open("x") as output:
+    counts = run_pairs(index, reader, files, changes, dict(trials=[rules]), output)
+with path.open() as log:
+    print(counts, audit(log, counts, expected))
 ```

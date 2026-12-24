@@ -466,8 +466,8 @@ separate prior exposure from retrieval quality. A live refit of a donor
 for 3n + 4 produced a fresh independently checked binding for 5n + 2.
 An earlier writer, membership root or prompt invalidates dispatch. The
 [rewrite registration and survey](rewrites.md) describe the frozen limits
-and comparison rule. Candidate rewrites remain outside normal selection
-pending review.
+and comparison rule. The [subsequent maintainer decision](rewrites.md#follow-up-decision-before-convergence)
+updates the current selection and adds runtime guards.
 
 ### Read-only replay and possible extensions
 
@@ -662,9 +662,9 @@ reads only count and bytes between reports.
   13 remained inconclusive. The 350,311 published positions included
   84,482 dual exhaustions. A literal interaction recovered 347 values
   across four still-inconclusive windows. Missing inputs and unresolved
-  windows prevent promotion. Retain every original and leave the default
-  rules and disabled pairing unchanged. Repeated refits and rollback
-  provide no demonstrated donor advantage.
+  windows prevented promotion under the original frozen decision. This
+  established no donor advantage. See the [follow-up](rewrites.md#follow-up-decision-before-convergence)
+  for the revised selection and automatic paired checks.
 * [Transfer evidence](related-evidence.md) distinguishes verified gains
   from rank. Across two chronological cuts the existing donor found two
   entries on each. Shape found three and two, with the extra gain confined
@@ -827,3 +827,50 @@ reader and redaction check. Its eight-second target window recorded
 increased from 129 to 178. Both this increase and the earlier decrease
 reconcile exactly. The direction is sensitive to the CPU workload and
 window. Neither count projects to a settled HIP rate.
+
+## Guarded simplification before convergence
+
+The [follow-up comparison](rewrites.md#follow-up-decision-before-convergence)
+isolates the four additions from changes the previous 27 switches already
+produce. In 18,800 exploration records, the new combination shortened
+2,144 selected programs by 60,000 writer bits in total. In the 410-row
+reserve it shortened 74 by 2,442 bits. These are potential reductions
+before runtime fallback and independent qualification. All seven available
+representative windows agreed. In the reserve, 63 agreed and three exhausted
+fuel on both sides. No available window gained or lost an answer or changed
+its value. Missing recipient files and unresolved searches prevented
+certification of any complete binding offline. No result here
+estimates donor gains, steady-state yield or elapsed training speed.
+
+The current path compares changed matches, staged re-simplifications and
+combined review jobs. Pure training misses compare the inputs used to rule
+out recipients. An operator can extend these checks to the full origin.
+Replaying the A015936 loss under its recorded limits restored the original
+without disabling unrelated uses. Deliberately introduced semantic errors
+withdrew dependent claims. A test mixing a recovered value, a lost return
+and a wrong integer reproduced all three from the same archived comparison.
+The saved counters distinguish training, maintenance, cached evidence and
+overlapping rules. See [monitoring and replay](../../README.md#track-and-replay-simplifier-failures).
+
+### Local validation
+
+The optimized Rust workspace passed 127 tests. The ordinary Python and
+study group passed 908 tests on two processes. The additional mixed-outcome
+case passed separately after that group had already collected its inputs.
+The 33-test focused repeat included that case, migration, a training save
+and restart, both review modes, cancellation, cache reuse and replay. The
+serial group passed 23 tests. The offline AMD compiler passed one test
+with the existing Triton FP-fusion warning and the interpreter passed
+five. These cover all 938 CPU-capable cases in the 940-case collection.
+The two device-only tests were excluded. These checks used private test
+directories alongside the deterministic comparison. No timings were ranked.
+
+The installed package from `dc4c6981a1376e6d471f85a1d3aa979963eb6715`
+reported its expected revision and all 31 switches. The wheel SHA-256 was
+`0fa8ba31514604ee9c6bcfa23bec1c2c59fae5adecd1c7bdf2ba4616d1215b61`.
+The standalone guest check and clean-process model comparison passed.
+Rebuilding the portable profile from its ZIP recovered five paired
+comparisons over 216 published positions, four independent recipient
+checks, two eligible entries and no pending work. The existing short
+device profile can report the additional work. No new device trial is
+needed for the rule decision.

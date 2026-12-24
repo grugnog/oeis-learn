@@ -51,7 +51,7 @@ python -m pytest -n 0 -q tests/test_status.py tests/test_autoscale.py \
 ```
 
 Expect a net gain of two entries, four completed recipient checks, zero
-pending work and separate worker and SQLite distributions. This short,
+pending work, paired rewrite counts and separate worker and SQLite distributions. This short,
 instrumented exercise is unsuitable for rate comparisons. The tests also
 check automatic sizing after a fixed-worker save, a changed writer request
 and unchanged proposal streams. Both HIP wrappers accept
@@ -134,8 +134,12 @@ across independent and joint checks. Include the thousand-recipient replay
 with a forced worker loss, exact execution-call counts, all five regressions
 at 11,362, a long valid program, a gapped source and an original score with
 hits after failure. Confirm frozen visible results under altered hidden terms.
-Test both checked and unchecked rewrite evidence. Replay a changed pair
-differing only after the old cap and see the original retained.
+Check a rewritten hit, a visible miss and the same miss with
+`--compare-rewrites`. Replay a changed pair differing only after the old
+cap and see the original retained. Check `rewrite_checks.training` and
+`rewrite_checks.maintenance` in the saved report. Use the
+[comparison export](../../README.md#track-and-replay-simplifier-failures)
+to reproduce semantic changes, fuel losses and recoveries independently.
 
 ### 2. Preview, migrate and restore
 

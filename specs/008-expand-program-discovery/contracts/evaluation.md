@@ -131,8 +131,12 @@ membership and optimizer updates.
 
 ## Simplification and learning
 
-In ordinary operation qualify the selected program. Mark unchecked original
-pairs explicitly. During rule validation compare every changed pair at every
+In ordinary operation qualify the selected program. For changed bindings with
+visible hits and both re-simplification operations, compare the full origin and
+recipient windows before selection. A pure training miss checks visible demands
+only unless full origin testing is requested. Include probes excluding other
+recipients even on a cached survivor set. Mark unchecked original pairs explicitly.
+During rule validation compare every changed pair at every
 published input in the full comparison window with identical execution rules
 and limits, even where ordinary qualification would already stop. Cover every
 applicable binding/recipient, plus supplemental probes recorded separately.
@@ -141,7 +145,12 @@ changed invalid behavior and lost returns. Dual exhaustion or uncompleted
 comparison is inconclusive. Keep the original on rejection or inconclusive
 evidence. Record a recovered return only when observed. A fallback changing
 the selected executable invalidates dependent visible results and re-enters
-universal evaluation under that executable. Recheck any proof relying on a
+universal evaluation under that executable. Store counts and the first witness
+for each kind of difference, recovery or simultaneous exhaustion, even in mixed
+windows. Attribute participation separately for training and maintenance. Only
+reproduced numerical or invalid-operation changes revoke other uses of a rule.
+A fuel loss rejects the affected selection and leaves the wider cost decision
+to the maintainer. Recheck any proof relying on a
 binding after refit.
 
 One transaction records the distinct verdict and links all contributing
