@@ -54,9 +54,9 @@ def provenance():
     return dict(code_revision=code or _native.build_revision(), image_digest=os.environ.get("OEIS_IMAGE_DIGEST"))
 
 
-def discovery_settings():
+def discovery_settings(compare_rewrites):
     return dict(DISCOVERY_SETTINGS, trial_allocations=DISCOVERY_ALLOCATIONS.copy(), new_program_fuel=_native.DEFAULT_FUEL,
-                rewrite_rules=list(_native.REWRITE_RULES), comparison_rate=100)
+                rewrite_rules=list(_native.REWRITE_RULES), comparison_rate=100 if compare_rewrites else 0)
 
 
 class Run:
@@ -64,7 +64,7 @@ class Run:
         self, catalog, state, device, *, fast_workers=None, solver_workers=None, check_workers=None,
         auto_workers=False,
         proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, training_batch_size=TRAINING_DRAW_SIZE,
-        archive_transfer=False, cross_target_mode="disabled", seed=None,
+        archive_transfer=False, cross_target_mode="disabled", compare_rewrites=False, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS,
         clock=time.monotonic, started=None, stopped=lambda: False,
         writer_backend="reference", writer_variant=None,
@@ -94,6 +94,7 @@ class Run:
         if cross_target_mode not in CROSS_TARGET_MODES:
             raise ValueError("invalid cross-target mode")
         self.cross_target_mode = cross_target_mode
+        self.compare_rewrites = compare_rewrites
         self.archive_transfer = archive_transfer
         if writer_backend not in ("reference", "device"):
             raise ValueError("invalid writer backend")
@@ -263,7 +264,7 @@ class Run:
         settings = dict(archive_transfer=self.archive_transfer, cross_target_matching=self.cross_target_matching,
                         fast_workers=self.fast_workers, solver_workers=self.solver_workers, check_workers=self.check_workers,
                         proposal_batch_size=self.proposal_batch_size, training_batch_size=self.training_batch_size,
-                        solver_fit_seconds=self.solver_fit_seconds, **discovery_settings())
+                        solver_fit_seconds=self.solver_fit_seconds, **discovery_settings(self.compare_rewrites))
         if self.cross_target_mode == "visible-only":
             # Only this mode needs more than the saved on/off field to distinguish it.
             settings["cross_target_mode"] = self.cross_target_mode
@@ -471,6 +472,7 @@ class Run:
                             or job.get("origin", {}).get("operation") != "stateful_mutation"))
                         or type(job.get("fast_only", False)) is not bool
                         or type(job.get("reserved", False)) is not bool
+                        or type(job.get("compare_rewrites", False)) is not bool
                         or (job.get("reserved") and stage != "cross_admit")
                         or ("proposal_source" in job and job["proposal_source"] not in PROPOSAL_SOURCES)
                         or prompt != json.loads(recovery.prompt(prompt["entry"]))
@@ -811,6 +813,7 @@ class Run:
                         self.last_worker_failure["detail"] = error
                 selected = job.get("audit_selected", {})
                 completed = selected.get("completed_audit")
+                retrying = False
                 if stage in ("admit", "cross_admit") and "executable" in job and completed is None:
                     self.archive.record_audit(interrupted_audit(job, stage, cause))
                     if selected.get("comparing") and "rewrite_fallback" not in job:
@@ -819,6 +822,7 @@ class Run:
                         for field in ("audit_selected", "confirmed_indices", "audit_source", "projection_receipt"):
                             retry.pop(field, None)
                         self.workers.submit(stage, retry)
+                        retrying = True
                 if stage in ("fast", "solver", "visible", "admit", "cross_admit"):
                     test_stage = ("extension" if completed is not None else "comparison" if selected.get("comparing") else
                                   "qualification" if stage in ("admit", "cross_admit") else
@@ -828,6 +832,8 @@ class Run:
                 self.worker_failures += 1
                 self.execution_failures["worker_failure"] += 1
                 if completed is None:
+                    if self.timing.enabled and not retrying and stage in ("visible", "admit", "cross_admit"):
+                        self.timing.solver.pending.pop(job["cursor"], None)
                     continue
                 self.workers.publish_audit(stage, job, completed)
             if stage == "stateful":
@@ -879,12 +885,15 @@ class Run:
                     row = self.tags.rows[job["origin"]["operation"]]
                     row["scored_20"] += 1
                     row["hits_20"] += int(score["exact"] == 20)
-                if all(score["match_mask"]):
-                    self.workers.submit("admit", dict(job, executable=exe))
+                full = all(score["match_mask"])
+                if full:
+                    self.workers.submit("admit", dict(job, executable=exe, compare_rewrites=self.compare_rewrites))
                 elif sum(failures.values()) < len(score["match_mask"]):
                     self.schedule_mutation(job)
                 if probe:
                     self.accept_hits(job, exe, probe[0], visible_counts)
+                if self.timing.enabled:
+                    self.timing.solver.visible(job["cursor"], full)
             elif stage == "cross_admit":
                 lane = "reserved" if job.get("reserved") else "general"
                 self.recipient_audits[lane]["completed"] += 1
@@ -958,6 +967,7 @@ class Run:
                     tags = dict(parent_tags, source_cursor=job["cursor"], source_entry=job["prompt"]["entry"],
                                 earlier=self.tags.milestones.get(entry, {}))
                     recipient = dict(cursor=self.ordinal, fit=fit, structure=fit["structure"], executable=executable,
+                                     compare_rewrites=self.compare_rewrites,
                                      origin=tags, prompt=prompt, subset=list(range(length)))
                     if "proposal_source" in job:
                         recipient["proposal_source"] = job["proposal_source"]
@@ -965,6 +975,8 @@ class Run:
                         recipient["reserved"] = True
                     self.recipient_audits["reserved" if reserved else "general"]["submitted"] += 1
                     self.workers.submit("cross_admit", recipient)
+                    if self.timing.enabled:
+                        self.timing.solver.recipient(job["cursor"], recipient["cursor"])
                     scheduled += 1
                     general += int(not reserved)
                     disposition = "checks_submitted"
@@ -987,6 +999,7 @@ class Run:
         self.tags.partial(entry, tags["operation"], score, cursor, milestone)
 
     def verified(self, discovery, *, source=None):
+        """Publish the audit and, when profiling, identify the first solution for this entry."""
         first = not self.archive.entry_ids
         previous_full = self.archive.full
         entry = discovery["entry"]
@@ -1001,7 +1014,8 @@ class Run:
         accepted = self.archive.accept(dict(discovery, origin=tags))
         if self.timing.enabled:
             current = self.archive.examples[entry][structure] if qualification["eligible"] else None
-            self.timing.qualifications.publication(tags, old, current, first_for_entry, entry in self.events.best)
+            new_entry = entry not in self.events.best
+            self.timing.qualifications.publication(tags, old, current, first_for_entry, not new_entry)
             self.timing.counters["accepted" if accepted else "not_accepted"] += 1
             self.timing.counters["eligible" if qualification["eligible"] else "ineligible"] += 1
         if not qualification["eligible"]:
@@ -1019,6 +1033,8 @@ class Run:
             if first:
                 self.first_verified_version = self.writer.version
             self.learn_due = True
+        if self.timing.enabled:
+            return new_entry
 
     def update_learner(self, *draw_sizes):
         if self.workers.next_stage("fast") is not None:
@@ -1309,6 +1325,7 @@ class Run:
         diagnostics = {}
         if self.timing.enabled:
             diagnostics["profile_draws"] = self.timing.qualifications.report()
+            diagnostics["profile_solver"] = self.timing.solver.report()
             diagnostics["coordinator_timing"] = self.timing.snapshot()
             diagnostics["profile_flow"] = dict(self.workers.flow)
             diagnostics["profile_position"] = dict(catalog_pass=self.passes, usable=self.pass_usable,
@@ -1384,6 +1401,7 @@ def dispatch_command(args, started=None):
                     proposal_batch_size=args.proposal_batch_size, training_batch_size=args.training_batch_size,
                     solver_fit_seconds=args.solver_fit_seconds,
                     archive_transfer=args.archive_transfer, cross_target_mode=args.cross_target_mode,
+                    compare_rewrites=args.compare_rewrites,
                     writer_backend=args.writer_backend, writer_variant=args.writer_variant,
                     started=started, stopped=lambda: stop,
                 )) as run,

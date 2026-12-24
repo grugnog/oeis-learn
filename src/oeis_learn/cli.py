@@ -43,6 +43,8 @@ def main(argv=None):
             matching.add_argument("--cross-target-mode", choices=CROSS_TARGET_MODES,
                                   help="check other entries, retain only visible hits as parents, or disable matching")
             command.add_argument("--archive-transfer", action="store_true", help="use verified donor programs in a share of edit slots")
+            command.add_argument("--compare-rewrites", action="store_true",
+                                 help="test simplification by comparing changed programs against their originals before qualification")
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
             command.add_argument("--writer-backend", choices=("reference", "device"), default="reference",
                                  help="select the reference writer or request the HIP writer")

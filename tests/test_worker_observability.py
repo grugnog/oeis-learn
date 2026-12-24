@@ -57,12 +57,34 @@ def test_live_and_saved_reports_preserve_worker_accounting(mode, stopped_publica
         b = report()
         assert sorted(b["worker_pools"].values()) == ["check", "check", "fast", "solver", "solver"]
         assert ("profile_flow" in b) == bool(mode)
+        assert ("profile_solver" in b) == bool(mode)
         assert ("worker_handoffs" in b) == (mode == "1")
         if mode:
             assert not any(v["residual"] for v in work_balance(a, b)["stages"].values())
         run.save()
         saved = report(run.progress())
         assert not {"queued_by_stage", "worker_pools", "worker_occupancy"} & saved.keys()
+
+
+def test_solver_profile_links_direct_and_recipient_checks(catalog, tmp_path, monkeypatch):
+    import json
+    from collections import Counter
+    from oeis_learn.run import Run
+
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "summary")
+    root = catalog({entry: [(n, 9) for n in range(40)] for entry in ("A000001", "A000002")})
+    with closing(Run(root, tmp_path / "state", "cpu", cross_target_mode="full")) as run:
+        prompt = json.loads(run.reader.prompt("A000001"))
+        run.submit(prompt, "(program (return (mul (param.get p0) (param.get p0))))", source="model")
+        run.drain(learn=False)
+        solver = run.timing.solver
+        assert not solver.pending
+        counts = sum((values for _, _, values in solver.report()["rows"]), Counter())
+        assert counts["fitted"] == counts["full_visible"] == 1
+        assert counts["service_ns"] == run.workers.flow["solver.service_ns"] > 0
+        for stage in ("admit", "cross_admit"):
+            assert counts[stage+".published"] == counts[stage+".eligible"] == counts[stage+".first"] == 1
+        assert "profile_solver" not in run.progress()
 
 
 def test_handoff_observes_each_slot_in_a_native_dispatch(monkeypatch):

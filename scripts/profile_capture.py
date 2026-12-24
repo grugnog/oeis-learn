@@ -459,8 +459,9 @@ class Perf:
             path = self.folder / "perf.txt"
             with path.open("w") as out:
                 root = ["--symfs", self.symbol_root] if self.symbol_root else []
-                subprocess.run(["perf", "script", "--no-call-graph", "--show-lost-events", *root,
-                                "-i", str(self.data), "-F", "pid,period,sym"],
+                # perf script emits symbol and DSO fields only alongside the IP.
+                subprocess.run(["perf", "script", "-G", "--show-lost-events", *root,
+                                "-i", str(self.data), "-F", "pid,period,ip,sym,dso"],
                                stdout=out, stderr=self.log, check=True, timeout=90)
             with path.open(errors="replace") as rows:
                 self.samples = profile_report.native_sites(rows, self.roles)

@@ -64,6 +64,7 @@ def panel(tmp_path, *, full=True):
         binding = [str(case.scale)] if case.scale != 1 else []
         jobs[name] = {
             "cursor": cursor,
+            "compare_rewrites": True,
             "prompt": json.loads(reader.prompt(entry)),
             "fit": {"structure": case.structure, "assignment": binding},
             "executable": json.loads(_native.frozen_package(case.structure, binding)),

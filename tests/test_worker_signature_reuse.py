@@ -26,6 +26,7 @@ def test_shared_qualification_separate_comparisons_and_source_repair(catalog, tm
             [],
             json.loads(_native.frozen_package(structure, [])),
             guest,
+            compare=True,
             cache=cache,
         )
 
@@ -70,7 +71,7 @@ def test_changing_each_stage_context_causes_a_miss(catalog, tmp_path, monkeypatc
         exe = json.loads(_native.frozen_package(source, [value]))
         if fuel:
             exe["rules"]["fuel"] = fuel
-        return review(reader, p, source, [value], exe, g, cache=cache)
+        return review(reader, p, source, [value], exe, g, cache=cache, compare=True)
 
     with closing(Store(tmp_path / "cache.sqlite")) as cache:
         run(cache)
@@ -201,7 +202,7 @@ def test_corrupt_stage_rechecks_only_that_stage(catalog, tmp_path):
     exe = json.loads(_native.frozen_package(s, []))
     path = tmp_path / "stages.sqlite"
     def audit(store):
-        return review(reader, prompt, s, [], exe, _native.guest_bytes(), cache=store)
+        return review(reader, prompt, s, [], exe, _native.guest_bytes(), compare=True, cache=store)
     with closing(Store(path, fingerprint=lambda _: b"x")) as store:
         expected = audit(store)["qualification"]
         assert expected["possible_extension"]["index"] == "25"
@@ -230,7 +231,7 @@ def test_unsettled_pair_cannot_serve_as_an_exact_cached_hit(catalog, tmp_path):
             return super().get(stage, key)
 
     with closing(Stale(tmp_path / "cache")) as cache:
-        result = review(reader, prompt, s, [], exe, _native.guest_bytes(), cache=cache)
+        result = review(reader, prompt, s, [], exe, _native.guest_bytes(), compare=True, cache=cache)
     assert result["rewrite"]["coverage"]["mode"] == "fresh"
     assert result["rewrite"]["disposition"] == "agreement"
     assert result["qualification"]["eligible"]

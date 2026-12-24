@@ -89,7 +89,7 @@ def audit_job(reader, job, report=None, selected=None, cache=None, detail=None):
         return None, {"invalid_source": 1}
     evidence = review(reader, prompt, structure, assignment, executable, _native.guest_bytes(),
                       report=report, selected=selected, cache=cache, interrupted=job.get("rewrite_fallback"),
-                      validated_ground=ground, detail=detail)
+                      validated_ground=ground, compare=job.get("compare_rewrites", False), detail=detail)
     if detail:
         detail.finish("evidence")
     if evidence["qualification"]["eligible"] and "(loop " in evidence["structure"]:
@@ -516,9 +516,11 @@ class Workers:
         if stage == "cross_admit" and "origin" in evidence:
             evidence["origin"]["audit_lane"] = "reserved" if job.get("reserved") else "general"
         if "proposal_source" in job:
-            self.on_verified(evidence, source=job["proposal_source"])
+            first = self.on_verified(evidence, source=job["proposal_source"])
         else:
-            self.on_verified(evidence)
+            first = self.on_verified(evidence)
+        if self.timing is not None and self.timing.enabled:
+            self.timing.solver.published(job.get("cursor"), stage, evidence["qualification"]["eligible"], first)
 
     def receive(self, slot, event, data, error):
         if event == "tested_metrics":
@@ -582,6 +584,8 @@ class Workers:
                 suffix = ".failed_service_ns" if failure else ".service_ns"
                 self.flow[slot.stage + suffix] += duration
                 if not failure:
+                    if slot.stage == "solver" and self.timing.enabled and self.handler is native_stage:
+                        self.timing.solver.complete(job["cursor"], duration, answer["outcome"])
                     source = job.get("proposal_source", "unknown")
                     group = f"origin.{slot.stage}.{source}"
                     self.flow[group+".completed"] += 1
@@ -595,6 +599,8 @@ class Workers:
                     self.on_failures(failures)
                 if evidence is not None and self.on_verified is not None:
                     self.publish_audit(slot.stage, job, evidence)
+                elif self.timing is not None and self.timing.enabled:
+                    self.timing.solver.pending.pop(job["cursor"], None)
             elif answer is not None and self.on_verified is not None:
                 self.on_verified(answer)
             answer = None
@@ -681,6 +687,8 @@ class Workers:
                         sample.update(age_ns=end-arrival, queue_ns=slot.assigned_at-arrival)
                     self.timing.timeouts.append(sample)
                     self.flow["solver.timeout_ns"] += elapsed
+                    if sample["cause"] == "solver_wall_timeout":
+                        self.flow["solver.wall_timeouts"] += 1
             if slot.running and slot.stage in ("admit", "cross_admit"):
                 job = dict(job, audit_selected=slot.audit_selected or {}, confirmed_indices=slot.matched_indices,
                            audit_source=slot.audit_source, projection_receipt=slot.projection_receipt)

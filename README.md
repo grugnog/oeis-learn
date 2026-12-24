@@ -49,9 +49,9 @@ For each index, the module stores the index, constants and intermediate results 
 
 If the solver sets `b = 0` in `a * n + b`, the [simplifier](crates/oeis-core/src/simplify/mod.rs) can drop the addition. The writer can then learn `a * n`. With `b = 5`, the addition stays.
 
-The system [compares both versions](src/oeis_learn/rewrite.py) on the same inputs under the same limits. A rewrite must preserve every answer and agree on invalid operations. It can also recover an answer where the original ran out of resources. If the comparison fails or is inconclusive, the system keeps the original.
+By default the learner [simplifies the program](src/oeis_learn/rewrite.py) and independently checks the selected executable against the sequence. This applies to both direct and cross-target matches. The archive records a changed program as `unchecked` when it skipped the equivalence comparison. The program still has to pass qualification to earn training credit.
 
-New programs use 16 million fuel per input and a 64 MiB memory limit. The default policy enables all 27 simplification rules and compares every changed proposal. Replay and pending admissions retain the limits recorded for their executables.
+New programs use 16 million fuel per input and a 64 MiB memory limit. The default policy enables all 27 simplification rules. Replay and pending admissions retain the limits recorded for their executables.
 
 See [Track and replay simplifier failures](#track-and-replay-simplifier-failures) to inspect a comparison.
 
@@ -132,6 +132,12 @@ Training saves roughly hourly. Repeating the start command resumes the same run.
 keeps two fast workers, adds solvers and checkers under pressure, then holds
 the split until restart. Any explicit worker count selects fixed sizing.
 
+The solver gets **5 seconds per started fit**. Queue time, transport timeouts
+and Z3's internal work limit are separate. Use `--solver-fit-seconds` with
+`oeis-learn run` or set `OEIS_SOLVER_FIT_SECONDS` for the HIP launcher and
+profiler. Resuming with a different deadline starts a new settings period.
+This can change future fits and retries. Existing solutions stay in the archive.
+
 ### Matching other sequences
 
 The HIP launcher uses full matching by default. The direct CLI enables
@@ -166,6 +172,21 @@ The profiler uses the launcher's `OEIS_CROSS_TARGET_MODE` setting
 (`full` by default, `visible-only` or `disabled`). It records the choice
 and repeats it with the settled worker counts in the trace passes.
 Changing the mode requires a fresh output directory.
+
+The solver table in `review.md` shows how much worker time fell above
+each shorter deadline and which replies produced fits, full visible
+matches, eligible programs and first solutions. The last two counts
+separate direct and cross-target checks. `summary.json` includes the
+duration buckets and outcomes. To measure the tail beyond five seconds,
+run once with the previous deadline in a fresh directory.
+
+```bash
+OEIS_SOLVER_FIT_SECONDS=30 python3 scripts/profile-hip.py --output "$HOME/oeis-profile-solver-budgets"
+```
+
+These estimates hold requests fixed and count checks published by the
+end of the window. They cannot predict changes in retries or scheduling,
+or what would have happened after a timeout.
 
 Read the ordinary pass for sustained throughput, qualification rates per
 second and per page, and checkpoint costs. Later training draws count
@@ -305,6 +326,14 @@ Both listings accept repeated `--include-keyword` and `--exclude-keyword`. All i
 
 ## Track and replay simplifier failures
 
+When testing simplifier changes, pass `--compare-rewrites` to
+`oeis-learn run` or set `OEIS_COMPARE_REWRITES=1` for `scripts/run-hip.sh`
+or `scripts/profile-hip.py`. This compares each changed executable with the
+original under the same limits. Answers and invalid operations must agree,
+but the rewrite may recover an answer where the original exhausted resources.
+Ordinary runs skip this extra comparison, so a simplification that loses
+a valid result will not automatically fall back to the original.
+
 CPU and HIP training record rewrite outcomes automatically. On the Podman
 workstation, use `scripts/run-hip.sh --monitor` to see the saved and in-progress
 generations. For CPU runs the same monitor accepts the progress log on standard input.
@@ -396,7 +425,7 @@ instead. A dash indicates unavailable data or a missing baseline.
 **Worker failures to date** includes earlier generations. The lines below
 show cumulative counts by cause, new occurrences in this window and their
 hourly rate. **Deadline** means a job hit a wall-clock limit, such as a solver
-fit reaching 30 seconds. **Error** covers handler exceptions, worker loss
+fit reaching its default of 5 seconds. **Error** covers handler exceptions, worker loss
 and transport timeouts. Rewrite fuel alerts have separate counters.
 
 For throughput use `oeis-learn benchmark --state "$OEIS_RUN" --start 1 --end 2`

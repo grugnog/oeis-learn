@@ -1,4 +1,4 @@
-"""No trust or cost signal may silently relax the existing full-rate path."""
+"""Optional equivalence checks cover every change when enabled."""
 import hashlib
 import json
 
@@ -8,8 +8,44 @@ from oeis_learn import _native
 from oeis_learn.rewrite import review
 
 
+@pytest.mark.parametrize("compare", [False, True])
+def test_direct_and_recipient_qualification_follow_comparison_setting(catalog, tmp_path, compare):
+    from oeis_learn.run import Run
+
+    root = catalog({entry: [(i, i) for i in range(40)] for entry in ("A000001", "A000002")})
+    options = {"compare_rewrites": True} if compare else {}
+    with Run(root, tmp_path / "state", "cpu", cross_target_mode="full", **options) as run:
+        run.submit(json.loads(run.reader.prompt("A000001")), "(program (return (add $index (int 0))))")
+        run.drain(learn=False)
+        metrics = run.progress()["pending_rewrite_metrics"]
+        assert metrics["comparisons"] == (2 if compare else 0)
+        assert metrics["unchecked"] == (0 if compare else 2)
+        assert set(run.archive.entry_ids) == {"A000001", "A000002"}
+
+
+def test_skipping_comparison_still_qualifies_the_simplified_program(catalog, monkeypatch):
+    from unittest.mock import Mock
+
+    reader = Mock(wraps=_native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(40)]}))))
+    prompt = json.loads(reader.prompt("A000001"))
+    source = "(program (return (add $index (int 0))))"
+    package = json.loads(_native.frozen_package(source, []))
+    proposal = json.loads(_native.normalize(source, ["add-zero"], []))
+    proposal["structure"] = "(program (return (int 0)))"
+    monkeypatch.setattr(_native, "normalize", lambda *args: json.dumps(proposal))
+    monkeypatch.setattr(_native, "compare_frozen", lambda *args: pytest.fail("unexpected comparison"))
+    result = review(reader, prompt, source, [], package, _native.guest_bytes())
+    reader.comparison_inputs.assert_not_called()
+    assert result["structure"] == proposal["structure"]
+    assert result["rewrite"]["disposition"] == "unchecked"
+    assert result["rewrite"]["coverage"]["rate"] == 0
+    assert "comparison" not in result["rewrite"]
+    assert not result["qualification"]["eligible"]
+    assert result["qualification"]["stop_reason"] == "mismatch"
+
+
 @pytest.mark.parametrize("rules", [None, ["add-zero"], ["add-zero", "compact"]])
-def test_changed_binding_requires_full_check_even_with_no_gain(catalog, rules):
+def test_comparison_mode_checks_changed_binding_even_with_no_gain(catalog, rules):
     reader = _native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(30)]})))
     prompt = json.loads(reader.prompt("A000001"))
     source = "(program (return (add $index (param.get p0))))"
@@ -22,7 +58,7 @@ def test_changed_binding_requires_full_check_even_with_no_gain(catalog, rules):
     for x in ["0", "1", "0"]:
         pkg = json.loads(_native.frozen_package(source, [x]))
         result = review(reader, prompt, source, [x], pkg, _native.guest_bytes(),
-                        rules=rules, compare_pair=compare)
+                        rules=rules, compare=True, compare_pair=compare)
         if x == "0":
             assert result["rewrite"]["comparison"]["executed"] == 30
             assert result["qualification"]["eligible"]
@@ -55,7 +91,7 @@ def test_known_compaction_loss_keeps_original_on_a_gapped_window(catalog, monkey
     # Reintroduce the archived unsafe proposal to exercise the independent backstop.
     old = dict(guarded, structure=witness["proposal"], trace=witness["trace"])
     monkeypatch.setattr(_native, "normalize", lambda *args: json.dumps(old))
-    result = review(reader, prompt, source, [], pkg, _native.guest_bytes(), rules=["compact"])
+    result = review(reader, prompt, source, [], pkg, _native.guest_bytes(), rules=["compact"], compare=True)
     assert result["structure"] == source
     assert result["rewrite"]["disposition"] == "rejected"
     assert result["rewrite"]["comparison"]["executed"] == len(indices)
@@ -107,7 +143,7 @@ def test_full_rate_keeps_dual_exhaustion_across_restart_but_retries_interruption
     for mode, retry in [("fresh", True), ("fresh", False), ("reused", False)]:
         with closing(TestedStore(tmp_path / "cache")) as cache:
             d = review(reader, prompt, source, [], package, _native.guest_bytes(),
-                       cache=cache, compare_pair=pair)
+                       cache=cache, compare=True, compare_pair=pair)
         attempt = d["rewrite"]
         assert d["structure"] == source and attempt["disposition"] == "inconclusive"
         assert attempt["coverage"]["mode"] == mode and attempt["retry"] is retry
@@ -134,7 +170,7 @@ def test_supplemental_loss_never_affects_published_credit(catalog, monkeypatch, 
                 assignment=["27"])
     monkeypatch.setattr(_native, "normalize", lambda *args: json.dumps(norm))
     package = json.loads(_native.frozen_package(source, []))
-    result = review(reader, prompt, source, [], package, _native.guest_bytes())
+    result = review(reader, prompt, source, [], package, _native.guest_bytes(), compare=True)
     attempt = result["rewrite"]
     assert attempt["disposition"] == "rejected" and not attempt["retry"]
     assert attempt["comparison"]["first_difference"][0]["index"] == "27"
@@ -161,7 +197,7 @@ def test_full_rate_selection_is_stable_across_order_and_restart(catalog, tmp_pat
             for value, rules in batch:
                 package = json.loads(_native.frozen_package(source, [value]))
                 result = review(reader, prompt, source, [value], package, _native.guest_bytes(),
-                                rules=rules, cache=cache)
+                                rules=rules, cache=cache, compare=True)
                 attempt = result["rewrite"]
                 if value == "0":
                     assert attempt["coverage"]["mode"] == ("reused" if decisions else "fresh")
@@ -208,7 +244,7 @@ def test_literal_loading_in_lazy_statement_and_eager_select(catalog, body, index
     prompt = json.loads(reader.prompt("A000001"))
     package = json.loads(_native.frozen_package(source, []))
     package["rules"]["fuel"] = 10_000_000
-    result = review(reader, prompt, source, [], package, _native.guest_bytes(), rules=["control-literal"])
+    result = review(reader, prompt, source, [], package, _native.guest_bytes(), rules=["control-literal"], compare=True)
     assert result["rewrite"]["disposition"] == disposition
     comparison = result["rewrite"]["comparison"]
     assert comparison["executed"] == 21
@@ -268,7 +304,7 @@ def test_live_policy_keeps_pending_limits_and_distinguishes_cache_keys(catalog, 
     source = "(program (return (add $index (int 0))))"
     package = json.loads(_native.frozen_package(source, []))
     assert package["rules"]["fuel"] == _native.DEFAULT_FUEL == 16_000_000
-    job = dict(prompt=json.loads(reader.prompt("A000001")), fit=dict(structure=source, assignment=[]))
+    job = dict(prompt=json.loads(reader.prompt("A000001")), fit=dict(structure=source, assignment=[]), compare_rewrites=True)
     with closing(TestedStore(tmp_path / "cache")) as cache:
         for fuel, mode in [(10_000_000, "fresh"), (16_000_000, "fresh"), (16_000_000, "reused")]:
             package["rules"]["fuel"] = fuel

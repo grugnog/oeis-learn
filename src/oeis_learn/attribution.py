@@ -3,7 +3,8 @@
 import hashlib
 import json
 import re
-from collections import Counter
+from bisect import bisect_left
+from collections import Counter, defaultdict
 from time import monotonic_ns
 
 from . import DISCOVERY_ALLOCATIONS, OPTIONAL_AUDIT_CAPACITY
@@ -130,6 +131,58 @@ class Attribution:
         return dict(start_generation=self.start, by_strategy={k: v.copy() for k, v in self.rows.items()},
                     first_full_by_route=self.routes.copy(), example_full_ids=self.examples.copy(),
                     example_earlier_full_ids=self.earlier_examples.copy())
+
+
+class SolverProfile:
+    """Follow a solver reply only as far as its direct and recipient audits.
+
+    The report containing the reply owns the observations. No timing data
+    travels with the job, archived program or checkpoint.
+    """
+
+    limits_ms = (1, 10, 50, 100, 250, 500, 1000, 2000, 3000, 5000, 10000, 30000)
+    limits_ns = tuple(ms * 1_000_000 for ms in limits_ms)
+
+    def __init__(self):
+        self.interval = 0
+        self.pending = {}
+        self.counts = defaultdict(Counter)
+
+    def complete(self, cursor, elapsed, outcome):
+        key = self.interval, bisect_left(self.limits_ns, elapsed)
+        counts = self.counts[key]
+        counts[outcome] += 1
+        counts["service_ns"] += elapsed
+        if outcome == "fitted":
+            counts["fitted_ns"] += elapsed
+            self.pending[cursor] = key
+
+    def recipient(self, producer, recipient):
+        if producer in self.pending:
+            self.pending[recipient] = self.pending[producer]
+
+    def visible(self, cursor, full):
+        if full and cursor in self.pending:
+            self.counts[self.pending[cursor]]["full_visible"] += 1
+        else:
+            self.pending.pop(cursor, None)
+
+    def published(self, cursor, stage, eligible, first):
+        key = self.pending.pop(cursor, None)
+        if key is not None:
+            counts = self.counts[key]
+            counts[stage + ".published"] += 1
+            if eligible:
+                counts[stage + ".eligible"] += 1
+                if first:
+                    counts[stage + ".first"] += 1
+
+    def report(self):
+        rows = [[interval, bucket, counts] for (interval, bucket), counts in self.counts.items()]
+        self.counts.clear()
+        report = dict(report=self.interval, limits_ms=self.limits_ms, rows=rows)
+        self.interval += 1
+        return report
 
 
 class QualificationProfile:

@@ -113,7 +113,7 @@ def test_native_work_is_attributed_once(profile_cli):
                "oeis_core::qualification": "qualification",
                "unknown+0x12": "unresolved"}
     report = profile_cli.report.native_sites(
-        [f" 11/13 100 {symbol}" for symbol in symbols], {"11": "coordinator"})
+        [f" 11/13 100 7f000abc {symbol} (/lib/module.so)" for symbol in symbols], {"11": "coordinator"})
     from collections import Counter
     assert report["by_role_ns"]["coordinator"] == {
         k: v * 100 for k, v in Counter(symbols.values()).items()}

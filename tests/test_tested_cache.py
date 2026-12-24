@@ -124,7 +124,7 @@ def test_structural_cache_orders_fits_interruption_and_policy(catalog, tmp_path,
 
     def request(cache, value, rules, **kw):
         pkg = json.loads(_native.frozen_package(src, [value]))
-        return rewrite.review(reader, prompt, src, [value], pkg, guest, rules=rules, cache=cache, **kw)
+        return rewrite.review(reader, prompt, src, [value], pkg, guest, rules=rules, cache=cache, compare=True, **kw)
 
     def fail(*args):
         raise TimeoutError("worker interrupted")

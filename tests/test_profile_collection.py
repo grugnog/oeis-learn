@@ -174,13 +174,19 @@ def test_native_failure_and_requested_interrupt(tmp_path, profile_cli, monkeypat
     job.start, job.proc, job.roles = 42, Proc(), {"12":"solver"}
     job.data.write_bytes(b"data")
     def run(cmd, stdout, **kw):
-        stdout.write(" 12/13 800 oeis_core::fit::work\n")
+        assert cmd[:4] == ["perf", "script", "-G", "--show-lost-events"]
+        assert cmd[-2:] == ["-F", "pid,period,ip,sym,dso"]
+        stdout.write(" 12/13 800 7b940223f982 oeis_core::fit::work (/private dir/_native.abi3.so)\n"
+                     " 12 200 7faabb mpn_manager::mul(int, int) const (/private/libz3.so.5.4)\n"
+                     " 12 100 7faabc [unknown] (/tmp/perf-12.map)\n")
     monkeypatch.setattr(capture.subprocess, "run", run)
     job.stop()
     result = dict(limitations=[])
     job.reduce(result)
     assert result["perf"]["record_exit"] == -signal.SIGINT
-    assert result["native"]["by_role_ns"]["solver"]["fitting"] == 800
+    assert result["native"]["by_role_ns"]["solver"] == {"fitting": 800, "z3_integer": 200, "anonymous": 100}
+    assert result["native"]["sampled_ns"] == 1100
+    assert "private" not in str(result)
     result["perf"]["secret"] = "secret"
     data = dict(modes=["native"], revision="a"*40, device="hip", source_verified=True,
                 passes={"native": dict(status="completed",number=1)}, results={"native":result})
@@ -204,6 +210,26 @@ def test_matching_mode_follows_launcher_and_binds_resume(profile_cli, monkeypatc
     assert len(keys) == len(CROSS_TARGET_MODES)
     monkeypatch.setenv("OEIS_CROSS_TARGET_MODE", "unrecognized")
     with pytest.raises(ValueError, match="OEIS_CROSS_TARGET_MODE"):
+        profile_cli.learner_options("/state", "/catalog", "cpu")
+
+
+def test_solver_deadline_and_rewrite_checks_follow_launch_settings(profile_cli, monkeypatch):
+    import profile_capture
+
+    for split in (None, [2, 12, 14]):
+        keys = set()
+        for seconds, compare in (("", "0"), ("30", "0"), ("30", "1")):
+            monkeypatch.setenv("OEIS_SOLVER_FIT_SECONDS", seconds)
+            monkeypatch.setenv("OEIS_COMPARE_REWRITES", compare)
+            options = profile_cli.learner_options("/state", "/catalog", "hip", split)
+            assert ("--compare-rewrites" in options) == (compare == "1")
+            assert ("--solver-fit-seconds" in options) == bool(seconds)
+            if seconds:
+                assert options[options.index("--solver-fit-seconds") + 1] == seconds
+            keys.add(profile_capture.manifest(dict(options=options))["id"])
+        assert len(keys) == 3
+    monkeypatch.setenv("OEIS_COMPARE_REWRITES", "unrecognized")
+    with pytest.raises(ValueError, match="OEIS_COMPARE_REWRITES"):
         profile_cli.learner_options("/state", "/catalog", "cpu")
 
 

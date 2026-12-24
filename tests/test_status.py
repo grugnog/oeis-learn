@@ -174,15 +174,16 @@ def test_policy_settings_start_at_the_first_affected_save(catalog, tmp_path, mon
     state = tmp_path / "state"
     with Run(root, state, "cpu", seed=31) as first:
         rng = first.rng.getstate()
-    with Run(root, state, "cpu", solver_fit_seconds=7.5) as resumed:
+    with Run(root, state, "cpu", solver_fit_seconds=7.5, compare_rewrites=True) as resumed:
         assert resumed.rng.getstate() == rng
     with Run(root, state, "cpu") as restored:
         assert restored.rng.getstate() == rng
     history = saved_status(state)["settings_history"]
     assert [(p["from_generation"], p["settings"]["discovery_policy"]) for p in history] == [
         (1, "trial"), (2, "trial"), (3, "trial")]
-    assert history[0]["settings"]["solver_fit_seconds"] == history[2]["settings"]["solver_fit_seconds"] != 7.5
+    assert history[0]["settings"]["solver_fit_seconds"] == history[2]["settings"]["solver_fit_seconds"] == 5.0
     assert history[1]["settings"]["solver_fit_seconds"] == 7.5
+    assert [p["settings"]["comparison_rate"] for p in history] == [0, 100, 0]
     assert history[1]["settings"]["trial_allocations"]["reserved_recipient_slots"] == 2
 
 
@@ -288,14 +289,14 @@ def test_documented_container_command_matches_entrypoint_and_cli(tmp_path, rende
     env.pop("OEIS_CHECK_WORKERS", None)
     env.pop("OEIS_PROPOSAL_BATCH_SIZE", None)
     env.pop("OEIS_TRAINING_BATCH_SIZE", None)
-    for name in ("OEIS_SOLVER_FIT_SECONDS", "OEIS_HIP_IMAGE"):
+    for name in ("OEIS_SOLVER_FIT_SECONDS", "OEIS_COMPARE_REWRITES", "OEIS_HIP_IMAGE"):
         env.pop(name, None)
     if render_node is not None:
         env["OEIS_RENDER_NODE"] = render_node
     if solver_workers is not None:
         env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
         env.update(OEIS_FAST_WORKERS="3", OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128", OEIS_TRAINING_BATCH_SIZE="16")
-        env.update(OEIS_SOLVER_FIT_SECONDS="42.5")
+        env.update(OEIS_SOLVER_FIT_SECONDS="42.5", OEIS_COMPARE_REWRITES="1")
     env.update(OEIS_CODE_REVISION="previous", OEIS_IMAGE_DIGEST="previous", OEIS_PHASE_TIMING="1")
     binary = tmp_path / "podman"
     binary.write_text(f"""#!/usr/bin/env bash
@@ -352,7 +353,8 @@ if [ "$1" = build ]; then exit {build_status}; fi
         assert args.training_batch_size == (16 if solver_workers is not None else 32)
         assert args.run_seconds is None
         assert args.log_progress
-        assert args.solver_fit_seconds == (42.5 if solver_workers else 30.0)
+        assert args.solver_fit_seconds == (42.5 if solver_workers else 5.0)
+        assert args.compare_rewrites is (solver_workers is not None)
 
 
 def test_workstation_wrapper_reuses_only_a_matching_pinned_image(tmp_path):

@@ -282,7 +282,8 @@ def test_native_namespace_and_unresolved(profile_cli):
                   role="coordinator")
     assert profile_capture.host_roles({pid:sample}, [pid]) == {pid:"coordinator"}
     assert not profile_capture.host_roles({pid:dict(sample, start="0")}, [pid])
-    sites = profile_cli.report.native_sites([" 12 500 oeis_core::fit::work", " 13 800 [unknown]",
+    sites = profile_cli.report.native_sites([" 12 500 abc1 oeis_core::fit::work (_native.abi3.so)",
+                                              " 13 800 abc2 [unknown] ([unknown])",
                                               "PERF_RECORD_LOST"], {"12":"solver"})
     assert sites["sampled_ns"] == 1300 and sites["lost_records"] == 1
     assert sites["by_role_ns"]["solver"]["fitting"] == 500

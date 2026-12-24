@@ -1,6 +1,13 @@
 """Reduce the portable learner observations without loading the training package."""
 
+from collections import Counter
+from math import isfinite
+
 AUDITS = ("admit", "cross_admit")
+SOLVER_OUTCOMES = ("fitted", "inconsistent", "resource_exhausted", "invalid_operation",
+                   "invalid_source", "unsupported", "indeterminate")
+SOLVER_FIELDS = (*SOLVER_OUTCOMES, "service_ns", "fitted_ns", "full_visible",
+                 *(stage + "." + key for stage in AUDITS for key in ("published", "eligible", "first")))
 OUTCOMES = ("first", "reactivated", "alternative", "replacement", "unchanged")
 PAYLOAD = ("bundle_bytes", "parent_entries", "parent_block_bytes", "loop_records",
            "loop_text_bytes", "training_row_block_bytes")
@@ -34,6 +41,8 @@ def resources(meta, samples):
 
 
 def validate(window):
+    if "solver_buckets" in window:
+        validate_solver(window)
     if "draws" in window:
         counts = window["draws"]
         if (set(counts) != {*AUDITS, "existing"} or
@@ -49,6 +58,63 @@ def validate(window):
             counts = [c.get(stage + "." + key, 0) for key in OUTCOMES]
             if min(counts) < 0 or sum(counts) != c.get(stage + ".eligible", 0):
                 raise ValueError("Inconsistent eligible publication counts")
+
+
+def validate_solver(w):
+    seconds = w["settings"].get("solver_fit_seconds")
+    if type(seconds) not in (int, float) or not isfinite(seconds) or seconds <= 0:
+        raise ValueError("Invalid solver deadline")
+    buckets = w["solver_buckets"]
+    if not buckets or buckets[-1]["upper_ms"] is not None:
+        raise ValueError("Missing solver overflow bucket")
+    previous = 0
+    total = Counter()
+    for index, row in enumerate(buckets):
+        limit = row["upper_ms"]
+        if index < len(buckets) - 1 and (type(limit) is not int or limit <= previous):
+            raise ValueError("Invalid solver duration bounds")
+        counts = Counter({k: v for k, v in row.items() if k != "upper_ms"})
+        if any(k not in SOLVER_FIELDS or type(v) is not int or v < 0 for k, v in counts.items()):
+            raise ValueError("Invalid solver counts")
+        replies = sum(counts[k] for k in SOLVER_OUTCOMES)
+        for n, ns in ((replies - counts["fitted"], counts["service_ns"] - counts["fitted_ns"]),
+                      (counts["fitted"], counts["fitted_ns"])):
+            if ((not n and ns) or (previous and ns < n * (previous * 1_000_000 + 1))
+                    or (limit is not None and ns > n * limit * 1_000_000)):
+                raise ValueError("Inconsistent solver duration")
+        if (counts["fitted_ns"] > counts["service_ns"] or (counts["cross_admit.published"] and not counts["fitted"]) or
+                not counts["admit.published"] <= counts["full_visible"] <= counts["fitted"] or
+                any(not counts[s+".first"] <= counts[s+".eligible"] <= counts[s+".published"] for s in AUDITS)):
+            raise ValueError("Inconsistent solver qualification counts")
+        total.update(counts)
+        previous = limit
+    stage = w["stages"]["solver"]
+    timeouts = w["flow"].get("solver.wall_timeouts", 0)
+    if (sum(total[k] for k in SOLVER_OUTCOMES) != stage["completed"] or
+            total["service_ns"] != stage["service_ns"] or
+            type(timeouts) is not int or not 0 <= timeouts <= stage["timeout"]):
+        raise ValueError("Solver buckets do not reconcile with worker service")
+
+
+def solver_cutoffs(w):
+    """Truncate observed work on fixed requests. A watchdog exit has no known answer."""
+    deadline = w["settings"]["solver_fit_seconds"]
+    timeouts = w["flow"].get("solver.wall_timeouts", 0)
+    later = Counter()
+    cutoffs = []
+    for bucket in reversed(w["solver_buckets"]):
+        ms = bucket["upper_ms"]
+        if ms is not None and ms < deadline * 1000:
+            n = sum(later[k] for k in SOLVER_OUTCOMES)
+            cutoffs.append(dict(
+                limit_ms=ms, later_replies=n, later_fits=later["fitted"],
+                later_full_visible=later["full_visible"], later_inconsistent=later["inconsistent"],
+                later_eligible={s: later[s+".eligible"] for s in AUDITS},
+                later_first={s: later[s+".first"] for s in AUDITS},
+                reply_seconds=(later["service_ns"] - n * ms * 1_000_000) / 1e9,
+                timeout_seconds=timeouts * (deadline - ms / 1000)))
+        later.update({k: v for k, v in bucket.items() if k != "upper_ms"})
+    return cutoffs[::-1]
 
 
 def ratio(n, d):
@@ -91,6 +157,8 @@ def checkpoint(event, recovery):
 
 
 def describe(w, meta, tables):
+    if "solver_buckets" in w:
+        w["solver_cutoffs"] = solver_cutoffs(w)
     if "recipient.capacity_sample_ns" in w["counters"]:
         w["qualification"] = qualification(w)
     if "supervisor" in meta:
@@ -109,6 +177,38 @@ def value(n, digits=3):
 
 def mb(n):
     return value(n / 1e6 if n is not None else None)
+
+
+def solver_lines(w):
+    stage = w["stages"]["solver"]
+    timeouts = w["flow"].get("solver.wall_timeouts", 0)
+    total = Counter()
+    for bucket in w["solver_buckets"]:
+        total.update({k: v for k, v in bucket.items() if k != "upper_ms"})
+    lines = ["", "### Solver deadlines", "",
+             f"Limit {w['settings']['solver_fit_seconds']:g} s per started fit. "
+             f"{stage['completed']} replies, {timeouts} fit timeouts, {stage['timeout'] - timeouts} transport timeouts, "
+             f"{stage['lost']} worker losses and {stage['failed']} handler failures.", "",
+             f"Completed attempts used {total['service_ns']/1e9:.3f} worker seconds. "
+             f"{total['fitted']} returned assignments used {total['fitted_ns']/1e9:.3f} seconds, "
+             f"and {total['full_visible']} matched all visible terms. "
+             f"Direct checks produced {total['admit.eligible']} eligible programs and {total['admit.first']} first solutions. "
+             f"Cross-target checks produced {total['cross_admit.eligible']} and {total['cross_admit.first']} respectively.", "",
+             "Each row counts replies later than the proposed limit, excluding queue time. "
+             "Eligible and first solutions show direct / cross-target publications by the end of the window. "
+             "One fit can supply several recipients.", "",
+             "| Limit | Late replies | Fits | Full visible | Inconsistent | Eligible | First | Reply s above limit | Timeout s above limit |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for row in w["solver_cutoffs"]:
+        eligible, first = row["later_eligible"], row["later_first"]
+        lines.append(f"| {row['limit_ms']} ms | {row['later_replies']} | {row['later_fits']} | "
+                     f"{row['later_full_visible']} | {row['later_inconsistent']} | "
+                     f"{eligible['admit']} / {eligible['cross_admit']} | {first['admit']} / {first['cross_admit']} | "
+                     f"{row['reply_seconds']:.3f} | {row['timeout_seconds']:.3f} |")
+    lines += ["", "Worker seconds assume fixed requests and count fit timeouts at the configured limit. "
+              "Replies include presolve. Shorter limits can change retries, worker replacement and scheduling. "
+              "Outcomes beyond the observed deadline are unknown."]
+    return lines
 
 
 def qualification_lines(w):
@@ -219,6 +319,11 @@ def latency_lines(detail):
 
 def render(w):
     lines = []
+    if "comparison_rate" in w["settings"]:
+        lines += ["", f"Configured comparison rate for changed executables is {w['settings']['comparison_rate']:g}%. "
+                  "The selected program always requires independent qualification."]
+    if "solver_cutoffs" in w:
+        lines.extend(solver_lines(w))
     if "qualification" in w:
         lines.extend(qualification_lines(w))
     flow = w["flow"]

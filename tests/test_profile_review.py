@@ -189,6 +189,66 @@ def test_worker_and_storage_counters_are_portable(profile_cli, tmp_path):
         review.validate(manifest, saved)
 
 
+def test_solver_deadlines_follow_fits_across_reports(profile_cli, tmp_path):
+    from fixtures.profile import NS, live
+    from oeis_learn.attribution import SolverProfile
+    import profile_review as review
+
+    profile = SolverProfile()
+    rows = [live(10 + i, i + 1) for i in range(3)]
+    for row in rows:
+        row["settings_history"] = [dict(settings={"solver_fit_seconds": 30})]
+        row["pending_by_stage"].update(solver=0, admit=0, cross_admit=0)
+    profile.complete(101, NS, "fitted")
+    rows[0]["profile_solver"] = profile.report()
+    # A warm-up fit published after the boundary must not get credit.
+    profile.visible(101, True)
+    profile.published(101, "admit", True, True)
+    profile.complete(102, NS // 10, "fitted")
+    profile.visible(102, False)
+    profile.complete(103, NS // 10 + 1, "inconsistent")
+    profile.complete(104, 2 * NS, "fitted")
+    profile.recipient(104, 105)
+    profile.recipient(104, 106)
+    profile.visible(104, True)
+    rows[1]["profile_solver"] = profile.report()
+    profile.published(104, "admit", True, False)
+    profile.published(105, "cross_admit", True, True)
+    profile.published(106, "cross_admit", False, False)
+    rows[2]["profile_solver"] = profile.report()
+    assert not profile.pending
+    for row in rows[1:]:
+        row["profile_flow"].update({"solver.entered": 5, "solver.exited": 5,
+            "solver.completed": 3, "solver.service_ns": 2 * NS + NS // 5 + 1,
+            "solver.wall_timeouts": 1, "solver.timeout": 2})
+    work = profile_cli.report.training(rows)
+    m, t = synthetic(review, count=0)
+    t["windows"].clear()
+    review.add_pass(None, "system", m["passes"]["system"], {"training": work, "recovered_samples": []}, t)
+    t["opportunities"] = review.findings(t["windows"])
+    review.pack(tmp_path, m, t)
+    m, t = review.read(tmp_path / "review.zip")
+    w = review.summarize(m, t)["windows"]["system"]
+    limits = {r["limit_ms"]: r for r in w["solver_cutoffs"]}
+    assert limits[100] == dict(limit_ms=100, later_replies=2, later_fits=1, later_full_visible=1,
+                              later_inconsistent=1, later_eligible=dict(admit=1, cross_admit=1),
+                              later_first=dict(admit=0, cross_admit=1),
+                              reply_seconds=1.900000001, timeout_seconds=29.9)
+    assert limits[2000]["later_fits"] == 0
+    assert limits[5000]["timeout_seconds"] == 25
+    assert 30000 not in limits
+    report = (tmp_path / "review.md").read_text()
+    assert "Solver deadlines" in report and "2 returned assignments" in report
+    from profile_workload import solver_cutoffs
+    shorter = solver_cutoffs(dict(w, settings={"solver_fit_seconds": 5}))
+    assert shorter[-1]["limit_ms"] == 3000
+    assert shorter[-1]["timeout_seconds"] == 2
+    assert profile_cli.report.solver_buckets([rows[0], rows[2]]) is None
+    t["windows"][0]["solver_buckets"][0]["inconsistent"] = 1
+    with pytest.raises(ValueError, match="Solver buckets|Inconsistent solver duration"):
+        review.validate(m, t)
+
+
 def test_settled_evidence_roundtrip(profile_cli, tmp_path):
     from fixtures.profile import NS, live
     import profile_review as review

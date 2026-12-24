@@ -504,6 +504,11 @@ def learner_options(state, catalog, device, settled=None):
                "--training-batch-size", os.getenv("OEIS_TRAINING_BATCH_SIZE") or "32"]
     if fit := os.getenv("OEIS_SOLVER_FIT_SECONDS"):
         options += ["--solver-fit-seconds", fit]
+    compare = os.getenv("OEIS_COMPARE_REWRITES") or "0"
+    if compare == "1":
+        options.append("--compare-rewrites")
+    elif compare != "0":
+        raise ValueError("OEIS_COMPARE_REWRITES must be 0 or 1")
     # Instrumentation changes pressure during startup. Replay the ordinary
     # split so stack and device attribution describe that worker capacity.
     if settled is not None:

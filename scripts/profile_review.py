@@ -65,7 +65,7 @@ RESOURCE = re.compile(
     r"Writeback|archive.sqlite|visible-index.sqlite|tested-v2.sqlite|lineage.sqlite)[a-z0-9_.]{0,64}")
 ROLES = (*POOLS, "coordinator", "other", "unresolved", "background")
 SITES = ("allocation", "qualification", "simplification", "solving", "fitting", "execution", "data",
-         "supervision", "scheduling", "shared_execution", "retained", "sqlite",
+         "supervision", "scheduling", "shared_execution", "retained", "sqlite", "z3_integer", "anonymous", "extension",
          "worker", "training", "generation", "wait", "unresolved")
 LANES = ("fast", "solver", "visible", "admit", "cross_admit", "stateful")
 PHASES = set("""other recovery recovery_worker_shutdown archive_activation activate_compact bundle_checks bundle_load deserialize_bundle
@@ -162,6 +162,9 @@ def window_record(name, w):
     for key in ("training_metrics", "tested_signatures", "counters"):
         record[key] = counters(w.get(key, {}))
     record["flow"] = counters(w["balance"]["flow"])
+    if "solver_buckets" in w:
+        record["solver_buckets"] = [dict(numbers(row, workload.SOLVER_FIELDS), upper_ms=row["upper_ms"])
+                                    for row in w["solver_buckets"]]
     record["stages"] = {k: numbers(v, ("opening", "closing", "entered", "exited", "completed", "failed",
         "attempts", "requeued", "published", "timeout", "lost", "service_ns", "failed_service_ns", "residual", "ns_per_completion"))
         for k, v in w["balance"]["stages"].items() if k in LANES}

@@ -62,7 +62,7 @@ def stopped_publication(catalog, tmp_path):
         assert not admit("(program (return (int 0)))")["qualification"]["eligible"]
         run.update_learner(1)
         run.save()
-        assert admit(add, compare_pair=unavailable)["rewrite"]["retry"]
+        assert admit(add, compare=True, compare_pair=unavailable)["rewrite"]["retry"]
         admit(branch, ["40", "1"], rules=[])
         run.update_learner(1)
         run.submit(prompt, index)

@@ -10,7 +10,7 @@ from collections import Counter, deque
 from contextlib import contextmanager, nullcontext, suppress
 from threading import get_native_id
 
-from .attribution import QualificationProfile
+from .attribution import QualificationProfile, SolverProfile
 
 
 class RecoveryTimer:
@@ -70,6 +70,7 @@ class CoordinatorTiming:
         self.totals = {}
         self.counters = Counter()
         self.qualifications = QualificationProfile(self.counters) if self.enabled else None
+        self.solver = SolverProfile() if self.enabled else None
         self.gap_totals = {}
         self.gap_phases = None
         self.gap_start = None

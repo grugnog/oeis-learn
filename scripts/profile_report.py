@@ -274,6 +274,25 @@ def installed_draws(rows, examples):
     return dict(totals, existing=examples - sum(totals.values()))
 
 
+def solver_buckets(rows):
+    """Keep checks only when both the solver reply and publication fall in the selected window."""
+    opening = rows[0].get("profile_solver")
+    if opening is None:
+        return
+    limits = opening["limits_ms"]
+    bins = [Counter() for _ in range(len(limits) + 1)]
+    for index, row in enumerate(rows[1:], opening["report"] + 1):
+        observed = row.get("profile_solver", {})
+        if observed.get("report") != index or observed.get("limits_ms") != limits:
+            return  # Do not interpret a gap or settings change as zero late fits.
+        for origin, bucket, counts in observed["rows"]:
+            if not 0 <= origin <= index or not 0 <= bucket < len(bins):
+                raise ValueError("Invalid solver report interval or duration bucket")
+            if origin > opening["report"]:
+                bins[bucket].update(counts)
+    return [dict(counts, upper_ms=limit) for counts, limit in zip(bins, [*limits, None])]
+
+
 def training(rows, *, windows=None):
     if windows is None:
         from oeis_learn import discovery_windows as windows
@@ -306,6 +325,9 @@ def training(rows, *, windows=None):
     draws = installed_draws(rows, result["training_metrics"].get("examples", 0))
     if draws is not None:
         result["draws"] = draws
+    buckets = solver_buckets(rows)
+    if buckets is not None:
+        result["solver_buckets"] = buckets
     if "matching_metrics" in first and "matching_metrics" in last:
         result["matching"] = delta(first["matching_metrics"], last["matching_metrics"])
     if "recipient_audits" in first and "recipient_audits" in last:
@@ -607,16 +629,34 @@ def site(symbol):
     return "unresolved"
 
 
+def native_site(symbol, library):
+    # The DSO disambiguates e.g. Z3's own rewriter from program simplification.
+    name = os.path.basename(library)
+    if name.startswith("libz3.so"):
+        return "z3_integer" if "mpn_manager::" in symbol or "mpz_manager<" in symbol else "solving"
+    if re.fullmatch(r"perf-\d+\.map", name) and symbol == "[unknown]":
+        return "anonymous"  # A JIT mapping alone cannot identify the runtime.
+    if name.startswith(("libsqlite3", "_sqlite3.")):
+        return "sqlite"
+    label = site(symbol)
+    if label == "unresolved" and name.startswith("_native."):
+        return "extension"
+    return label
+
+
 def native_sites(lines, roles):
     totals = defaultdict(Counter)
     lost = 0
     for line in lines:
         if "PERF_RECORD_LOST" in line:
             lost += 1
-        match = re.match(r"\s*(\d+)(?:/\d+)?\s+(\d+)\s+(.+)", line)
+            continue
+        # -G prints one instruction per sample. Discard addresses, symbols
+        # and paths after classification, including paths with spaces.
+        match = re.match(r"\s*(\d+)(?:/\d+)?\s+(\d+)\s+(?:0x)?[0-9a-fA-F]+\s+(.+?)\s+\((.*)\)\s*$", line)
         if match:
-            pid, period, symbol = match.groups()
-            totals[roles.get(pid, "unresolved")][site(symbol)] += int(period)
+            pid, period, symbol, library = match.groups()
+            totals[roles.get(pid, "unresolved")][native_site(symbol, library)] += int(period)
     return dict(by_role_ns=dict(totals), lost_records=lost,
                 sampled_ns=sum(sum(v.values()) for v in totals.values()))
 

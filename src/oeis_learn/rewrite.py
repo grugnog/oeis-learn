@@ -1,4 +1,4 @@
-"""Compare a bound rewrite independently, then qualify the selected executable."""
+"""Simplify a bound program, optionally compare both versions, then qualify the selection."""
 
 import hashlib
 import json
@@ -110,6 +110,7 @@ def review(
     cache=None,
     interrupted=None,
     validated_ground=None,
+    compare=False,
     compare_pair=None,
     detail=None,
 ):
@@ -142,18 +143,13 @@ def review(
             lineage["proposed"] = candidate
         except (ValueError, OverflowError) as exc:
             interrupted = dict(lineage, detail=f"rewrite preparation: {exc}")
-    if detail:
-        detail.finish("simplification")
     guest_id = hashlib.sha256(guest).hexdigest()
-    reasons = ["untrusted"]
-    if assignment:
-        reasons.append("binding")
-    if set(lineage["trace"]) & {"commute", "compact"}:
-        reasons.append("resource_regression")
-    coverage = dict(rate=100, mode="fresh", reasons=reasons, published=0, supplemental=0)
+    coverage = dict(rate=100 if compare else 0, mode="skipped", reasons=[], published=0, supplemental=0)
     lineage.update(guest_sha256=guest_id, coverage=coverage, retry=False)
     source = reader.reuse_identity(entry, revision)
-    comparing = executable != proposed and interrupted is None
+    comparing = compare and executable != proposed and interrupted is None
+    if detail:
+        detail.finish("simplification")
     if interrupted is not None:
         # A worker may have already emitted the prepared pair. Preserve that
         # evidence, including the rule version used before the interruption.
@@ -163,7 +159,17 @@ def review(
     elif executable == proposed:
         disposition = "identical"
         coverage.update(mode="identical", reasons=["identical_executable"])
+    elif not compare:
+        # Only equivalence is unchecked. The selected program still needs its own qualification.
+        disposition = "unchecked"
+        coverage["reasons"].append("disabled")
     else:
+        reasons = ["untrusted"]
+        if assignment:
+            reasons.append("binding")
+        if set(lineage["trace"]) & {"commute", "compact"}:
+            reasons.append("resource_regression")
+        coverage.update(mode="fresh", reasons=reasons)
         if selected:
             selected(dict(
                 comparing=True, fit=dict(structure=structure, assignment=assignment),
@@ -184,10 +190,11 @@ def review(
         if cache and lineage["retry"]:
             cache.stats["comparison.transient"] += 1
     if detail:
-        detail.finish("comparison")
+        if comparing:
+            detail.finish("comparison")
         mode = lineage["coverage"]["mode"] if comparing else "skipped"
         detail.totals[detail.prefix + "comparison." + mode] += 1
-    chosen = candidate if disposition in ("agreement", "improvement", "identical") else original
+    chosen = candidate if disposition in ("agreement", "improvement", "identical", "unchecked") else original
     lineage["disposition"] = disposition
     if selected and (comparing or chosen != original):
         selected(

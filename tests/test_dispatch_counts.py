@@ -140,9 +140,12 @@ def test_recovery_accounts_for_timeout_loss_and_handler_fault_without_losing_pee
         assert sorted(job["cursor"] for _, job, _, _ in results) == list(range(6))
         assert sorted(answer for _, _, answer, error in results if error is None) == [3, 4, 5]
         failed = [row for row in results if row[-1] is not None]
-        owner = SimpleNamespace(workers=pool, timeout_receipts=[], worker_failure_causes=Counter(),
+        timing.solver.complete(2, 100, "fitted")
+        owner = SimpleNamespace(workers=pool, timing=timing, timeout_receipts=[], worker_failure_causes=Counter(),
                                 worker_failures=0, execution_failures=Counter())
         Run.accept_results(owner, failed)
+        assert not timing.solver.pending
+        assert pool.flow["solver.wall_timeouts"] == 1
         assert owner.worker_failure_causes == {"solver_wall_timeout": 1, "worker_loss": 1, "handler_error": 1}
         assert owner.worker_failures == 3 and pool.tested_metrics["fit.transient"] == 2
         assert owner.timeout_receipts[0]["attempt"]["cursor"] == 0
@@ -324,9 +327,15 @@ def test_admission_split_in_worker_flow(tmp_path, monkeypatch, catalog):
     with closing(Workers(str(root), fast_workers=1, solver_workers=1, check_workers=1,
                          timing=CoordinatorTiming(True))) as pool:
         pool.tested_path = str(tmp_path/"tested")
-        for i,stage in enumerate(("admit","cross_admit")):
+        pool.submit("admit", dict(cursor=0, prompt=prompt, fit=dict(structure=source, assignment=["0"]),
+                                  executable=package))
+        assert run_jobs(pool)[0][3] is None
+        assert pool.flow["admit.comparison.skipped"] == 1
+        assert pool.flow["admit.comparison.calls"] == pool.flow["cache.comparison.write_bytes"] == 0
+        assert pool.flow["admit.qualification.calls"] == 1
+        for i, stage in enumerate(("admit", "cross_admit"), 1):
             pool.submit(stage, dict(cursor=i, prompt=prompt, fit=dict(structure=source, assignment=["0"]),
-                                    executable=package))
+                                    executable=package, compare_rewrites=True))
             assert run_jobs(pool)[0][3] is None
             for name in ("simplification", "comparison", "qualification"):
                 assert pool.flow[stage+"."+name+".wall_ns"] > 0

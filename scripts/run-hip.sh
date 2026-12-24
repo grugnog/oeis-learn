@@ -35,6 +35,11 @@ case ${OEIS_AUTO_WORKERS:-$automatic} in
 esac
 
 run_options=()
+case ${OEIS_COMPARE_REWRITES:-0} in
+    0) ;;
+    1) run_options+=(--compare-rewrites) ;;
+    *) echo "OEIS_COMPARE_REWRITES must be 0 or 1" >&2; exit 2 ;;
+esac
 case ${OEIS_CROSS_TARGET_MODE:-full} in
     full) run_options+=(--cross-target-matching) ;;
     visible-only) run_options+=(--cross-target-mode visible-only) ;;
