@@ -12,6 +12,7 @@ from torch.nn import functional as F
 from . import TRAINING_DRAW_SIZE, _native
 from .encoder import Encoder, upload_features
 from .timing import CoordinatorTiming
+from .training_snapshot import CurrentTraining
 from .writer import BOS, PAD, VOCAB, Writer
 
 
@@ -138,15 +139,22 @@ class Learner:
         started = thread_time()
         with self.timing.span("training_draw"):
             prompts, rows, weights = [], [], []
+            sampled = [] if isinstance(archive, CurrentTraining) else None
             draws = chain.from_iterable(archive.sample_examples(rng, size) for size in draw_sizes)
             if self.timing.enabled:
                 draws = self.timing.qualifications.observe(draws)
-            for entry, (prompt, target, reserved) in draws:
+            for entry, row in draws:
+                prompt, target, support = row
+                if sampled is not None:
+                    # Current snapshots expose only the verified multiplier.
+                    sampled.append(archive.receipt(entry, row))
+                    weights.append(support)
+                else:
+                    weights.append(evidence_weight(support))
                 if observe is not None:
                     observe(target)
                 prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))
                 rows.append(target)
-                weights.append(evidence_weight(reserved))
         self.encoder.train()
         self.writer.train()
         batch = self.inputs(prompts, started=started)
@@ -169,11 +177,16 @@ class Learner:
                 self.optimizer.zero_grad(set_to_none=True)
         with self.timing.span("backward"):
             loss.backward()
-        with self.timing.span("optimizer"):
-            self.optimizer.step()
-            self.timing.optimizer_returned()
-        self.encoder.eval()
-        self.writer.eval()
+        try:
+            with self.timing.span("optimizer"):
+                if sampled is None:
+                    self.optimizer.step()
+                elif not archive.apply(sampled, self.writer.version, self.optimizer.step):
+                    return 0
+                self.timing.optimizer_returned()
+        finally:
+            self.encoder.eval()
+            self.writer.eval()
         self.invalidate()
         if self.timing.enabled:
             t = self.timing
@@ -272,3 +285,24 @@ class Learner:
             raise
         except (KeyError, ValueError, RuntimeError, TypeError) as exc:
             raise ValueError(f"incompatible learner checkpoint: {exc}") from exc
+
+
+@torch.no_grad()
+def related_log_probabilities(learner, prompt, rows):
+    """Raw teacher-forced mean over the complete legal target, including EOS.
+
+    The native grammar validates every row before prediction. We never mask
+    logits here. A different token budget could change a masked denominator.
+    """
+    if not rows:
+        return []
+    _native.render_batch([len(row) for row in rows], rows)
+    if learner.writer.training or learner.encoder.training:
+        raise ValueError("related scoring requires evaluation mode")
+    memory, padding = learner.encode([prompt])
+    inputs, labels = targets(rows, learner.device)
+    logits = learner.writer(inputs, memory.expand(len(rows), -1, -1),
+                            padding.expand(len(rows), -1))
+    selected = logits.log_softmax(dim=-1).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    selected.masked_fill_(labels == PAD, 0)
+    return (selected.sum(1) / labels.ne(PAD).sum(1)).cpu().tolist()

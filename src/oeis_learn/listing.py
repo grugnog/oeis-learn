@@ -14,6 +14,7 @@ from contextlib import closing, nullcontext
 from functools import lru_cache
 from itertools import chain, groupby
 from operator import itemgetter
+from pathlib import Path
 
 from . import compact, qualification
 from .archive_reader import latest, open_reader, publication
@@ -379,6 +380,12 @@ def print_rows(kind, rows, output, limit, scoring=False):
 def run_listing(args):
     try:
         entries = entry_filter(args.entry, args.ids_file)
+        if (Path(args.state) / "recovery").is_dir():
+            _original_listing(args, entries)
+            sys.stdout.flush()
+            return 0
+        if set(args.tier) - set(qualification.BANDS):
+            raise ValueError("tier does not belong to capped evidence")
         with closing(open_reader(args.state)) as db:
             db.execute("BEGIN")
             head = latest(db)
@@ -413,3 +420,133 @@ def run_listing(args):
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         print(str(exc), file=sys.stderr)
         return 1
+
+
+def _original_programs(db, generation, args, entries):
+    """Stream only live proofs. A limited or short end remains reportable."""
+    from . import _native, catalog_build
+    from .evidence import ORIGINAL_POLICY
+
+    if args.rank or args.min_savings is not None or args.min_ratio is not None:
+        raise ValueError("bit ranking needs authenticated full-source values for this generation")
+    if args.category == "possible-extension":
+        return
+    reader = _native.CatalogReader(args.catalog) if args.catalog else None
+    if (args.include_keyword or args.exclude_keyword) and not reader:
+        raise ValueError("enriched listings require --catalog")
+    include, exclude = [catalog_build.keyword_set(tokens) if tokens else frozenset()
+                        for tokens in (args.include_keyword, args.exclude_keyword)]
+    if include is None or exclude is None or include & exclude:
+        raise ValueError("invalid or contradictory keyword filters")
+
+    @lru_cache(maxsize=1)
+    def allowed(entry, revision):
+        if not reader:
+            return True
+        if reader.revision != revision:
+            raise ValueError("catalog revision mismatch")
+        return keywords_pass(catalog_build.pinned_keywords(reader, entry)[1], include, exclude)
+
+    query = """SELECT v.entry,v.id,v.result,e.binding,e.revision,e.rules
+        FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id=v.evaluation
+        WHERE json_extract(v.result,'$.stop_reason') IN ('source_end','source_limited')
+        AND NOT EXISTS (SELECT 1 FROM membership_events m WHERE m.verdict=v.id AND m.kind='withdrawal')
+        AND NOT EXISTS (SELECT 1 FROM verdict_conflicts c WHERE c.verdict=v.id)"""
+    values = []
+    if entries is not None:
+        query += " AND v.entry IN (SELECT value FROM json_each(?))"
+        values.append(json.dumps(entries))
+    for entry, verdict, raw, encoded, revision, rules in db.execute(query + " ORDER BY v.entry,v.evaluation", values):
+        check = json.loads(raw)
+        tier = qualification.current_band(check["matched"]) if check["eligible"] else None
+        if ((args.category == "qualified" and tier is None) or (args.tier and tier not in args.tier)
+                or not allowed(entry, revision)):
+            continue
+        binding = json.loads(encoded)
+        assignment = binding["assignment"]
+        yield dict(generation=generation, entry=entry, tier=tier, matched=check["matched"],
+                   held_out=check["held_out"], qualification_policy=ORIGINAL_POLICY, full_match=True,
+                   stop_reason=check["stop_reason"], possible_extension=None, audit_id=verdict,
+                   source_id=check["source_id"], assignment=assignment, rule=json.loads(rules)[0],
+                   program=_native.validate_assignment(binding["structure"], assignment))
+
+
+def _original_sequences(rows):
+    for entry, group in groupby(rows, itemgetter("entry")):
+        best, count = None, 0
+        for row in group:
+            count += 1
+            if best is None or (bool(row["tier"]), row["matched"]) > (bool(best["tier"]), best["matched"]):
+                best = row
+        yield dict(generation=best["generation"], entry=entry, tier=best["tier"], matched=best["matched"],
+                   qualification_policy=best["qualification_policy"], program_count=count,
+                   full_match=True, possible_extension=False)
+
+
+def _original_listing(args, entries):
+    from .publication import Publisher
+    from .state import RecoveryPoints
+
+    if set(args.tier) - set(qualification.CURRENT_BANDS):
+        raise ValueError("tier does not belong to original-source evidence")
+    points = RecoveryPoints(args.state)
+    record, _ = points.record(args.generation)
+    uri = (points.root / record["work"]).resolve().as_uri() + "?immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
+        if (record["inputs"]["configuration"]["snapshot"] != snapshot
+                or Publisher(db, snapshot, epoch).verify() != record["inputs"]["roots"]):
+            raise ValueError("wrong publication roots")
+        rows = _original_programs(db, record["generation"], args, entries)
+        if args.kind == "sequences":
+            rows = _original_sequences(rows)
+        print_rows(args.kind, rows, args.format, args.limit)
+
+
+def related_text(report):
+    """Render the same ranked witnesses as JSON, followed by separate evidence."""
+    def show(value):
+        return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
+
+    yield f"Related programs · generation {report['generation']} · {report['format']}"
+    for field in ("query", "catalog", "model", "feature_policy", "rank_policy", "available_signals", "scope"):
+        yield f"{field.replace('_', ' ').title()}  {show(report[field])}"
+    for omission in report["omissions"]:
+        yield f"Unavailable  {omission}"
+    if report["scope"]["fewer_than_requested"]:
+        yield f"Found {len(report['results'])} of {report['scope']['limit']} requested donors"
+    for row in report["results"]:
+        tie = " (tie)" if row["tied"] else ""
+        yield f"#{row['rank']}  {row['id']}  {row['score']}{tie}"
+        yield f"  Structure  {row['structure']}"
+        yield f"  Constants  {show(row['constants'])}"
+        yield f"  Ground  {row['ground']}"
+        yield f"  Scores  {show(row['scores'])}  Ranks  {show(row['ranks'])}"
+        yield f"  Contributions  {show(row['contributions'])}"
+        if "query_structure" in row["witness"]:
+            yield f"  Matched query  {row['witness']['query_structure']}"
+        for field in ("shared", "differences"):
+            for item in row["witness"][field]:
+                key = item["key"]
+                yield (f"  {field.title()}  {key['view']} {key['field']}  {key['value']}  "
+                       f"query {show(item['query'])}  donor {show(item['donor'])}")
+    yield "Qualification evidence"
+    for key, evidence in report["evidence"].items():
+        yield f"  {key}  {show(evidence)}"
+
+
+def run_related(args):
+    import pickle
+    from .related import saved_search
+
+    try:
+        report = saved_search(args)
+        if args.format == "json":
+            print(json.dumps(report, sort_keys=True, allow_nan=False))
+        else:
+            print(*related_text(report), sep="\n")
+        return 0
+    except (ValueError, RuntimeError, OSError, sqlite3.Error, KeyError, AttributeError,
+            TypeError, EOFError, pickle.UnpicklingError) as exc:
+        print(f"Related search failed. {exc}", file=sys.stderr)
+        return 2

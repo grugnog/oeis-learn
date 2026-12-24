@@ -962,3 +962,100 @@ def test_recovery_prompt_batches_are_ordered_bounded_and_interruptible(catalog, 
         stopped = True
         with pytest.raises(InterruptedError):
             next(records)
+
+
+def _migrate(publication, destination, *args):
+    from oeis_learn.cli import main
+
+    return main(["migrate", "--state", str(publication.state), "--catalog", str(publication.catalog),
+                 "--destination", str(destination), *args])
+
+
+def _unchanged_files(path):
+    from hashlib import sha256
+
+    return {file.relative_to(path): sha256(file.read_bytes()).hexdigest()
+            for file in path.rglob("*") if file.is_file()}
+
+
+def test_migration_binds_stopped_publication_and_destination(stopped_publication, tmp_path, capsys):
+    import fcntl
+
+    publication = stopped_publication
+    destination = tmp_path / "new"
+    before = _unchanged_files(publication.state)
+    with (publication.state / "writer.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(ValueError, match="stopped"):
+            _migrate(publication, destination, "--preview")
+    assert _migrate(publication, destination, "--preview") == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["operation"] == "migrate"
+    assert preview["source"]["generation"] == 2
+    assert preview["historical"]["events"] == 5
+    assert preview["current"]["bindings"] == 4
+    assert preview["current"]["entries"] == 1
+    assert preview["pending"]["jobs"] == 1
+    assert preview["pending"]["discarded_draws"] == 1
+    assert not destination.exists()
+    with pytest.raises(ValueError, match="digest"):
+        _migrate(publication, tmp_path / "other", "--apply", preview["digest"])
+    with pytest.raises(ValueError, match="digest"):
+        _migrate(publication, destination, "--apply", "0" * 64)
+    assert not destination.exists()
+    destination.mkdir()
+    (destination / "retained").write_text("untouched")
+    with pytest.raises(ValueError, match="destination"):
+        _migrate(publication, destination, "--apply", preview["digest"])
+    assert _unchanged_files(publication.state) == before
+    assert (destination / "retained").read_text() == "untouched"
+
+
+def test_migration_resume_rebuild_and_activate(stopped_publication, tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from oeis_learn import archive_reader, migration
+    from oeis_learn.evaluation import CurrentArchive
+
+    publication = stopped_publication
+    before = _unchanged_files(publication.state)
+    destination = tmp_path / "new"
+    with archive_reader.open_reader(publication.state, immutable=True) as db:
+        receipt, _, filename = archive_reader.publication(db, 2)
+    old = state.load_checkpoint(publication.state / filename, receipt["checkpoint_digest"])
+    assert _migrate(publication, destination, "--preview") == 0
+    preview = json.loads(capsys.readouterr().out)
+
+    def interrupt(*args):
+        raise InterruptedError("before activation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(migration, "_verify", interrupt)
+        with pytest.raises(InterruptedError):
+            _migrate(publication, destination, "--apply", preview["digest"])
+    assert not destination.exists()
+    assert _migrate(publication, destination, "--apply", preview["digest"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["digest"] == preview["digest"]
+    assert result["reconciled"]["current"] == preview["current"]
+    assert _unchanged_files(publication.state) == before
+    with CurrentArchive(publication.catalog, destination) as current:
+        assert current.verified_structures == 3
+        assert len(current.entry_ids) == 1
+        assert current.db.execute("SELECT count(*) FROM historical_audits").fetchone() == (5,)
+        saved = current.saved["bundle"]
+        assert not saved["pending_search"]["pending_training_examples"]
+        assert len(saved["pending_search"]["jobs"]) == 1
+        for key in ("learner", "rng", "catalog_order_cursor", "random_proposals"):
+            assert same_checkpoint_value(old[key], saved[key]), key
+    second = SimpleNamespace(catalog=publication.catalog, state=destination)
+    assert _migrate(second, tmp_path / "activated", "--preview") == 0
+    activation = json.loads(capsys.readouterr().out)
+    assert activation["operation"] == "activate"
+    assert activation["target"]["epoch"] == 2
+    assert activation["current"] == preview["current"]
+    assert _migrate(second, tmp_path / "activated", "--apply", activation["digest"]) == 0
+    with Run(publication.catalog, tmp_path / "activated", "cpu", current=True) as run:
+        assert run.archive.verified_structures == 3
+        assert run.archive.publisher.epoch == 2
+        assert not run.pending_training_draws

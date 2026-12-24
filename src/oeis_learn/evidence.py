@@ -120,3 +120,159 @@ def restore_evidence(state, destination, digest):
                     size += output.write(block)
         root.rename(destination)
     return dict(destination=str(destination), restored_bytes=size, manifest_sha256=digest)
+
+
+ORIGINAL_POLICY = "oeis-original-pairs/v4"
+
+
+def receipt_key(domain, *fields):
+    return identity_digest(bytes(_native.identity_bytes(domain, fields)))
+
+
+def _coverage(result, entry, revision, visible, fuel):
+    """Cross-check the native source proof and ordinal ranges before use."""
+    receipt = result.get("coverage")
+    if not isinstance(receipt, dict):
+        raise ValueError("missing source coverage")
+    count, start = receipt.get("count"), receipt.get("prompt_start")
+    k, n, reason = result["matched"], result["executed"], result["stop_reason"]
+    if (receipt.get("entry") != entry or receipt.get("revision") != revision
+            or receipt.get("parser") != "oeis-signed-pairs/v1"
+            or receipt.get("source_id") != result["source_id"]
+            or receipt.get("verified_end") is not result["source_id"].startswith("sha256:")
+            or any(not re.fullmatch("sha256:[a-f0-9]{64}", receipt.get(name, ""))
+                   for name in ("context", "pair_digest", "chain"))
+            or type(count) is not int or type(start) is not int or not 0 <= start < count < 2**63
+            or type(receipt.get("visible_count")) is not int
+            or receipt["visible_count"] != visible or visible != min(20, (count - start) // 2)
+            or n > count or (reason in ("source_end", "source_limited") and n != count)
+            or k - min(visible, max(0, k - start)) != result["held_out"]):
+        raise ValueError("inconsistent ordered source coverage")
+    previous = 0
+    for retry in result.get("retries", ()):
+        start, end, attempts = retry["start"], retry["end"], retry["attempts"]
+        if (type(start) is not int or type(end) is not int or not previous <= start < end <= n
+                or len(attempts) < 2 or attempts[0][0] != fuel
+                or any(status != "fuel_exhausted" for _, status in attempts[:-1])
+                or any(type(b) is not int or not a < b < 2**64 for (a, _), (b, _) in zip(attempts, attempts[1:]))
+                or attempts[-1][1] != ("invalid_operation" if end == n and reason == "invalid_operation" else "value")):
+            raise ValueError("inconsistent execution retry range")
+        previous = end
+
+
+def verdict_receipt(evaluation, rules, entry, prompt, result, *, policy, revision, fuel):
+    """A claim names one execution and source. The observation is separate.
+
+    The ordered prefix is [0, executed) in the authenticated original,
+    including the failed pair if present. No list of indices or hidden
+    values is needed in a claim, and a different outcome cannot create a
+    second independent claim.
+    """
+    from . import matching, qualification
+    from .tested import RecipientResults, encode
+
+    if (not RecipientResults._settled(result) or type(result["executed"]) is not int
+            or not 0 <= result["executed"] < 2**63 or not 0 < len(prompt) <= 20
+            or not qualification.increasing_indices([i for i, _ in prompt])):
+        raise ValueError("incomplete or inconsistent recipient evidence")
+    source, reason = result["source_id"], result["stop_reason"]
+    if "coverage" in result or json.loads(policy)[1] == "prefix-fuel/v1":
+        _coverage(result, entry, revision, len(prompt), fuel)
+    limited = ((source.startswith("git:") and len(source) > 4)
+               or bool(re.fullmatch("main-sha256:[a-f0-9]{64}", source)))
+    if not limited and not re.fullmatch(r"sha256:[a-f0-9]{64}", source):
+        raise ValueError("unknown recipient source")
+    k, h = result["matched"], result["held_out"]
+    failure = result["first_failure"]
+    if reason in ("source_end", "source_limited"):
+        if (limited != (reason == "source_limited") or k - h != len(prompt)
+                or failure is not None):
+            raise ValueError("inconsistent source end or held-out coverage")
+    else:
+        # A pre-offset failure can precede the entire visible prompt.
+        bounds = [failure["index"], prompt[0][0]] if k == h else [prompt[-1][0], failure["index"]]
+        if (k - h not in (0, len(prompt)) or type(failure["ordinal"]) is not int
+                or not qualification.increasing_indices(bounds)):
+            raise ValueError("inconsistent failure coverage")
+        qualification.integer_key(failure["index"])
+        qualification.integer_key(failure["expected"])
+        if reason == "mismatch":
+            qualification.integer_key(failure["actual"])
+            if failure["expected"] == failure["actual"] or failure["error"] is not None:
+                raise ValueError("inconsistent mismatch")
+        elif failure["error"] != reason or failure["actual"] is not None:
+            raise ValueError("inconsistent invalid operation")
+    visible = bytes(_native.prompt_identity(entry, matching.SPLIT, prompt))
+    claim = receipt_key("verdict/v1", evaluation.encode(), encode(rules), visible,
+                        source.encode(), ORIGINAL_POLICY.encode())
+    return claim, receipt_key("ordered-coverage/v1", claim.encode(), encode(result))
+
+
+def reassess(reader, entry, prompt, binding, previous, *, previous_prompt, previous_binding,
+             guest, history, old_reader=None, revoked=False):
+    """Classify one authenticated archival check without running the candidate.
+
+    A proven common prefix is useful to review but cannot retain a superseded
+    end claim. The caller preserves the historical verdict and its lineage.
+    """
+    from . import qualification
+    from .learning import evidence_weight
+
+    def decision(reason, status="pending", prefix=0, coverage=None, check=None, checkpoint=None):
+        return dict(status=status, reason=reason, prefix=prefix, coverage=coverage, check=check,
+                    checkpoint=checkpoint)
+
+    if revoked:
+        return decision("revoked_proof")
+    if not history or not history.get("original"):
+        return decision("missing_history")
+    if not prompt or not previous_prompt or tuple(map(tuple, prompt)) != tuple(map(tuple, previous_prompt)):
+        return decision("changed_split")
+    if guest != _native.guest_bytes() or history.get("guest_sha256") != identity_digest(guest):
+        return decision("changed_guest")
+    if previous_binding != binding:
+        return decision("changed_execution")
+    try:
+        original = history["original"]
+        binding_identity(original["structure"], original["assignment"], original["executable"], guest)
+        key = bytes(binding_identity(binding["structure"], binding["assignment"], binding["executable"], guest))
+        if binding not in (original, history.get("proposed")):
+            return decision("missing_selection")
+        if "coverage" in previous:
+            from .tested import RecipientResults
+
+            prior = previous["coverage"]
+            if not RecipientResults._settled(previous):
+                return decision("unfinished_check")
+            _coverage(previous, entry, prior["revision"], len(prompt),
+                      binding["executable"]["rules"]["fuel"])
+        else:
+            qualification.validate(previous, entry, previous["revision"], previous_prompt)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return decision("incompatible_history")
+
+    try:
+        coverage, prefix, checkpoint = qualification.authenticated_prefix(
+            reader, entry, prompt, previous, key, old_reader)
+    except (OSError, ValueError):
+        return decision("source_unavailable", "unavailable")
+    if not coverage["verified_end"]:
+        return decision("main_only", "limited", coverage=coverage)
+    count = coverage["count"]
+    if coverage["source_id"] != previous["source_id"]:
+        reason = "extension" if prefix == previous["matched"] and count > prefix else "changed_source"
+        return decision(reason, prefix=prefix, coverage=coverage, checkpoint=checkpoint)
+    if "coverage" in previous and previous["coverage"]["pair_digest"] != coverage["pair_digest"]:
+        return decision("changed_pairs", coverage=coverage)
+    if previous["stop_reason"] == "cap":
+        return decision("legacy_cap", prefix=prefix, coverage=coverage, checkpoint=checkpoint)
+    if not previous["source_end"] or prefix != count or previous["matched"] != count:
+        return decision("incomplete_coverage", prefix=prefix, coverage=coverage, checkpoint=checkpoint)
+    h = count - len(prompt)
+    if count < 20 or h < 1:
+        return decision("below_minimum", "limited", prefix, coverage)
+    check = dict(source_id=coverage["source_id"], matched=count, held_out=h, executed=count,
+                 first_failure=None, first_unresolved=None, source_end=True, stop_reason="source_end",
+                 eligible=True, weight=evidence_weight(h), coverage=coverage,
+                 retries=previous.get("retries", []))
+    return decision("verified_end", "reusable", prefix, coverage, check)

@@ -113,6 +113,18 @@ def check_model_receipt(model, expected, weight_digest):
 
 
 def saved_status(state, entry=None, *, immutable=False):
+    if (Path(state) / "recovery").is_dir():
+        points = RecoveryPoints(state)
+        if points._records():
+            record, reasons = points.record()
+            uri = (points.root / record["work"]).resolve().as_uri() + "?immutable=1"
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                summary = json.loads(db.execute("SELECT summary FROM training_status").fetchone()[0])
+                summary.update(checkpoint_digest=record["work"], recovery_warnings=reasons)
+                if entry:
+                    summary.update(entry=entry, audits=[json.loads(row[0]) for row in db.execute(
+                        "SELECT result FROM recipient_verdicts WHERE entry=? ORDER BY id", (entry,))])
+                return summary
     if not (Path(state) / "archive.sqlite").exists():
         return {"save_generation": None}
     with closing(open_reader(state, immutable=immutable)) as db:
@@ -652,18 +664,7 @@ class Archive:
         return {"origin": tags, "reference": tags["reference"]}
 
     def sample_examples(self, rng, limit):
-        for entry in rng.sample(self.entry_ids, min(limit, len(self.entry_ids))):
-            rows = self.training_rows[entry]
-            if len(rows) > 1:
-                pool = self.loop_pools.get(entry)
-                if pool is not None:
-                    waiting = pool.next_probe
-                    if waiting is not None and self.request_stateful is not None and self.request_stateful(entry, waiting):
-                        pool.consume()
-                    if pool and rng.getrandbits(2) == 0:
-                        yield entry, rows[rng.choice(pool)]
-                        continue
-            yield entry, rng.choice(rows)
+        yield from training_snapshot.sample_examples(self, rng, limit)
 
     def _loop_row(self, entry, structure):
         rank = self.representatives.get((entry, structure))
@@ -1062,3 +1063,118 @@ class Archive:
         if self.db is not None:
             self.db.close()
         self.lock.close()
+
+
+class RecoveryPoints:
+    """Publish the application bundle and the single writer's database together.
+
+    Only a durable, digest-addressed commit makes a generation selectable.
+    Unacknowledged lease state in the saved database is recovered on open.
+    """
+
+    def __init__(self, root):
+        self.root = Path(root) / "recovery"
+
+    @staticmethod
+    def digest(path):
+        with path.open("rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
+
+    def _records(self):
+        return sorted((p for p in self.root.glob("*.commit") if
+                       re.fullmatch(r"\d{16}-[0-9a-f]{64}\.commit", p.name)), reverse=True)
+
+    def save(self, db, manifest, bundle):
+        if db.in_transaction:
+            raise RuntimeError("cannot checkpoint a partially published slice")
+        self.root.mkdir(parents=True, exist_ok=True)
+        records = self._records()
+        n = int(records[0].name[:16]) + 1 if records else 1
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            staging = Path(tmp)
+            with closing(sqlite3.connect(staging / "work")) as backup:
+                db.backup(backup)
+                backup.execute("PRAGMA journal_mode=DELETE")
+            torch.save(bundle, staging / "learner")
+            record = dict(format=1, generation=n, inputs=manifest)
+            for name in ("work", "learner"):
+                path = staging / name
+                with path.open("rb") as f:
+                    os.fsync(f.fileno())
+                key = self.digest(path)
+                record[name] = key
+                dest = self.root / key
+                if dest.exists():
+                    if self.digest(dest) != key:
+                        raise ValueError("conflicting checkpoint object")
+                else:
+                    os.replace(path, dest)
+            marker = staging / "commit"
+            with marker.open("xb") as f:
+                f.write(json.dumps(record, allow_nan=False, sort_keys=True).encode())
+                f.flush()
+                os.fsync(f.fileno())
+            fsync_directory(self.root)
+            os.replace(marker, self.root / f"{n:016}-{self.digest(marker)}.commit")
+            fsync_directory(self.root)
+        return record
+
+    def record(self, generation=None, *, require_learner=True):
+        reasons = []
+        for path in self._records():
+            if generation is not None and generation != int(path.name[:16]):
+                continue
+            try:
+                if self.digest(path) != path.stem[17:]:
+                    raise ValueError("commit digest")
+                row = json.loads(path.read_bytes())
+                if row["format"] != 1 or row["generation"] != int(path.stem[:16]):
+                    raise ValueError("invalid recovery point")
+                for name in ("work", "learner"):
+                    key = row[name]
+                    if not re.fullmatch("[0-9a-f]{64}", key):
+                        raise ValueError(f"invalid {name} address")
+                    # Structure-only readers need just the committed SQLite image.
+                    if name == "learner" and not require_learner:
+                        continue
+                    if self.digest(self.root / key) != key:
+                        raise ValueError(f"corrupt {name} segment")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                reasons.append((path.name, str(exc)))
+                continue
+            return row, reasons
+        raise ValueError(f"no valid recovery point: {reasons}")
+
+    def restore(self, db, expected):
+        row, reasons = self.record()
+        if row["inputs"]["configuration"] != expected:
+            raise ValueError("checkpoint configuration or catalog changed")
+        saved = torch.load(self.root / row["learner"], map_location="cpu", weights_only=True)
+        uri = (self.root / row["work"]).resolve().as_uri() + "?immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as backup:
+            backup.backup(db)
+        return row, saved, reasons
+
+
+def restore_allocation(bundle, summary, seed_state, policy=None, archive_transfer=None):
+    """Recover the exact proposal streams before opening any fit queues.
+
+    First activation of a historical publication uses a deterministic seed
+    derived from its saved search RNG without advancing that RNG.
+    """
+    from .allocation import Allocation
+
+    snapshot = (bundle or {}).get("allocation")
+    if snapshot is None:
+        allocation = Allocation(hashlib.sha256(repr(seed_state).encode()).hexdigest(), policy)
+    else:
+        allocation = Allocation.restore(snapshot, policy)
+        if (summary.get("allocation") != allocation.report()
+                or summary.get("discovery_policy") != allocation.identity):
+            raise ValueError("incompatible proposal policy receipt")
+    if summary and "archive_transfer" in summary:
+        saved = summary["archive_transfer"]
+        if archive_transfer is not None and saved != archive_transfer:
+            raise ValueError("use migrate --preview to change the saved archive transfer policy")
+        archive_transfer = saved
+    return allocation, bool(archive_transfer)

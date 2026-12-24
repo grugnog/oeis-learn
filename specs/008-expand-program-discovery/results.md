@@ -300,3 +300,123 @@ records returned exactly the original five eligible index groups and zero
 arithmetic groups. No result above changed. The study suite passed all
 29 tests with two workers. Existing measurement directories are pinned
 to the original driver. For new comparisons use a fresh directory.
+
+## Universal evaluation, original sources and worker replay
+
+The new CPU path keeps one accountable owner per exact bound execution.
+A worker may change between slices. Its reply becomes visible together
+with the checks, work cursor and membership update. Replaying a received
+proposal retains the original cursor, model version and lineage. Failed
+fits have no selected binding. Learner draws reference a consumed membership
+generation. Tests withdrew a sampled proof before the update, injected an
+optimizer failure and restored a committed generation.
+
+### Correctness and scale
+
+* A visible miss at the origin left 1,000 eligible recipients. Both one
+  and three isolated check processes finished with the same 36 guest calls
+  across two programs. A separate mixed-length run interrupted after one
+  completed recipient retained 46 calls and identical publication roots.
+* The worker tests exercised a response larger than 64 MiB, reordering,
+  truncation, a lost callback, a late epoch and interruption with outstanding
+  input segments. The manifest and exact input checks precede commit.
+  An actual SQLite full error on a bounded test database preserved the
+  previous lease. With room for one work item, a second intake waited
+  until the first drained. Corrupting the latest committed work object
+  selected its predecessor. A separately authenticated completed check
+  remained reusable, with 20 visible calls and one reused verdict.
+* The five named historical witnesses for A317439 and A317440 all passed
+  10,001 and failed at published index 11,362 after resume. Each had
+  11,361 matched positions and zero weight. The correct expensive control
+  reached all 10,003 positions including index 245,060.
+* Two generated originals with 500,001 and 1,578,727 positions shared
+  1,578,727 guest calls across 2,078,729 recipient comparisons, including
+  one speculative comparison. Four restores at positions 10,001, 500,000,
+  500,001 and 1,500,000 retained at most 21 pinned values per handoff.
+  Each cursor used under 8 KiB and each owner snapshot under 64 KiB.
+  Both reached authenticated ends with no term ceiling. These are observed
+  sizes on identity controls and impose no serialized size limit.
+
+```bash
+OEIS_LONG_SCALE=1 python -m pytest -n0 -q -k replay_largest tests/test_extended_qualification.py
+OEIS_LONG_REWRITES="$WITNESSES" OEIS_LONG_EXPORT="$ORIGINALS" python -m pytest -n0 -q -k five_pinned tests/test_extended_qualification.py
+export RAYON_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+python specs/008-expand-program-discovery/study/scheduling.py "$PRIVATE/schedule"
+python specs/008-expand-program-discovery/study/verification_comparison.py time "$PRIVATE/verification"
+```
+
+### Scheduling and source controls
+
+Scheduling receipt `0b7580b4c83fd4015c9da00a9c1b453992c59987291d76f95a8ae2d0bd379e6c`
+covered two reversed orders on a 99-entry panel. Each of the six controls
+accepted 36 proposals in two waves, coalescing 18 into three executions
+per wave. Each produced exactly the 74 expected entries and zero pending.
+Cold work used 305 calls and 7,925 comparisons. Warm reuse reduced the
+calls to 60 with 98 verdict hits. Clearing both caches repeated 305 calls.
+Forced spill wrote 88,154–88,209 bytes. Peak outstanding storage ranged
+from 14,081 to 24,329 bytes. Shortening distributed slices from 256 to
+12 positions increased cold handoffs from 6 to 33 and maximum waiting
+age from 8–11 to 63–64 scheduler ticks. Prefer a binding owner with
+resumable handoffs and complete-result reuse. Leave finer partitioning
+out of the foreground path. Both timing pairs and both retries showed
+cgroup interference or throttling. Do not rank their throughput or use
+the small synthetic save and restore clocks for capacity planning.
+Full live arrival headroom remains unmeasured.
+
+Verification receipt `15f0d05247381d90ea5a9bd696dcfe56588fec475f146b1fc38943fceef4d97c`
+finished all 32 comparisons with no oracle discrepancy. Only the 24
+pairs passing the preflight and every arm enter these medians. The other
+eight still contribute correctness evidence. The guest, ordered prefix
+and 256-position allowance were pinned. Each access trial had 245,060
+source pairs. Cold means opening a new reader with uncontrolled OS caches.
+
+| Controlled question | Usable pairs | Control median | Candidate median |
+| --- | ---: | ---: | ---: |
+| Python stream vs read-only pack including build | 2 | 1.359 s | 1.153 s |
+| First read | 4 | 0.700 s | 0.202 s |
+| Warm repeated reads | 3 | 1.900 s | 0.663 s |
+| Concurrent readers | 3 | 1.353 s | 0.458 s |
+| Fixed vs rising, cheap | 2 | 0.624 s | 0.618 s |
+| Fixed vs rising, expensive | 3 | 0.578 s | 0.802 s |
+
+The mapped format merits consideration for repeated bulk scans. The
+Python access trial cannot establish a gain over the Rust reader, which
+authenticates a directory once per immutable object and checks the exact
+ranges on reopen. Retain the direct Rust reader without a second corpus
+copy unless measured application traffic justifies one.
+
+On cheap inputs both budgets used 11,361 calls and 21,240,138 fuel.
+On expensive inputs the fixed policy parked five, qualified zero and
+used 9,986 calls and 114,203,311 fuel. Raising the allowance after
+20, 1,000 and 10,000 ordered matches qualified three, determined one
+additional outcome and parked one, with 9,993 calls and 853,859,679
+fuel. Keep the 16M base, 4×, 16× and 64× retry ceilings for this
+implementation. Visible scoring never borrows a larger budget.
+Unresolved work stays explicit.
+
+On the expensive panel ordered, bounded lookahead and geometric variants
+all used 9,993 calls. Their recipient comparisons were 13,070, 13,124
+and 13,100. Sparse observations cannot fill prefix gaps. With equal
+outcomes and no call savings, keep ordered verification. Retain the
+sparse primitive for explicit observations while testing this decision.
+Physical memory traffic counters were unavailable in this VM.
+
+## Stopped-state migration and maintenance
+
+The frozen predecessor recorded d3454acb67ddc0fb469219b53b1eb2dabb5c844d.
+Its five historical events yielded four proven bindings, three structures
+and one current entry. One incomplete audit remained for review. Migration
+retained one pending fit, cleared one stale draw and restored model version
+2. A subsequent CPU page on NEW drained work, advanced to version 4 and
+sealed that version. The source manifest still matched every original
+byte. A separate copy of OLD opened using the predecessor build at
+generation 2 and version 2, with the original pending draw and fit.
+The restored training signature was
+`516885d627266c3b695512fa675aa31d2304a146e744758dd3074354155fb5cc`.
+This checks rollback mechanics on the frozen fixture. It does not
+estimate a full workstation archive migration time.
+
+Review tests cover a submitted request to a live owner, pause, lowered
+byte availability, resumed scheduling, cancellation with a leased reply,
+missing inputs, staged simplification and a second unchanged pass.
+Replaying an already committed review added no guest calls or credit.

@@ -345,3 +345,45 @@ def test_bound_differential_on_disjoint_generated_structures():
                 assert result["disposition"] in ("agreement", "improvement"), (
                     seed, group, source, binding, n, result)
     assert all(seen.values()) and seen["evaluation"].isdisjoint(seen["held_back"])
+
+
+def test_full_comparison_restarts_with_the_same_pair_and_verified_source(catalog, tmp_path):
+    from oeis_learn import attribution, matching, rewrite
+
+    entry = "A000001"
+    root = catalog({entry: [(i, 99 if i == 22 else i) for i in range(41)]})
+    store = tmp_path / "projection"
+    snapshot = matching.project_catalog(root, store)
+    receipt = matching.build_ranges(store, snapshot)
+    with matching.open_ranges(store, receipt) as path:
+        index = _native.CatalogIndex(path, receipt["digest"])
+    batch = matching.FittedBatch(index, snapshot)
+    batch.register(run="test", cursor=7, entry=entry, origin=attribution.origin("model"),
+                   model_version=0, solver="fast", policy="sample", rng_ref="seed/22",
+                   structure="(program (return (add $index (int 0))))", assignment=[])
+    group, = batch.start()
+    assert group.advance(20)["survivors"] == [entry]
+    proposal, = group.proposals
+    reader = _native.CatalogReader(str(root))
+    pair = rewrite.FullComparison(reader, group, proposal, entry, supplemental=["42"])
+    head = pair.advance(23)
+    assert head["original"]["matched"] == head["replacement"]["matched"] == 22
+    assert not head["complete"] and head["disposition"] == "inconclusive"
+    saved = pair.checkpoint()
+    assert len(saved) < 8192
+    final = pair.advance(100)
+    assert final["complete"] and final["disposition"] == "agreement"
+    assert final["published"] == 41 and final["supplemental"] == 1
+    assert "eligible" not in final["replacement"]
+    assert proposal["rewrite"]["disposition"] == "unchecked"
+    again = rewrite.FullComparison(reader, group, proposal, entry, supplemental=["42"], checkpoint=saved)
+    assert again.advance(19) == final
+    with pytest.raises(ValueError, match="checkpoint"):
+        rewrite.FullComparison(reader, group, proposal, entry, checkpoint=saved)
+    with pytest.raises(ValueError, match="supplemental"):
+        rewrite.FullComparison(reader, group, proposal, entry, supplemental=["39"])
+    stale = rewrite.FullComparison(reader, group, proposal, entry)
+    stale.advance(1)
+    next((root / "git-bfiles").iterdir()).write_bytes(b"0 0\n")
+    with pytest.raises(ValueError, match="changed"):
+        stale.advance(41)

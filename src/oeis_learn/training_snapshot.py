@@ -105,3 +105,132 @@ def restore(archive, generation, saved, digest, recovery):
         if any(summary.get(k) != v for k, v in archive.stats().items()):
             raise ValueError("inconsistent training snapshot counters")
     archive.sealed_prefix = prefix
+
+
+def sample_examples(archive, rng, limit):
+    """One normal training draw per distinct sampled entry."""
+    for entry in rng.sample(archive.entry_ids, min(limit, len(archive.entry_ids))):
+        rows = archive.training_rows[entry]
+        if len(rows) > 1:
+            pool = archive.loop_pools.get(entry)
+            if pool is not None:
+                waiting = pool.next_probe
+                if (waiting is not None and archive.request_stateful is not None
+                        and archive.request_stateful(entry, waiting)):
+                    pool.consume()
+                if pool and rng.getrandbits(2) == 0:
+                    yield entry, rows[rng.choice(pool)]
+                    continue
+        yield entry, rng.choice(rows)
+
+
+class CurrentTraining:
+    """Stable entry and structure order for a current membership generation."""
+
+    request_stateful = None
+
+    def __init__(self, db, snapshot, epoch, generation, entries=None):
+        self._db, self._snapshot, self._epoch = db, snapshot, epoch
+        self.generation = generation
+        self.revision = None
+        self.examples, self.training_rows, self.loop_pools = {}, {}, {}
+        self.support, self._receipts = {}, {}
+        where, args = ("", ()) if entries is None else (
+            " WHERE a.entry IN (SELECT value FROM json_each(?))", (json.dumps(entries),))
+        for entry, structure, verdict, revision, prompt, target, weight in db.execute("""
+                SELECT a.entry,a.structure,a.verdict,e.revision,s.prompt,e.target,json_extract(v.result,'$.weight')
+                FROM current_examples a JOIN recipient_verdicts v ON v.id=a.verdict AND v.entry=a.entry
+                JOIN fitted_evaluations e ON e.id=v.evaluation AND e.structure=a.structure
+                JOIN recipient_sources s ON s.entry=a.entry""" + where + " ORDER BY a.entry,a.structure", args):
+            if self.revision is not None and self.revision != revision:
+                raise ValueError("mixed revisions in current training generation")
+            self.revision = revision
+            row = tuple(map(tuple, json.loads(prompt))), tuple(json.loads(target)), weight
+            self.examples.setdefault(entry, {})[structure] = row
+            self.training_rows.setdefault(entry, []).append(row)
+            self.support[entry, structure] = verdict
+            self._receipts[entry, id(row)] = verdict
+        self.entry_ids = list(self.examples)
+
+    def refresh(self, entries, generation):
+        # Read a complete delta before changing references held by the learner.
+        changed = CurrentTraining(self._db, self._snapshot, self._epoch, generation, entries)
+        for entry in entries:
+            for structure, row in self.examples.pop(entry, {}).items():
+                del self.support[entry, structure], self._receipts[entry, id(row)]
+            self.training_rows.pop(entry, None)
+            self.loop_pools.pop(entry, None)
+        self.examples.update(changed.examples)
+        self.training_rows.update(changed.training_rows)
+        self.support.update(changed.support)
+        self._receipts.update(changed._receipts)
+        self.entry_ids = sorted(self.examples)
+        self.revision = changed.revision or self.revision
+        self.generation = generation
+
+    def receipt(self, entry, row):
+        return self._receipts[entry, id(row)]
+
+    def sample_examples(self, rng, limit):
+        from .compact import publication_transaction
+
+        draws = list(sample_examples(self, rng, limit))
+        with publication_transaction(self._db):
+            self._db.executemany("""UPDATE learning_use SET sampled=sampled+1,sampled_generation=?
+                                    WHERE verdict=?""",
+                                 ((self.generation, self.receipt(*draw)) for draw in draws))
+        return iter(draws)
+
+    def apply(self, sampled, version, optimizer_step):
+        """Serialize the final membership check, optimizer and usage receipt.
+
+        Draws are already counted. A withdrawn batch cannot update weights,
+        and a failed optimizer cannot advance the applied-step counters.
+        """
+        from .compact import publication_transaction
+
+        db = self._db
+        with publication_transaction(db):
+            # Take the write lock before checking epoch or active support.
+            step, previous = db.execute(
+                "UPDATE learning_state SET step=step RETURNING step,version").fetchone()
+            if previous is not None and previous != version:
+                raise ValueError("stale optimizer model version")
+            current = db.execute("SELECT snapshot,epoch,generation FROM discovery_epoch").fetchone()
+            counts = Counter(sampled)
+            if (current != (self._snapshot, self._epoch, self.generation)
+                    or any(not db.execute("""SELECT 1 FROM current_examples
+                        JOIN current_support USING(entry,structure,verdict)
+                        JOIN learning_use USING(verdict) WHERE verdict=?""", (v,)).fetchone()
+                           for v in counts)):
+                return False
+            optimizer_step()
+            db.execute("UPDATE learning_state SET step=?,version=?", (step + 1, version + 1))
+            db.executemany("""UPDATE learning_use SET used=used+?,applied_generation=?,
+                              step=?,model_version=? WHERE verdict=?""",
+                           ((n, self.generation, step + 1, version + 1, v) for v, n in counts.items()))
+            return True
+
+
+def learning_summary(db):
+    """One aggregate per supporting verdict, including its last successful use."""
+    from .attribution import recipient_route
+
+    step, version = db.execute("SELECT step,version FROM learning_state").fetchone()
+    records, offered, sampled, used = {}, set(), set(), set()
+    for row in db.execute("""SELECT v.entry,p.data,json_extract(v.result,'$.weight'),u.*
+            FROM learning_use u JOIN recipient_verdicts v ON v.id=u.verdict
+            JOIN fitted_proposals p ON p.id=v.proposal ORDER BY v.entry,v.id"""):
+        entry, proposal, weight, verdict, first, draws, last_draw, count, applied, last, model = row
+        p = json.loads(proposal)
+        records[verdict] = dict(entry=entry, weight=weight, source=p["origin"]["operation"],
+                                route=recipient_route(p, entry), offered_generation=first,
+                                sampled=draws, sampled_generation=last_draw, used=count,
+                                applied_generation=applied, step=last, model_version=model)
+        offered.add(entry)
+        if draws:
+            sampled.add(entry)
+        if count:
+            used.add(entry)
+    return dict(step=step, model_version=version, by_verdict=records,
+                offered=sorted(offered), sampled=sorted(sampled), used=sorted(used))

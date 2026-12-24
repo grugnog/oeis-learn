@@ -455,3 +455,50 @@ def test_listing_rejects_inconsistent_index_or_binding(scored, capsys, kind, fau
                   "--min-savings","-1000","--format","jsonl") == 0
     out, err = capsys.readouterr()
     assert not out and sum(json.loads(err)["unscored"].values()) == 2
+
+
+def test_current_listing_uses_sealed_support_and_counts_entries_once(catalog, tmp_path, capsys):
+    from fixtures.publication import LONG, SHORT, evaluated
+    from oeis_learn import publication
+    from oeis_learn.state import RecoveryPoints
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    state = tmp_path / "current"
+    points = RecoveryPoints(state)
+    with closing(sqlite3.connect(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        ids = publisher.publish(publication.prepare(*evaluate()))
+        more = publisher.publish(publication.prepare(*evaluate(2, assignment=["80", "1"])))
+        before = qualification.current_progress(db, {"pairs": 180, "pending": 2})
+        assert before["qualified_entries_by_band"] == {
+            "20-99": 2, "100-999": 0, "1000-9999": 0, "10000-99999": 0, "100000+": 0}
+        assert before["verification"]["first_current"] == 2 and before["verification"]["pairs"] == 180
+        assert before["verification"]["losses"] == 0 and before["sequences_solved"] == 2
+
+        def save():
+            points.save(db, dict(configuration=dict(snapshot=snapshot["snapshot"]), roots=publisher.roots()), {})
+
+        save()
+        publisher.publish(withdraw=[ids[LONG]])
+        assert qualification.current_progress(db, {})["verification"]["losses"] == 0
+        publisher.publish(withdraw=[more[LONG]])
+        after = qualification.current_progress(db, {})
+        assert after["qualified_entries_by_band"]["20-99"] == 1 and after["verification"]["losses"] == 1
+        assert after["verification"]["withdrawal"] == 2
+        save()
+        publisher.publish(withdraw=[ids[SHORT], more[SHORT]])  # unpublished tail
+
+    latest, = json_rows(capsys, state, "sequences", "--tier", "20-99")
+    assert latest["generation"] == 2 and latest["entry"] == SHORT and latest["matched"] == 20
+    assert latest["program_count"] == 2 and latest["tier"] == "20-99"
+    rows = json_rows(capsys, state, "programs", "--generation", "1", "--entry", LONG)
+    assert {row["audit_id"] for row in rows} == {ids[LONG], more[LONG]}
+    assert all(row["matched"] == 40 and row["qualification_policy"] == "oeis-original-pairs/v4" for row in rows)
+    assert not json_rows(capsys, state, "sequences", "--tier", "100000+")
+    assert invoke(state, "sequences", "--tier", "1000-10001") != 0
+    assert "tier" in capsys.readouterr().err
+
+
+def test_legacy_listing_rejects_original_only_tiers(saved, capsys):
+    assert invoke(saved, "sequences", "--tier", "10000-99999") != 0
+    assert "tier" in capsys.readouterr().err

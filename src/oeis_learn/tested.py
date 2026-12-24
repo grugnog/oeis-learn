@@ -178,7 +178,7 @@ class TestedStore:
 class RecipientResults:
     """Resolve verifier results per current recipient, never by an origin's hit."""
 
-    def __init__(self, store, reader, revision, recipients, *, split, rules, policy, binding):
+    def __init__(self, store, reader, revision, recipients, *, split, rules, policy, binding, lookup=True):
         self.store = store
         self.reader = reader
         self.revision = revision
@@ -190,7 +190,7 @@ class RecipientResults:
             source = reader.reuse_identity(entry, revision)
             key = [context, entry, source]
             self._stamps[entry] = source
-            cached = store.get("recipient", key) if source else None
+            cached = store.get("recipient", key) if source and lookup else None
             if cached is not None:
                 if not self._settled(cached):
                     store.reject("recipient", key, cached)

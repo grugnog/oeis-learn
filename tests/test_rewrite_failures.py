@@ -241,3 +241,121 @@ def test_corrupt_guest_and_missing_event_are_detected(failure_state):
         db.execute("DELETE FROM clean_events WHERE generation=1")
     with pytest.raises(ValueError, match="counts disagree"):
         export_failures(failure_state, 0, io.BytesIO())
+
+
+def test_comparison_cursor_reuse_and_replay(catalog, tmp_path):
+    from oeis_learn import attribution, matching, rewrite, rewrite_failures
+    from oeis_learn.tested import TestedStore
+
+    origin, other = "A000001", "A000002"
+    root = catalog({origin: [(i, i) for i in range(41)], other: [(i, i) for i in range(30)]})
+    reader = _native.CatalogReader(str(root))
+    directory = tmp_path / "projection"
+    snapshot = matching.project_catalog(root, directory)
+    receipt = matching.build_ranges(directory, snapshot)
+    with matching.open_ranges(directory, receipt) as path:
+        index = _native.CatalogIndex(path, receipt["digest"])
+
+    def fitted(rules):
+        batch = matching.FittedBatch(index, snapshot, rules=rules)
+        batch.register(run="test", cursor=8, entry=origin, origin=attribution.origin("model"),
+                       model_version=0, solver="fast", policy="sample", rng_ref="seed/22",
+                       structure="(program (return (add $index (int 0))))", assignment=[])
+        group, = batch.start()
+        delta = group.advance(100)
+        assert delta["survivors"] == [origin, other]
+        return group, delta
+
+    disabled, delta = fitted([])
+    bypass = rewrite.advance_comparison(reader, disabled, delta, None, 100)
+    assert bypass["complete"] and bypass["accepted"] and not bypass["comparisons"]
+    group, delta = fitted(["add-zero"])
+    with closing(TestedStore(tmp_path / "tested.sqlite")) as cache:
+        first = rewrite.advance_comparison(reader, group, delta, None, 22, cache=cache)
+        assert first["positions"] == 22 and not first["comparisons"] and not first["complete"]
+        assert not first["accepted"] and first["checkpoint"]
+        state = json.loads(json.dumps(first["checkpoint"]))
+        bad = dict(state, cursor=1)
+        with pytest.raises(ValueError, match="checkpoint"):
+            rewrite.advance_comparison(reader, group, delta, bad, 22, cache=cache)
+        finished = rewrite.advance_comparison(reader, group, delta, state, 100, cache=cache)
+        assert finished["complete"] and finished["accepted"] and finished["positions"] == 49
+        assert finished["checkpoint"] is None
+        left, right = finished["comparisons"]
+        assert [left["entry"], right["entry"]] == [origin, other]
+        assert left["status"] == right["status"] == "fresh"
+        cached = rewrite.advance_comparison(reader, group, delta, None, 100, cache=cache)
+        assert cached["complete"] and cached["accepted"] and cached["reused"] == 2
+        assert cached["positions"] == 0
+        assert [(p["status"], p["evidence"]) for p in cached["comparisons"]] == [
+            ("reused", left["evidence"]), ("reused", right["evidence"])]
+        changed, visible = fitted(["add-zero", "multiply"])
+        fresh = rewrite.advance_comparison(reader, changed, visible, None, 100, cache=cache)
+        assert fresh["reused"] == 0 and fresh["positions"] == 71
+        assert fresh["comparisons"][0]["key"] != left["key"]
+        assert rewrite_failures.full_replay(left) is None
+        metrics = RewriteMetrics()
+        metrics.observe_full(left)
+        metrics.observe_full(cached["comparisons"][1])
+        summary = metrics.snapshot(1)
+        assert summary["agreement"] == 2 and summary["fresh"] == summary["reused"] == 1
+        assert summary["published"] == 71 and summary["supplemental"] == 0
+
+
+def test_rejected_window_revokes_only_dependent_membership_and_reviews_original(catalog, tmp_path):
+    from oeis_learn import attribution, review as maintenance, rewrite_failures
+    from oeis_learn.evaluation import FittedReplay, unpack
+
+    entry, late = "A015936", "A015937"
+    root = catalog({entry: [(i, 1) for i in range(24)], late: [*[(i, 1) for i in range(24)], (1226, 1)]})
+    original = json.loads(_native.frozen_package(HISTORICAL, []))
+    original["rules"]["fuel"] = 10_000_000
+    state = tmp_path / "state"
+    with FittedReplay(root, state, rules=list(_native.DEFAULT_REWRITE_RULES)) as session:
+        proposal = dict(run="historic", cursor=2, entry=entry, origin=attribution.origin("model"),
+                        model_version=0, solver="fast", policy="sample", rng_ref="seed/22",
+                        structure=HISTORICAL, assignment=[], executable=original)
+        session.enqueue([proposal])
+        while session.step():
+            pass
+        assert session.publisher.training().entry_ids == [entry, late]
+        independent = dict(proposal, cursor=3, structure="(program (return (int 1)))")
+        del independent["executable"]
+        session.enqueue([independent])
+        while session.step():
+            pass
+        assert len(session.publisher.training().support) == 4
+        session.compare_rewrites = True
+        session.enqueue([dict(proposal, cursor=4)])
+        while session.step():
+            pass
+        failures = [unpack(blob) for blob, in session.db.execute("SELECT data FROM comparison_log")
+                    if unpack(blob)["evidence"]["disposition"] == "rejected"]
+        failure, = failures
+        assert failure["entry"] == late
+        witness = rewrite_failures.full_replay(failure)
+        assert witness["first_difference"][1]["index"] == "1226"
+        metrics = RewriteMetrics()
+        metrics.observe_full(failure)
+        assert metrics.snapshot(1)["alerts"]["resource_exhaustion"] == 1
+        assert set(failure["replay"]["trace"]).isdisjoint(session.rules)
+        assert session.compare_rewrites
+        affected = list(rewrite_failures.affected_records(session.db))
+        assert len(affected) == 1 and affected[0]["entry"] == entry
+        assert session.publisher.training().entry_ids == [entry, late]
+        assert not set(affected[0]["verdicts"]) & set(session.publisher.training().support.values())
+        assert session.db.execute("SELECT count(*) FROM membership_events WHERE kind='withdrawal'").fetchone() == (2,)
+        assert rewrite_failures.revoke_on_difference(session, failure) == 0
+        service = maintenance.Service(session)
+        maintenance.request(service.inbox, "retry", root, session.snapshot["snapshot"], "both", "once", 1, 1 << 20)
+        assert service.tick() == 1
+        lease = session.claim()
+        request = unpack(lease.results[0])
+        assert request["review"]["universal"]
+        assert request["proposals"][0]["rewrite"]["selected"]["executable"] == original
+        session.receive(lease, session.execute(lease))
+        while session.step():
+            pass
+        service.tick()
+        assert service.report("retry")["completed"] == 1
+        assert session.publisher.training().entry_ids == [entry, late]

@@ -129,9 +129,11 @@ class Novelty:
             self.remember(key, fp)
         return repeated, canonical
 
-    def record(self, prompt, budget, original, fit_policy):
+    def record(self, prompt, budget, original, fit_policy, *, allocation=None):
         subset = list(range(len(prompt["terms"])))
         context = [POLICY_VERSION, "observe", prompt, subset, budget, fit_policy]
+        if allocation is not None:
+            context.append(allocation.identity)
         _, canonical = self.observe(context, original)
         self.record_template(sha256(canonical.encode()).hexdigest())
 

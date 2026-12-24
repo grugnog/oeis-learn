@@ -101,3 +101,62 @@ def test_template_verification_reuses_prefix_and_preserves_encoding():
             with patch.object(novelty, "encode", wraps=novelty.encode) as encode:
                 assert novelty.verify_templates(saved, db, 1) == (len(keys), total)
                 assert [period, keys[0]] not in [c.args[0] for c in encode.call_args_list]
+
+
+def test_allocation_cold_mature_and_adaptive_replay():
+    import pytest
+    from oeis_learn.allocation import Allocation, Policy
+
+    with pytest.raises(ValueError):
+        Policy(independent_floor=0)
+    for adaptive in (False, True):
+        policy = Policy(independent_floor=0.25, bootstrap=32, adaptive=adaptive, smoothing=0.125)
+        control = Allocation(47)
+        trial = Allocation(47, policy)
+        assert {trial.model(True) for _ in range(32)} == {"independent"}
+        assert {control.model(True) for _ in range(1024)} == {"independent"}
+        assert trial.rate == 0.25
+        # No hidden measurements enter the policy. A replay sees just the
+        # opportunities and boolean visible-parent availability in order.
+        saved = trial.snapshot()
+        resumed = Allocation.restore(saved)
+        visible = [False] * 128 + [True] * 512
+        assert [trial.model(p) for p in visible] == [resumed.model(p) for p in visible]
+        assert trial.snapshot() == resumed.snapshot()
+        assert trial.counts["model_opportunities"] == 672
+        assert trial.counts["independent"] + trial.counts["released"] == 672
+        assert trial.counts["unused"] == trial.counts["released"] > 0
+        assert resumed.counts["visible_parents"] == 544
+        with pytest.raises(ValueError, match="migration"):
+            Allocation.restore(saved, Policy())
+        for _ in range(128):
+            resumed.model(False)
+        assert resumed.rate > 0.99 if adaptive else resumed.rate == 0.25
+
+
+def test_allocation_denominators_and_ordered_chain_replay():
+    from oeis_learn.allocation import Allocation, Policy
+
+    policy = Policy(independent_floor=0.05, bootstrap=0, stateful_share=0.5,
+                    transfer_share=1, coordinated_share=1, depth=3, release_to="stateful")
+    trial = Allocation(123, policy)
+    assert not trial.transfer(enabled=False, available=True)
+    assert not trial.transfer(enabled=True, available=False)
+    assert trial.transfer(enabled=True, available=True)
+    assert trial.counts["transfer_opportunities"] == 1
+    assert trial.counts["donor_unavailable"] == trial.counts["transfer_disabled"] == 1
+    for _ in range(64):
+        trial.model(False)
+    assert trial.counts["unused"] > 0
+    for _ in range(64):
+        trial.model(True)
+        trial.stateful()
+    assert trial.counts["released_stateful"] > 0
+    assert trial.counts["edit_opportunities"] == 64
+    assert trial.counts["coordinated_opportunities"] == 0
+    restored = Allocation.restore(trial.snapshot())
+    steps = trial.chain("refine")
+    assert restored.chain("refine") == steps
+    assert len(steps) == 3 and steps[0][0] == "refine"
+    assert trial.counts["coordinated_opportunities"] == 1
+    assert trial.counts["coordinated"] == 1

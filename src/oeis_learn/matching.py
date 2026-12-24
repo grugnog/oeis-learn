@@ -320,3 +320,18 @@ class FittedBatch:
                                     json.dumps(binding["executable"]), origins, policy=policy)
             yield FittedGroup(evaluation, binding, work, tuple(proposals), self.index,
                               self.snapshot, policy)
+
+
+def reopen_group(index, snapshot, payload):
+    """Reopen a frozen selection. Never invoke the simplifier during recovery."""
+    proposals, policy = payload["proposals"], payload["policy"]
+    binding = proposals[0]["rewrite"]["selected"]
+    if index.projection != snapshot["visible"] or json.loads(policy)[0] != snapshot["snapshot"]:
+        raise ValueError("stale visible inputs")
+    entries = sorted({p["prompt"]["entry"] for p in proposals})
+    work = index.start(binding["structure"], binding["assignment"], json.dumps(binding["executable"]),
+                       entries, policy=policy)
+    identity = bytes(_native.evaluation_identity(bytes(work.identity), snapshot["snapshot"], policy))
+    if _native.identity_digest(identity) != payload["identity"]:
+        raise ValueError("changed execution identity")
+    return FittedGroup(identity, binding, work, tuple(proposals), index, snapshot["snapshot"], policy)

@@ -246,3 +246,103 @@ def run_command(args):
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, zipfile.BadZipFile, RuntimeError) as exc:
         print(f"{args.command}: {exc}", file=sys.stderr)
         return 1
+
+
+def full_replay(row):
+    """Reproduce one full-window witness independently of current catalog data."""
+    from . import _native, rewrite
+
+    evidence, saved = row["evidence"], row["replay"]
+    guest = _native.guest_bytes()
+    if (saved["policy"] != rewrite.FULL_COMPARISON
+            or hashlib.sha256(guest).hexdigest() != saved["guest_sha256"]):
+        raise ValueError("incompatible comparison policy or guest")
+    witness = evidence.get("first_difference") or evidence.get("first_inconclusive")
+    if witness is None:
+        if evidence.get("disposition") == "rejected":
+            raise ValueError("missing comparison difference")
+        return None
+    left, right = witness["original"], witness["replacement"]
+    if left["index"] != right["index"]:
+        raise ValueError("inconsistent comparison inputs")
+    qualification.integer_key(left["index"])
+    observed = json.loads(_native.compare_frozen(
+        frozen_program(saved["original"]), frozen_program(saved["proposed"]), guest, [left["index"]]))
+    if (observed["disposition"] != evidence["disposition"]
+            or observed["first_difference"] != [left, right]):
+        raise ValueError("could not reproduce archived comparison")
+    return observed
+
+
+def restore_revocations(session):
+    """Refresh the enabled switches from the same work image as membership."""
+    from . import rewrite
+
+    db = session.db
+    db.execute("""CREATE TABLE IF NOT EXISTS rewrite_revocations(
+        version TEXT, rule TEXT, witness TEXT NOT NULL, PRIMARY KEY (version,rule))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS revoked_proposals(
+        proposal TEXT PRIMARY KEY REFERENCES fitted_proposals(id), witness TEXT NOT NULL)""")
+    configured = session.configuration["rules"]
+    version = rewrite.rule_version(configured)
+    disabled = {name for name, in db.execute(
+        "SELECT rule FROM rewrite_revocations WHERE version=?", (version,))}
+    session.rules = tuple(rule for rule in configured if rule not in disabled)
+    if disabled:
+        session.compare_rewrites = True
+
+
+def affected_selection(db, proposals):
+    """An in-flight selection cannot outlive a revocation."""
+    disabled = set(db.execute("SELECT version,rule FROM rewrite_revocations"))
+    return any((p["rewrite"]["version"], rule) in disabled
+               for p in proposals for rule in p["rewrite"]["trace"]) if disabled else False
+
+
+def affected_records(db):
+    """Enumerate each original once, preserving every recipient and prior verdict."""
+    query = """SELECT p.id,p.data,r.witness, json_group_array(v.id) FILTER(WHERE v.id IS NOT NULL)
+        FROM revoked_proposals r JOIN fitted_proposals p ON p.id=r.proposal
+        LEFT JOIN recipient_verdicts v ON v.evaluation=p.evaluation
+        GROUP BY p.id ORDER BY p.id"""
+    for proposal, data, witness, verdicts in db.execute(query):
+        saved = json.loads(data)
+        yield dict(proposal=proposal, witness=witness, entry=saved["prompt"]["entry"],
+                   original=saved["rewrite"]["original"], verdicts=sorted(json.loads(verdicts)))
+
+
+def revoke_on_difference(session, row):
+    """Quarantine observed rule dependencies, leaving unrelated support intact.
+
+    Only a replayed counterexample can disable a rule. An inconclusive window
+    still requires original fallback for its own binding.
+    """
+    if row["evidence"]["disposition"] != "rejected":
+        return 0
+    full_replay(row)
+    db = session.db
+    version = row["replay"]["version"]
+    trace = sorted(set(row["replay"]["trace"]))
+    if not trace or not set(trace) <= set(row["rules"]):
+        raise ValueError("invalid rejection trace")
+    with compact.publication_transaction(db):
+        changed = db.executemany("INSERT OR IGNORE INTO rewrite_revocations VALUES(?,?,?)",
+                                 ((version, rule, row["key"]) for rule in trace))
+        if not changed.rowcount:
+            return 0
+        db.execute("""INSERT OR IGNORE INTO revoked_proposals
+            SELECT p.id,? FROM fitted_proposals p
+            WHERE json_extract(p.data,'$.rewrite.version')=?
+                AND EXISTS(SELECT 1 FROM json_each(p.data,'$.rewrite.trace') t
+                            WHERE t.value IN (SELECT value FROM json_each(?)))""",
+                   (row["key"], version, json.dumps(trace)))
+        # Another proposal can support exactly the same selected executable
+        # independently. In that case retain its independently verified claim.
+        withdrawn = [verdict for verdict, in db.execute("""
+            SELECT c.verdict FROM current_support c JOIN recipient_verdicts v ON v.id=c.verdict
+            WHERE NOT EXISTS(SELECT 1 FROM fitted_proposals p LEFT JOIN revoked_proposals r
+                ON p.id=r.proposal WHERE p.evaluation=v.evaluation AND r.proposal IS NULL)""")]
+        if withdrawn:
+            session.publisher.publish(withdraw=withdrawn)
+        restore_revocations(session)
+        return len(withdrawn)

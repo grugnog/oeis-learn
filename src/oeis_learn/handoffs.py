@@ -1,11 +1,14 @@
-"""Opt-in scheduler diagnostics. All state belongs to the supervising thread."""
+"""Durable handoffs and opt-in diagnostics for the supervising thread."""
 
 from collections import Counter, defaultdict, deque
 from math import ceil
 from time import monotonic_ns
 
 from . import OPTIONAL_AUDIT_CAPACITY
+from .obligations import Lease, StaleLease, WorkLedger, WorkPressure
 from .timing import WorkerResources
+
+__all__ = ["Handoffs", "Lease", "StaleLease", "WorkLedger", "WorkPressure"]
 
 POOLS = {"fast": ("fast",), "solver": ("solver", "stateful"), "check": ("visible", "admit", "cross_admit")}
 LANES = {stage: lane for lane, stages in POOLS.items() for stage in stages}

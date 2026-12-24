@@ -16,6 +16,7 @@ DEFAULT_PROPOSAL_BATCH_SIZE = 64
 TRAINING_DRAW_SIZE = 8
 TRAINING_BATCH_SIZES = (8, 16, 32)
 CATALOG_PAGE_SIZE = 8
+ALLOCATION_VERSION = "visible-allocation/v1"
 DISCOVERY_ALLOCATIONS = dict(stateful_edit_share=0.125, stateful_training_share=0.25, reserved_recipient_slots=2)
 # The policy identifier is part of both saved settings and novelty keys.
 DISCOVERY_SETTINGS = dict(discovery_policy="trial", independent_draw_rate=1.0,

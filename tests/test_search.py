@@ -679,3 +679,28 @@ def test_hidden_suffix_does_not_change_visible_search(catalog, tmp_path, monkeyp
             return prompt["terms"], parent_choices(run.parents["A000001"])[0], proposals
 
     assert choices(0) == choices(123)
+
+
+def test_policy_receipt_resumes_and_hidden_suffix_cannot_change_allocations(catalog, tmp_path):
+    from contextlib import closing
+    from oeis_learn.allocation import Policy
+
+    policy = Policy(bootstrap=4, independent_floor=0.25, adaptive=True, transfer_share=1)
+    streams = []
+    for i in range(2):
+        terms = [(j, j if j < 20 else j + 20 * i) for j in range(100)]
+        path = tmp_path / f"policy-{i}"
+        root = catalog({"A000001": terms}, name=f"policy-catalog-{i}")
+        with closing(Run(root, path, "cpu", seed=7, current=True, allocation_policy=policy)) as run:
+            prompt, = run.page()
+            assert all(x == y for x, y in prompt["terms"])
+            for _ in range(50):
+                run.allocation.model(True)
+            saved = run.allocation.snapshot()
+            run.save()
+            expected = [run.allocation.model(True) for _ in range(128)]
+        with closing(Run(root, path, "cpu", current=True)) as resumed:
+            assert resumed.allocation.snapshot() == saved
+            streams.append([resumed.allocation.model(True) for _ in range(128)])
+            assert streams[-1] == expected
+    assert streams[0] == streams[1]

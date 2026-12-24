@@ -282,3 +282,147 @@ def review(
         if extension is not None and extension["prediction"] is not None:
             return dict(evidence, qualification=dict(result, possible_extension=extension["prediction"]))
     return evidence
+
+
+class FullComparison:
+    """An independent, resumable audit of one bound rewrite on one source.
+
+    The caller stores checkpoint() alongside its lease before acknowledging
+    a slice. Neither an intermediate agreement nor a supplemental observation
+    changes the selection or earns a recipient verdict.
+    """
+
+    def __init__(self, reader, group, proposal, entry, *, supplemental=(), checkpoint=None):
+        from .tested import encode
+
+        history = proposal["rewrite"]
+        if (proposal not in group.proposals or history.get("selected") != group.binding
+                or history.get("guest_sha256") != hashlib.sha256(_native.guest_bytes()).hexdigest()
+                or not history.get("proposed")):
+            raise ValueError("incompatible comparison lineage")
+        policy = encode(["full-comparison/v1", group.snapshot, group.policy,
+                         history["version"], history["rules"]]).decode()
+        self._window = reader.comparison_window(
+            entry, proposal["prompt"]["revision"], group.index.prompt(entry),
+            json.dumps(history["original"]), json.dumps(history["proposed"]),
+            policy, list(supplemental), checkpoint)
+
+    def advance(self, limit):
+        return json.loads(self._window.advance(limit))
+
+    def checkpoint(self):
+        return self._window.checkpoint()
+
+
+FULL_COMPARISON = "full-comparison/v1"
+
+
+def _comparison_pairs(group, delta):
+    """A changed binding is responsible for its own prompt and every visible hit.
+
+    Each proposal keeps a link even when two exact bound pairs share execution.
+    Retain a compact ordinal in the lease instead of the cross product.
+    """
+    hits = set(delta["survivors"])
+    for proposal in group.proposals:
+        history = proposal["rewrite"]
+        candidate = history.get("proposed")
+        if candidate and candidate == group.binding and candidate != history["original"]:
+            for entry in sorted(hits | {proposal["prompt"]["entry"]}):
+                yield proposal, entry
+
+
+def _comparison_seal(group, delta, state):
+    from .tested import encode
+
+    # Proposal IDs bind immutable origins through the parent lease. Include
+    # complete pair identities here as a second check on an imported cursor.
+    inputs = [FULL_COMPARISON, _native.identity_digest(group.identity),
+              [(p["id"], p["prompt"]["entry"], p["rewrite"]["preconditions"]["original"])
+               for p in group.proposals], delta["survivors"]]
+    return hashlib.sha256(encode([inputs, state])).hexdigest()
+
+
+def _compare_slice(reader, group, proposal, entry, saved, allowance, cache):
+    """Only reuse fully settled records under the freshly authenticated context."""
+    pair = FullComparison(reader, group, proposal, entry, checkpoint=saved)
+    prior = json.loads(pair.checkpoint())[1]
+    history = proposal["rewrite"]
+    key = [prior["identity"], prior["source"], group.snapshot, group.policy,
+           history["version"], history["rules"], history["guest_sha256"],
+           history["original"], history["proposed"], group.index.prompt(entry)]
+    if cache is not None and saved is None:
+        hit = cache.get(FULL_COMPARISON, key)
+        if hit is not None:
+            try:
+                restored = FullComparison(reader, group, proposal, entry, checkpoint=hit)
+                record = restored.advance(1) if json.loads(hit)[1]["complete"] else None
+                if record and record["complete"] and record["disposition"] != "inconclusive":
+                    return record, "reused", 0, None
+            except (ValueError, KeyError, IndexError, TypeError):
+                pass
+            cache.reject(FULL_COMPARISON, key, hit)
+    result = pair.advance(allowance)
+    advanced = result["published"] + result["supplemental"] - prior["published"] - prior["supplemental"]
+    if not result["complete"]:
+        return result, "pending", advanced, pair.checkpoint()
+    if cache is not None and result["disposition"] != "inconclusive":
+        cache.put(FULL_COMPARISON, key, pair.checkpoint())
+    return result, "fresh", advanced, None
+
+
+def advance_comparison(reader, group, delta, state, limit, *, cache=None):
+    """Advance at most limit input pairs. Emit each finished pair once.
+
+    Commit comparisons and checkpoint together. A rejected pair does not
+    truncate the remaining comparison windows. The caller restores originals
+    and restarts universal matching before publishing a failed selection.
+    """
+    from itertools import islice
+
+    from .tested import encode
+
+    if type(limit) is not int or limit < 1:
+        raise ValueError("empty comparison allowance")
+    cursor, accepted, pending = 0, True, None
+    if state is not None:
+        state = dict(state)
+        if state.pop("seal", None) != _comparison_seal(group, delta, state):
+            raise ValueError("incompatible comparison checkpoint")
+        cursor, accepted, pending = state["cursor"], state["accepted"], state["pending"]
+    rows, positions, reused = [], 0, 0
+    checkpoint = None
+    for proposal, entry in islice(_comparison_pairs(group, delta), cursor, None):
+        if positions >= limit or len(rows) >= limit:
+            checkpoint = dict(cursor=cursor, accepted=accepted, pending=pending)
+            break
+        history = proposal["rewrite"]
+        try:
+            result, status, count, continuation = _compare_slice(
+                reader, group, proposal, entry, pending, limit - positions, cache)
+        except (ValueError, OSError) as exc:
+            # Unavailable or moving inputs can never certify a rewrite.
+            if "checkpoint" in str(exc):
+                raise
+            status, count, continuation = "unavailable", 0, None
+            result = dict(complete=False, disposition="inconclusive", detail=str(exc),
+                          first_difference=None, first_inconclusive=None, first_recovery=None)
+        positions += count
+        if continuation is not None:
+            checkpoint = dict(cursor=cursor, accepted=accepted, pending=continuation)
+            break
+        accepted &= result["disposition"] in ("agreement", "improvement")
+        reused += status == "reused"
+        replay = {k: history[k] for k in ("original", "proposed", "trace", "version", "guest_sha256")}
+        replay.update(policy=FULL_COMPARISON, snapshot=group.snapshot, evaluation_policy=group.policy)
+        row = dict(proposal=proposal["id"], entry=entry, status=status, evidence=result,
+                   replay=replay, rules=history["rules"])
+        key = [FULL_COMPARISON, row["proposal"], entry, group.policy,
+               result.get("identity"), replay["version"], row["rules"]]
+        rows.append(dict(row, key=hashlib.sha256(encode(key)).hexdigest()))
+        cursor += 1
+        pending = None
+    if checkpoint is not None:
+        checkpoint["seal"] = _comparison_seal(group, delta, checkpoint)
+    return dict(complete=checkpoint is None, accepted=checkpoint is None and accepted,
+                checkpoint=checkpoint, comparisons=rows, positions=positions, reused=reused)

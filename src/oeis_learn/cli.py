@@ -42,7 +42,11 @@ def main(argv=None):
                                   const="full", help="enable full cross-target matching")
             matching.add_argument("--cross-target-mode", choices=CROSS_TARGET_MODES,
                                   help="check other entries, retain only visible hits as parents, or disable matching")
-            command.add_argument("--archive-transfer", action="store_true", help="use verified donor programs in a share of edit slots")
+            command.add_argument("--maintenance", choices=("off", "follow"))
+            command.add_argument("--review-workers", type=positive_integer)
+            command.add_argument("--review-bytes", type=positive_integer)
+            command.add_argument("--archive-transfer", action="store_true", default=None,
+                                 help="enable verified donor edits on a new run, preserved on resume")
             command.add_argument("--compare-rewrites", action="store_true",
                                  help="test simplification by comparing changed programs against their originals before qualification")
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
@@ -86,6 +90,18 @@ def main(argv=None):
             command.add_argument("--entry", required=name == "replay")
     from . import listing, qualification
 
+    related = commands.add_parser("related", help="rank donor programs in one saved publication")
+    related.add_argument("--state", required=True)
+    related.add_argument("--generation", required=True, type=positive_integer)
+    related.add_argument("--catalog", required=True)
+    query = related.add_mutually_exclusive_group(required=True)
+    query.add_argument("--entry", metavar="A000000")
+    query.add_argument("--program", metavar="FILE", help="legal structure or JSON with structure and optional assignment")
+    related.add_argument("--target", metavar="A000000", help="visible prompt for a program query")
+    related.add_argument("--mode", choices=("structure", "encoder", "writer", "combined"), default="combined")
+    related.add_argument("--group", choices=("entry", "program"), default="entry")
+    related.add_argument("--limit", type=positive_integer, default=20)
+    related.add_argument("--format", choices=("text", "json"), default="text")
     score = commands.add_parser("score-model", help="verify and score active or preserved weights on CPU")
     score.add_argument("--state", required=True)
     selected = score.add_mutually_exclusive_group(required=True)
@@ -102,6 +118,15 @@ def main(argv=None):
     export.add_argument("--output", required=True, help="new ZIP path or - for binary stdout")
     replay = commands.add_parser("replay-rewrite-failures", help="reproduce archived first differences on CPU")
     replay.add_argument("--input", required=True, help="trusted ZIP from export-rewrite-failures")
+    migrate = commands.add_parser("migrate", help="preview or activate a stopped publication")
+    migrate.add_argument("--state", required=True)
+    migrate.add_argument("--catalog", required=True)
+    migrate.add_argument("--destination", required=True)
+    migrate.add_argument("--archive-transfer", action=argparse.BooleanOptionalAction,
+                         help="explicitly change donor availability for the new epoch")
+    mode = migrate.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--preview", action="store_true")
+    mode.add_argument("--apply", metavar="DIGEST")
     reports = commands.add_parser("list", help="browse solutions from a completed save")
     kinds = reports.add_subparsers(dest="kind", required=True)
     for kind in ("sequences", "programs"):
@@ -109,7 +134,8 @@ def main(argv=None):
         report.add_argument("--state", required=True, help="state directory")
         report.add_argument("--generation", type=positive_integer, help="completed save (default: latest)")
         report.add_argument("--category", choices=listing.CATEGORIES, default="qualified")
-        report.add_argument("--tier", choices=qualification.BANDS, action="append", default=[],
+        report.add_argument("--tier", choices=tuple(dict.fromkeys(qualification.BANDS + qualification.CURRENT_BANDS)),
+                            action="append", default=[],
                             help="include qualified programs in this tier (repeatable)")
         report.add_argument("--catalog", help="pinned catalog for keyword and score queries")
         report.add_argument("--include-keyword", action="append", default=[], help="require each keyword")
@@ -128,7 +154,11 @@ def main(argv=None):
     benchmark.add_argument("--end", type=positive_integer, required=True)
     build = commands.add_parser("build-catalog", help="fetch and verify a pinned OEIS Git/LFS catalog")
     build.add_argument("--config", required=True, help="oeis-corpus/v1 JSON configuration")
+    from . import review
+    review.register(commands, positive_integer)
     args = parser.parse_args(argv)
+    if args.command == "review":
+        return review.dispatch(args)
     if args.command == "run":
         manual = any(n is not None for n in (args.fast_workers, args.solver_workers, args.check_workers))
         if args.auto_workers is None:
@@ -147,6 +177,13 @@ def main(argv=None):
         report = prepare(Path.cwd(), read(args.config))
         print(json.dumps(report))
         return 0 if report["status"] == "COMPLETE" else 2
+    if args.command == "related":
+        if args.entry and args.target:
+            parser.error("--target requires --program")
+        return listing.run_related(args)
+    if args.command == "migrate":
+        from . import migration
+        return migration.command(args)
     if args.command == "list":
         return listing.run_listing(args)
     if args.command in ("export-rewrite-failures", "replay-rewrite-failures"):

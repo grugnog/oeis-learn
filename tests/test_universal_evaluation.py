@@ -467,3 +467,217 @@ def test_concurrent_consumers_charge_a_shared_call_to_one_stage(catalog, tmp_pat
     for group, prior in zip(groups, (a, b)):
         after = group.advance(1)
         assert after["calls"] == prior["calls"] and after["new_calls"] == 0
+
+
+def test_unfinished_visible_slice_restores_across_owners(catalog, tmp_path):
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    index, snapshot = indexed(root, tmp_path / "index")
+    group = fitted(index, snapshot, 1)
+    assert not group.advance(9)["complete"]
+    saved = group.work.snapshot()
+    del group
+    group = fitted(index, snapshot, 1)
+    group.work.restore(saved)
+    delta = group.advance(11)
+    assert delta["complete"] and delta["new_calls"] == 11
+    assert json.loads(group.work.stats())["restored"] == 9
+    with pytest.raises(ValueError):
+        fitted(index, snapshot, 2, COUNT).work.restore(saved)
+
+
+def replay_fits():
+    for n, op in enumerate(attribution.OPERATIONS, 1):
+        if op != "unknown":
+            yield dict(run="replay", cursor=n, entry="A000001", solver="fast", model_version=12,
+                       policy="standard", origin=attribution.origin(op), rng_ref=f"seed/8/{n}",
+                       structure=IDENTITY, assignment=[])
+
+
+def test_durable_evaluation_requeues_only_unacknowledged_slices(catalog, tmp_path):
+    from oeis_learn.run import FittedReplay
+
+    root = catalog({"A000001": [(i, i + (i == 2)) for i in range(40)],
+                    "A000002": [(i, i) for i in range(24)],
+                    "A000003": [(i, i) for i in range(46)],
+                    "A000004": [(i, i + (i == 23)) for i in range(43)]})
+    state = tmp_path / "out"
+    rows = list(replay_fits())
+    rows.append(dict(rows[0], cursor=100, assignment=None))
+    with FittedReplay(root, state, slice_limit=7) as session:
+        assert session.enqueue(rows) == 1
+        assert session.enqueue(rows) == 0
+        with pytest.raises(ValueError, match="conflict"):
+            session.enqueue([dict(rows[0], model_version=99)])
+        assert session.ledger.pending() == 1
+        first = session.claim()
+        reply = session.execute(first)
+        session.receive(first, reply)
+        assert session.stats()["guest_calls"] == 7
+        stale = session.claim()
+        late = session.execute(stale)
+    with FittedReplay(root, state, slice_limit=7) as session:
+        with pytest.raises(ValueError):
+            session.receive(stale, late)
+        while session.stats()["guest_calls"] < 25:
+            session.step()
+        assert session.ledger.pending() == 1
+        session.save(dict(order=[8], policy="fixed"))
+        session.drain()
+        assert session.ledger.pending() == 0
+        one = session.publisher.verify()
+        assert session.stats()["guest_calls"] == 46
+        assert set(session.publisher.training().entry_ids) == {"A000002", "A000003"}
+    with FittedReplay(root, state, slice_limit=7, restore=True) as session:
+        assert session.saved == dict(order=[8], policy="fixed")
+        assert session.ledger.pending() == 1
+        session.drain()
+        assert session.stats()["guest_calls"] == 46
+        assert session.publisher.verify() == one
+        assert session.enqueue(rows) == 0
+
+
+def test_authenticated_slices_cannot_skip_or_publish_bad_frames(catalog, tmp_path):
+    from oeis_learn.run import FittedReplay
+
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    with FittedReplay(root, tmp_path / "out", slice_limit=64) as session:
+        session.enqueue(replay_fits())
+        job = session.claim()
+        reply = session.execute(job)
+        before = session.publisher.roots()
+        with pytest.raises(ValueError):
+            session.receive(job, reply[:-1])
+        assert session.publisher.roots() == before
+        assert session.ledger.pending() == 1
+        session.receive(job, reply)
+        session.drain()
+        assert len(session.publisher.training().entry_ids) == 1
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_process_pool_publishes_every_earned_binding(catalog, tmp_path, workers):
+    from oeis_learn.run import FittedReplay
+
+    root = catalog({f"A{i:06}": [(n, n if i != 1 else n + (n == 3)) for n in range(24)]
+                    for i in range(1, 1002)})
+    fits = list(replay_fits())
+    fits.append(dict(fits[0], structure="(program (return (int 1)))", cursor=100))
+    with FittedReplay(root, tmp_path / "run", slice_limit=7) as session:
+        session.enqueue(fits)
+        session.drain(workers=workers)
+        assert len(session.publisher.training().entry_ids) == 1000
+        assert session.stats()["guest_calls"] == 24 + 12
+        assert session.ledger.pending() == 0
+        session.publisher.verify()
+
+
+def test_current_run_real_fits_optimizer_order_and_pending_recovery(catalog, tmp_path):
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, i + (i == 1)) for i in range(40)],
+                    "A000002": [(i, i) for i in range(25)], "A000003": [(i, i) for i in range(50)]})
+    state = tmp_path / "train"
+    opts = dict(current=True, fast_workers=1, solver_workers=1, check_workers=2, archive_transfer=True)
+    with Run(root, state, "cpu", seed=123, **opts) as run:
+        prompt = json.loads(run.reader.page("", 1))[0]["prompt"]
+        for op in attribution.OPERATIONS:
+            if op != "unknown":
+                run.submit(prompt, IDENTITY, tags=attribution.origin(op))
+        run.drain()
+        assert set(run.archive.entry_ids) == {"A000002", "A000003"}
+        assert run.counts.get("A000001") == 19
+        assert run.archive.publisher.learning()["used"] == ["A000002","A000003"]
+        assert run.writer.version == 1
+        run.submit(prompt, "(program (return (int 1)))")
+        rng, trained = run.rng.getstate(), run.learning_rng.getstate()
+        run.maybe_save()
+    with Run(root, state, "cpu", **opts) as run:
+        assert run.writer.version == 1
+        assert run.rng.getstate() == rng and run.learning_rng.getstate() == trained
+        assert set(run.archive.entry_ids) == {"A000002", "A000003"}
+        run.drain()
+        assert not run.archive.ledger.pending()
+        assert run.archive.generation >= 1
+        run.batch()
+        run.drain()
+        assert run.writer.version >= 2
+
+
+def test_corrupt_newest_work_generation_uses_exact_predecessor(catalog, tmp_path):
+    from oeis_learn.evaluation import FittedReplay
+
+    root = catalog({"A000001": [(i, i) for i in range(70)]})
+    path = tmp_path / "state"
+    with FittedReplay(root, path, slice_limit=8) as replay:
+        replay.enqueue(replay_fits())
+        assert replay.step()
+        replay.save(dict(position=1))
+        initial = replay.stats()["guest_calls"]
+        replay.drain()
+        generation = replay.save(dict(position=2))
+        (replay.points.root / generation["work"]).write_bytes(b"torn")
+    with FittedReplay(root, path, restore=True, slice_limit=8) as replay:
+        assert replay.saved["position"] == 1 and replay.rejected
+        assert replay.stats()["guest_calls"] == initial
+        replay.drain()
+        # The exact successful proof remains reusable outside the torn learner generation.
+        assert replay.stats()["guest_calls"] == 20 and replay.stats()["reused"] == 1
+        assert replay.publisher.training().entry_ids == ["A000001"]
+
+
+def test_evaluator_backpressure_and_staged_arguments(catalog, tmp_path, monkeypatch):
+    from oeis_learn import native_workers
+    from oeis_learn.evaluation import FittedReplay, worker_slice
+    from oeis_learn.obligations import WorkPressure
+
+    root = catalog({"A000001": [(i, i) for i in range(80)]})
+    fits = list(replay_fits())
+    more = [dict(fits[0], cursor=100, structure="(program (return (int 1)))")]
+    with FittedReplay(root, tmp_path / "state", max_pending=1, slice_limit=8) as replay:
+        replay.enqueue(fits)
+        with pytest.raises(WorkPressure):
+            replay.enqueue(more)
+        monkeypatch.setattr(native_workers, "MAX", len(replay.ledger.get(
+            replay.db.execute("SELECT id FROM work_items").fetchone()[0]).results[0]) * 3)
+        job = replay.job(replay.claim())
+        assert job["packed"]
+        attempt = job["lease"].attempt
+        replay.complete(job, None, "worker_failure")
+        assert not list(replay.spool.iterdir())
+        job = replay.job(replay.claim())
+        assert job["lease"].attempt >= attempt
+        replay.complete(job, worker_slice(replay.worker, job), None)
+        assert not list(replay.spool.iterdir())
+        replay.drain()
+        assert replay.enqueue(more) == 1
+        replay.drain()
+        assert not replay.ledger.pending()
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_compare_each_recipient_before_publication(catalog, tmp_path, monkeypatch, rejected):
+    from oeis_learn.evaluation import FittedReplay
+
+    program = "(program (return (add $index (int 0))))"
+    root = catalog({f"A{i:06}": [(n, n) for n in range(31)] for i in (1, 2)})
+    original = rewrite.advance_comparison
+
+    def compare(*args, **kwargs):
+        answer = original(*args, **kwargs)
+        if answer["complete"] and rejected:
+            answer["accepted"] = False
+        return answer
+
+    monkeypatch.setattr(rewrite, "advance_comparison", compare)
+    state = tmp_path / "state"
+    with FittedReplay(root, state, slice_limit=8, compare_rewrites=True) as replay:
+        replay.enqueue([dict(next(replay_fits()), structure=program)])
+        for _ in range(5):
+            assert replay.step()
+        assert not replay.publisher.training().entry_ids
+        replay.save(dict(version=1))
+    with FittedReplay(root, state, restore=True, slice_limit=8, compare_rewrites=True) as replay:
+        replay.drain()
+        assert replay.db.execute("SELECT count(*) FROM comparison_log").fetchone()[0] == 2
+        assert list(replay.publisher.training().examples["A000001"]) == [program if rejected else IDENTITY]
+        assert replay.publisher.verify()

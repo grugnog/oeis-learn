@@ -124,6 +124,19 @@ if [[ $(podman image inspect --format '{{ index .Config.Labels "org.opencontaine
     exit 1
 fi
 
+# Current checkpoints carry their own versioned proposal policy.
+if [[ ! -d "$state/recovery" ]]; then
+    run_options+=(--archive-transfer)
+fi
+if [[ -n ${OEIS_MAINTENANCE:-} ]]; then
+    run_options+=(--maintenance "$OEIS_MAINTENANCE")
+fi
+if [[ -n ${OEIS_REVIEW_WORKERS:-} ]]; then
+    run_options+=(--review-workers "$OEIS_REVIEW_WORKERS")
+fi
+if [[ -n ${OEIS_REVIEW_BYTES:-} ]]; then
+    run_options+=(--review-bytes "$OEIS_REVIEW_BYTES")
+fi
 if [[ -n ${OEIS_SOLVER_FIT_SECONDS:-} ]]; then
     run_options+=(--solver-fit-seconds "$OEIS_SOLVER_FIT_SECONDS")
 fi
@@ -135,7 +148,7 @@ command=(podman --runtime=crun run "${detach[@]}" --rm --init --name "$container
     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=sha256:$image" \
     "$image" run --catalog /catalog --state /state --device hip --log-progress \
     "${workers[@]}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
-    --training-batch-size "${OEIS_TRAINING_BATCH_SIZE:-32}" --archive-transfer \
+    --training-batch-size "${OEIS_TRAINING_BATCH_SIZE:-32}" \
     "${run_options[@]}")
 if [[ ${#detach[@]} == 0 && -t 1 ]]; then
     # Podman forwards Ctrl-C to the learner. Keep draining its output through the final save.

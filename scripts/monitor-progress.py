@@ -16,7 +16,8 @@ from pathlib import Path
 # The host monitor runs outside the training container without native dependencies.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src' / 'oeis_learn'))
 try:
-    from discovery_windows import failure_window, occupancy_window, window as discovery_window
+    from discovery_windows import (CURRENT_BANDS, failure_window, occupancy_window,
+                                   verification_window, window as discovery_window)
 finally:
     sys.path.pop(0)
 
@@ -39,9 +40,27 @@ METRICS = QUALIFIED + (
 )
 
 
+ORIGINAL = (
+    ("Qualified 100,000+ terms", "100000+", "/h"),
+    ("Qualified 10,000–99,999 terms", "10000-99999", "/h"),
+    ("Qualified 1,000–9,999 terms", "1000-9999", "/h"),
+    *QUALIFIED[1:],
+)
+CURRENT_METRICS = ORIGINAL + (
+    ("First current IDs", "first_current", "/h"),
+    ("Restored IDs", "restoration", "/h"),
+    ("Lost IDs", "losses", "/h"),
+    ("Reclassified IDs", "reclassifications", "/h"),
+    ("Proof withdrawals", "withdrawal", "/h"),
+    ("Pairs checked", "pairs", "/s"),
+    ("Checks returned", "checked", "/s"),
+) + METRICS[len(QUALIFIED) + 2:]
+
+
 def counts(row):
     sources = row.get("proposal_sources") or {}
     return {
+        **row.get("verification", {}),
         **row["qualified_entries_by_band"],
         "full_matches": row.get("full_matches"),
         "possible_extensions": row.get("possible_extensions"),
@@ -54,8 +73,8 @@ def counts(row):
     }
 
 
-def rate(value, old, seconds, unit):
-    if seconds <= 0 or value is None or old is None or value < old:
+def rate(value, old, seconds, unit, *, signed=False):
+    if seconds <= 0 or value is None or old is None or (value < old and not signed):
         return "—"
     return f"{(value - old) / seconds * (3600 if unit == '/h' else 1):,.1f}{unit}"
 
@@ -209,6 +228,13 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
     def ink(text, code):
         return f"\033[{code}m{text}\033[0m" if color else text
 
+    original = "verification" in current
+    if original:
+        try:
+            verification_window(previous, current)
+            verification_window(first, current)
+        except ValueError:
+            first = previous = current
     window = current["elapsed_seconds"] - previous["elapsed_seconds"]
     watched = current["elapsed_seconds"] - first["elapsed_seconds"]
     total, before, start = (counts(row) for row in (current, previous, first))
@@ -221,19 +247,40 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
         # Share the first 36 columns so long band names and large proposal counts both fit.
         left = f"{label:<{35 - len(number)}} {number}"
         if compact:
+            if original:
+                label = label.removeprefix("Qualified ")
+                return f"{label:<18} {number:>8} {change:>6} {recent:>9}"
             return f"{left} {recent:>9}"
         return f"{left} {change:>10} {recent:>13} {average:>13}"
 
     header = columns("Metric", "Total", "Change", "Rate" if compact else "Window rate", "Watch avg")
     lines = [ink(title, "1;36"), f"Window {window:,.0f}s   ·   watched {watched / 60:,.1f} min", header]
-    for label, key, unit in METRICS:
-        value, old = total[key], before[key]
-        change = f"{value - old:+,}" if window > 0 and old is not None and value is not None and value >= old else "—"
+    if original:
+        lines.insert(1, f"Catalog {current['catalog_snapshot'][:12]}   ·   epoch {current['policy_epoch']}"
+                        f"   ·   membership {current['membership_generation']}   ·   v4")
+    for label, key, unit in (CURRENT_METRICS if original else METRICS):
+        value, old = total.get(key), before.get(key)
+        signed = original and key in (*CURRENT_BANDS, "sequences_solved", "verified_structures")
+        comparable = window > 0 and old is not None and value is not None and (signed or value >= old)
+        change = f"{value - old:+,}" if comparable else "—"
         number = f"{value:,}" if value is not None else "—"
-        recent = rate(value, old, window, unit)
-        average = rate(value, start[key], watched, unit)
+        recent = rate(value, old, window, unit, signed=signed)
+        average = rate(value, start.get(key), watched, unit, signed=signed)
         line = columns(label, number, change, recent, average)
-        lines.append(ink(line, "1;32") if key == "1000-10001" else line)
+        lines.append(ink(line, "1;32") if key in ("1000-10001", "100000+") else line)
+
+    if original:
+        verification = current["verification"]
+        lines.append(f"Pending checks {verification.get('pending_checks', '—')}"
+                     f"   ·   obligations {verification.get('pending', '—')}"
+                     f"   ·   parked {verification.get('parked', '—')}"
+                     f"   ·   oldest {verification.get('oldest_age', '—')} ticks")
+        details = (("stale", "Stale"), ("missing_source", "Unavailable"), ("source_limited", "Limited"),
+                   ("exhausted", "Exhausted"), ("restoration", "Restored"))
+        line = "   ·   ".join(f"{label} {verification[key]:,}" for key, label in details
+                              if verification.get(key) is not None)
+        if line:
+            lines.append(line)
 
     if "discovery_clock" in current:
         try:
@@ -332,7 +379,15 @@ def monitor(stream, out, interval=60):
             display(worker_lines(row))
             continue
         bands = row.get("qualified_entries_by_band") if isinstance(row, dict) else None
-        if not isinstance(bands, dict) or not all(isinstance(bands.get(key), int) for _, key, _ in QUALIFIED):
+        if not isinstance(bands, dict):
+            continue
+        original = "verification" in row
+        expected = set(CURRENT_BANDS) if original else {k for _, k, _ in QUALIFIED}
+        if set(bands) != expected or any(type(n) is not int or n < 0 for n in bands.values()):
+            continue
+        if original and (not isinstance(row["verification"], dict)
+                         or not isinstance(row.get("catalog_snapshot"), str)
+                         or "policy_epoch" not in row or "membership_generation" not in row):
             continue
         elapsed = row.get("elapsed_seconds")
         if not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed):
@@ -342,7 +397,18 @@ def monitor(stream, out, interval=60):
                  or ("worker_occupancy" in current and "worker_occupancy" in row
                      and current["worker_occupancy"]["session_start_ns"] != row["worker_occupancy"]["session_start_ns"])
                  or elapsed < current["elapsed_seconds"]
-                 or any(bands[key] < current["qualified_entries_by_band"][key] for _, key, _ in QUALIFIED))
+                 or original != ("verification" in current)
+                 or row.get("qualification_policy") != current.get("qualification_policy"))
+        if not reset:
+            if original:
+                try:
+                    verification_window(current, row)
+                except (ValueError, TypeError):
+                    reset = True
+            else:
+                reset = any(bands[key] < current["qualified_entries_by_band"][key] for key in bands)
+        if reset and current is not previous and current is not None and "verification" in current:
+            draw_report()
         current, received = row, time.monotonic()
         if reset:
             first = previous = current

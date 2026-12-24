@@ -76,6 +76,21 @@ class RewriteMetrics:
                 counts[disposition] += 1
                 self.rule_reasons[rule][reason] += 1
 
+    def observe_full(self, row):
+        """One denominator per completed binding/recipient comparison."""
+        result = row["evidence"]
+        witness = result.get("first_difference") or result.get("first_inconclusive")
+        comparison = None
+        if result["complete"]:
+            pair = [witness["original"], witness["replacement"]] if witness else None
+            comparison = dict(first_difference=pair)
+            self.totals.update(published=result["published"], supplemental=result["supplemental"])
+        elif row["status"] != "unavailable" or result["disposition"] != "inconclusive":
+            raise ValueError("comparison has not settled")
+        self.observe(dict(disposition=result["disposition"], comparison=comparison,
+                          trace=row["replay"]["trace"], coverage=dict(mode=row["status"]),
+                          detail=result.get("detail", "")))
+
     def snapshot(self, generation):
         return dict(
             self.totals, generation=generation, alerts=dict(self.alerts), by_reason=dict(self.reasons),

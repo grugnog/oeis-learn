@@ -31,14 +31,9 @@ def check_stopped_format(path):
 def open_reader(state, *, immutable=False):
     path = Path(state) / "archive.sqlite"
     check_stopped_format(path)
-    uri = path.resolve().as_uri() + "?mode=ro"
     if immutable:
-        for suffix in ("-wal", "-journal"):
-            sidecar = path.with_name(path.name + suffix)
-            if sidecar.exists() and sidecar.stat().st_size:
-                raise ValueError(f"immutable source has a nonempty SQLite {suffix[1:].upper()}")
-        uri += "&immutable=1"
-    return sqlite3.connect(uri, uri=True)
+        return immutable_image(path)
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
 
 
 def check_format(db):
@@ -90,3 +85,31 @@ def publication(db, generation):
                    run_id=status["run_id"], model_version=status["model_version"],
                    source_revision=status.get("source_revision"))
     return receipt, status, bundle
+
+
+def stopped(root, *, current):
+    """Pin the same writer lock as the producing version, without creating it."""
+    import fcntl
+
+    path = Path(root) / ("publisher.lock" if current else "writer.lock")
+    if not path.is_file() or path.is_symlink():
+        raise ValueError("cannot establish ownership of a stopped publication")
+    guard = path.open("rb")
+    try:
+        fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as exc:
+        guard.close()
+        raise ValueError("migration requires a stopped publication") from exc
+    return guard
+
+
+def immutable_image(path):
+    """Read a standalone SQLite image without creating a journal or SHM file."""
+    path = Path(path)
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"missing or indirect source image {path.name}")
+    for suffix in ("-wal", "-journal"):
+        sidecar = path.with_name(path.name + suffix)
+        if sidecar.exists() and sidecar.stat().st_size:
+            raise ValueError(f"immutable source has a nonempty SQLite {suffix[1:].upper()}")
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)

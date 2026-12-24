@@ -466,3 +466,72 @@ def test_prompt_identity_survives_batch_update_and_restore(reverse):
             saved = model.capture()
             model = Learner("cpu")
             model.restore(saved, trained=True)
+
+
+def test_current_offers_draws_withdrawals_and_committed_use(catalog, tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from random import Random
+
+    from fixtures.publication import LONG, SHORT, evaluated
+    from oeis_learn import publication
+    from oeis_learn.learning import Learner
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    batch = publication.prepare(*evaluate())
+    model = Learner("cpu")
+    rng = Random(11)
+    path = tmp_path / "current.sqlite"
+    with closing(sqlite3.connect(path)) as db:
+        publisher = publication.Publisher(db, snapshot)
+        receipts = publisher.publish(batch)
+        assert publisher.publish(batch) == receipts
+        assert publisher.learning()["offered"] == [SHORT, LONG]
+        assert publisher.learning()["sampled"] == publisher.learning()["used"] == []
+        active = publisher.training()
+        assert model.writer.version == 0
+        # Drawn and differentiated, but the optimizer never commits.
+        with monkeypatch.context() as patch:
+            def fail():
+                raise RuntimeError("optimizer failed")
+
+            patch.setattr(model.optimizer, "step", fail)
+            with pytest.raises(RuntimeError, match="optimizer failed"):
+                model.update(active, rng, (2,))
+        learning = publisher.learning()
+        assert learning["sampled"] == [SHORT, LONG] and not learning["used"]
+        assert learning["step"] == model.writer.version == 0
+        assert not model.encoder.training and not model.writer.training
+        before = [p.detach().clone() for p in model.parameters]
+        # Withdraw after sampling, just before applying gradients.
+        with monkeypatch.context() as patch:
+            backward = torch.Tensor.backward
+
+            def withdraw(*args, **kwargs):
+                backward(*args, **kwargs)
+                publisher.publish(withdraw=[receipts[SHORT]])
+
+            patch.setattr(torch.Tensor, "backward", withdraw)
+            assert model.update(active, rng, (2,)) == 0
+        assert model.writer.version == 0 and not publisher.learning()["used"]
+        assert all(torch.equal(p, q) for p, q in zip(model.parameters, before))
+        assert model.update(publisher.training(), rng, (2,)) == 1
+        assert any(not torch.equal(p, q) for p, q in zip(model.parameters, before))
+        assert model.optimizer.state and model.writer.version == 1
+        learning = publisher.learning()
+        assert learning["step"] == 1 and learning["used"] == [LONG]
+        applied = learning["by_verdict"][receipts[LONG]]
+        assert applied["used"] == 1 and applied["sampled"] == 3
+        assert applied["weight"] == 20 / 100 and applied["source"] == "model"
+        assert applied["route"] == "cross_target" and applied["model_version"] == 1
+        assert applied["applied_generation"] == publisher.training().generation
+        saved, state, roots = model.capture(), rng.getstate(), publisher.verify()
+    with closing(sqlite3.connect(path)) as db:
+        publisher = publication.Publisher(db, snapshot)
+        assert publisher.verify() == roots and publisher.learning() == learning
+        restored = Learner("cpu")
+        restored.restore(saved, trained=True)
+        rng.setstate(state)
+        assert restored.update(publisher.training(), rng, (2,)) == 1
+        assert publisher.learning()["step"] == restored.writer.version == 2
+        assert publisher.learning()["used"] == [LONG]

@@ -132,7 +132,7 @@ class Endpoint:
         self.peak_bytes = None
 
     def send(self, stage, jobs, *, wall, fit=0, identity=None, measured=False):
-        single = stage in ("solver", "stateful", "admit", "cross_admit")
+        single = stage in ("solver", "stateful", "admit", "cross_admit") or any("evaluation" in j for j in jobs)
         wall_ns, fit_ns = budget_ns(wall), budget_ns(fit)
         requests = {}
         batch = []
@@ -346,3 +346,45 @@ if __name__ == "__main__":
     if pages is not None:
         _native.configure_indexed(pages)
     entry(child, catalog, handler)
+
+
+def advance_context(lease):
+    return (lease.queue, lease.work_id, lease.owner, lease.epoch, lease.attempt, lease.cursor)
+
+
+def frame_advance(lease, payload):
+    """A bounded stream for a single cut of an evaluation."""
+    frames = []
+    _native.advance_frames(*advance_context(lease), payload, frames.append, max_bytes=1 << 20)
+    return frames
+
+
+def receive_advance(lease, frames, persist):
+    receiver = _native.AdvanceReceiver(*advance_context(lease), max_bytes=1 << 20)
+    chunks = bytearray()
+    for frame in frames:
+        receiver.push(frame, chunks.extend)
+    return receiver.finish(lambda count, size, checksum: persist(chunks, bytes(checksum)))
+
+
+def stage_frames(path, frames):
+    """Keep large replies off the supervisor socket. Missing files leave the lease live."""
+    if sum(map(len, frames)) < MAX // 4:
+        return frames
+    with open(path, "xb") as f:
+        for frame in frames:
+            f.write(len(frame).to_bytes(4, "big"))
+            f.write(frame)
+    return None
+
+
+def read_frames(path):
+    with open(path, "rb") as f:
+        while header := f.read(4):
+            size = int.from_bytes(header, "big")
+            if len(header) != 4 or not 0 < size <= MAX:
+                raise ValueError("invalid staged frame")
+            chunk = f.read(size)
+            if len(chunk) != size:
+                raise ValueError("truncated staged frame")
+            yield chunk

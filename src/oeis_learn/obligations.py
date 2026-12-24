@@ -1,0 +1,386 @@
+"""Single-publisher continuation storage for the native work scheduler.
+
+A work ID identifies a demand under the caller's frozen input versions.
+Spans are half-open ordinal ranges in that version. The opaque result objects
+are ordered by their references in a manifest, even if a payload repeats.
+The ledger stores only outstanding work. Evidence owns completed receipts.
+"""
+
+from itertools import chain
+from dataclasses import dataclass, field, replace
+
+from . import _native
+from .compact import publication_transaction
+
+
+class StaleLease(ValueError):
+    """A handoff no longer owns the indicated continuation."""
+
+
+class WorkPressure(BufferError):
+    """Keep the prior owner and drain or make room before retrying."""
+
+
+@dataclass(frozen=True, slots=True)
+class Lease:
+    work_id: str
+    versions: bytes
+    queue: str
+    spans: tuple[tuple[int, int], ...]
+    cursor: int
+    results: tuple[bytes, ...]
+    owner: str | None
+    state: str
+    reason: str
+    epoch: int
+    attempt: int
+    allowance: int
+    limit: int
+    age: int = field(compare=False)  # time passes while a worker holds this lease
+
+
+@dataclass(frozen=True, slots=True)
+class _Item:
+    manifest: _native.Obligation
+    size: int
+    born: int
+    waiting: int
+    owner: str | None
+    state: str
+    reason: str
+    epoch: int
+    attempt: int
+    allowance: int
+    limit: int
+
+
+_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS work_clock(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), tick INTEGER NOT NULL,
+        turn INTEGER NOT NULL, used INTEGER NOT NULL CHECK(used>=0)) STRICT""",
+    "INSERT OR IGNORE INTO work_clock VALUES(1,0,0,0)",
+    """CREATE TABLE IF NOT EXISTS work_items(
+        id TEXT PRIMARY KEY, demand TEXT NOT NULL, execution BLOB NOT NULL,
+        queue TEXT NOT NULL, manifest BLOB NOT NULL,
+        born INTEGER NOT NULL, waiting INTEGER NOT NULL, owner TEXT,
+        state TEXT NOT NULL CHECK(state IN ('ready','leased','parked')),
+        reason TEXT NOT NULL, epoch INTEGER NOT NULL, attempt INTEGER NOT NULL,
+        allowance INTEGER NOT NULL, slice_limit INTEGER NOT NULL,
+        CHECK((state='leased')=(owner IS NOT NULL))) STRICT""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS work_lease ON work_items(execution) WHERE state='leased'",
+    "CREATE INDEX IF NOT EXISTS work_demand ON work_items(demand)",
+    "CREATE INDEX IF NOT EXISTS work_fifo ON work_items(waiting,id) WHERE state='ready'",
+    "CREATE INDEX IF NOT EXISTS work_class ON work_items(queue,waiting,id) WHERE state='ready'",
+    """CREATE TABLE IF NOT EXISTS work_objects(
+        digest BLOB PRIMARY KEY, payload BLOB NOT NULL, pins INTEGER NOT NULL CHECK(pins>0)) STRICT""",
+)
+
+
+def _address(payload):
+    content = _native.identity_bytes("obligation-result/v1", [payload])
+    return bytes.fromhex(_native.identity_digest(content))
+
+
+class WorkLedger:
+    """Use the publisher's SQLite connection. Begin an outer transaction to
+    combine transitions with evidence. A standalone operation is atomic too.
+    Call recover() only when taking over a stopped publisher's outstanding work.
+
+    Ages are logical publisher ticks. Bytes count encoded manifests and
+    distinct pinned objects, excluding the bounded SQLite row/index overhead.
+    The slice limit caps cursor progress per claim. The evaluator supplies
+    exact residual state, including any sparse work, in the result objects.
+    """
+
+    def __init__(self, db, *, max_pending=4096, max_bytes=256 << 20, slice_limit=256, allowances=(1, 2, 4, 8)):
+        self.db = db
+        self.allowances = tuple(allowances)
+        limits = (max_pending, max_bytes, slice_limit, *self.allowances)
+        if (not self.allowances or any(type(n) is not int or not 0 < n < 1 << 63 for n in limits)
+                or tuple(sorted(set(self.allowances))) != self.allowances):
+            raise ValueError("expected positive limits and strictly increasing allowances")
+        self.max_pending, self.max_bytes, self.slice_limit = max_pending, max_bytes, slice_limit
+        with publication_transaction(self.db):
+            for statement in _SCHEMA:
+                db.execute(statement)
+
+    def _clock(self):
+        return self.db.execute("SELECT tick,turn,used FROM work_clock").fetchone()
+
+    def _tick(self, claim=False):
+        return self.db.execute("UPDATE work_clock SET tick=tick+1,turn=turn+? RETURNING tick", (claim,)).fetchone()[0]
+
+    def pending(self):
+        return self.db.execute("SELECT count(*) FROM work_items").fetchone()[0]
+
+    def _draining(self, pending, used):
+        # Reserve headroom for the successor of an admitted evaluation.
+        return pending >= self.max_pending or 4 * used >= 3 * self.max_bytes
+
+    def stats(self):
+        now, _, used = self._clock()
+        counts = dict(ready=0, leased=0, parked=0)
+        oldest = now
+        for state, count, born in self.db.execute("SELECT state,count(*),min(born) FROM work_items GROUP BY state"):
+            counts[state] = count
+            oldest = min(oldest, born)
+        pending = sum(counts.values())
+        return dict(counts, pending=pending, bytes=used, oldest_age=now - oldest,
+                    draining=self._draining(pending, used))
+
+    def _item(self, work_id):
+        row = self.db.execute("""SELECT demand,queue,manifest,execution,born,waiting,owner,state,reason,
+                                 epoch,attempt,allowance,slice_limit FROM work_items WHERE id=?""",
+                              (work_id,)).fetchone()
+        if row is None:
+            return None
+        manifest = _native.Obligation.restore(row[2])
+        if (not manifest.refs or (manifest.work_id, manifest.demand, manifest.queue, manifest.refs[0])
+                != (work_id, row[0], row[1], row[3])):
+            raise ValueError("mismatched obligation manifest")
+        return _Item(manifest, len(row[2]), *row[4:])
+
+    def _payloads(self, results):
+        refs, values, used = [], {}, 0
+        for payload in results:
+            if not isinstance(payload, bytes):
+                raise TypeError("expected opaque result bytes")
+            if len(payload) > self.max_bytes or 32 * (len(refs) + 1) > self.max_bytes:
+                raise WorkPressure("work result exceeds storage budget")
+            key = _address(payload)
+            if key not in values:
+                used += 32 + len(payload)
+                if used > self.max_bytes:
+                    raise WorkPressure("result objects exceed storage budget")
+            if values.setdefault(key, payload) != payload:
+                raise ValueError("conflicting result bytes")
+            refs.append(key)
+        return refs, values
+
+    def _read(self, key):
+        row = self.db.execute("SELECT payload FROM work_objects WHERE digest=?", (key,)).fetchone()
+        if row is None or _address(row[0]) != key:
+            raise ValueError("missing or corrupt obligation result")
+        return row[0]
+
+    def _snapshot(self, item):
+        manifest = item.manifest
+        refs = manifest.refs
+        payloads = {key: self._read(key) for key in set(refs)}
+        return Lease(manifest.work_id, manifest.versions, manifest.queue, tuple(manifest.spans),
+                     manifest.cursor, tuple(payloads[key] for key in refs[1:]), item.owner, item.state,
+                     item.reason, item.epoch, item.attempt, item.allowance, item.limit, self._clock()[0] - item.born)
+
+    def get(self, work_id):
+        item = self._item(work_id)
+        return self._snapshot(item) if item else None
+
+    def _owned(self, lease):
+        item = self._item(lease.work_id)
+        if not item or item.state != "leased" or item.epoch != lease.epoch or self._snapshot(item) != lease:
+            raise StaleLease(f"stale lease for {lease.work_id!r} owner={lease.owner!r} epoch={lease.epoch}")
+        return item
+
+    def _pins(self, before, after, values):
+        """Pin once per consuming manifest. Never accept an address hit as equality."""
+        delta = 0
+        for key in before - after:
+            removed = self.db.execute("DELETE FROM work_objects WHERE digest=? AND pins=1 RETURNING length(payload)",
+                                      (key,)).fetchone()
+            if removed:
+                delta -= 32 + removed[0]
+            elif not self.db.execute("UPDATE work_objects SET pins=pins-1 WHERE digest=?", (key,)).rowcount:
+                raise ValueError("missing obligation result")
+        for key in (after - before) | values.keys():
+            row = self.db.execute("SELECT payload FROM work_objects WHERE digest=?", (key,)).fetchone()
+            if not row:
+                if key not in values or key in before:
+                    raise ValueError("missing obligation result")
+                self.db.execute("INSERT INTO work_objects VALUES(?,?,1)", (key, values[key]))
+                delta += 32 + len(values[key])
+                continue
+            if (key in values and row[0] != values[key]) or _address(row[0]) != key:
+                raise ValueError("conflicting result bytes")
+            if key not in before:
+                self.db.execute("UPDATE work_objects SET pins=pins+1 WHERE digest=?", (key,))
+        return delta
+
+    def _store(self, old, new, values=None):
+        before = set(old.manifest.refs) if old else set()
+        after = set(new.manifest.refs) if new else set()
+        delta = self._pins(before, after, values or {}) - (old.size if old else 0)
+        if new is None:
+            self.db.execute("DELETE FROM work_items WHERE id=?", (old.manifest.work_id,))
+        else:
+            manifest = new.manifest
+            encoded = manifest.to_bytes()
+            delta += len(encoded)
+            self.db.execute("""INSERT INTO work_items VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET queue=excluded.queue, manifest=excluded.manifest,
+                waiting=excluded.waiting, owner=excluded.owner, state=excluded.state,
+                reason=excluded.reason, epoch=excluded.epoch, attempt=excluded.attempt,
+                allowance=excluded.allowance, slice_limit=excluded.slice_limit""",
+                (manifest.work_id, manifest.demand, manifest.refs[0], manifest.queue, encoded,
+                 new.born, new.waiting, new.owner,
+                 new.state, new.reason, new.epoch, new.attempt, new.allowance, new.limit))
+        if delta:
+            used = self.db.execute("UPDATE work_clock SET used=used+? RETURNING used", (delta,)).fetchone()[0]
+            if delta > 0 and used > self.max_bytes:
+                raise WorkPressure("work store full, retain the previous owner")
+
+    def _demand(self, work_id):
+        return self.db.execute("SELECT id FROM work_items WHERE demand=? LIMIT 1", (work_id,)).fetchone()
+
+    def submit(self, work_id, versions, spans, *, queue="fresh", cursor=0, results=(), execution_key=None):
+        """Coalesce equal requests. False means the full request was already admitted."""
+        # Reference zero pins the exact execution identity across origin
+        # batches, splits and yields. Keep it out of the worker payload.
+        if execution_key is None:
+            execution = _native.identity_bytes("work-id/v1", [work_id.encode()])
+        elif not isinstance(execution_key, bytes) or not execution_key:
+            raise ValueError("expected opaque execution identity")
+        else:
+            execution = _native.identity_bytes("work-execution/v1", [execution_key])
+        refs, values = self._payloads(chain((execution,), results))
+        request = _native.Obligation(work_id, versions, queue, cursor, list(spans), refs)
+        with publication_transaction(self.db):
+            existing = self._demand(work_id)
+            old = self._item(existing[0] if existing else work_id)
+            if old:
+                if old.manifest.refs[0] != refs[0]:
+                    raise ValueError("incompatible execution key")
+                if old.manifest.contains(request):
+                    for key in set(old.manifest.refs) & values.keys():
+                        if self._read(key) != values[key]:
+                            raise ValueError("conflicting result bytes")
+                    if not old.attempt and len(refs) > 1 and old.manifest.refs != refs:
+                        raise ValueError("conflicting initial result references")
+                    return False
+                if old.attempt or old.manifest.work_id != work_id or self.db.execute(
+                        "SELECT 1 FROM work_items WHERE demand=? AND id!=?", (work_id, work_id)).fetchone():
+                    raise WorkPressure("drain prior slices before extending their scope")
+                self._store(old, replace(old, manifest=old.manifest.combine(request)), values)
+            else:
+                if self._draining(self.pending(), self._clock()[2]):
+                    raise WorkPressure("drain outstanding work before intake")
+                now = self._tick()
+                self._store(None, _Item(request, 0, now, now, None, "ready", "submitted", 0, 0,
+                                        self.allowances[0], self.slice_limit), values)
+            return True
+
+    def _transition(self, item, event, owner=None):
+        previous = (item.state, item.reason, item.epoch, item.attempt, item.allowance)
+        now = self._tick(event == "claim")
+        state, reason, epoch, attempt, allowance = _native.work_transition(previous, event, now, self.allowances)
+        if epoch == item.epoch:
+            return item
+        return replace(item, state=state, reason=reason, epoch=epoch, attempt=attempt, allowance=allowance,
+                       waiting=now, owner=owner, limit=self.slice_limit)
+
+    def discard_ready(self, work_id):
+        with publication_transaction(self.db):
+            item = self._item(work_id)
+            if item and item.manifest.queue == "maintenance" and item.state != "leased":
+                self._store(item, None)
+                return True
+        return False
+
+    def claim(self, owner, *, review=False, only_review=None):
+        if not isinstance(owner, str) or not 0 < len(owner.encode()) <= 256:
+            raise ValueError("expected bounded worker identity")
+        with publication_transaction(self.db):
+            queue = _native.reserved_queue(self._clock()[1])
+            # Skip blocked siblings using the same partial unique index which
+            # enforces single ownership. Unused reservations serve the oldest.
+            query = """SELECT id FROM work_items AS w WHERE state='ready'
+                       AND NOT EXISTS(SELECT 1 FROM work_items AS other
+                                      WHERE other.execution=w.execution AND other.state='leased')"""
+            args = ()
+            if review:
+                active = """SELECT i.work FROM review_items i JOIN review_jobs j ON j.id=i.id
+                            WHERE j.state='running' AND i.state='sent'"""
+                if only_review:
+                    query += " AND w.id IN (" + active + " AND i.id=?)"
+                    args = (only_review,)
+                else:
+                    query += " AND (w.queue!='maintenance' OR w.id IN (" + active + "))"
+            order = " ORDER BY waiting,id LIMIT 1"
+            row = queue and self.db.execute(query + " AND queue=?" + order, (*args, queue)).fetchone()
+            if not row:
+                row = self.db.execute(query + order, args).fetchone()
+            if not row:
+                return None
+            item = self._item(row[0])
+            claimed = self._transition(item, "claim", owner)
+            self._store(item, claimed)
+            return self._snapshot(claimed)
+
+    def yield_work(self, lease, *, cursor, spans=None, results=None, queue=None, reason="yielded"):
+        if reason not in ("yielded", "exhausted", "missing_source", "paused"):
+            raise ValueError("invalid yield reason")
+        with publication_transaction(self.db):
+            item = self._owned(lease)
+            refs, values = item.manifest.refs, {}
+            if results is not None:
+                updated, values = self._payloads(results)
+                refs = [refs[0], *updated]
+            manifest = item.manifest.continued(cursor, item.limit, lease.queue if queue is None else queue,
+                                               lease.spans if spans is None else list(spans), refs)
+            new = self._transition(item, reason)
+            self._store(item, replace(new, manifest=manifest), values)
+
+    def finish(self, lease):
+        with publication_transaction(self.db):
+            self._store(self._owned(lease), None)
+
+    def interrupt(self, lease):
+        with publication_transaction(self.db):
+            item = self._owned(lease)
+            self._store(item, self._transition(item, "interrupted"))
+
+    def recover(self):
+        """Invalidate outstanding epochs before redispatch, retaining committed cursors."""
+        with publication_transaction(self.db):
+            rows = self.db.execute("SELECT id FROM work_items WHERE state='leased' ORDER BY epoch,id").fetchall()
+            for (work_id,) in rows:
+                item = self._item(work_id)
+                self._store(item, self._transition(item, "interrupted"))
+            return len(rows)
+
+    def activate(self, work_id):
+        with publication_transaction(self.db):
+            item = self._item(work_id)
+            if not item or item.state != "parked":
+                return False
+            new = self._transition(item, "activate")
+            if new.state == "parked":
+                return False
+            self._store(item, new)
+            return True
+
+    def _ready(self, work_id):
+        item = self._item(work_id)
+        if not item or item.state != "ready":
+            raise StaleLease(f"obligation {work_id!r} is not ready")
+        return item
+
+    def split(self, work_id, child_id, count):
+        """Keep count ordinals here and move the rest into a ready sibling."""
+        with publication_transaction(self.db):
+            item = self._ready(work_id)
+            if self._item(child_id) or self._demand(child_id):
+                raise ValueError("work ID already in use")
+            if self.pending() >= self.max_pending:
+                raise WorkPressure("drain work before splitting")
+            left, right = item.manifest.partition(child_id, count)
+            self._store(item, replace(item, manifest=left))
+            self._store(None, replace(item, manifest=right))
+
+    def merge(self, work_id, other_id):
+        with publication_transaction(self.db):
+            item, other = self._ready(work_id), self._ready(other_id)
+            if work_id == other_id or (item.attempt, item.allowance) != (other.attempt, other.allowance):
+                raise ValueError("incompatible obligation attempts")
+            merged = item.manifest.combine(other.manifest)
+            self._store(other, None)
+            self._store(item, replace(item, manifest=merged, waiting=min(item.waiting, other.waiting)))

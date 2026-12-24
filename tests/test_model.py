@@ -293,3 +293,57 @@ def test_resume_preserves_mixed_width_updates():
         assert same_checkpoint_value(expected, actual)
         actual[0][-1][0].view(-1)[0] += 1
         assert not torch.equal(expected[0][-1][0], actual[0][-1][0])
+
+
+def test_related_raw_mean_includes_eos_excludes_bos_padding_and_rejects_illegal_tokens():
+    import json
+
+    from oeis_learn import _native
+    from oeis_learn.learning import Learner, related_log_probabilities, targets
+    from oeis_learn.writer import EOS, PAD
+
+    with torch.random.fork_rng():
+        torch.manual_seed(199)
+        learner = Learner("cpu")
+    prompt = dict(entry="A000001", revision="fixture", terms=[("0", "7"), ("1", "13")])
+    rows = [json.loads(_native.tokens(program)) for program in (
+        "(program (return $index))", "(program (return (add $index (param.get p0))))")]
+    with torch.no_grad():
+        memory, mask = learner.encode([prompt])
+        scores = related_log_probabilities(learner, prompt, rows)
+        expected = []
+        for row in rows:
+            inputs = targets([row], "cpu")[0]
+            assert inputs[0, 0] == BOS and row[-1] == EOS
+            logits = learner.writer(inputs, memory, mask)[0].log_softmax(-1)
+            expected.append(sum(logits[t, tok].item() for t, tok in enumerate(row)) / len(row))
+        assert scores == pytest.approx(expected, abs=2e-5)
+        for impossible in ([PAD], [BOS, EOS], rows[0][:-1], rows[0] + [EOS], [EOS]):
+            with pytest.raises(ValueError):
+                related_log_probabilities(learner, prompt, [impossible])
+
+
+def test_related_scores_pin_one_version_and_mask_prompt_padding():
+    from oeis_learn.learning import Learner
+    from oeis_learn.related import LearnedScores
+
+    with torch.random.fork_rng():
+        torch.manual_seed(196)
+        learner = Learner("cpu")
+    a = dict(entry="A000001", revision="fixture", terms=[("0", "-7")])
+    b = dict(entry="A000002", revision="fixture", terms=[("0", "3"), ("1", "9")])
+    current = LearnedScores(learner)
+    scores = current.cosine(a, [a, b])
+    assert scores[0] == pytest.approx(1, abs=1e-6)
+    x, y = [learner.encode([p])[0][0].mean(0) for p in (a, b)]
+    assert scores[1] == pytest.approx(torch.cosine_similarity(x, y, dim=0).item(), abs=2e-5)
+    with torch.no_grad():
+        learner.parameters[0].add_(0.01)
+    with pytest.raises(ValueError, match="stale"):
+        current.cosine(a, [b])
+    refreshed = LearnedScores(learner)
+    assert current.version < refreshed.version
+    assert refreshed.cosine(a, [a])[0] == pytest.approx(1, abs=1e-6)
+    learner.invalidate()
+    with pytest.raises(ValueError, match="stale"):
+        refreshed.writer(a, ["(program (return $index))"])

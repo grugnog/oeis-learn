@@ -156,3 +156,105 @@ def test_parent_blocks_track_order_aliases_and_ties():
     batches = list(retained.batches(other, timing))
     assert [len(batch) for batch in batches] == [512, 512, 1]
     assert batches[1]["512"] == ([winner, winner], [[0, 0], [1, 1]], [0])
+
+
+def test_current_bindings_have_one_target_and_deterministic_fallback(catalog, tmp_path):
+    from random import Random
+
+    from fixtures.publication import BRANCH, LONG, SHORT, evaluated
+    from oeis_learn import publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    first, better = [publication.prepare(*evaluate(i, assignment=["80", str(i)])) for i in (2, 1)]
+    with closing(sqlite3.connect(tmp_path / "current.sqlite")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        original = publisher.publish(first)
+        replacement = publisher.publish(better)
+        assert publisher.publish(first) == original
+        active = publisher.training()
+        assert active.entry_ids == [SHORT, LONG]
+        assert active.generation == 2
+        for entry in (SHORT, LONG):
+            assert list(active.examples[entry]) == [BRANCH]
+            assert active.support[entry, BRANCH] == replacement[entry]
+            assert active.examples[entry][BRANCH][1] == tuple(json.loads(_native.tokens(BRANCH)))
+            assert publisher.verdict(original[entry])["binding"]["assignment"] == ["80", "2"]
+        assert publisher.verify() == publisher.roots()
+        publisher.publish(withdraw=[replacement[SHORT]])
+        active = publisher.training()
+        assert active.support[SHORT, BRANCH] == original[SHORT]
+        assert active.support[LONG, BRANCH] == replacement[LONG]
+        assert {e for e, _ in active.sample_examples(Random(42), 2)} == {SHORT, LONG}
+        publisher.publish(withdraw=[original[SHORT]])
+        assert publisher.publish(first) == original
+        assert publisher.training().entry_ids == [LONG]
+        seals = publisher.verify()
+    with closing(sqlite3.connect(tmp_path / "current.sqlite")) as db:
+        restored = publication.Publisher(db, snapshot)
+        assert restored.verify() == seals
+        assert restored.training().entry_ids == [LONG]
+        restored.publish(publication.prepare(*evaluate(3)))
+        assert restored.training().entry_ids == [SHORT, LONG]
+        assert {"first_historical", "first_current", "improvement", "alternative",
+                "withdrawal", "restoration"} <= {e["kind"] for e in restored.events()}
+        db.execute("DELETE FROM current_examples WHERE entry=?", (SHORT,))
+        assert restored.roots()["membership"] != seals["membership"]
+        with pytest.raises(ValueError, match="membership"):
+            restored.verify()
+
+
+def test_incremental_training_view_tracks_only_changed_entries(catalog, tmp_path):
+    from fixtures.publication import LONG, SHORT, evaluated
+    from oeis_learn import publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(sqlite3.connect(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        current = publisher.training()
+        group, checks = evaluate()
+        publisher.publish(publication.prepare(group, {LONG: checks[LONG]}))
+        assert publisher.changed_entries(current.generation) == [LONG]
+        assert publisher.refresh_training(current) is current
+        previous = current.training_rows[LONG][0]
+        ids = publisher.publish(publication.prepare(group, checks))
+        assert publisher.changed_entries(current.generation) == [SHORT]
+        publisher.refresh_training(current)
+        assert current.entry_ids == [SHORT, LONG] and current.training_rows[LONG][0] is previous
+        assert current.support == publisher.training().support
+        new, repeated = evaluate(2)
+        publisher.publish(publication.prepare(new, repeated))
+        assert not publisher.changed_entries(current.generation)
+        publisher.publish(withdraw=[ids[LONG]])
+        assert publisher.changed_entries(current.generation) == [LONG]
+        publisher.refresh_training(current)
+        assert current.entry_ids == [SHORT]
+        assert current.examples == publisher.training().examples
+        assert LONG not in current.training_rows and not any(k[0] == LONG for k in current.support)
+        with pytest.raises(ValueError, match="generation"):
+            publisher.changed_entries(publisher.generation + 1)
+
+
+def test_capped_and_authenticated_ends_need_distinct_reassessment(catalog):
+    from oeis_learn import evidence, rewrite
+
+    for n in (10001, 10002):
+        root = catalog({"A000001": [(i, i) for i in range(n)]}, name=str(n))
+        reader = _native.CatalogReader(str(root))
+        prompt = json.loads(reader.prompt("A000001"))
+        structure = "(program (return $index))"
+        guest = _native.guest_bytes()
+        package = json.loads(_native.frozen_package(structure, []))
+        prior = rewrite.review(reader, prompt, structure, [], package, guest, rules=[])
+        binding = prior["rewrite"]["original"]
+        q = prior["qualification"]
+        assert q["matched"] == 10001
+        assessment = evidence.reassess(
+            reader, "A000001", prompt["terms"], binding, q, previous_prompt=prompt["terms"],
+            previous_binding=binding, guest=guest, history=prior["rewrite"])
+        assert assessment["prefix"] == q["matched"]
+        if n == 10001:
+            assert q["source_end"] and assessment["status"] == "reusable"
+            assert assessment["check"]["coverage"]["count"] == 10001
+        else:
+            assert q["stop_reason"] == "cap" and assessment["status"] == "pending"
+            assert assessment["check"] is None

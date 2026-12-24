@@ -1,8 +1,45 @@
 """Counter differences for a single uninterrupted settings period (stdlib only)."""
 
+CURRENT_BANDS = ("20-99", "100-999", "1000-9999", "10000-99999", "100000+")
+VERIFICATION_COUNTERS = ("pairs", "positions", "checked", "first_historical", "first_current",
+                         "restoration", "withdrawal", "improvement", "alternative", "repeat",
+                         "losses", "reclassifications")
+
 SETTINGS = ("run_id", "catalog_revision", "source_revision", "fast_workers", "solver_workers",
             "check_workers", "proposal_batch_size", "training_batch_size", "solver_fit_seconds",
-            "discovery_policy", "independent_draw_rate", "settings_history", "qualification_policy")
+            "discovery_policy", "independent_draw_rate", "settings_history", "qualification_policy",
+            "catalog_snapshot", "policy_epoch")
+
+
+def verification_window(start, end):
+    """Signed current membership changes and monotone verification work.
+
+    A loss or migration can reduce a band total. A falling cumulative work
+    counter instead invalidates the interval, even if another counter grew.
+    """
+    for row in (start, end):
+        if (set(row.get("qualified_entries_by_band", ())) != set(CURRENT_BANDS)
+                or not isinstance(row.get("verification"), dict)):
+            raise ValueError("different qualification schema")
+    if any(start.get(key) != end.get(key) for key in (
+            "run_id", "catalog_revision", "catalog_snapshot", "policy_epoch", "qualification_policy",
+            "settings_history")):
+        raise ValueError("different qualification period")
+    seconds = end["elapsed_seconds"] - start["elapsed_seconds"]
+    if seconds < 0 or end.get("membership_generation", 0) < start.get("membership_generation", 0):
+        raise ValueError("qualification counter reset")
+    before, after = start["verification"], end["verification"]
+    result = {}
+    for key in VERIFICATION_COUNTERS:
+        if before.get(key) is None or after.get(key) is None:
+            continue
+        result[key] = after[key] - before[key]
+        if result[key] < 0:
+            raise ValueError(f"counter reset for {key}")
+    a, b = start["qualified_entries_by_band"], end["qualified_entries_by_band"]
+    changes = {band: b[band] - a[band] for band in CURRENT_BANDS}
+    return dict(result, seconds=seconds, changes=changes, net=sum(changes.values()),
+                pairs_per_second=result["pairs"] / seconds if "pairs" in result and seconds else None)
 
 
 def window(start, end):

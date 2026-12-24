@@ -25,10 +25,12 @@ from . import (
 )
 from .attribution import CROSS, OPERATIONS, Attribution, DiscoveryEvents, historical, origin, reference, validate, validate_history
 from .learning import Learner
+from .evaluation import CurrentArchive, FittedReplay
+from .obligations import WorkPressure
 from .matching import prepare_index
 from .novelty import Novelty
 from .tested import LIVE_CACHE
-from .state import Archive, UnsupportedBundle, replay, saved_status, timed_summary
+from .state import Archive, UnsupportedBundle, replay, restore_allocation, saved_status, timed_summary
 from .timing import CoordinatorTiming, RecoveryTimer, Substeps
 from .workers import RecoveryInterrupted, RecoveryWorker, Workers, interrupted_audit, validate_worker_count
 
@@ -64,10 +66,11 @@ class Run:
         self, catalog, state, device, *, fast_workers=None, solver_workers=None, check_workers=None,
         auto_workers=False,
         proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, training_batch_size=TRAINING_DRAW_SIZE,
-        archive_transfer=False, cross_target_mode="disabled", compare_rewrites=False, seed=None,
+        archive_transfer=None, cross_target_mode="disabled", compare_rewrites=False, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS,
         clock=time.monotonic, started=None, stopped=lambda: False,
-        writer_backend="reference", writer_variant=None,
+        writer_backend="reference", writer_variant=None, current=False, allocation_policy=None,
+        maintenance=None, review_workers=None, review_bytes=None,
     ):
         self.worker_scaler = None
         if auto_workers:
@@ -95,7 +98,8 @@ class Run:
             raise ValueError("invalid cross-target mode")
         self.cross_target_mode = cross_target_mode
         self.compare_rewrites = compare_rewrites
-        self.archive_transfer = archive_transfer
+        self.archive_transfer = bool(archive_transfer)
+        self.requested_transfer = archive_transfer
         if writer_backend not in ("reference", "device"):
             raise ValueError("invalid writer backend")
         from .writer_variants import DEFAULT_VARIANT, VARIANTS
@@ -121,8 +125,16 @@ class Run:
             torch.set_num_threads(min(4, torch.get_num_threads()))
         self.catalog_path = str(Path(catalog).resolve())
         self.reader = _native.CatalogReader(self.catalog_path)
-        self.archive = Archive(state, self.reader.revision,
-                               request_stateful=self.request_stateful, timing=self.timing)
+        self.current = current
+        self.allocation_policy = allocation_policy
+        if allocation_policy is not None and not current:
+            raise ValueError("versioned allocations require a current run")
+        self.review_options = maintenance, review_workers, review_bytes
+        self.ready_fits = []
+        self.archive = (CurrentArchive(self.catalog_path, state) if current else
+                        Archive(state, self.reader.revision, request_stateful=self.request_stateful, timing=self.timing))
+        if current:
+            self.archive.compare_rewrites |= compare_rewrites
         try:
             with self.timing.span("recovery"):
                 self.initialize(seed, stopped)
@@ -152,7 +164,7 @@ class Run:
     def recover(self, seed, stopped, restore_rng):
         rejected = None
         with self.timing.span("save_selection"):
-            candidates = self.archive.candidates()
+            candidates = [None] if self.current else self.archive.candidates()
         for row in candidates:
             try:
                 timer, bundle, summary, pending = self.restore_candidate(row, seed, stopped)
@@ -174,7 +186,8 @@ class Run:
                 continue
             break
 
-        self.archive.finish_activation(rejected)
+        if not self.current:
+            self.archive.finish_activation(rejected)
         recovered = timer.finish
         recovered("archive_examples")
         self.start_workers(bundle, summary, pending, stopped, recovered)
@@ -226,7 +239,17 @@ class Run:
 
         recovered("learner_setup")
         self.recovery_stage = "membership and bundle"
-        gen, bundle, summary = self.archive.select(row)
+        if self.current:
+            gen = self.archive.generation
+            saved = self.archive.saved or {}
+            bundle, summary = saved.get("bundle"), saved.get("summary")
+            self.archive.saved = None
+            from .review import configure
+            self.service, self.maintenance = configure(self.archive, summary, *self.review_options)
+            self.service.tick()
+            self.next_review = time.monotonic() + 1
+        else:
+            gen, bundle, summary = self.archive.select(row)
         recovered("select_checkpoint")
         self.recovery_stage = "search metadata"
         self.novelty = Novelty((bundle or {}).get("random_proposals"))
@@ -265,6 +288,15 @@ class Run:
                         fast_workers=self.fast_workers, solver_workers=self.solver_workers, check_workers=self.check_workers,
                         proposal_batch_size=self.proposal_batch_size, training_batch_size=self.training_batch_size,
                         solver_fit_seconds=self.solver_fit_seconds, **discovery_settings(self.compare_rewrites))
+        self.allocation = None
+        if self.current:
+            seed_state = bundle["rng"]["search"] if bundle else self.rng.getstate()
+            self.allocation, self.archive_transfer = restore_allocation(
+                bundle, prior, seed_state, self.allocation_policy, self.requested_transfer)
+            settings.update(archive_transfer=self.archive_transfer,
+                            discovery_policy=self.allocation.identity, allocation=self.allocation.report()["policy"],
+                            independent_draw_rate=self.allocation.policy.independent_floor)
+            settings.pop("trial_allocations", None)
         if self.cross_target_mode == "visible-only":
             # Only this mode needs more than the saved on/off field to distinguish it.
             settings["cross_target_mode"] = self.cross_target_mode
@@ -286,15 +318,15 @@ class Run:
             recovered("restore_search")
             self.recovery_stage = "archive activation"
             with self.timing.span("archive_activation"):
-                self.archive_recovery_seconds = self.archive.activate(gen, recovery)
+                self.archive_recovery_seconds = {} if self.current else self.archive.activate(gen, recovery)
             with self.timing.span("restore_loops"):
-                self.pending_probes = self.archive.restore_loops((bundle or {}).get("loop_pool"))
+                self.pending_probes = [] if self.current else self.archive.restore_loops((bundle or {}).get("loop_pool"))
         self.recovery_stage = "novelty"
         with self.timing.span("novelty_attach"):
             self.novelty.attach(self.archive)
         self.recovery_stage = "discovery metadata"
         self.events = DiscoveryEvents((bundle or {}).get("discovery_events"))
-        for entry, band in self.archive.initial_bands.items():
+        for entry, band in ({} if self.current else self.archive.initial_bands).items():
             self.events.inherit(entry, band)
         clock_state = prior.get("discovery_clock", {})
         self.active_base = clock_state.get("active_seconds", 0.)
@@ -304,7 +336,7 @@ class Run:
 
     def start_workers(self, bundle, summary, pending, stopped, recovered):
         index_path = None
-        if self.cross_target_matching:
+        if self.cross_target_matching and not self.current:
             index_path, self.index_info = prepare_index(self.catalog_path, self.archive.root, self.reader.revision, stopped)
         recovered("visible_index")
         self.donors = _native.DonorIndex() if self.archive_transfer else None
@@ -327,7 +359,7 @@ class Run:
             self.keep_handoffs = self.timing.handoffs is not None
             self.timing.handoffs = Handoffs(window_s=self.worker_scaler.window_s, detailed=self.keep_handoffs)
             self.workers.timing = self.timing
-        self.workers.tested_path = str(self.archive.lineage.directory / LIVE_CACHE)
+        self.workers.tested_path = str(self.archive.root / "cache.sqlite" if self.current else self.archive.lineage.directory / LIVE_CACHE)
         self.workers.tested_metrics.update((summary or {}).get("tested_signatures", {}))
         self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
         with self.timing.span("pending_dispatch"):
@@ -422,6 +454,7 @@ class Run:
             self.pass_usable = search.get("pass_usable", int(bool(self.cursor)))
             self.source_errors = search.get("source_errors", 0)
             self.last_source_error = search.get("last_source_error")
+            self.ready_fits = search.get("ready_fits", [])
             self.learn_due = search["learn_due"]
             pending = search.get("pending_training_examples", 0)
             if type(pending) is int:  # A single pending draw is stored as an integer.
@@ -526,8 +559,9 @@ class Run:
             # three-part position must reject this save instead of skipping rows.
             position += (list(self.decoded_pages),)
         with self.timing.span("capture_loops"):
-            loop_pool = self.archive.capture_loops(self.workers.pending_probes())
+            loop_pool = None if self.current else self.archive.capture_loops(self.workers.pending_probes())
         return dict(
+            **({"allocation": self.allocation.snapshot()} if self.current else {}),
             discovery_events=self.events.snapshot(),
             loop_pool=loop_pool,
             learner=self.learner.capture(),
@@ -560,7 +594,8 @@ class Run:
                 last_worker_failure=self.last_worker_failure,
                 execution_failures=dict(self.execution_failures),
                 solver_capacity_skips=self.solver_capacity_skips,
-                jobs=self.workers.pending(),
+                jobs=[(s, j) for s, j in self.workers.pending() if "evaluation" not in j],
+                ready_fits=self.ready_fits.copy(),
                 **retained.capture(self.parents, self.timing),
             ),
             best_visible=self.counts.snapshot(),
@@ -705,15 +740,54 @@ class Run:
         refit = bool(parent["assignment"]) and self.rng.random() < 0.5
         return parent["structure"], len(prompt["terms"]), self.rng.getrandbits(64), refit
 
-    def edit_proposals(self, prompts, rows):
+    def transfer_available(self, entry):
+        return self.archive_transfer and (bool(self.transfer_ready) or
+                                         len(self.archive.entry_ids) > int(entry in self.archive.examples))
+
+    def related_edit(self, prompt, proposals):
+        """Pin the donor and model at selection, then return an unbound refit."""
+        from . import related
+        from .attribution import related_origin
+
+        archive = self.archive
+        generation = archive.publisher.generation
+        search = getattr(self, "related", None)
+        if search is None or search.generation != generation:
+            with self.timing.span("related_refresh"):
+                donors, prompts, receipts = related._archive_donors(archive.db, archive.snapshot)
+                root = archive.publisher.roots()["membership"]
+                self.related = search = related.RelatedSearch(generation, root, donors, prompts, self.learner)
+                self.related_receipts = receipts
+        with self.timing.span("related_query"):
+            rows = search.live(prompt, proposals)["results"]
+            if not rows:
+                return None
+            row = rows[0]
+            if archive.publisher.generation != generation:
+                raise ValueError("membership changed during transfer")
+            donor = search.dispatch(row, prompt, search.membership, self.learner)
+            proof = archive.publisher.verdict(self.related_receipts[donor.id])
+            parent = dict(origin=proof["proposals"][0]["origin"],
+                          reference=reference(donor.entry, donor.structure, list(donor.assignment)))
+            tags = related_origin(row, prompt["entry"], generation, parent, self.tags.milestones)
+            return donor.structure, tags
+
+    def edit_proposals(self, prompts, rows, *, forced=None, proposals=None):
         inputs, pending, edits = [], [], {}
         accumulator_rows, refine_rows, retry_positions = [], [], {}
         for i in rows:
             prompt = prompts[i]
             entry = prompt["entry"]
+            if forced:
+                selected = forced[i] == "related"
+            elif self.current:
+                selected = self.allocation.transfer(enabled=self.archive_transfer,
+                                                    available=self.transfer_available(entry))
+            else:
+                selected = self.archive_transfer and self.rng.randrange(8) == 0
             if self.archive_transfer:
                 self.transfer_metrics["eligible_slots"] += 1
-                if self.rng.randrange(8) == 0:
+                if selected:
                     self.transfer_metrics["selected_slots"] += 1
                     if self.transfer_ready:
                         req = self.transfer_ready.popleft()
@@ -724,6 +798,16 @@ class Run:
                         pending.append((i, prompt, tags))
                         self.transfer_metrics["mutations"] += 1
                         continue
+                    if self.current and (forced or self.allocation.policy.release_to in ("related", "both")):
+                        selected = self.related_edit(prompt, [proposals[i]] if proposals and proposals[i] else [])
+                        if selected:
+                            structure, tags = selected
+                            self.transfer_metrics["donor_hits"] += 1
+                            self.transfer_metrics["refits"] += 1
+                            edits[i] = prompt, (structure, None), tags
+                            continue
+                        if entry not in self.parents:
+                            continue
                     donor = self.donors.choose(entry, prompt["terms"], self.rng.getrandbits(64))
                     if donor is not None:
                         structure = self.rng.choice(sorted(self.archive.examples[donor]))
@@ -734,19 +818,35 @@ class Run:
                         self.transfer_metrics["refits"] += 1
                         edits[i] = prompt, (structure, None), tags
                         continue
+            if forced and selected:
+                self.allocation.counts["unused_after_release"] += 1
+                continue
             parent = self.parents[entry].choose(self.rng)
-            job = self.edit_input(prompt, parent)
+            job = ((parent["structure"], len(prompt["terms"]), self.rng.getrandbits(64), False)
+                   if forced else self.edit_input(prompt, parent))
             op = "constant_refit" if job[-1] else "expression_mutation"
-            if not job[-1] and self.rng.getrandbits(3) == 0:
-                accumulator_rows.append(len(inputs))
+            stateful = not job[-1] and (bool(forced) or (
+                self.allocation.stateful() if self.current else self.rng.getrandbits(3) == 0))
+            refine = False
+            if stateful:
                 score = parent["score"]
-                if "(loop " in parent["structure"] and 0 < score["exact"] < len(prompt["terms"]):
+                refine = "(loop " in parent["structure"] and 0 < score["exact"] < len(prompt["terms"])
+                op = "stateful_mutation"
+            tags = self.child_origin(op, entry, parent)
+            if self.current and not job[-1] and not forced:
+                kind = "refine" if refine else "insert" if stateful else "expression"
+                steps = self.allocation.chain(kind)
+                if steps:
+                    edits[i] = prompt, self.allocation.edit(job[0], steps, tags, job[1]), tags
+                    continue
+            if stateful:
+                accumulator_rows.append(len(inputs))
+                if refine:
                     missed = [j for j, matched in enumerate(score["match_mask"]) if not matched]
                     refine_rows.append(len(inputs))
                     retry_positions[i] = missed[job[2] % len(missed)]
-                op = "stateful_mutation"
             inputs.append(job)
-            pending.append((i, prompt, self.child_origin(op, entry, parent)))
+            pending.append((i, prompt, tags))
         changes = _native.edits(inputs, accumulator_rows, refine_rows) if accumulator_rows else (_native.edits(inputs) if inputs else [])
         for (i, prompt, tags), change in zip(pending, changes, strict=True):
             if change is not None and i in retry_positions:
@@ -796,11 +896,17 @@ class Run:
         if source is not None:
             self.proposal_sources[source]["submitted"] += 1
             job["proposal_source"] = source
+        if self.current:
+            job["model_version"] = self.writer.version if self.proposal_version is None else self.proposal_version
         self.workers.submit("fast", job)
 
     def accept_results(self, results):
         visible_counts = []
         for stage, job, result, error in results:
+            if "evaluation" in job:
+                self.archive.complete(job, result, error)
+                if error is None:
+                    continue
             if error is not None:
                 if isinstance(error, dict):
                     cause = error["cause"]
@@ -850,6 +956,8 @@ class Run:
                     if job.get("fast_only") and self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT:
                         if self.workers.depth("solver") >= self.solver_workers:
                             self.solver_capacity_skips += 1
+                            if self.current:
+                                self.allocation.counts["solver_deferrals"] += 1
                             if transfer:
                                 self.transfer_metrics["solver_capacity_skips"] += 1
                             continue
@@ -867,6 +975,14 @@ class Run:
                     if self.timing.enabled:
                         self.timing.counters["proposal.subset_retry." + stage] += 1
                     self.workers.submit(stage, dict(job, subset=subset))
+                elif self.current:
+                    self.ready_fits.append(dict(
+                        run=self.run_id, cursor=job["cursor"], entry=job["prompt"]["entry"], origin=job["origin"],
+                        model_version=job["model_version"], solver=stage, policy=self.allocation.identity,
+                        rng_ref=f'{self.run_id}/{job["cursor"]}', structure=result.get("structure") or job["structure"],
+                        assignment=result["assignment"] if result["ground"] is not None else None))
+                    if outcome == "inconsistent":
+                        self.schedule_mutation(job)
                 elif result["ground"] is not None:
                     visible_job = dict(job, fit=result)
                     self.assign_probe(visible_job)
@@ -899,8 +1015,67 @@ class Run:
                 self.recipient_audits[lane]["completed"] += 1
                 self.match_metrics["checks_completed"] += 1
 
+        if self.current:
+            self.advance_evaluation(visible_counts)
         if visible_counts:
             self.counts.update(visible_counts)
+
+    def advance_evaluation(self, visible_counts):
+        for proposals, delta in self.archive.deliveries():
+            binding = proposals[0]["rewrite"]["selected"]
+            for proposal in proposals:
+                entry = proposal["prompt"]["entry"]
+                tags = proposal["origin"]
+                score = delta["origins"].get(entry)
+                if score is None:
+                    continue
+                self.record_visible(entry, binding, score, tags, proposal["cursor"])
+                visible_counts.append((entry, score["exact"]))
+                if len(score["match_mask"]) == 20:
+                    row = self.tags.rows[tags["operation"]]
+                    row["scored_20"] += 1
+                    row["hits_20"] += int(score["exact"] == 20)
+                if not all(score["match_mask"]):
+                    self.schedule_mutation(proposal)
+            encode = retained.perfect_encoder()
+            tags = dict(proposals[0]["origin"], route=CROSS)
+            for entry in delta["survivors"]:
+                if entry not in delta["origins"]:
+                    length = len(self.archive.index.prompt(entry))
+                    self.record_visible(entry, binding, retained.perfect_score(length),
+                                        tags, proposals[0]["cursor"], encode)
+                    visible_counts.append((entry, length))
+        first = not self.archive.entry_ids
+        changed, prior = self.archive.refresh()
+        if changed:
+            if first and self.archive.entry_ids:
+                self.first_verified_version = self.writer.version
+            if self.donors is not None:
+                if any(entry not in self.archive.examples for entry in prior):
+                    self.donors = _native.DonorIndex()
+                    additions = self.archive.entry_ids
+                else:
+                    additions = [e for e in changed if e not in prior and e in self.archive.examples]
+                for entry in additions:
+                    self.donors.add(entry, self.archive.training_rows[entry][0][0])
+            self.learn_due = True
+        if self.ready_fits:
+            n = len(self.ready_fits)
+            while n:
+                try:
+                    self.archive.enqueue(self.ready_fits[:n])
+                except WorkPressure:
+                    if n == 1 and not self.archive.ledger.pending():
+                        raise
+                    n //= 2
+                else:
+                    del self.ready_fits[:n]
+                    break
+        if not getattr(self, "_finishing", False):
+            if time.monotonic() >= self.next_review:
+                self.service.tick()
+                self.next_review = time.monotonic() + 1
+            self.archive.dispatch(self.workers, self.check_workers)
 
     def assign_probe(self, job):
         if self.cross_target_matching and "probe_serial" not in job:
@@ -1031,7 +1206,7 @@ class Run:
     def update_learner(self, *draw_sizes):
         if self.workers.next_stage("fast") is not None:
             self.workers.dispatch(fast_only=True)
-        examples = self.learner.update(self.archive, self.learning_rng, draw_sizes)
+        examples = self.learner.update(self.archive.view if self.current else self.archive, self.learning_rng, draw_sizes)
         if examples:
             self.training_metrics["examples"] += examples
             self.training_metrics["optimizer_steps"] += 1
@@ -1146,7 +1321,8 @@ class Run:
         if self.worker_scaler and not self.worker_scaler.settled:
             self.scale_workers()
         self.train_pending()
-        if self.workers.depth(*ORDINARY_STAGES) > 96:
+        if (self.workers.depth(*ORDINARY_STAGES) > 96 or self.ready_fits
+                or self.current and self.archive.ledger.stats()["draining"]):
             if self.timing.handoffs:
                 self.timing.handoffs.deferred(self.workers, ORDINARY_STAGES)
             started = self.clock()
@@ -1177,34 +1353,55 @@ class Run:
             self.timing.counters["released_version_observations"] += 1
         detail = Substeps(self.timing.counters, "proposal") if self.timing.details else None
         prompts, model = zip(*self.decoded_pages.popleft())
-        draw_inputs = [(self.budget(), self.rng.getrandbits(64)) for _ in prompts]
-        draws = _native.draws(draw_inputs)
+        rows = [i for i, prompt in enumerate(prompts) if prompt["entry"] in self.parents]
+        destinations = ["independent"] * len(prompts)
+        if self.current:
+            destinations = [self.allocation.model(i in rows, related=self.transfer_available(prompt["entry"]))
+                            for i, prompt in enumerate(prompts)]
+        draw_inputs = {i: (self.budget(), self.rng.getrandbits(64)) for i, choice in enumerate(destinations)
+                       if choice == "independent"}
+        draws = dict(zip(draw_inputs, _native.draws(list(draw_inputs.values())), strict=True))
         if detail:
             detail.finish("draws")
-        rows = [i for i, prompt in enumerate(prompts) if prompt["entry"] in self.parents]
-        edits = self.edit_proposals(prompts, rows)
+        edits = self.edit_proposals(prompts, rows, proposals=model) if self.current else self.edit_proposals(prompts, rows)
+        released = {i: choice for i, choice in enumerate(destinations) if choice in ("related", "stateful")}
+        extra = self.edit_proposals(prompts, released, forced=released, proposals=model) if released else {}
         if detail:
             detail.finish("edits")
         for i, (prompt, structure) in enumerate(zip(prompts, model, strict=True)):
             model_tags = origin("model")
             model_tags["earlier"] = self.decoded_history.pop(prompt["entry"], None)
+            position = self.allocation.counts["model_opportunities"] - len(prompts) + i + 1 if self.current else None
+            if self.current:
+                model_tags["opportunity"] = position
             self.propose(prompt, structure, source="model", tags=model_tags)
-            budget, _ = draw_inputs[i]
-            fast_only = self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT
-            opportunity = (DISCOVERY_SETTINGS["discovery_policy"], self.solver_fit_seconds, self.solver_work_limit, fast_only)
-            if detail:
-                detail.finish("submit")
-            self.novelty.record(prompt, budget, draws[i], opportunity)
-            if detail:
-                detail.finish("novelty")
-            self.propose(prompt, draws[i], source="independent")
-            if i in edits:
-                target, change, tags = edits[i]
+            if i in draws:
+                budget, _ = draw_inputs[i]
+                fast_only = self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT
+                opportunity = (DISCOVERY_SETTINGS["discovery_policy"], self.solver_fit_seconds,
+                               self.solver_work_limit, fast_only)
+                if detail:
+                    detail.finish("submit")
+                self.novelty.record(prompt, budget, draws[i], opportunity, allocation=self.allocation)
+                if detail:
+                    detail.finish("novelty")
+                tags = None
+                if self.current:
+                    tags = dict(origin("independent", self.tags.milestones.get(prompt["entry"])), opportunity=position)
+                self.propose(prompt, draws[i], source="independent", tags=tags)
+            for choices in (edits, extra):
+                if i not in choices:
+                    continue
+                target, change, tags = choices[i]
                 if change is None:
                     self.execution_failures["invalid_edit"] += 1
-                else:
-                    source = "archive_transfer" if tags["operation"].startswith("transfer_") else "edit"
-                    self.propose(target, *change, source=source, tags=tags)
+                    if choices is extra:
+                        self.allocation.counts["unused_after_release"] += 1
+                    continue
+                if self.current:
+                    tags.update(opportunity=position, released=choices is extra)
+                source = "archive_transfer" if tags["operation"].startswith("transfer_") else "edit"
+                self.propose(target, *change, source=source, tags=tags)
         if detail:
             detail.finish("submit")
         self.workers.dispatch()
@@ -1217,7 +1414,11 @@ class Run:
 
     def drain(self, learn=True):
         """Finish submitted worker jobs without releasing another catalog page."""
-        while self.workers.depth():
+        if self.current:
+            self.accept_results([])
+        while self.workers.depth() or self.ready_fits:
+            if self.ready_fits and not self.workers.depth():
+                raise WorkPressure("intake suspended with no runnable workers")
             self.poll_results(0.1)
         if learn:
             self.train_pending()
@@ -1299,10 +1500,19 @@ class Run:
             counts["worker_scaling"] = self.worker_scaler.report()
         if self.timeout_receipts:
             counts["timeout_receipts"] = list(self.timeout_receipts)
-        counts.update(self.archive.stats())
-        if self.archive.saved_rewrites is not None:
-            counts["rewrite_metrics"] = self.archive.saved_rewrites
-        counts["pending_rewrite_metrics"] = self.archive.pending_rewrites.snapshot(self.archive.generation + 1)
+        if self.current:
+            from .qualification import current_progress
+            counts.update(current_progress(self.archive.db, self.archive.stats()))
+            counts.update(discovery_policy=self.allocation.identity, allocation=self.allocation.report(),
+                          independent_draw_rate=self.allocation.policy.independent_floor)
+            counts["maintenance"] = self.maintenance
+            counts["reviews"] = [self.service.report(job) for job, in
+                                 self.archive.db.execute("SELECT id FROM review_jobs WHERE state!='complete'")]
+        else:
+            counts.update(self.archive.stats())
+            if self.archive.saved_rewrites is not None:
+                counts["rewrite_metrics"] = self.archive.saved_rewrites
+            counts["pending_rewrite_metrics"] = self.archive.pending_rewrites.snapshot(self.archive.generation + 1)
         if self.archive_recovery_seconds:
             counts["archive_recovery_path"] = self.archive.recovery_path
             counts["archive_recovery_seconds"] = self.archive_recovery_seconds.copy()
@@ -1390,6 +1600,8 @@ def dispatch_command(args, started=None):
                     args.catalog, args.state, args.device, fast_workers=args.fast_workers,
                     solver_workers=args.solver_workers, check_workers=args.check_workers,
                     auto_workers=args.auto_workers,
+                    current=(args.maintenance is not None or (Path(args.state) / "recovery").is_dir()),
+                    maintenance=args.maintenance, review_workers=args.review_workers, review_bytes=args.review_bytes,
                     proposal_batch_size=args.proposal_batch_size, training_batch_size=args.training_batch_size,
                     solver_fit_seconds=args.solver_fit_seconds,
                     archive_transfer=args.archive_transfer, cross_target_mode=args.cross_target_mode,

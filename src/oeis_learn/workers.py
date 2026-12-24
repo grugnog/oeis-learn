@@ -129,6 +129,7 @@ def worker(pipe, catalog, handler):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     native = handler is native_stage
     reader = None
+    evaluator = None
     cache = None
     previous = Counter()
     profile = os.environ.get("OEIS_PHASE_TIMING") in ("summary", "1")
@@ -193,7 +194,12 @@ def worker(pipe, catalog, handler):
                     if cache is None and job.get("tested_path") and native:
                         from .tested import TestedStore
                         cache = TestedStore(job["tested_path"])
-                    if stage == "stateful" and native:
+                    if "evaluation" in job and native:
+                        from .evaluation import EvaluationWorker, worker_slice
+                        if evaluator is None:
+                            evaluator = EvaluationWorker(*job["evaluation"])
+                        answer = worker_slice(evaluator, job)
+                    elif stage == "stateful" and native:
                         answer = archived_witness(job, cache)
                     elif stage in ("admit", "cross_admit") and native:
                         def progress(source, receipt, indices):
@@ -212,10 +218,15 @@ def worker(pipe, catalog, handler):
                     pipe.send(("done", [answer], finished))
                 except Exception as exc:
                     detail = str(exc) or type(exc).__name__
+                    if "evaluation" in job:
+                        import traceback
+                        detail = traceback.format_exc()
                     pipe.send(("done", [None], (time.monotonic_ns(), detail)))
     except (EOFError, BrokenPipeError):
         pass
     finally:
+        if evaluator is not None:
+            evaluator.close()
         pipe.close()
 
 

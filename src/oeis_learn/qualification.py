@@ -4,10 +4,12 @@ import hashlib
 import json
 import re
 from collections import namedtuple
+from contextlib import contextmanager
 from decimal import Decimal
 from functools import lru_cache
 
 from .archive_reader import ARCHIVE_FORMAT
+from .discovery_windows import CURRENT_BANDS
 
 BANDS = ("20-99", "100-999", "1000-10001")
 POLICY = "oeis-indexed-prefix/v2"
@@ -349,7 +351,7 @@ class OriginalVerifier:
         if matching._inputs(self.root) != self.inputs:
             raise ValueError("changed verifier snapshot")
 
-    def start(self, group):
+    def start(self, group, *, checkpoint=None, escalating=False, exclusive=False):
         from . import matching, tested
 
         self.validate()
@@ -359,17 +361,22 @@ class OriginalVerifier:
         resolved = tested.RecipientResults(
             self.store, self.reader, self.reader.revision, group.recipients,
             split=matching.SPLIT, rules=[lineage["version"], *lineage["rules"]],
-            policy=group.policy, binding=group.work.identity,
+            policy=[group.policy, "prefix-fuel/v1"] if escalating else group.policy,
+            binding=group.work.identity, lookup=checkpoint is None,
         )
-        pending = group.work.check(str(self.root), self.reader.revision, resolved.missing)
+        options = {}
+        if checkpoint is not None or escalating or exclusive:
+            options.update(checkpoint=checkpoint, escalating=escalating, release_completed=exclusive)
+        pending = group.work.check(str(self.root), self.reader.revision, resolved.missing, **options)
         self.validate()
-        return RecipientCheck(self, resolved, pending)
+        return RecipientCheck(self, resolved, pending, escalating)
 
 
 class RecipientCheck:
     """Yield each reused or freshly settled recipient once per dispatch."""
 
-    def __init__(self, verifier, resolved, pending):
+    def __init__(self, verifier, resolved, pending, coverage):
+        self.coverage = coverage
         self.verifier = verifier
         self.resolved = resolved
         self.pending = pending
@@ -385,9 +392,85 @@ class RecipientCheck:
         result = json.loads(self._staged)
         self.verifier.validate()
         self.resolved.check_stamps(self.reused)
+        if self.coverage:
+            for entry, check in result["checks"].items():
+                if entry in result["receipts"]:
+                    check["coverage"] = result["receipts"][entry]
+                    check["retries"] = result["retries"].get(entry, [])
         self.resolved.record(result["checks"])
         result["reused"] = list(self.reused)
         result["checks"].update(self.reused)
         self.reused = {}
         self._staged = None
         return result
+
+
+def current_band(matched):
+    """Report an original-source count. Eligibility is decided separately."""
+    from . import _native
+
+    return _native.current_band(matched)
+
+
+_CURRENT_LENGTHS = """SELECT c.entry, max(json_extract(v.result,'$.matched')) AS n
+    FROM current_support c JOIN recipient_verdicts v ON v.id=c.verdict"""
+
+
+@contextmanager
+def track_bands(db, entries):
+    """Compare only entries touched by one atomic publication.
+
+    A withdrawn alternative can leave eligibility unchanged. Derive losses
+    and reclassifications from entry transitions, never from net totals.
+    """
+    keys = json.dumps(sorted(set(entries)))
+    query = _CURRENT_LENGTHS + " WHERE c.entry IN (SELECT value FROM json_each(?)) GROUP BY c.entry"
+    before = dict(db.execute(query, (keys,)))
+    yield
+    if before:
+        after = dict(db.execute(query, (keys,)))
+        losses = len(before.keys() - after.keys())
+        moves = sum(current_band(before[k]) != current_band(after[k])
+                    for k in before.keys() & after.keys() if before[k] != after[k])
+        db.executemany("""INSERT INTO qualification_changes VALUES(?,?)
+            ON CONFLICT(key) DO UPDATE SET n=n+excluded.n""",
+            ((key, n) for key, n in (("losses", losses), ("reclassifications", moves)) if n))
+
+
+def current_progress(db, stats):
+    """Build one reporting projection without returning recipient data to search."""
+    from .compact import publication_transaction
+    from .evidence import ORIGINAL_POLICY
+
+    with publication_transaction(db):
+        snapshot, epoch, generation = db.execute("SELECT snapshot,epoch,generation FROM discovery_epoch").fetchone()
+        bands = dict.fromkeys(CURRENT_BANDS, 0)
+        lengths = _CURRENT_LENGTHS + " GROUP BY c.entry"
+        for matched, count in db.execute(f"SELECT n,count(*) FROM ({lengths}) GROUP BY n"):
+            band = current_band(matched)
+            if band is None:
+                raise ValueError("below-minimum current membership")
+            bands[band] += count
+        examples = db.execute("SELECT count(*) FROM current_examples").fetchone()[0]
+        work = dict.fromkeys(("first_historical", "first_current", "restoration", "withdrawal", "improvement",
+                              "alternative", "repeat", "losses", "reclassifications"), 0)
+        work.update(stats)
+        work.update(db.execute("SELECT kind,count(*) FROM membership_events GROUP BY kind"))
+        work.update(db.execute("SELECT key,n FROM qualification_changes"))
+        return dict(qualification_policy=ORIGINAL_POLICY, catalog_snapshot=snapshot, policy_epoch=epoch,
+                    membership_generation=generation, qualified_entries_by_band=bands, verification=work,
+                    sequences_solved=sum(bands.values()), verified_structures=examples)
+
+
+def authenticated_prefix(reader, entry, prompt, previous, binding_id, old_reader=None):
+    """Reconcile two source streams without scheduling any guest calls."""
+    coverage = previous.get("coverage") or {}
+    revision = previous.get("revision", coverage.get("revision"))
+    if old_reader is not None and revision != old_reader.revision:
+        raise ValueError("wrong historical catalog revision")
+    source, count, checkpoint = json.loads(reader.source_prefix(
+        entry, prompt, previous["source_id"], previous["matched"],
+        binding_id, json.dumps(previous.get("retries", [])), previous.get("checked_indices"), old_reader))
+    if source["revision"] != reader.revision or source["entry"] != entry:
+        raise ValueError("inconsistent published source identity")
+    return source, count, checkpoint
