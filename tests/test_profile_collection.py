@@ -132,10 +132,17 @@ def test_inventory_and_locking(profile_inputs, tmp_path, profile_cli):
         with pytest.raises(ValueError):
             with c.locked(state, catalog, invalid):
                 pytest.fail()
-    with c.locked(state, catalog, tmp_path/"out"):
-        with pytest.raises(ValueError):
-            with c.locked(state, catalog, tmp_path/"out"):
+    out = tmp_path / "out"
+    with c.locked(state, catalog, out):
+        pass  # cancelled during initial seals, before the first manifest
+    with c.locked(state, catalog, out):
+        with pytest.raises(ValueError, match="already running"):
+            with c.locked(state, catalog, out):
                 pytest.fail()
+    (out / "unrelated").touch()
+    with pytest.raises(ValueError, match="Unrelated"):
+        with c.locked(state, catalog, out):
+            pytest.fail()
 
 
 def test_cli_rejects_unsafe_schedules(profile_cli, monkeypatch):

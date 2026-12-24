@@ -182,7 +182,9 @@ def locked(state, catalog, out):
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError("Stop training before benchmarking this checkpoint") from exc
-        if out.exists() and not (out / "manifest.json").is_file():
+        # An interrupt while sealing a large catalog can leave just the
+        # empty directory. It contains no attempts or evidence to mix.
+        if out.exists() and not (out / "manifest.json").is_file() and any(out.iterdir()):
             raise ValueError("Unrelated or incomplete output directory")
         out.mkdir(parents=True, mode=0o700, exist_ok=True)
         fd = os.open(out, os.O_DIRECTORY | os.O_RDONLY)
