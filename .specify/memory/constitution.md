@@ -21,30 +21,52 @@ constants filled in.
 ### II. Check exact answers at their original positions
 
 Preserve source indices and exact integer values through fitting, execution, and comparison.
-Define integer operations and record a failure if an operation is invalid or exceeds a limit.
+Define integer operations. Record invalid operations and resource limits as distinct outcomes.
 Fix the visible split before search and keep it across visits. Use up to the first 20 terms for
 search. For shorter entries, reserve a later portion up front and record its size. Generation,
 fitting, scoring near misses and choosing edits must use only visible evidence.
 
-Independently execute the frozen WASM on ordered catalog pairs at their original indices. Count
-consecutive exact matches, including the visible terms. Stop at the first wrong value, execution
-failure, verified end of source or 10,001 checked terms. Record the match count, held-out support
-and stopping reason separately. Report inclusive match bands of 20–99, 100–999 and 1,000–10,001.
-Keep results below 20 in the audit report. Distinguish exhaustion of a complete source from a
-truncated projection, unavailable data or reaching a cap on a longer source.
+Execute the frozen WASM and independently check each entry against **every published pair**
+in its authenticated b-file at the pinned catalog revision. A program can match a long
+prefix and fail later. Full agreement requires reaching the verified end of that file,
+with no term-count ceiling. Use original signed indices in source order. Count consecutive
+matching pairs, including visible terms. Never omit a published pair or fill gaps with
+values from another source. Reuse an execution result only for the same frozen program,
+index and compatible execution rules and limits.
+
+Stop ordered verification at the first wrong value, definitive execution failure or verified
+end. Record the exact match count, held-out count, first failure when known and stop reason
+for each entry. Out-of-order probes can disprove agreement. They advance the consecutive
+count only when all preceding pairs match. Keep a later counterexample distinct from the
+first failure until earlier checks settle it.
+
+Authenticate the complete source. A truncated projection, missing or conflicting file,
+unreadable term or interrupted check leaves coverage unresolved. When the catalog supplies
+no b-file, report agreement with the main entry separately as limited evidence.
+
+Refresh the monitor regularly during training, by default once a minute. Show totals,
+changes and rates for distinct currently qualified entries in the inclusive bands 20–99,
+100–999, 1,000–9,999, 10,000–99,999 and 100,000 or more matched terms. Count each entry
+once regardless of how many programs qualify. Show work in progress separately, including
+pending checks and terms checked during the interval. Keep partial and below-20 results in
+the audit report. Crossing a reporting boundary never ends verification or earns credit.
 
 Save the catalog revision and source identity, entry, checked positions, frozen program and
 execution rules, and qualification policy so an independent replay can reproduce the result.
-Keep historical evidence under the policy that produced it until the program earns a new result.
+Keep historical evidence and checkpoints replayable under their original policies. Before
+counting an older result under a new policy, establish complete coverage under that policy.
+Resume from an authenticated compatible prefix when possible. A check stopped at the former
+cap still needs proof of the source end. Report historical and current counts separately.
 Report the finite agreement observed. Claims of a general proof or mathematical novelty require
 separate evidence.
 
 ### III. Give training examples the weight their evidence supports
 
-Training examples and verified donors must earn a match band, match the entire qualifying
-window and pass at least one held-out position. Give a short exact continuation less weight
-than a long one. Determine eligibility from each program’s own stopping reason and verified
-coverage. Report partial matches and keep their programs available as candidates for
+Training examples and verified donors must match the entire authenticated b-file, including
+at least 20 consecutive published pairs and at least one held-out position. Determine this
+independently for each program and entry. A mismatch, limited source or pending check earns
+no verified credit. Give a short exact continuation less weight than a long one.
+Report partial matches and keep their programs available as candidates for
 correction. Their eligibility for edits, priority and fitted constants must depend only on
 visible evidence. Held-out values, failure positions and match bands belong to independent
 qualification and reporting.
@@ -67,8 +89,10 @@ Recompute model-dependent cached results when the weights change.
 
 ### V. Contain failures and resume from a complete save
 
-Bound each candidate’s execution time, work, and memory. A stalled or failed worker must be
-recoverable, and its outcome recorded separately from an incorrect integer answer.
+Bound each execution attempt’s time, work and memory. A stalled or failed worker must be
+recoverable. Distinguish resource exhaustion and interruption from an incorrect answer.
+Preserve the verified prefix, remaining checks and execution allowances across saves.
+An exhausted allowance leaves unfinished work resumable and cannot certify a source end.
 
 A run must start or resume with one action. Keep ordinary updates in memory. Save roughly hourly
 and on a clean stop. Save the encoder and writer weights, optimizer state, random and data-order
@@ -92,7 +116,8 @@ regression or recover an original that would have qualified. Keep the
 with the evidence for the change.
 
 When testing simplification changes, compare every changed pair of bound programs over
-the full comparison window under the same execution rules and limits. Reject a changed
+the full comparison window under the same execution rules and limits. Include all published
+b-file positions, however long the file. Supplemental probes earn no credit. Reject a changed
 integer, changed invalid-operation behavior or loss of a returned value. Keep the original
 on rejection or inconclusive evidence. Record recovery of a value from resource exhaustion
 as an improvement only when observed.
@@ -121,4 +146,4 @@ incompatible changes to principles, a minor version for compatible additions, an
 clarifications. The previous project’s
 rules remain available in the [legacy constitution](https://github.com/grugnog/oeis-learn/blob/9e066e3198d190a3436075d93d22456ee73298ea/.specify/memory/constitution.md).
 
-**Version**: 3.0.0-draft.2 | **Ratified**: Pending | **Last Amended**: 2026-12-24
+**Version**: 4.0.0-draft.1 | **Ratified**: Pending | **Last Amended**: 2026-12-24
