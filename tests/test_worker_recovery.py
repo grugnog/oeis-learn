@@ -306,3 +306,127 @@ def test_worker_loss_replaces_only_the_interrupted_fast_cursor(catalog, tmp_path
 
     exercise(catalog({"A000001": [(i, i) for i in range(4)]}), tmp_path / "run",
              lambda pid: os.kill(pid, signal.SIGKILL))
+
+
+# A worker may send only one unconsumed frame. Its final confirmation is
+# separate from flow control, so death on either side of a commit is testable.
+_ADVANCE_CHILD = """
+import sys
+from multiprocessing.connection import Connection
+from oeis_learn import _native
+
+with Connection(int(sys.argv[1])) as pipe:
+    context, payload = pipe.recv()
+
+    def send(frame):
+        pipe.send_bytes(frame)
+        assert pipe.recv_bytes() == b"next"
+
+    receipt = _native.advance_frames(*context, payload, send, max_bytes=113)
+    assert pipe.recv_bytes() == receipt[2]
+    pipe.send_bytes(b"acknowledged")
+    assert pipe.recv_bytes() == b"close"
+"""
+
+
+@pytest.mark.parametrize(("loss", "workers"), [
+    ("staging", 1), ("before_commit", 3), ("before_ack", 1), ("after_ack", 3),
+])
+def test_advance_recovers_thousand_recipients_at_durable_boundary(tmp_path, loss, workers):
+    from contextlib import ExitStack, closing, contextmanager
+    from multiprocessing import Pipe
+    import sqlite3
+    import subprocess
+    import sys
+
+    from oeis_learn import _native
+
+    ids = [f"A{i:06d}" for i in range(1, 1001)]
+    path = tmp_path / "claims.sqlite"
+
+    @contextmanager
+    def launch(epoch, owner, entries):
+        context = ("check", entries[0], owner, epoch, epoch, 0)
+        parent, child = Pipe()
+        with parent, child, subprocess.Popen(
+            [sys.executable, "-c", _ADVANCE_CHILD, str(child.fileno())],
+            pass_fds=(child.fileno(),),
+        ) as process:
+            child.close()
+            try:
+                parent.send((context, json.dumps(entries).encode()))
+                yield process, parent, context, entries
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=15)
+
+    def consume(db, job, stop=None):
+        process, pipe, context, entries = job
+        receiver = _native.AdvanceReceiver(*context, max_bytes=113)
+        staged = bytearray()
+
+        def persist(count, size, digest):
+            assert count > 1 and size == len(staged)
+            assert json.loads(staged) == entries
+            with db:
+                if db.execute("SELECT epoch FROM leases").fetchone() != (context[3],):
+                    raise ValueError("stale lease")
+                db.executemany("INSERT INTO done VALUES(?)", [(entry,) for entry in entries])
+                db.execute("INSERT INTO receipts VALUES(?,?)", (context[1], digest))
+            return digest
+
+        while True:
+            assert pipe.poll(15), process.poll()
+            end = receiver.push(pipe.recv_bytes(), staged.extend)
+            assert not pipe.poll(), "worker sent through staging backpressure"
+            if stop == "staging":
+                process.kill()
+                with pytest.raises(ValueError, match="missing Advance end"):
+                    receiver.finish(persist)
+                return
+            pipe.send_bytes(b"next")
+            if end:
+                break
+        if stop == "before_commit":
+            process.kill()
+            with db:
+                db.execute("UPDATE leases SET epoch=2")
+            with pytest.raises(ValueError, match="stale lease"):
+                receiver.finish(persist)
+            return
+        ack = receiver.finish(persist)
+        if stop == "before_ack":
+            process.kill()
+            return
+        pipe.send_bytes(ack)
+        assert pipe.poll(15) and pipe.recv_bytes() == b"acknowledged"
+        if stop == "after_ack":
+            process.kill()
+            return
+        pipe.send_bytes(b"close")
+        assert process.wait(timeout=15) == 0
+
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            CREATE TABLE leases(epoch INTEGER);
+            INSERT INTO leases VALUES(1);
+            CREATE TABLE done(entry TEXT PRIMARY KEY);
+            CREATE TABLE receipts(work TEXT PRIMARY KEY, digest BLOB);
+        """)
+        with launch(1, "original", ids[:400]) as child:
+            consume(db, child, loss)
+
+    # Reopen the publisher and repartition only uncommitted recipients.
+    with closing(sqlite3.connect(path)) as db, ExitStack() as stack:
+        completed = [row[0] for row in db.execute("SELECT entry FROM done ORDER BY entry")]
+        assert completed == (ids[:400] if loss in {"before_ack", "after_ack"} else [])
+        with db:
+            db.execute("UPDATE leases SET epoch=2")
+        pending = ids[len(completed):]
+        jobs = [stack.enter_context(launch(2, f"restart-{i}", pending[i::workers]))
+                for i in range(workers)]
+        for job in jobs:
+            consume(db, job)
+        assert [row[0] for row in db.execute("SELECT entry FROM done ORDER BY entry")] == ids
+        assert db.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == workers + bool(completed)

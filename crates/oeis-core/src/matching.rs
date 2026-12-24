@@ -1,5 +1,8 @@
 //! Immutable, visible-only catalog lookup. Each value group has dense ordinals
 //! so rotating through a common prefix takes two bounded index seeks.
+pub(crate) mod evaluation;
+mod ranges;
+
 use crate::{
     catalog::{Catalog, Terms},
     lowering::Lowered,

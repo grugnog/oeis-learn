@@ -165,3 +165,61 @@ def test_execution_profile_counts_distinct_reuse_layers(pages, monkeypatch):
     assert wasm["executions"] == 3 and wasm["compilations"] == 2
     assert wasm["prepared_hits"] == 3 and wasm["module_hits"] == 1
     assert native.indexed_work() == (3, 3)
+
+
+def test_execution_owner_keeps_a_single_live_binding_across_slices(pages):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    native.configure_indexed(pages)
+    source = "(program (return (sub $index (param.get p0))))"
+    exe = native.frozen_package(source, ["-12"])
+    guest = native.guest_bytes()
+    owner = native.ExecutionOwner(source, ["-12"], exe, guest)
+    joined = native.ExecutionOwner(source, ["-12"], exe, guest)
+    barrier = Barrier(8)
+
+    def demand(consumer):
+        barrier.wait()
+        return json.loads(consumer.execute(["-200", "4", "8", "-200"]))
+
+    with ThreadPoolExecutor(8) as workers:
+        rows = list(workers.map(demand, [owner, joined] * 4))
+    assert all([item["value"] for item in row] == ["-188", "16", "20", "-188"] for row in rows)
+    assert json.loads(owner.stats()) == dict(calls=3, hits=29, restored=0, interrupted=0, pinned=3)
+    assert owner.identity() == native.binding_identity(source, ["-12"], exe, guest)
+    # A restarted worker imports only validated, committed outcomes.
+    native.configure_indexed(pages)
+    successor = native.ExecutionOwner(source, ["-12"], exe, guest)
+    assert json.loads(successor.stats())["pinned"] == 0
+    successor.restore(owner.identity(), json.dumps(rows[0]))
+    assert json.loads(successor.execute(["-200"])) == rows[0][:1]
+    assert json.loads(successor.stats())["calls"] == 0
+    with pytest.raises(ValueError, match="conflict"):
+        successor.restore(owner.identity(), json.dumps([dict(rows[0][0], value="0")]))
+    changed = native.ExecutionOwner(source, ["12"], native.frozen_package(source, ["12"]), guest)
+    with pytest.raises(ValueError, match="binding"):
+        changed.restore(owner.identity(), json.dumps(rows[0]))
+    assert json.loads(changed.execute(["-200"]))[0]["value"] == "-212"
+    assert json.loads(changed.stats())["calls"] == 1
+
+
+def test_execution_owner_conservative_on_artifact_aliases_and_incompatible_limits():
+    source = "(program (return (param.get p0)))"
+    literal = "(program (return (int 1)))"
+    guest = native.guest_bytes()
+    package = native.frozen_package(source, ["1"])
+    assert package == native.frozen_package(literal, [])
+    selected = native.ExecutionOwner(source, ["1"], package, guest)
+    alias = native.ExecutionOwner(literal, [], package, guest)
+    # An inert custom section preserves behavior while changing the guest.
+    external = native.ExecutionOwner(source, ["1"], package, guest + bytes([0, 2, 0, 1]))
+    limited = json.loads(package)
+    limited["rules"]["fuel"] = 0
+    exhausted = native.ExecutionOwner(source, ["1"], json.dumps(limited), guest)
+    assert len({item.identity() for item in (selected, alias, external, exhausted)}) == 4
+    for item in (selected, alias, external, exhausted):
+        results = json.loads(item.execute(["-7"] * 4))
+        expected = "fuel_exhausted" if item is exhausted else "value"
+        assert all(result["outcome"] == expected for result in results)
+        assert json.loads(item.stats())["calls"] == 1

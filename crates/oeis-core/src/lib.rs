@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod comparison;
 pub mod donors;
+pub mod exclusion;
 pub mod features;
 pub mod fit;
 pub mod grammar;

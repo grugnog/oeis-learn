@@ -1,7 +1,12 @@
-//! Shared execution pages scoped to one worker pool. A stream evaluates
-//! only indices requested by its own verifier. No decisions or catalog
-//! values cross this boundary. A concurrent miss can compute twice.
-use crate::{lowering::Lowered, runtime::Execution};
+//! Share one exact binding across live consumers. The legacy pool's
+//! evictable pages cannot arbitrate concurrent misses, so evaluation leases
+//! pin the native owner instead. Only requested indices reach the guest.
+use crate::{
+    binding::with_runtime,
+    lowering::Lowered,
+    runtime::{Execution, ExecutionOwner},
+};
+use pyo3::{exceptions::PyValueError, prelude::*};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
@@ -11,6 +16,54 @@ use std::{
         Arc,
     },
 };
+
+#[pyclass(name = "ExecutionOwner", frozen)]
+pub(crate) struct PyExecutionOwner(Arc<ExecutionOwner>);
+
+#[pymethods]
+impl PyExecutionOwner {
+    #[new]
+    fn new(
+        py: Python<'_>,
+        structure: &str,
+        assignment: Vec<String>,
+        executable: &str,
+        guest: &[u8],
+    ) -> PyResult<Self> {
+        py.detach(|| {
+            let exe: Lowered = serde_json::from_str(executable).map_err(|e| e.to_string())?;
+            with_runtime(guest, |rt| rt.owner(structure, &assignment, &exe)).map(Self)
+        })
+        .map_err(PyValueError::new_err)
+    }
+
+    fn identity(&self) -> Vec<u8> {
+        self.0.identity().to_vec()
+    }
+
+    fn execute(&self, py: Python<'_>, indices: Vec<String>) -> PyResult<String> {
+        py.detach(|| {
+            for index in &indices {
+                crate::identity::decimal(index)?;
+            }
+            let results: Vec<_> = indices.iter().map(|i| self.0.execute(i)).collect();
+            serde_json::to_string(&results).map_err(|e| e.to_string())
+        })
+        .map_err(PyValueError::new_err)
+    }
+
+    fn restore(&self, py: Python<'_>, binding: &[u8], records: &str) -> PyResult<()> {
+        py.detach(|| {
+            let batch: Vec<Execution> = serde_json::from_str(records).map_err(|e| e.to_string())?;
+            self.0.restore(binding, &batch)
+        })
+        .map_err(PyValueError::new_err)
+    }
+
+    fn stats(&self) -> PyResult<String> {
+        serde_json::to_string(&self.0.stats()).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+}
 
 const TERMS: i64 = 128;
 const BYTES: usize = 8192;

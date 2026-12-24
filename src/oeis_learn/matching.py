@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 import sqlite3
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 from . import _native
 from .state import fsync_directory
@@ -166,3 +166,36 @@ def read_projection(root, *, expected=None):
             or _digest(root / name) != name):
         raise ValueError("incompatible projection policy or digest")
     return manifest
+
+
+def build_ranges(root, manifest):
+    """Produce an immutable index. The caller pins the returned receipt."""
+    root = Path(root)
+    source = read_projection(root, expected=manifest["snapshot"])
+    with tempfile.TemporaryDirectory(dir=root) as directory:
+        staged = Path(directory) / "ranges"
+        _native.build_ranges(str(root / source["visible"]), str(staged))
+        digest = _digest(staged)
+        _publish(staged, root / digest)
+        fsync_directory(root)
+    return dict(projection=source["visible"], digest=digest)
+
+
+@contextmanager
+def open_ranges(root, receipt):
+    """Seal once in the supervisor. Workers map the same pages read-only."""
+    digest = receipt["digest"]
+    if not re.fullmatch("[a-f0-9]{64}", digest):
+        raise ValueError("invalid range digest")
+    fd = os.memfd_create("visible", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        with (Path(root) / digest).open("rb") as source:
+            while os.sendfile(fd, source.fileno(), None, 2**30):
+                pass
+        path = f"/proc/{os.getpid()}/fd/{fd}"
+        _native.seal_ranges(path)
+        if _native.CatalogIndex(path, digest).projection != receipt["projection"]:
+            raise ValueError("wrong visible projection")
+        yield path
+    finally:
+        os.close(fd)

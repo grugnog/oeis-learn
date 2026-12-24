@@ -33,7 +33,7 @@ thread_local! {
     static ENGINE: RefCell<Option<(Vec<u8>, Runtime)>> = const { RefCell::new(None) };
     static PAGES: RefCell<Option<Arc<Pages>>> = const { RefCell::new(None) };
 }
-fn with_runtime<T>(
+pub(crate) fn with_runtime<T>(
     guest: &[u8],
     f: impl FnOnce(&mut Runtime) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -330,7 +330,8 @@ impl CatalogReader {
     #[pyo3(signature = (entry, revision, executable, guest, report=None, policy=None, prompt=None))]
     fn qualify(&self, py: Python<'_>, entry: &str, revision: &str, executable: &str,
                guest: &[u8], report: Option<Py<PyAny>>, policy: Option<&str>, prompt: Option<InputTerms>) -> PyResult<String> {
-        py.detach(|| {
+        let mut callback_error = None;
+        let answer = py.detach(|| {
             let exe: Lowered = serde_json::from_str(executable).map_err(|e| e.to_string())?;
             with_runtime(guest, |rt| {
                 if policy.is_some_and(|p| p != score::QUALIFICATION_POLICY) {
@@ -340,13 +341,19 @@ impl CatalogReader {
                 let prompt = prompt.map(terms_from);
                 json(&score::qualify_frozen(rt, &c, entry, revision, &exe, prompt.as_ref(), |w, indices| {
                     if let Some(report) = &report {
-                        Python::attach(|py| {
-                            let _ = report.call1(py, (&w.source_id, w.projection_receipt.as_deref(), indices.to_vec()));
-                        });
+                        Python::attach(|py| report.call1(py, (
+                            &w.source_id, w.projection_receipt.as_deref(), indices.to_vec(),
+                        ))).map_err(|error| {
+                            callback_error = Some(error);
+                            "qualification progress failed"
+                        })?;
                     }
+                    Ok(())
                 })?)
             })
-        }).map_err(err)
+        });
+        // Keep the original exception type, cause and traceback for recovery.
+        answer.map_err(|detail| callback_error.unwrap_or_else(|| err(detail)))
     }
     fn reuse_identity(&self, entry:&str, revision:&str)->Option<String> {
         self.catalog.lock().unwrap().reuse_identity(entry,revision)
@@ -731,6 +738,12 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(edits, module)?)?;
     module.add("VISIBLE_INDEX_FORMAT", crate::matching::FORMAT)?;
     module.add_class::<VisibleIndexBuilder>()?;
+    module.add_function(wrap_pyfunction!(crate::matching::evaluation::build_ranges, module)?)?;
+    module.add_function(wrap_pyfunction!(crate::matching::evaluation::seal_ranges, module)?)?;
+    module.add_class::<crate::matching::evaluation::CatalogIndex>()?;
+    module.add_class::<crate::matching::evaluation::Evaluation>()?;
+    module.add_class::<crate::matching::evaluation::Verification>()?;
+    module.add_class::<crate::shared_execution::PyExecutionOwner>()?;
     module.add_class::<DonorIndex>()?;
     module.add_class::<BestCounts>()?;
     module.add_class::<crate::retained::ParentPool>()?;

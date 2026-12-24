@@ -120,3 +120,58 @@ numbered source parts to `python study/verification.py`. Check the ID set,
 part sequence and digests before consuming original bytes. The supplied
 digest is an export receipt, not an independent full inventory replay.
 The five provenance checks passed against the rebuilt Python extension.
+
+## Universal matching on fixed inputs
+
+The native range reader shares sealed pages across readers. A receipt binds
+the projection and the binary format, and the supervisor checks the exact
+digest before use. Each layout uses only its own required signed positions.
+After any unanswered position, later columns can still disprove a row, but
+the suffix is no longer sorted globally. Test every member of the remaining
+range at those later positions. Emit explicit half-open spans for the rest.
+An unanswerable origin position remains outstanding even if another known
+position excludes the origin. The reader preserves the original prompt order.
+
+Two readers compared the actual file against the independent direct scan
+of 400,794 exported prompts using fixture SHA-256
+`a3f89d0a5020120b6b8e718c0509a515044249f0f591a01ca7efe952271e103e`.
+The 50,026,392-byte index SHA-256 was
+`9fac3ae2e3509b56f9150f1be5efa512f22874c96dcbb8c162ff4c3c9fda6e02`.
+Across the synthetic and archived panels of 64 queries each, all sorted
+lists agreed (8,080 and 6,781 recipients respectively). They needed 5,552
+and 5,526 distinct additional positions. These are recorded-output demands,
+not measured WASM runtimes. The 451 omissions remain outside this export.
+
+The verifier merges source streams by the next signed position, sharing one
+frozen execution with the visible owner. A recipient stops at its own
+first failure, unresolved position or authenticated end. The pre-offset
+portion precedes the fixed prompt. Only pairs outside the prompt contribute
+held-out weight. Tests exercise stale or missing originals, a main-only
+source, a mismatch preceding the offset, sparse and short sources, different
+stops, coalesced demands and a later call for an unverified sibling.
+The independent per-recipient oracle agreed. This first fixed-input path
+materializes the authenticated streams for the requested batch. Bounded
+streaming, escalating budgets and production cutover remain in US2.
+
+On the optimized Python extension, 32 admission, index, universal evaluation
+and shared execution tests passed under two pytest workers. The native
+runtime and worker tests passed 18 cases. Transport passed 21 focused
+cases and recovery passed four. Killing a real worker during staging, before
+commit, before acknowledgement or after acknowledgement left exactly
+1,000 recipients after replay with one or three workers in the test publisher.
+This tests the protocol. Production scheduling and durable training
+publication still require their own recovery tests.
+
+### Arithmetic decision
+
+[Allowlist, proof, independent checker and measurements](proofs.md).
+Out of 5,888 direct probes, 1,734 exhausted fuel and 297 of those returned
+at four times the fuel. Conditional arithmetic gave 238 independently
+replayed rejections, 185 of them still without a higher-budget return.
+Ordinary execution remains the only active policy. The proof experiment
+cannot populate a match set, reject a recipient or supply a verifier value.
+All timing triplets triggered the isolation guard even after retry. A
+separate idle control, five three-second intervals with no builds, tests
+or comparisons, showed 1.4–23.1 ms of unrelated CPU including system
+services and no throttling. Keep the conservative check and retain the
+observations as diagnostics. No speed claim or adoption follows.

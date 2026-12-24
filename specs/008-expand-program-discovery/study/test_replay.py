@@ -218,3 +218,30 @@ def test_throttled_pair_is_annotated_and_rechecked(tmp_path, monkeypatch):
     assert len(attempts) == 3 and len(summary["timing_pairs"]) == 2
     noisy, = [pair for pair in attempts if pair["contaminated"]]
     assert noisy["observations"][0]["cost"]["cgroup_nr_throttled"] == 1
+
+
+def test_parallel_driver_process_cannot_start_second_clock(tmp_path):
+    """A second invocation has its own Python state and output directory."""
+    import subprocess
+    import sys
+
+    script = """
+import fcntl
+import os
+import sys
+with open(sys.argv[1], "r+") as f:
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("blocked")
+    else:
+        print("acquired")
+"""
+
+    def start():
+        return subprocess.check_output(
+            [sys.executable, "-c", script, str(replay.LOCK)], text=True).strip()
+
+    with replay.exclusive():
+        assert start() == "blocked"
+    assert start() == "acquired"

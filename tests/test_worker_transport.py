@@ -304,3 +304,142 @@ def test_failed_replacement_preserves_prefix_and_indices(monkeypatch):
         assert sorted(r[2] for r in run_jobs(pool)) == [2, 3, 4]
         assert pool.slots[1] is peer
         assert pool.slots[0].process.is_alive()
+
+
+_ADVANCE = ("visible", "work-9", "worker-4", 11, 3, 26)
+
+
+def _advance(payload=b"abcdefghijklmnopqrstuvwxyz"):
+    from oeis_learn import _native
+
+    frames = []
+    receipt = _native.advance_frames(*_ADVANCE, payload, frames.append, max_bytes=7)
+    return frames, receipt
+
+
+@pytest.mark.parametrize("payload", [b"", b"one", bytes(range(256))])
+def test_advance_requires_end_and_durable_successor(payload):
+    from oeis_learn import _native
+
+    frames, receipt = _advance(payload)
+    receiver = _native.AdvanceReceiver(*_ADVANCE, max_bytes=7)
+    chunks, commits = [], []
+    for frame in frames[:-1]:
+        assert not receiver.push(frame, chunks.append)
+    assert b"".join(chunks) == payload
+    assert all(0 < len(chunk) <= 7 for chunk in chunks)
+    assert receiver.push(frames[-1], chunks.append)
+    assert tuple(receipt[:2]) == (len(chunks), len(payload))
+    assert len(receipt[2]) == 32
+    assert not commits
+
+    def persist(*end):
+        assert end == receipt
+        commits.append(end)
+        return b"durable successor"
+
+    assert receiver.finish(persist) == b"durable successor"
+    with pytest.raises(ValueError):
+        receiver.finish(persist)
+    assert commits == [receipt]
+
+
+@pytest.mark.parametrize("fault", ["short", "body", "reorder", "duplicate", "lost", "trailing",
+                                   "end", "wrong_end", "stale", "attempt", "cursor", "owner", "work"])
+def test_advance_rejects_corruption_and_stale_leases(fault):
+    from oeis_learn import _native
+
+    frames, _ = _advance()
+    context = list(_ADVANCE)
+    if fault == "short":
+        frames[0] = frames[0][:-1]
+    elif fault == "body":
+        frames[0] = frames[0][:-1] + bytes([frames[0][-1] ^ 1])
+    elif fault == "reorder":
+        frames[0], frames[1] = frames[1], frames[0]
+    elif fault == "duplicate":
+        frames.insert(1, frames[0])
+    elif fault == "lost":
+        del frames[1]
+    elif fault == "trailing":
+        frames[0] += b"x"
+    elif fault == "end":
+        frames.pop()
+    elif fault == "wrong_end":
+        frames[-1] = _advance(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ")[0][-1]
+    else:
+        slot = {"work": 1, "owner": 2, "stale": 3, "attempt": 4, "cursor": 5}[fault]
+        context[slot] += 1 if slot > 2 else "-old"
+    receiver = _native.AdvanceReceiver(*context, max_bytes=7)
+    commits = []
+    with pytest.raises(ValueError, match="work-9"):
+        for frame in frames:
+            receiver.push(frame, lambda chunk: None)
+        receiver.finish(lambda *args: commits.append(args))
+    with pytest.raises(ValueError):
+        receiver.finish(lambda *args: commits.append(args))
+    assert not commits
+
+
+@pytest.mark.parametrize("failure", ["send", "stage", "persist", "receipt"])
+def test_advance_propagates_callback_failure_and_backpressure(failure):
+    import errno
+
+    from oeis_learn import _native
+
+    received = []
+
+    def fail(*args):
+        received.append(args)
+        raise OSError(errno.ENOSPC, "no staging space")
+
+    if failure == "send":
+        with pytest.raises(OSError, match="no staging space") as exc:
+            _native.advance_frames(*_ADVANCE, b"must stop at first failure", fail, max_bytes=7)
+        assert len(received) == 1
+    else:
+        frames, _ = _advance()
+        receiver = _native.AdvanceReceiver(*_ADVANCE, max_bytes=7)
+        if failure == "stage":
+            with pytest.raises(OSError, match="no staging space") as exc:
+                receiver.push(frames[0], fail)
+        else:
+            for frame in frames:
+                receiver.push(frame, lambda chunk: None)
+            if failure == "persist":
+                with pytest.raises(OSError, match="no staging space") as exc:
+                    receiver.finish(fail)
+            else:
+                with pytest.raises(ValueError, match="receipt") as exc:
+                    receiver.finish(lambda *args: b"")
+        with pytest.raises(ValueError):
+            receiver.finish(fail)
+    if failure != "receipt":
+        assert len(received) == 1
+        notes = " ".join(exc.value.__notes__)
+        assert all(part in notes for part in ("visible", "work-9", "worker-4", "11", "3", "26"))
+
+
+def test_qualification_progress_failure_stops_guest_and_preserves_exception(catalog):
+    from oeis_learn import _native
+
+    root = catalog({"A000001": [(i, i) for i in range(1024)]})
+    reader = _native.CatalogReader(str(root))
+    package = _native.frozen_package("(program (return $index))", [])
+    calls = []
+
+    class ProgressLost(Exception):
+        pass
+
+    def report(source, projection, indices):
+        calls.append(len(indices))
+        raise ProgressLost("progress rejected")
+
+    _native.configure_indexed(None)
+    try:
+        with pytest.raises(ProgressLost, match="progress rejected"):
+            reader.qualify("A000001", reader.revision, package, _native.guest_bytes(), report)
+        assert len(calls) == 1
+        assert _native.indexed_work() == (0, calls[0])
+    finally:
+        _native.configure_indexed(None)

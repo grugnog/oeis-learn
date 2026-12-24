@@ -87,7 +87,7 @@ pub fn digest(bytes: &[u8], stored: Option<&[u8]>) -> Result<String, String> {
 }
 
 // Avoid narrowing (or converting arbitrarily large integers to a machine type).
-fn decimal(value: &str) -> Result<(), String> {
+pub(crate) fn decimal(value: &str) -> Result<(), String> {
     let magnitude = value.strip_prefix('-').unwrap_or(value);
     if value != "0"
         && (magnitude.is_empty()

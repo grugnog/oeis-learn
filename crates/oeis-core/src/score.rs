@@ -1,3 +1,5 @@
+pub mod checks;
+
 use crate::{
     catalog::{Catalog, Terms, Window, QUALIFICATION_CAP},
     lowering::Lowered,
@@ -57,7 +59,7 @@ impl Qualification {
 
     /// Returns false immediately after the first wrong answer or execution failure.
     fn check(&mut self, window: &Window, mut execute: impl FnMut(&str) -> Execution,
-             report: &mut impl FnMut(&Window, &[String])) -> bool {
+             report: &mut impl FnMut(&Window, &[String]) -> Result<(), String>) -> Result<bool, String> {
         let mut reported = self.checked_indices.len();
         self.source_id.clone_from(&window.source_id);
         self.projection_receipt.clone_from(&window.projection_receipt);
@@ -71,15 +73,15 @@ impl Qualification {
                 self.first_failure = Some(FirstFailure {
                     index: index.clone(), expected: expected.clone(), actual: answer.value, error,
                 });
-                return false;
+                return Ok(false);
             }
             self.matched += 1;
             if self.matched - reported == 256 || self.matched == window.terms.len() {
-                report(window, &self.checked_indices[reported..]);
+                report(window, &self.checked_indices[reported..])?;
                 reported = self.matched;
             }
         }
-        true
+        Ok(true)
     }
 
     fn finish(&mut self, visible: usize) {
@@ -92,7 +94,7 @@ impl Qualification {
 
 pub(crate) fn qualify_reporting(
     catalog: &Catalog, entry: &str, revision: &str, mut execute: impl FnMut(&str) -> Execution,
-    prompt: Option<&Terms>, mut report: impl FnMut(&Window, &[String]),
+    prompt: Option<&Terms>, mut report: impl FnMut(&Window, &[String]) -> Result<(), String>,
 ) -> Result<Qualification, String> {
     if revision != catalog.revision { return Err("catalog revision mismatch".into()); }
     let mut q = Qualification::new(entry, revision);
@@ -128,7 +130,7 @@ pub(crate) fn qualify_reporting(
         // The historical visible split is taken before restricting a sparse
         // projection to its provably consecutive portion.
         visible = source.visible_count;
-        if !q.check(&source, &mut execute, &mut report) { break; }
+        if !q.check(&source, &mut execute, &mut report)? { break; }
         if source.projection_only {
             prefix = Some(source);
             continue;
@@ -146,14 +148,14 @@ pub(crate) fn qualify_reporting(
 #[cfg(test)]
 fn qualify_with(catalog: &Catalog, entry: &str, revision: &str, execute: impl FnMut(&str) -> Execution)
     -> Result<Qualification, String> {
-    qualify_reporting(catalog, entry, revision, execute, None, |_, _| {})
+    qualify_reporting(catalog, entry, revision, execute, None, |_, _| Ok(()))
 }
 
 /// Independent qualification under the supplied runtime's guest and frozen limits.
 pub fn qualify(
     rt: &mut Runtime, catalog: &Catalog, entry: &str, revision: &str, exe: &Lowered,
 ) -> Result<Qualification, String> {
-    qualify_frozen(rt, catalog, entry, revision, exe, None, |_, _| {})
+    qualify_frozen(rt, catalog, entry, revision, exe, None, |_, _| Ok(()))
 }
 
 // Only the signed-index execution is shared. Each call owns its prefix,
@@ -161,7 +163,7 @@ pub fn qualify(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn qualify_frozen(
     rt: &mut Runtime, catalog: &Catalog, entry: &str, revision: &str, exe: &Lowered,
-    prompt: Option<&Terms>, report: impl FnMut(&Window, &[String]),
+    prompt: Option<&Terms>, report: impl FnMut(&Window, &[String]) -> Result<(), String>,
 ) -> Result<Qualification, String> {
     let prepared = rt.indexed(exe)?;
     qualify_reporting(catalog, entry, revision, prepared.stream(), prompt, report)

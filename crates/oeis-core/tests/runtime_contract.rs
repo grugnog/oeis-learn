@@ -342,3 +342,121 @@ fn binding_identity_checks_artifacts_slots_limits_and_guest() {
     exe.wasm[0] ^= 1;
     assert!(binding(distinct, &exe.literals, &exe, GUEST).is_err());
 }
+
+#[test]
+fn execution_owner_coalesces_live_consumers_through_eviction() {
+    use std::sync::{Arc, Barrier};
+    let mut runtime = Runtime::new(GUEST).unwrap();
+    let source = "(program (return (add $index (param.get p0))))";
+    let mut exe = lower(&parse("(program (return (add $index (int 3))))", false).unwrap()).unwrap();
+    let owner = runtime.owner(source, &exe.literals, &exe).unwrap();
+    let barrier = Barrier::new(12);
+    std::thread::scope(|threads| {
+        for _ in 0..12 {
+            let same = runtime.owner(source, &exe.literals, &exe).unwrap();
+            assert!(Arc::ptr_eq(&same, &owner));
+            let barrier = &barrier;
+            threads.spawn(move || {
+                barrier.wait();
+                assert_eq!(same.execute("-17").value.as_deref(), Some("-14"));
+            });
+        }
+    });
+    assert_eq!(owner.stats().calls, 1);
+    assert_eq!(owner.stats().hits, 11);
+    assert_eq!(owner.history("-17").len(), 1);
+    assert!(owner.known("-16").is_none());
+    for k in 100..140 {
+        exe.literals[0] = k.to_string();
+        runtime.indexed(&exe).unwrap();
+        let changed = runtime.owner(source, &exe.literals, &exe).unwrap();
+        assert!(changed.known("-17").is_none());
+        assert_ne!(changed.identity(), owner.identity());
+    }
+    runtime.clear_indexed();
+    assert_eq!(owner.execute("-17").value.as_deref(), Some("-14"));
+    assert_eq!(owner.stats().calls, 1);
+    owner.release("-17");
+    assert!(owner.known("-17").is_none());
+    assert_eq!(owner.stats().pinned, 0);
+    assert_eq!(owner.stats().calls, 1);
+    let weak = Arc::downgrade(&owner);
+    drop(owner);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn execution_owner_separates_budgets_guests_and_interruptions() {
+    let source = "(program (return (to_bigint (to_control $index))))";
+    let mut exe = lower(&parse(source, false).unwrap()).unwrap();
+    let mut runtime = Runtime::new(GUEST).unwrap();
+    let ordinary = runtime.owner(source, &[], &exe).unwrap();
+    for _ in 0..4 {
+        assert_eq!(ordinary.execute("-1").outcome, "invalid_operation");
+    }
+    assert_eq!(ordinary.stats().calls, 1);
+    assert_eq!(ordinary.stats().hits, 3);
+    exe.rules.fuel = 1;
+    let limited = runtime.owner(source, &[], &exe).unwrap();
+    for _ in 0..2 {
+        assert_eq!(limited.execute("8").outcome, "fuel_exhausted");
+    }
+    assert_eq!(limited.stats().calls, 1);
+    assert_ne!(limited.identity(), ordinary.identity());
+    assert_eq!(ordinary.execute("8").value.as_deref(), Some("8"));
+    exe.rules = Rules::default();
+    exe.rules.memory_bytes = 4096;
+    let small = runtime.owner(source, &[], &exe).unwrap();
+    assert_eq!(small.execute("8").outcome, "memory_exhausted");
+    exe.rules = Rules::default();
+    exe.rules.abi = "other".into();
+    assert!(runtime.owner(source, &[], &exe).is_err());
+    exe.rules = Rules::default();
+    let mut external = Runtime::new(&wat::parse_str("(module)").unwrap()).unwrap();
+    let missing_exports = external.owner(source, &[], &exe).unwrap();
+    assert_ne!(ordinary.identity(), missing_exports.identity());
+    for _ in 0..2 {
+        assert_eq!(missing_exports.execute("8").outcome, "worker_failure");
+        assert!(missing_exports.known("8").is_none());
+    }
+    assert_eq!(missing_exports.history("8").len(), 2);
+    assert_eq!(missing_exports.stats().interrupted, 2);
+    assert_eq!(missing_exports.stats().calls, 2);
+}
+
+#[test]
+fn execution_owner_restores_one_exact_batch_or_nothing() {
+    let mut runtime = Runtime::new(GUEST).unwrap();
+    let source = "(program (return $index))";
+    let exe = lower(&parse(source, false).unwrap()).unwrap();
+    let owner = runtime.owner(source, &[], &exe).unwrap();
+    let wide = format!("-9{}", "0".repeat(512));
+    let first = owner.execute(&wide);
+    let other = owner.execute("22");
+    let fresh = Runtime::new(GUEST).unwrap().owner(source, &[], &exe).unwrap();
+    assert!(fresh.restore(b"wrong binding", std::slice::from_ref(&first)).is_err());
+    assert_eq!(fresh.stats().pinned, 0);
+    for _ in 0..2 {
+        fresh.restore(owner.identity(), std::slice::from_ref(&first)).unwrap();
+    }
+    assert_eq!(fresh.stats().restored, 1);
+    assert_eq!(fresh.execute(&wide), first);
+    assert_eq!(fresh.stats().calls, 0);
+    let mut conflict = first.clone();
+    conflict.value = Some("9".into());
+    assert!(fresh.restore(owner.identity(), &[other.clone(), conflict]).is_err());
+    assert!(fresh.known("22").is_none());
+    assert_eq!(fresh.known(&wide), Some(first));
+    let mut alias = other.clone();
+    alias.index = "+22".into();
+    assert!(fresh.restore(owner.identity(), &[alias]).is_err());
+    let mut interrupted = other.clone();
+    interrupted.outcome = "worker_failure".into();
+    interrupted.value = None;
+    assert!(fresh.restore(owner.identity(), &[interrupted]).is_err());
+    let mut bad = other.clone();
+    bad.value = Some("21".into());
+    assert!(fresh.restore(owner.identity(), &[other, bad]).is_err());
+    assert_eq!(fresh.stats().pinned, 1);
+    assert_eq!(fresh.stats().calls, 0);
+}

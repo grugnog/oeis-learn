@@ -1,5 +1,8 @@
-use super::{scheduler, supervisor};
-use pyo3::prelude::*;
+use super::{
+    scheduler, supervisor,
+    transport::{Advance, Receipt},
+};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 use std::{io, os::fd::AsRawFd};
 
 fn stale() -> PyErr {
@@ -159,7 +162,130 @@ impl Supervisor {
     }
 }
 
+fn advance_error(context: &str, detail: &str) -> PyErr {
+    PyValueError::new_err(format!("{context} {detail}"))
+}
+
+// Preserve the callback exception, its cause and traceback even when the
+// callback controls the exception type and rejects diagnostic annotations.
+fn annotate(py: Python<'_>, error: PyErr, context: &str) -> PyErr {
+    let _ = error.add_note(py, context);
+    error
+}
+
+/// Hand off one frame at a time. Backpressure or sender failure stops the
+/// stream immediately. This end receipt alone is not an acknowledgment.
+#[pyfunction(signature = (stage, work_id, owner, lease_epoch, attempt, cursor, payload, send, max_bytes=1048576))]
+#[allow(clippy::too_many_arguments)]
+fn advance_frames(
+    stage: &str,
+    work_id: &str,
+    owner: &str,
+    lease_epoch: u64,
+    attempt: u64,
+    cursor: u64,
+    payload: &[u8],
+    send: &Bound<'_, PyAny>,
+    max_bytes: usize,
+) -> PyResult<Receipt> {
+    let mut stream = Advance::new(
+        stage,
+        work_id,
+        owner,
+        lease_epoch,
+        attempt,
+        cursor,
+        max_bytes,
+    )
+    .map_err(PyValueError::new_err)?;
+    for chunk in payload.chunks(max_bytes).chain(std::iter::once(&[][..])) {
+        let frame = stream
+            .encode(chunk)
+            .map_err(|e| advance_error(&stream.context, &e))?;
+        send.call1((frame,))
+            .map_err(|e| annotate(send.py(), e, &stream.context))?;
+    }
+    stream.receipt().map_err(PyValueError::new_err)
+}
+
+#[pyclass]
+struct AdvanceReceiver {
+    context: String,
+    stream: Option<Advance>,
+}
+
+#[pymethods]
+impl AdvanceReceiver {
+    #[new]
+    #[pyo3(signature = (stage, work_id, owner, lease_epoch, attempt, cursor, max_bytes=1048576))]
+    fn new(
+        stage: &str,
+        work_id: &str,
+        owner: &str,
+        lease_epoch: u64,
+        attempt: u64,
+        cursor: u64,
+        max_bytes: usize,
+    ) -> PyResult<Self> {
+        let stream = Advance::new(
+            stage,
+            work_id,
+            owner,
+            lease_epoch,
+            attempt,
+            cursor,
+            max_bytes,
+        )
+        .map_err(PyValueError::new_err)?;
+        Ok(Self {
+            context: stream.context.clone(),
+            stream: Some(stream),
+        })
+    }
+
+    /// Only stage verified bytes. Any error consumes this incarnation.
+    fn push(&mut self, frame: &[u8], stage_chunk: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let stream = self
+            .stream
+            .take()
+            .ok_or_else(|| advance_error(&self.context, "closed Advance stream"))?;
+        let (stream, chunk) = stream
+            .receive(frame)
+            .map_err(|e| advance_error(&self.context, &e))?;
+        if !chunk.is_empty() {
+            stage_chunk
+                .call1((PyBytes::new(stage_chunk.py(), chunk),))
+                .map_err(|e| annotate(stage_chunk.py(), e, &self.context))?;
+        }
+        self.stream = Some(stream);
+        Ok(chunk.is_empty())
+    }
+
+    /// The publisher must recheck the lease, commit staged bytes and successor
+    /// atomically, and return the nonempty durable receipt to acknowledge.
+    fn finish(&mut self, persist: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+        let end = self
+            .stream
+            .take()
+            .ok_or_else(|| advance_error(&self.context, "closed Advance stream"))?
+            .receipt()
+            .map_err(|e| advance_error(&self.context, &e))?;
+        let ack = persist
+            .call1(end)
+            .map_err(|e| annotate(persist.py(), e, &self.context))?;
+        let bytes = ack
+            .cast::<PyBytes>()
+            .ok()
+            .map(|b| b.as_bytes())
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| advance_error(&self.context, "missing durable successor receipt"))?;
+        Ok(bytes.to_vec())
+    }
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(advance_frames, m)?)?;
+    m.add_class::<AdvanceReceiver>()?;
     m.add_class::<Scheduler>()?;
     m.add_class::<Supervisor>()
 }
