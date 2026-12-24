@@ -3,7 +3,8 @@
 These findings inform the [draft specification](spec.md). They do not select
 a production index, alter qualification or authorize training changes. The
 reference is [merged main at 18b930e4](https://github.com/grugnog/oeis-learn/tree/18b930e41ef9556022f1a16e3e7dde026abc126b).
-The overnight data have not been analyzed yet.
+This is the initial scope review. The [overnight analysis](measurements.md)
+and [research decisions](research.md) supersede its preliminary estimates.
 
 ## Recommendation
 
@@ -64,8 +65,8 @@ each retired control. Avoid assumptions about unified CPU/GPU memory.
   chunk size may bound work in memory without limiting total coverage.
 - **Scientific and safety boundaries.** The fixed visible split, 20 consecutive
   matches, held-out support, independent verification and candidate containment
-  follow the constitution. Keep them. Extending the qualifying window requires
-  a versioned amendment. Scope fuel and memory limits to candidate execution.
+  follow the constitution. Keep them. Ratified constitution 4.0.0 extends
+  the qualifying window. Scope fuel and memory limits to candidate execution.
   No observed fuel tier sets a study deadline.
 
 ## What the sources support

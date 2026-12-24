@@ -247,13 +247,16 @@ zero-iteration loops and programs near resource limits.
 
 #### Extended qualification and learning
 
-- **FR-007** Under the proposed policy, checking MUST continue beyond 10,001
+- **FR-007** Under constitution 4.0.0, checking MUST continue beyond 10,001
   terms to the authenticated end, first disagreement or definitive execution
   failure. Record unresolved work separately. Preserve exact consecutive count,
   held-out support, first failure when known, source identity and stop reason.
   Carry longer results through comparison, publication, recovery, training,
   monitoring and profiling. Keep historical bands comparable and report longer
-  coverage explicitly.
+  coverage explicitly. Refresh the monitor every minute by default with
+  totals, changes and rates for distinct currently qualified entries at
+  20–99, 100–999, 1,000–9,999, 10,000–99,999 and 100,000+ terms. Show
+  outstanding checks and terms checked during the interval separately.
 - **FR-008** Larger-index probes MAY be used for early filtering and
   counterexamples. Favor positions that eliminate many remaining entries for their cost.
   Record sparse observations separately. Only an unbroken run of checked
@@ -270,7 +273,7 @@ zero-iteration loops and programs near resource limits.
   incomplete sources. Save progress, budget history and the applicable limits.
 - **FR-010** Verified training and donor status MUST require at least 20
   consecutive exact terms, at least one held-out match and agreement throughout
-  the qualifying window. Under the proposed extended policy that window ends
+  the qualifying window. Under constitution 4.0.0 that window ends
   at the authenticated source end. Give continuous, increasing weight to stronger
   eligible evidence. A failed, pending or inconclusive result earns no new verified
   credit. Visible near misses remain available for correction.
@@ -452,10 +455,10 @@ decision it informs. Counts in regression examples describe fixtures.
 
 ## Assumptions
 
-- The [constitution](../../.specify/memory/constitution.md) governs existing
-  evidence. Its 10,001-term stop and band definitions require an explicit
-  amendment and migration decision before activation. This draft proposes the
-  policy, without ratifying it or changing a running learner.
+- The maintainer ratified [constitution 4.0.0](../../.specify/memory/constitution.md)
+  on 2026-12-24. The full-source rule and five monitoring bands govern new
+  evidence. Activation on an existing run requires a reviewed migration.
+  Historical results retain their original policy.
 - Universal coverage replaces restricted matching modes. Preserve historical
   data, policy identity and independent reproducibility. Retaining old search
   paths, admission limits or identical future proposal streams is unnecessary.

@@ -20,7 +20,7 @@
 - [x] Every story has an independent test and acceptance scenarios.
 - [x] Edge cases address missing positions, failure semantics, source changes, interrupted work and duplicate credit.
 - [x] Scope excludes unrelated architecture changes, automatic retraining and unapproved policy adoption.
-- [x] Dependencies cover migration, historical replay, policy amendment, source authentication and conditional hardware evidence.
+- [x] Dependencies cover migration, historical replay, ratified policy, source authentication and conditional hardware evidence.
 
 ## Feature Readiness
 
@@ -53,6 +53,6 @@ useful results after overruns, missing signals and interruption.
 | FR-021–023 | Stories 1, 3 and 5 and SC-007–009 cover pressure, recovery, profiling, trade-offs, migration and retirement. |
 | FR-024–025 | SC-008–010 cover evidence quality, operator controls, restart, local validation and justification of any device time. |
 
-Checked items indicate specification quality only. The maintainer still reviews
-the proposed constitutional amendment, historical activation and policy choices
-before adoption. The overnight export informs planning and trial values.
+Checked items indicate specification quality only. Constitution 4.0.0 is
+ratified. The maintainer still reviews historical activation and search policy
+choices before adoption. See the [overnight analysis](../measurements.md).
