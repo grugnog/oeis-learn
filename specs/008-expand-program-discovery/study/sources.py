@@ -17,8 +17,9 @@ from panels import partition
 PANEL = "9f2da370543f5dad58e44f170592169b3c08b9dd592253b8bb19ce3f5be01250"
 
 
-def targets(data):
-    frozen = partition(data)
+def targets(data, *, frozen=None):
+    if frozen is None:
+        frozen = partition(data)
     if hashlib.sha256(json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()).hexdigest() != PANEL:
         raise ValueError("unrecognized split")
     held = set(frozen["panels"]["reserved"])

@@ -5,9 +5,29 @@ import json
 import pytest
 
 from fixtures.evaluation import evaluate
-from oeis_learn import _native, matching
+from oeis_learn import _native, attribution, matching, qualification, rewrite
+from oeis_learn.tested import RecipientResults, TestedStore as ResultsStore
 
 IDENTITY = "(program (return $index))"
+COUNT = ("(program (local $b0 bigint) (local $c0 control) "
+         "(loop $c0 (to_control $index) (set $b0 (add (get $b0) (int 1)))) "
+         "(return (get $b0)))")
+
+
+def indexed(root, store, **options):
+    snapshot = matching.project_catalog(root, store)
+    receipt = matching.build_ranges(store, snapshot)
+    with matching.open_ranges(store, receipt) as path:
+        return _native.CatalogIndex(path, receipt["digest"], **options), snapshot
+
+
+def fitted(index, snapshot, cursor, program=IDENTITY):
+    batch = matching.FittedBatch(index, snapshot)
+    batch.register(run="fixture", cursor=cursor, entry="A000001", origin=attribution.origin("model"),
+                   model_version=1, solver="fast", policy="uniform", rng_ref="seed/8",
+                   structure=program, assignment=[])
+    group, = batch.start()
+    return group
 
 
 def test_origin_miss_and_independent_recipients(catalog, tmp_path):
@@ -23,10 +43,7 @@ def test_origin_miss_and_independent_recipients(catalog, tmp_path):
     origins = ["A000001", "A000001", "A000005"]
     old = _native.frozen_package(IDENTITY, [])
     expected = evaluate(root, old, origins)
-    projection = matching.project_catalog(root, tmp_path / "store")
-    packed = matching.build_ranges(tmp_path / "store", projection)
-    with matching.open_ranges(tmp_path / "store", packed) as path:
-        index = _native.CatalogIndex(path, packed["digest"])
+    index, _ = indexed(root, tmp_path / "store")
     work = index.start(IDENTITY, [], old, origins)
     for _ in range(100):
         result = json.loads(work.advance(3))
@@ -50,14 +67,9 @@ def test_unknown_is_neither_a_negative_nor_a_success(catalog, tmp_path):
         "A000001": [(i, i) for i in range(100000000, 100000006)],
         "A000002": [(0, 1), (100000000, 0), (100000001, 0), (100000002, 0)],
     })
-    program = ("(program (local $b0 bigint) (local $c0 control) "
-               "(loop $c0 (to_control $index) (set $b0 (add (get $b0) (int 1)))) "
-               "(return (get $b0)))")
+    program = COUNT
     package = _native.frozen_package(program, [])
-    snapshot = matching.project_catalog(root, tmp_path / "store")
-    packed = matching.build_ranges(tmp_path / "store", snapshot)
-    with matching.open_ranges(tmp_path / "store", packed) as path:
-        index = _native.CatalogIndex(path, packed["digest"])
+    index, _ = indexed(root, tmp_path / "store")
     work = index.start(program, [], package, ["A000002"])
     with pytest.raises(ValueError):
         work.advance(0)
@@ -69,10 +81,7 @@ def test_unknown_is_neither_a_negative_nor_a_success(catalog, tmp_path):
 
 
 def visible(root, store, origins=(), program=IDENTITY):
-    manifest = matching.project_catalog(root, store)
-    receipt = matching.build_ranges(store, manifest)
-    with matching.open_ranges(store, receipt) as path:
-        index = _native.CatalogIndex(path, receipt["digest"])
+    index, manifest = indexed(root, store)
     package = _native.frozen_package(program, [])
     work = index.start(program, [], package, list(origins))
     return work, json.loads(work.advance(100)), manifest["revision"]
@@ -121,7 +130,9 @@ def test_joint_checks_independent_stops_and_complete_original(catalog, tmp_path)
     assert result["calls"] == len(set(range(40)) | {-8, -6, -5, -4, -2})
     assert json.loads(checks.advance(1))["checks"] == {}
     # No verifier-only result can join the visible publication.
-    assert json.loads(work.advance(1))["answers"] == delta["answers"]
+    replayed = json.loads(work.advance(1))
+    assert replayed["answers"] == delta["answers"]
+    assert replayed["calls"] == delta["calls"]
 
 
 def test_joint_checks_partial_warm_and_missing_original(catalog, tmp_path):
@@ -171,9 +182,7 @@ def test_nonreturns_remain_per_recipient(catalog, tmp_path):
         "A000002": pairs,
         "A000003": [*pairs, (100000000, 100000000)],
     })
-    program = ("(program (local $b0 bigint) (local $c0 control) "
-               "(loop $c0 (to_control $index) (set $b0 (add (get $b0) (int 1)))) "
-               "(return (get $b0)))")
+    program = COUNT
     work, delta, revision = visible(root, tmp_path / "store", program=program)
     result = json.loads(work.check(str(root), revision, delta["survivors"]).advance(100))
     expected = evaluate(root, _native.frozen_package(program, []))
@@ -186,16 +195,12 @@ def test_nonreturns_remain_per_recipient(catalog, tmp_path):
 
 
 def test_successful_routes_share_selection_not_attribution(catalog, tmp_path, monkeypatch):
-    from oeis_learn import attribution, rewrite
-
     root = catalog({
         "A000001": [(n, n if n != 3 else -1) for n in range(40)],
         "A000002": [(n, n) for n in range(40)],
         "A000003": [(n, n) for n in range(20)],
     })
-    store = tmp_path / "store"
-    snapshot = matching.project_catalog(root, store)
-    receipt = matching.build_ranges(store, snapshot)
+    index, snapshot = indexed(root, tmp_path / "store")
     calls = []
     prepare = rewrite.select_bound
 
@@ -204,8 +209,6 @@ def test_successful_routes_share_selection_not_attribution(catalog, tmp_path, mo
         return prepare(*args, **kwargs)
 
     monkeypatch.setattr(rewrite, "select_bound", count)
-    with matching.open_ranges(store, receipt) as path:
-        index = _native.CatalogIndex(path, receipt["digest"])
     batch = matching.FittedBatch(index, snapshot)
     structure = "(program (return (add $index (int 0))))"
     requests = []
@@ -230,7 +233,7 @@ def test_successful_routes_share_selection_not_attribution(catalog, tmp_path, mo
     assert group.binding["structure"] == IDENTITY
     assert group.proposals[0]["rewrite"]["disposition"] == "unchecked"
     assert group.proposals[0]["rewrite"]["preconditions"]["assignment"] == []
-    delta = json.loads(group.work.advance(100))
+    delta = group.advance(100)
     assert delta["survivors"] == ["A000002", "A000003"]
     assert delta["origins"]["A000001"]["match_mask"][3:5] == [False, True]
     assert delta["origins"]["A000002"]["exact"] == 20
@@ -241,10 +244,7 @@ def test_successful_routes_share_selection_not_attribution(catalog, tmp_path, mo
 def test_completed_sets_allow_empty_and_preserve_new_origins(catalog, tmp_path):
     root = catalog({"A000001": [(n, n) for n in range(40)],
                     "A000002": [(n, n) for n in range(100, 140)]})
-    store = tmp_path / "store"
-    receipt = matching.build_ranges(store, matching.project_catalog(root, store))
-    with matching.open_ranges(store, receipt) as path:
-        index = _native.CatalogIndex(path, receipt["digest"], cache_entries=1)
+    index, _ = indexed(root, tmp_path / "store", cache_entries=1)
 
     def begin(program, origins=(), policy="ordinary"):
         return index.start(program, [], _native.frozen_package(program, []), list(origins), policy=policy)
@@ -272,11 +272,9 @@ def test_completed_sets_allow_empty_and_preserve_new_origins(catalog, tmp_path):
 
 
 def test_only_exact_current_siblings_can_skip_checks(catalog, tmp_path):
-    from oeis_learn.tested import TestedStore, RecipientResults
-
     root = catalog({f"A{i:06}": [(n, n) for n in range(40)] for i in (1, 2, 3)})
     work, delta, revision = visible(root, tmp_path / "store")
-    db = TestedStore(tmp_path / "results", entries=0, fingerprint=lambda _: b"conflict")
+    db = ResultsStore(tmp_path / "results", entries=0, fingerprint=lambda _: b"conflict")
     reader = _native.CatalogReader(str(root))
     entries = delta["survivors"]
     keys = dict(split=matching.SPLIT, rules=["rule"], policy="ordinary", binding=work.identity)
@@ -303,7 +301,6 @@ def test_only_exact_current_siblings_can_skip_checks(catalog, tmp_path):
 
 def test_rebinding_and_visible_parent_coverage(catalog, tmp_path):
     from fixtures.parents import position_parents
-    from oeis_learn import attribution
 
     # Two complementary masks. The negative result at a held-out position
     # on the other recipient must not affect any of these edit parents.
@@ -311,11 +308,7 @@ def test_rebinding_and_visible_parent_coverage(catalog, tmp_path):
         "A000001": [(n, n % 2) for n in range(40)],
         "A000002": [(n, int(n > 20)) for n in range(40)],
     })
-    store = tmp_path / "store"
-    snapshot = matching.project_catalog(root, store)
-    receipt = matching.build_ranges(store, snapshot)
-    with matching.open_ranges(store, receipt) as path:
-        index = _native.CatalogIndex(path, receipt["digest"])
+    index, snapshot = indexed(root, tmp_path / "store")
     batch = matching.FittedBatch(index, snapshot)
     for n in range(2):
         batch.register(run="local", cursor=n, entry="A000001", origin=attribution.origin("constant_refit"),
@@ -326,7 +319,7 @@ def test_rebinding_and_visible_parent_coverage(catalog, tmp_path):
     parents = {}
     for n, group in enumerate(groups):
         assert group.proposals[0]["rewrite"]["preconditions"]["assignment"] == [str(n)]
-        report = json.loads(group.work.advance(50))
+        report = group.advance(50)
         group.retain(parents, report)
     assert parents["A000002"].perfect
     assert not parents["A000001"].perfect
@@ -334,3 +327,143 @@ def test_rebinding_and_visible_parent_coverage(catalog, tmp_path):
     assert len(positions) == 20
     assert all(positions[i]["assignment"] == [str(i % 2)] for i in range(20))
     assert position_parents(parents["A000002"])[0]["origin"]["route"] == "cross_target"
+
+
+def test_thousand_exact_recipients_share_one_guest_stream(catalog, tmp_path):
+    pairs = tuple((i, i) for i in range(24))
+    root = catalog({f"A{i:06}": pairs for i in range(1, 1001)})
+    index, snapshot = indexed(root, tmp_path / "store")
+
+    def evaluate_once(cursor):
+        group = fitted(index, snapshot, cursor)
+        delta = group.advance(12)
+        assert delta["complete"] and len(delta["survivors"]) == 1000
+        return group
+
+    db = ResultsStore(tmp_path / "cache.sqlite", entries=0)
+    try:
+        verifier = qualification.OriginalVerifier(root, snapshot, db)
+        group = evaluate_once(1)
+        pending = verifier.start(group)
+        first = pending.advance(23)
+        assert not first["checks"] and len(first["pending"]) == 1000
+        assert first["new_calls"] == 11
+        assert all(cursor == 23 for cursor in first["pending"].values())
+        last = pending.advance(1)
+        assert len(last["checks"]) == 1000 and not last["pending"]
+        assert last["calls"] == 24 and last["new_calls"] == 1 and not last["reused"]
+        assert all(c["eligible"] and c["matched"] == 24 for c in last["checks"].values())
+        del group, pending
+        warm = verifier.start(evaluate_once(2)).advance(1)
+        assert warm["checks"] == last["checks"] and len(warm["reused"]) == 1000
+        assert warm["positions"] == 0 and warm["calls"] == 12
+        assert not warm["pending"]
+    finally:
+        db.close()
+
+
+def test_verifier_binds_snapshot_and_rejects_moving_inventory(catalog, tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    index, snapshot = indexed(root, tmp_path / "store")
+    other = catalog({"A000001": [(i, i + 1) for i in range(24)]}, name="other")
+    db = ResultsStore(tmp_path / "cache.sqlite")
+    try:
+        with pytest.raises(ValueError, match="snapshot"):
+            qualification.OriginalVerifier(other, snapshot, db)
+        group = fitted(index, snapshot, 3)
+        verifier = qualification.OriginalVerifier(root, snapshot, db)
+        with pytest.raises(ValueError, match="visible"):
+            verifier.start(group)
+        assert group.advance(100)["complete"]
+        started = verifier.start(group)
+        with closing(sqlite3.connect(root / "inventory.sqlite")) as writer, writer:
+            writer.execute("UPDATE processed SET signature='changed'")
+        with pytest.raises(ValueError, match="snapshot"):
+            started.advance(100)
+        assert db.db.execute("SELECT COUNT(*) FROM completed").fetchone() == (0,)
+    finally:
+        db.close()
+
+
+def test_unresolved_origin_cannot_block_an_exact_sibling(catalog, tmp_path):
+    root = catalog({"A000001": [(i, i) for i in range(100000000, 100000004)],
+                    "A000002": [(i, i) for i in range(24)]})
+    index, snapshot = indexed(root, tmp_path / "store")
+    group = fitted(index, snapshot, 1, COUNT)
+    delta = group.advance(100)
+    assert delta["unresolved"] == 1 and delta["survivors"] == ["A000002"]
+    assert delta["missing_origin_positions"] == ["100000000", "100000001"]
+    db = ResultsStore(tmp_path / "cache.sqlite")
+    try:
+        pending = qualification.OriginalVerifier(root, snapshot, db).start(group)
+        result = pending.advance(24)
+        assert result["checks"]["A000002"]["eligible"]
+        after = group.advance(10)
+        assert not after["complete"] and after["new_calls"] == 0
+        assert after["spans"] == delta["spans"]
+    finally:
+        db.close()
+
+
+def test_retry_failed_batch_write_and_refuse_changed_warm_source(catalog, tmp_path, monkeypatch):
+    root = catalog({entry: [(i, i) for i in range(24)] for entry in ("A000001", "A000002")})
+    index, snapshot = indexed(root, tmp_path / "store")
+    group = fitted(index, snapshot, 1)
+    assert group.advance(100)["complete"]
+    db = ResultsStore(tmp_path / "cache.sqlite")
+    try:
+        verifier = qualification.OriginalVerifier(root, snapshot, db)
+        pending = verifier.start(group)
+        put = db.put
+
+        def interrupted(*args):
+            put(*args)
+            raise OSError("disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "put", interrupted)
+            with pytest.raises(OSError, match="disk full"):
+                pending.advance(24)
+        assert not db.hot and db.db.execute("SELECT COUNT(*) FROM completed").fetchone() == (0,)
+        result = pending.advance(24)
+        assert result["calls"] == 24
+        assert set(result["checks"]) == {"A000001", "A000002"}
+        warm = verifier.start(group)
+        next((root / "git-bfiles").iterdir()).write_bytes(b"0 0\n")
+        with pytest.raises(ValueError, match="source changed"):
+            warm.advance(24)
+    finally:
+        db.close()
+
+
+def test_concurrent_consumers_charge_a_shared_call_to_one_stage(catalog, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    root = catalog({"A000001": [(i, i) for i in range(40)],
+                    "A000002": [(i, i) for i in range(10, 50)]})
+    index, snapshot = indexed(root, tmp_path / "store")
+    # Register both consumers on the same owner before either has advanced.
+    groups = [fitted(index, snapshot, cursor) for cursor in (1, 2)]
+    barrier = Barrier(2)
+
+    def advance(item):
+        barrier.wait()
+        return item.advance(60)
+
+    with ThreadPoolExecutor(2) as pool:
+        a, b = pool.map(advance, groups)
+        assert a["survivors"] == b["survivors"] == ["A000001", "A000002"]
+        assert a["origins"] == b["origins"] and a["answers"] == b["answers"]
+        assert a["calls"] + b["calls"] == a["new_calls"] + b["new_calls"] == 30
+        checks = [g.work.check(str(root), snapshot["revision"], g.recipients) for g in groups]
+        left, right = map(json.loads, pool.map(advance, checks))
+        assert left["checks"] == right["checks"]
+        assert left["new_calls"] + right["new_calls"] == 20
+        assert left["calls"] == right["calls"] == 50
+    for group, prior in zip(groups, (a, b)):
+        after = group.advance(1)
+        assert after["calls"] == prior["calls"] and after["new_calls"] == 0

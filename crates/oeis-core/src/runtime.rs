@@ -301,17 +301,29 @@ impl ExecutionOwner {
     /// Hold the per-binding lock through the bounded guest call. A concurrent
     /// consumer either sees its completed result or can retry an interruption.
     pub fn execute(&self, index: &str) -> Execution {
+        self.demand(index, true).unwrap().0
+    }
+
+    /// Check the slice allowance, charge the actual caller and insert the
+    /// answer under the same lock. Other consumers never spend that call.
+    pub(crate) fn demand(&self, index: &str, allowed: bool) -> Option<(Execution, bool)> {
         let mut ledger = self.ledger.lock().unwrap();
         if let Some(result) = ledger.results.get(index).cloned() {
             ledger.stats.hits += 1;
-            return result;
+            return Some((result, false));
+        }
+        if !allowed {
+            return None;
         }
         if identity::decimal(index).is_err() {
-            return Execution {
-                index: index.into(),
-                outcome: "worker_failure".into(),
-                value: None,
-            };
+            return Some((
+                Execution {
+                    index: index.into(),
+                    outcome: "worker_failure".into(),
+                    value: None,
+                },
+                false,
+            ));
         }
         ledger.stats.calls += 1;
         let result = self.prepared.execute(index);
@@ -321,7 +333,7 @@ impl ExecutionOwner {
             ledger.stats.interrupted += 1;
             *ledger.interruptions.entry(index.into()).or_default() += 1;
         }
-        result
+        Some((result, true))
     }
 
     /// Import one authenticated batch. Check every record and every conflict

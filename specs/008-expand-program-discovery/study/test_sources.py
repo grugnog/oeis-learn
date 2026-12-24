@@ -42,7 +42,40 @@ def test_collect_full_sources_and_report_omissions(tmp_path):
         write(root, out, list(records))
     from verification import originals
     assert list(originals(parts, records)) == [("A000001", content)]
+    with pytest.raises(ValueError, match="changed source manifest"):
+        list(originals(parts, records, receipt="0" * 64))
     with pytest.raises(ValueError, match="digest"):
         list(originals(parts[:1], records))
     with pytest.raises(ValueError, match="membership"):
         list(originals(parts, []))
+
+
+def test_reject_an_entire_missing_member_and_misnumbered_parts(tmp_path):
+    from inputs import MANIFEST
+    from sources import PANEL
+    from verification import originals
+
+    block = b"0 0\n1 1\n"
+    entries = {entry: hashlib.sha256(block).hexdigest() for entry in ("A000001", "A000002")}
+    first, third = (tmp_path / f"07-sources-{n:03}.zip" for n in (1, 3))
+    with zipfile.ZipFile(first, "x") as z:
+        z.writestr("sources.json", json.dumps(dict(revision=REVISION, manifest=MANIFEST,
+                                                    panel=PANEL, entries=entries)))
+        z.writestr("A000001/00000000", block)
+    with zipfile.ZipFile(third, "x") as z:
+        z.writestr("A000002/00000000", block)
+    with pytest.raises(ValueError, match="missing original"):
+        list(originals([first], entries))
+    with pytest.raises(ValueError, match="part number"):
+        list(originals([first, third], entries))
+
+
+def test_source_coverage_checks_prompt_membership_without_scoring():
+    from verification import coverage
+
+    source = b"# signed\n-4 7\n-2 +01\n0 -0\n5 5\n9 9\n"
+    assert coverage(source, [("-2", "1"), ("0", "0")]) == 5
+    with pytest.raises(ValueError, match="prompt"):
+        coverage(source, [("-2", "1"), ("0", "5")])
+    with pytest.raises(ValueError, match="unordered"):
+        coverage(source + b"9 9\n", [("-2", "1")])

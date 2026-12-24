@@ -321,3 +321,73 @@ def report(payload, entry, structure, representative):
                 threshold_observations=payload.get("threshold_observations", []),
                 qualification=payload["qualification"],
                 representative=bool(representative), **{k: payload[k] for k in ("rewrite", "rebuild_input") if k in payload})
+
+
+class OriginalVerifier:
+    """Bind verifier-only reads to the inventory used for a visible snapshot."""
+
+    def __init__(self, catalog, snapshot, store):
+        from pathlib import Path
+        from . import _native, matching
+
+        self.root = Path(catalog)
+        self.inputs = matching._inputs(self.root)
+        self.reader = _native.CatalogReader(str(self.root))
+        self.snapshot = snapshot["snapshot"]
+        self.store = store
+        receipt = self.root / "result.json"
+        if (self.snapshot != matching._manifest_digest(snapshot)
+                or self.reader.revision != snapshot["revision"]
+                or matching._digest(self.root / "inventory.sqlite") != snapshot["inventory"]
+                or (matching._digest(receipt) if receipt.exists() else None) != snapshot["objects"]):
+            raise ValueError("wrong original source snapshot")
+        self.validate()
+
+    def validate(self):
+        from . import matching
+
+        if matching._inputs(self.root) != self.inputs:
+            raise ValueError("changed verifier snapshot")
+
+    def start(self, group):
+        from . import matching, tested
+
+        self.validate()
+        if group.snapshot != self.snapshot or group.recipients is None:
+            raise ValueError("missing or incompatible visible evaluation")
+        lineage = group.proposals[0]["rewrite"]
+        resolved = tested.RecipientResults(
+            self.store, self.reader, self.reader.revision, group.recipients,
+            split=matching.SPLIT, rules=[lineage["version"], *lineage["rules"]],
+            policy=group.policy, binding=group.work.identity,
+        )
+        pending = group.work.check(str(self.root), self.reader.revision, resolved.missing)
+        self.validate()
+        return RecipientCheck(self, resolved, pending)
+
+
+class RecipientCheck:
+    """Yield each reused or freshly settled recipient once per dispatch."""
+
+    def __init__(self, verifier, resolved, pending):
+        self.verifier = verifier
+        self.resolved = resolved
+        self.pending = pending
+        self.reused = resolved.reused
+        self._staged = None
+
+    def advance(self, positions):
+        self.verifier.validate()
+        # The native cursor has advanced. Keep this delta until the entire
+        # write succeeds so retry never loses or re-executes its last pair.
+        if self._staged is None:
+            self._staged = self.pending.advance(positions)
+        result = json.loads(self._staged)
+        self.verifier.validate()
+        self.resolved.check_stamps(self.reused)
+        self.resolved.record(result["checks"])
+        result["reused"] = list(self.reused)
+        result["checks"].update(self.reused)
+        self.reused = {}
+        self._staged = None
+        return result

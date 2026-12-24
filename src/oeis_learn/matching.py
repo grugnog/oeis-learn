@@ -7,7 +7,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import sqlite3
 import sys
 from contextlib import closing, contextmanager
@@ -202,19 +202,29 @@ def open_ranges(root, receipt):
         os.close(fd)
 
 
-@dataclass(frozen=True)
+@dataclass
 class FittedGroup:
     identity: bytes
     binding: dict
     work: _native.Evaluation
     proposals: tuple[dict, ...]
     index: _native.CatalogIndex
+    snapshot: str
+    policy: str
+    recipients: tuple[str, ...] | None = field(init=False, default=None)
+
+    def advance(self, calls):
+        delta = json.loads(self.work.advance(calls))
+        # Confirmed survivors can progress while an unrelated layout or
+        # origin remains unresolved. Only the complete set may be cached.
+        self.recipients = tuple(delta["survivors"])
+        return delta
 
     def retain(self, parents, delta):
         """Apply a settled visible result before any recipient check."""
         from . import attribution, retained
 
-        if not delta["complete"]:
+        if not delta["complete"] or tuple(delta["survivors"]) != self.recipients:
             raise ValueError("unfinished visible delta")
         origins = {}
         for proposal in self.proposals:
@@ -245,7 +255,7 @@ class FittedBatch:
         self.index = index
         self.snapshot = snapshot["snapshot"]
         self.revision = snapshot["revision"]
-        self.rules = list(_native.REWRITE_RULES if rules is None else rules)
+        self.rules = tuple(_native.REWRITE_RULES if rules is None else rules)
         self.policy = policy
         self.failed = []
         self._guest = _native.guest_bytes()
@@ -276,7 +286,7 @@ class FittedBatch:
         if assignment is None:
             self.failed.append(proposal)
         else:
-            original = executable if executable is not None else json.loads(
+            original = json.loads(encode(executable)) if executable is not None else json.loads(
                 _native.frozen_package(structure, assignment))
             original_id = bytes(_native.binding_identity(
                 structure, assignment, json.dumps(original), self._guest))
@@ -308,4 +318,5 @@ class FittedBatch:
             origins = sorted({p["prompt"]["entry"] for p in proposals})
             work = self.index.start(binding["structure"], binding["assignment"],
                                     json.dumps(binding["executable"]), origins, policy=policy)
-            yield FittedGroup(evaluation, binding, work, tuple(proposals), self.index)
+            yield FittedGroup(evaluation, binding, work, tuple(proposals), self.index,
+                              self.snapshot, policy)

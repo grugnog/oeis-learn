@@ -104,6 +104,7 @@ pub struct Delta {
     pub pending: BTreeMap<String, usize>,
     pub positions: usize,
     pub calls: u64,
+    pub new_calls: usize,
 }
 
 impl Checks {
@@ -156,11 +157,13 @@ impl Checks {
 
     pub fn advance(&mut self, budget: usize) -> Delta {
         let mut positions = 0;
+        let mut new_calls = 0;
         while positions < budget {
             let Some((index, streams)) = self.requests.pop_first() else {
                 break;
             };
-            let answer = self.owner.execute(&index.to_string());
+            let (answer, executed) = self.owner.demand(&index.to_string(), true).unwrap();
+            new_calls += usize::from(executed);
             positions += 1;
             for mut stream in streams {
                 if stream.observe(&answer) {
@@ -179,6 +182,7 @@ impl Checks {
         Delta {
             positions,
             calls: self.owner.stats().calls,
+            new_calls,
             pending,
             checks: std::mem::take(&mut self.ready),
         }

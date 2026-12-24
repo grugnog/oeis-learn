@@ -155,6 +155,7 @@ impl CatalogIndex {
                 prompts,
                 survivors: Vec::new(),
                 answers: BTreeMap::new(),
+                visible_calls: 0,
             })
         })
     }
@@ -170,6 +171,7 @@ pub(crate) struct Evaluation {
     prompts: BTreeMap<String, Terms>,
     survivors: Vec<String>,
     answers: BTreeMap<String, Execution>,
+    visible_calls: u64,
 }
 
 struct Slice<'a> {
@@ -181,12 +183,8 @@ struct Slice<'a> {
 impl Slice<'_> {
     fn get(&mut self, index: &str) -> Option<&Execution> {
         if !self.answers.contains_key(index) {
-            let answer = if let Some(a) = self.owner.known(index) {
-                a
-            } else {
-                self.remaining = self.remaining.checked_sub(1)?;
-                self.owner.execute(index)
-            };
+            let (answer, executed) = self.owner.demand(index, self.remaining != 0)?;
+            self.remaining -= usize::from(executed);
             self.answers.insert(index.into(), answer);
         }
         self.answers.get(index)
@@ -315,7 +313,8 @@ impl Evaluation {
         report["missing_origin_positions"] = json!(unknown);
         report["origins"] = json!(origins);
         report["new_calls"] = json!(budget - slice.remaining);
-        report["calls"] = json!(self.owner.stats().calls);
+        self.visible_calls += (budget - slice.remaining) as u64;
+        report["calls"] = json!(self.visible_calls);
         report["answers"] = json!(self.answers.values().collect::<Vec<_>>());
         Ok(report)
     }

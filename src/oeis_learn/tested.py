@@ -184,15 +184,17 @@ class RecipientResults:
         self.revision = revision
         self.reused = {}
         self._pending = {}
+        self._stamps = {}
         context = [bytes(binding).hex(), revision, split, list(rules), policy, "oeis-original-pairs/v4"]
         for entry in sorted(set(recipients)):
             source = reader.reuse_identity(entry, revision)
             key = [context, entry, source]
+            self._stamps[entry] = source
             cached = store.get("recipient", key) if source else None
             if cached is not None:
                 if not self._settled(cached):
                     store.reject("recipient", key, cached)
-                elif source == reader.reuse_identity(entry, revision):
+                else:
                     self.reused[entry] = cached
                     continue
             self._pending[entry] = key
@@ -220,19 +222,24 @@ class RecipientResults:
         except (KeyError, TypeError, OverflowError):
             return False
 
+    def check_stamps(self, entries):
+        for entry in entries:
+            if self.reader.reuse_identity(entry, self.revision) != self._stamps[entry]:
+                raise ValueError("recipient source changed during verification")
+
     def record(self, results):
         if not results.keys() <= self._pending.keys():
             raise ValueError("verdict outside pending recipients")
-        settled = []
+        self.check_stamps(results)
+        settled = [entry for entry, result in results.items()
+                   if self._stamps[entry] and self._settled(result)]
+        if not settled:
+            return
         try:
             with self.store.db:
                 self.store.db.execute("BEGIN IMMEDIATE")
-                for entry, result in results.items():
-                    key = self._pending[entry]
-                    if (key[-1] and self._settled(result)
-                            and self.reader.reuse_identity(entry, self.revision) == key[-1]):
-                        self.store.put("recipient", key, result)
-                        settled.append(entry)
+                for entry in settled:
+                    self.store.put("recipient", self._pending[entry], results[entry])
         except BaseException:
             # A rolled-back batch cannot leave provisional hits in memory.
             for entry in results:

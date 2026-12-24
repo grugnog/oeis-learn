@@ -218,3 +218,70 @@ that diverges at 11,362. Its sibling reached all 11,364 positions. All
 shared values were computed once. On a separate mixed case an invalid
 pre-offset operation and a later fuel exhaustion left the third recipient
 eligible. These are synthetic controls, not the five historical examples.
+
+### Live guest and metrics isolation
+
+The [archived replay](study/fitted.py) executes the 64 non-loop controls
+in slices of seven new calls each. It checks the exact recorded answer
+for each demanded index, every recipient against the row scan, and the
+origin's full score after a warm repeat. It releases the first execution
+owner before repeating. The new owner reuses the completed visible set
+and still computes the origin. Each process has a separate cache and
+shares only the immutable input files.
+
+| Observation | Solo | Concurrent process 1 | Concurrent process 2 |
+| --- | ---: | ---: | ---: |
+| Actual cold guest calls | 6,719 | 6,719 | 6,719 |
+| Origin positions | 1,280 | 1,280 | 1,280 |
+| Additional positions | 5,439 | 5,439 | 5,439 |
+| Recipients | 6,781 | 6,781 | 6,781 |
+| Actual repeat calls | 1,280 | 1,280 | 1,280 |
+
+All three full report digests agreed at
+`9fe8060e4fef26e557a433a3cdb57b4c0a1210aa7f3d114e1b798c0df914fd67`.
+These are correctness controls. No concurrent time contributed to a speed
+estimate. A separate test checks the opposite case of two consumers
+deliberately sharing one binding. The execution lock charges exactly one
+of them per actual call. The visible-stage total stays unchanged when a
+later verification consumes extra values.
+
+A thousand identical 24-term sources produced a thousand eligible results
+in 24 total guest calls, including the 12 origin calls. With completed
+sets and verdicts available to a fresh owner, only the 12 origin calls
+remained. One unresolved origin cannot delay a settled sibling. A
+same-revision substitute inventory, changing source stamp or moving
+inventory cannot earn a reusable result. An injected storage failure
+after the first tentative write rolled the batch back. Retrying the same
+slice returned both results without another guest call. This staged retry
+is in-memory. Restart across process loss requires the durable work ledger.
+
+### Verifier panel received
+
+All three numbered parts matched the frozen membership. The canonical
+`sources.json` SHA-256 is
+`e27e7650e37fb7c2c7a685eb7ef22cefc7a4ae264ee338bbfcc9ce833c5a132c`.
+The reader rejects a changed logical manifest, nonconsecutive part or
+fragment numbers, a missing whole original and a wrong per-file digest.
+Every one of the 811 selected entries had a visible projection. The 756
+originals contained 2,364,666 ordered pairs. Every requested visible
+index and value agreed with its source, including signed positions.
+Seventeen files contained more than 10,001 pairs. The 55 remaining entries
+are marked main only. No selected record was reported missing or in conflict.
+
+Of the 410 reserved samples, 355 have an original file, covering 308 of
+363 entries. Treat the other 55 separately in full-source comparisons.
+This check used only input membership, integrity and prompt consistency.
+No reserved program was evaluated against these files. Keep that boundary
+until the candidate rules are frozen. The manifest binds the supplied
+subset and does not attest to other corpus objects.
+
+### Local checks to date
+
+The locked release Rust workspace passed 104 tests. The full local
+application run passed 720 ordinary CPU, 23 serial, one offline AMD
+compilation and five Triton interpreter tests. The groups ran separately.
+The first study run passed 20. After tightening counter isolation,
+interrupted writes and input checks, the Rust workspace passed again,
+97 focused application and 22 study tests passed together under two
+workers, and the 22 study tests passed again after pinning the source
+manifest. No device measurement or live learner activation took place.

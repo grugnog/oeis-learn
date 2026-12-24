@@ -1,8 +1,8 @@
 # Validation quickstart
 
-This PR stage adds a plan. **Only the setup and baseline section runs on
-the planning branch.** Later examples specify the intended interface. Use
-temporary directories and stopped copies. Never enroll a live training
+The setup and fixed-input evaluation sections run on this branch.
+The later migration and training examples describe the planned interface.
+Use temporary directories and stopped copies. Never enroll a live training
 installation in a study.
 
 ## Setup and baseline
@@ -32,6 +32,56 @@ python -m pytest -q -m 'not hip and not (serial or triton or triton_jit)' \
   -n auto --maxprocesses=4 --dist=worksteal
 python -m pytest -q -m 'serial and not hip' -n 0
 ```
+
+## Fixed-input evaluation
+
+Build the extension from this checkout. These tests run without private
+inputs. They compare the shared execution and verification path to a
+separate serial oracle. They also simulate worker loss on each side of
+a durable transfer and check the study's timing safeguards.
+
+```bash
+D=specs/008-expand-program-discovery/study
+python -m pytest -q -n 2 --dist=worksteal \
+  tests/test_universal_evaluation.py tests/test_admission_cases.py \
+  tests/test_visible_index.py tests/test_shared_execution.py \
+  tests/test_worker_transport.py tests/test_worker_recovery.py
+python -m pytest -q -n 2 --dist=worksteal "$D"
+```
+
+For the optional database challenger tests, install the versions in
+[comparisons.md](comparisons.md) in a study environment. Ordinary CPU
+validation does not depend on those engines. **Run measurements by
+themselves** after builds and tests have finished. Each paired run locks
+across all destinations for the same user on that machine. A lock cannot
+stop unrelated processes. Check the preflight, the measured cgroup
+deltas and the list of eligible timing pairs before comparing speed.
+
+Use [the private panel instructions](comparisons.md) to create
+`PACK`. With the original exports in `EXPORT`, provide a fresh private
+directory `RANGES` for derived files. These two commands check correctness.
+They do not collect comparative times.
+
+```bash
+python "$D/ranges.py" "$EXPORT" "$RANGES" "$PACK/queries.jsonl"
+python "$D/fitted.py" "$EXPORT" "$RANGES" "$PACK/queries.jsonl"
+```
+
+The first checks all 128 lists with precomputed outputs. The second
+executes the 64 archived bindings through the actual guest and repeats
+them after releasing their local owners. Counts and digests should agree
+between independent invocations. The panel covers the exported prompts
+only. Neither command writes a training save or accesses verifier terms.
+
+Keep the verifier-only ZIPs separate. To check the generation 29
+supplement, set `SOURCES` to the directory with the three numbered ZIPs.
+
+```bash
+python "$D/verification.py" "$EXPORT" "$SOURCES"/07-sources-*.zip
+```
+
+Expect 756 verified originals and 55 main-only entries. This checks
+membership and prompt agreement without executing any held-back program.
 
 ## Proposed end-to-end validation after implementation
 

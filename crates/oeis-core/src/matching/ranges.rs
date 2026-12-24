@@ -62,6 +62,13 @@ fn probe_order(groups: &Groups) -> Result<HashMap<String, usize>> {
             *coverage.entry(i.clone()).or_insert(0usize) += rows.len();
         }
     }
+    if groups.keys().any(|layout| {
+        layout
+            .windows(2)
+            .any(|pair| numeric[&pair[0]] >= numeric[&pair[1]])
+    }) {
+        return Err("unordered visible positions".into());
+    }
     let mut layouts: Vec<_> = groups.keys().collect();
     layouts.sort_by_cached_key(|indices| indices.iter().map(|i| &numeric[i]).max().unwrap());
     let mut endpoints = HashSet::new();
