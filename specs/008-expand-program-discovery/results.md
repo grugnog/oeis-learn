@@ -175,3 +175,46 @@ separate idle control, five three-second intervals with no builds, tests
 or comparisons, showed 1.4–23.1 ms of unrelated CPU including system
 services and no throttling. Keep the conservative check and retain the
 observations as diagnostics. No speed claim or adoption follows.
+
+### Range and postings decision
+
+[Exact panel, packaged workers and measured costs](comparisons.md).
+Use shared sorted ranges. The packed comparison found a useful common
+case. If both ends of a still-sorted column have the same value then
+the whole surviving range has that value. One equality decides that
+position. Apply this test only while the preceding columns are conclusive.
+Probe common layout endpoints first, then favor positions hitting the most
+remaining layouts and finally smaller absolute positions. Every query
+still rechecks all required positions before accepting a row.
+
+The packed endpoint implementation with the constant-column test used
+34.7 µs median repeated CPU per query, against 52.4 µs in the same order
+without it. The improvement held in all four clean paired repetitions.
+One postings pair also cleared the guard. Eleven other groups remained
+noisy after retry. They establish correctness and request counts only.
+This includes the full native and database timings. No end-to-end
+throughput change is inferred.
+
+After integration, the same native builder and two-reader comparison
+in `study/ranges.py` produced a 50,026,392-byte file with SHA-256
+`eb0297c56dd1de2477e892ca6feafae1cbc9a95068fb9e09ed0d91b3efd1d250`.
+All 128 lists still agreed. The selected order now needs 5,511 and 5,439
+additional positions respectively, matching the packed comparison.
+
+### Frozen bindings and reuse
+
+A local fitted batch records immutable proposal IDs, keeps failed fits apart,
+normalizes once per original binding and shares the selected execution
+between origins. Origin score masks update the same complementary parent
+pool used by the learner. The complete-set cache is scoped to the mapped
+visible index and evaluation policy. An empty set is valid only after
+coverage is complete. Each new origin still needs its own visible scores.
+The verifier cache resolves each sibling against its own source stamp,
+binding, rules, split and policy. A fingerprint collision cannot settle
+a different key. A cache miss leaves the evaluation in control of the work.
+
+The updated admission, index and retained-parent checks include an original
+that diverges at 11,362. Its sibling reached all 11,364 positions. All
+shared values were computed once. On a separate mixed case an invalid
+pre-offset operation and a later fuel exhaustion left the third recipient
+eligible. These are synthetic controls, not the five historical examples.

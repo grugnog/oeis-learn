@@ -35,6 +35,23 @@ def origin(operation, earlier=None, parent=None):
                 parent=parent["reference"] if parent else None, earlier=earlier or {})
 
 
+def proposal(run, cursor, prompt, origin, model_version, policy, rng_ref, solver, structure, assignment):
+    """A retry at one run position has one ID even if the result is redelivered."""
+    from . import _native
+
+    validate(origin)
+    if (not run or type(cursor) is not int or cursor < 0 or type(model_version) is not int
+            or model_version < 0 or not policy or not rng_ref or not solver):
+        raise ValueError("incomplete proposal identity")
+    identity = _native.identity_bytes("proposal/v1", [run.encode(), str(cursor).encode()])
+    # Detach provenance from mutable fit buffers before the next worker message.
+    return json.loads(json.dumps(dict(id=_native.identity_digest(bytes(identity)),
+                                      run=run, cursor=cursor, prompt=prompt, origin=origin,
+                                      model_version=model_version, policy=policy, rng_ref=rng_ref,
+                                      solver=solver, structure=structure, assignment=assignment),
+                                 allow_nan=False))
+
+
 def historical(source=None):
     tags = origin(source if source in ("model", "independent") else "unknown")
     tags.update(route="unknown", earlier=None)

@@ -9,6 +9,23 @@ from . import _native, training_snapshot
 _encode = json.JSONEncoder(separators=(",", ":"), allow_nan=False).encode
 
 
+def perfect_score(length):
+    return dict(exact=length, match_mask=[True] * length, errors=[0.0] * length,
+                mean_error=0.0, error_ratio=["0", "1"])
+
+
+def remember(pools, entry, fit, score, tags, previous_best=0, encoder=None):
+    """Keep complementary positions even when this is a weaker overall parent."""
+    pool = pools.get(entry)
+    if pool is None:
+        pools[entry] = pool = Parents()
+    elif pool.perfect and score["exact"] < len(score["match_mask"]):
+        return None
+    parent = dict(structure=fit["structure"], assignment=fit["assignment"], score=score,
+                  origin={key: tags[key] for key in ("operation", "route", "parents")})
+    return pool.add(parent, previous_best, encoder)
+
+
 def perfect_encoder():
     """One probe fixes structure, binding and origin. Only the visible length
     can differ across its perfect scores. Even a reserved recipient that was

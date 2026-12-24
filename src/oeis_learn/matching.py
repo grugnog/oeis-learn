@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from dataclasses import dataclass
 import sqlite3
 import sys
 from contextlib import closing, contextmanager
@@ -199,3 +200,112 @@ def open_ranges(root, receipt):
         yield path
     finally:
         os.close(fd)
+
+
+@dataclass(frozen=True)
+class FittedGroup:
+    identity: bytes
+    binding: dict
+    work: _native.Evaluation
+    proposals: tuple[dict, ...]
+    index: _native.CatalogIndex
+
+    def retain(self, parents, delta):
+        """Apply a settled visible result before any recipient check."""
+        from . import attribution, retained
+
+        if not delta["complete"]:
+            raise ValueError("unfinished visible delta")
+        origins = {}
+        for proposal in self.proposals:
+            origins.setdefault(proposal["prompt"]["entry"], proposal["origin"])
+        if origins.keys() != delta["origins"].keys():
+            raise ValueError("missing origin score")
+        for entry, tags in origins.items():
+            retained.remember(parents, entry, self.binding, delta["origins"][entry], tags)
+        tags = dict(self.proposals[0]["origin"], route=attribution.CROSS)
+        encode = retained.perfect_encoder()
+        for entry in delta["survivors"]:
+            if entry not in origins:
+                score = retained.perfect_score(len(self.index.prompt(entry)))
+                retained.remember(parents, entry, self.binding, score, tags, encoder=encode)
+
+
+class FittedBatch:
+    """Register one ordered batch of fits before any verifier-only read.
+
+    The caller supplies a pinned projection. An original binding can normalize
+    to the same selected binding as another original. Preserve both histories.
+    """
+
+    def __init__(self, index, snapshot, *, rules=None, policy="ordinary/v1"):
+        if (index.projection != snapshot["visible"] or snapshot["split"] != SPLIT
+                or snapshot["snapshot"] != _manifest_digest(snapshot)):
+            raise ValueError("incompatible visible snapshot")
+        self.index = index
+        self.snapshot = snapshot["snapshot"]
+        self.revision = snapshot["revision"]
+        self.rules = list(_native.REWRITE_RULES if rules is None else rules)
+        self.policy = policy
+        self.failed = []
+        self._guest = _native.guest_bytes()
+        self._requests = {}
+        self._selections = {}
+        self._groups = {}
+        self._sealed = False
+
+    def register(self, *, run, cursor, entry, origin, model_version, solver, policy,
+                 rng_ref, structure, assignment, executable=None):
+        from . import attribution, rewrite
+        from .tested import encode
+
+        if self._sealed:
+            raise ValueError("sealed batch")
+        terms = self.index.prompt(entry)
+        if not terms:
+            raise ValueError("unavailable origin")
+        prompt = dict(entry=entry, revision=self.revision, terms=terms)
+        proposal = attribution.proposal(run, cursor, prompt, origin, model_version,
+                                        policy, rng_ref, solver, structure, assignment)
+        identity = proposal["id"]
+        request = encode([proposal, executable])
+        if identity in self._requests:
+            if self._requests[identity] != request:
+                raise ValueError("conflicting proposal delivery")
+            return identity
+        if assignment is None:
+            self.failed.append(proposal)
+        else:
+            original = executable if executable is not None else json.loads(
+                _native.frozen_package(structure, assignment))
+            original_id = bytes(_native.binding_identity(
+                structure, assignment, json.dumps(original), self._guest))
+            if original_id not in self._selections:
+                binding, trace, _, _ = rewrite.select_bound(
+                    prompt, structure, list(assignment), original, self._guest, rules=self.rules)
+                trace.update(selected=binding, preconditions=dict(
+                    assignment=list(assignment), rules=original["rules"],
+                    original=_native.identity_digest(original_id)))
+                key = bytes(_native.binding_identity(binding["structure"], binding["assignment"],
+                                                      json.dumps(binding["executable"]), self._guest))
+                self._selections[original_id] = key, trace
+            key, trace = self._selections[original_id]
+            proposal["rewrite"] = trace
+            self._groups.setdefault(key, []).append(proposal)
+        self._requests[identity] = request
+        return identity
+
+    def start(self):
+        from .tested import encode
+
+        if self._sealed:
+            raise ValueError("sealed batch")
+        self._sealed = True
+        for key, proposals in self._groups.items():
+            binding = proposals[0]["rewrite"]["selected"]
+            policy = encode([self.snapshot, self.policy, self.rules, SPLIT]).decode()
+            evaluation = bytes(_native.evaluation_identity(key, self.snapshot, policy))
+            origins = sorted({p["prompt"]["entry"] for p in proposals})
+            work = self.index.start(binding["structure"], binding["assignment"],
+                                    json.dumps(binding["executable"]), origins, policy=policy)
+            yield FittedGroup(evaluation, binding, work, tuple(proposals), self.index)

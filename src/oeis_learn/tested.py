@@ -173,3 +173,70 @@ class TestedStore:
 
     def close(self):
         self.db.close()
+
+
+class RecipientResults:
+    """Resolve verifier results per current recipient, never by an origin's hit."""
+
+    def __init__(self, store, reader, revision, recipients, *, split, rules, policy, binding):
+        self.store = store
+        self.reader = reader
+        self.revision = revision
+        self.reused = {}
+        self._pending = {}
+        context = [bytes(binding).hex(), revision, split, list(rules), policy, "oeis-original-pairs/v4"]
+        for entry in sorted(set(recipients)):
+            source = reader.reuse_identity(entry, revision)
+            key = [context, entry, source]
+            cached = store.get("recipient", key) if source else None
+            if cached is not None:
+                if not self._settled(cached):
+                    store.reject("recipient", key, cached)
+                elif source == reader.reuse_identity(entry, revision):
+                    self.reused[entry] = cached
+                    continue
+            self._pending[entry] = key
+
+    @property
+    def missing(self):
+        return list(self._pending)
+
+    @staticmethod
+    def _settled(v):
+        try:
+            k, h, reason = v["matched"], v["held_out"], v["stop_reason"]
+            if (v["first_unresolved"] is not None or not v["source_id"]
+                    or type(k) is not int or type(h) is not int or not 0 <= h <= k):
+                return False
+            failure = v["first_failure"]
+            eligible = k >= 20 and h > 0 and reason == "source_end"
+            if (v["eligible"] is not eligible or v["source_end"] is not (reason == "source_end")
+                    or v["weight"] != (h / (h + 80) if eligible else 0)):
+                return False
+            if reason in ("source_end", "source_limited"):
+                return not failure and v["executed"] == k
+            return (reason in ("mismatch", "invalid_operation")
+                    and failure["ordinal"] == k and v["executed"] == k + 1)
+        except (KeyError, TypeError, OverflowError):
+            return False
+
+    def record(self, results):
+        if not results.keys() <= self._pending.keys():
+            raise ValueError("verdict outside pending recipients")
+        settled = []
+        try:
+            with self.store.db:
+                self.store.db.execute("BEGIN IMMEDIATE")
+                for entry, result in results.items():
+                    key = self._pending[entry]
+                    if (key[-1] and self._settled(result)
+                            and self.reader.reuse_identity(entry, self.revision) == key[-1]):
+                        self.store.put("recipient", key, result)
+                        settled.append(entry)
+        except BaseException:
+            # A rolled-back batch cannot leave provisional hits in memory.
+            for entry in results:
+                self.store._forget(encode(["tested/v2", "recipient", self._pending[entry]]))
+            raise
+        for entry in settled:
+            del self._pending[entry]

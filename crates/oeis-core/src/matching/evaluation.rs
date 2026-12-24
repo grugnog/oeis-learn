@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 fn error(e: impl ToString) -> PyErr {
@@ -37,8 +37,10 @@ pub(crate) fn seal_ranges(path: &str) -> PyResult<()> {
     .map_err(error)
 }
 
+type MatchCache = Arc<Mutex<crate::tested_cache::Cache<Arc<ranges::Matches>>>>;
+
 #[pyclass(frozen)]
-pub(crate) struct CatalogIndex(Arc<Ranges>);
+pub(crate) struct CatalogIndex(Arc<Ranges>, MatchCache);
 
 fn value(ranges: &Ranges, s: &str) -> Demand {
     ranges.value(s).map_or(Demand::Reject, Demand::Value)
@@ -47,9 +49,24 @@ fn value(ranges: &Ranges, s: &str) -> Demand {
 #[pymethods]
 impl CatalogIndex {
     #[new]
-    fn new(py: Python<'_>, path: &str, digest: &str) -> PyResult<Self> {
+    #[pyo3(signature = (path, digest, *, cache_entries=256, cache_bytes=8388608))]
+    fn new(
+        py: Python<'_>,
+        path: &str,
+        digest: &str,
+        cache_entries: usize,
+        cache_bytes: usize,
+    ) -> PyResult<Self> {
         py.detach(|| Ranges::open(Path::new(path), digest))
-            .map(|r| Self(Arc::new(r)))
+            .map(|r| {
+                Self(
+                    Arc::new(r),
+                    Arc::new(Mutex::new(crate::tested_cache::Cache::new(
+                        cache_entries,
+                        cache_bytes,
+                    ))),
+                )
+            })
             .map_err(error)
     }
 
@@ -100,6 +117,7 @@ impl CatalogIndex {
         })
     }
 
+    #[pyo3(signature = (structure, assignment, executable, origins, *, policy="ordinary/v1"))]
     fn start(
         &self,
         py: Python<'_>,
@@ -107,6 +125,7 @@ impl CatalogIndex {
         assignment: Vec<String>,
         executable: &str,
         origins: Vec<String>,
+        policy: &str,
     ) -> PyResult<Evaluation> {
         py.detach(|| {
             let exe: Lowered = serde_json::from_str(executable).map_err(error)?;
@@ -121,7 +140,16 @@ impl CatalogIndex {
                     .ok_or_else(|| error("unavailable origin"))?;
                 prompts.insert(entry, terms);
             }
+            // Scope results to this immutable mapping. Its projection is the
+            // visible identity. The caller includes the snapshot and any
+            // additional policy versions in the evaluation policy.
+            let key = crate::identity::evaluation(owner.identity(), &self.0.projection, policy)
+                .map_err(error)?;
+            let reused = self.1.lock().unwrap().get(&key);
             Ok(Evaluation {
+                cache: self.1.clone(),
+                key,
+                reused,
                 index: self.0.clone(),
                 owner,
                 prompts,
@@ -135,6 +163,9 @@ impl CatalogIndex {
 #[pyclass]
 pub(crate) struct Evaluation {
     index: Arc<Ranges>,
+    cache: MatchCache,
+    key: Vec<u8>,
+    reused: Option<Arc<ranges::Matches>>,
     owner: Arc<ExecutionOwner>,
     prompts: BTreeMap<String, Terms>,
     survivors: Vec<String>,
@@ -164,6 +195,11 @@ impl Slice<'_> {
 
 #[pymethods]
 impl Evaluation {
+    #[getter]
+    fn identity(&self) -> Vec<u8> {
+        self.owner.identity().to_vec()
+    }
+
     fn check(
         &self,
         py: Python<'_>,
@@ -229,22 +265,39 @@ impl Evaluation {
                 origins.insert(entry, score);
             }
         }
-        let matches = index.search(|i| {
-            if let Some(&v) = observed.get(i) {
-                return Ok(v);
-            }
-            let demand = match slice.get(i) {
-                Some(a) if a.outcome == "value" => {
-                    value(index, a.value.as_deref().ok_or("missing returned value")?)
+        let matches = if let Some(ref cached) = self.reused {
+            cached.clone()
+        } else {
+            let result = index.search(|i| {
+                if let Some(&v) = observed.get(i) {
+                    return Ok(v);
                 }
-                Some(a) if a.outcome == "invalid_operation" => Demand::Reject,
-                _ => Demand::Pending,
-            };
-            observed.insert(i.to_owned(), demand);
-            Ok(demand)
-        })?;
-        let mut report = json!(matches);
-        self.survivors = matches.survivors;
+                let demand = match slice.get(i) {
+                    Some(a) if a.outcome == "value" => {
+                        value(index, a.value.as_deref().ok_or("missing returned value")?)
+                    }
+                    Some(a) if a.outcome == "invalid_operation" => Demand::Reject,
+                    _ => Demand::Pending,
+                };
+                observed.insert(i.to_owned(), demand);
+                Ok(demand)
+            })?;
+            let finished = Arc::new(result);
+            // This covers only the complete catalog match set. Unknown
+            // origins and verifier work remain separate obligations.
+            if finished.unresolved == 0 {
+                self.cache.lock().unwrap().put_checked(
+                    self.key.clone(),
+                    finished.clone(),
+                    finished.retained_bytes(),
+                    0,
+                );
+            }
+            finished
+        };
+        let mut report = json!(&*matches);
+        report["reused_set"] = json!(self.reused.is_some());
+        self.survivors.clone_from(&matches.survivors);
         let unknown: Vec<_> =
             self.prompts
                 .values()

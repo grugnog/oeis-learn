@@ -949,8 +949,7 @@ class Run:
             self.match_metrics["exact_hits"] += len(entries)
             for entry in entries:
                 if perfect is None:
-                    perfect = dict(exact=length, match_mask=[True] * length, errors=[0.0] * length,
-                                   mean_error=0.0, error_ratio=["0", "1"])
+                    perfect = retained.perfect_score(length)
                 self.record_visible(entry, fit, perfect, parent_tags, job["cursor"], encode)
                 visible_counts.append((entry, length))
                 if self.cross_target_mode == "visible-only":
@@ -988,14 +987,7 @@ class Run:
                     seen.add(entry)
 
     def record_visible(self, entry, fit, score, tags, cursor, encode=None):
-        pool = self.parents.get(entry)
-        if pool is None:
-            self.parents[entry] = pool = retained.Parents()
-        elif pool.perfect and score["exact"] < len(score["match_mask"]):
-            return
-        parent = dict(structure=fit["structure"], assignment=fit["assignment"], score=score,
-                      origin={key: tags[key] for key in ("operation", "route", "parents")})
-        milestone = pool.add(parent, self.counts.get(entry), encode)
+        milestone = retained.remember(self.parents, entry, fit, score, tags, self.counts.get(entry), encode)
         self.tags.partial(entry, tags["operation"], score, cursor, milestone)
 
     def verified(self, discovery, *, source=None):

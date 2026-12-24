@@ -70,15 +70,40 @@ fn probe_order(groups: &Groups) -> Result<HashMap<String, usize>> {
             endpoints.insert(layout.iter().max_by_key(|i| &numeric[*i]).unwrap().clone());
         }
     }
-    let mut ordered = numeric.keys().cloned().collect::<Vec<_>>();
-    ordered.sort_by_key(|i| {
-        (
-            !endpoints.contains(i),
-            std::cmp::Reverse(coverage[i]),
-            numeric[i].clone().into_parts().1,
-            numeric[i].clone(),
-        )
-    });
+    let mut ordered = endpoints.iter().cloned().collect::<Vec<_>>();
+    ordered.sort_by_key(|i| (std::cmp::Reverse(coverage[i]), numeric[i].clone()));
+
+    // After the endpoints, use the most broadly shared position among
+    // layouts still unrepresented by this second ordering. Precompute once.
+    let mut remaining: Vec<_> = groups.iter().collect();
+    let mut selected = HashSet::new();
+    while !remaining.is_empty() {
+        let mut counts = HashMap::new();
+        for (indices, rows) in &remaining {
+            for index in *indices {
+                *counts.entry(index.as_str()).or_insert(0usize) += rows.len();
+            }
+        }
+        let (&best, _) = counts
+            .iter()
+            .min_by_key(|(i, count)| {
+                let n = &numeric[**i];
+                (std::cmp::Reverse(**count), n.clone().into_parts().1, n)
+            })
+            .ok_or("missing position")?;
+        if !endpoints.contains(best) {
+            ordered.push(best.to_owned());
+        }
+        selected.insert(best);
+        remaining.retain(|(indices, _)| !indices.iter().any(|i| i == best));
+    }
+    let mut tail = numeric
+        .keys()
+        .filter(|i| !endpoints.contains(*i) && !selected.contains(i.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    tail.sort_by_key(|i| (numeric[i].clone().into_parts().1, numeric[i].clone()));
+    ordered.extend(tail);
     Ok(ordered
         .into_iter()
         .enumerate()
@@ -385,6 +410,12 @@ impl Ranges {
     // Once a prefix is known, each next column is sorted inside the surviving
     // range. No prefix nodes or per-query bitmap over the whole corpus.
     fn narrow(&self, g: &Group, col: usize, rows: Range<usize>, key: u32) -> Range<usize> {
+        // Within a sorted prefix, equal endpoints certify a constant
+        // column. This also handles the common one-row suffix directly.
+        let first = self.column(g, col, rows.start);
+        if first == self.column(g, col, rows.end - 1) {
+            return if first == key { rows } else { 0..0 };
+        }
         let bound = |mut lo: usize, upper: bool| {
             let mut hi = rows.end;
             while lo < hi {
@@ -465,7 +496,7 @@ pub(super) enum Demand {
     Pending,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, PartialEq, Eq)]
 pub(super) struct Matches {
     pub survivors: Vec<String>,
     pub excluded: usize,
@@ -475,6 +506,13 @@ pub(super) struct Matches {
 }
 
 impl Matches {
+    pub fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.survivors.capacity() * std::mem::size_of::<String>()
+            + self.survivors.iter().map(String::capacity).sum::<usize>()
+            + self.spans.capacity() * std::mem::size_of::<(usize, usize, usize)>()
+    }
+
     fn pending(&mut self, layout: usize, rows: Range<usize>) {
         if rows.is_empty() {
             return;

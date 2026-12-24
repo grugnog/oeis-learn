@@ -96,24 +96,14 @@ def compare_bound(reader, entry, revision, lineage, guest, cache, compare_pair):
     return disposition
 
 
-def review(
-    reader,
-    prompt,
-    structure,
-    assignment,
-    executable,
-    guest,
-    *,
-    rules=None,
-    report=None,
-    selected=None,
-    cache=None,
-    interrupted=None,
-    validated_ground=None,
-    compare=False,
-    compare_pair=None,
-    detail=None,
+def select_bound(
+    prompt, structure, assignment, executable, guest, *, reader=None, rules=None,
+    selected=None, cache=None, interrupted=None, validated_ground=None,
+    compare=False, compare_pair=None, detail=None,
 ):
+    """Choose once for a bound original. Ordinary selection needs no verifier."""
+    if compare and reader is None:
+        raise ValueError("comparison requires an authorized source")
     entry, revision = prompt["entry"], prompt["revision"]
     if validated_ground is None:
         bound = json.loads(_native.frozen_package(structure, assignment))
@@ -146,7 +136,7 @@ def review(
     guest_id = hashlib.sha256(guest).hexdigest()
     coverage = dict(rate=100 if compare else 0, mode="skipped", reasons=[], published=0, supplemental=0)
     lineage.update(guest_sha256=guest_id, coverage=coverage, retry=False)
-    source = reader.reuse_identity(entry, revision)
+    source = reader.reuse_identity(entry, revision) if reader is not None else None
     comparing = compare and executable != proposed and interrupted is None
     if detail:
         detail.finish("simplification")
@@ -204,6 +194,34 @@ def review(
                 rewrite=lineage,
             )
         )
+    return chosen, lineage, validated_ground, source
+
+
+def review(
+    reader,
+    prompt,
+    structure,
+    assignment,
+    executable,
+    guest,
+    *,
+    rules=None,
+    report=None,
+    selected=None,
+    cache=None,
+    interrupted=None,
+    validated_ground=None,
+    compare=False,
+    compare_pair=None,
+    detail=None,
+):
+    chosen, lineage, validated_ground, source = select_bound(
+        prompt, structure, assignment, executable, guest, reader=reader, rules=rules,
+        selected=selected, cache=cache, interrupted=interrupted, validated_ground=validated_ground,
+        compare=compare, compare_pair=compare_pair, detail=detail,
+    )
+    entry, revision = prompt["entry"], prompt["revision"]
+    guest_id = lineage["guest_sha256"]
     result, key, next_index = qualification.check_selected(
         reader, prompt, chosen["executable"], guest, guest_id, POLICY, report, cache, source
     )
