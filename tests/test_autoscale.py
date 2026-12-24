@@ -305,3 +305,41 @@ def test_current_writer_restores_policy_across_worker_modes(catalog, tmp_path, m
     assert resumed["settings_history"][-1]["settings"]["discovery_policy"] == policy.identity
     assert resumed["model_writer"]["used"] == "reference" and resumed["model_writer"]["variant"] == "compiled"
     assert "requested" not in resumed["model_writer"]
+
+
+def test_check_pressure_includes_time_staged_for_worker_capacity(monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from oeis_learn import handoffs
+    from oeis_learn.obligations import WorkLedger
+
+    now = 1_000_000
+    monkeypatch.setattr(handoffs, "monotonic_ns", lambda: now)
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+        queue = WorkLedger(db)
+        metrics = handoffs.Handoffs()
+        queue.observe_waits(metrics)
+        queue.submit("fresh-one", b"v", [(0, 3)])
+        now += 30_000_000
+        lease = queue.claim("owner")
+        job = {"lease": lease}
+        metrics.arrival("visible", job)
+        assert now - metrics.enqueued["visible", id(job)] == 30_000_000
+        now += 100_000_000
+        queue.interrupt(lease)
+        now += 2_000_000
+        replacement = {"lease": queue.claim("next")}
+        metrics.arrival("visible", replacement)
+        assert now - metrics.enqueued["visible", id(replacement)] == 2_000_000
+        queue.finish(replacement["lease"])
+        queue.submit("review", b"v", [(0, 2)], queue="maintenance")
+        now += 20_000_000
+        review = {"lease": queue.claim("maintenance")}
+        metrics.arrival("visible", review)
+        assert metrics.enqueued["visible", id(review)] == now
+        queue.finish(review["lease"])
+        queue.observe_waits(None)
+        queue.submit("restored", b"v", [(0, 2)])
+        now += 60_000_000
+        queue.observe_waits(metrics)
+        assert metrics.check_waiting == {"restored": now}

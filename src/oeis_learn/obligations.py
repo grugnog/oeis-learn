@@ -94,6 +94,7 @@ class WorkLedger:
 
     def __init__(self, db, *, max_pending=4096, max_bytes=256 << 20, slice_limit=256, allowances=(1, 2, 4, 8)):
         self.db = db
+        self.handoffs = None
         self.allowances = tuple(allowances)
         limits = (max_pending, max_bytes, slice_limit, *self.allowances)
         if (not self.allowances or any(type(n) is not int or not 0 < n < 1 << 63 for n in limits)
@@ -103,6 +104,13 @@ class WorkLedger:
         with publication_transaction(self.db):
             for statement in _SCHEMA:
                 db.execute(statement)
+
+    def observe_waits(self, handoffs):
+        self.handoffs = handoffs
+        if handoffs is not None:
+            # Monotonic stamps belong to this process. Exclude time spent offline.
+            for work_id, in self.db.execute("SELECT id FROM work_items WHERE state='ready' AND queue!='maintenance'"):
+                handoffs.check_ready(work_id)
 
     def _clock(self):
         return self.db.execute("SELECT tick,turn,used FROM work_clock").fetchone()
@@ -227,6 +235,13 @@ class WorkLedger:
             used = self.db.execute("UPDATE work_clock SET used=used+? RETURNING used", (delta,)).fetchone()[0]
             if delta > 0 and used > self.max_bytes:
                 raise WorkPressure("work store full, retain the previous owner")
+
+        if self.handoffs is not None:
+            if new and new.state == "ready" and new.manifest.queue != "maintenance":
+                if old is None or old.state != "ready":
+                    self.handoffs.check_ready(new.manifest.work_id)
+            elif not new or new.state != "leased":
+                self.handoffs.check_waiting.pop((old or new).manifest.work_id, None)
 
     def _demand(self, work_id):
         return self.db.execute("SELECT id FROM work_items WHERE demand=? LIMIT 1", (work_id,)).fetchone()

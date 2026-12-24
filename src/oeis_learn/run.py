@@ -360,6 +360,8 @@ class Run:
             self.keep_handoffs = self.timing.handoffs is not None
             self.timing.handoffs = Handoffs(window_s=self.worker_scaler.window_s, detailed=self.keep_handoffs)
             self.workers.timing = self.timing
+        if self.current and self.timing.handoffs is not None:
+            self.archive.ledger.observe_waits(self.timing.handoffs)
         self.workers.tested_path = str(self.archive.root / "cache.sqlite" if self.current else self.archive.lineage.directory / LIVE_CACHE)
         self.workers.tested_metrics.update((summary or {}).get("tested_signatures", {}))
         self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
@@ -1330,6 +1332,8 @@ class Run:
             if self.keep_handoffs:
                 self.timing.handoffs.window_ns = 60_000_000_000
             else:
+                if self.current:
+                    self.archive.ledger.observe_waits(None)
                 self.timing.handoffs = None
                 if not self.timing.enabled:
                     self.workers.timing = None

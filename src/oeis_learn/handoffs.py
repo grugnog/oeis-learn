@@ -26,6 +26,7 @@ class Handoffs:
         self.bins = {}
         self.samples = deque(maxlen=32)
         self.enqueued = {}
+        self.check_waiting = {}
         self.started = self.window_start = self.last = monotonic_ns()
         self.resources = WorkerResources()
         self.windows = deque(maxlen=90)
@@ -87,10 +88,20 @@ class Handoffs:
         else:
             bins[min(ns.bit_length(), 63)] += 1
 
+    def check_ready(self, work_id):
+        if len(self.check_waiting) < 4096 or work_id in self.check_waiting:
+            self.check_waiting[work_id] = monotonic_ns()
+        else:
+            self.counts["queue_stamps_dropped"] += 1
+
     def arrival(self, stage, job):
         self.counts[f"{stage}.arrived"] += 1
+        # Fitted checks can wait for capacity before reaching the worker pool.
+        stamp = monotonic_ns()
+        if stage == "visible" and (lease := job.get("lease")) is not None:
+            stamp = self.check_waiting.pop(lease.work_id, stamp)
         if len(self.enqueued) < 4096:
-            self.enqueued[stage, id(job)] = monotonic_ns()
+            self.enqueued[stage, id(job)] = stamp
         else:
             self.counts["queue_stamps_dropped"] += 1
 
