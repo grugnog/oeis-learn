@@ -225,17 +225,64 @@ def storage(root, unit, arm):
                   dict(restored=restored == path.read_bytes()), dict(restored=True))
 
 
+def lineage(root, unit, arm, total=1024):
+    """Preserve exact origin and revocation data at one fixed rewrite overlap."""
+    from oeis_learn import matching
+
+    catalog = fixture_catalog(root)(inventory()[0])
+    random = Random(unit.seed)
+    with evaluation.FittedReplay(catalog, root / "selection") as session:
+        fits = matching.FittedBatch(session.index, session.snapshot)
+        for i in range(total):
+            # Half the stream draws from a pool of eight recurring executables.
+            slot = random.randrange(8) if i % 2 else i + 100
+            fits.register(**fit(i, SOURCE, [str(slot)], entry=f"A{random.randint(1,24):06}"))
+        rows = [proposal for group in fits.start() for proposal in group.proposals]
+    expected = capture.digest(sorted(rows, key=lambda p: p["id"]))
+    path = root / "origins"
+    encode = evaluation.encode
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            CREATE TABLE proposals(id TEXT PRIMARY KEY, data BLOB, history BLOB);
+            CREATE TABLE selections(id BLOB PRIMARY KEY, data BLOB) WITHOUT ROWID;
+        """)
+        started = time.perf_counter()
+        for row in rows:
+            key = None
+            if arm == "intern":
+                row = row.copy()
+                history = encode(row.pop("rewrite"))
+                key = hashlib.sha256(history).digest()
+                db.execute("INSERT OR IGNORE INTO selections VALUES(?,?)", (key, history))
+            db.execute("INSERT INTO proposals VALUES(?,?,?)",
+                       (row["id"], evaluation.pack(row) if arm == "packed" else encode(row), key))
+        db.commit()
+        write_s = time.perf_counter() - started
+        started = time.perf_counter()
+        restored = []
+        for raw, history in db.execute("""SELECT p.data,h.data FROM proposals p LEFT JOIN selections h
+                                          ON p.history=h.id ORDER BY p.id"""):
+            row = evaluation.unpack(raw) if arm == "packed" else json.loads(raw)
+            if history:
+                row["rewrite"] = json.loads(history)
+            restored.append(row)
+        read_s = time.perf_counter() - started
+    return Result(dict(write_s=write_s, read_s=read_s, bytes=path.stat().st_size, origins=len(rows)),
+                  dict(receipt=capture.digest(restored), count=len(rows)), dict(receipt=expected, count=total))
+
+
 def execute(unit, arm):
     if unit.name == "normalize":
         return normalize(unit, arm)
     with tempfile.TemporaryDirectory() as tmp:
-        return {"train": train, "ownership": ownership, "storage": storage}[unit.name](Path(tmp), unit, arm)
+        return {"train": train, "ownership": ownership, "storage": storage, "lineage": lineage}[unit.name](Path(tmp), unit, arm)
 
 
 def controls(seeds):
     for name, arms in [("train", ("entry", "cycle")), ("normalize", ("single", "batch")),
                        ("ownership", ("four-extra", "independent", "joint")),
-                       ("storage", ("inline", "each", "native", "delta"))]:
+                       ("storage", ("inline", "each", "native", "delta")),
+                       ("lineage", ("json", "packed", "intern"))]:
         yield from paired([name], arms, seeds=seeds)
 
 

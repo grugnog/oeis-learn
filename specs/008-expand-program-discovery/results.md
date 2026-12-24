@@ -493,3 +493,49 @@ generation 2 CPU save. The system-only window requested five seconds with
 fixed workers 1/1/1, verified generation 3 on the copy and emitted a 32 KiB
 review marked limited. The system and ordinary suite were busy concurrently.
 Use this rehearsal for compatibility and isolation only.
+
+### Integrated CPU validation before selection
+
+At `585b2246` the release extension and the CPU commands used Python
+3.12.14 with the versions in [baseline and inputs](#baseline-and-inputs).
+The Rust suite ran in the locked release profile with a single build job
+and the same compiler fixture as CI. Serial tests, offline compilation and
+kernel interpretation ran as distinct processes. Treat their clocks as
+test diagnostics only. The comparison scripts have a separate exclusive
+measurement interval. No run with pytest, compilation or the reserved
+rewrite checker active contributes to a throughput ranking.
+
+```bash
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export RAYON_NUM_THREADS=1 POLARS_MAX_THREADS=1
+cargo test --locked --release --workspace -j1
+export OEIS_TEST_COMPILER="$CARGO_TARGET_DIR/release/examples/libnative_compile_gate.so"
+D=specs/008-expand-program-discovery/study
+python -m pytest -q -n 2 --dist=worksteal "$D"
+python -m pytest -q -n 3 --dist=worksteal -m 'not hip and not (serial or triton or triton_jit)'
+python -m pytest -q -n 0 -m 'serial and not hip'
+env -u TRITON_INTERPRET python -m pytest -q -n 0 -m 'triton_jit and not hip'
+TRITON_INTERPRET=1 python -m pytest -q -n 2 --dist=worksteal -m 'triton and not hip'
+```
+
+* The two release Rust builds each passed 125 tests with zero ignored.
+  The initial study group passed 46 tests. The first parallel regular run
+  passed 819 and failed four. A complete-dictionary assertion omitted fuel
+  and retry counters. Three hand-built owners lacked fields used by the
+  new intake path. The updated tests check the new fuel and retry fields
+  and set up the same worker state as their intended comparisons.
+* All 23 serial, one offline AMD compilation and five interpretation tests
+  passed. No HIP test entered these groups. A 153-test repeat covering all
+  four fixture failures, current publication, migration, monitoring, profile,
+  original sources, worker integration and the study passed on two workers.
+  A separate test checked historical-generation replay and a fresh failure
+  at ordinal 260. The new proposal-size round-trip and normalization tests
+  passed together. Test counts for repeat groups overlap.
+* The 30-second controller exercise on a fresh copy of the small CPU save
+  admitted 1,450 fits in 861 groups, completed 204 groups and ended with
+  709 pending, up from 52. All 657 additional groups were accounted for.
+  The observed workload had three catalog entries, one check worker and
+  concurrent CPU activity. Worker slots and throughput on a workstation
+  cannot be inferred from that window. The 422 stored origin rows sampled
+  during collection averaged 5,039 bytes. This motivates a separate
+  lossless storage comparison.

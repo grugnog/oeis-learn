@@ -18,3 +18,18 @@ def test_normal_batch_preserves_raw_slot_mapping():
         else:
             assert new == (old["structure"], old["raw_fast_path"])
             assert _native.tokens(old["structure"]) == _native.tokens(new[0])
+
+
+def test_proposal_storage_rehydrates_every_origin(tmp_path):
+    import store_controls as controls
+    from types import SimpleNamespace
+
+    unit = SimpleNamespace(name="lineage", seed=8)
+    answers = []
+    for arm in ("json", "packed", "intern"):
+        sub = tmp_path / arm
+        sub.mkdir()
+        row = controls.lineage(sub, unit, arm, total=48)
+        assert row.outcomes == row.expected
+        answers.append(row.outcomes)
+    assert all(result == answers[0] for result in answers)
