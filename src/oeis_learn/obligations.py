@@ -125,6 +125,10 @@ class WorkLedger:
         # Reserve headroom for the successor of an admitted evaluation.
         return pending >= self.max_pending or 4 * used >= 3 * self.max_bytes
 
+    def draining(self):
+        # Admission needs two counters. Reserve the per-class scan for reports.
+        return self._draining(self.pending(), self._clock()[2])
+
     def stats(self):
         now, _, used = self._clock()
         counts = dict(ready=0, leased=0, parked=0)
@@ -283,7 +287,7 @@ class WorkLedger:
                     raise WorkPressure("drain the remaining split before extending its scope")
                 self._store(old, replace(old, manifest=manifest.combine(request)), values)
             else:
-                if self._draining(self.pending(), self._clock()[2]):
+                if self.draining():
                     raise WorkPressure("drain outstanding work before intake")
                 now = self._tick()
                 self._store(None, _Item(request, 0, now, now, None, "ready", "submitted", 0, 0,

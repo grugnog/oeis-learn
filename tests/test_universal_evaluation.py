@@ -824,3 +824,26 @@ def test_replay_current_generation_reruns_frozen_recipient_without_training_cach
     assert {p: p.stat().st_mtime_ns for p in state.rglob("*") if p.is_file()} == before
     with pytest.raises(ValueError):
         replay(root, state, "A000002", generation=3)
+
+
+def test_prefetched_check_batch_replays_once_across_save(catalog, tmp_path):
+    from oeis_learn.run import Run
+
+    root = catalog({f"A{i+1:06}": [(n, n+i) for n in range(40)] for i in range(10)})
+    opts = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1)
+    state = tmp_path / "batch"
+    with Run(root, state, "cpu", seed=8, **opts) as run:
+        sample = next(replay_fits())
+        proposals = [dict(sample, cursor=i+1, assignment=[str(i)], rng_ref=f"seed/8/{i+1}",
+                          structure="(program (return (add $index (param.get p0))))") for i in range(10)]
+        run.archive.enqueue(proposals)
+        run.accept_results([])
+        assert run.workers.depth("visible") == 8
+        assert run.archive.ledger.stats()["ready"] == 2
+        run.save()
+    with Run(root, state, "cpu", **opts) as run:
+        run.drain()
+        counts = run.archive.stats()
+        assert counts["pending"] == 0
+        assert counts["checked"] == counts["programs"] == counts["arrivals"] == 10
+        assert len(run.archive.entry_ids) == 10

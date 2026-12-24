@@ -1095,7 +1095,9 @@ class Run:
             if time.monotonic() >= self.next_review:
                 self.service.tick()
                 self.next_review = time.monotonic() + 1
-            self.archive.dispatch(self.workers, self.check_workers)
+            # Fill one native batch per seat while training runs. The ledger
+            # still owns each unacknowledged member across save or worker loss.
+            self.archive.dispatch(self.workers, self.check_workers * 8)
 
     def assign_probe(self, job):
         if self.cross_target_matching and "probe_serial" not in job:
@@ -1344,7 +1346,7 @@ class Run:
             self.scale_workers()
         self.train_pending()
         if (self.workers.depth(*ORDINARY_STAGES) > 96 or self.ready_fits
-                or self.current and self.archive.ledger.stats()["draining"]):
+                or self.current and self.archive.ledger.draining()):
             if self.timing.handoffs:
                 self.timing.handoffs.deferred(self.workers, ORDINARY_STAGES)
             started = self.clock()
