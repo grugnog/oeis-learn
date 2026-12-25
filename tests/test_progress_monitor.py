@@ -339,7 +339,7 @@ def test_current_intervals_use_signed_counts_and_actual_pair_rates(monkeypatch):
     old = original_sample(4)
     newer = original_sample(79, (4, 4, 2, 3, 1), pairs=320, losses=2, moves=1)
     old["possible_extensions"], newer["possible_extensions"] = 5, 4
-    newer["verification"].update(extension_calls=8, extension_reused=4, extension_failures=1)
+    newer["verification"].update(pending_audits=3, extension_calls=8, extension_reused=4, extension_failures=1)
     delta = verification_window(old, newer)
     assert delta["seconds"] == 75 and delta["pairs"] == 300 and delta["pairs_per_second"] == 4
     assert delta["changes"] == {"20-99": -1, "100-999": 0, "1000-9999": -1, "10000-99999": 1, "100000+": 0}
@@ -363,6 +363,7 @@ def test_current_intervals_use_signed_counts_and_actual_pair_rates(monkeypatch):
     assert row("Pairs checked") == ["320", "+300", "4.0/s", "4.0/s"]
     assert row("Reclassified IDs")[1] == "+1" and row("Lost IDs")[1] == "+1"
     assert "Pending checks 33" in end and "parked 2" in end and "23 ticks" in end
+    assert "background audits 3" in end and "background audits" not in start
 
 
 def test_reporting_epochs_and_resets_cannot_mix_v4_and_capped_samples(monkeypatch):

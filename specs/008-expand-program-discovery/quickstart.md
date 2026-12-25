@@ -263,6 +263,11 @@ README, monitor and profile review match the shipped interface.
 
 ## Single workstation check before selection
 
+The [second capture](results.md#second-private-system-capture-t267) at
+`077135d5` completed this diagnostic. No additional workstation pass is
+scheduled. The procedure below documents the capture. Use a new output
+directory if another build is selected for a future comparison.
+
 Run from the repository root with the ordinary format-6 installation
 stopped. The command uses `OEIS_RUN` (default `$HOME/oeis-state`) and
 the managed catalog, or `OEIS_CATALOG` (default `$HOME/oeis-corpus-001`).
@@ -302,8 +307,8 @@ expected to say **limited**. The [decision record](results.md#workstation-decisi
 explains what to check before drawing conclusions.
 
 The [earlier system pass](results.md#first-hip-worker-profile-and-storage-failure-t142-t257)
-identified a storage stall. Use a fresh directory for the repeat. Keep
-the first receipt for comparison. Inspect completed programs, recipient
+identified a storage stall. Keep both receipts for comparison. Inspect
+the pending audit count, first optimizer uses, completed programs, recipient
 checks, deferrals, pending age, parked reasons, execution page reuse and
 coordinator commit time alongside GPU activity. A rise in execution bytes
 above the retention target can be normal while live work progresses.

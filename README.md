@@ -210,6 +210,15 @@ matches, eligible programs and first solutions. The last two counts
 separate direct and cross-target checks. `summary.json` includes the
 duration buckets and outcomes.
 
+For current verification, `offers_first_used` counts distinct proofs on
+their first successful optimizer step during the measured interval. This
+includes older offers. `new_offers_used` counts only proofs both offered
+and first used in the interval. `new_alternatives_offered` and
+`new_alternatives_used` show the same breakdown for alternatives to known
+solutions. A proof offered near the end has little time to be sampled.
+These measures describe training use. Check learning quality separately
+on held-back work.
+
 For a **short solver profile**, run just the system pass with two minutes
 of warm-up and ten minutes of measurement. The 30-second override lets
 you observe fits beyond the normal five-second deadline. Omit the override
@@ -373,10 +382,16 @@ Both listings accept repeated `--include-keyword` and `--exclude-keyword`. All i
 ## Track and replay simplifier failures
 
 Current CPU and HIP runs compare changed bindings with their originals
-under equal limits before qualification. A visible match triggers checks at
-every published position for the origin and matching sequences. The same
-checks run during both kinds of re-simplification. A simplify-only job stages
-its choice without granting credit. A training miss normally compares only
+under equal limits. A visible match triggers checks at every published
+position for the origin and matching sequences. A replacement needs a
+complete successful comparison before independent qualification. Once a
+comparison rules it out, training immediately queues the original for
+catalog-wide evaluation. The remaining checks continue in the background
+even with maintenance off. Saves preserve unfinished audits. The monitor
+shows their count separately from pending recipient checks.
+
+Both kinds of re-simplification wait for the comparisons to finish. A
+simplify-only job stages its choice without granting credit. A training miss normally compares only
 the visible inputs used in matching. Pass `--compare-rewrites` or set
 `OEIS_COMPARE_REWRITES=1` to check the full origin file even on a miss.
 This can add considerable work on long files.

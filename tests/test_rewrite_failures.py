@@ -743,7 +743,14 @@ def test_lost_sibling_match_cannot_hide_behind_an_unchanged_recipient(catalog, t
         session.enqueue([dict(run="live", cursor=0, entry=entry, origin=attribution.origin("model"),
                               model_version=1, solver="fast", policy="sample", rng_ref="seed/0",
                               structure=source, assignment=[])])
+        while not session.stats()["original_successors"]:
+            assert session.step()
+        assert session.stats()["pending_audits"] == 1
+        assert not session.stats()["comparison_positions"]
+        assert not list(session.deliveries())
         session.drain()
+        (_, feedback), = session.deliveries()
+        assert feedback["survivors"] == [entry, sibling]
         assert session.publisher.training().entry_ids == [entry, sibling]
         assert "add-zero" not in session.rules
         assert session.rewrite_report()["training"]["effects"]["numeric_disagreement"] >= 1

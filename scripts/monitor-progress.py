@@ -294,6 +294,8 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
                      f"   ·   obligations {verification.get('pending', '—')}"
                      f"   ·   parked {verification.get('parked', '—')}"
                      f"   ·   oldest {verification.get('oldest_age', '—')} ticks")
+        if "pending_audits" in verification:
+            lines[-1] += f"   ·   background audits {verification['pending_audits']:,}"
         gaps = (("unavailable", "sources"), ("stale", "stale"), ("fuel_exhausted", "fuel"),
                 ("memory_exhausted", "memory"), ("worker_failure", "workers"),
                 ("interrupted", "interruptions"), ("storage_pressure", "storage"))
