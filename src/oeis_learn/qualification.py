@@ -398,7 +398,7 @@ class OriginalVerifier:
             if resolved._stamps[entry]:
                 pending.probe(entry, ordinal)
         self.validate()
-        return RecipientCheck(self, resolved, pending, group, allowance)
+        return RecipientCheck(self, resolved, pending, group, allowance, checkpoint)
 
 
 def attest(group, entry, check):
@@ -413,7 +413,8 @@ def attest(group, entry, check):
 class RecipientCheck:
     """Yield each reused or freshly settled recipient once per dispatch."""
 
-    def __init__(self, verifier, resolved, pending, group, allowance):
+    def __init__(self, verifier, resolved, pending, group, allowance, checkpoint):
+        self.previous = checkpoint
         self.group = group
         self.allowance = allowance
         self.verifier = verifier
@@ -430,9 +431,8 @@ class RecipientCheck:
             self._staged = self.pending.advance(positions)
         result = json.loads(self._staged)
         self.verifier.validate()
-        stamps = self.resolved.check_stamps(self.reused)
-        for entry, check in self.reused.items():
-            self.resolved.validate(entry, check)
+        stamps = {e: self.resolved._stamps[e] for e, check in self.reused.items()
+                  if self.resolved.authenticate(e, check)}
         for entry, check in result["checks"].items():
             if entry in result["receipts"]:
                 check["coverage"] = result["receipts"][entry]
@@ -442,14 +442,31 @@ class RecipientCheck:
             if self.allowance:
                 check["allowance"] = self.allowance
             if check["first_unresolved"] is None:
-                if not self.resolved._settled(check) or not self.resolved._stamps[entry]:
+                if not self.resolved._stamps[entry]:
+                    self.resolved.changed[entry] = "source_unavailable"
+                    continue
+                if not self.resolved._settled(check):
                     raise ValueError("incomplete recipient coverage")
                 attest(self.group, entry, check)
                 stamps[entry] = self.resolved._stamps[entry]
         self.resolved.record(result["checks"])
-        result["stamps"] = stamps
-        result["reused"] = list(self.reused)
+        # A source can move between opening, cache lookup, native work and
+        # writing the cache. Never throw away the other recipients' proof.
         result["checks"].update(self.reused)
+        for entry in stamps:
+            self.resolved.current(entry)
+        for entry, reason in self.resolved.changed.items():
+            stamps.pop(entry, None)
+            prefix = 0
+            if self.previous:
+                cursor, prefix = self.pending.suspend_from(self.previous, entry)
+                result["suspended"][entry] = cursor
+            result["checks"][entry] = dict(stop_reason=reason, first_unresolved=prefix, matched=prefix,
+                                           first_failure=None, eligible=False, weight=0., source_end=False)
+        result["stamps"] = stamps
+        result["reused"] = [e for e in self.reused if e in stamps]
+        self.resolved.changed.clear()
+        self.previous = self.pending.checkpoint() if result["pending"] else None
         self.reused = {}
         self._staged = None
         return result
@@ -513,6 +530,8 @@ def current_progress(db, stats, *, live=None, events=None):
         work.update(stats)
         work.update(events if events is not None else
                     db.execute("SELECT kind,count(*) FROM membership_events GROUP BY kind"))
+        # Repeats are compact associations, not individual membership rows.
+        work["repeat"], = db.execute("SELECT repeats FROM discovery_totals").fetchone()
         work.update(db.execute("SELECT key,n FROM qualification_changes"))
         return dict(qualification_policy=ORIGINAL_POLICY, catalog_snapshot=snapshot, policy_epoch=epoch,
                     possible_extensions=_extension_total(db, monitor),

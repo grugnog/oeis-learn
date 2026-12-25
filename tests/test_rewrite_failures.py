@@ -371,7 +371,14 @@ def test_semantic_error_withdraws_dependent_records_and_reviews_original(catalog
         while session.step():
             pass
         service.tick()
-        assert service.report("retry")["completed"] == 1
+        # A yielded seat now admits the two surviving current links as
+        # well. Only one of the three completions is an original repair.
+        rows = session.db.execute("""SELECT source,entry FROM review_items
+                                  WHERE id='retry' AND state='done' ORDER BY number""").fetchall()
+        assert service.report("retry")["completed"] == len(rows) == 3
+        assert rows[0] == ("revoked/" + affected[0]["proposal"], entry)
+        assert {recipient for source, recipient in rows if source.startswith("current/")} == {entry, late}
+        assert session.db.execute("SELECT sum(completed) FROM original_rechecks").fetchone() == (1,)
         assert session.publisher.training().entry_ids == [entry, late]
         session.save(dict(model_version=0))
         archive = tmp_path / "failures.zip"
@@ -485,7 +492,10 @@ def test_rejected_review_restarts_universally_under_the_original_binding(catalog
         evidence, = session.db.execute("SELECT data FROM review_history").fetchone()
         for identity in unpack(evidence).values():
             assert session.publisher.verdict(identity)["binding"] == history["original"]
-            pair, = session.publisher.comparisons(identity)
+            # Restrict the qualification only after comparing all applicable
+            # survivors. Fallback carries both the veto and the agreement.
+            pair, other = session.publisher.comparisons(identity)
+            assert other["entry"] == sibling and other["evidence"]["disposition"] == "agreement"
             assert pair["entry"] == entry
             assert pair["evidence"]["disposition"] == "rejected"
             assert pair["evidence"]["effects"]["fuel_triggered"]["count"] == 1

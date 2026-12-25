@@ -289,7 +289,7 @@ def test_settled_evidence_roundtrip(profile_cli, tmp_path):
     data = dict(training=work, recovered_samples=[
         dict(kind="sample", start_ns=i*NS, stage=stage,
              values={"private_bytes": i*100, "shared_execution_allocated_bytes": i*10,
-                     "supervisor.running_ns": 13}) for i, stage in
+                     "executions.sqlite_bytes": i*20, "supervisor.running_ns": 13}) for i, stage in
         [(1,"recovery"), (3,"recovery"), (6,"measure"), (7,"measure")]])
     m, t = synthetic(review, count=0)
     t["windows"].clear()
@@ -313,6 +313,8 @@ def test_settled_evidence_roundtrip(profile_cli, tmp_path):
     startup, save = w["checkpoints"]
     assert startup["mb_per_second"] == 30 and startup["parent_entries"] == 61
     assert startup["memory"]["private_bytes"]["change"] == 200
+    assert startup["memory"]["executions.sqlite_bytes"]["change"] == 40
+    assert save["memory"]["executions.sqlite_bytes"]["peak"] == 140
     assert save["mb_per_second"] == 20 and save["loop_text_bytes"] == 190
     assert save["memory"]["shared_execution_allocated_bytes"]["peak"] == 70
     assert w["supervisor"]["running_ns"] == 26

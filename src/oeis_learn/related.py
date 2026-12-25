@@ -328,8 +328,9 @@ def _archive_donors(db, snapshot, entries=None):
     for entry, evaluation, verdict, raw in db.execute(f"""
             SELECT c.entry, v.evaluation, c.verdict, s.prompt
             FROM current_support c JOIN recipient_verdicts v ON v.id=c.verdict
+            JOIN fitted_evaluations e ON e.id=v.evaluation
             JOIN recipient_sources s ON s.entry=c.entry {where}
-            ORDER BY c.entry, c.verdict""", args):
+            ORDER BY c.entry,c.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding""", args):
         if evaluation not in bindings:
             revision, encoded, policy = db.execute(
                 "SELECT revision,binding,policy FROM fitted_evaluations WHERE id=?", (evaluation,)).fetchone()
@@ -433,7 +434,8 @@ def saved_search(args):
                              assignment=assignment, mode=args.mode, group=args.group, limit=args.limit)
         report["catalog"] = {k: manifest[k] for k in ("revision", "snapshot", "split", "visible")}
         report["scope"].update(archive=record["work"], epoch=epoch, membership_generation=roots["generation"])
-        report["model"].update(digest=digest, segment=record["learner"])
+        report["model"].update(digest=digest,
+                               segment=points.scoring_path(record).name if digest else record["learner"])
         # The only qualification reads in the ranking path come after final top-k.
         for result in report["results"]:
             receipt = publisher.verdict(receipts[result["id"]], supporting_only=True)

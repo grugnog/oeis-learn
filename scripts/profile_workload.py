@@ -11,8 +11,8 @@ SOLVER_FIELDS = (*SOLVER_OUTCOMES, "service_ns", "fitted_ns", "full_visible", "c
 OUTCOMES = ("first", "reactivated", "alternative", "replacement", "unchanged")
 PAYLOAD = ("bundle_bytes", "parent_entries", "parent_block_bytes", "loop_records",
            "loop_text_bytes", "training_row_block_bytes")
-MEMORY = ("current.sqlite_bytes", "cache.sqlite_bytes", "requests.sqlite_bytes", "recovery_bytes", "prompts_bytes",
-          "pss_bytes", "rss_sum_bytes", "state_bytes", "wal_bytes", "memory.current",
+MEMORY = ("executions.sqlite_bytes", "current.sqlite_bytes", "cache.sqlite_bytes", "requests.sqlite_bytes",
+          "recovery_bytes", "prompts_bytes", "pss_bytes", "rss_sum_bytes", "state_bytes", "wal_bytes", "memory.current",
           "shared_execution_allocated_bytes", "private_bytes", "coordinator.private_bytes",
           "fast.private_bytes", "solver.private_bytes", "check.private_bytes")
 
@@ -383,11 +383,13 @@ BANDS = ("20-99", "100-999", "1000-9999", "10000-99999", "100000+")
 GAUGES = ("pending", "pending_checks", "pending_layouts", "ready", "leased", "parked", "bytes",
           "blocked", "blocked_bytes", "runnable", "oldest_age", "possible_extensions",
           "pending_unavailable", "pending_stale", "pending_fuel_exhausted", "pending_memory_exhausted",
-          "pending_interrupted", "pending_worker_failure", "pending_storage_pressure")
+          "pending_interrupted", "pending_worker_failure", "pending_storage_pressure",
+          "pending_visible", "visible_bytes", "visible_age", "execution_bytes")
 REVIEWS = ("completed", "remaining", "unavailable", "stale", "reserved")
 WORK = set("""guest_calls fuel positions pairs checked retries reused slices arrivals failed_fits
 groups programs visible_recipients exclusions unresolved sparse spill_bytes pressure_events
 extension_calls extension_reused extension_failures comparison_positions visible_comparison_positions
+recipient_pages recipient_page_bytes recipient_opens
 maintenance_slices offered sampled used offered_entries sampled_entries used_entries
 first_historical first_current restoration withdrawal
 improvement alternative repeat losses reclassifications exhausted source_limited
@@ -396,7 +398,8 @@ STOPS = {"stop_" + key for key in """source_end source_limited invalid_operation
 source_conflict source_unavailable memory_exhausted fuel_exhausted worker_interrupted worker_failure""".split()}
 QUEUES = {"fresh", "group", "visible", "check", "rare", "maintenance", "catalog", "review", "compare"}
 MEASURES = set("""worker_ns publish_ns enqueue_ns queue_ns index_ns request_bytes reply_bytes
-continuation_bytes guest_calls pairs positions fuel retries refresh_ns sqlite_ns save_ns""".split())
+continuation_bytes guest_calls pairs positions fuel retries refresh_ns sqlite_ns save_ns
+recipient_pages recipient_page_bytes recipient_opens""".split())
 STRATEGY = set("""original model independent expression_mutation constant_refit transfer_refit
 transfer_mutation unknown stateful_mutation cross_target requalification coordinated""".split())
 ALLOCATION = set("""model_opportunities visible_parents independent released released_stateful

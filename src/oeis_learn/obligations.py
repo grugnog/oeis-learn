@@ -77,6 +77,14 @@ _SCHEMA = (
     """CREATE TRIGGER IF NOT EXISTS forget_load AFTER DELETE ON work_items BEGIN
          DELETE FROM work_load WHERE id=old.id;
        END""",
+    """CREATE TABLE IF NOT EXISTS work_pages(
+        work TEXT, page INTEGER, data BLOB, PRIMARY KEY(work,page)) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS work_gaps(
+        work TEXT, entry TEXT, page INTEGER, reason TEXT, cursor BLOB, PRIMARY KEY(work,entry)) WITHOUT ROWID""",
+    """CREATE TRIGGER IF NOT EXISTS forget_pages AFTER DELETE ON work_items BEGIN
+         DELETE FROM work_pages WHERE work=old.id;
+         DELETE FROM work_gaps WHERE work=old.id;
+       END""",
     "CREATE INDEX IF NOT EXISTS work_fifo ON work_items(waiting,id) WHERE state='ready'",
     "CREATE INDEX IF NOT EXISTS work_class ON work_items(queue,waiting,id) WHERE state='ready'",
     """CREATE TABLE IF NOT EXISTS work_objects(
@@ -112,6 +120,16 @@ class WorkLedger:
         with publication_transaction(self.db):
             for statement in _SCHEMA:
                 db.execute(statement)
+            db.execute("PRAGMA recursive_triggers=ON")
+            if "extra" not in {row[1] for row in db.execute("PRAGMA table_info(work_load)")}:
+                db.execute("ALTER TABLE work_load ADD COLUMN extra INTEGER DEFAULT 0")
+            for table, cost in (("work_pages", "length({}.data)"), ("work_gaps", "coalesce(length({}.cursor),0)")):
+                for op, obj, sign in (("INSERT", "new", "+"), ("DELETE", "old", "-")):
+                    charge = cost.format(obj)
+                    db.execute(f"""CREATE TRIGGER IF NOT EXISTS charge_{table}_{op} AFTER {op} ON {table} BEGIN
+                        UPDATE work_clock SET used=used{sign}{charge};
+                        UPDATE work_load SET extra=extra{sign}{charge} WHERE id={obj}.work;
+                        END""")
             for work_id, in db.execute("SELECT id FROM work_items EXCEPT SELECT id FROM work_load").fetchall():
                 self._load_size(self._item(work_id).manifest)
 
@@ -132,7 +150,7 @@ class WorkLedger:
         review = self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='review_runnable'").fetchone()
         paused = (" OR (queue='maintenance' AND state='ready' AND NOT EXISTS "
                   "(SELECT 1 FROM review_runnable WHERE work=w.id))" if review else "")
-        return self.db.execute("""SELECT count(*),coalesce(sum(bytes),0)
+        return self.db.execute("""SELECT count(*),coalesce(sum(bytes+extra),0)
                 FROM work_items w JOIN work_load USING(id) WHERE state='parked'""" + paused).fetchone()
 
     def observe_waits(self, handoffs):
@@ -147,6 +165,10 @@ class WorkLedger:
 
     def _tick(self, claim=False):
         return self.db.execute("UPDATE work_clock SET tick=tick+1,turn=turn+? RETURNING tick", (claim,)).fetchone()[0]
+
+    def ready_training(self):
+        # Leased jobs are already included by Workers.depth.
+        return self.db.execute("SELECT count(*) FROM work_items WHERE state='ready' AND queue!='maintenance'").fetchone()[0]
 
     def pending(self):
         return self.db.execute("SELECT count(*) FROM work_items").fetchone()[0]
@@ -250,6 +272,11 @@ class WorkLedger:
                 self.db.execute("UPDATE work_objects SET pins=pins+1 WHERE digest=?", (key,))
         return delta
 
+    def check_storage(self):
+        used = self._clock()[2]
+        if used > self.max_bytes + min(self.max_bytes, self._blocked()[1]):
+            raise WorkPressure("work store full, retain the previous owner")
+
     def _store(self, old, new, values=None):
         before = set(old.manifest.refs) if old else set()
         after = set(new.manifest.refs) if new else set()
@@ -271,9 +298,9 @@ class WorkLedger:
         if new and (not old or old.manifest.refs != new.manifest.refs or old.size != len(encoded)):
             self._load_size(new.manifest)
         if delta:
-            used = self.db.execute("UPDATE work_clock SET used=used+? RETURNING used", (delta,)).fetchone()[0]
-            if delta > 0 and used > self.max_bytes + min(self.max_bytes, self._blocked()[1]):
-                raise WorkPressure("work store full, retain the previous owner")
+            self.db.execute("UPDATE work_clock SET used=used+?", (delta,))
+            if delta > 0:
+                self.check_storage()
 
         if self.handoffs is not None:
             if new and new.state == "ready" and new.manifest.queue != "maintenance":
@@ -285,7 +312,7 @@ class WorkLedger:
     def _demand(self, work_id):
         return self.db.execute("SELECT id FROM work_items WHERE demand=? LIMIT 1", (work_id,)).fetchone()
 
-    def submit(self, work_id, versions, spans, *, queue="fresh", cursor=0, results=(), execution_key=None, successor=False):
+    def submit(self, work_id, versions, spans, *, queue="fresh", cursor=0, results=(), execution_key=None, successor=False, allowance=None):
         """Coalesce equal requests. False means the full request was already admitted."""
         # Reference zero pins the exact execution identity across origin
         # batches, splits and yields. Keep it out of the worker payload.
@@ -324,9 +351,11 @@ class WorkLedger:
             else:
                 if not successor and self.draining():
                     raise WorkPressure("drain outstanding work before intake")
+                if allowance is not None and (not successor or allowance not in self.allowances):
+                    raise ValueError("invalid successor allowance")
                 now = self._tick()
                 self._store(None, _Item(request, 0, now, now, None, "ready", "submitted", 0, 0,
-                                        self.allowances[0], self.slice_limit), values)
+                                        allowance or self.allowances[0], self.slice_limit), values)
             return True
 
     def _transition(self, item, event, owner=None):

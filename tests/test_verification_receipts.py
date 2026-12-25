@@ -306,9 +306,10 @@ def test_preempted_retry_reopens_without_the_previous_owner(catalog, tmp_path):
     current = group.work.check(*args, **options)
     assert json.loads(current.advance(40))["pending"] == {LONG: 40}
     del group
-    for _ in range(2):
+    for fuel in (16000000, 64000000):
         partial = json.loads(current.advance(1))
         assert partial["new_calls"] == 1 and partial["pending"] == {LONG: 40}
+        assert partial["observations"] == {f"tier_{fuel}": 1}
         saved = current.checkpoint()
         del current
         worker = index.start(EXPENSIVE, ["1002"], _native.frozen_package(EXPENSIVE, ["1002"]), [LONG])
@@ -317,8 +318,57 @@ def test_preempted_retry_reopens_without_the_previous_owner(catalog, tmp_path):
         del worker
     final = json.loads(current.advance(1))
     assert final["new_calls"] == 1 and final["checks"][LONG]["eligible"]
+    assert final["observations"] == {"tier_256000000": 1}
     assert final["retries"][LONG] == [dict(start=40, end=41, attempts=[
         [16000000, "fuel_exhausted"], [64000000, "fuel_exhausted"], [256000000, "value"]])]
+
+
+def test_transient_sparse_outcome_cannot_settle_or_withdraw_a_discovery(catalog, tmp_path):
+    from oeis_learn.tested import RecipientResults
+
+    root = catalog({LONG: [(i, i) for i in range(40)]})
+    group, manifest = group_for(root, tmp_path, LONG)
+    assert group.advance(20)["complete"]
+    with closing(Results(tmp_path / "cache")) as store, closing(sqlite3.connect(":memory:")) as db:
+        verifier = qualification.OriginalVerifier(root, manifest, store)
+        publisher = publication.Publisher(db, manifest)
+        prior = verifier.start(group, escalating=True).advance(40)["checks"]
+        ids = publisher.publish(publication.prepare(group, prior))
+
+        def interrupted(sample):
+            return dict(sample, actual=None, error="worker_failure", matched=False)
+
+        checking = verifier.start(group, escalating=True, probes=[(LONG, 32)])
+        first = checking.advance(1)
+        sample, = first["sparse"][LONG]
+        bad = dict(prior[LONG], sparse=[interrupted(sample)])
+        qualification.attest(group, LONG, bad)
+        assert not RecipientResults._settled(bad)
+        key = checking.resolved._pending[LONG]
+        store.reject("recipient", key, prior[LONG])
+        store.put("recipient", key, bad)
+        assert store.get("recipient", key) == bad
+        assert verifier.start(group, escalating=True).resolved.missing == [LONG]
+        assert store.get("recipient", key) is None
+        with pytest.raises(ValueError, match="sparse"):
+            evidence._sparse(bad, 40)
+        with pytest.raises(ValueError, match="recipient evidence"):
+            publisher.publish(publication.prepare(group, {LONG: bad}))
+
+        # A pre-fix sealed cursor can contain a transient outcome. Reopen the
+        # requested probe under the exact binding without retaining its failure.
+        _, state = json.loads(checking.pending.checkpoint())
+        state["pending"][LONG]["sparse"] = [interrupted(sample)]
+        raw = json.dumps(state, separators=(",", ":")).encode()
+        digest = evidence.receipt_key("recipient-check/v1", group.work.identity, raw)
+        reopened = verifier.start(group, escalating=True, checkpoint=json.dumps([digest, state]))
+        delta = reopened.advance(1)
+        assert delta["sparse"][LONG] == [sample] and delta["observations"] == {"sparse": 1}
+        clean = reopened.advance(40)
+        assert clean["observations"] == {}
+        assert publisher.publish(publication.prepare(group, clean["checks"])) == ids
+        assert not db.execute("SELECT 1 FROM verdict_conflicts").fetchone()
+        assert publisher.training().entry_ids == [LONG]
 
 
 def test_more_allowance_and_probes_preserve_one_immutable_verdict(catalog, tmp_path):
@@ -358,7 +408,9 @@ def test_more_allowance_and_probes_preserve_one_immutable_verdict(catalog, tmp_p
             publisher.verdict(ids[LONG])
 
 
-def test_execution_page_pressure_keeps_live_owners_and_rejects_damage(catalog, tmp_path):
+def test_execution_page_pressure_keeps_live_owners_and_repairs_only_damage(catalog, tmp_path):
+    import subprocess
+    import sys
     from oeis_learn.evaluation import EvaluationWorker
 
     root = catalog({LONG: [(i, i) for i in range(40)]})
@@ -368,7 +420,9 @@ def test_execution_page_pressure_keeps_live_owners_and_rejects_damage(catalog, t
     with matching.open_ranges(tmp_path / "projection", receipt) as mapping:
         worker = EvaluationWorker(root, manifest, mapping, receipt["digest"], tmp_path / "cache.sqlite")
     assert worker.live(["unknown"]) == []
-    pages = tmp_path / "executions.sqlite"
+    # Use a separate file for fault injection so Python never opens the
+    # worker's persistent connection with a second SQLite implementation.
+    pages = tmp_path / "shared.sqlite"
     current = tmp_path / "current.sqlite"
     data = ["-101", "-1", "0", "99", "100", "1048577"]
     parked = [f"active-{n}" for n in range(260)]
@@ -377,14 +431,20 @@ def test_execution_page_pressure_keeps_live_owners_and_rejects_damage(catalog, t
         db.executemany("INSERT INTO work_items VALUES(?)", [(key,) for key in ["parked", *parked]])
         db.commit()
     sizes = []
+    ceiling = 128 << 20
 
     def active(candidates):
+        # The publication reader and Python callback cannot run while holding
+        # a SQLite writer reservation on the execution store.
+        subprocess.run([sys.executable, "-c",
+            "import sqlite3,sys\ndb=sqlite3.connect(sys.argv[1], timeout=.1)\ndb.execute('BEGIN IMMEDIATE')",
+            str(pages)], check=True, timeout=5)
         sizes.append(len(candidates))
         return worker.live(candidates)
 
     def predict(program, work):
         owner = worker.index.start(program, [], _native.frozen_package(program, []), [LONG])
-        owner.share(str(pages), work, active)
+        owner.share(_native.ExecutionPages(str(pages), ceiling), work, active)
         return json.loads(owner.predict(data))
 
     with closing(worker):
@@ -392,25 +452,138 @@ def test_execution_page_pressure_keeps_live_owners_and_rejects_damage(catalog, t
         assert all(called for _, called in predict(IDENTITY, "parked"))
         assert all(called for _, called in predict(constant, "finished"))
         with closing(sqlite3.connect(pages)) as db:
-            # The first batch contains only active dependencies.
+            # An expired link in the first batch shares a program still
+            # in use. The evictable program is in the next batch.
             identity, = db.execute("SELECT id FROM owners WHERE work='parked'").fetchone()
             db.executemany("INSERT INTO owners VALUES(?,?)", [(identity, key) for key in parked])
-            # Cross the pressure threshold without allocating a large synthetic database.
-            db.execute("UPDATE usage SET bytes=?", (129 << 20,))
+            db.execute("INSERT INTO owners VALUES(?,?)", (identity, "abandoned"))
             db.commit()
+            ceiling, = db.execute("SELECT bytes FROM usage").fetchone()
         assert all(called for _, called in predict(other, "new"))
         with closing(sqlite3.connect(pages)) as db:
+            assert db.execute("SELECT bytes FROM usage").fetchone()[0] <= ceiling
             remaining = {work for work, in db.execute("SELECT work FROM owners")}
             assert remaining == {"parked", "new", *parked}
-            assert sizes == [256, 6]
-        loaded = predict(IDENTITY, "restored")
+            assert sizes == [256, 7]
+        loaded = predict(IDENTITY, "parked")
         assert [answer["value"] for answer, _ in loaded] == data
         assert not any(called for _, called in loaded)
         with closing(sqlite3.connect(pages)) as db:
-            assert db.execute("UPDATE pages SET seal='invalid'").rowcount > 0
+            assert db.execute("UPDATE pages SET seal='invalid' WHERE id=? AND bucket='1'", (identity,)).rowcount == 1
             db.commit()
-        with pytest.raises(ValueError, match="damaged execution page"):
-            predict(IDENTITY, "restored")
+        repaired = predict(IDENTITY, "parked")
+        assert [answer["value"] for answer, _ in repaired] == data
+        assert [answer["index"] for answer, called in repaired if called] == ["100"]
+        assert not any(called for _, called in predict(IDENTITY, "parked"))
+
+
+def test_concurrent_execution_pages_share_guest_calls_and_warm_reads_need_no_writer(catalog, tmp_path):
+    import fcntl
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    root = catalog({LONG: [(i, i) for i in range(40)]})
+    group, _ = group_for(root, tmp_path, LONG)
+    index = group.index
+    stripe = _native.identity_digest(group.work.identity)[:2]
+    del group
+    path = tmp_path / "executions.sqlite"
+    start = Barrier(3)
+
+    def predict(offset, cold):
+        store = _native.ExecutionPages(str(path))
+        owner = index.start(IDENTITY, [], _native.frozen_package(IDENTITY, []), [LONG])
+        owner.share(store, str(offset))
+        if cold:
+            start.wait(timeout=10)
+        return json.loads(owner.predict([str(i) for i in range(offset, offset + 20)]))
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        with path.with_suffix(f".{stripe}.lock").open("ab") as legacy:
+            fcntl.flock(legacy, fcntl.LOCK_EX)
+            cold = [pool.submit(predict, i, True) for i in (0, 10, 20)]
+            assert sum(called for f in cold for _, called in f.result(timeout=10)) == 40
+        with closing(sqlite3.connect(path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            answers = pool.submit(predict, 10, False).result(timeout=5)
+            assert [a["value"] for a, _ in answers] == list(map(str, range(10, 30)))
+            assert not any(called for _, called in answers)
+
+
+def test_all_live_page_growth_parks_then_recovers_without_dropping_visible_pins(catalog, tmp_path):
+    from oeis_learn.evaluation import FittedReplay, unpack
+
+    root = catalog({LONG: [(i, i) for i in range(300)]})
+    state = tmp_path / "archive"
+    proposal = dict(run="pressure", cursor=1, entry=LONG, solver="fast", model_version=1,
+                    policy="fit", origin=attribution.origin("model"), rng_ref="seed",
+                    structure=IDENTITY, assignment=[])
+    with FittedReplay(root, state, rules=[], slice_limit=25, execution_bytes=5000) as run:
+        run.enqueue([proposal])
+        run.drain()
+        assert run.stats()["pending_storage_pressure"] == 1
+        assert 0 < run.stats()["execution_bytes"] == run.worker.executions.bytes() <= 5000
+        work, = run.db.execute("SELECT id FROM work_items WHERE state='parked'").fetchone()
+        saved = run.ledger.get(work)
+        assert saved.cursor > 1 and unpack(saved.results[1])["remaining"] == 1
+        page, = run.db.execute("SELECT data FROM work_pages WHERE work=?", (work,)).fetchone()
+        assert unpack(page)[0] == [LONG]
+        assert not run.publisher.training().entry_ids
+        run.save({})
+    with FittedReplay(root, state, rules=[], slice_limit=25, restore=True) as run:
+        assert run.ledger.get(work).results == saved.results
+        assert run.retry() == 1
+        run.drain()
+        assert run.stats()["guest_calls"] == 300
+        assert not run.stats()["pending"] and run.publisher.training().entry_ids == [LONG]
+
+
+def test_trainer_resume_rebuilds_damaged_execution_bucket_and_keeps_neighbor(catalog, tmp_path):
+    from oeis_learn.run import Run
+
+    root = catalog({LONG: [(i, i) for i in range(40)]})
+    state = tmp_path / "train"
+    options = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1)
+
+    def arrivals(start):
+        return [dict(run="repair", cursor=start + n, entry=LONG, solver="fast", model_version=1,
+                     policy="fit", origin=attribution.origin("model"), rng_ref="seed",
+                     structure=program, assignment=[])
+                for n, program in enumerate((IDENTITY, "(program (return (int 1)))"))]
+
+    with closing(Run(root, state, "cpu", seed=21, **options)) as trainer:
+        archive = trainer.archive
+        archive.enqueue(arrivals(1))
+        archive.drain()
+        archive.refresh()
+        assert archive.entry_ids == [LONG]
+        initial = archive.stats()["guest_calls"]
+        archive.enqueue(arrivals(3))
+        trainer.save()
+
+    pages = state / "executions.sqlite"
+    identity = _native.identity_digest(_native.binding_identity(
+        IDENTITY, [], _native.frozen_package(IDENTITY, []), _native.guest_bytes()))
+    with closing(sqlite3.connect(pages)) as db:
+        damaged, = db.execute("SELECT data FROM pages WHERE id=? AND bucket=''", (identity,)).fetchone()
+        rows = json.loads(damaged)
+        rows[0][1]["value"] = "999"
+        db.execute("UPDATE pages SET data=?,seal='bad' WHERE id=? AND bucket=''",
+                   (json.dumps(rows).encode(), identity))
+        db.commit()
+    for _ in range(2):
+        with closing(Run(root, state, "cpu", **options)) as trainer:
+            archive = trainer.archive
+            archive.drain()
+            archive.refresh()
+            assert archive.entry_ids == [LONG] and archive.publisher.generation == 1
+            assert archive.stats()["guest_calls"] == initial + 20
+            assert archive.db.execute("SELECT count(*) FROM recipient_verdicts").fetchone() == (1,)
+            assert archive.db.execute("SELECT repeats FROM discovery_totals").fetchone() == (1,)
+            trainer.save()
+        with closing(sqlite3.connect(pages)) as db:
+            data, = db.execute("SELECT data FROM pages WHERE id=? AND bucket=''", (identity,)).fetchone()
+            assert all(item["index"] == item["value"] for _, item in json.loads(data))
 
 
 def test_ordinary_check_cannot_claim_automatic_prefix_retry(catalog, tmp_path):
@@ -485,3 +658,39 @@ def test_live_recipient_windows_keep_only_visible_answers_while_layout_stalls(ca
         assert stats["pairs"] == len(entries) * len(pairs)
         assert len(pairs) < stats["guest_calls"] <= len(pairs) + 2
         assert session.publisher.training().entry_ids == entries
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_source_moves_at_cache_write_keeps_last_safe_cursor_and_sibling(catalog, tmp_path, monkeypatch, remove):
+    root = catalog({SHORT: [(n, n) for n in range(24)], LONG: [(n, n) for n in range(40)]})
+    group, manifest = group_for(root, tmp_path, LONG)
+    assert group.advance(20)["complete"]
+    path = next(p for p in (root / "git-bfiles").iterdir() if len(p.read_bytes().splitlines()) == 24)
+    original = path.read_bytes()
+    with closing(Results(tmp_path / "verified")) as store:
+        verifier = qualification.OriginalVerifier(root, manifest, store)
+        checking = verifier.start(group)
+        first = checking.advance(13)
+        assert first["pending"][SHORT] == 13
+        put = store.put
+
+        def change_after_put(kind, key, value):
+            put(kind, key, value)
+            if kind == "recipient" and value["matched"] == 24:
+                if remove:
+                    path.unlink()
+                else:
+                    path.write_bytes(b"0 0\n")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "put", change_after_put)
+            result = checking.advance(40)
+        assert result["checks"][LONG]["eligible"] and set(result["stamps"]) == {LONG}
+        got = result["checks"][SHORT]
+        assert got["first_unresolved"] == 13 and not got["eligible"]
+        assert got["stop_reason"] == ("source_unavailable" if remove else "source_conflict")
+        path.write_bytes(original)
+        group.recipients = (SHORT,)
+        resume = verifier.start(group, checkpoint=result["suspended"][SHORT])
+        repaired = resume.advance(11)
+        assert repaired["checks"][SHORT]["eligible"] and repaired["positions"] == 11

@@ -182,6 +182,28 @@ def build_ranges(root, manifest):
     return dict(projection=source["visible"], digest=digest)
 
 
+def cached_ranges(root, manifest):
+    """The small pointer is disposable. Reconstruct it from the sealed projection."""
+    path = root / "ranges.json"
+    try:
+        receipt = json.loads(path.read_bytes())
+        digest = receipt["digest"]
+        if (receipt["projection"] == manifest["visible"] and re.fullmatch("[a-f0-9]{64}", digest)
+                and (root / digest).is_file()):
+            return receipt
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        pass
+    receipt = build_ranges(root, manifest)
+    temp = root / "pending"
+    with temp.open("wb") as handle:
+        handle.write(json.dumps(receipt, sort_keys=True).encode())
+        handle.flush()
+        os.fsync(handle.fileno())
+    temp.replace(path)
+    fsync_directory(root)
+    return receipt
+
+
 @contextmanager
 def open_ranges(root, receipt):
     """Seal once in the supervisor. Workers map the same pages read-only."""
@@ -220,27 +242,24 @@ class FittedGroup:
         self.recipients = tuple(delta["survivors"])
         return delta
 
-    def retain(self, parents, delta):
-        """Apply a settled visible result before any recipient check."""
-        from . import attribution, retained
 
-        if not delta["complete"] or tuple(delta["survivors"]) != self.recipients:
-            raise ValueError("unfinished visible delta")
-        origins = {}
-        for proposal in self.proposals:
-            origins.setdefault(proposal["prompt"]["entry"], proposal)
-        if origins.keys() != delta["origins"].keys():
-            raise ValueError("missing origin score")
-        for entry, proposal in origins.items():
-            retained.remember(parents, entry, retained.with_lineage(self.binding, proposal),
-                              delta["origins"][entry], proposal["origin"])
-        cross = retained.with_lineage(self.binding, self.proposals[0])
-        tags = dict(self.proposals[0]["origin"], route=attribution.CROSS)
-        encode = retained.perfect_encoder()
-        for entry in delta["survivors"]:
-            if entry not in origins:
-                score = retained.perfect_score(len(self.index.prompt(entry)))
-                retained.remember(parents, entry, cross, score, tags, encoder=encode)
+def visible_parents(index, proposals, delta):
+    """Yield each settled proposal once and each additional exact recipient once."""
+    from . import attribution, retained
+
+    binding = proposals[0]["rewrite"]["selected"]
+    for proposal in proposals:
+        entry = proposal["prompt"]["entry"]
+        score = delta["origins"].get(entry)
+        if score is not None:
+            yield entry, retained.with_lineage(binding, proposal), score, proposal["origin"], proposal, None
+    cross = retained.with_lineage(binding, proposals[0])
+    tags = dict(proposals[0]["origin"], route=attribution.CROSS)
+    encode = retained.perfect_encoder()
+    for entry in delta["survivors"]:
+        if entry not in delta["origins"]:
+            score = retained.perfect_score(len(index.prompt(entry)))
+            yield entry, cross, score, tags, proposals[0], encode
 
 
 class FittedBatch:
@@ -327,6 +346,76 @@ class FittedBatch:
                                         json.dumps(binding["executable"]), origins, policy=policy)
             yield FittedGroup(evaluation, binding, work, tuple(proposals), self.index,
                               self.snapshot, policy)
+
+
+def validate_ready_fits(db, index, snapshot, fits, run, ordinal, seen, version, policy, *, retry_seed=None):
+    """Validate completed fits under exactly the admission rules, before activation."""
+    import random
+    from . import validate_solver_fit_seconds
+
+    if type(fits) is not list:
+        raise ValueError("invalid completed fit queue")
+    if not fits:
+        return
+    # A completed fit is the original program. Current rewrite selection
+    # still belongs to admission, after restoring any rule revocations.
+    batch = FittedBatch(index, snapshot, rules=())
+    for fit in fits:
+        cursor, assignment = fit["cursor"], fit["assignment"]
+        if (fit["run"] != run or type(cursor) is not int or not 0 < cursor <= ordinal
+                or cursor in seen or fit["model_version"] > version
+                or assignment is not None and (not isinstance(assignment, list)
+                                                or any(type(x) is not str for x in assignment))):
+            raise ValueError("invalid completed fit identity")
+        seen.add(cursor)
+        tokens = _native.tokens(fit["structure"])
+        edits = fit["origin"].get("edits")
+        if edits and edits[-1]["structure"] != fit["structure"]:
+            raise ValueError("completed fit has a different final child")
+        if fit["policy"] == "converted-fit/v1":
+            if (fit["solver"] not in ("visible", "admit", "cross_admit") or assignment is None
+                    or fit["rng_ref"] != f"{run}/{cursor}" or "fit_inputs" in fit
+                    or fit["solver"] != "visible" and not fit.get("executable")):
+                raise ValueError("invalid converted fit")
+            if fit.get("executable"):
+                rules = json.loads(_native.frozen_package(fit["structure"], assignment))["rules"]
+                if rules != fit["executable"]["rules"]:
+                    raise ValueError("incompatible converted execution limits")
+        else:
+            inputs = fit["fit_inputs"]
+            validate_solver_fit_seconds(inputs["solver_fit_seconds"])
+            retry = inputs["retry"]
+            position = inputs["retry_position"]
+            if (fit["policy"] != policy or fit["solver"] not in ("fast", "solver")
+                    or "executable" in fit or type(inputs["fast_only"]) is not bool
+                    or inputs["solver_work_limit"] != _native.solver_work_limit()
+                    or _native.tokens(inputs["structure"]) != tokens
+                    or position is not None and (type(position) is not int or
+                        not 0 <= position < len(index.prompt(fit["entry"])) or
+                        fit["origin"]["operation"] != "stateful_mutation")
+                    or retry and not retry.get("legacy") and (
+                        retry["stage"] not in ("fast", "solver") or
+                        retry["outcome"] not in ("inconsistent", "invalid_operation", "resource_exhausted") or
+                        retry["solver_work_limit"] != inputs["solver_work_limit"])):
+                raise ValueError("incompatible completed fit inputs")
+            if retry and not retry.get("legacy"):
+                validate_solver_fit_seconds(retry["solver_fit_seconds"])
+                initial = list(range(len(index.prompt(fit["entry"]))))
+                seed = retry["seed"]
+                if position is None:
+                    if seed not in (f"{run}/{cursor}/retry", f"subset/v1/{retry_seed}/{cursor}"):
+                        raise ValueError("incompatible completed fit retry stream")
+                    rng = random.Random(seed)
+                    expected = sorted(rng.sample(initial, rng.randrange(1, len(initial))))
+                else:
+                    if seed is not None:
+                        raise ValueError("position retry cannot have a seed")
+                    expected = [position]
+                if inputs["initial_subset"] != initial or inputs["subset"] != expected:
+                    raise ValueError("incompatible completed fit retry subset")
+        identity = batch.register(**fit)
+        if db.execute("SELECT 1 FROM proposals_seen WHERE id=?", (identity,)).fetchone():
+            raise ValueError("completed fit already admitted")
 
 
 def reopen_group(index, snapshot, payload):

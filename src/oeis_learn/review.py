@@ -75,43 +75,81 @@ def _links(db, first, last, after, previous, through, by_proposal):
         ORDER BY {left}.rowid,{right}.rowid LIMIT ?""", (first, last, first, after, maximum, ENROLL_PAGE))
 
 
+# Rank the immutable historical input once at activation. Qualification
+# omits reusable rows before ranking so they never consume an entry's turn.
+_HISTORY_ORDER = """
+    WITH candidates AS (
+        SELECT rowid AS source,id,entry,representative,
+            CASE WHEN reason LIKE '%cap%' AND json_extract(data,'$.coverage.count')>matched THEN 2
+                 WHEN reason LIKE '%cap%' OR reason='extension' THEN 1 ELSE 0 END AS priority
+        FROM historical_audits WHERE rowid>:previous AND rowid<=:through
+        AND (:qualify=0 OR status!='reusable')),
+    ranked AS (
+        SELECT *,row_number() OVER(
+            PARTITION BY entry ORDER BY priority DESC,representative DESC,id) AS ordinal FROM candidates)
+    SELECT :qualify, row_number() OVER(ORDER BY ordinal,priority DESC,entry,id) AS position, source
+    FROM ranked"""
+
+
+def index_history(db, *, temporary=False):
+    through, = db.execute("SELECT coalesce(max(rowid),0) FROM historical_audits").fetchone()
+    mode = "TEMP" if temporary else ""
+    db.execute(f"""CREATE {mode} TABLE audit_order(qualify INTEGER,position INTEGER,source INTEGER,
+                  PRIMARY KEY(qualify,position)) WITHOUT ROWID""")
+    for qualify in (0, 1):
+        db.execute("INSERT INTO audit_order " + _HISTORY_ORDER,
+                   dict(previous=0, through=through, qualify=qualify))
+
+
+def _historical_page(db, operation, previous, through, position):
+    # Read-only previews of older epochs and appended follow inputs can
+    # derive the same order directly over their captured range.
+    indexed = not previous and (exists(db, "audit_order") or db.execute(
+        "SELECT 1 FROM temp.sqlite_schema WHERE name='audit_order'").fetchone()) and db.execute(
+        "SELECT max(position) FROM audit_order WHERE qualify=0").fetchone() == (through,)
+    order = "SELECT * FROM audit_order WHERE qualify=:qualify" if indexed else _HISTORY_ORDER
+    blocked = ""
+    if exists(db, "rewrite_revocations"):
+        blocked = """OR EXISTS(SELECT 1 FROM rewrite_revocations r
+            WHERE r.version=json_extract(original,'$.history.version')
+            AND r.rule IN (SELECT value FROM json_each(original,'$.history.trace')))"""
+    rows = db.execute(f"""WITH page AS MATERIALIZED (
+            SELECT position,source FROM ({order}) WHERE position>:position ORDER BY position LIMIT :size),
+        selected AS (
+            SELECT page.position,a.*,coalesce(h.data,a.data) AS original
+            FROM page JOIN historical_audits a ON a.rowid=page.source
+            LEFT JOIN historical_audits h ON h.id=json_extract(a.data,'$.original_ref'))
+        SELECT id,entry,
+            CASE WHEN reason='revoked_proof' OR json_extract(data,'$.revoked') {blocked}
+                   OR (verdict IS NOT NULL AND NOT EXISTS(
+                        SELECT 1 FROM current_support c WHERE c.verdict=selected.verdict))
+                   OR (:qualify=0 AND json_extract(original,'$.history.original') IS NULL)
+                 THEN 'unavailable' ELSE status END
+        FROM selected ORDER BY position""",
+        dict(qualify=int(operation == "qualify"), previous=previous, through=through,
+             position=position, size=ENROLL_PAGE + 1)).fetchall()
+    return rows[:ENROLL_PAGE], position + ENROLL_PAGE if len(rows) > ENROLL_PAGE else through
+
+
 def _page(db, operation, previous, through, cursor=None, *, repairs=False):
     """Consume a bounded range per table. Keep the position within a fanout."""
     scanned = list(cursor or previous)
     offset = 0 if cursor is None else scanned.pop()
     page = []
     if operation == "both" and scanned[2] < through[2]:
-        end = min(through[2], scanned[2] + ENROLL_PAGE)
-        page.extend(db.execute("""SELECT 'revoked/'||proposal,json_extract(data,'$.prompt.entry'),'revoked'
-            FROM original_rechecks WHERE rowid>? AND rowid<=? AND NOT completed ORDER BY rowid""",
-            (scanned[2], end)))
-        scanned[2] = end
+        # Completed repairs must not hide the first outstanding obligation
+        # from activation's preview of normal restore.
+        pending = db.execute("""SELECT rowid,'revoked/'||proposal,json_extract(data,'$.prompt.entry'),'revoked'
+            FROM original_rechecks WHERE rowid>? AND rowid<=? AND NOT completed ORDER BY rowid LIMIT ?""",
+            (scanned[2], through[2], ENROLL_PAGE + 1)).fetchall()
+        page.extend(row[1:] for row in pending[:ENROLL_PAGE])
+        scanned[2] = pending[-2][0] if len(pending) > ENROLL_PAGE else through[2]
     else:
         scanned[2] = through[2]
     if not repairs and scanned[0] < through[0]:
-        end = min(through[0], scanned[0] + ENROLL_PAGE)
-        status = "status!='reusable'" if operation == "qualify" else "1"
-        blocked = ""
-        if exists(db, "rewrite_revocations"):
-            blocked = """OR EXISTS(SELECT 1 FROM rewrite_revocations r
-                        WHERE r.version=json_extract(data,'$.history.version')
-                        AND r.rule IN (SELECT value FROM json_each(data,'$.history.trace')))"""
-        page.extend(db.execute(f"""WITH eligible AS (
-            SELECT id,entry,
-                CASE WHEN reason='revoked_proof' OR json_extract(data,'$.revoked') {blocked}
-                       OR (verdict IS NOT NULL AND NOT EXISTS(
-                         SELECT 1 FROM current_support c WHERE c.verdict=historical_audits.verdict))
-                       OR (?!='qualify' AND json_extract(data,'$.history.original') IS NULL)
-                     THEN 'unavailable' ELSE status END AS state,representative,
-                CASE WHEN reason LIKE '%cap%' AND json_extract(data,'$.coverage.count')>matched THEN 2
-                     WHEN reason LIKE '%cap%' OR reason='extension' THEN 1 ELSE 0 END AS priority
-            FROM historical_audits WHERE rowid>? AND rowid<=? AND {status}),
-            inputs AS (
-            SELECT *,row_number() OVER(
-                PARTITION BY entry ORDER BY priority DESC,representative DESC,id) AS ordinal FROM eligible)
-            SELECT id,entry,state FROM inputs ORDER BY ordinal,priority DESC,entry,id""",
-            (operation, scanned[0], end)))
-        scanned[0] = end
+        history, scanned[0] = _historical_page(db, operation, previous[0], through[0],
+                                               scanned[0] if cursor else 0)
+        page.extend(history)
     else:
         scanned[0] = through[0]
     if operation == "qualify" or repairs:
@@ -175,6 +213,8 @@ def preview(state, catalog, operation):
         identity = review_identity(saved["inputs"]["configuration"], epoch, operation)
         history = exists(db, "review_history")
         through = watermark(db)
+        if through[0] and not exists(db, "audit_order"):
+            index_history(db, temporary=True)
         for source, _, status in sources(db, operation, through=through):
             if history and db.execute("SELECT 1 FROM review_history WHERE receipt=?",
                                       (address(encode([identity, source])),)).fetchone():
@@ -200,6 +240,38 @@ def request(db, identity, root, snapshot, operation, scope, workers, budget, *, 
         if inputs is not None:
             db.execute("INSERT INTO request_scope VALUES(?,?,?,?)",
                        (identity, inputs["generation"], inputs["digest"], json.dumps(inputs["through"])))
+
+
+def _scope_available(session, identity, generation, digest, through):
+    """Authenticate the pinned image and its place on the restored branch."""
+    if generation > session.generation:
+        return False
+    points = session.points
+    try:
+        pin, _ = points.record(generation, require_learner=False)
+        if digest != address(encode([pin["work"], generation, identity, through])):
+            return False
+        # Recovery can skip a damaged generation, then reuse its rowids
+        # under a higher generation. Follow content-addressed parents only.
+        current, work = points.head["generation"], points.head["work"]
+        for marker in points._records():
+            if current == generation:
+                return work == pin["work"]
+            if int(marker.name[:16]) != current:
+                continue
+            raw = marker.read_bytes()
+            if marker.is_symlink() or address(raw) != marker.stem[17:]:
+                return False
+            row = json.loads(raw)
+            if row["generation"] != current or row["work"] != work:
+                return False
+            parent, work = row["parent"]
+            if not generation <= parent < current:
+                return False
+            current = parent
+    except (ValueError, KeyError, TypeError, OSError):
+        return False
+    return False
 
 
 def status(row):
@@ -284,14 +356,22 @@ def checkpoint(session):
     progress.update(qualification.current_progress(session.db, session.stats()))
     progress.update(session.rewrite_settings(), rewrite_checks=session.rewrite_report())
     progress["current_discovery"] = attribution.CurrentDiscovery(session.db).report()
+    progress["first_verified_entry"] = session.entry_ids[0] if session.entry_ids else None
+    progress = state.timed_summary(progress, progress.get("elapsed_seconds", 0))
     if hasattr(session, "service"):
         progress["reviews"] = [session.service.report(job) for job, in session.db.execute(
             "SELECT id FROM review_jobs WHERE state!='complete'")]
     bundle = saved["bundle"]
+    # Review changes the work image and summary. Keep the restored learner
+    # segment unless withdrawal also changed pending draw sizes.
+    unchanged = True
     if search := bundle.get("pending_search"):
-        search["pending_training_examples"] = state.reconcile_draws(
-            search.get("pending_training_examples", []), len(session.entry_ids))
-    session.publish(bundle, progress, lambda: progress.get("elapsed_seconds", 0))
+        draws = search.get("pending_training_examples", [])
+        sizes = state.reconcile_draws(draws, len(session.entry_ids))
+        unchanged = sizes == (draws if isinstance(draws, list) else [draws] if draws else [])
+        if not unchanged:
+            search["pending_training_examples"] = sizes
+    session.publish(bundle, progress, lambda: progress.get("elapsed_seconds", 0), reuse_learner=unchanged)
 
 
 def committed_status(root, row):
@@ -345,6 +425,11 @@ def summary(db, row):
                 JOIN work_items w ON w.id=i.work JOIN work_load l ON l.id=w.id JOIN json_each(l.gaps) g
                 WHERE i.id=? AND i.state='sent' AND w.state='parked' GROUP BY g.key""", (job,)):
                 gaps[reason] = gaps.get(reason, 0) + n
+        if exists(db, "work_gaps"):
+            for reason, n in db.execute("""SELECT g.reason,count(*) FROM review_items i
+                JOIN work_items w ON w.id=i.work JOIN work_gaps g ON g.work=w.id
+                WHERE i.id=? AND i.state='sent' AND w.state='parked' GROUP BY g.reason""", (job,)):
+                gaps[reason] = gaps.get(reason, 0) + n
         report["failures"] = gaps
     if exists(db, "review_scans"):
         scan = db.execute("""SELECT generation,digest,through,cursor,waiting FROM review_scans
@@ -365,6 +450,7 @@ class Service:
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS review_jobs(id TEXT PRIMARY KEY, input TEXT, state TEXT);
             CREATE TABLE IF NOT EXISTS review_runnable(id TEXT,work TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS review_turn(id TEXT PRIMARY KEY,entry TEXT,due INTEGER);
             CREATE TABLE IF NOT EXISTS review_totals(
                 id TEXT,key TEXT,n INTEGER NOT NULL,PRIMARY KEY(id,key));
             CREATE TABLE IF NOT EXISTS review_usage(
@@ -373,6 +459,7 @@ class Service:
                 id TEXT, number INTEGER, source TEXT, entry TEXT, receipt TEXT, state TEXT, work TEXT UNIQUE,
                 reserved INTEGER DEFAULT 0, PRIMARY KEY(id,number));
             CREATE INDEX IF NOT EXISTS review_ready ON review_items(id,state,number);
+            CREATE INDEX IF NOT EXISTS review_by_entry ON review_items(id,entry,number) WHERE state='queued';
             CREATE INDEX IF NOT EXISTS review_sent ON review_items(id) WHERE state='sent';
             CREATE TRIGGER IF NOT EXISTS enroll_review AFTER INSERT ON review_items BEGIN
                 INSERT INTO review_totals VALUES(NEW.id,NEW.state,1)
@@ -403,6 +490,7 @@ class Service:
         session.service = self
         self.scanning = set()
         self.drained = set()
+        self.bound = set()
 
     def enroll(self, row, draining=False):
         job = row["id"]
@@ -418,6 +506,21 @@ class Service:
             return
         scan = self.db.execute("""SELECT generation,digest,through,cursor,previous,next_number
                                 FROM review_scans WHERE id=?""", (job,)).fetchone()
+        pin = None
+        if not scan or job not in self.bound:
+            pin = self.inbox.execute("SELECT generation,digest,through FROM request_scope WHERE id=?",
+                                     (job,)).fetchone()
+            if pin and (not scan or row["scope"] == "once"):
+                generation, digest, through = pin
+                if ((scan and scan[:3] != tuple(pin)) or not _scope_available(
+                        self.session, identity, generation, digest, json.loads(through))):
+                    self.db.execute("UPDATE review_jobs SET state='unavailable' WHERE id=?", (job,))
+                    self.db.execute("""INSERT INTO review_scans(id,generation,digest,through,waiting)
+                        VALUES(?,?,?,?,'generation') ON CONFLICT(id) DO UPDATE SET waiting='generation'""",
+                        (job, generation, digest, through))
+                    self.db.execute("DELETE FROM review_runnable WHERE id=?", (job,))
+                    return
+            self.bound.add(job)
         if scan:
             generation, digest, through, cursor, previous, number = scan
             through, previous = tuple(json.loads(through)), tuple(json.loads(previous))
@@ -433,20 +536,20 @@ class Service:
             previous, cursor = EMPTY, None
             number = self.db.execute("SELECT coalesce(max(number)+1,0) FROM review_items WHERE id=?",
                                      (job,)).fetchone()[0]
-            pin = self.inbox.execute("SELECT generation,digest,through FROM request_scope WHERE id=?", (job,)).fetchone()
             if pin:
                 generation, digest, through = pin
                 through = tuple(json.loads(through))
-                if generation > self.session.generation:
-                    # The saved generation selected at start may have been
-                    # rejected during recovery. Never substitute a new scope.
-                    self.db.execute("UPDATE review_jobs SET state='unavailable' WHERE id=?", (job,))
-                    self.db.execute("""INSERT INTO review_scans(id,generation,digest,through,waiting)
-                                       VALUES(?,?,?,?,'generation')""", (job, generation, digest, json.dumps(through)))
-                    return
             else:
                 generation, through = self.session.generation, watermark(self.db)
                 digest = address(encode([generation, identity, through]))
+        if job != REPAIRS and through[0] and not exists(self.db, "audit_order"):
+            # A pre-index scan saved a rowid, not a ranked position.
+            # Revisit its historical range, skipping already durable receipts.
+            index_history(self.db)
+            self.db.execute("""UPDATE review_scans SET cursor=json_set(cursor,'$[0]',0)
+                WHERE cursor IS NOT NULL AND json_extract(cursor,'$[0]')<json_extract(through,'$[0]')""")
+            if cursor and cursor[0] < through[0]:
+                cursor[0] = 0
         page, cursor = _page(self.db, row["operation"], previous, through, cursor, repairs=job == REPAIRS)
         for source, entry, state in page:
             receipt = address(encode([identity, source]))
@@ -522,7 +625,9 @@ class Service:
                                    WHERE id=?""", (source,)).fetchone()
         if not saved or saved[2] == "revoked_proof":
             return None
-        data = json.loads(saved[0])
+        from .migration import audit_data
+
+        data = audit_data(self.db, saved[0])
         if data.get("revoked") or rewrite_failures.blocked(self.db, data.get("history")):
             return None
         if saved[1]:
@@ -549,11 +654,11 @@ class Service:
         original = selected if op == "qualify" else history["original"]
         batch = matching.FittedBatch(self.session.index, self.session.snapshot,
                     policy=self.session.configuration["policy"], rules=() if revoked or op == "qualify" else self.session.rules)
-        origin, version = provenance(data)
+        origin, version, attempted = provenance(data, self.session.index, entry)
         # A canceled comparison remains replayable. Only its surviving
         # subscribers may continue this exact proposal and its proof.
         dependency = address(encode(data))
-        proposal = batch.register(run=f"review/{row['id']}/{receipt}/{dependency}", cursor=number, entry=entry,
+        proposal = batch.register(run=f"review/{row['id']}/{receipt}/{dependency}", cursor=number, entry=attempted,
                       origin=origin, model_version=version, solver="review", policy=op, rng_ref=receipt,
                       structure=original["structure"], assignment=original["assignment"], executable=original["executable"])
         group, = batch.start(prepare=False)
@@ -595,6 +700,8 @@ class Service:
 
     def progress(self, target, receipts, *, status):
         job, number, work, receipt, _ = self._owner(target["job"], target["number"])
+        self.db.execute("""INSERT OR REPLACE INTO review_turn
+            SELECT id,entry,? FROM review_items WHERE id=? AND number=?""", (status == "ready", job, number))
         self.db.executemany("INSERT OR IGNORE INTO review_settled VALUES(?,?,?)",
                             ((receipt, e, verdict) for e, verdict in receipts.items()))
         if status == "finished":
@@ -604,7 +711,8 @@ class Service:
             # The unsettled remainder, including a parked job, retains its
             # ownership until repair or explicit cancellation.
             lease = self.session.ledger.get(work)
-            self.replace_work(work, work, sum(map(len, lease.results)))
+            extra, = self.db.execute("SELECT extra FROM work_load WHERE id=?", (work,)).fetchone()
+            self.replace_work(work, work, sum(map(len, lease.results)) + extra)
 
     def finish(self, job, number, evidence, status):
         job, number, work, receipt, source = self._owner(job, number)
@@ -664,7 +772,7 @@ class Service:
         if row["requested"] == "running":
             rows = self.db.execute("""SELECT i.work,i.reserved,w.state FROM review_items i
                 JOIN work_items w ON w.id=i.work WHERE i.id=? AND i.state='sent' AND w.state!='leased'
-                ORDER BY i.number""", (job,))
+                ORDER BY i.entry=(SELECT entry FROM review_turn WHERE id=i.id),w.waiting,i.number""", (job,))
             for work, cost, state in rows:
                 if state == "parked":
                     waiting = waiting or "blocked"
@@ -682,10 +790,19 @@ class Service:
     def before_claim(self, only=None):
         """Re-price against in-flight work and live operator limits before every lease."""
         jobs = [job for job, in self.db.execute(
-            "SELECT DISTINCT id FROM review_items WHERE state='sent'") if not only or only == job]
+            """SELECT DISTINCT i.id FROM review_items i JOIN review_jobs j ON i.id=j.id
+               WHERE i.state='sent' AND j.state='running'""") if not only or only == job]
         for job in jobs:
             row = self.inbox.execute("SELECT * FROM requests WHERE id=?", (job,)).fetchone()
             with publication_transaction(self.db):
+                if row["requested"] == "running" and job not in self.bound:
+                    self.enroll(row)
+                    if job not in self.bound:
+                        continue
+                if row["requested"] == "running" and self.db.execute(
+                        "SELECT 1 FROM review_turn WHERE id=? AND due", (job,)).fetchone():
+                    self._schedule(row)
+                    continue
                 _, _, waiting = self._price(row)
                 if waiting:
                     self.db.execute("UPDATE review_scans SET waiting=? WHERE id=?", (waiting, job))
@@ -714,17 +831,41 @@ class Service:
 
     def _schedule(self, row):
         job = row["id"]
-        slots, space, waiting = self._price(row)
+        # A yielded cursor occupies storage, not a worker. Fill unstarted
+        # seats within the remaining budget before pricing the next slice.
+        # WorkLedger.waiting persists the age of each alternative.
+        self.db.execute("UPDATE review_turn SET due=0 WHERE id=?", (job,))
+        busy, admitted, used = self.db.execute("""SELECT count(*) FILTER(WHERE w.state='leased' OR w.attempt=0),
+                count(*),coalesce(sum(i.reserved),0)
+            FROM review_items i JOIN work_items w ON w.id=i.work
+            WHERE i.id=? AND i.state='sent' AND w.state!='parked'
+            AND (w.state='leased' OR i.reserved<=?)""", (job, row["budget"])).fetchone()
+        # At most one competing cursor per worker. Keep the rest as
+        # compact queued identities, reserving ledger headroom for training.
+        slots = min(row["workers"] - busy, 2 * row["workers"] - admitted)
+        space = row["budget"] - used
+        waiting = "space" if space < 0 else None
         start, = self.db.execute("SELECT rotate FROM review_scans WHERE id=?", (job,)).fetchone()
         started = 0
         # Rotate past oversized requests. Bound preparation work independently
         # of how many rows are completed without using a worker.
-        if slots > 0:
+        if slots > 0 and space > 0:
             queue = """SELECT number,source,entry,receipt FROM review_items
                        WHERE id=? AND state='queued' AND number>? ORDER BY number LIMIT ?"""
             items = self.db.execute(queue, (job, start, ENROLL_PAGE)).fetchall()
             if not items and start >= 0:
                 items = self.db.execute(queue, (job, -1, ENROLL_PAGE)).fetchall()
+            last = self.db.execute("SELECT entry FROM review_turn WHERE id=?", (job,)).fetchone()
+            if last and items and items[0][2] == last[0]:
+                # A current verdict can have an entire page of alternatives.
+                # Seek a different entry without scanning that page's tail.
+                for direction in (">", "<"):
+                    other = self.db.execute(f"""SELECT number,source,entry,receipt FROM review_items
+                        WHERE id=? AND state='queued' AND entry{direction}?
+                        ORDER BY entry,number LIMIT 1""", (job, last[0])).fetchone()
+                    if other:
+                        items = [other, *(i for i in items if i != other)][:ENROLL_PAGE]
+                        break
             for item in items:
                 number, _, _, receipt = item
                 self.db.execute("UPDATE review_scans SET rotate=? WHERE id=?", (number, job))
@@ -751,7 +892,8 @@ class Service:
             if (len(items) == ENROLL_PAGE and not started and waiting != "queue"
                     and self.db.execute(queue, (job, items[-1][0], 1)).fetchone()):
                 self.scanning.add(job)
-        self.db.execute("UPDATE review_scans SET waiting=? WHERE id=?", (waiting, job))
+        _, _, dispatch = self._price(row)
+        self.db.execute("UPDATE review_scans SET waiting=? WHERE id=?", (waiting or dispatch, job))
         if job not in self.scanning and not self.db.execute("""SELECT 1 FROM review_items
                 WHERE id=? AND state IN ('queued','sent') LIMIT 1""", (job,)).fetchone():
             state = "complete" if row["scope"] == "once" else "following"
@@ -775,6 +917,7 @@ class Service:
                 if self.db.execute("SELECT 1 FROM review_scans WHERE id=? AND waiting='generation'",
                                    (job,)).fetchone():
                     if row["requested"] == "canceled":
+                        self._suspend(row)
                         self.db.execute("UPDATE review_jobs SET state='canceled' WHERE id=?", (job,))
                     continue
                 self.enroll(row, draining)

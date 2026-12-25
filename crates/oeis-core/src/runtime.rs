@@ -7,6 +7,8 @@ use crate::{
 };
 pub(crate) use budget::tiers;
 use dashu_int::{IBig, UBig};
+#[cfg(feature = "pyo3")]
+pub(crate) use pages::{PageStore, PRESSURE};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};

@@ -407,7 +407,8 @@ def admission_events(*, historical, admitted, active, improved):
 
 
 def recipient_route(proposal, entry):
-    return proposal["origin"]["route"] if proposal["prompt"]["entry"] == entry else CROSS
+    attempted = proposal["origin"].get("attempted_entry", proposal["prompt"]["entry"])
+    return proposal["origin"]["route"] if attempted == entry else CROSS
 
 
 def related_origin(row, target, generation, parent, milestones):
@@ -426,7 +427,7 @@ class CurrentDiscovery:
         self.cursor = 0
         self.events = Counter()
         self.membership = Counter()
-        self.breakdown = {k: Counter() for k in ("by_route", "by_strategy", "indirect", "earlier", "by_band")}
+        self.breakdown = {k: Counter() for k in ("by_route", "by_strategy", "indirect", "earlier", "by_band", "full_by_source")}
 
     def report(self):
         from .qualification import current_band
@@ -447,6 +448,11 @@ class CurrentDiscovery:
             if kind != "first_current":
                 continue
             tags = json.loads(encoded)
+            if length >= 100:
+                op = tags["operation"]
+                source = (op if op in ("model", "independent") else "archive_transfer"
+                          if op.startswith("transfer_") else "unattributed" if op == "unknown" else "edit")
+                self.breakdown["full_by_source"][source] += 1
             self.breakdown["by_band"][current_band(length)] += 1
             self.breakdown["by_route"][tags["route"] if origin_entry == entry else CROSS] += 1
             self.breakdown["by_strategy"][tags["operation"]] += 1

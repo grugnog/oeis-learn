@@ -489,7 +489,16 @@ Startup validates the checkpoint and archive membership. It verifies an ordered
 training snapshot against SQLite or reconstructs the pool from the underlying
 evidence. Check `archive_recovery_path` for the path taken. A damaged latest
 checkpoint can fall back to the complete predecessor. Keep the entire state
-directory and its matching catalog for recovery.
+directory and its matching catalog for recovery. The current format keeps
+the latest two usable training checkpoints. Older generations can share
+compressed database ranges and compact scoring weights. Offline maintenance
+can save new evidence without rewriting unchanged model and optimizer state.
+
+A suspended drain saves completed fits that could not enter the queue.
+Check the reported pending reasons, restore any missing inputs and run
+`--drain --retry-verification` to continue. The counts for active qualified
+entries include retained proofs. The rate of new full solves counts fresh
+discoveries in the current epoch, excluding migration and review catch-up.
 
 ### Workstation state layout
 

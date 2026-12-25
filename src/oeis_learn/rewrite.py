@@ -304,8 +304,11 @@ class FullComparison:
             raise ValueError("incompatible comparison lineage")
         policy = encode([FULL_COMPARISON, group.snapshot, group.policy,
                          history["version"], history["rules"]]).decode()
+        prompt = group.index.prompt(entry)
+        if not prompt:
+            raise ValueError("unavailable comparison prompt")
         self._window = reader.comparison_window(
-            entry, proposal["prompt"]["revision"], group.index.prompt(entry),
+            entry, proposal["prompt"]["revision"], prompt,
             json.dumps(history["original"]), json.dumps(history["proposed"]),
             policy, list(supplemental), checkpoint)
 
@@ -337,24 +340,30 @@ def _receipt(group, proposal, entry, status, result, scope):
                 key=hashlib.sha256(encode(key)).hexdigest())
 
 
-def visible_probes(group, delta, answers, full):
-    """Visible demands outside the recipient and origin comparison windows."""
-    remaining = {a["index"] for a in answers if a["outcome"] != "worker_failure"}
+def visible_probes(group, delta, answers, full, *, gate=True):
+    """Gate feedback immediately, counting only additional probes as supplemental."""
+    demanded = {a["index"] for a in answers if a["outcome"] != "worker_failure"}
+    extra = demanded.copy()
     if full:
-        origins = {p["prompt"]["entry"] for p in group.proposals if changed(p)}
-        # An origin window belongs only to its own proposal. The survivors
-        # are common to the group. Never assume another proposal covers it.
-        entries = list(origins) if len(origins) == 1 else []
-        for entry in (*entries, *delta["survivors"]):
-            remaining.difference_update(i for i, _ in group.index.prompt(entry))
-            if not remaining:
+        origins = {p["origin"].get("attempted_entry", p["prompt"]["entry"])
+                   for p in group.proposals if changed(p)}
+        common = origins if len(origins) == 1 else ()
+        for entry in (*common, *delta["survivors"]):
+            extra.difference_update(i for i, _ in group.index.prompt(entry) or ())
+            if not extra:
                 break
-    if remaining:
-        # Compare magnitudes in reverse order below zero, including equal widths.
-        negatives = sorted((i for i in remaining if i.startswith("-")),
+
+    def ordered(values):
+        negatives = sorted((i for i in values if i.startswith("-")),
                            key=lambda i: (len(i), i), reverse=True)
-        positives = sorted((i for i in remaining if not i.startswith("-")), key=qualification.integer_key)
-        return dict(indices=negatives + positives, offset=0, effects={}, full=full)
+        positives = sorted((i for i in values if not i.startswith("-")), key=qualification.integer_key)
+        return negatives + positives
+
+    # Maintenance has no feedback path. For training a later full window
+    # cannot guard a mutation which might already be scheduled.
+    indices = ordered(extra) + (ordered(demanded - extra) if gate else [])
+    if indices:
+        return dict(indices=indices, offset=0, supplemental=len(extra), effects={}, early={}, full=full)
 
 
 DUAL_LIMITS = {"dual_fuel", "dual_memory", "mixed_limits"}
@@ -375,6 +384,7 @@ def advance_probes(group, pending, limit):
             history = proposal["rewrite"]
             originals.setdefault(history["preconditions"]["original"], []).append(proposal)
     indices, start = pending["indices"], pending["offset"]
+    split = pending["supplemental"]
     keys = tuple(originals)
     stop = min(start + limit, len(keys) * len(indices))
     offset = start
@@ -382,10 +392,12 @@ def advance_probes(group, pending, limit):
         number, first = divmod(offset, len(indices))
         key = keys[number]
         original = originals[key][0]["rewrite"]["original"]
-        chunk = indices[first:first + stop - offset]
-        result = json.loads(group.work.visible_effects(json.dumps(original), chunk, first))
+        early = first >= split
+        end = min(first + stop - offset, len(indices) if early else split)
+        chunk = indices[first:end]
+        result = json.loads(group.work.visible_effects(json.dumps(original), chunk, first - split if early else first))
         if result:
-            totals = pending["effects"].setdefault(key, {})
+            totals = pending["early" if early else "effects"].setdefault(key, {})
             for kind, effect in result.items():
                 if kind in totals:
                     totals[kind]["count"] += effect["count"]
@@ -395,37 +407,51 @@ def advance_probes(group, pending, limit):
     pending["offset"] = stop
     if stop < len(originals) * len(indices):
         return None, stop - start
+    pending["witnesses"] = _probe_rows(originals, pending["early"], indices[split:], group, early=True)
+    return _probe_rows(originals, pending["effects"], indices[:split], group), stop - start
+
+
+def _probe_rows(originals, observations, indices, group, *, early=False):
     rows = []
+    if not indices:
+        return rows
     for key in originals:
-        effects = pending["effects"].get(key, {})
+        effects = observations.get(key, {})
+        if early and not effects:
+            continue
         first = {}
         for kind, item in effects.items():
             mode = effect_disposition(kind)
             if mode not in first or first[mode]["ordinal"] > item["first"]["ordinal"]:
                 first[mode] = item["first"]
         result = dict(complete=True, effects=effects, published=0, supplemental=len(indices),
+                      identity=hashlib.sha256(json.dumps(indices).encode()).hexdigest(),
                       first_difference=first.get("rejected"), first_inconclusive=first.get("inconclusive"),
                       first_recovery=first.get("improvement"),
                       disposition=next((k for k in ("rejected", "inconclusive", "improvement") if k in first),
                                        "agreement"))
         for proposal in originals[key]:
             rows.append(_receipt(group, proposal, proposal["prompt"]["entry"], "fresh", result, "visible"))
-    return rows, stop - start
+    return rows
 
 
-def _comparison_pairs(group, delta):
-    """A changed binding is responsible for its own prompt and every visible hit.
+def _comparison_pairs(group, delta, cursor):
+    """Seek to the next pair directly. Sorted hits need no per-yield union."""
+    from bisect import bisect_left
 
-    Each proposal keeps a link even when two exact bound pairs share execution.
-    Retain a compact ordinal in the lease instead of the cross product.
-    """
-    hits = set(delta["survivors"])
-    for proposal in group.proposals:
-        history = proposal["rewrite"]
-        candidate = history.get("proposed")
-        if candidate and candidate == group.binding and candidate != history["original"]:
-            for entry in sorted(hits | {proposal["prompt"]["entry"]}):
-                yield proposal, entry
+    hits = delta["survivors"]
+    start, offset = cursor
+    for number in range(start, len(group.proposals)):
+        proposal = group.proposals[number]
+        if not changed(proposal):
+            continue
+        origin = proposal["origin"].get("attempted_entry", proposal["prompt"]["entry"])
+        include = not delta.get("origins_compared")
+        pos = bisect_left(hits, origin) if include else 0
+        extra = include and (pos == len(hits) or hits[pos] != origin)
+        for i in range(offset if number == start else 0, len(hits) + extra):
+            entry = origin if extra and i == pos else hits[i - int(extra and i > pos)]
+            yield [number, i], proposal, entry
 
 
 def _comparison_seal(group, delta, state):
@@ -434,8 +460,10 @@ def _comparison_seal(group, delta, state):
     # Proposal IDs bind immutable origins through the parent lease. Include
     # complete pair identities here as a second check on an imported cursor.
     inputs = [FULL_COMPARISON, _native.identity_digest(group.identity),
-              [(p["id"], p["prompt"]["entry"], p["rewrite"]["preconditions"]["original"])
-               for p in group.proposals], delta["survivors"]]
+              [(p["id"], p["origin"].get("attempted_entry", p["prompt"]["entry"]),
+                p["rewrite"]["preconditions"]["original"])
+               for p in group.proposals], delta.get("window", delta["survivors"]),
+              delta.get("origins_compared", False)]
     return hashlib.sha256(encode([inputs, state])).hexdigest()
 
 
@@ -476,11 +504,9 @@ def advance_comparison(reader, group, delta, state, limit, *, cache=None):
     truncate the remaining comparison windows. The caller restores originals
     and restarts universal matching before publishing a failed selection.
     """
-    from itertools import islice
-
     if type(limit) is not int or limit < 1:
         raise ValueError("empty comparison allowance")
-    cursor, accepted, pending = 0, True, None
+    cursor, accepted, pending = [0, 0], True, None
     if state is not None:
         state = dict(state)
         if state.pop("seal", None) != _comparison_seal(group, delta, state):
@@ -488,7 +514,7 @@ def advance_comparison(reader, group, delta, state, limit, *, cache=None):
         cursor, accepted, pending = state["cursor"], state["accepted"], state["pending"]
     rows, positions, reused = [], 0, 0
     checkpoint = None
-    for proposal, entry in islice(_comparison_pairs(group, delta), cursor, None):
+    for cursor, proposal, entry in _comparison_pairs(group, delta, cursor):
         if positions >= limit or len(rows) >= limit:
             checkpoint = dict(cursor=cursor, accepted=accepted, pending=pending)
             break
@@ -512,7 +538,6 @@ def advance_comparison(reader, group, delta, state, limit, *, cache=None):
         accepted &= result["complete"] and result["disposition"] in ("agreement", "improvement")
         reused += status == "reused"
         rows.append(_receipt(group, proposal, entry, status, result, "published"))
-        cursor += 1
         pending = None
     if checkpoint is not None:
         checkpoint["seal"] = _comparison_seal(group, delta, checkpoint)

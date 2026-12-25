@@ -467,7 +467,7 @@ def continued(rows):
                for r in rows)
 
 
-def source_files(state):
+def source_catalog(state):
     if any((state / name).is_symlink() for name in ("writer.lock", "launch.json", "history", "switch.pending")) \
             or (state / "switch.pending").exists():
         raise ValueError("Redirected or incomplete state")
@@ -475,17 +475,26 @@ def source_files(state):
     if config.exists():
         selection = json.loads(config.read_text())
         if (selection["state"] != str(state) or selection["history"] != str(state / "history")
-                or selection.get("history_roots") or not (state / "history/lineage.sqlite").is_file()):
+                or selection.get("history_roots")
+                or (not (state / "recovery").is_dir() and not (state / "history/lineage.sqlite").is_file())):
             raise ValueError("Invalid managed history or state")
         catalog = Path(selection["catalog"])
     elif (state / "records/switch.json").exists():
         raise ValueError("Missing managed launch selection")
     else:
         catalog = Path(os.getenv("OEIS_CATALOG", Path.home() / "oeis-corpus-001"))
+    return catalog
+
+
+def source_files(state, *, current=None):
+    catalog = source_catalog(state)
     if (state / "recovery").is_dir():
         from profile_capture import committed_files
-        _, files = committed_files(state)
-        for name in ("cache.sqlite", "requests.sqlite"):
+        if (state / "archive.sqlite").exists():
+            raise ValueError("Ambiguous legacy and current publications")
+        _, selected = current or committed_files(state)
+        files = list(selected)
+        for name in ("cache.sqlite", "requests.sqlite", "executions.sqlite"):
             for suffix in ("", "-shm", "-wal", "-journal"):
                 path = state / (name + suffix)
                 if path.is_symlink() or path.exists() and not path.is_file():
@@ -639,16 +648,19 @@ def invocation(args, kind, clone, catalog, revision, image, settled=None):
 
 def prepare(state, files, temp):
     start = time.monotonic()
-    with subprocess.Popen(["cp", "--reflink=auto", "--sparse=always", "--parents", "--",
-                           *(p.relative_to(state) for p in files), temp], cwd=state) as copying:
-        while copying.poll() is None:
-            try:
-                copying.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                size = report.footprint(Path(temp))
-                note(f"Copying, elapsed {time.monotonic()-start:.0f}s, free {size['free_bytes']/1024**3:.1f} GiB")
-        if copying.returncode:
-            raise ValueError("Could not copy the stopped state")
+    # A page-compacted save can exceed execve's argument limit.
+    for offset in range(0, len(files), 512):
+        batch = files[offset:offset+512]
+        with subprocess.Popen(["cp", "--reflink=auto", "--sparse=always", "--parents", "--",
+                               *(p.relative_to(state) for p in batch), temp], cwd=state) as copying:
+            while copying.poll() is None:
+                try:
+                    copying.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    size = report.footprint(Path(temp))
+                    note(f"Copying, elapsed {time.monotonic()-start:.0f}s, free {size['free_bytes']/1024**3:.1f} GiB")
+            if copying.returncode:
+                raise ValueError("Could not copy the stopped state")
     return time.monotonic() - start
 
 
@@ -658,24 +670,31 @@ def collect(args):
 
     start = time.monotonic()
     state, out = args.state.expanduser().absolute(), args.output
-    selected, files = source_files(state)
+    selected = source_catalog(state)
     catalog = (args.catalog or selected).expanduser().absolute()
     settings = learner_options(state, catalog, args.device)
     if (state / "launch.json").exists() and selected.resolve() != catalog.resolve():
         raise ValueError("Managed catalog differs from requested catalog")
     with host.locked(state, catalog, out):
         note("Checking stopped source and catalog")
-        identity = host.source_identity(state, catalog, files)
         revision = output("git", "-C", TOOLS.parent, "rev-parse", "HEAD")
         image = image_id(revision) if args.device == "hip" else None
+
+        def inspect_source():
+            current = host.current_inputs(state, image) if (state / "recovery").is_dir() else None
+            active, files = source_files(state, current=current)
+            if selected != active:
+                raise ValueError("Managed selection changed before profile lock")
+            return host.source_identity(state, catalog, files, current=current), files
+
+        identity, files = inspect_source()
         total = sum(f["size"] for f in identity["files"].values())
         reserve = max((f["size"] for k, f in identity["files"].items() if k.endswith(".pt")), default=0)
         if "publication" in identity:
             # A new writer database, plus the next sealed work and learner pair.
             segments = identity["files"]
-            work = "recovery/" + identity["publication"]["checkpoint_digest"]
-            reserve = segments[work]["size"] + sum(
-                row["size"] for key, row in segments.items() if key.startswith("recovery/"))
+            publication = identity["publication"]
+            reserve = 2 * publication["work_bytes"] + segments["recovery/" + publication["learner_digest"]]["size"]
         kinds = host.schedule(args.mode, args.device)
         runtime = dict(kernel=platform.release(), machine=platform.machine(), cpu_count=os.cpu_count(),
                        affinity=sorted(os.sched_getaffinity(0)), python=platform.python_version(),
@@ -744,8 +763,8 @@ def collect(args):
             summary = host.execute(out, profile, tools, run)
         finally:
             try:
-                verified = host.source_identity(state, catalog, source_files(state)[1]) == identity
-            except (ValueError, OSError):
+                verified = inspect_source()[0] == identity
+            except (ValueError, OSError, subprocess.SubprocessError):
                 verified = False
         summary.update(source_verified=verified, revision=revision, image=image, runtime=runtime,
                        input_bytes=total, device=args.device, tool_availability=tools,

@@ -166,6 +166,49 @@ fn ordered_prefix_counts_only_the_recipient_and_releases_drained_work() {
 }
 
 #[test]
+fn interrupted_probe_suspends_only_its_stream_and_retries_after_reopen() {
+    let rows: Vec<_> = (0..40).map(|n| (n, n)).collect();
+    let (root, catalog, mut prompts) = streams("probe-interruption", &[rows.clone(), rows]);
+    let exe = lower(&parse(IDENTITY, false).unwrap()).unwrap();
+    // Missing host exports interrupt the attempt before returning any answer.
+    let guest = wat::parse_str("(module)").unwrap();
+    let owner = Runtime::new(&guest)
+        .unwrap()
+        .owner(IDENTITY, &[], &exe)
+        .unwrap();
+    let mut checks = Checks::new(owner.clone(), &catalog, prompts.clone());
+    checks.probe("A000000", 32).unwrap();
+    checks.probe("A000000", 34).unwrap();
+    let first = json!(checks.advance(1));
+    assert_eq!(first["pending"], json!({"A000001": 0}));
+    assert_eq!(first["checks"]["A000000"]["stop_reason"], "worker_failure");
+    assert_eq!(first["checks"]["A000000"]["first_unresolved"], 0);
+    assert_eq!(first["sparse"], json!({}));
+    assert_eq!(first["speculative_calls"], 1);
+    assert_eq!(first["observations"], json!({}));
+    let saved = first["suspended"]["A000000"].as_str().unwrap();
+    assert!(!saved.contains("worker_failure"));
+    // The second queued probe must follow its own suspended stream.
+    let sibling = checks.checkpoint().unwrap();
+    Checks::restore(owner.clone(), &catalog, prompts.clone(), &sibling).unwrap();
+    prompts.remove("A000001");
+    // Recovered worker has a successful answer for the same exact request.
+    let restored = ["32", "34"].map(|i| oeis_core::runtime::Execution {
+        index: i.into(),
+        value: Some(i.into()),
+        outcome: "value".into(),
+    });
+    owner.restore(owner.identity(), &restored).unwrap();
+    let mut resumed = Checks::restore(owner, &catalog, prompts, saved).unwrap();
+    let retried = json!(resumed.advance(2));
+    assert_eq!(retried["pending"]["A000000"], 0);
+    assert_eq!(retried["sparse"]["A000000"][0]["matched"], true);
+    assert_eq!(retried["sparse"]["A000000"][1]["matched"], true);
+    assert_eq!(retried["observations"], json!({"sparse": 2}));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn speculation_and_tiers_do_not_turn_unknowns_into_failures_or_credit() {
     fn tail(i: i32) -> Vec<(i32, i32)> {
         (0..32).chain([i]).map(|n| (n, n)).collect()

@@ -1,13 +1,13 @@
 //! One native binding owns every visible demand, including missed origins.
 use super::ranges::{self, Demand, Ranges};
 use crate::{
-    binding::with_runtime,
+    binding::{err as error, with_runtime},
     catalog::{Catalog, Terms},
     lowering::Lowered,
-    runtime::{Execution, ExecutionOwner},
+    runtime::{Execution, ExecutionOwner, PageStore},
     score, GUEST,
 };
-use pyo3::{exceptions::PyValueError, prelude::*};
+use pyo3::prelude::*;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -15,8 +15,24 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-fn error(e: impl ToString) -> PyErr {
-    PyValueError::new_err(e.to_string())
+const CACHE_BYTES: i64 = 128 << 20;
+
+#[pyclass(frozen)]
+pub(crate) struct ExecutionPages(Arc<PageStore>);
+
+#[pymethods]
+impl ExecutionPages {
+    #[new]
+    #[pyo3(signature = (path, max_bytes=CACHE_BYTES))]
+    fn new(py: Python<'_>, path: &str, max_bytes: i64) -> PyResult<Self> {
+        py.detach(|| PageStore::open(path, max_bytes))
+            .map(Self)
+            .map_err(error)
+    }
+
+    fn bytes(&self, py: Python<'_>) -> PyResult<i64> {
+        py.detach(|| self.0.bytes()).map_err(error)
+    }
 }
 
 #[pyfunction]
@@ -191,6 +207,16 @@ pub(crate) struct Evaluation {
     allowance: usize,
 }
 
+impl Evaluation {
+    fn page_digest(&self, entries: &[String]) -> Result<String, String> {
+        let members = serde_json::to_vec(entries).map_err(|e| e.to_string())?;
+        crate::identity::digest(
+            &crate::identity::encode("visible-recipients/v1", &[&self.key, &members])?,
+            None,
+        )
+    }
+}
+
 struct Slice<'a> {
     owner: &'a ExecutionOwner,
     answers: &'a mut BTreeMap<String, Execution>,
@@ -220,7 +246,12 @@ impl Evaluation {
 
     /// The publisher protects live execution pages by obligation ID.
     #[pyo3(signature = (path, work, live=None))]
-    fn share(&self, path: &str, work: &str, live: Option<Py<PyAny>>) -> PyResult<()> {
+    fn share(&self, path: &Bound<'_, PyAny>, work: &str, live: Option<Py<PyAny>>) -> PyResult<()> {
+        let store = if let Ok(pages) = path.extract::<PyRef<'_, ExecutionPages>>() {
+            pages.0.clone()
+        } else {
+            ExecutionPages::new(path.py(), &path.extract::<String>()?, CACHE_BYTES)?.0
+        };
         let lookup = live.map(|callback| {
             Arc::new(move |candidates: Vec<String>| {
                 Python::attach(|py| {
@@ -232,7 +263,7 @@ impl Evaluation {
                 })
             }) as Arc<dyn Fn(Vec<String>) -> Result<Vec<String>, String> + Send + Sync>
         });
-        self.owner.share(path, work, lookup).map_err(error)
+        self.owner.share(store, work, lookup).map_err(error)
     }
 
     fn allowance(&mut self, level: usize) -> PyResult<()> {
@@ -263,10 +294,34 @@ impl Evaluation {
         .map_err(error)
     }
 
-    fn snapshot(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyBytes>> {
+    /// Bind each immutable membership page to this evaluation once. Readers
+    /// can reopen a page without decoding every other recipient on each yield.
+    fn membership(&self, entries: Vec<String>) -> PyResult<String> {
+        if entries
+            .iter()
+            .any(|e| self.survivors.binary_search(e).is_err())
+        {
+            return Err(error("recipient is not an exact survivor"));
+        }
+        self.page_digest(&entries).map_err(error)
+    }
+
+    fn open_membership(&mut self, entries: Vec<String>, digest: &str) -> PyResult<()> {
+        if entries.windows(2).any(|p| p[0] >= p[1])
+            || self.page_digest(&entries).map_err(error)? != digest
+        {
+            return Err(error("incompatible membership page"));
+        }
+        self.survivors = entries;
+        Ok(())
+    }
+
+    #[pyo3(signature = (*, paged=false))]
+    fn snapshot(&self, py: Python<'_>, paged: bool) -> PyResult<Py<pyo3::types::PyBytes>> {
         let bytes = py.detach(|| {
             let ledger = self.owner.snapshot().map_err(error)?;
-            let recipients = serde_json::to_vec(&self.survivors).map_err(error)?;
+            let entries = if paged { &[][..] } else { &self.survivors[..] };
+            let recipients = serde_json::to_vec(entries).map_err(error)?;
             crate::identity::encode("evaluation-slice/v1", &[&self.key, &recipients, &ledger])
                 .map_err(error)
         })?;
@@ -507,6 +562,10 @@ pub(crate) struct Verification(score::checks::Checks);
 
 #[pymethods]
 impl Verification {
+    fn suspend_from(&self, saved: &str, entry: &str) -> PyResult<(String, usize)> {
+        self.0.suspend_from(saved, entry).map_err(error)
+    }
+
     fn checkpoint(&self) -> PyResult<String> {
         self.0.checkpoint().map_err(error)
     }

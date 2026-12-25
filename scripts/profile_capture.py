@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import re
-import sqlite3
 from pathlib import Path
 import shutil
 import signal
@@ -205,16 +204,16 @@ def files_digest(state, files):
             for p in files}
 
 
-def source_identity(state, catalog, files):
+def source_identity(state, catalog, files, *, current=None):
     launch = state / "launch.json"
     source = dict(state=str(state), root=str(catalog), catalog=catalog_identity(catalog),
                   launch=file_digest(launch) if launch.exists() else None,
                   files=files_digest(state, files))
     if (state / "recovery").is_dir():
-        record, required = committed_files(state)
+        identity, required = current or current_inputs(state)
         if not set(required).issubset(files):
             raise ValueError("Current generation changed before profile lock")
-        source["publication"] = current_identity(state, record)
+        source["publication"] = identity
     return source
 
 
@@ -507,26 +506,57 @@ class Perf:
             result["limitations"].append("perf unavailable")
 
 
+def current_inputs(state, image=None):
+    """Use the learner's selector. A HIP host need only have the standard library."""
+    if image is None:
+        record, files = committed_files(state)
+        return current_identity(state, record), files
+    tools = Path(__file__).parent.resolve()
+    if any(c in str(path) for path in (state, tools) for c in ",\r\n"):
+        raise ValueError("Unsupported profile mount")
+    # The image already contains torch and the matching recovery implementation.
+    # Check the stopped state read-only without exposing any accelerator.
+    script = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, '/tools')
+from profile_capture import current_inputs
+state = Path('/state')
+identity, files = current_inputs(state)
+print(json.dumps([identity, [str(p.relative_to(state)) for p in files]]))
+"""
+    raw = subprocess.check_output([
+        "podman", "--runtime=crun", "run", "--rm", "--userns=keep-id", "--network=none",
+        "--mount", f"type=bind,src={tools},dst=/tools,readonly",
+        "--mount", f"type=bind,src={state},dst=/state,readonly",
+        "--entrypoint", "python3", image, "-c", script])
+    identity, names = json.loads(raw)
+    files = [state / name for name in names]
+    if any(not p.is_relative_to(state) or p.is_symlink() or p.resolve() != p.absolute() or not p.is_file()
+           for p in files):
+        raise ValueError("Indirect profile input")
+    return identity, files
+
+
 def committed_files(state):
-    """Select the exact current recovery point on a host with only the stdlib."""
+    """Copy just the selected pair, including any shared immutable ranges."""
+    from oeis_learn import checkpoint_pages
+    from oeis_learn.state import RecoveryPoints
+
     directory, prompts = state / "recovery", state / "prompts"
     if directory.is_symlink() or prompts.is_symlink():
         raise ValueError("Redirected recovery or prompt directory")
-    markers = sorted(p for p in directory.glob("*.commit")
-                     if re.fullmatch(r"[0-9]{16}-[0-9a-f]{64}\.commit", p.name))
-    if not markers:
-        raise ValueError("No current publication")
-    latest = markers[-1]
-    if (len(markers) > 1 and latest.name[:16] == markers[-2].name[:16]
-            or latest.is_symlink() or file_digest(latest) != latest.stem[17:]):
-        raise ValueError("Ambiguous or corrupt recovery receipt")
-    record = json.loads(latest.read_bytes())
-    if record["format"] != 1 or record["generation"] != int(latest.name[:16]):
-        raise ValueError("Incompatible current generation")
-    files = [latest]
+    points = RecoveryPoints(state)
+    record, _ = points.record()
+    marker, = (p for p in points._records() if int(p.name[:16]) == record["generation"])
+    files = [marker, directory / record["learner"]]
+    work = directory / record["work"]
+    if work.is_file():
+        files.append(work)
+    else:
+        files.extend(dict.fromkeys(checkpoint_pages.segments(work)))
     configuration = record["inputs"]["configuration"]
-    for folder, key in ((directory, record["work"]), (directory, record["learner"]),
-                        (prompts, configuration["visible"]["projection"]),
+    for folder, key in ((prompts, configuration["visible"]["projection"]),
                         (prompts, configuration["visible"]["digest"])):
         if not re.fullmatch("[0-9a-f]{64}", key):
             raise ValueError("Invalid current segment address")
@@ -550,8 +580,11 @@ def committed_files(state):
 
 def current_identity(state, record):
     """Work and learner digests are both bound by the verified commit marker."""
-    path = state / "recovery" / record["work"]
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+    from oeis_learn import checkpoint_pages, archive_reader
+
+    work = state / "recovery" / record["work"]
+    with checkpoint_pages.readable(work) as path, closing(archive_reader.immutable_image(path)) as db:
+        work_bytes = path.stat().st_size
         snapshot, epoch, generation = db.execute(
             "SELECT snapshot,epoch,generation FROM discovery_epoch").fetchone()
         status = db.execute("SELECT summary FROM training_status").fetchone()
@@ -565,6 +598,6 @@ def current_identity(state, record):
             or summary["membership_generation"] != generation):
         raise ValueError("Current training publication has stale receipts")
     return dict(generation=record["generation"], checkpoint_digest=record["work"],
-                learner_digest=record["learner"], **{k: summary[k] for k in (
+                work_bytes=work_bytes, learner_digest=record["learner"], **{k: summary[k] for k in (
                     "catalog_snapshot", "catalog_revision", "policy_epoch", "qualification_policy",
                     "membership_generation", "run_id", "model_version")})

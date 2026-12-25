@@ -222,6 +222,9 @@ pub struct Delta {
     pub calls: u64,
     pub new_calls: usize,
     pub speculative_calls: usize,
+    /// New probes and escalation attempts in this slice. Receipt histories
+    /// can span many slices and can be shared by several recipients.
+    pub observations: BTreeMap<String, usize>,
     pub receipts: BTreeMap<String, SourceReceipt>,
     pub suspended: BTreeMap<String, String>,
     sparse: BTreeMap<String, Vec<Observation>>,
@@ -373,6 +376,29 @@ impl Checks {
         self.suspended
     }
 
+    /// Keep only the affected recipient from the last acknowledged handoff.
+    /// A late source change must discard this slice, including tentative probes.
+    #[cfg(feature = "pyo3")]
+    pub fn suspend_from(&self, saved: &str, entry: &str) -> Result<(String, usize), String> {
+        let (digest, mut state): (String, Checkpoint) =
+            serde_json::from_str(saved).map_err(|e| e.to_string())?;
+        if state.policy != POLICY || state.digest(self.owner.identity())? != digest {
+            return Err("incompatible verification checkpoint".into());
+        }
+        state.pending.retain(|e, _| e == entry);
+        state.unavailable.retain(|e, _| e == entry);
+        state.ready.retain(|e, _| e == entry);
+        state.probes.retain(|(e, _)| e == entry);
+        state.completed.clear();
+        state.suspended = true;
+        let prefix = state
+            .pending
+            .get(entry)
+            .or_else(|| state.unavailable.get(entry));
+        let matched = prefix.map_or(0, |p| p.matched);
+        Ok((state.seal(self.owner.identity())?, matched))
+    }
+
     pub fn checkpoint(&self) -> Result<String, String> {
         let mut pending = BTreeMap::new();
         for stream in self.requests.values().flatten() {
@@ -424,6 +450,21 @@ impl Checks {
         this.release_completed = state.release_completed;
         this.completed = state.completed;
         state.pending.append(&mut state.unavailable);
+        // Older sealed cursors can describe an interrupted probe. It supplied
+        // no evidence. Retry it only if it is still ahead of ordered coverage.
+        for (entry, progress) in &mut state.pending {
+            progress.sparse.retain(|sample| {
+                if sample.observed.pair.error.as_deref() != Some("worker_failure") {
+                    return true;
+                }
+                if sample.observed.ordinal > progress.matched {
+                    state
+                        .probes
+                        .push_back((entry.clone(), sample.observed.ordinal));
+                }
+                false
+            });
+        }
         for (entry, verdict) in &mut this.ready {
             if let Some(progress) = state.pending.remove(entry) {
                 *verdict = progress.verdict(&verdict.stop_reason);
@@ -468,7 +509,7 @@ impl Checks {
                 {
                     return Err("conflicting sparse observation".into());
                 }
-                if ordinal >= p.matched && answer.outcome != "worker_failure" {
+                if ordinal >= p.matched {
                     restored.push(answer);
                 }
             }
@@ -501,7 +542,9 @@ impl Checks {
             return Err("missing pending recipient".into());
         }
         for (entry, ordinal) in state.probes {
-            if !this.ready.contains_key(&entry) {
+            if this.ready.contains_key(&entry) {
+                this.probes.push_back((entry, ordinal));
+            } else {
                 this.probe(&entry, ordinal)?;
             }
         }
@@ -543,14 +586,15 @@ impl Checks {
 
     fn speculate(&mut self, delta: &mut Delta) -> bool {
         while let Some((entry, ordinal)) = self.probes.pop_front() {
-            let Some(stream) = self
-                .requests
-                .values_mut()
-                .flatten()
-                .find(|s| s.entry() == entry)
+            let Some((key, streams, position)) =
+                self.requests.iter_mut().find_map(|(key, streams)| {
+                    let position = streams.iter().position(|s| s.entry() == entry)?;
+                    Some((key, streams, position))
+                })
             else {
                 continue;
             };
+            let stream = &mut streams[position];
             if stream
                 .progress
                 .sparse
@@ -564,14 +608,29 @@ impl Checks {
                 continue;
             };
             let (answer, executed) = self.owner.demand(&index, true).unwrap();
+            delta.speculative_calls += usize::from(executed);
+            delta.new_calls += usize::from(executed);
+            delta.positions += 1;
+            if answer.outcome == "worker_failure" {
+                // Park just this recipient. Its successor owns the request,
+                // never a speculative failure or a fabricated ordered attempt.
+                let stream = streams.remove(position);
+                if streams.is_empty() {
+                    let key = key.clone();
+                    self.requests.remove(&key);
+                }
+                self.probes.push_front((entry, ordinal));
+                let verdict = stream.progress.verdict("worker_failure");
+                self.finish(stream, verdict, delta);
+                self.probes.pop_front();
+                return true;
+            }
             stream
                 .progress
                 .sparse
                 .push(Observation::new(ordinal, expected, &answer));
             delta.pairs += 1;
-            delta.speculative_calls += usize::from(executed);
-            delta.new_calls += usize::from(executed);
-            delta.positions += 1;
+            *delta.observations.entry("sparse".into()).or_default() += 1;
             return true;
         }
         false
@@ -603,7 +662,12 @@ impl Checks {
                 pending: BTreeMap::from([(entry.clone(), progress.clone())]),
                 ready: BTreeMap::new(),
                 unavailable: BTreeMap::new(),
-                probes: VecDeque::new(),
+                probes: self
+                    .probes
+                    .iter()
+                    .filter(|(e, _)| e == &entry)
+                    .cloned()
+                    .collect(),
                 completed: BTreeSet::new(),
             };
             delta.suspended.insert(
@@ -667,9 +731,17 @@ impl Checks {
                 };
                 let level = tiers(prefix, self.allowance);
                 let (answer, attempts) = answers.entry(level).or_insert_with(|| {
-                    let (answer, calls) =
-                        self.owner
-                            .demand_tiers(&index, level, budget - delta.new_calls);
+                    let (answer, calls) = self.owner.demand_counted(
+                        &index,
+                        level,
+                        budget - delta.new_calls,
+                        |fuel| {
+                            *delta
+                                .observations
+                                .entry(format!("tier_{fuel}"))
+                                .or_default() += 1;
+                        },
+                    );
                     delta.new_calls += calls;
                     let mut attempts = if level > 0 {
                         self.owner.attempts(&index)
@@ -723,6 +795,8 @@ impl Checks {
             }
         }
         self.completed.extend(delta.checks.keys().cloned());
+        self.probes
+            .retain(|(entry, _)| !self.completed.contains(entry));
         delta.calls = self.owner.stats().calls;
         delta
     }

@@ -129,6 +129,10 @@ def test_verification_window_signed_changes_gauges_and_unavailable_counters(prof
                              pending_fuel_exhausted=2, used_entries=1)
     b["verification"].update(extension_calls=4, extension_failures=1, extension_reused=3,
                              pending_fuel_exhausted=0, used_entries=3)
+    for snapshot, pages in [(a, 2), (b, 5)]:
+        snapshot["verification"].update(recipient_pages=pages, recipient_page_bytes=pages * 100,
+                                        recipient_opens=pages * 5, pending_visible=pages, execution_bytes=pages * 60)
+        snapshot["evaluation_profile"]["check.recipient_pages"] = snapshot["evaluation_profile"]["check.worker_ns"]
     b["verification"]["rewrite.training.selection_inconclusive"] = 4
     report = profile_cli.report
     w = report.training([a, b])
@@ -144,6 +148,9 @@ def test_verification_window_signed_changes_gauges_and_unavailable_counters(prof
     assert q["counters"]["tier_64000000"] == 2 and q["counters"]["stop_mismatch"] == 2
     assert q["gauges"]["pending"] == [9, 7] and "pending" not in q["counters"]
     assert q["details"]["check.worker_ns"]["total"] == 16
+    assert q["details"]["check.recipient_pages"]["total"] == 16
+    assert q["counters"]["recipient_page_bytes"] == 300 and q["counters"]["recipient_opens"] == 15
+    assert q["gauges"]["pending_visible"] == [2, 5] and q["gauges"]["execution_bytes"] == [120, 300]
     assert q["details"]["rare.reply_bytes"]["count"] == 2
     assert "private.raw" not in q["details"]
     assert "stop_private" not in q["counters"]
@@ -270,3 +277,47 @@ def test_solver_tracking_retires_failed_worker_after_retry_across_reports(catalo
         assert not profile.pending
         report = profile.report()
         assert report["report"] == 1 and report["rows"] == [[0, 0, {"censored": 1}]]
+
+
+def test_current_checkpoint_timing_and_recursive_storage(profile_cli, catalog, tmp_path):
+    from oeis_learn.evaluation import CurrentArchive
+    from oeis_learn.timing import CoordinatorTiming
+
+    root = catalog({"A000001": [(i, i) for i in range(22)]})
+    path = tmp_path / "state"
+    for enabled in (True, False):
+        timing = CoordinatorTiming(enabled)
+        with CurrentArchive(root, path, timing=timing) as archive:
+            with timing.checkpoint(archive.generation + 1):
+                archive.publish({}, {}, lambda: 1)
+        recovered = CoordinatorTiming(enabled)
+        with CurrentArchive(root, path, timing=recovered) as archive:
+            record = archive.points.record(require_learner=False)[0]
+            size = (archive.points.root / record["learner"]).stat().st_size
+        if enabled:
+            event, = timing.publications
+            assert event["bundle_bytes"] == size
+            for phase in ("serialize_bundle", "bundle_fsync", "bundle_hash"):
+                assert event["phases"][phase][0] > 0
+            assert recovered.counters["recovery_bundle_bytes"] == size
+            assert recovered.counters["calls.deserialize_bundle"] == 1
+            assert recovered.totals["deserialize_bundle"][0] > 0
+        else:
+            assert not timing.publications and not recovered.counters
+    path = tmp_path / "footprint"
+    (path / "recovery").mkdir(parents=True)
+    (path / "recovery/seed").write_bytes(b"1")
+    before = profile_cli.report.footprint(path)
+    pages = path / "recovery/pages"
+    pages.mkdir()
+    (pages / "block").write_bytes(b"123")
+    old = path / "history/epoch-0/history"
+    old.mkdir(parents=True)
+    (old / "lineage.sqlite").write_bytes(b"12345")
+    (old / "loop").symlink_to(path)
+    (pages / "indirect").symlink_to(old / "lineage.sqlite")
+    (path / "executions.sqlite").write_bytes(b"1234567")
+    after = profile_cli.report.footprint(path)
+    assert after["recovery_bytes"] - before["recovery_bytes"] == 3
+    assert after["state_bytes"] - before["state_bytes"] == 15
+    assert after["executions.sqlite_bytes"] == 7

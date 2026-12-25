@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import statistics
 import time
 
@@ -38,19 +39,23 @@ def summarize(samples):
 
 def footprint(state):
     sizes = Counter()
-    for folder in (state, state / "history", state / "recovery", state / "prompts"):
-        if folder.is_dir():
-            for path in folder.iterdir():
-                with suppress(FileNotFoundError):
-                    if path.is_file():
-                        size = path.stat().st_size
-                        sizes["state_bytes"] += size
-                        if folder != state and folder.name in ("recovery", "prompts"):
-                            sizes[folder.name + "_bytes"] += size
-                        if path.name.endswith("-wal"):
-                            sizes["wal_bytes"] += size
-                        elif path.name.endswith(".sqlite"):
-                            sizes[path.name + "_bytes"] += size
+    for base, dirs, files in os.walk(state, followlinks=False):
+        relative = Path(base).relative_to(state)
+        if not relative.parts:
+            dirs[:] = [name for name in dirs if name in ("history", "recovery", "prompts")]
+        for name in files:
+            with suppress(FileNotFoundError):
+                info = (Path(base) / name).lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                size = info.st_size
+                sizes["state_bytes"] += size
+                if relative.parts and relative.parts[0] in ("recovery", "prompts"):
+                    sizes[relative.parts[0] + "_bytes"] += size
+                if name.endswith("-wal"):
+                    sizes["wal_bytes"] += size
+                elif name.endswith(".sqlite"):
+                    sizes[name + "_bytes"] += size
     fs = os.statvfs(state)
     return dict(sizes, free_bytes=fs.f_bavail * fs.f_frsize)
 

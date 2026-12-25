@@ -51,8 +51,8 @@ class Handoffs:
             if stage == "admit" and name == "wait_ns":
                 self.latencies["direct", name].append(ns)
 
-    def deferred(self, pool, stages):
-        for lane in {LANES[s] for s in stages if pool.depth(s)}:
+    def deferred(self, pool, stages, *, waiting=()):
+        for lane in {LANES[s] for s in stages if pool.depth(s) or s in waiting}:
             self.counts[f"{lane}.deferrals"] += 1
 
     def retired(self, slot, cause):

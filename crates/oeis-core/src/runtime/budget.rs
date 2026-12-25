@@ -49,12 +49,27 @@ impl ExecutionOwner {
         tiers: usize,
         limit: usize,
     ) -> (Option<Execution>, usize) {
+        self.demand_counted(index, tiers, limit, |_| {})
+    }
+
+    /// Report actual attempts as they occur, including a slice ending
+    /// between the base exhaustion and the next authorized tier.
+    pub(crate) fn demand_counted(
+        &self,
+        index: &str,
+        tiers: usize,
+        limit: usize,
+        mut charge: impl FnMut(u64),
+    ) -> (Option<Execution>, usize) {
         let Some((mut answer, called)) = self.demand(index, limit != 0) else {
             return (None, 0);
         };
         let mut count = usize::from(called);
         if answer.outcome != "fuel_exhausted" || tiers == 0 {
             return (Some(answer), count);
+        }
+        if called {
+            charge(self.prepared.rules.fuel);
         }
         let mut ledger = self.ledger.lock().unwrap();
         for (tier, factor) in FACTORS.iter().take(tiers).enumerate() {
@@ -79,6 +94,9 @@ impl ExecutionOwner {
             ledger.stats.calls += u64::from(called);
             ledger.stats.retries += u64::from(called);
             count += usize::from(called);
+            if called {
+                charge(fuel);
+            }
             if !reusable(&answer) {
                 ledger.stats.interrupted += 1;
                 *ledger.interruptions.entry(index.into()).or_default() += 1;

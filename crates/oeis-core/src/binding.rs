@@ -23,8 +23,13 @@ type InputTerms = Vec<[String; 2]>;
 fn terms_from(row: InputTerms) -> Terms {
     row.into_iter().map(Into::into).collect()
 }
-fn err(e: impl ToString) -> PyErr {
-    PyValueError::new_err(e.to_string())
+pub(crate) fn err(e: impl ToString) -> PyErr {
+    let message = e.to_string();
+    if message == crate::runtime::PRESSURE {
+        pyo3::exceptions::PyBufferError::new_err(message)
+    } else {
+        PyValueError::new_err(message)
+    }
 }
 fn json<T: Serialize>(x: &T) -> Result<String, String> {
     serde_json::to_string(x).map_err(|e| e.to_string())
@@ -885,6 +890,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(crate::matching::evaluation::build_ranges, module)?)?;
     module.add_function(wrap_pyfunction!(crate::matching::evaluation::seal_ranges, module)?)?;
     module.add_class::<crate::matching::evaluation::CatalogIndex>()?;
+    module.add_class::<crate::matching::evaluation::ExecutionPages>()?;
     module.add_class::<crate::matching::evaluation::Evaluation>()?;
     module.add_class::<crate::matching::evaluation::Verification>()?;
     module.add_class::<crate::shared_execution::PyExecutionOwner>()?;

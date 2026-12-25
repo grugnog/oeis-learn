@@ -63,7 +63,8 @@ RESOURCE = re.compile(
     r"power|temp|freq|fan|wal|state|pss|rss|shared|private|free|minor|major|main|read|write|rchar|"
     r"wchar|missing|unclassified|blocked|running|runnable|cores|MemTotal|MemAvailable|SwapFree|Dirty|"
     r"Writeback|archive.sqlite|visible-index.sqlite|tested-v2.sqlite|lineage.sqlite|"
-    r"current\.sqlite|cache\.sqlite|requests\.sqlite|recovery_bytes|prompts_bytes)[a-z0-9_.]{0,64}")
+    r"executions\.sqlite|current\.sqlite|cache\.sqlite|requests\.sqlite|"
+    r"recovery_bytes|prompts_bytes)[a-z0-9_.]{0,64}")
 ROLES = (*POOLS, "coordinator", "other", "unresolved", "background")
 SITES = ("allocation", "qualification", "simplification", "solving", "fitting", "execution", "data",
          "supervision", "scheduling", "shared_execution", "retained", "sqlite", "z3_integer", "anonymous", "extension",

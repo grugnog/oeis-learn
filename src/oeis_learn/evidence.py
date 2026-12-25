@@ -54,10 +54,12 @@ def _score_model(state, generation, checkpoint):
             raise ValueError("generation has no published learner")
         if status.get("catalog_snapshot") != record["inputs"]["configuration"]["snapshot"]:
             raise ValueError("inconsistent model catalog snapshot")
+        path = points.scoring_path(record)
+        digest = record["learner"] if path.name == record["learner"] else points.digest(path)
         return dict(generation=record["generation"], checkpoint_digest=record["work"],
                     catalog_revision=status["catalog_revision"], run_id=status["run_id"],
                     source_revision=status.get("source_revision"), model_version=learner.writer.version,
-                    compact_weights_sha256=weight_digest, file=record["learner"], sha256=record["learner"],
+                    compact_weights_sha256=weight_digest, file=path.name, sha256=digest,
                     score=_probe(learner, status["catalog_revision"]))
     if checkpoint is None:
         with closing(open_reader(state)) as db:
@@ -177,7 +179,7 @@ def _sparse(result, count):
         integer_key(sample["expected"])
         if error is None:
             integer_key(actual)
-        elif error not in ("invalid_operation", "worker_failure", "fuel_exhausted", "memory_exhausted") or actual is not None:
+        elif error not in ("invalid_operation", "fuel_exhausted", "memory_exhausted") or actual is not None:
             raise ValueError("inconsistent sparse outcome")
         if sample["matched"] is not (actual == sample["expected"]):
             raise ValueError("inconsistent sparse observation")
@@ -189,6 +191,10 @@ def _sparse(result, count):
                 raise ValueError("inconsistent first sparse counterexample")
     if not increasing_indices([seen[i] for i in sorted(seen)]):
         raise ValueError("inconsistent sparse indices")
+
+
+def _prefix_tiers(start):
+    return sum(start >= threshold for threshold in (20, 1000, 10000))
 
 
 def _coverage(result, entry, revision, visible, fuel, *, escalating=True):
@@ -227,7 +233,7 @@ def _coverage(result, entry, revision, visible, fuel, *, escalating=True):
             raise ValueError("inconsistent execution retry range")
         # prefix-fuel/v1. The least prefix in a run determines whether
         # every member can use the reported tier, including after resume.
-        tiers = allowance + (sum(start >= threshold for threshold in (20, 1000, 10000)) if escalating else 0)
+        tiers = allowance + (_prefix_tiers(start) if escalating else 0)
         if not isinstance(attempts, list) or not 2 <= len(attempts) <= 1 + tiers:
             raise ValueError("inconsistent execution retry tier")
         final = "invalid_operation" if end == n and reason == "invalid_operation" else "value"
@@ -347,13 +353,33 @@ def reassess(reader, entry, prompt, binding, previous, *, previous_prompt, previ
     count = coverage["count"]
     if coverage["source_id"] != previous["source_id"]:
         reason = "extension" if prefix == previous["matched"] and count > prefix else "changed_source"
-        return decision(reason, prefix=prefix, coverage=coverage, checkpoint=checkpoint)
-    if "coverage" in previous and previous["coverage"]["pair_digest"] != coverage["pair_digest"]:
+    elif "coverage" in previous and previous["coverage"]["pair_digest"] != coverage["pair_digest"]:
         return decision("changed_pairs", coverage=coverage)
-    if previous["stop_reason"] == "cap":
-        return decision("legacy_cap", prefix=prefix, coverage=coverage, checkpoint=checkpoint)
-    if not previous["source_end"] or prefix != count or previous["matched"] != count:
-        return decision("incomplete_coverage", prefix=prefix, coverage=coverage, checkpoint=checkpoint)
+    elif previous["stop_reason"] == "cap":
+        reason = "legacy_cap"
+    elif not previous["source_end"] or prefix != count or previous["matched"] != count:
+        reason = "incomplete_coverage"
+    else:
+        reason = None
+    if reason:
+        # An operator grant authorizes the old receipt, never new work.
+        # Resume a base lease only through attempts it could authorize
+        # itself. A complete re-attestation keeps all its retry history.
+        if checkpoint and previous.get("allowance"):
+            for retry in previous["retries"]:
+                start = retry["start"]
+                if start >= prefix:
+                    break
+                if len(retry["attempts"]) > 1 + _prefix_tiers(start):
+                    try:
+                        current, prefix, checkpoint = qualification.authenticated_prefix(
+                            reader, entry, prompt, dict(previous, matched=start), key, old_reader)
+                    except (OSError, ValueError):
+                        return decision("source_unavailable", "unavailable")
+                    if current != coverage:
+                        return decision("source_unavailable", "unavailable")
+                    break
+        return decision(reason, prefix=prefix, coverage=coverage, checkpoint=checkpoint)
     h = count - len(prompt)
     if count < 20 or h < 1:
         return decision("below_minimum", "limited", prefix, coverage)

@@ -1,7 +1,8 @@
 """Counter differences for a single uninterrupted settings period (stdlib only)."""
 
 CURRENT_BANDS = ("20-99", "100-999", "1000-9999", "10000-99999", "100000+")
-VERIFICATION_COUNTERS = ("pairs", "positions", "checked", "first_historical", "first_current",
+VERIFICATION_COUNTERS = ("pairs", "positions", "checked", "sparse", "reused", "retries", "guest_calls",
+                         "recipient_pages", "recipient_page_bytes", "recipient_opens", "first_historical", "first_current",
                          "restoration", "withdrawal", "improvement", "alternative", "repeat",
                          "losses", "reclassifications", "extension_calls", "extension_reused",
                          "extension_failures")
@@ -171,7 +172,7 @@ def benchmark(state, start, end):
 
         points = RecoveryPoints(state)
         def summary(generation):
-            row, _ = points.record(generation)
+            row, _ = points.record(generation, require_learner=False)
             from .checkpoint_pages import readable
             with readable(points.root / row["work"]) as path, closing(immutable_image(path)) as db:
                 return points.reconcile_clock(row, json.loads(db.execute("SELECT summary FROM training_status").fetchone()[0]))

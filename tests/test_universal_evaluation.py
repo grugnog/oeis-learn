@@ -336,7 +336,9 @@ def test_rebinding_and_visible_parent_coverage(catalog, tmp_path):
     for n, group in enumerate(groups):
         assert group.proposals[0]["rewrite"]["preconditions"]["assignment"] == [str(n)]
         report = group.advance(50)
-        group.retain(parents, report)
+        from oeis_learn import retained
+        for entry, fit, score, tags, _, encoder in matching.visible_parents(index, group.proposals, report):
+            retained.remember(parents, entry, fit, score, tags, encoder=encoder)
     assert parents["A000002"].perfect
     assert not parents["A000001"].perfect
     positions = position_parents(parents["A000001"])
@@ -425,7 +427,8 @@ def test_unresolved_origin_cannot_block_an_exact_sibling(catalog, tmp_path):
 
 
 def test_retry_failed_batch_write_and_refuse_changed_warm_source(catalog, tmp_path, monkeypatch):
-    root = catalog({entry: [(i, i) for i in range(24)] for entry in ("A000001", "A000002")})
+    root = catalog({"A000001": [(i, i) for i in range(24)],
+                    "A000002": [(i, i if i < 23 else 0) for i in range(24)]})
     index, snapshot = indexed(root, tmp_path / "store")
     group = fitted(index, snapshot, 1)
     assert group.advance(100)["complete"]
@@ -448,9 +451,15 @@ def test_retry_failed_batch_write_and_refuse_changed_warm_source(catalog, tmp_pa
         assert result["calls"] == 24
         assert set(result["checks"]) == {"A000001", "A000002"}
         warm = verifier.start(group)
-        next((root / "git-bfiles").iterdir()).write_bytes(b"0 0\n")
-        with pytest.raises(ValueError, match="source changed"):
-            warm.advance(24)
+        path = next((root / "git-bfiles").iterdir())
+        before = path.read_bytes()
+        path.write_bytes(b"0 0\n")
+        reply = warm.advance(24)
+        blocked, = set(reply["checks"]) - set(reply["stamps"])
+        assert reply["checks"][blocked]["first_unresolved"] == 0
+        assert len(reply["reused"]) == 1 and blocked not in reply["reused"]
+        path.write_bytes(before)
+        assert len(verifier.start(group).advance(24)["stamps"]) == 2
     finally:
         db.close()
 
@@ -674,6 +683,10 @@ def test_evaluator_backpressure_and_staged_arguments(catalog, tmp_path, monkeypa
         replay.complete(job, worker_slice(replay.worker, job), None)
         assert not list(replay.spool.iterdir())
         replay.drain()
+        # Retiring work does not free the delivery slot until consumption.
+        with pytest.raises(WorkPressure):
+            replay.enqueue(more)
+        assert sum(len(rows) for rows, _ in replay.deliveries()) == len(fits)
         assert replay.enqueue(more) == 1
         replay.drain()
         assert not replay.ledger.pending()
@@ -704,6 +717,8 @@ def test_compare_each_recipient_before_publication(catalog, tmp_path, monkeypatc
     with FittedReplay(root, state, restore=True, slice_limit=8, compare_rewrites=True) as replay:
         replay.drain()
         assert replay.db.execute("SELECT count(*) FROM comparison_log").fetchone()[0] == 2
+        assert replay.stats()["visible_comparison_positions"] == len(replay.index.prompt("A000001"))
+        assert replay.rewrite_report()["training"]["visible_events"] == 0
         assert list(replay.publisher.training().examples["A000001"]) == [program if rejected else IDENTITY]
         assert replay.publisher.verify()
 
@@ -865,6 +880,10 @@ def test_prefetched_check_batch_replays_once_across_save(catalog, tmp_path):
         run.accept_results([])
         assert run.workers.depth("evaluation") == 8
         assert run.archive.ledger.stats()["ready"] == 2
+        run.accept_results([])
+        assert run.archive.ledger.stats()["leased"] == 8
+        run.sample_deferral_depths()
+        assert run.deferral_depths["last"]["evaluation"] == 10
         run.save()
     with Run(root, state, "cpu", **opts) as run:
         run.drain()

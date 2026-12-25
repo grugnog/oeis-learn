@@ -221,6 +221,8 @@ def test_deferral_and_queue_age_survive_snapshot(monkeypatch):
         assert report["pools"]["fast"]["deferrals"] == 0
         assert report["pools"]["check"]["pending"] == 1 and before == pool.pending()
         assert report["pools"]["check"]["recoverable_pending"] == len(before)
+        timing.handoffs.deferred(pool, ("fast", "evaluation"), waiting=("evaluation",))
+        assert timing.handoffs.snapshot(pool)["pools"]["check"]["deferrals"] == 2
 
 
 @pytest.mark.parametrize("cause", ["solver_wall_timeout", "worker_loss", "handler_error", "late", "delayed"])

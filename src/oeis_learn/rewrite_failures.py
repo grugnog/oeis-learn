@@ -328,7 +328,8 @@ def restore_revocations(session):
     # Removing the last structural rule can select the v4 inventory.
     # Respect earlier revocations in that inventory before activating it.
     session.rules = tuple(session.configuration["rules"])
-    if db.execute("SELECT 1 FROM rewrite_revocations LIMIT 1").fetchone():
+    session.revoked = set(db.execute("SELECT version,rule FROM rewrite_revocations"))
+    if session.revoked:
         session.compare_rewrites = True
     while session.rules:
         version = rewrite.rule_version(session.rules)
@@ -389,9 +390,11 @@ def affected_selection(db, proposals):
 
 def affected_records(db):
     """Enumerate each original once, preserving every recipient and prior verdict."""
-    query = """SELECT r.proposal,r.data,r.witness, json_group_array(v.id) FILTER(WHERE v.id IS NOT NULL)
+    from .publication import linked_proposal
+
+    query = f"""SELECT r.proposal,r.data,r.witness, json_group_array(v.id) FILTER(WHERE v.id IS NOT NULL)
         FROM original_rechecks r LEFT JOIN fitted_proposals p ON p.id=r.proposal
-        LEFT JOIN recipient_verdicts v ON v.evaluation=p.evaluation
+        LEFT JOIN recipient_verdicts v ON v.evaluation=p.evaluation AND {linked_proposal(db)}
         GROUP BY r.proposal ORDER BY r.proposal"""
     for proposal, data, witness, verdicts in db.execute(query):
         saved = json.loads(data)
@@ -449,10 +452,13 @@ def revoke_on_difference(session, row):
                    (row["key"], version, json.dumps(trace)))
         # Another proposal can support exactly the same selected executable
         # independently. In that case retain its independently verified claim.
-        withdrawn = [verdict for verdict, in db.execute("""
+        from .publication import linked_proposal
+
+        withdrawn = [verdict for verdict, in db.execute(f"""
             SELECT c.verdict FROM current_support c JOIN recipient_verdicts v ON v.id=c.verdict
             WHERE NOT EXISTS(SELECT 1 FROM fitted_proposals p LEFT JOIN revoked_proposals r
-                ON p.id=r.proposal WHERE p.evaluation=v.evaluation AND r.proposal IS NULL)""")]
+                ON p.id=r.proposal WHERE p.evaluation=v.evaluation AND r.proposal IS NULL
+                AND {linked_proposal(db)})""")]
         if withdrawn:
             session.publisher.publish(withdraw=withdrawn)
         restore_revocations(session)

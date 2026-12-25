@@ -81,10 +81,16 @@ from pathlib import Path
 root = Path(sys.argv[1])
 config = json.loads((root / "launch.json").read_bytes())
 catalog = Path(config["catalog"])
+recovery = root / "recovery"
+current = (not recovery.is_symlink() and not (root / "archive.sqlite").exists()
+           and any(re.fullmatch(r"[0-9]{16}-[0-9a-f]{64}\.commit", p.name)
+                   and not p.is_symlink() and p.is_file() for p in recovery.glob("*.commit")))
+legacy = (not recovery.exists() and (root / "archive.sqlite").is_file()
+          and (root / "history/lineage.sqlite").is_file())
 if (config["state"] != str(root) or config["history"] != str(root / "history")
         or config.get("history_roots") or not catalog.is_absolute() or not catalog.is_dir()
         or any(ch in str(catalog) for ch in ",\r\n")
-        or not (root / "archive.sqlite").is_file() or not (root / "history/lineage.sqlite").is_file()):
+        or not (current or legacy)):
     raise SystemExit("Incomplete managed installation or invalid launch paths")
 if not re.fullmatch("sha256:[0-9a-f]{64}", config["image"]) or not re.fullmatch("[0-9a-f]{40}", config["revision"]):
     raise SystemExit("Expected immutable image and revision")

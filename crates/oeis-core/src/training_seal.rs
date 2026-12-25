@@ -107,13 +107,14 @@ const ACTIVE: &str =
 // Read the actual binding and outcome, bypassing the indexed preference fields.
 const REBUILD: &str = "WITH eligible AS (
     SELECT v.entry, json_extract(e.binding,'$.structure') AS structure,
-        json_extract(e.binding,'$.assignment') AS assignment, v.id AS verdict
+        json_extract(e.binding,'$.assignment') AS assignment, v.id AS verdict,
+        e.rules AS rules, json_extract(e.policy,'$[1]') AS policy, e.binding AS binding
     FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id=v.evaluation
     WHERE json_extract(v.result,'$.eligible') AND NOT EXISTS
         (SELECT 1 FROM membership_events m WHERE m.verdict=v.id AND m.kind='withdrawal')
     ), ranked AS (
         SELECT entry,structure,verdict,row_number() OVER (
-            PARTITION BY entry,structure ORDER BY assignment,verdict) AS preference
+            PARTITION BY entry,structure ORDER BY assignment,rules,policy,binding) AS preference
         FROM eligible
     ) SELECT entry,structure,verdict FROM ranked WHERE preference=1 ORDER BY entry,structure";
 

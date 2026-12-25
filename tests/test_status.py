@@ -454,6 +454,13 @@ esac
     (state / "history/lineage.sqlite").unlink()
     assert "Incomplete managed installation" in launch().stderr
     assert "Incomplete managed installation" in launch("--rebuild").stderr
+    (state / "archive.sqlite").unlink()
+    (state / "recovery").mkdir()
+    assert "Incomplete managed installation" in launch("--rebuild").stderr
+    (state / "recovery" / ("0" * 15 + "1-" + "1" * 64 + ".commit")).touch()
+    current = launch("--rebuild")
+    assert current.returncode == 0, current.stderr
+    assert "--archive-transfer" not in current.stdout
 
 
 def test_same_band_reports_completion_and_partial_separately(catalog, tmp_path):

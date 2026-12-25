@@ -205,6 +205,25 @@ def _has(db, name):
     return db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone() is not None
 
 
+# Store the immutable fitted original once, on the proposal's first audit.
+# Verification, qualification and revocation always belong to the recipient.
+_ORIGINAL = ("attempt", "binding", "history", "origin", "model_version", "rule",
+             "guest_sha256", "decision", "comparisons")
+
+
+def audit_data(db, raw):
+    data = json.loads(raw)
+    if owner := data.pop("original_ref", None):
+        row = db.execute("SELECT data FROM historical_audits WHERE id=?", (owner,)).fetchone()
+        if not row:
+            raise ValueError("missing historical original")
+        original = json.loads(row[0])
+        if original.get("comparison_owner") != owner or original.get("original_ref"):
+            raise ValueError("invalid historical original")
+        data.update({key: original[key] for key in _ORIGINAL if key in original})
+    return data
+
+
 def _active_events(source):
     """Retain each predecessor event, including all origins of the same proof."""
     db = source.db
@@ -222,13 +241,19 @@ def _active_events(source):
 
     previous = _has(db, "historical_audits")
     if previous:
+        last = None
         for row in db.execute("""SELECT id,generation,entry,representative,data,verdict
                               FROM historical_audits ORDER BY rowid"""):
-            data, prior = json.loads(row[4]), row[5]
+            data, prior = audit_data(db, row[4]), row[5]
             if prior:
-                record = source.publisher.verdict(prior)
-                revoked = not db.execute("SELECT 1 FROM current_support WHERE verdict=?", (prior,)).fetchone()
-                data.update(qualification=historical_check(prior, record), prompt=record["prompt"],
+                if prior != last:
+                    record, _ = source.publisher.verified_receipt(prior)
+                    revoked = not db.execute("SELECT 1 FROM current_support WHERE verdict=?", (prior,)).fetchone()
+                    check = historical_check(prior, record)
+                    last = prior
+                if record["entry"] != row[2] or record["binding"] != data["binding"]:
+                    raise ValueError("incompatible historical attestation")
+                data.update(qualification=check, prompt=record["prompt"],
                             revoked=revoked or data.get("revoked", False))
             yield row[:4], data, guest if data["guest_sha256"] == guest_id else b"", data.get("revoked", False)
     dependencies = _has(db, "selection_history")
@@ -237,8 +262,12 @@ def _active_events(source):
             SELECT v.id,coalesce((SELECT min(generation) FROM membership_events WHERE verdict=v.id),0),
                    EXISTS(SELECT 1 FROM current_examples c WHERE c.verdict=v.id),
                    EXISTS(SELECT 1 FROM membership_events m WHERE m.verdict=v.id AND kind='withdrawal')
-            FROM recipient_verdicts v ORDER BY v.rowid"""):
-        record = source.publisher.verdict(identity)
+            FROM recipient_verdicts v WHERE v.evaluation IN (
+                SELECT p.evaluation FROM fitted_proposals p JOIN origin_summary a ON a.proposal=p.id
+                WHERE a.solver!='reattest')
+            ORDER BY v.rowid"""):
+        record, _ = source.publisher.verified_receipt(identity)
+        check = historical_check(identity, record)
         # An evaluation can have many recipients. Preserve full paired
         # decisions once per proposal and link the other recipient audits.
         first, = db.execute("SELECT id FROM recipient_verdicts WHERE evaluation=? ORDER BY rowid LIMIT 1",
@@ -247,13 +276,12 @@ def _active_events(source):
         if identity == first:
             for comparison in source.publisher.comparisons(identity):
                 comparisons.setdefault(comparison["proposal"], []).append(comparison)
-        for proposal in record["proposals"]:
-            # Re-attestation is a link to one of the events emitted above.
-            # Later fits of this same executable are separate origins.
-            if previous and proposal["solver"] == "reattest" and db.execute(
-                    "SELECT 1 FROM historical_audits WHERE id=?",
-                    (proposal["rng_ref"],)).fetchone():
-                continue
+        # Re-attestations already came from their own historical links.
+        # Never form a second product with every recipient of the binding.
+        for raw, in db.execute("""SELECT p.data FROM fitted_proposals p
+                JOIN origin_summary a ON a.proposal=p.id
+                WHERE p.evaluation=? AND a.solver!='reattest' ORDER BY p.rowid""", (record["evaluation"],)):
+            proposal = json.loads(raw)
             key = evidence.receipt_key("audit-proposal/v1", identity.encode(), proposal["id"].encode())
             owner = evidence.receipt_key("audit-proposal/v1", first.encode(), proposal["id"].encode())
             history = proposal["rewrite"]
@@ -264,7 +292,7 @@ def _active_events(source):
                     history = json.loads(saved[0])
             data = dict(binding=record["binding"], prompt=record["prompt"], history=history,
                         origin=proposal["origin"], model_version=proposal["model_version"],
-                        qualification=historical_check(identity, record), rule=record["rules"],
+                        qualification=check, rule=record["rules"],
                         guest_sha256=proposal["rewrite"]["guest_sha256"], attempt=proposal,
                         predecessor=identity, comparison_owner=owner,
                         comparisons=comparisons.get(proposal["id"], []), revoked=bool(revoked))
@@ -276,37 +304,55 @@ def _active_events(source):
             yield (key, gen, record["entry"], representative), data, guest, revoked
 
 
-def provenance(data, fallback=0):
+def provenance(data, index, recipient, fallback=0):
     attempt = data.get("attempt") or {}
     if not isinstance(attempt, dict):
         attempt = {}
     origin = data.get("origin") or attempt.get("origin") or attribution.historical()
     version = data.get("model_version", attempt.get("model_version", fallback))
-    return origin, version
+    # Format 6 recorded the source cursor and entry on a cross-target
+    # admission. Current proposals instead carry the attempted prompt.
+    attempted = (origin.get("attempted_entry") or origin.get("source_entry")
+                 or (attempt.get("prompt") or {}).get("entry") or recipient)
+    if attempted != recipient:
+        try:
+            available = index.prompt(attempted)
+        except (ValueError, KeyError):
+            available = None
+        if not available:
+            # The recipient's projection still permits qualification. Retain
+            # the missing comparison dependency so a rewrite cannot pass.
+            return dict(origin, attempted_entry=attempted), version, recipient
+    return origin, version, attempted
 
 
 def _reattest(target, source, identity, entry, data, check):
     """An attestation is a new receipt for the same executable, never a new fit."""
     batch = matching.FittedBatch(target.index, target.snapshot, rules=[], policy=target.configuration["policy"])
-    origin, version = provenance(data, source.receipt["model_version"])
-    proposal = batch.register(run=f"reattest/{identity}", cursor=0, entry=entry, origin=origin,
+    origin, version, attempted = provenance(data, target.index, entry, source.receipt["model_version"])
+    owner = data.get("comparison_owner", identity)
+    proposal = batch.register(run=f"reattest/{owner}/{attempted}", cursor=0, entry=attempted, origin=origin,
                               model_version=version, solver="reattest",
-                              policy="reattest/v1", rng_ref=identity, **data["binding"])
-    target.db.execute("INSERT INTO selection_history VALUES(?,?)", (proposal, encode(data["history"]).decode()))
-    group, = batch.start()
+                              policy="reattest/v1", rng_ref=owner, **data["binding"])
+    publication._insert(target.db, "selection_history",
+                        dict(proposal=proposal, history=encode(data["history"]).decode()))
+    group, = batch.start(prepare=False)
     if group.binding != data["binding"]:
         raise ValueError("attestation would change the selected executable")
     group.recipients = (entry,)
     qualification.attest(group, entry, check)
     qualification.restore_extension(group, entry, check, data["qualification"].get("possible_extension"))
     prepared = publication.prepare(group, {entry: check}, epoch=target.publisher.epoch)
-    return target.publisher.publish(prepared)[entry]
+    return target.publisher.publish(prepared)[entry], proposal
 
 
 def create_history(db):
     db.execute("""CREATE TABLE historical_audits(
         id TEXT PRIMARY KEY, generation INTEGER, entry TEXT, representative INTEGER,
         status TEXT, reason TEXT, prefix INTEGER, matched INTEGER, data TEXT, verdict TEXT)""")
+    db.execute("""CREATE TABLE attested_links(
+        verdict TEXT REFERENCES recipient_verdicts, proposal TEXT REFERENCES fitted_proposals,
+        audit TEXT UNIQUE REFERENCES historical_audits, PRIMARY KEY(verdict,proposal)) WITHOUT ROWID""")
     db.execute("CREATE INDEX audit_verdict ON historical_audits(verdict)")
     db.execute("CREATE INDEX audit_queue ON historical_audits(status,entry)")
 
@@ -348,13 +394,23 @@ def _rebuild(source, target, reader):
             status = "quarantined"
         verdict = None
         if status == "reusable":
-            verdict = _reattest(target, source, identity, entry, data, result["check"])
+            verdict, proposal = _reattest(target, source, identity, entry, data, result["check"])
         data.update(checkpoint=result.get("checkpoint"), coverage=result["coverage"])
+        owner = data.get("comparison_owner", identity)
+        if owner != identity:
+            data["original_ref"] = owner
+            for field in _ORIGINAL:
+                data.pop(field, None)
         fields = (*key, status, reason, result["prefix"], previous["matched"], encode(data).decode(), verdict)
         db.execute("INSERT INTO historical_audits VALUES(?,?,?,?,?,?,?,?,?,?)", fields)
+        if verdict:
+            db.execute("INSERT INTO attested_links VALUES(?,?,?)", (verdict, proposal, identity))
         decisions.update(encode(fields))
         reasons[reason] += 1
         statuses[status] += 1
+    from .review import index_history
+
+    index_history(db)
     return dict(events=statuses.total(), classification=dict(statuses), reasons=dict(reasons),
                 digest=decisions.hexdigest(), compatible_prefix_pairs=reused_pairs, missing_originals=reasons["missing_history"],
                 changed_splits=reasons["changed_split"], extensions=reasons["extension"] + reasons["legacy_cap"],
@@ -501,6 +557,8 @@ def _reconcile(target, bundle):
                 continuation=_continuation(bundle),
                 jobs=len(search["jobs"]), ready_fits=len(search.get("ready_fits", ())),
                 discarded=not search.get("pending_training_examples"),
+                original_repairs=target.db.execute(
+                    "SELECT count(*) FROM original_rechecks WHERE NOT completed").fetchone()[0],
                 pending=target.ledger.pending(), audits=target.db.execute(
                     "SELECT count(*) FROM historical_audits").fetchone()[0])
 
@@ -523,6 +581,19 @@ def _prepare(source, target, destination, archive_transfer):
         step = summary["training_metrics"].get("optimizer_steps", 0)
         db.execute("UPDATE learning_state SET step=?,version=?", (step, summary["model_version"]))
         pending = _pending(source, target)
+    # Quarantine creates mandatory work even when maintenance is off. Stage
+    # the same first page that a normal restore will see, without executing
+    # it or enrolling any of the optional historical sweep.
+    if db.execute("SELECT 1 FROM original_rechecks WHERE NOT completed LIMIT 1").fetchone():
+        from . import review
+
+        service = review.Service(target)
+        while not target.ledger.pending():
+            started = service.tick(only=review.REPAIRS)
+            if not started and review.REPAIRS not in service.scanning:
+                pending["blockers"]["unavailable_original_repairs"] = db.execute(
+                    "SELECT count(*) FROM original_rechecks WHERE NOT completed").fetchone()[0]
+                break
     target.refresh()
     historical = dict(**history, entries=summary["sequences_solved"], programs=summary["verified_structures"])
     reconciled = _reconcile(target, bundle)
@@ -534,7 +605,8 @@ def _prepare(source, target, destination, archive_transfer):
     summary["historical"] = {key: summary.pop(key) for key in (
         "discovery_events", "qualified_entries_by_band", "qualification_policy", "qualification_stop_reasons",
         "training_seal", "verification", "historical", "rewrite_metrics", "pending_rewrite_metrics",
-        "current_discovery", "rewrite_checks", "rewrite_rules", "rewrite_guard", "comparison_rate")
+        "current_discovery", "rewrite_checks", "rewrite_rules", "rewrite_guard", "comparison_rate",
+        "discovery_clock", "new_full_solves_per_hour", "fresh_full_solves")
         if key in summary}
     summary["historical"].update(historical)
     bundle.pop("training_snapshot", None)
@@ -543,6 +615,8 @@ def _prepare(source, target, destination, archive_transfer):
     summary.update(qualification.current_progress(db, target.stats()))
     summary.update(target.rewrite_settings(), rewrite_checks=target.rewrite_report())
     summary["current_discovery"] = attribution.CurrentDiscovery(db).report()
+    summary["discovery_clock"] = dict(from_generation=1, active_seconds=0., save_stalls=0.,
+                                      scope="dispatch through commit, including saves")
     summary["discovery_events"] = attribution.DiscoveryEvents().summary()
     summary.update(catalog_revision=revision, solved_full=target.full, solved_short=target.short,
                    first_verified_entry=target.entry_ids[0] if target.entry_ids else None,
@@ -578,8 +652,8 @@ def _validate_restore(catalog, root):
             # No proposal, worker, gradient or save belongs to the dry run.
             self.result = _reconcile(self.archive, bundle)
 
-    # A saved follow policy takes effect on the operator's next launch.
-    # Probing a staged publication must never enroll maintenance.
+    # Keep optional follow disabled. Mandatory repairs still run through
+    # normal restore, including the work staged during preview.
     run = Restore(catalog, root, "cpu", current=True, maintenance="off")
     try:
         return run.result

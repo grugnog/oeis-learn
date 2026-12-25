@@ -183,7 +183,8 @@ def test_limits_apply_at_dispatch_even_between_ticks(catalog, tmp_path):
         assert session.claim() is None
         session.receive(first, session.execute(first))
         used, = session.db.execute("SELECT reserved FROM review_items WHERE work=?", (first.work_id,)).fetchone()
-        assert used == sum(map(len, session.ledger.get(first.work_id).results))
+        extra, = session.db.execute("SELECT extra FROM work_load WHERE id=?", (first.work_id,)).fetchone()
+        assert used == sum(map(len, session.ledger.get(first.work_id).results)) + extra
         review.command("resume", state, identity="test", budget=1)
         assert session.claim() is None
         assert service.report("test")["waiting"] == "space"
@@ -539,3 +540,390 @@ def test_rejected_generation_cannot_change_a_finite_scope(catalog, tmp_path):
         service = review.Service(restored)
         assert not service.tick() and not restored.ledger.pending()
         assert service.report(request["id"])["state"] == "unavailable"
+
+
+@pytest.mark.parametrize("operation", ["both", "simplify"])
+@pytest.mark.parametrize("historical,missing", [(False, False), (True, False), (True, True)])
+def test_cross_target_review_compares_attempted_entry_and_recipient(
+        catalog, tmp_path, monkeypatch, operation, historical, missing):
+    from fixtures.catalog import CatalogEntry
+
+    first = [(i, i + 1) for i in range(42)]
+    root = catalog({FIRST: CatalogEntry(first, source="missing" if missing else "bfile"),
+                    SECOND: [(i, i) for i in range(41)]})
+    with CurrentArchive(root, tmp_path / "old") as old, CurrentArchive(root, tmp_path / "new", epoch=2) as new:
+        fill(old, [(8, ADD)], entries=(SECOND,))
+        session = old
+        if historical:
+            source = SimpleNamespace(db=old.db, publisher=old.publisher, receipt={"model_version": 22})
+            migration._rebuild(source, new, new.worker.verifier.reader)
+            session = new
+            verdict, = session.publisher.training().support.values()
+            support = session.publisher.verdict(verdict)["supporting_proposal"]
+            assert support["prompt"]["entry"] == FIRST
+            assert support["origin"]["route"] == attribution.CROSS
+
+        # Only the last position in the attempted entry sees the faulty rule.
+        normalize = _native.normalize
+
+        def faulty(structure, rules, assignment):
+            result = json.loads(normalize(structure, rules, assignment))
+            if structure == ADD and "add-zero" in rules:
+                result["structure"] = "(program (return (select (eq $index (param.get p0)) (int 0) $index)))"
+                result["assignment"] = ["41"]
+            return json.dumps(result)
+
+        monkeypatch.setattr(_native, "normalize", faulty)
+        service = review.Service(session)
+        review_request(service, operation=operation)
+        assert service.tick() == 1
+        lease = session.claim()
+        payload = unpack(lease.results[0])
+        assert payload["review"]["entry"] == SECOND
+        assert payload["proposals"][0]["prompt"]["entry"] == FIRST
+        session.receive(lease, session.execute(lease))
+        session.drain()
+        rows = {r["entry"]: r for data, in session.db.execute("SELECT data FROM comparison_log")
+                if (r := unpack(data))["scope"] == "published"}
+        assert rows[SECOND]["evidence"]["published"] == 41
+        rejected = rows[FIRST]
+        if missing:
+            assert rejected["status"] == "unavailable"
+            assert rejected["evidence"]["disposition"] == "inconclusive"
+            assert rejected["evidence"]["detail"]
+        else:
+            assert rejected["evidence"]["published"] == 42
+            assert rejected["evidence"]["first_difference"]["original"]["index"] == "41"
+        if operation == "simplify":
+            staged, = session.db.execute("SELECT data FROM review_history").fetchone()
+            assert unpack(staged)["staged"]["structure"] == ADD
+        else:
+            assert session.db.execute("SELECT DISTINCT structure FROM current_support").fetchall() == [(ADD,)]
+
+
+@pytest.mark.parametrize("suffix", [[(200001, 200001)], None])
+def test_activated_prefix_does_not_spend_old_extra_fuel_on_new_positions(catalog, tmp_path, suffix):
+    from test_verification_receipts import EXPENSIVE
+
+    # The base prefix schedule permits 64M at ordinal 40. Only an explicit
+    # extra tier may cover index 200000 with 256M, both before and after import.
+    expensive = EXPENSIVE.replace("(lt $index (param.get p0)) (int 0) $index",
+                                  "(eq $index (param.get p0)) $index (int 0)").replace(
+        "(lt $index (param.get p0)) $index (get $b0)", "(eq $index (param.get p0)) (get $b0) $index")
+    rows = [(i, i) for i in range(40)] + [(200000, 200000)]
+    old = catalog({FIRST: rows}, revision="old")
+    new = catalog({FIRST: rows + suffix if suffix else rows[:-1]}, name="new", revision="new")
+    target = tmp_path / "imported"
+    with CurrentArchive(old, tmp_path / "old") as before, CurrentArchive(new, target, epoch=2) as after:
+        batch = matching.FittedBatch(before.index, before.snapshot, rules=[], policy=before.configuration["policy"])
+        batch.register(run="fuel", cursor=3, entry=FIRST, origin=attribution.origin("model"), model_version=0,
+                       solver="fast", policy="fit", rng_ref="fuel", structure=expensive, assignment=["200000"])
+        group, = batch.start()
+        assert group.advance(128)["complete"]
+        checks = before.worker.verifier.start(group, escalating=True, allowance=1).advance(60)["checks"]
+        assert checks[FIRST]["eligible"] and len(checks[FIRST]["retries"][0]["attempts"]) == 3
+        before.publisher.publish(publication.prepare(group, checks))
+        source = SimpleNamespace(db=before.db, publisher=before.publisher, previous=before.worker.verifier.reader,
+                                 receipt={"model_version": 0})
+        report = migration._rebuild(source, after, after.worker.verifier.reader)
+        assert report["compatible_prefix_pairs"] == 40
+        service = review.Service(after)
+        review_request(service, operation="qualify")
+        assert service.tick() == 1
+        after.drain()
+        assert service.report("test")["blocked"] == int(bool(suffix))
+        save(after)
+    with CurrentArchive(new, target) as resumed:
+        service = review.Service(resumed)
+        if suffix:
+            assert not resumed.entry_ids
+            assert resumed.retry(extra_tiers=1) == 1
+            resumed.drain()
+        service.tick()
+        verdict, = resumed.publisher.training().support.values()
+        receipt = resumed.publisher.verdict(verdict)["check"]
+        assert receipt["matched"] == (42 if suffix else 40)
+        assert receipt.get("allowance", 0) == int(bool(suffix))
+        assert receipt["retries"] == (checks[FIRST]["retries"] if suffix else [])
+        assert service.report("test")["completed"] == 1
+
+
+def test_activation_restores_unscheduled_original_repair_once(catalog, tmp_path, monkeypatch):
+    from oeis_learn.run import Run
+
+    root = catalog({FIRST: [(n, n) for n in range(49)]})
+    source, destination = tmp_path / "source", tmp_path / "destination"
+    normalize = _native.normalize
+
+    def faulty(structure, rules, assignment):
+        result = json.loads(normalize(structure, rules, assignment))
+        if structure == ADD and "add-zero" in rules:
+            result["structure"] = "(program (return (int 0)))"
+        return json.dumps(result)
+
+    with Run(root, source, "cpu", current=True, seed=10, maintenance="off",
+             fast_workers=1, solver_workers=1, check_workers=1) as run:
+        session = run.archive
+        fill(session, [(8, ADD)], rules=session.rules)
+        with monkeypatch.context() as patch:
+            patch.setattr(_native, "normalize", faulty)
+            session.enqueue([dict(run="new", cursor=13, entry=FIRST, origin=attribution.origin("model"),
+                                  model_version=0, solver="fast", policy="fit", rng_ref="new/13",
+                                  structure=ADD, assignment=[])])
+            session.drain()
+        list(session.deliveries())
+        session.refresh()
+        assert not session.ledger.pending()
+        assert session.db.execute("SELECT completed FROM original_rechecks").fetchall() == [(0,)]
+        # Prior completed repairs can occupy multiple enrollment pages.
+        session.db.execute("UPDATE original_rechecks SET rowid=?", (review.ENROLL_PAGE + 1,))
+        session.db.executemany("""INSERT INTO original_rechecks(rowid,proposal,witness,data,completed)
+            SELECT ?,?,witness,data,1 FROM original_rechecks WHERE NOT completed""",
+            ((n, f"prior-{n}") for n in range(1, review.ENROLL_PAGE + 1)))
+    preview = migration.migrate(source, root, destination)
+    assert not preview["pending"]["blockers"]
+    assert preview["expected"]["pending"] == 1
+    applied = migration.migrate(source, root, destination, preview["digest"])
+    assert applied["reconciled"] == preview["expected"]
+    with CurrentArchive(root, destination) as activated:
+        assert activated.saved["summary"]["maintenance"]["mode"] == "off"
+        service = review.Service(activated)
+        service.tick()
+        assert activated.ledger.pending() == 1
+        activated.drain()
+        service.tick()
+        assert service.report(review.REPAIRS)["completed"] == 1
+        review.checkpoint(activated)
+    with CurrentArchive(root, destination) as resumed:
+        service = review.Service(resumed)
+        assert service.tick() == 0 and not resumed.ledger.pending()
+        assert resumed.db.execute("SELECT id FROM review_jobs").fetchall() == [(review.REPAIRS,)]
+        assert not resumed.db.execute("SELECT 1 FROM original_rechecks WHERE NOT completed").fetchone()
+        assert resumed.db.execute("SELECT count(*) FROM review_history").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("restore_damaged_file", [False, True])
+def test_finite_scope_follows_ancestry_after_intervening_save(catalog, tmp_path, restore_damaged_file):
+    root = catalog({k: [(n, n) for n in range(25)] for k in (FIRST, SECOND)})
+    state = tmp_path / "state"
+    with CurrentArchive(root, state) as original:
+        add(original, "one")
+        save(original)
+        add(original, "two", SECOND)
+        save(original)
+        request = review.command("start", state, catalog=root, operation="qualify")
+        pin, _ = original.points.record()
+    image = state / "recovery" / pin["work"]
+    original_bytes = image.read_bytes()
+    image.write_bytes(b"damaged second generation")
+    with CurrentArchive(root, state) as restored:
+        assert restored.generation == 1
+        add(restored, "replacement", SECOND)
+        save(restored)
+        assert restored.generation == 3
+    if restore_damaged_file:
+        image.write_bytes(original_bytes)
+    with CurrentArchive(root, state) as branched:
+        service = review.Service(branched)
+        assert not service.tick() and not branched.ledger.pending()
+        report = service.report(request["id"])
+        assert report["state"] == "unavailable" and report["waiting"] == "generation"
+        assert report["input_generation"] == 2 and report["input_digest"] == request["input_digest"]
+        assert not branched.db.execute("SELECT * FROM review_items").fetchone()
+
+
+def test_partial_enrollment_validates_lineage_and_skips_new_rows(catalog, tmp_path, monkeypatch):
+    monkeypatch.setattr(review, "ENROLL_PAGE", 1)
+    root = catalog({k: [(n, n) for n in range(25)] for k in (FIRST, SECOND)})
+    state = tmp_path / "state"
+    with CurrentArchive(root, state) as original:
+        add(original, "one")
+        add(original, "two", SECOND)
+        save(original)
+        request = review.command("start", state, catalog=root, operation="qualify")
+        service = review.Service(original)
+        assert service.tick() == 1 and service.scanning
+        add(original, "replacement", SECOND)
+        save(original)
+        save(original)
+    with CurrentArchive(root, state) as resumed:
+        service = review.Service(resumed)
+        for _ in range(6):
+            service.tick()
+            resumed.drain()
+        report = service.report(request["id"])
+        assert report["state"] == "complete" and report["completed"] == 2
+        assert {s for s, in resumed.db.execute("SELECT source FROM review_items")} == {"one", "two"}
+
+
+def test_attestations_share_originals_across_two_activations(catalog, tmp_path, monkeypatch):
+    entries = [f"A{n:06}" for n in range(1, 70)]
+    root = catalog({entry: [(n, n) for n in range(41)] for entry in entries})
+    with (CurrentArchive(root, tmp_path / "old") as old,
+          CurrentArchive(root, tmp_path / "current", epoch=2) as current,
+          CurrentArchive(root, tmp_path / "new", epoch=3) as new):
+        # These two historical evaluations have different policies and
+        # origins, then converge to the same independently attested binding.
+        fill(old, [(8, ADD), (12, INDEX)], rules=["add-zero"], entries=entries[:-1])
+        fill(old, [(14, INDEX)], entries=entries[-1:])
+        assert old.db.execute("SELECT repeats FROM discovery_totals").fetchone() == (len(entries)-1,)
+        start = matching.FittedBatch.start
+
+        def frozen(batch, *, prepare=True):
+            if prepare:
+                pytest.fail("attestation prepared a new guest runtime")
+            return start(batch, prepare=False)
+
+        monkeypatch.setattr(matching.FittedBatch, "start", frozen)
+        for before, after in ((old, current), (current, new)):
+            source = SimpleNamespace(db=before.db, publisher=before.publisher, receipt={"model_version": 22})
+            if before is current:
+                def no_reopen(*args, **kwargs):
+                    pytest.fail("reopened all origins to read one attested receipt")
+
+                monkeypatch.setattr(before.publisher, "verdict", no_reopen)
+            report = migration._rebuild(source, after, after.worker.verifier.reader)
+            assert report["events"] == 2 * len(entries) - 1
+            assert after.db.execute("SELECT count(*) FROM fitted_proposals").fetchone() == (3,)
+            assert after.db.execute("SELECT count(*) FROM selection_history").fetchone() == (3,)
+            assert after.db.execute("""SELECT count(*) FROM historical_audits
+                WHERE json_extract(data,'$.attempt') IS NOT NULL""").fetchone() == (3,)
+            assert after.db.execute("SELECT repeats FROM discovery_totals").fetchone() == (0,)
+            assert not [event for event in after.publisher.events() if event["kind"] == "repeat"]
+            for entry, verdict in after.db.execute("SELECT entry,verdict FROM current_support"):
+                proof = after.publisher.verdict(verdict)
+                expected = {14} if entry == entries[-1] else {8, 12}
+                assert {p["model_version"] for p in proof["proposals"]} == expected
+                assert proof["supporting_proposal"]["model_version"] in expected
+                assert all(p["prompt"]["entry"] == FIRST for p in proof["proposals"])
+            rows = list(review.sources(after.db, "both"))
+            assert len(rows) == report["events"]
+            assert all(state == "reusable" for _, _, state in rows)
+        monkeypatch.setattr(matching.FittedBatch, "start", start)
+        fill(new, [(18, INDEX)], entries=entries)
+        assert new.db.execute("SELECT repeats FROM discovery_totals").fetchone() == (len(entries),)
+        assert sum(event["kind"] == "repeat" for event in new.publisher.events()) == len(entries)
+
+
+def test_priority_and_residual_rotation_span_pages_and_restart(catalog, tmp_path):
+    root = catalog({FIRST: [(n, n) for n in range(41)], SECOND: [(n, n) for n in range(1700)]})
+    state = tmp_path / "state"
+    with CurrentArchive(root, state) as session:
+        for number in range(review.ENROLL_PAGE):
+            add(session, f"a{number:03}")
+        add(session, "long", SECOND)
+        session.db.execute("""UPDATE historical_audits SET reason='legacy_cap',matched=100,
+            data=json_set(data,'$.coverage.count',1700) WHERE id='long'""")
+        assert next(review.sources(session.db, "qualify")) == ("long", SECOND, "pending")
+        service = review.Service(session)
+        review_request(service, operation="qualify", workers=1)
+        assert service.tick() == 1
+        assert session.db.execute("SELECT count(*) FROM review_items").fetchone() == (review.ENROLL_PAGE,)
+        lease = session.claim()
+        assert unpack(lease.results[0])["review"]["entry"] == SECOND
+        assert session.claim() is None
+        session.receive(lease, session.execute(lease))
+        save(session)
+    with CurrentArchive(root, state) as session:
+        service = review.Service(session)
+        seen = []
+        for _ in range(7):
+            service.tick()
+            lease = session.claim()
+            assert lease is not None and session.claim() is None
+            assert session.ledger.pending() <= 2
+            seen.append(unpack(lease.results[0])["review"]["source"])
+            session.receive(lease, session.execute(lease))
+        assert seen[:2] == ["a000", "long"]
+        assert seen.count("long") >= 2 and "a001" in seen
+        assert service.report("test")["completed"] > 0
+        assert service.report("test")["remaining"] > 0
+
+
+def test_vanished_attempt_prompt_cannot_approve_rewrite(catalog, tmp_path):
+    root = catalog({FIRST: [(n, n + 1) for n in range(42)], SECOND: [(n, n) for n in range(41)]})
+    after = catalog({SECOND: [(n, n) for n in range(41)]}, name="after", revision="without-first")
+    with CurrentArchive(root, tmp_path / "old") as old, CurrentArchive(after, tmp_path / "new", epoch=2) as new:
+        fill(old, [(8, ADD)], entries=(SECOND,))
+        source = SimpleNamespace(db=old.db, publisher=old.publisher, receipt={"model_version": 8})
+        migration._rebuild(source, new, new.worker.verifier.reader)
+        verdict, = new.publisher.training().support.values()
+        support = new.publisher.verdict(verdict)["supporting_proposal"]
+        assert support["origin"]["attempted_entry"] == FIRST
+        assert support["origin"]["route"] == attribution.CROSS
+        service = review.Service(new)
+        review_request(service)
+        service.tick()
+        new.drain()
+        row, = new.db.execute("SELECT data FROM comparison_log WHERE key IN "
+                              "(SELECT key FROM comparison_links WHERE entry=?)", (FIRST,)).fetchone()
+        assert unpack(row)["status"] == "unavailable"
+        assert new.db.execute("SELECT DISTINCT structure FROM current_support").fetchall() == [(ADD,)]
+
+
+def test_rotation_skips_current_alternatives_before_more_slices(catalog, tmp_path):
+    root = catalog({entry: [(n, n) for n in range(43)] for entry in (FIRST, SECOND)})
+    with CurrentArchive(root, tmp_path / "state") as session:
+        fill(session, [(n, INDEX) for n in range(1, 4)], entries=(FIRST, SECOND))
+        service = review.Service(session)
+        review_request(service)
+        assert service.tick() == 1
+        first = session.claim()
+        assert unpack(first.results[0])["review"]["entry"] == FIRST
+        session.receive(first, session.execute(first))
+        second = session.claim()
+        assert unpack(second.results[0])["review"]["entry"] == SECOND
+        session.receive(second, session.execute(second))
+        third = session.claim()
+        assert third.work_id == first.work_id
+
+
+def test_partial_enrollment_stops_when_saved_input_is_lost(catalog, tmp_path, monkeypatch):
+    monkeypatch.setattr(review, "ENROLL_PAGE", 1)
+    root = catalog({k: [(n, n) for n in range(25)] for k in (FIRST, SECOND)})
+    state = tmp_path / "state"
+    with CurrentArchive(root, state) as original:
+        add(original, "one")
+        add(original, "two", SECOND)
+        save(original)
+        pin, _ = original.points.record()
+        job = review.command("start", state, catalog=root, operation="qualify")["id"]
+        service = review.Service(original)
+        assert service.tick() == 1 and service.scanning
+        save(original)
+    (state / "recovery" / pin["work"]).write_bytes(b"unavailable scope")
+    with CurrentArchive(root, state) as resumed:
+        service = review.Service(resumed)
+        assert not service.tick() and resumed.claim() is None
+        assert service.report(job)["waiting"] == "generation"
+        assert resumed.db.execute("SELECT source FROM review_items").fetchall() == [("one",)]
+        review.command("cancel", state, identity=job)
+        service.tick()
+        assert not resumed.ledger.pending()
+
+
+def test_cancel_prevents_claiming_another_batch_behind_busy_worker(catalog, tmp_path):
+    from contextlib import closing
+    from oeis_learn.workers import Workers
+
+    entries = [FIRST, SECOND, "A000003"]
+    root = catalog({e: [(n, n) for n in range(41)] for e in entries})
+    with CurrentArchive(root, tmp_path / "state") as session, closing(
+            Workers(str(root), fast_workers=1, solver_workers=1, check_workers=1)) as pool:
+        for entry in entries:
+            add(session, entry, entry)
+        service = review.Service(session)
+        review_request(service, operation="qualify", workers=3)
+        assert service.tick() == 3
+        session.dispatch_training(pool, 1)
+        session.dispatch_training(pool, 1)
+        assert session.stats()["leased"] == 1 and session.stats()["ready"] == 2
+        review.command("cancel", session.root, identity="test")
+        service.tick()
+        assert session.ledger.pending() == 1
+        while pool.depth():
+            for stage, job, result, error in pool.poll(0.1):
+                assert stage == "evaluation" and not error
+                session.complete(job, result, error)
+        assert not session.ledger.pending()
+        assert not session.publisher.training().entry_ids

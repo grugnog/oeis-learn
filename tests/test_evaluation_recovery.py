@@ -364,8 +364,8 @@ def test_partial_comparison_replays_semantic_counterexample(catalog, tmp_path, m
             raise OSError("source moved")
         monkeypatch.setattr(rewrite, "_compare_slice", fail)
         resumed.drain()
-        row, = resumed.db.execute("SELECT data FROM comparison_log").fetchone()
-        proof = unpack(row)
+        proof, = [receipt for data, in resumed.db.execute("SELECT data FROM comparison_log")
+                  if (receipt := unpack(data))["scope"] == "published"]
         assert proof["status"] == "unavailable" and not proof["evidence"]["complete"]
         assert proof["evidence"]["effects"]["numeric_disagreement"]["first"]["ordinal"] == 21
         assert "add-zero" not in resumed.rules
@@ -483,3 +483,298 @@ def test_replay_regenerates_instructions_and_preserves_bound_limits(catalog, tmp
             state._rebuild_selection(proof)
     report, = state.replay(root, path, ENTRY)
     assert report["outcome"] == "pass" and report["membership"] == "active"
+
+
+def test_late_repair_preserves_feedback_behind_earlier_lease(catalog, tmp_path):
+    other = "A000002"
+    count = ("(program (local $b0 bigint) (local $c0 control) "
+             "(loop $c0 (to_control $index) (set $b0 (add (get $b0) (int 1)))) "
+             "(return (get $b0)))")
+    root = catalog({ENTRY: [(n, n) for n in range(24)], other: [(n, n) for n in range(50000, 50004)]})
+    path = tmp_path / "state"
+    with CurrentArchive(root, path) as arc:
+        arc.enqueue([proposal(1, "(program (return (int 1)))"), proposal(2, count)])
+        head = arc.claim()
+        arc.drain()
+        assert arc.retry(extra_tiers=1) == 1
+        arc.drain()
+        assert not list(arc.deliveries())
+        arc.publish({}, {}, lambda: 0)
+    with CurrentArchive(root, path) as arc:
+        arc.drain()
+        deliveries = list(arc.deliveries())
+        assert [p["cursor"] for proposals, _ in deliveries for p in proposals] == [1, 2]
+        assert deliveries[1][1]["origins"][ENTRY]["exact"] == 12
+        assert deliveries[1][1]["survivors"] == [ENTRY, other]
+        arc.publish({}, {}, lambda: 0)
+    with CurrentArchive(root, path) as arc:
+        assert not list(arc.deliveries())
+
+
+def test_visible_queue_reserves_budget_until_consumed(catalog, tmp_path):
+    root = catalog({ENTRY: [(n, n) for n in range(30)]})
+    with CurrentArchive(root, tmp_path / "state") as arc:
+        arc.ledger.max_pending = 2
+        arc.enqueue([proposal(), proposal(2, "(program (return (int 0)))")])
+        head = arc.claim()
+        arc.drain()
+        for i in range(3, 22):
+            with pytest.raises(WorkPressure):
+                arc.enqueue([proposal(i)])
+        assert arc.stats()["pending_visible"] == 2 and not list(arc.deliveries())
+        before = arc.stats()["visible_bytes"]
+        arc.publish({}, {}, lambda: 0)
+    with CurrentArchive(root, tmp_path / "state") as arc:
+        arc.ledger.max_pending = 2
+        assert arc.stats()["pending_visible"] == 2 and arc.stats()["visible_bytes"] == before
+        assert arc.stats()["visible_age"] > 0 and not arc.feedback_ready()
+        with pytest.raises(WorkPressure):
+            arc.enqueue([proposal(3)])
+        head = arc.claim()
+        arc.receive(head, arc.execute(head))
+        arc.drain()
+        assert arc.stats()["visible_bytes"] > 0
+        assert len(list(arc.deliveries(limit=1))) == 1
+        assert arc.enqueue([proposal(3)]) == 1
+        arc.drain()
+        assert len(list(arc.deliveries())) == 2
+        assert arc.stats()["visible_bytes"] == 0
+
+
+def test_split_fallback_parked_sibling_does_not_block_survivors(catalog, tmp_path):
+    other = "A000002"
+    root = catalog({ENTRY: [(n, n) for n in range(28)], other: [(n, n) for n in range(32)]})
+    path = tmp_path / "state"
+    src = next(p for p in (root / "git-bfiles").iterdir() if len(p.read_bytes().splitlines()) == 28)
+    saved = src.read_bytes()
+    with FittedReplay(root, path, max_pending=1) as arc:
+        assert arc.enqueue([proposal(1, PADDED), proposal(2)]) == 1
+        arc.step()
+        src.unlink()
+        arc.drain()
+        assert arc.stats()["pending_checks"] == 2
+        assert len(arc.publisher.training().examples[other]) == 2
+        arc.save({})
+    src.write_bytes(saved)
+    with FittedReplay(root, path, restore=True, max_pending=1) as arc:
+        assert arc.retry() == 2
+        arc.drain()
+        assert not arc.ledger.pending()
+        assert arc.db.execute("SELECT count(*) FROM current_support").fetchone() == (4,)
+
+
+@pytest.mark.parametrize("target", [0, 1])
+def test_bad_visible_rewrite_cannot_change_origin_or_other_hits(catalog, tmp_path, monkeypatch, target):
+    root = catalog({ENTRY: [(n, n if target else 0) for n in range(26)],
+                    "A000002": [(n, 0 if target else n) for n in range(26)]})
+    original = _native.normalize
+    def corrupt(source, rules, assignment):
+        norm = json.loads(original(source, rules, assignment))
+        if "add-zero" in norm.get("trace", []):
+            norm["structure"] = "(program (return (int 0)))"
+        return json.dumps(norm)
+    monkeypatch.setattr(_native, "normalize", corrupt)
+    with CurrentArchive(root, tmp_path / "state") as arc:
+        arc.ledger.slice_limit = 3
+        arc.enqueue([proposal(1, PADDED), proposal(2, "(program (return (int 1)))")])
+        arc.drain()
+        first, second = arc.deliveries()
+        assert first[0][0]["cursor"] == 1 and second[0][0]["cursor"] == 2
+        assert first[0][0]["rewrite"]["selected"]["structure"] == PADDED
+        assert first[1]["survivors"] == ([ENTRY] if target else ["A000002"])
+        assert first[1]["origins"][ENTRY]["exact"] == (13 if target else 1)
+        assert "add-zero" not in arc.rules
+
+
+def test_one_unit_over_budget_suspends_and_restores_the_same_owner(catalog, tmp_path):
+    root = catalog({ENTRY: [(n, n) for n in range(64)]})
+    path = tmp_path / "state"
+    with FittedReplay(root, path, slice_limit=8) as arc:
+        arc.enqueue([proposal()])
+        work, = arc.db.execute("SELECT id FROM work_items").fetchone()
+        initial = arc.ledger.get(work)
+        # Retain exactly enough for the original request, too little for
+        # even one new position and its execution checkpoint.
+        arc.ledger.max_bytes = arc.ledger.stats()["bytes"]
+        arc.drain()
+        suspended = arc.ledger.get(work)
+        assert suspended.state == "parked" and suspended.reason == "storage_pressure"
+        assert suspended.limit == 1 and suspended.results == initial.results
+        assert not arc.db.execute("SELECT 1 FROM work_pages").fetchone()
+        assert not arc.publisher.training().entry_ids
+        arc.save({})
+    with FittedReplay(root, path, restore=True) as resumed:
+        assert resumed.retry() == 1
+        resumed.drain()
+        assert resumed.publisher.training().entry_ids == [ENTRY] and not resumed.ledger.pending()
+        assert len(list(resumed.deliveries())) == 1
+
+
+def test_small_budget_many_missing_sources_still_reaches_last(catalog, tmp_path):
+    entries = [f"A{i:06}" for i in range(1, 131)]
+    root = catalog({e: [(n, n) for n in range(25 if e == entries[-1] else 24)] for e in entries})
+    opts = dict(max_bytes=7000, slice_limit=24)
+    path = tmp_path / "resume"
+    with FittedReplay(root, path, **opts) as arc:
+        arc.enqueue([proposal()])
+        arc.step()
+        for source in (root / "git-bfiles").iterdir():
+            if len(source.read_bytes().splitlines()) == 24:
+                source.unlink()
+        arc.step()
+        arc.save({})
+    with FittedReplay(root, path, restore=True, **opts) as arc:
+        arc.drain()
+        assert arc.publisher.training().entry_ids == [entries[-1]]
+        assert arc.stats()["pending_checks"] == 129 and arc.stats()["pending_unavailable"] == 129
+        assert arc.stats()["bytes"] <= 7000
+
+
+def test_retry_comparison_resumes_only_new_survivors(catalog, tmp_path, monkeypatch):
+    other = "A000002"
+    root = catalog({ENTRY: [(i, i) for i in range(42)], other: [(i, i) for i in range(70, 111)]})
+    path = tmp_path / "resume"
+    advance = matching.FittedGroup.advance
+
+    def interrupted(group, calls):
+        delta = advance(group, calls)
+        delta.update(complete=False, worker_failure=True, survivors=[ENTRY], unresolved=1)
+        for answer in delta["answers"]:
+            if int(answer["index"]) >= 70:
+                answer["outcome"] = "worker_failure"
+        group.recipients = (ENTRY,)
+        return delta
+
+    with CurrentArchive(root, path) as arc:
+        arc.enqueue([proposal(1, PADDED)])
+        with monkeypatch.context() as m:
+            m.setattr(matching.FittedGroup, "advance", interrupted)
+            arc.drain()
+        assert arc.stats()["parked"] == 1
+        arc.publish({}, {}, lambda: 0)
+    with CurrentArchive(root, path) as arc:
+        assert arc.retry() == 1
+        arc.drain()
+        rows = [unpack(data) for data, in arc.db.execute("SELECT data FROM comparison_log")]
+        assert [r["entry"] for r in rows if r["scope"] == "published"] == [ENTRY, other]
+        assert arc.stats()["checked"] == 2 and arc.stats()["comparison_positions"] == 83
+        assert arc.rewrite_report()["training"]["fresh"] == 2
+        assert len(arc.publisher.training().entry_ids) == 2
+
+
+def test_current_counters_across_first_window_reuse_and_withdrawal(catalog, tmp_path, profile_cli):
+    from oeis_learn import discovery_windows, qualification, review
+
+    root = catalog({ENTRY: [(n, n) for n in range(100)]})
+    path = tmp_path / "state"
+
+    def report(arc, elapsed):
+        arc.refresh()
+        events = attribution.CurrentDiscovery(arc.db).report()
+        return state.timed_summary(dict(
+            qualification.current_progress(arc.db, arc.stats()),
+            solved_full=arc.full, first_verified_entry=arc.entry_ids[0] if arc.entry_ids else None,
+            current_discovery=events, discovery_clock=dict(active_seconds=elapsed),
+            proposal_sources={"model": {"submitted": 1}}), elapsed)
+
+    with CurrentArchive(root, path) as arc:
+        before = report(arc, 0)
+        arc.enqueue([proposal()], probes=[(ENTRY, 32)])
+        arc.drain()
+        first = report(arc, 600)
+        assert discovery_windows.verification_window(before, first)["pairs"] == 101
+        assert discovery_windows.verification_window(first, first)["pairs"] == 0
+        assert first["new_full_solves_per_hour"] == 6
+        assert first["proposal_sources"]["model"]["first_full_solves"] == 1
+        arc.enqueue([proposal(2)])
+        arc.drain()
+        after = report(arc, 1200)
+        assert after["verification"]["repeat"] == after["current_discovery"]["repeat"] == 1
+        import profile_workload
+        summary = profile_workload.verification_summary(profile_workload.verification([first, after]), 600)
+        assert summary["counters"]["reused"] == 1 and summary["rates"]["sparse_per_check"] == 0
+        assert after["verification"]["sparse"] == 1
+        arc.publish({}, after, lambda: 1200)
+    with CurrentArchive(root, path) as arc:
+        arc.publisher.publish(withdraw=list(arc.view.support.values()))
+        review.checkpoint(arc)
+    summary = state.saved_status(path)
+    assert summary["first_verified_entry"] is None and summary["solved_full"] == 0
+    assert summary["new_full_solves_per_hour"] == 3
+    assert discovery_windows.verification_window(after, summary)["repeat"] == 0
+    with CurrentArchive(root, tmp_path / "inherited") as arc:
+        arc.enqueue([proposal(solver="reattest")])
+        arc.drain()
+        inherited = report(arc, 60)
+        assert inherited["solved_full"] == 1
+        assert inherited["new_full_solves_per_hour"] == 0
+        assert inherited["proposal_sources"]["model"]["first_full_solves"] == 0
+
+
+def test_blocked_drain_preserves_completed_fit_until_repair(catalog, tmp_path, monkeypatch, capsys):
+    import signal
+    from oeis_learn import cli
+    from oeis_learn.run import Run
+
+    root = catalog({ENTRY: [(n, n) for n in range(40)]})
+    path = tmp_path / "train"
+    options = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1)
+    init = WorkLedger.__init__
+
+    def one_slot(ledger, *args, **kwargs):
+        init(ledger, *args, **kwargs)
+        ledger.max_pending = 1
+
+    monkeypatch.setattr(WorkLedger, "__init__", one_slot)
+    with closing(Run(root, path, "cpu", seed=5, **options)) as run:
+        arc = run.archive
+        arc.ledger.slice_limit = 1
+        for n, program in enumerate([IDENTITY, "(program (return (int 0)))"], 1):
+            arc.enqueue([proposal(n, program)])
+            for _ in range(2):
+                arc.complete(arc.job(arc.claim()), None, "worker_failure")
+        assert arc.stats()["parked"] == 2
+        run.ordinal = run.submitted = 1
+        run.ready_fits = [dict(proposal(), run=run.run_id, rng_ref=f"{run.run_id}/1", model_version=0,
+                               policy="converted-fit/v1", solver="visible")]
+        run.save()
+    monkeypatch.setattr(signal, "signal", lambda *args: None)
+    args = ["run", "--catalog", str(root), "--state", str(path), "--device", "cpu",
+            "--drain", "--fast-workers", "1", "--solver-workers", "1", "--check-workers", "1"]
+    original = Run.drain_step
+    with monkeypatch.context() as guard:
+        def expect_suspension(run):
+            assert original(run), "drain should stop when no owner is runnable"
+            return True
+        guard.setattr(Run, "drain_step", expect_suspension)
+        assert cli.main(args) == 0
+    assert "2 obligations and completed fits awaiting admission=1" in capsys.readouterr().err
+    with closing(Run(root, path, "cpu", **options)) as run:
+        assert run.archive.generation == 2 and len(run.ready_fits) == 1
+    assert cli.main([*args, "--retry-verification"]) == 0
+    with closing(Run(root, path, "cpu", **options)) as run:
+        assert not run.ready_fits and not run.archive.ledger.pending()
+        assert run.archive.db.execute("SELECT count(*) FROM proposals_seen").fetchone() == (3,)
+
+
+def test_long_rewrite_seeks_by_page_across_checkpoint(catalog, tmp_path):
+    entries = [f"A{i:06}" for i in range(1, 131)]
+    root = catalog(dict.fromkeys(entries, [(i, i) for i in range(25)]))
+    target = tmp_path / "checked"
+    with FittedReplay(root, target, slice_limit=127) as arc:
+        arc.enqueue([proposal(1, PADDED, entry=entries[-1])])
+        while arc.stats()["comparison_positions"] < 1700:
+            assert arc.step()
+        key, = arc.db.execute("SELECT id FROM work_items").fetchone()
+        progress = unpack(arc.ledger.get(key).results[1])
+        assert progress["pair"]["cursor"][1] >= 64
+        assert progress["comparing"]["window"][:2] == [0, 130]
+        assert "survivors" not in progress["comparing"]
+        assert arc.db.execute("SELECT count(*) FROM work_pages").fetchone() == (3,)
+        arc.save({})
+    with FittedReplay(root, target, slice_limit=127, restore=True) as arc:
+        arc.drain()
+        assert arc.stats()["comparison_positions"] == 25 * 130
+        assert arc.stats()["recipient_pages"] > 3 and arc.stats()["recipient_opens"] >= 130
+        assert arc.publisher.training().entry_ids == entries
+        assert arc.db.execute("SELECT count(*) FROM work_pages").fetchone() == (0,)

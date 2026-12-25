@@ -216,6 +216,7 @@ class RecipientResults:
         self.reused = {}
         self._pending = {}
         self._stamps = {}
+        self.changed = {}
         self.validate = validate
         context = [bytes(binding).hex(), revision, split, list(rules), policy, "oeis-original-pairs/v4"]
         for entry in sorted(set(recipients)):
@@ -225,15 +226,16 @@ class RecipientResults:
             if lookup and source and committed and entry in committed:
                 stamp, saved = committed[entry]
                 if stamp == source:
-                    validate(entry, saved)
-                    self.reused[entry] = saved
+                    if self.authenticate(entry, saved):
+                        self.reused[entry] = saved
                     continue
             cached = store.get("recipient", key) if source and lookup else None
             if cached is not None:
                 try:
                     if not self._settled(cached):
                         raise ValueError("incomplete recipient")
-                    validate(entry, cached)
+                    if not self.authenticate(entry, cached):
+                        continue
                 except (ValueError, KeyError, TypeError, OverflowError, IndexError):
                     store.reject("recipient", key, cached)
                 else:
@@ -250,6 +252,7 @@ class RecipientResults:
         try:
             k, h, reason = v["matched"], v["held_out"], v["stop_reason"]
             if (v["first_unresolved"] is not None or not v["source_id"]
+                    or any(sample["error"] == "worker_failure" for sample in v.get("sparse", ()))
                     or type(k) is not int or type(h) is not int or not 0 <= h <= k):
                 return False
             failure = v["first_failure"]
@@ -264,28 +267,39 @@ class RecipientResults:
         except (KeyError, TypeError, OverflowError):
             return False
 
-    def check_stamps(self, entries):
-        stamps = {entry: self._stamps[entry] for entry in entries}
-        for entry, stamp in stamps.items():
-            if self.reader.reuse_identity(entry, self.revision) != stamp:
-                raise ValueError("recipient source changed during verification")
-        return stamps
+    def current(self, entry):
+        stamp = self.reader.reuse_identity(entry, self.revision)
+        if stamp != self._stamps[entry] or not stamp:
+            self.changed[entry] = "source_conflict" if stamp else "source_unavailable"
+            return False
+        return True
+
+    def authenticate(self, entry, check):
+        if not self.current(entry):
+            return False
+        try:
+            self.validate(entry, check)
+        except (ValueError, OSError):
+            # A pinned digest mismatch on an unchanged input remains an error.
+            if self.current(entry):
+                raise
+            return False
+        return True
 
     def record(self, results):
         if not results.keys() <= self._pending.keys():
             raise ValueError("verdict outside pending recipients")
         settled = [entry for entry, result in results.items()
                    if self._stamps[entry] and self._settled(result)]
-        self.check_stamps(settled)
-        for entry in settled:
-            self.validate(entry, results[entry])
+        settled = [e for e in settled if self.authenticate(e, results[e])]
         if not settled:
             return
         try:
             with self.store.db:
                 self.store.db.execute("BEGIN IMMEDIATE")
                 for entry in settled:
-                    self.store.put("recipient", self._pending[entry], results[entry])
+                    if self.current(entry):
+                        self.store.put("recipient", self._pending[entry], results[entry])
         except BaseException:
             # A rolled-back batch cannot leave provisional hits in memory.
             for entry in results:

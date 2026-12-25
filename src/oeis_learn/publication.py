@@ -13,7 +13,13 @@ def prepare(group, checks, *, epoch=1):
     """Detach the verifier delta. Unsettled obligations stay with the worker."""
     if not checks.keys() <= set(group.recipients or ()):
         raise ValueError("publication outside the visible survivors")
-    if group.identity != bytes(_native.evaluation_identity(group.work.identity, group.snapshot, group.policy)):
+    if group.work is None and all(p["solver"] == "reattest" for p in group.proposals):
+        # Migration only authenticates retained evidence. It needs the
+        # frozen binding identity, never an executing guest per recipient.
+        bound = _binding(group.binding, _native.guest_bytes())
+    else:
+        bound = group.work.identity
+    if group.identity != bytes(_native.evaluation_identity(bound, group.snapshot, group.policy)):
         raise ValueError("incompatible frozen evaluation")
     settled = {entry: check for entry, check in checks.items() if check["first_unresolved"] is None}
     batch = dict(epoch=epoch, snapshot=group.snapshot, policy=group.policy,
@@ -108,6 +114,19 @@ def _supplements(db, verdict):
             WHERE verdict=? ORDER BY digest""", (verdict,))
 
 
+def linked_proposal(db, verdict="v.id"):
+    """SQL for proposal p. Only fresh fits apply to an entire evaluation."""
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='attested_links'").fetchone():
+        link = f"SELECT 1 FROM attested_links l WHERE l.verdict={verdict} AND l.proposal=p.id"
+    elif db.execute("SELECT 1 FROM sqlite_schema WHERE name='historical_audits'").fetchone():
+        # Earlier epochs recorded one attestation per individual audit.
+        link = f"""SELECT 1 FROM historical_audits h WHERE h.verdict={verdict}
+                   AND h.id=json_extract(p.data,'$.rng_ref')"""
+    else:
+        return "1"
+    return f"""((SELECT solver FROM origin_summary WHERE proposal=p.id)!='reattest' OR EXISTS({link}))"""
+
+
 class Publisher:
     """One fixed current policy, sharing its owner's SQLite connection."""
 
@@ -152,12 +171,16 @@ class Publisher:
                 # every proposal × recipient edge in the work database.
                 self.db.execute("INSERT INTO origin_summary VALUES(?,?,?,?,?)",
                                 (p["id"], p["solver"], p["prompt"]["entry"], encode(p["origin"]).decode(), generation))
+                if p["solver"] == "reattest":
+                    continue
                 n, = self.db.execute("""UPDATE evaluation_sizes SET proposals=proposals+1
                                        WHERE evaluation=? RETURNING verdicts""", (evaluation,)).fetchone()
                 if n:
                     self.db.execute("UPDATE discovery_totals SET repeats=repeats+?", (n,))
-        first, = self.db.execute("SELECT id FROM fitted_proposals WHERE evaluation=? ORDER BY rowid LIMIT 1",
-                                 (evaluation,)).fetchone()
+        if proposals[0]["solver"] == "reattest":
+            return rules, proposals[0]["id"]
+        first, = self.db.execute("""SELECT p.id FROM fitted_proposals p JOIN origin_summary a ON a.proposal=p.id
+            WHERE p.evaluation=? AND a.solver!='reattest' ORDER BY p.rowid LIMIT 1""", (evaluation,)).fetchone()
         return rules, first
 
     def _record(self, batch, entry, rules, proposal, generation):
@@ -233,7 +256,8 @@ class Publisher:
                     self.db.execute("UPDATE discovery_epoch SET generation=?", (generation,))
             return receipts
 
-    def verdict(self, identity, *, supporting_only=False):
+    def verified_receipt(self, identity):
+        """Check one recipient's evidence without expanding its proposal links."""
         row = self.db.execute("""SELECT v.entry,v.evaluation,v.result,v.digest,e.binding,e.policy,
             e.rules,s.prompt,s.source,e.revision,v.proposal FROM recipient_verdicts v
             JOIN fitted_evaluations e ON e.id=v.evaluation JOIN recipient_sources s ON s.entry=v.entry
@@ -257,34 +281,51 @@ class Publisher:
                     or any(not _compatible_checks(other, extra) for other in supplements)):
                 raise ValueError("damaged supplementary coverage")
             supplements.append(extra)
-        if supporting_only:
-            # A revoked rewrite may share a still-active evaluation. Use the
-            # earliest surviving proposal for transfer, retaining the historical
-            # first in the full verdict. Older read-only images lack this table.
-            if (self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='revoked_proposals'").fetchone()
-                    and self.db.execute("SELECT 1 FROM revoked_proposals WHERE proposal=?", (supporter,)).fetchone()):
-                active = self.db.execute("""SELECT p.id FROM fitted_proposals p WHERE p.evaluation=?
-                    AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)
-                    ORDER BY p.rowid LIMIT 1""", (evaluation,)).fetchone()
-                if active is None:
-                    raise ValueError("no surviving supporting proposal")
-                supporter, = active
-            records = self.db.execute("SELECT data FROM fitted_proposals WHERE id=? AND evaluation=?",
-                                      (supporter, evaluation))
-        else:
-            records = self.db.execute("SELECT data FROM fitted_proposals WHERE evaluation=?", (evaluation,))
-        proposals = sorted((json.loads(p) for p, in records), key=lambda p: (p["run"], p["cursor"], p["id"]))
-        supported = next((p for p in proposals if p["id"] == supporter), None)
-        if supported is None:
-            raise ValueError("missing supporting proposal")
-        supported = dict(supported, origin=dict(supported["origin"], route=attribution.recipient_route(supported, entry)))
         conflicts = [json.loads(c) for c, in self.db.execute(
             "SELECT result FROM verdict_conflicts WHERE verdict=? ORDER BY digest", (identity,))]
         return dict(id=identity, entry=entry, evaluation=evaluation, binding=binding,
                     revision=revision, prompt=prompt, source=source, snapshot=self.snapshot,
                     policy=policy, rules=rules, split=matching.SPLIT, qualification=evidence.ORIGINAL_POLICY,
                     coverage=result.get("coverage"), ordinals=[0, result["executed"]], digest=digest, check=result,
-                    proposals=proposals, supporting_proposal=supported, conflicts=conflicts, supplements=supplements)
+                    conflicts=conflicts, supplements=supplements), supporter
+
+    def verdict(self, identity, *, supporting_only=False, surviving_only=False):
+        record, supporter = self.verified_receipt(identity)
+        evaluation, entry = record["evaluation"], record["entry"]
+        # Historical receipts keep all the original paths. Current provenance
+        # and replay must never depend on a revoked path to the same execution.
+        linked = linked_proposal(self.db, ":verdict")
+        query = f"FROM fitted_proposals p WHERE p.evaluation=:evaluation AND {linked}"
+        params = dict(evaluation=evaluation, verdict=identity)
+        survivors = ""
+        if self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='revoked_proposals'").fetchone():
+            survivors = " AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)"
+        # Older snapshots sometimes recorded an attestation of another
+        # recipient as the first supporter. Treat a missing link just like a
+        # revoked one while preserving the original event in the old image.
+        if not self.db.execute("SELECT 1 " + query + survivors + " AND p.id=:supporter",
+                               dict(params, supporter=supporter)).fetchone():
+            if not self.db.execute("SELECT 1 FROM fitted_proposals WHERE id=? AND evaluation=?",
+                                   (supporter, evaluation)).fetchone():
+                raise ValueError("missing supporting proposal")
+            active = self.db.execute("SELECT p.id " + query + survivors + " ORDER BY p.rowid LIMIT 1",
+                                     params).fetchone()
+            if active:
+                supporter, = active
+            elif supporting_only or surviving_only:
+                raise ValueError("no surviving supporting proposal")
+        if supporting_only:
+            query += " AND p.id=:supporter"
+            params.update(supporter=supporter)
+        elif surviving_only:
+            query += survivors
+        records = self.db.execute("SELECT p.data " + query, params)
+        proposals = sorted((json.loads(p) for p, in records), key=lambda p: (p["run"], p["cursor"], p["id"]))
+        supported = next((p for p in proposals if p["id"] == supporter), None)
+        if supported is None:
+            raise ValueError("missing supporting proposal")
+        supported = dict(supported, origin=dict(supported["origin"], route=attribution.recipient_route(supported, entry)))
+        return dict(record, proposals=proposals, supporting_proposal=supported)
 
     def comparisons(self, identity):
         """Load the paired decisions, including a decision that caused fallback."""
@@ -313,6 +354,7 @@ class Publisher:
                 WHERE verdict=v.id),0)),v.entry,v.id,'repeat',p.id
                 FROM fitted_proposals p JOIN origin_summary a ON a.proposal=p.id
                 JOIN recipient_verdicts v ON p.evaluation=v.evaluation AND p.id!=v.proposal
+                WHERE a.solver!='reattest'
             ORDER BY 1,2,4,3,5"""):
             yield dict(generation=generation, entry=entry, verdict=verdict, kind=kind, proposal=proposal)
 

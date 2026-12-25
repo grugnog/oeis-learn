@@ -188,3 +188,20 @@ and `--min-ratio`, `score-model --checkpoint` and `restore-evidence`
 operate on format 6 only. Current commands reject these requests explicitly,
 even with a catalog. Keep paired current checkpoints and shared immutable
 ranges together when copying or restoring a state.
+
+Verify the latest usable learner and work image together for training,
+current status and profile capture. An explicit interval benchmark uses
+the two authenticated work images alone. Retain the latest two verified
+training pairs and the scoring model for each older generation. Share
+unchanged learners across offline saves. Sync new directories and files
+through the commit boundary before retiring a predecessor. Retain older
+full bundles if an authenticated compact model cannot replace them.
+
+A finite review pins the image digest, ancestry and enrollment watermark.
+If that branch is unavailable, report the blocked generation. An exhausted
+drain reports the outstanding fits and checkpoints them for later admission.
+Distinguish leased work, runnable and suspended checks, pending visible
+deliveries, logical execution storage and physical file footprint. Ages
+on the durable work and delivery queues use publisher ticks. The profiler
+also reports the count and compressed bytes of recipient pages read and
+the number of per-slice recipient opens, including continuations.

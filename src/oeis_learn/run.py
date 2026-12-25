@@ -27,7 +27,7 @@ from .attribution import CROSS, OPERATIONS, Attribution, CurrentDiscovery, Disco
 from .learning import Learner
 from .evaluation import CurrentArchive, FittedReplay
 from .obligations import WorkPressure
-from .matching import prepare_index
+from .matching import prepare_index, visible_parents
 from .novelty import Novelty
 from .tested import LIVE_CACHE
 from .allocation import PolicyChange
@@ -63,6 +63,8 @@ def discovery_settings(compare_rewrites):
 
 
 class Run:
+    ordinary_stages = ORDINARY_STAGES
+
     def __init__(
         self, catalog, state, device, *, fast_workers=None, solver_workers=None, check_workers=None,
         auto_workers=False,
@@ -135,7 +137,7 @@ class Run:
             raise ValueError("versioned allocations require a current run")
         self.review_options = maintenance, review_workers, review_bytes
         self.ready_fits = []
-        self.archive = (CurrentArchive(self.catalog_path, state, detailed=self.timing.details) if current else
+        self.archive = (CurrentArchive(self.catalog_path, state, detailed=self.timing.details, timing=self.timing) if current else
                         Archive(state, self.reader.revision, request_stateful=self.request_stateful, timing=self.timing))
         if current:
             self.archive.compare_rewrites |= compare_rewrites
@@ -302,10 +304,22 @@ class Run:
         self.proposal_deferrals = prior.get("proposal_deferrals", 0)
         self.proposal_deferral_seconds = prior.get("proposal_deferral_seconds", 0.0)
         self.proposal_deferrals_from_generation = prior.get("proposal_deferrals_from_generation", gen + 1)
-        self.deferral_depths = prior.get("proposal_deferral_depths", dict(
-            from_generation=gen + 1, samples=0, totals=dict.fromkeys(ORDINARY_STAGES, 0), last=None))
+        self.ordinary_stages = ("fast", "evaluation") if self.current else ORDINARY_STAGES
+        self.deferral_depths = prior.get("proposal_deferral_depths", {})
+        if set(self.deferral_depths.get("totals", {})) != set(self.ordinary_stages):
+            self.deferral_depths = dict(from_generation=gen + 1, samples=0,
+                                        totals=dict.fromkeys(self.ordinary_stages, 0), last=None)
         self.next_deferral_depth_sample = self.started
         self.run_id = prior.get("run_id") or uuid4().hex
+        # Derive an independent stream without consuming a model or search draw.
+        # Old saves establish their stream at the first restored RNG state.
+        if self.current:
+            state = bundle["rng"]["search"] if bundle else self.rng.getstate()
+            self.retry_seed = (bundle or {}).get("retry_seed", hashlib.sha256(
+                json.dumps(state, separators=(",", ":")).encode()).hexdigest())
+            if not isinstance(self.retry_seed, str) or len(self.retry_seed) != 64:
+                raise ValueError("invalid subset retry seed")
+            bytes.fromhex(self.retry_seed)
         self.tags = Attribution(prior, gen)
         self.settings_history = list(prior.get("settings_history", []))
         settings = dict(archive_transfer=self.archive_transfer, cross_target_matching=self.cross_target_matching,
@@ -569,6 +583,8 @@ class Run:
                         reserved_recipients.add(entry)
                 seen.add(cursor)
                 tokens = _native.tokens(job["structure"])
+                if self.current and stage not in ("fast", "solver"):
+                    raise ValueError("unconverted pending fit")
                 if stage in {"visible", "admit", "cross_admit"}:
                     fit = job["fit"]
                     if (fit["outcome"] != "fitted" or not isinstance(fit["ground"], str)
@@ -597,7 +613,7 @@ class Run:
         with self.timing.span("capture_loops"):
             loop_pool = None if self.current else self.archive.capture_loops(self.workers.pending_probes())
         return dict(
-            **({"allocation": self.allocation.snapshot()} if self.current else {}),
+            **(dict(allocation=self.allocation.snapshot(), retry_seed=self.retry_seed) if self.current else {}),
             discovery_events=self.events.snapshot(),
             loop_pool=loop_pool,
             learner=self.learner.capture(),
@@ -687,14 +703,17 @@ class Run:
         """Finish saved proposals and review work, preserving a finite intake watermark."""
         self.poll_results(0.05)
         self.advance_evaluation([])
-        if self.workers.depth() or self.ready_fits:
+        if self.workers.depth():
             return False
         started = self.service.tick(draining=True)
-        self.archive.dispatch(self.workers, self.check_workers * 8)
-        if self.workers.depth() or started or self.service.scanning:
+        self.archive.dispatch_training(self.workers, self.check_workers)
+        if self.workers.depth() or started or self.service.scanning or self.archive.feedback_ready():
             return False
-        if self.archive.ledger.pending():
-            print(f"Drain suspended with {self.archive.ledger.pending()} obligations. "
+        if self.ready_fits and self.archive.ledger.stats()["runnable"]:
+            return False
+        if self.archive.ledger.pending() or self.ready_fits:
+            print(f"Drain suspended with {self.archive.ledger.pending()} obligations and "
+                  f"completed fits awaiting admission={len(self.ready_fits)}. "
                   "Repair sources, resume paused reviews or retry with --extra-fuel-tiers.", file=sys.stderr)
         return True
 
@@ -890,6 +909,14 @@ class Run:
                 self.allocation.counts["unused_after_release"] += 1
                 continue
             parent = self.parents[entry].choose(self.rng)
+            if self.current and (refit := parent.get("refit")) and any(
+                    (refit["version"], rule) in self.archive.revoked for rule in refit["trace"]):
+                # Mutations as well as refits must start from a sound AST. Keep
+                # the visible score, but never feed the revoked shape to edits.
+                parent = dict(parent, structure=refit["structure"],
+                              assignment=refit["preconditions"]["assignment"])
+                parent.pop("reference", None)
+                parent.pop("refit")
             job = ((parent["structure"], len(prompt["terms"]), self.rng.getrandbits(64), False)
                    if forced else self.edit_input(prompt, parent))
             op = "constant_refit" if job[-1] else "expression_mutation"
@@ -1066,7 +1093,7 @@ class Run:
                         # order and never advances the model's proposal stream.
                         rng = self.rng
                         if self.current:
-                            seed = f'{self.run_id}/{job["cursor"]}/retry'
+                            seed = f'subset/v1/{self.retry_seed}/{job["cursor"]}'
                             rng = random.Random(seed)
                         size = rng.randrange(1, len(job["subset"]))
                         subset = sorted(rng.sample(job["subset"], size))
@@ -1136,29 +1163,17 @@ class Run:
 
     def advance_evaluation(self, visible_counts):
         for proposals, delta in self.archive.deliveries():
-            binding = proposals[0]["rewrite"]["selected"]
-            for proposal in proposals:
-                entry = proposal["prompt"]["entry"]
-                tags = proposal["origin"]
-                score = delta["origins"].get(entry)
-                if score is None:
-                    continue
-                self.record_visible(entry, retained.with_lineage(binding, proposal), score, tags, proposal["cursor"])
+            for entry, fit, score, tags, proposal, encode in visible_parents(self.archive.index, proposals, delta):
+                self.record_visible(entry, fit, score, tags, proposal["cursor"], encode)
                 visible_counts.append((entry, score["exact"]))
+                if encode is not None:
+                    continue
                 if len(score["match_mask"]) == 20:
                     row = self.tags.rows[tags["operation"]]
                     row["scored_20"] += 1
                     row["hits_20"] += int(score["exact"] == 20)
                 if not all(score["match_mask"]):
                     self.schedule_mutation(proposal)
-            encode = retained.perfect_encoder()
-            tags = dict(proposals[0]["origin"], route=CROSS)
-            for entry in delta["survivors"]:
-                if entry not in delta["origins"]:
-                    length = len(self.archive.index.prompt(entry))
-                    self.record_visible(entry, retained.with_lineage(binding, proposals[0]), retained.perfect_score(length),
-                                        tags, proposals[0]["cursor"], encode)
-                    visible_counts.append((entry, length))
         first = not self.archive.entry_ids
         changed, prior = self.archive.refresh()
         if changed:
@@ -1180,7 +1195,9 @@ class Run:
                     self.archive.enqueue(self.ready_fits[:n])
                 except WorkPressure:
                     self.archive.count(pressure_events=1)
-                    if n == 1 and not self.archive.ledger.pending():
+                    if n == 1 and not self.archive.ledger.pending() and not self.archive.feedback_ready():
+                        if self.draining:
+                            break
                         raise
                     n //= 2
                 else:
@@ -1190,9 +1207,8 @@ class Run:
             if time.monotonic() >= self.next_review:
                 self.service.tick(draining=self.draining)
                 self.next_review = time.monotonic() + 1
-            # Fill one native batch per seat while training runs. The ledger
-            # still owns each unacknowledged member across save or worker loss.
-            self.archive.dispatch(self.workers, self.check_workers * 8)
+            # Leave undispatched continuations cancelable in the ledger.
+            self.archive.dispatch_training(self.workers, self.check_workers)
 
     def assign_probe(self, job):
         if self.cross_target_matching and "probe_serial" not in job:
@@ -1420,7 +1436,9 @@ class Run:
 
     def sample_deferral_depths(self):
         previous = self.deferral_depths
-        last = {stage: self.workers.depth(stage) for stage in ORDINARY_STAGES}
+        last = {stage: self.workers.depth(stage) for stage in self.ordinary_stages}
+        if self.current:
+            last["evaluation"] += self.archive.ledger.ready_training()
         totals = {stage: previous["totals"][stage] + depth for stage, depth in last.items()}
         self.deferral_depths = dict(previous, samples=previous["samples"] + 1, totals=totals, last=last)
 
@@ -1451,10 +1469,14 @@ class Run:
         if self.worker_scaler and not self.worker_scaler.settled:
             self.scale_workers()
         self.train_pending()
-        if (self.workers.depth(*ORDINARY_STAGES) > 96 or self.ready_fits
+        depth = self.workers.depth(*self.ordinary_stages)
+        waiting = self.archive.ledger.ready_training() if self.current else 0
+        depth += waiting
+        if (depth > FIT_BACKLOG_LIMIT or self.ready_fits
                 or self.current and self.archive.ledger.draining()):
             if self.timing.handoffs:
-                self.timing.handoffs.deferred(self.workers, ORDINARY_STAGES)
+                self.timing.handoffs.deferred(self.workers, self.ordinary_stages,
+                                              waiting=("evaluation",) if waiting else ())
             started = self.clock()
             if started >= self.next_deferral_depth_sample:
                 self.sample_deferral_depths()
@@ -1574,7 +1596,10 @@ class Run:
         """Finish submitted worker jobs without releasing another catalog page."""
         if self.current:
             self.accept_results([])
-        while self.workers.depth() or self.ready_fits:
+        while self.workers.depth() or self.ready_fits or self.current and self.archive.feedback_ready():
+            if self.current and not self.workers.depth() and self.archive.feedback_ready():
+                self.accept_results([])
+                continue
             if self.ready_fits and not self.workers.depth():
                 raise WorkPressure("intake suspended with no runnable workers")
             self.poll_results(0.1)
@@ -1583,10 +1608,12 @@ class Run:
 
     def progress(self):
         sources = {source: counts.copy() for source, counts in self.proposal_sources.items()}
-        # Older checkpoints retain total submissions and full solves, but no origins.
+        # Legacy archives retained total full solves without all origins.
+        # Current summaries derive this field from fresh events below.
         sources["unattributed"] = dict(
             submitted=self.submitted - sum(row["submitted"] for row in self.proposal_sources.values()),
-            first_full_solves=self.archive.full - sum(row["first_full_solves"] for row in self.proposal_sources.values()),
+            first_full_solves=0 if self.current else self.archive.full - sum(
+                row["first_full_solves"] for row in self.proposal_sources.values()),
         )
         counts = dict(
             model_version=self.writer.version,
@@ -1788,6 +1815,8 @@ def dispatch_command(args, started=None):
                 while not stop and (args.run_seconds is None or run.clock() - run.started < args.run_seconds):
                     if args.drain:
                         if run.drain_step():
+                            # The final poll can settle work after a periodic save.
+                            saved = False
                             break
                     else:
                         run.batch()

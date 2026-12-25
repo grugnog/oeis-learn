@@ -411,8 +411,14 @@ def current_schema(db, snapshot, epoch):
 def refresh_example(db, entry, structure, generation):
     """Pick a stable binding on visible information alone. Keep every other proof."""
     key = entry, structure
-    winner = db.execute("""SELECT verdict FROM current_support WHERE entry=? AND structure=?
-                         ORDER BY assignment,verdict LIMIT 1""", key).fetchone()
+    # Verdict and evaluation IDs include hidden source digests. Within a
+    # snapshot the visible policy, rule set and frozen binding identify one
+    # evaluation, whose first surviving proposal supplies the refit premises.
+    winner = db.execute("""SELECT c.verdict FROM current_support c
+                         JOIN recipient_verdicts v ON v.id=c.verdict
+                         JOIN fitted_evaluations e ON e.id=v.evaluation
+                         WHERE c.entry=? AND c.structure=?
+                         ORDER BY c.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding LIMIT 1""", key).fetchone()
     if winner is None:
         db.execute("DELETE FROM current_examples WHERE entry=? AND structure=?", key)
         return None

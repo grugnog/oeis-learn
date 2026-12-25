@@ -36,20 +36,55 @@ def group_payload(group, proposals):
     return dict(identity=_native.identity_digest(group.identity), proposals=proposals, policy=group.policy)
 
 
+MEMBERS_PER_PAGE = 64
+
+
+class _ComparisonMembers:
+    """Random access to the immutable window addressed by a saved pair."""
+
+    def __init__(self, reader, work, owner, window, counters):
+        self.reader, self.work, self.owner = reader, work, owner
+        self.first, self.count, _ = window
+        self.counters = counters
+        self.page = None
+
+    def __len__(self):
+        return self.count
+
+    def __getitem__(self, index):
+        if not 0 <= index < self.count:
+            raise IndexError(index)
+        page, offset = divmod(index, MEMBERS_PER_PAGE)
+        if page != self.page:
+            self.rows = _members(self.reader, self.work, self.owner, self.first + page, self.counters)
+            self.page = page
+        return self.rows[offset]
+
+
+def _members(reader, work, owner, page, counters):
+    data, = reader.execute("SELECT data FROM work_pages WHERE work=? AND page=?", (work, page)).fetchone()
+    entries, seal = unpack(data)
+    owner.open_membership(entries, seal)
+    counters.update(recipient_pages=1, recipient_page_bytes=len(data))
+    return entries
+
+
 class EvaluationWorker:
     """An isolated reader. A different reader can resume any committed slice."""
 
-    def __init__(self, catalog, manifest, path, digest, cache):
+    def __init__(self, catalog, manifest, path, digest, cache, execution_bytes=128 << 20, page_size=64, slice_limit=256):
         self.index = _native.CatalogIndex(path, digest)
         self.snapshot = manifest
         self.store = TestedStore(cache)
-        self.executions = str(Path(cache).with_name("executions.sqlite"))
+        self.executions = _native.ExecutionPages(str(Path(cache).with_name("executions.sqlite")), execution_bytes)
+        self.page_size, self.slice_limit = page_size, slice_limit
         self.publication = Path(cache).with_name("current.sqlite")
         self.reader = None
         self.verifier = qualification.OriginalVerifier(catalog, manifest, self.store)
 
     def close(self):
         self.store.close()
+        self.executions = None
         if self.reader is not None:
             self.reader.close()
 
@@ -76,6 +111,14 @@ class EvaluationWorker:
                 if (check := json.loads(data)).get("allowance", 0) == allowance}
 
     def advance(self, lease, *, staging=None):
+        try:
+            return self._advance(lease, staging=staging)
+        except BufferError as exc:
+            if str(exc) != "execution page storage pressure":
+                raise
+            return native_workers.frame_advance(lease, pack(dict(pressure=True)), staging=staging)
+
+    def _advance(self, lease, *, staging=None):
         from .publication import prepare
 
         request, *progress = lease.results
@@ -95,42 +138,55 @@ class EvaluationWorker:
         stamps = {}
         probe_budget = lease.limit
         checking_only = "visible" in state and not state.get("parked")
-        done = state.get("verified", [])
+        pages, gaps, resolved = [], [], []
+        work_id = lease.work_id
         checks = {}
         checkpoint = None
         positions = pairs = reused = 0
         extensions = {}
+        observed = Counter()
         unresolved = state.get("blocked", {})
         # Each explicit retry visits each old gap at most once. Newly blocked
         # siblings cannot spin in the same pass, even after a process restart.
         resumed = state.pop("parked", False)
         if resumed:
-            state["retry"] = sorted(unresolved)
-        retry = state.get("retry", [])
-        if "visible" in retry:
-            retry.remove("visible")
-            del unresolved["visible"]
-            state.pop("visible", None)
-            delta = None
+            state.update(repair=state.get("remaining", 0), after="")
+            if "visible" in unresolved:
+                del unresolved["visible"]
+                state.pop("visible", None)
+                delta = None
         published = None
         pending = {}
         # Once matching finishes, late verifier responses cannot change
         # the correction candidates or the visible match classification.
         comparisons = []
         comparison_positions = visible_positions = 0
-        fallback = False
+        fallback = visible_veto = False
         if "probes" in state:
             delta = state["comparing"]
         elif "comparing" in state:
             delta = state["comparing"]
-            group.recipients = tuple(delta["survivors"])
-            info = rewrite.advance_comparison(self.verifier.reader, group, delta, state.get("pair"),
+            hits = _ComparisonMembers(self._reader(), work_id, group.work, delta["window"], observed)
+            scope = dict(delta, survivors=hits)
+            info = rewrite.advance_comparison(self.verifier.reader, group, scope, state.get("pair"),
                                               lease.limit, cache=self.store)
             comparison_positions = info["positions"]
             comparisons = info["comparisons"]
+            # The early gate is a subset of the full audit. Keep witnesses
+            # separately only when the audit did not recover those effects
+            # (for instance, if its source became unavailable).
+            if state.get("early"):
+                for row in comparisons:
+                    effects = row["evidence"].get("effects", {}).keys()
+                    state["early"] = [gate for gate in state["early"] if gate["proposal"] != row["proposal"]
+                                      or not gate["evidence"]["effects"].keys() <= effects]
+                if info["complete"]:
+                    comparisons.extend(state.pop("early"))
             state["pair"] = info["checkpoint"]
             if info["complete"]:
-                fallback = not info["accepted"] or state.pop("probe_failed", False)
+                state["full"] = True
+                visible_veto = state.pop("probe_failed", False)
+                fallback = visible_veto or not info["accepted"]
                 state["visible"] = published = state.pop("comparing")
                 state.pop("pair")
         elif delta is None:
@@ -145,32 +201,42 @@ class EvaluationWorker:
                            if all(i in by_index for i, _ in self.index.prompt(e))}
                 delta["behaviors"] = sorted({address(encode([(i, by_index[i]) for i, _ in self.index.prompt(e)]))
                                               for e in settled})
-            if review and not review.get("universal"):
-                delta["survivors"] = [e for e in delta["survivors"] if e == review["entry"]]
             stalled = not delta["complete"] and (not delta["new_calls"] or delta.get("worker_failure"))
             if delta["complete"] or stalled:
+                fresh = delta["survivors"]
+                if state.get("pages"):
+                    # This union is necessary only once per repaired visible layout.
+                    prior_hits = {e for data, in self._reader().execute(
+                        "SELECT data FROM work_pages WHERE work=?", (work_id,)) for e in unpack(data)[0]}
+                    fresh = sorted(set(fresh) - prior_hits)
                 if not review and not payload.get("fallback"):
-                    prior = state.get("delivered", {})
+                    prior = set(state.get("delivered", payload.get("skip_origins", ())))
+                    skip = set(payload.get("skip_hits", ()))
                     correction = dict(delta, origins={e: s for e, s in settled.items() if e not in prior},
-                                      survivors=sorted(set(delta["survivors"]) - set(state.get("hits", ()))))
-                    state.update(delivered=sorted(set(prior) | settled.keys()), hits=delta["survivors"])
+                                      survivors=[e for e in fresh if e not in skip])
                 changed = any(map(rewrite.changed, group.proposals))
                 # Every changed candidate reaching qualification gets a full
                 # paired check. Pure training misses need no b-file scan.
                 full = bool(payload.get("compare") or delta["survivors"])
-                probes = rewrite.visible_probes(group, delta, answers, full) if changed else None
+                if changed:
+                    seen = set(state.get("guarded", ()))
+                    answers = [a for a in answers if a["index"] not in seen]
+                    probes = rewrite.visible_probes(group, delta, answers, full, gate=correction is not None)
+                    if probes:
+                        state["guarded"] = sorted(seen | set(probes["indices"]))
+                delta["survivors"] = fresh
                 if changed and (probes or full):
+                    delta["origins_compared"] = bool(state.get("full"))
                     state["comparing"] = delta
                     if probes:
                         state["probes"] = probes
+                        state["correction"], correction = correction, None
                 else:
                     state["visible"] = published = delta
             if stalled:
                 unresolved["visible"] = dict(positions=delta["missing_origin_positions"],
                     layouts=delta["unresolved"], reasons=sorted({r["outcome"] for r in answers
                     if r["outcome"] not in ("value", "invalid_operation")}))
-        else:
-            group.recipients = tuple(delta["survivors"])
         if "probes" in state:
             group.recipients = tuple(delta["survivors"])
             probes = state["probes"]
@@ -178,12 +244,36 @@ class EvaluationWorker:
             if result is not None:
                 del state["probes"]
                 comparisons = result
-                failed = any(row["evidence"]["disposition"] not in ("agreement", "improvement") for row in result)
+                early = probes["witnesses"]
+                if early:
+                    state["early"] = early
+                failed = any(row["evidence"]["disposition"] not in ("agreement", "improvement")
+                             for row in (*result, *early))
+                delayed = state.pop("correction", None)
+                if not failed:
+                    correction = delayed
                 if probes["full"]:
                     state["probe_failed"] = failed
                 else:
-                    fallback = failed
+                    fallback = visible_veto = failed
                     state["visible"] = published = state.pop("comparing")
+        if correction is not None:
+            prior = set(state.get("delivered", payload.get("skip_origins", ())))
+            state["delivered"] = sorted(prior | correction["origins"].keys())
+
+        # Write the membership exactly once, before any long b-file walk.
+        # Both the comparison and the verifier subsequently seek by page.
+        if ("comparing" in state and "probes" not in state or published is not None) and "window" not in delta:
+            hits = delta.pop("survivors")
+            number = state.get("pages", 0)
+            delta["window"] = [number, len(hits), address(encode(hits))]
+            for i in range(0, len(hits), MEMBERS_PER_PAGE):
+                members = hits[i:i + MEMBERS_PER_PAGE]
+                pages.append((number, members, group.work.membership(members)))
+                if review and not review.get("universal") and review["entry"] in members:
+                    delta["recipient_page"] = number
+                number += 1
+            state["pages"] = number
         decisions = state.setdefault("decisions", {})
         for row in comparisons:
             evidence = row["evidence"]
@@ -197,6 +287,10 @@ class EvaluationWorker:
             decision["scopes"][key] = decision["scopes"].get(key, 0) + 1
         final = state.pop("decisions") if published is not None else {}
         if published is not None:
+            matched = published["window"][1]
+            if review and not review.get("universal"):
+                matched = int("recipient_page" in published)
+                state["next"] = [published.get("recipient_page", state["pages"]), 0]
             for proposal in group.proposals:
                 if rewrite.changed(proposal):
                     final.setdefault(proposal["id"], dict(scopes={}, disposition="unchecked"))
@@ -209,74 +303,93 @@ class EvaluationWorker:
                           comparison_positions=comparison_positions, visible_comparison_positions=visible_positions)
             return native_workers.frame_advance(lease, pack(dict(
                 fallback=fallback, comparisons=comparisons, decisions=final,
+                veto=dict(delivered=state.get("delivered", ()), first=published["window"][0]) if visible_veto else None,
                 correction=correction, counts=counts)), staging=staging)
         stage = "group"
         if "visible" in state:
-            stage = "check"
-            if published is None or not delta["survivors"]:
+            if published is not None:
+                state["visible"] = dict(unresolved=published["unresolved"])
+                state["remaining"] = state.get("remaining", 0) + matched
+                if not published["unresolved"]:
+                    state.pop("guarded", None)
+                    state.pop("delivered", None)
+            else:
+                number, offset = state.get("next", (0, 0))
+                active = state.pop("active", None)
                 resume = state.get("checkpoint")
-                remaining = set(delta["survivors"]) - set(done) - unresolved.keys()
-                if retry and not resume:
-                    entry = retry.pop(0)
-                    blocked = unresolved.pop(entry)
-                    state["active"] = [entry]
-                    resume = blocked.get("cursor")
-                    remaining.add(entry)
-                if remaining:
-                    # Limit reader setup, stamp reads and receipt payload independently
-                    # of the position budget. A native cursor belongs to this exact set.
-                    active = state.pop("active", None) or sorted(remaining)[:64]
-                    group.recipients = tuple(active)
-                    if not resume and not state.get("started"):
-                        resume = (review or {}).get("checkpoint")
-                    state["started"] = True
-                    probes = [(e, n) for e, n in payload.get("probes", ()) if e in active] if not resume else []
-                    committed = self.committed(payload["identity"], active, allowance) if not resume and not probes else None
-                    checking = self.verifier.start(group, checkpoint=resume, escalating=True,
-                                                   exclusive=True, allowance=allowance, probes=probes, committed=committed)
-                    result = checking.advance(lease.limit)
-                    checks = result["checks"]
-                    stamps = result["stamps"]
-                    extensions = qualification.observe_extensions(self.store, group, checks)
-                    positions = result["positions"]
-                    pairs = result.get("pairs", 0)
-                    reused = len(result["reused"])
-                    pending = result["pending"]
-                    if pending:
-                        checkpoint = checking.pending.checkpoint()
-                        state["active"] = sorted(pending)
-                    for entry, check in checks.items():
-                        if check["first_unresolved"] is not None:
-                            unresolved[entry] = dict(check=check, cursor=result.get("suspended", {}).get(entry))
-                    if set(checks) | set(pending) != set(active) or set(checks) & set(pending):
-                        raise ValueError("missing recipient in continuation")
-                stage = "check" if retry or remaining - checks.keys() else "finished"
+                if active:
+                    number = state["page"]
+                elif state.get("repair"):
+                    entry, number, saved = self._reader().execute(
+                        "SELECT entry,page,cursor FROM work_gaps WHERE work=? AND entry>? ORDER BY entry LIMIT 1",
+                        (work_id, state["after"])).fetchone()
+                    active = [entry]
+                    resume = unpack(saved) if saved else None
+                    state["after"] = entry
+                    state["repair"] -= 1
+                members = _members(self._reader(), work_id, group.work, number, observed)
+                if not active and review and not review.get("universal"):
+                    active = [review["entry"]]
+                    state["next"] = [state["pages"], 0]
+                if not active:
+                    # A pressure retry reduces reader count as well as positions.
+                    width = min(self.page_size, max(1, 64 * lease.limit // self.slice_limit))
+                    active = members[offset:offset + width]
+                    end = offset + len(active)
+                    state["next"] = [number + 1, 0] if end == len(members) else [number, end]
+                observed.update(recipient_opens=len(active))
+                group.recipients = tuple(active)
+                if not resume and not state.get("started"):
+                    resume = (review or {}).get("checkpoint")
+                state["started"] = True
+                probes = [(e, n) for e, n in payload.get("probes", ()) if e in active] if not resume else []
+                committed = self.committed(payload["identity"], active, allowance) if not resume and not probes else None
+                checking = self.verifier.start(group, checkpoint=resume, escalating=True, exclusive=True,
+                                               allowance=allowance, probes=probes, committed=committed)
+                result = checking.advance(lease.limit)
+                checks = result["checks"]
+                stamps = result["stamps"]
+                extensions = qualification.observe_extensions(self.store, group, checks)
+                positions, pairs = result["positions"], result.get("pairs", 0)
+                reused = len(result["reused"])
+                observed.update(result["observations"])
+                pending = result["pending"]
+                if set(checks) | set(pending) != set(active) or set(checks) & set(pending):
+                    raise ValueError("missing recipient in continuation")
+                if pending:
+                    checkpoint = checking.previous
+                    state.update(active=sorted(pending), page=number)
+                for entry, check in checks.items():
+                    if check["first_unresolved"] is not None:
+                        gaps.append((entry, number, check["stop_reason"], result["suspended"].get(entry)))
+                    else:
+                        resolved.append(entry)
+                state["remaining"] -= len(resolved)
+            more = state.get("repair") or pending or state.get("next", (0,))[0] < state["pages"]
+            stage = "check" if more else "finished"
         stats = json.loads(group.work.stats())
         status = "ready"
         if stage == "finished":
-            status = "parked" if unresolved else "finished"
+            status = "parked" if unresolved or state.get("remaining") else "finished"
         if status != "finished":
             if not checking_only:
-                state["owner"] = base64.b64encode(group.work.snapshot()).decode()
-            state.update(parked=status == "parked",
-                         verified=sorted(set(done) | {e for e in checks if e not in unresolved}),
-                         checkpoint=checkpoint, blocked=unresolved)
+                paged = "visible" in state or "window" in state.get("comparing", {})
+                state["owner"] = base64.b64encode(group.work.snapshot(paged=paged)).decode()
+            state.update(parked=status == "parked", checkpoint=checkpoint, blocked=unresolved)
         batch = prepare(group, checks, epoch=payload["epoch"]) if checks or published else None
         observations = Counter(extensions, resumed=int(resumed))
         if published is not None:
-            observations.update(visible_recipients=len(published["survivors"]),
+            observations.update(visible_recipients=matched,
                                 exclusions=published["excluded"], unresolved=published["unresolved"])
         for check in checks.values():
             observations["stop_" + check["stop_reason"]] += 1
-            observations["sparse"] += len(check.get("sparse", ()))
-            for retry in check.get("retries", []):
-                for limit, _ in retry["attempts"]:
-                    observations[f"tier_{limit}"] += retry["end"] - retry["start"]
+        observations.update(observed)
         observations.update(maintenance_slices=int(bool(review)), comparison_positions=comparison_positions,
                             visible_comparison_positions=visible_positions)
         observations["programs"] = int(status == "finished")
         payload = pack(dict(publication=batch, stamps=stamps, comparisons=comparisons, decisions=final,
-                            correction=correction, status=status, stage=stage,
+                            correction=correction, status=status, stage=stage, pages=pages,
+                            gaps=gaps, resolved=resolved if "after" in state else [],
                             progress=state if status != "finished" else None,
                             counts=dict(guest_calls=stats["calls"] + stats.get("comparison_calls", 0),
                                         fuel=stats["fuel_used"] + stats.get("comparison_fuel", 0),
@@ -288,23 +401,24 @@ class EvaluationWorker:
 class FittedReplay:
     """Own proposal admission, visible delivery and publication at one boundary."""
 
-    def __init__(self, catalog, root, *, restore=False, rules=None, epoch=None, compare_rewrites=False, detailed=False, **limits):
+    def __init__(self, catalog, root, *, restore=False, rules=None, epoch=None, compare_rewrites=False,
+                 detailed=False, timing=None, execution_bytes=128 << 20, **limits):
         from .obligations import WorkLedger
         from .publication import Publisher
-        from .state import RecoveryPoints
+        from .state import RecoveryPoints, ensure_durable_directory
 
         self.profile = {}
         self.detailed = detailed
         index_start = time.monotonic_ns() if detailed else None
         self.root = Path(root)
         self.catalog = Path(catalog)
-        self.root.mkdir(parents=True, exist_ok=True)
+        ensure_durable_directory(self.root)
         self.rules = tuple(_native.DISCOVERY_REWRITE_RULES if rules is None else rules)
         self.compare_rewrites = compare_rewrites
         self.saved = None
         self.generation = 0
         self.rejected = []
-        self.points = RecoveryPoints(self.root)
+        self.points = RecoveryPoints(self.root, timing=timing)
         with ExitStack() as stack:
             guard = stack.enter_context((self.root / "publisher.lock").open("a+b"))
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -325,16 +439,12 @@ class FittedReplay:
             if not (directory / "projection.json").exists():
                 matching.project_catalog(catalog, directory)
             self.snapshot = matching.read_projection(directory)
-            path = directory / "ranges.json"
-            if not path.exists():
-                from .state import fsync_directory
-                temp = directory / "pending"
-                temp.write_bytes(encode(matching.build_ranges(directory, self.snapshot)))
-                temp.replace(path)
-                fsync_directory(directory)
-            ranges = json.loads(path.read_bytes())
+            ranges = matching.cached_ranges(directory, self.snapshot)
             mapping = stack.enter_context(matching.open_ranges(directory, ranges))
-            self.worker_args = (str(catalog), self.snapshot, mapping, ranges["digest"], str(self.root / "cache.sqlite"))
+            page_size = min(64, max(1, limits.get("max_bytes", 256 << 20) // 1024))
+            self.worker_args = (str(catalog), self.snapshot, mapping, ranges["digest"],
+                                str(self.root / "cache.sqlite"), execution_bytes, page_size,
+                                limits.get("slice_limit", 256))
             self.worker = EvaluationWorker(*self.worker_args)
             stack.callback(self.worker.close)
             self.index = self.worker.index
@@ -346,7 +456,8 @@ class FittedReplay:
             self.db = db = sqlite3.connect(self.root / "current.sqlite", isolation_level=None)
             stack.callback(db.close)
             if restore:
-                record, self.saved, self.rejected = self.points.restore(db, self.configuration)
+                record, self.saved, self.rejected = self.points.restore(
+                    db, self.configuration, projection=(self.index, self.snapshot))
                 self.generation = record["generation"]
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
@@ -363,6 +474,25 @@ class FittedReplay:
                 CREATE TABLE IF NOT EXISTS rewrite_decisions(proposal TEXT PRIMARY KEY, disposition TEXT, scopes TEXT);
                 CREATE TABLE IF NOT EXISTS verified_source(evaluation TEXT, entry TEXT, stamp TEXT,
                                                           PRIMARY KEY(evaluation,entry));
+            """)
+            if "slot" not in {row[1] for row in db.execute("PRAGMA table_info(visible_order)")}:
+                db.execute("ALTER TABLE visible_order ADD COLUMN slot INTEGER")
+                db.execute("ALTER TABLE visible_order ADD COLUMN born INTEGER DEFAULT 0")
+            db.executescript("""
+                CREATE INDEX IF NOT EXISTS delivery_fifo ON visible_order(coalesce(slot,seq),seq);
+                CREATE INDEX IF NOT EXISTS delivery_age ON visible_order(born);
+                CREATE TABLE IF NOT EXISTS visible_load(id INTEGER PRIMARY KEY CHECK(id=1), n INTEGER, bytes INTEGER);
+                INSERT OR REPLACE INTO visible_load SELECT 1,count(*),
+                    coalesce(sum(length(request)+coalesce(length(delta),0)),0) FROM visible_order;
+                CREATE TRIGGER IF NOT EXISTS reserve_delivery AFTER INSERT ON visible_order BEGIN
+                  UPDATE visible_load SET n=n+1,bytes=bytes+length(new.request)+coalesce(length(new.delta),0);
+                END;
+                CREATE TRIGGER IF NOT EXISTS update_delivery AFTER UPDATE OF delta ON visible_order BEGIN
+                  UPDATE visible_load SET bytes=bytes+length(new.delta)-coalesce(length(old.delta),0);
+                END;
+                CREATE TRIGGER IF NOT EXISTS release_delivery AFTER DELETE ON visible_order BEGIN
+                  UPDATE visible_load SET n=n-1,bytes=bytes-length(old.request)-coalesce(length(old.delta),0);
+                END;
             """)
             db.execute("INSERT OR IGNORE INTO replay_inputs VALUES(1,?)", (encode(self.configuration),))
             if db.execute("SELECT config FROM replay_inputs").fetchone()[0] != encode(self.configuration):
@@ -418,7 +548,7 @@ class FittedReplay:
                     key = address(request)
                     self.ledger.submit(key, key.encode(), [(0, self.snapshot["coverage"]["available"])],
                                        results=(request,), execution_key=group.identity)
-                    self.db.execute("INSERT INTO visible_order(work,request) VALUES(?,?)", (key, request))
+                    self._reserve_visible(key, request)
                     count += 1
                     admitted += len(new)
             self.count(arrivals=admitted, failed_fits=failures, groups=count)
@@ -430,7 +560,7 @@ class FittedReplay:
         self.db.executemany("""INSERT INTO evaluation_counts VALUES(?,?)
             ON CONFLICT(key) DO UPDATE SET n=n+excluded.n""", ((k, n) for k, n in values.items() if n))
 
-    def _restore_originals(self, lease):
+    def _restore_originals(self, lease, veto=None):
         batch = matching.FittedBatch(self.index, self.snapshot, rules=(), policy=self.configuration["policy"])
         payload = unpack(lease.results[0])
         for proposal in payload["proposals"]:
@@ -441,30 +571,43 @@ class FittedReplay:
                            policy=proposal["policy"], rng_ref=proposal["rng_ref"], structure=proposal["structure"],
                            assignment=proposal["assignment"], executable=proposal["rewrite"]["original"]["executable"],
                            fit_inputs=proposal.get("fit_inputs"))
+        # Only a visible veto transfers the slot. A hidden veto must
+        # leave previously approved feedback alone, even behind a slow head.
+        seat = None
+        skip = {}
+        if veto is not None:
+            row = self.db.execute("""DELETE FROM visible_order WHERE work=?
+                                  RETURNING coalesce(slot,seq),born,delta""", (lease.work_id,)).fetchone()
+            seat = row[:2] if row else None
+            # A later layout can fail after earlier corrections were already
+            # consumed. Recompute pending corrections, never repeat consumed ones.
+            if veto["delivered"] or veto["first"]:
+                pending = unpack(row[2]) if row and row[2] else {}
+                hits = {e for data, in self.db.execute("SELECT data FROM work_pages WHERE work=? AND page<?",
+                        (lease.work_id, veto["first"])) for e in unpack(data)[0]}
+                skip = dict(skip_origins=sorted(set(veto["delivered"]) - set(pending.get("origins", ()))),
+                            skip_hits=sorted(hits - set(pending.get("survivors", ()))))
         self.ledger.finish(lease)
-        # Stage split fallbacks as a chain occupying the same ledger slot.
-        chain = []
         for group in batch.start(prepare=False):
-            restored = dict(group_payload(group, group.proposals), epoch=self.publisher.epoch, fallback=True,
-                            probes=payload.get("probes", ()))
+            restored = dict(group_payload(group, group.proposals), epoch=self.publisher.epoch,
+                            fallback=veto is None, probes=payload.get("probes", ()), **skip)
             target = payload.get("review")
             if target:
-                # The old selected executable and its survivor set no longer
-                # apply. Bind the replacement work to the post-withdrawal view.
                 restored["review"] = dict(target, checkpoint=None, universal=True,
                                           generation=self.publisher.generation)
-            chain.append((restored, base64.b64encode(group.identity).decode()))
-        self._next_original(lease, chain)
+            self._next_original(lease, restored, group.identity, seat)
 
-    def _next_original(self, lease, chain):
-        restored, identity = chain[0]
-        if len(chain) > 1:
-            restored["remaining"] = chain[1:]
+    def _next_original(self, lease, restored, identity, seat=None):
+        # Split *within* the admitted reservation. Each original now has
+        # its own lease, allowance and retry cursor, including parked ones.
         data = pack(restored)
         key = address(data)
         target = restored.get("review")
         self.ledger.submit(key, key.encode(), lease.spans, queue="maintenance" if target else "fresh",
-                           results=(data,), execution_key=base64.b64decode(identity), successor=True)
+                           results=(data,), execution_key=identity, successor=True,
+                           allowance=lease.allowance)
+        if seat:
+            self._reserve_visible(key, data, seat)
         if target:
             self.service.replace_work(lease.work_id, key, len(data))
 
@@ -489,40 +632,69 @@ class FittedReplay:
             if self.ledger.get(lease.work_id).state == "parked":
                 # A failed reader cannot pin later settled visible deliveries.
                 self.db.execute("DELETE FROM visible_order WHERE work=? AND delta IS NULL", (lease.work_id,))
-                self._flush_visible()
+
+    def _visible_usage(self):
+        return self.db.execute("""SELECT n,bytes,
+            coalesce((SELECT tick FROM work_clock)-(SELECT min(born) FROM visible_order),0)
+            FROM visible_load""").fetchone()
+
+    def _reserve_visible(self, key, request, seat=None, *, repair=False):
+        n, used, _ = self._visible_usage()
+        # Preserve a reply reserve and a second admission window for
+        # already accepted owners returning from the parked ledger.
+        cap = self.ledger.max_bytes
+        if (not seat and (n >= (1 + repair) * self.ledger.max_pending or not repair and used >= cap // 2)
+                or used + len(request) > cap):
+            raise WorkPressure("consume pending visible results before intake")
+        slot, born = seat or (None, self.ledger._clock()[0])
+        self.db.execute("INSERT INTO visible_order(work,request,slot,born) VALUES(?,?,?,?)",
+                        (key, request, slot, born))
 
     def _correction(self, lease, delta):
-        # Reserve the delivery position at admission, before either reader sees
-        # verifier-only data. A replayed fallback has no second correction.
         if delta is None:
             return
         inserted = self.db.executemany("INSERT OR IGNORE INTO visible_behaviors VALUES(?)",
                                        ((bytes.fromhex(d),) for d in delta.pop("behaviors", ())))
         self.count(behaviors=inserted.rowcount)
-        if not self.db.execute("UPDATE visible_order SET delta=? WHERE work=?",
-                               (pack(delta), lease.work_id)).rowcount:
-            self.db.execute("INSERT INTO visible_order(work,request,delta) VALUES(?,?,?)",
-                            (lease.work_id, lease.results[0], pack(delta)))
-        self._flush_visible()
+        row = self.db.execute("SELECT seq,delta FROM visible_order WHERE work=?", (lease.work_id,)).fetchone()
+        if row is None:
+            self._reserve_visible(lease.work_id, lease.results[0], repair=True)
+        elif row[1] is not None:
+            pending = unpack(row[1])
+            for entry, score in pending["origins"].items():
+                if delta["origins"].setdefault(entry, score) != score:
+                    raise ValueError("conflicting pending visible correction")
+            delta["survivors"] = sorted(set(pending["survivors"]) | set(delta["survivors"]))
+        packed = pack(delta)
+        self.db.execute("UPDATE visible_order SET delta=? WHERE work=?", (packed, lease.work_id))
+        # One bounded head reply can always open the FIFO. No later reply
+        # can use this reserve, even after the original work has retired.
+        if self._visible_usage()[1] > self.ledger.max_bytes:
+            head = self.db.execute("""SELECT work FROM visible_order
+                                    ORDER BY coalesce(slot,seq),seq LIMIT 1""").fetchone()
+            if head != (lease.work_id,) or len(packed) > self.ledger.max_bytes:
+                raise WorkPressure("visible delivery budget exhausted")
 
-    def _flush_visible(self):
-        for seq, request, data in self.db.execute("SELECT seq,request,delta FROM visible_order ORDER BY seq"):
-            if data is None:
-                break
-            self.db.execute("INSERT INTO visible_delivery(request,delta) VALUES(?,?)", (request, data))
-            self.db.execute("DELETE FROM visible_order WHERE seq=?", (seq,))
-
-    def _load(self, lease, progress):
+    def _load(self, lease, reply):
+        progress = reply["progress"]
         delta = progress.get("visible", progress.get("comparing", {}))
-        gaps = Counter()
-        for entry, gap in progress.get("blocked", {}).items():
-            if entry == "visible":
-                gaps.update(gap["reasons"])
-            else:
-                gaps[gap["check"]["stop_reason"]] += 1
-        n = len(set(delta.get("survivors", ())) - set(progress.get("verified", ())))
+        gaps = Counter(progress.get("blocked", {}).get("visible", {}).get("reasons", ()))
+        key = lease.work_id
+        # Pages and exceptional cursors belong to the work, not the
+        # disposable tested-result store. Charge them until its last reader.
+        for number, members, seal in reply["pages"]:
+            self.db.execute("INSERT INTO work_pages VALUES(?,?,?)", (key, number, pack([members, seal])))
+        if reply["resolved"]:
+            self.db.executemany("DELETE FROM work_gaps WHERE work=? AND entry=?",
+                                ((key, entry) for entry in reply["resolved"]))
+        for entry, number, reason, cursor in reply["gaps"]:
+            self.db.execute("INSERT OR REPLACE INTO work_gaps VALUES(?,?,?,?,?)",
+                            (key, entry, number, reason, pack(cursor) if cursor else None))
+        matched = delta["window"][1] if "window" in delta else len(delta.get("survivors", ()))
         self.db.execute("UPDATE work_load SET recipients=?,unresolved=?,gaps=? WHERE id=?",
-                        (n, delta.get("unresolved", 0), json.dumps(gaps), lease.work_id))
+                        (progress.get("remaining", 0) + matched, delta.get("unresolved", 0), json.dumps(gaps), key))
+        if reply["pages"] or reply["gaps"] or reply["resolved"]:
+            self.ledger.check_storage()
 
     def _profile_solver(self, lease, reply=None, receipts=None):
         profile = getattr(self, "solver_profile", None)
@@ -541,6 +713,8 @@ class FittedReplay:
         start = time.monotonic_ns() if self.detailed else None
         def commit(payload, checksum):
             reply = unpack(payload)
+            if reply.get("pressure"):
+                raise WorkPressure("execution page storage pressure")
             self.worker.verifier.validate()
             sql_start = time.monotonic_ns() if self.detailed else None
             with publication_transaction(self.db):
@@ -568,13 +742,21 @@ class FittedReplay:
                     self.db.execute("INSERT OR REPLACE INTO rewrite_decisions VALUES(?,?,?)",
                                     (identity, verdict, json.dumps(decision["scopes"])))
                     self.count(**{f"rewrite.{channel}.selection_{verdict}": 1})
+                inserted = []
                 for row in reply["comparisons"]:
                     row["channel"] = channel
                     if target:
                         row["job"] = target["job"]
-                    self.db.execute("INSERT INTO comparison_log VALUES(?,?)", (row["key"], pack(row)))
+                    if not self.db.execute("INSERT OR IGNORE INTO comparison_log VALUES(?,?)",
+                                           (row["key"], pack(row))).rowcount:
+                        old = unpack(self.db.execute("SELECT data FROM comparison_log WHERE key=?",
+                                                     (row["key"],)).fetchone()[0])
+                        if dict(old, status=row["status"]) != row:
+                            raise ValueError("conflicting comparison receipt")
+                        continue
+                    inserted.append(row)
                     rewrite_failures.revoke_on_difference(self, row)
-                rewrite_metrics.record(self.db, channel, reply["comparisons"])
+                rewrite_metrics.record(self.db, channel, inserted)
                 if target and target.get("stage_only") and "fallback" in reply:
                     proposals = unpack(lease.results[0])["proposals"]
                     original = reply["fallback"] or rewrite_failures.affected_selection(self.db, proposals)
@@ -586,14 +768,14 @@ class FittedReplay:
                 batch = reply.get("publication")
                 if reply.get("fallback") or batch and rewrite_failures.affected_selection(self.db, batch["proposals"]):
                     self.count(spill_bytes=spilled, **reply["counts"])
-                    self._restore_originals(lease)
+                    self._restore_originals(lease, reply.get("veto"))
                     self._profile_solver(lease, dict(reply, status="ready"))
                     return checksum
                 if reply["status"] == "finished":
                     self.ledger.finish(lease)
-                    remaining = unpack(lease.results[0]).get("remaining")
-                    if remaining:
-                        self._next_original(lease, remaining)
+                    # Finish an already admitted chain from an earlier save.
+                    for original, identity in unpack(lease.results[0]).get("remaining", ()):
+                        self._next_original(lease, original, base64.b64decode(identity))
                 else:
                     parked = reply["status"] == "parked"
                     self.ledger.yield_work(lease, cursor=lease.cursor + 1,
@@ -603,7 +785,7 @@ class FittedReplay:
                 batch = reply["publication"]
                 receipts = {}
                 if reply.get("progress"):
-                    self._load(lease, reply["progress"])
+                    self._load(lease, reply)
                 if batch is not None and (not target or batch["checks"]):
                     receipts = self.publisher.publish(batch)
                     self.db.executemany("INSERT OR REPLACE INTO verified_source VALUES(?,?,?)",
@@ -618,7 +800,8 @@ class FittedReplay:
                               request_bytes=sum(map(len, lease.results)), reply_bytes=len(payload),
                               continuation_bytes=len(pack(reply["progress"])) if reply["progress"] else 0,
                               **{k: reply["counts"].get(k, 0) for k in
-                                 ("guest_calls", "pairs", "fuel", "positions", "retries")})
+                                 ("guest_calls", "pairs", "fuel", "positions", "retries",
+                                  "recipient_pages", "recipient_page_bytes", "recipient_opens")})
             return checksum
 
         try:
@@ -639,6 +822,17 @@ class FittedReplay:
             self.ledger.interrupt(lease)
             raise
         return True
+
+    def dispatch_training(self, pool, seats):
+        # Fill only an idle worker's next native batch. Queueing another
+        # batch behind it would take custody from the cancelable ledger.
+        idle = seats - sum(s.lane == "check" and bool(s.active) for s in pool.slots)
+        if idle <= 0:
+            return
+        review = self.db.execute("SELECT 1 FROM work_items WHERE queue='maintenance' LIMIT 1").fetchone()
+        width = 1 if review else 8
+        free = idle * width - pool.scheduler.depth("evaluation")
+        self.dispatch(pool, pool.depth("evaluation") + max(0, free))
 
     def dispatch(self, pool, capacity):
         while pool.depth("evaluation") < capacity:
@@ -721,7 +915,12 @@ class FittedReplay:
 
     def stats(self):
         data = Counter(dict(self.db.execute("SELECT key,n FROM evaluation_counts")), **self.ledger.stats())
-        data.setdefault("sparse", 0)
+        for key in ("sparse", "pairs", "positions", "checked", "reused", "extension_calls",
+                    "extension_reused", "extension_failures", "guest_calls", "retries", "fuel",
+                    "recipient_pages", "recipient_page_bytes", "recipient_opens"):
+            data.setdefault(key, 0)
+        data["pending_visible"], data["visible_bytes"], data["visible_age"] = self._visible_usage()
+        data["execution_bytes"] = self.worker.executions.bytes()
         data["offered"], data["sampled"], data["used"] = self.db.execute(
             "SELECT offered,sampled,used FROM learning_state").fetchone()
         data["offered_entries"], data["sampled_entries"], data["used_entries"] = self.db.execute(
@@ -731,6 +930,8 @@ class FittedReplay:
         for key, n in self.db.execute("""SELECT j.key,sum(j.value) FROM work_load, json_each(gaps) j
                                        WHERE gaps!='{}' GROUP BY j.key"""):
             data["pending_" + key] = n
+        for reason, n in self.db.execute("SELECT reason,count(*) FROM work_gaps GROUP BY reason"):
+            data["pending_" + reason] += n
         for key in ("missing_source", "stale", "memory_exhausted", "fuel_exhausted", "worker_failure"):
             data[key] += data["stop_" + key]
         data["missing_source"] += data["stop_source_unavailable"]
@@ -753,9 +954,32 @@ class FittedReplay:
             data[f"rewrite.{channel}.{metric}"] = n
         return data
 
-    def save(self, bundle):
-        return self.points.save(self.db, dict(configuration=self.configuration,
-                                               roots=self.publisher.roots()), bundle)
+    def save(self, bundle, *, summary=None, reuse_learner=False):
+        manifest = dict(configuration=self.configuration, roots=self.publisher.roots())
+        return self.points.save(self.db, manifest, bundle, summary=summary, reuse_learner=reuse_learner)
+
+    def feedback_ready(self):
+        if self.db.execute("SELECT 1 FROM visible_delivery LIMIT 1").fetchone():
+            return True
+        row = self.db.execute("""SELECT delta IS NOT NULL FROM visible_order
+                               ORDER BY coalesce(slot,seq),seq LIMIT 1""").fetchone()
+        return bool(row and row[0])
+
+    def deliveries(self, limit=64):
+        # Consume old queued replies before opening the current admission FIFO.
+        # Delete after the consumer returns so a failed delivery is recoverable.
+        for table, order in (("visible_delivery", "seq"), ("visible_order", "coalesce(slot,seq),seq")):
+            while limit:
+                head = self.db.execute(f"SELECT seq,request,delta FROM {table} ORDER BY {order} LIMIT 1").fetchone()
+                if not head:
+                    break
+                seq, request, delta = head
+                if delta is None:
+                    return
+                yield unpack(request)["proposals"], unpack(delta)
+                self.db.execute(f"DELETE FROM {table} WHERE seq=?", (seq,))
+                limit -= 1
+
 
 def worker_slice(worker, job):
     lease = job["lease"]
@@ -781,8 +1005,8 @@ def worker_slice(worker, job):
 class CurrentArchive(FittedReplay):
     """One committed work image alongside each learner and its search position."""
 
-    def __init__(self, catalog, root, *, epoch=None, detailed=False):
-        super().__init__(catalog, root, restore=None, slice_limit=256, epoch=epoch, detailed=detailed)
+    def __init__(self, catalog, root, *, epoch=None, detailed=False, timing=None):
+        super().__init__(catalog, root, restore=None, slice_limit=256, epoch=epoch, detailed=detailed, timing=timing)
         try:
             self.staging = self.db
             self.db.executescript("""
@@ -800,7 +1024,8 @@ class CurrentArchive(FittedReplay):
     def previous(self, reason):
         """Reset from another complete pair under the same writer lock."""
         self.rejected.append((self.generation, reason))
-        record, self.saved, rejected = self.points.restore(self.db, self.configuration, before=self.generation)
+        record, self.saved, rejected = self.points.restore(
+            self.db, self.configuration, before=self.generation, projection=(self.index, self.snapshot))
         self.rejected.extend(rejected)
         self.generation = record["generation"]
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -852,7 +1077,7 @@ class CurrentArchive(FittedReplay):
         proof = self.publisher.verdict(self.view.support[entry, structure], supporting_only=True)
         return retained.donor_parent(proof, self.db)
 
-    def publish(self, bundle, progress, elapsed):
+    def publish(self, bundle, progress, elapsed, *, reuse_learner=False):
         records = self.points._records()
         n = int(records[0].name[:16]) + 1 if records else 1
         with publication_transaction(self.db):
@@ -863,11 +1088,6 @@ class CurrentArchive(FittedReplay):
         with publication_transaction(self.db):
             self.db.execute("DELETE FROM training_status")
             self.db.execute("INSERT INTO training_status VALUES(?)", (encode(summary).decode(),))
-        self.generation = self.save(dict(bundle=bundle, summary=summary))["generation"]
+        self.generation = self.save(dict(bundle=bundle), summary=summary, reuse_learner=reuse_learner)["generation"]
         if hasattr(self, "service"):
             self.service.committed(self.generation)
-
-    def deliveries(self):
-        for seq, request, delta in self.db.execute("SELECT * FROM visible_delivery ORDER BY seq").fetchall():
-            yield unpack(request)["proposals"], unpack(delta)
-            self.db.execute("DELETE FROM visible_delivery WHERE seq=?", (seq,))
