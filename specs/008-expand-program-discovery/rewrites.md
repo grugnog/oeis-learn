@@ -407,3 +407,78 @@ with path.open("x") as output:
 with path.open() as log:
     print(counts, audit(log, counts, expected))
 ```
+
+## Convergence check of actual original inputs (T175 and T196)
+
+This additional CPU comparison starts at the **pre-rewrite binding**. The
+incremental study above answers a different question about changes relative
+to 27 switches. Its counts cannot certify original-to-v6 agreement.
+
+Within each existing panel sort by SHA-256 of `original 8 <row number>`.
+Take the first twelve and retain the first additional witness of each
+enabled switch seen alone or in the combined trace. Selection uses syntax
+and the archived original assignment before reading verification outcomes.
+This gives 14 representative and 13 reserved bindings. The reserve is
+disjoint from exploration. It has already been used in earlier studies,
+so this is a small diagnostic check with enriched cases. It cannot estimate
+population incidence. All 135 attempted selections agree with the live
+`select_bound` candidate including the executable, assignment and trace.
+
+| Panel | Switches | Changed | Required pairs | Missing sources | Positions compared | Complete agreements | Inconclusive | Guard CPU seconds |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Representative | Bound conversion | 1 | 29 | 28 | 127 | 1 | 0 | 0.032 |
+| Representative | Dominated store | 0 | 0 | 0 | 0 | 0 | 0 | — |
+| Representative | Unused local | 1 | 32 | 31 | 1,001 | 1 | 0 | 3.075 |
+| Representative | Disjoint literals | 0 | 0 | 0 | 0 | 0 | 0 | — |
+| Representative | All 31 | 8 | 927 | 919 | 5,933 | 8 | 0 | 4.104 |
+| Reserved | Bound conversion | 1 | 125 | 124 | 200 | 1 | 0 | 0.096 |
+| Reserved | Dominated store | 1 | 125 | 124 | 200 | 1 | 0 | 0.111 |
+| Reserved | Unused local | 0 | 0 | 0 | 0 | 0 | 0 | — |
+| Reserved | Disjoint literals | 0 | 0 | 0 | 0 | 0 | 0 | — |
+| Reserved | All 31 | 10 | 1,057 | 1,047 | 83,300 | 8 | 2 | 786.722 |
+
+Each available window covered its complete authenticated source. The 18
+combined windows gave no changed integer or invalid operation. In A387525
+both sides exhausted 9,865 times in 10,001 positions. In A354030 the original
+exhausted 59,292 times and the replacement 56,109 times in 65,539 positions.
+The replacement recovered 3,183 values. Both windows remain inconclusive.
+Thread CPU measures full paired comparisons alone, excluding matching,
+scheduling and contention while descheduled. The long window makes a single
+average misleading. No production speedup is inferred.
+
+The conservative study requires the origin and union of visible matches on
+both sides. In addition to missing files there were 450 and 616 unresolved
+visible recipients respectively, summed over both sides and changed combined
+bindings. Every changed binding kept the original under that test. Production
+checks the selected survivors and each changed origin plus supplemental
+visible probes, with a separate rematch on fallback. The study establishes
+neither safe promotion for uncovered pairs nor the combined policy's yield.
+The four isolated switch trials overlap the combined cases. Disjoint literal
+dispatch alone has no opportunity to eliminate a duplicate pass.
+
+The public boundary tests compare both isolated and combined selections on
+49 signed positions for each of five conversion inputs and three structural
+controls. They include zero and both sides of the signed control boundary.
+They do not substitute for the unavailable catalog windows.
+
+### Reproduce with the current study code
+
+Keep the earlier registration and receipt at their producing revision. Use
+the input variables above and a new private directory. The checker rebuilds
+the bound packages, repeats both visible searches, authenticates available
+inputs, repeats each comparison and derives the decision independently.
+A missing source, omitted entry, changed execution limit or unresolved search
+cannot become a positive result by editing an aggregate count.
+
+```bash
+python "$D/study/rewrites.py" freeze --original "$PRIVATE/current.json"
+python "$D/study/rewrites.py" survey "$EXPORT" "$OLDER_REWRITES" "$PARTS/07-sources-001.zip" > "$PRIVATE/survey.json"
+for cohort in representative reserved
+do
+    python "$D/study/rewrites.py" compare --original "$PRIVATE/current.json" "$PANEL" "$INDEX" \
+        "$EXPORT" "$PRIVATE/$cohort.jsonl" "$cohort" "$PARTS"/07-sources-00?.zip \
+        > "$PRIVATE/$cohort.json"
+done
+python "$D/study/rewrite_receipt.py" --original "$PRIVATE/current.json" "$PANEL" "$EXPORT" \
+    "$PRIVATE/survey.json" "$PRIVATE" "$PRIVATE/receipt.json" "$INDEX" "$PARTS"/07-sources-00?.zip
+```

@@ -675,10 +675,13 @@ reads only count and bytes between reports.
 * [Fitting and allocation](policy-evidence.md) reproduce both fitter
   placements on archived and visible-only generated requests. The
   accepted entry sets were the same with no clear general-solver
-  reduction. Keep fast fitting then Z3. Mature related refits gained
-  54 firsts across seeds vs 33 for control at 272 attempts each. The
-  union was 17 vs 15 entries and one family contributed 16 of the 21
-  gains. All mature timings were contaminated on both attempts.
+  reduction. Keep fast fitting then Z3. In the preliminary mature
+  screen, 17 of the 21 extra first admissions with related refits
+  recovered targets given perfect parents. Among the three unseeded
+  targets, related and control recovered the same two IDs across
+  four seeds, with seven and three occurrences at 272 attempts each.
+  Neither arm recovered one by 40 fits per seed. Neither attempt at
+  mature timing passed isolation.
   Cold-start protection worked. Neither a maturity switch nor a new
   mutation rate is justified yet. Keep the current defaults.
 * These are separate controlled comparisons with the common evaluator.
@@ -874,3 +877,15 @@ comparisons over 216 published positions, four independent recipient
 checks, two eligible entries and no pending work. The existing short
 device profile can report the additional work. No new device trial is
 needed for the rule decision.
+
+
+## Convergence review
+
+See [the dispositions for T165–T221](convergence.md) for the additional
+recovery tests, retry paths, storage and reporting measurements, and
+format boundaries. The [original-input checks](rewrites.md#convergence-check-of-actual-original-inputs-t175-and-t196)
+supersede use of the incremental simplifier result as evidence of direct
+agreement. The [revised policy evidence](policy-evidence.md) separates
+targets with and without archived answers supplied to the search. Neither
+these CPU checks nor the [live retrieval measurements](related-evidence.md)
+support changing the default allocation or claiming device acceptance.

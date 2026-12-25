@@ -51,7 +51,7 @@ If the solver sets `b = 0` in `a * n + b`, the [simplifier](crates/oeis-core/src
 
 The learner [simplifies each fitted program](src/oeis_learn/rewrite.py) and independently checks the selected executable against each matching sequence. New programs start with 16 million fuel per input and a 64 MiB memory limit. Replay and pending admissions retain the limits recorded for their executables.
 
-The current discovery path uses `typed-rewrite/v6`. It can remove a redundant assignment after the same calculation succeeded on every path, remove unused control and boolean locals in loops, and omit a round trip through a control value when both bounds are proven. It also skips a redundant literal pass. The older format-6 learner retains its 27 switches. A new run with `--maintenance off` selects the current path without starting background review. Use the [migration procedure](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore) for a stopped older save.
+The current discovery path uses `typed-rewrite/v6`. It can remove a redundant assignment after the same calculation succeeded on every path, remove unused control and boolean locals in loops, and omit a round trip through a control value when both bounds are proven. It also skips a redundant literal pass. New runs use universal matching with background review off. Use the [migration procedure](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore) for a stopped older save.
 
 See [Track and replay simplifier failures](#track-and-replay-simplifier-failures) to inspect a comparison.
 
@@ -67,7 +67,7 @@ The [experiment records](specs/004-harden-discovery/experiments/simplifier/) inc
 
 ### Checking against the catalog
 
-Two versions can agree and still be wrong. An independent checker runs the selected program as WebAssembly against a fixed version of the OEIS catalog. To qualify for training, the program must match every term through the verified end of the published list or the 10,001-term limit. It needs at least 20 exact matches in total, including at least one term held back from the search.
+Two versions can agree and still be wrong. An independent checker runs the selected program as WebAssembly against a fixed version of the OEIS catalog. To qualify for training, the program must match every term through the verified end of the authenticated b-file. It needs at least 20 exact matches in total, including at least one term held back from the search.
 
 The [learner](src/oeis_learn/learning.py) updates the encoder and writer together during the run, giving more weight to examples that match more held-back terms. The updated model can suggest programs on the next pass through the catalog.
 
@@ -105,7 +105,7 @@ From the repository root, start a one-minute run.
 export OEIS_CATALOG="$HOME/data/oeis-corpus-001"
 export OEIS_RUN="$HOME/oeis-smoke"
 oeis-learn run --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --device cpu \
-  --archive-transfer --cross-target-matching --log-progress --run-seconds 60
+  --archive-transfer --log-progress --run-seconds 60
 ```
 
 Omit `--run-seconds 60` for continuous training. Pipe the JSON lines into
@@ -147,7 +147,8 @@ can pin an older image with different defaults.
 | Seconds per started solver fit | `--solver-fit-seconds 5` | `OEIS_SOLVER_FIT_SECONDS=5` |
 | Maximum programs sampled together | `--proposal-batch-size 64` | `OEIS_PROPOSAL_BATCH_SIZE=64` |
 | Maximum examples per update (8, 16 or 32) | `--training-batch-size 8` | `OEIS_TRAINING_BATCH_SIZE=32` |
-| [Matching other sequences](#matching-other-sequences) | `--cross-target-mode disabled` | `OEIS_CROSS_TARGET_MODE=full` |
+| [Matching other sequences](#matching-other-sequences) | Full for every fitted program | `OEIS_CROSS_TARGET_MODE=full` |
+| Background review | `--maintenance off` for new runs, `follow` to opt in | `OEIS_MAINTENANCE`, saved choice on resume |
 | Use verified donors for edits | `--archive-transfer` off by default | On |
 | [Compare original and simplified programs](#track-and-replay-simplifier-failures) | Current runs check rewritten matches and re-simplifications automatically. `--compare-rewrites` extends full checks to misses. | `OEIS_COMPARE_REWRITES=0`, set to `1` for testing |
 | [Program writer](specs/005-device-resident-grammar/quickstart.md#select-a-writer) | `--writer-backend reference` | Rust reference |
@@ -175,24 +176,18 @@ or `triton-fused-graph`. CPU runs use the Rust reference.
 
 ### Matching other sequences
 
-Choose a mode with `--cross-target-mode` or `OEIS_CROSS_TARGET_MODE`.
-The CLI also accepts `--cross-target-matching` as shorthand for
-`--cross-target-mode full`.
+Each fitted program is screened against every visible sequence, even if it
+misses the original prompt. The checker shares calculations across matching
+sequences. Each recipient needs its own authenticated check before it can
+earn training credit. Remove any old `disabled` or `visible-only` settings.
 
-| Mode | Behavior on new matches |
-|---|---|
-| `full` | Keep exact visible hits as edit parents and queue independent checks when capacity permits. |
-| `visible-only` | Keep those parents without requesting new cross-target checks. Visible matches alone cannot earn training credit. |
-| `disabled` | Skip the cross-target probe. |
-
-A change takes effect at launch. Direct checks and pending work from the
-save continue. Progress reports include the mode. The counter
-`matching_metrics.policy_skips` records checks skipped by `visible-only`.
-Use full matching for bootstrapping.
+Use [drain and recovery](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore)
+to finish pending checks before migration, retry repaired inputs or raise
+the verification fuel budget.
 
 ### Profiling a stopped run
 
-Stop the learner and wait for a complete format-6 save. Use the same
+Stop the learner and wait for a complete current save. Use the same
 environment and catalog as the launcher. On the HIP host, use a clean
 checkout with Podman, crun, access to KFD and the selected render node,
 and room for a private state copy, new saves, WAL growth and raw traces.
@@ -305,7 +300,7 @@ specific OEIS commit, set `revision` before building into a fresh directory.
 After the first save, open a second terminal while training continues. These
 examples use the running Podman container. For a local CPU installation omit
 `podman exec oeis-discovery` and replace `/state` and `/catalog` with the host paths.
-`oeis-learn list sequences` returns one row per OEIS ID. `oeis-learn list programs` returns one row per distinct saved program for each ID, with its fitted constants substituted into the code. Both read the latest completed save (archive format 6). Add `--generation N` to query the same save across commands.
+`oeis-learn list sequences` returns one row per OEIS ID. `oeis-learn list programs` returns one row per distinct saved program for each ID, with its fitted constants substituted into the code. Both read the latest completed save. Add `--generation N` to query the same save across commands.
 
 Show the first ten solved sequences.
 
@@ -317,7 +312,7 @@ List the IDs in the highest qualification tier.
 
 ```bash
 podman exec oeis-discovery oeis-learn list sequences --state /state \
-  --tier 1000-10001 --format ids
+  --tier 100000+ --format ids
 ```
 
 Show up to 25 programs that generated a term beyond the published listing, together with each recorded index, predicted value and audit ID.
@@ -344,14 +339,14 @@ podman exec -i oeis-discovery oeis-learn list programs --state /state \
 | Category | Which saved programs appear |
 |---|---|
 | `qualified` (default) | Programs that passed qualification against an authenticated source, with at least 20 published matches and held-out evidence. The sequence count corresponds to **Sequences solved**. |
-| `full-match` | Programs that matched every available published term up to 10,001. This includes short and main-listing-only sequences. |
-| `possible-extension` | Programs with a full match on fewer than 10,001 published terms and a saved integer prediction at the next unpublished index. |
+| `full-match` | Includes verified ends, short ends and main-only listings. Main-only rows carry `source_limited` and `full_match=false`. |
+| `possible-extension` | Programs with a verified end and a saved integer prediction at the next unpublished index. |
 
-For example, a program matching all 234 published terms earns a full match. If those indices are 1 through 234 and the program also produced a saved prediction at 235, it earns a possible extension. A match through 10,001 terms earns a full match. Older receipts can establish full coverage even when they contain no prediction.
+For example, a program matching all 234 published terms earns a full match. If those indices are 1 through 234 and the program also produced a saved prediction at 235, it earns a possible extension. A match through a short b-file can still lack sufficient held-out evidence for training.
 
 | Filter or output | Behavior |
 |---|---|
-| `--tier 20-99`, `100-999`, `1000-10001` | Include qualified programs in any requested tier. Repeat the flag for multiple tiers. Combining it with a category requires the same audit to satisfy both. |
+| `--tier 20-99`, `100-999`, `1000-9999`, `10000-99999`, `100000+` | Include qualified programs in any requested tier. Repeat the flag for multiple tiers. Combining it with a category requires the same audit to satisfy both. |
 | `--entry A000045`, `--ids-file FILE` | Search the union of repeated IDs and file entries. Use uppercase A and six digits, one ID per file line. Blank lines and duplicates are ignored. An empty file alone selects zero entries. |
 | `--limit N` | Return at most N complete output rows after filtering and deduplication. By default rows are ordered by OEIS ID, then by the archive’s bound-program ID. |
 | `--format table\|jsonl\|ids` | The default is a table. JSONL emits one object per row. Sequence listings also accept `ids`, one bare OEIS ID per line. |
@@ -360,7 +355,11 @@ Sequence rows report the strongest qualifying tier, the maximum number of publis
 
 Program JSONL includes the selected ground code in `program`, the ordered fitted constants in `assignment`, the execution rule, the matched count, tier and stop reason, plus the supporting `audit_id` and `audit_generation`. `generation` identifies the save you queried. `possible_extension` is either null or an object containing `index` and `value` as exact decimal strings. Different bindings and their predictions remain visible. Repeated audits of one bound program yield a single row. Listings use the recorded evidence and run no new probes.
 
-For a ranked listing, supply the catalog at the save's revision.
+For current saves, use `score-model --generation N` to select a model.
+Keyword filtering requires the matching catalog. Bit ranking and its minima,
+`score-model --checkpoint` and `restore-evidence` require legacy format 6.
+
+For a ranked **format-6** listing, supply the catalog at the save's revision.
 
 ```bash
 podman exec oeis-discovery oeis-learn list sequences --state /state --catalog /catalog \
@@ -495,7 +494,14 @@ directory and its matching catalog for recovery.
 ### Workstation state layout
 
 The selected workstation uses `~/oeis-state/` as its backup root. Stop training
-cleanly before copying it. New runs create the live files below. The managed
+cleanly before copying it. Current runs store the working database in
+`current.sqlite`, paired saves and shared historical ranges in `recovery/`,
+index inputs in `prompts/` and review controls in `requests.sqlite`.
+Preserve the whole stopped directory, including `recovery/pages/`.
+`cache.sqlite` and `executions.sqlite` are disposable. Progress logs go in
+`progress/` when enabled.
+
+The following table describes a **format-6 source**. The managed
 installation also contains the retained records from the [verified switch](specs/004-harden-discovery/workstation-results.md#t233--approved-selection).
 
 | Location | Contents |
@@ -519,7 +525,7 @@ do not provide a full training rollback.
 
 ### Format boundary
 
-This checkout opens archive format 6. For older archives and retired commands,
+This checkout trains on current saves. Migrate a stopped format-6 source to a separate destination before training. For older archives and retired commands,
 see the [revision guide](specs/004-harden-discovery/quickstart.md#historical-revisions).
 The last full tree before retirement was `535462c4`. Keep older databases
 intact and inspect a copy with the matching historical software.

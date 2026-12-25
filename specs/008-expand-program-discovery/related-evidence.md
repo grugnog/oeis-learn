@@ -212,3 +212,52 @@ indirect ancestry and later training use were not measured. A larger
 independently labeled panel and longer equal-time runs with routine
 saves would be needed to choose a new default. Keep exhaustive scoring
 available for inspection and live scoring opt-in pending that evidence.
+
+## Live retrieval as the archive grows
+
+The preceding transfer experiment predates the bounded posting lists.
+For a separate CPU diagnostic run `python study/live_scale.py` from this
+specification directory with an optimized native build. This diagnostic
+uses an untrained CPU learner initialized with seed 83, one Torch thread,
+20 visible terms and one binding per entry. It repeats four structures
+with different constants. The final eight IDs, two per structure, put
+the queries at the far end of large posting lists. For each query the
+writer prefix and the known structure agree. The reference scores the
+same query against every other entry.
+
+Live retrieval now installs prompts with the index. It replaces the rows
+for changed entries at the next publication generation. The query sends
+the target, up to 20 known structures and up to 20 writer proposals,
+then reranks at most 20 candidates per channel. Candidate generation uses
+rare structural features first, nearby visible values at four positions,
+visible shape and writer token prefixes. Saved searches remain exhaustive.
+
+| Entries | Previous max input bytes | Current max input bytes | Initial ms | One-entry refresh µs | Live ms | Exhaustive ms | Max shortlist |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 16,082 | 387 | 2.39 | 30 | 37.8 | 52.8 | 29 |
+| 512 | 135,448 | 394 | 19.98 | 34 | 43.9 | 69.0 | 40 |
+| 4,096 | 1,156,153 | 414 | 206.95 | 42 | 102.0 | 5,930.6 | 40 |
+
+Input bytes are compact JSON encodings of the arguments to the native
+shortlist call, with and without the previous list of every other prompt.
+The Python binding receives objects directly. These estimates exclude
+native return values, allocation overhead and model traffic. Initial
+construction includes the visible index. Refresh is the median of ten
+single-entry replacements. Query costs are medians of eight runs,
+including learned ranking. Process CPU readings on a shared host exclude
+catalog I/O, database reads, verification and training. This diagnostic
+provides no isolated wall-time or discovery-rate estimate.
+
+| Entries | Common top 1 / 8 | Common top 5 / 40 | Common top 20 / 160 |
+| ---: | ---: | ---: | ---: |
+| 64 | 8 | 32 | 96 |
+| 512 | 4 | 9 | 26 |
+| 4,096 | 2 | 3 | 5 |
+
+Each column counts the intersection of live and exhaustive top-k sets
+summed over eight queries. At 4,096 entries the live shortlist recovered
+only 3.1% of the exhaustive top 20 after reranking. Large groups of
+aliases can hide strong learned matches beyond the candidate limits.
+This stress case gives no estimate of relevance on real queries. Keep
+live selection opt-in and use exhaustive scoring to inspect a saved
+generation.

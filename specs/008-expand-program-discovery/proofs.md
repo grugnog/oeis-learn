@@ -102,7 +102,7 @@ The exploratory proof search admits at most 16,384 ground source bytes,
 64 locals, 4,096 distinct states per loop and 65,536 direct body steps
 plus stores across loops. These limits only decline a proof.
 
-The [driver](study/proofs.rs) replays the first 64 distinct loop bindings
+The [driver](../../crates/oeis-core/tests/support/proofs.rs) replays the first 64 distinct loop bindings
 in the [historical exploration order](measurements.md#cpu-probes-and-controls).
 Every arm begins in a fresh process and checks all 1,280 visible origin
 pairs. Each demands the same 92 endpoint probes per binding. Only the

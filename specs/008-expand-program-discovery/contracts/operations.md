@@ -165,3 +165,26 @@ model scoring and version refresh. Preserve existing GPU and system traces.
 Keep raw hidden values out of progress and search logs. Represent unavailable
 metrics as missing with a reason. Report counts, units, denominators and
 clock scope. Check the normal path with profiling disabled.
+
+## Current format and operator recovery
+
+A fresh `run` starts universal evaluation, with maintenance off. An existing
+current save retains its review selection. Run a stopped format-6 source
+through migration first. Use the historical binary to resume it in place.
+`--previous-catalog PATH` supplies a relocated predecessor for both preview
+and apply. An unauthenticated prefix cannot support new coverage.
+
+`run --drain` finishes recoverable work without requesting another proposal
+page. Inspect pending work before activation. An explicit
+`--retry-verification` retries suspended obligations after repair and
+`--extra-fuel-tiers N` authorizes up to N additional fourfold steps (1–3).
+Neither flag grants credit for an unresolved check. The source, signed
+index, execution and coverage chain must still match.
+
+Current listings expose qualified coverage, main-only and short-source
+status and next-index observations. Use `--generation N` for saved models
+and historical queries. The bit-ranking flags `--rank`, `--min-savings`
+and `--min-ratio`, `score-model --checkpoint` and `restore-evidence`
+operate on format 6 only. Current commands reject these requests explicitly,
+even with a catalog. Keep paired current checkpoints and shared immutable
+ranges together when copying or restoring a state.

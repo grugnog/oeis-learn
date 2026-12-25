@@ -143,6 +143,24 @@ to reproduce semantic changes, fuel losses and recoveries independently.
 
 ### 2. Preview, migrate and restore
 
+Fresh CPU and HIP runs select universal evaluation and start with background
+review off. A format-6 archive must be migrated before training. For an
+already current save with outstanding work, stop training and run against
+its **existing** catalog first. This submits no new pages.
+
+```bash
+oeis-learn run --device cpu --state "$OLD" --catalog "$OLD_CATALOG" --drain
+```
+
+Check the final pending counts and repeat preview. If an input is unavailable,
+restore its authenticated bytes and repeat the drain with `--retry-verification`.
+For a fuel gap use `--extra-fuel-tiers 1` to authorize one additional fourfold
+tier. Values 1 through 3 also request a retry. Suspended work remains recorded.
+Resume or cancel paused optional reviews explicitly. For a catalog change
+pass `--previous-catalog "$OLD_CATALOG"` to **both** migration commands if
+the recorded predecessor path no longer works. The importer validates the
+previous revision and inventory before reusing a verified prefix.
+
 Supply `OLD` as a stopped disposable format-6 save and `CATALOG` as its
 authenticated pinned catalog, including original files. A metrics export is
 insufficient. Keep a manifest of OLD before the exercise. Use a fresh

@@ -1,11 +1,12 @@
 # Fitting and proposal allocation on CPU
 
-**Keep the production controls.** The strongest follow-up is to use released
-draws for related refits. On the mature panel that policy produced 54 first
-entries across four replays against 33 for control at the same 272 attempts.
-Deduplicating across seeds gives **17 versus 15**. One family accounts for
-16 of the 21 paired gains. No mature timing passed isolation. These results
-support a further comparison before changing a default.
+**Preliminary development results. Keep the production controls.** On the
+mature panel, replaying related refits produced 21 more first admissions
+than control. **Seventeen of those 21 were on targets already given a
+perfect archived parent.** The two arms recovered the same two distinct
+targets without seeded parents. Neither recovered any of them by the common
+40-fit cutoff. No mature timing passed isolation. This screen cannot
+establish a discovery-rate benefit.
 
 ## What the counts measure
 
@@ -173,6 +174,97 @@ supplied the same six initial donor entries per replay. Only the remaining
 its floor using an exponentially smoothed fraction of opportunities with
 a usable visible parent, with smoothing 1/8 in this screen.
 
+#### Exposure audit
+
+The target is the recipient of a verified solution, including when another
+entry generated the proposal. In each seed, 5 of the 20 perfect parents
+also had initial donor support. Removing all six initial donor entries
+leaves **15 targets with a seeded solution and 3 without one**. For each
+arm and seed, intersect the recorded sets of admitted entries at each
+completed block and at the endpoint with the perfect-parent set. The
+remaining entries form the unseeded cohort. These labels concern exposure
+through explicit search inputs. The generation 29 model may already have
+seen any of the 24 entries.
+
+The audit used the private allocation receipts identified below, the
+matching primed panel digest
+`d9eaf716f995ce82b1c270e0f95c9c68ffad581d8c3753315ebeae439682cab8`
+and the original zero-based parent rule `i % 5 != 4`. Each unit digest and
+study ID checked out. Both attempts per mature seed gave the same split.
+Counts sum over four seeds. A union counts distinct recipients.
+
+| Policy | Seeded at 40 fits | Unseeded at 40 fits | Seeded endpoint / union | Unseeded endpoint / union |
+| --- | ---: | ---: | ---: | ---: |
+| Control | 19 | 0 | 30 / 13 | 3 / 2 |
+| Fixed 0.25 | 22 | 2 | 30 / 13 | 3 / 2 |
+| Adaptive 0.25 | 22 | 1 | 30 / 13 | 3 / 2 |
+| Fixed 0.05 | 24 | 3 | 30 / 13 | 3 / 2 |
+| Adaptive 0.05 | 23 | 3 | 30 / 13 | 3 / 2 |
+| Stateful 0.25 | 19 | 0 | 29 / 13 | 3 / 2 |
+| Stateful 0.50 | 20 | 0 | 28 / 12 | 3 / 2 |
+| Two refinements | 21 | 0 | 33 / 13 | 3 / 2 |
+| Two mixed | 19 | 0 | 30 / 13 | 3 / 2 |
+| Two insertions | 19 | 0 | 30 / 13 | 3 / 2 |
+| Release to stateful | 23 | 1 | 35 / 14 | 3 / 2 |
+| Release to related | 29 | 0 | 47 / 15 | 7 / 2 |
+| Release to both | 26 | 1 | 43 / 15 | 5 / 2 |
+
+Across the two three-edit seeds, all arms and control recovered the same
+one unseeded target at completion and none at 40 attempts. For the related
+arm the four unseeded counts were 2, 1, 2, 2 against 0, 1, 1, 1 for control.
+At 272 attempts each these correspond to 25.7 and 11.0 recoveries per 1,000
+fits. The sample has only three possible unseeded recipients per replay.
+There is no valid time-matched estimate for this cohort.
+
+The revised `unseeded` comparison keeps the initial donor cohort, mature
+allocation and writer draws and removes every perfect parent. It pairs
+control, fixed 0.25 and release to related within each seed. The driver
+records donor and parent exposure per target, computes matched fit and
+clean time windows on unseeded targets, and reports seeded rediscoveries
+separately. A six-entry fixture exercises both boundaries with equal
+12-attempt budgets and synthetic clock values. It supplies a correctness
+check only. The historical timings below predate this additional comparison.
+
+#### Donor-only diagnostic
+
+A separate **preliminary** run used seed 8 on the same 24-entry development
+panel, with the six donor entries excluded and no perfect parents supplied.
+Both arms used the same 24 model proposals. Control added 24 independent
+draws. Release to related added five independent draws and 19 related
+refits. All 48 attempts finished in each arm. No checks remained pending,
+and the validation and accounting checks passed.
+
+| Attempts completed | 8 | 16 | 24 | 32 | 40 | 48 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control, unseeded firsts | 1 | 2 | 3 | 3 | 3 | 3 |
+| Related, unseeded firsts | 3 | 4 | 6 | 7 | 9 | 10 |
+
+Of the 18 eligible targets, the related arm recovered all three control
+successes and seven others. All seven additional firsts came from
+transfer refits. Six were in a single family. A retry reproduced every
+block count. Both observations used the same seed, and the frozen model
+may have encountered these entries previously. Other CPU activity and
+cgroup throttling precluded a clean time comparison in both attempts.
+The data support only a matched-attempt observation. Study ID
+`078ace4034e069ff153e29968b2ba88df64068df46e2ecf78aa95e12d130554b`
+pins the code snapshot and inputs used for this diagnostic. The historical
+study IDs below refer to the original paired studies.
+
+The convergence rerun used study
+`bc26c738380d3d86c5ec28a7fd68171521f89c53459b6b231c4f7086c1eecdf9`
+after the parallel tests, serial checks, build and rewrite replay exited.
+The same 48-attempt totals were 3 versus 10, with zero unsafe arms. Neither
+the initial pair nor its automatic retry met the timing isolation check.
+There was no throttling, but the host recorded up to 1.32 CPU seconds
+outside the measured process during an arm. Retain the equal-fit comparison
+only. No rate or time advantage follows from these trials.
+
+#### Historical pooled counts
+
+The remaining mature tables combine both cohorts to preserve the original
+work and attribution accounting. A pooled first can recover an answer
+supplied to search.
+
 Seed vectors use **8, 19, 31, 53**. Three-edit sensitivity uses only **8, 19**
 and has its own two-seed control below. The common completed fit budget is
 40 attempts per seed. The final column pools firsts over the actual number
@@ -315,8 +407,8 @@ structures. It also required 119 recipient checks against 72. Fewer general
 solver calls therefore do not settle end-to-end cost.
 
 Retain the current defaults pending a clean mature time comparison on
-independent families. Prioritize the related-refit arm, then replication of
-the refinement result. Use the fixed reduced-rate arm to separate the effect
+independent families. The related and refinement results both need a repeat
+without seeded target answers. Use the fixed reduced-rate arm to separate the effect
 of removing independent work. A held-back comparison must measure sustained
 discovery, optimizer uptake and diversity with the proposed components
 removed individually. These runs did not change the optimizer, combine
@@ -327,6 +419,14 @@ is justified by this screen alone.
 ### Reproduction references
 
 Use the [pinned private inputs](results.md) and the CPU reference build.
+The receipt table identifies the original screen. Its manifest omitted some
+participating Python files and used overlapping basenames for the two
+allocation modules. Keep those observations separate from a fresh run.
+The revised driver checks package-relative source digests, including lazy
+evaluator imports, and runtime versions before resuming. A changed dependency
+requires a fresh result directory. An oracle disagreement disqualifies that
+arm from every comparison. Valid partner observations remain available,
+with timing withheld for affected pairs.
 Run the scripts sequentially from this directory, with one thread each for
 OpenMP, MKL, OpenBLAS and Rayon. The measured process had affinity to three
 CPUs and used Python 3.12.14. Keep raw receipts and logs private.
@@ -336,6 +436,7 @@ python study/fits.py freeze "$EXPORT" "$PRIVATE/panels.json" "$SOURCES" "$PANEL"
 python study/fits.py prime "$PANEL"
 python study/fits.py time "$PANEL" "$PRIVATE/policy-fit-timing" > "$PRIVATE/policy-fit.log"
 python study/allocation.py time "$PANEL" "$EXPORT" "$PRIVATE/policy-allocation-timing" > "$PRIVATE/policy-allocation.log"
+python study/allocation.py unseeded "$PANEL" "$EXPORT" "$PRIVATE/donor-only" > "$PRIVATE/donor-only.log"
 ```
 
 | Receipt | SHA-256 |
