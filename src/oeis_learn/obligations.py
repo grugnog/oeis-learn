@@ -92,6 +92,48 @@ _SCHEMA = (
 )
 
 
+# work_clock.used measures distinct durable objects. Capacity instead
+# reserves every active owner's full working set, including pins shared
+# with suspended siblings. All deltas roll back with the lease transition.
+_ACCOUNTING = (
+    """CREATE TABLE IF NOT EXISTS work_flow(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        active INTEGER NOT NULL CHECK(active>=0), charge INTEGER NOT NULL CHECK(charge>=0),
+        added INTEGER NOT NULL, removed INTEGER NOT NULL, parked INTEGER NOT NULL,
+        reactivated INTEGER NOT NULL, discarded INTEGER NOT NULL) STRICT""",
+    """INSERT OR IGNORE INTO work_flow
+       SELECT 1,count(*),coalesce(sum(bytes+extra),0),0,0,0,0,0
+       FROM work_items JOIN work_load USING(id) WHERE state!='parked'""",
+    """CREATE TRIGGER IF NOT EXISTS admit_work AFTER INSERT ON work_items BEGIN
+         UPDATE work_flow SET active=active+(new.state!='parked'),added=added+1;
+       END""",
+    """CREATE TRIGGER IF NOT EXISTS retire_work BEFORE DELETE ON work_items BEGIN
+         UPDATE work_flow SET active=active-(old.state!='parked'),removed=removed+1,
+           discarded=discarded+(old.state='parked'),
+           charge=charge-CASE WHEN old.state='parked' THEN 0 ELSE
+             (SELECT bytes+extra FROM work_load WHERE id=old.id) END;
+       END""",
+    """CREATE TRIGGER IF NOT EXISTS suspend_work AFTER UPDATE OF state ON work_items
+       WHEN (new.state='parked')!=(old.state='parked') BEGIN
+         UPDATE work_flow SET active=active+1-2*(new.state='parked'),
+           parked=parked+(new.state='parked'),reactivated=reactivated+(old.state='parked'),
+           charge=charge+(1-2*(new.state='parked'))*(SELECT bytes+extra FROM work_load WHERE id=new.id);
+       END""",
+    """CREATE TRIGGER IF NOT EXISTS open_load AFTER INSERT ON work_load
+       WHEN EXISTS(SELECT 1 FROM work_items WHERE id=new.id AND state!='parked') BEGIN
+         UPDATE work_flow SET charge=charge+new.bytes+new.extra;
+       END""",
+    """CREATE TRIGGER IF NOT EXISTS resize_load AFTER UPDATE OF bytes,extra ON work_load
+       WHEN EXISTS(SELECT 1 FROM work_items WHERE id=new.id AND state!='parked') BEGIN
+         UPDATE work_flow SET charge=charge+new.bytes+new.extra-old.bytes-old.extra;
+       END""",
+    """CREATE INDEX IF NOT EXISTS repair_order ON work_items(waiting,id) WHERE state='parked'""",
+    """CREATE TABLE IF NOT EXISTS work_repair(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), through INTEGER NOT NULL,
+        visited INTEGER NOT NULL, tiers INTEGER NOT NULL) STRICT""",
+)
+
+
 def _address(payload):
     content = _native.identity_bytes("obligation-result/v1", [payload])
     return bytes.fromhex(_native.identity_digest(content))
@@ -132,6 +174,8 @@ class WorkLedger:
                         END""")
             for work_id, in db.execute("SELECT id FROM work_items EXCEPT SELECT id FROM work_load").fetchall():
                 self._load_size(self._item(work_id).manifest)
+            for statement in _ACCOUNTING:
+                db.execute(statement)
 
     def _load_size(self, manifest):
         # A parked item reserves its own pins even when another owner shares them.
@@ -146,12 +190,17 @@ class WorkLedger:
         self.db.execute("""INSERT INTO work_load(id,bytes) VALUES(?,?)
                         ON CONFLICT(id) DO UPDATE SET bytes=excluded.bytes""", (manifest.work_id, size))
 
-    def _blocked(self):
-        review = self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='review_runnable'").fetchone()
-        paused = (" OR (queue='maintenance' AND state='ready' AND NOT EXISTS "
-                  "(SELECT 1 FROM review_runnable WHERE work=w.id))" if review else "")
-        return self.db.execute("""SELECT count(*),coalesce(sum(bytes+extra),0)
-                FROM work_items w JOIN work_load USING(id) WHERE state='parked'""" + paused).fetchone()
+    def _active(self):
+        count, charge = self.db.execute("SELECT active,charge FROM work_flow").fetchone()
+        # Only maintenance can be ready and operator-paused. Use its
+        # partial queue index instead of walking the parked history.
+        if self.db.execute("SELECT 1 FROM work_items WHERE state='ready' AND queue='maintenance' LIMIT 1").fetchone():
+            if self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='review_runnable'").fetchone():
+                paused, held = self.db.execute("""SELECT count(*),coalesce(sum(bytes+extra),0)
+                    FROM work_items w JOIN work_load USING(id) WHERE state='ready' AND queue='maintenance'
+                    AND NOT EXISTS(SELECT 1 FROM review_runnable WHERE work=w.id)""").fetchone()
+                return count - paused, charge - held
+        return count, charge
 
     def observe_waits(self, handoffs):
         self.handoffs = handoffs
@@ -187,9 +236,7 @@ class WorkLedger:
         return pending >= self.max_pending or 4 * used >= 3 * self.max_bytes
 
     def draining(self):
-        blocked, reserved = self._blocked()
-        return (self.pending() >= 2 * self.max_pending or self._clock()[2] >= 2 * self.max_bytes
-                or self._draining(self.pending() - blocked, max(0, self._clock()[2] - reserved)))
+        return self._draining(*self._active())
 
     def stats(self):
         now, _, used = self._clock()
@@ -199,10 +246,16 @@ class WorkLedger:
             counts[state] = count
             oldest = min(oldest, born)
         pending = sum(counts.values())
-        blocked, reserved = self._blocked()
+        runnable, charge = self._active()
+        total = self.db.execute("SELECT coalesce(sum(bytes+extra),0) FROM work_load").fetchone()[0]
+        added, removed, parked, reactivated, discarded = self.db.execute(
+            "SELECT added,removed,parked,reactivated,discarded FROM work_flow").fetchone()
+        repairs = self.db.execute("""SELECT count(*) FROM work_repair CROSS JOIN work_items
+            WHERE state='parked' AND waiting>visited AND waiting<=through""").fetchone()[0]
         return dict(counts, pending=pending, bytes=used, oldest_age=now - oldest,
-                    blocked=blocked, blocked_bytes=reserved, runnable=pending - blocked,
-                    draining=self.draining())
+                    blocked=pending-runnable, blocked_bytes=total-charge, runnable=runnable, active_bytes=charge,
+                    work_added=added, work_removed=removed, work_parked=parked, work_reactivated=reactivated,
+                    work_discarded_parked=discarded, pending_repairs=repairs, draining=self._draining(runnable, charge))
 
     def _item(self, work_id):
         row = self.db.execute("""SELECT demand,queue,manifest,execution,born,waiting,owner,state,reason,
@@ -282,8 +335,7 @@ class WorkLedger:
         return delta
 
     def check_storage(self):
-        used = self._clock()[2]
-        if used > self.max_bytes + min(self.max_bytes, self._blocked()[1]):
+        if self._active()[1] > self.max_bytes:
             raise WorkPressure("work store full, retain the previous owner")
 
     def _store(self, old, new, values=None):
@@ -308,8 +360,8 @@ class WorkLedger:
             self._load_size(new.manifest)
         if delta:
             self.db.execute("UPDATE work_clock SET used=used+?", (delta,))
-            if delta > 0:
-                self.check_storage()
+        if new and new.state != "parked" and (not old or old.state == "parked" or old.manifest is not new.manifest):
+            self.check_storage()
 
         if self.handoffs is not None:
             if new and new.state == "ready" and new.manifest.queue != "maintenance":
@@ -487,7 +539,7 @@ class WorkLedger:
             item = self._ready(work_id)
             if self._item(child_id) or self._demand(child_id):
                 raise ValueError("work ID already in use")
-            if self.pending() >= self.max_pending:
+            if self._active()[0] >= self.max_pending:
                 raise WorkPressure("drain work before splitting")
             left, right = item.manifest.partition(child_id, count)
             self._store(item, replace(item, manifest=left))

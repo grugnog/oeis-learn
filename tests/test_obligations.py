@@ -332,3 +332,35 @@ def test_late_extension_cannot_replay_a_finished_child(db):
     with pytest.raises(WorkPressure, match="drain"):
         ledger.submit("root", VERSIONS, [(0, 32)])
     assert ledger.get("root").spans == ((0, 8),)
+
+
+def test_parked_pins_are_durable_but_do_not_consume_active_capacity(db):
+    ledger = WorkLedger(db, max_pending=1, max_bytes=4096)
+    for i in range(6):
+        ledger.submit(str(i), VERSIONS, [(0, 1)], results=(bytes([i]) * 3000,))
+        ledger.yield_work(ledger.claim("w"), cursor=1, reason="paused")
+    summary = ledger.stats()
+    assert summary["parked"] == 6 and summary["bytes"] > 2 * ledger.max_bytes
+    assert summary["active_bytes"] == 0 and not ledger.draining()
+    # An active owner sharing a parked payload must still pay for its pins.
+    ledger.submit("live", VERSIONS, [(0, 1)], results=(bytes(3000),))
+    assert ledger.stats()["active_bytes"] > 3000 and ledger.draining()
+    with pytest.raises(WorkPressure):
+        ledger.submit("later", VERSIONS, [(0, 1)])
+    ledger.finish(ledger.claim("live"))
+    assert ledger.stats()["bytes"] == summary["bytes"]
+    assert all(ledger.get(str(i)).results == (bytes([i]) * 3000,) for i in range(6))
+
+
+def test_parked_work_survives_the_old_production_ceiling(db):
+    ledger = WorkLedger(db)
+    size = 2 * ledger.max_pending + 1
+    for i in range(size):
+        ledger.submit(str(i), VERSIONS, [(0, 1)])
+        ledger.yield_work(ledger.claim("check"), cursor=1, reason="paused")
+    restored = WorkLedger(db)
+    assert restored.recover() == 0
+    assert restored.pending() == size and not restored.draining()
+    assert restored.submit("new", VERSIONS, [(0, 1)])
+    restored.finish(restored.claim("worker"))
+    assert restored.pending() == size and not restored.ready_training()

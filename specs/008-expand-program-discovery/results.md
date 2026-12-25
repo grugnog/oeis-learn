@@ -1347,3 +1347,50 @@ portable report. Both new offers reached the optimizer. Four checks left
 two net solved entries and zero pending work. Both earlier HIP archives
 still rebuilt with their original check and pair counts. First-use
 evidence remains unavailable for those captures.
+
+## Third private system capture and endurance (T275)
+
+The requested short HIP system pass on `4bbe9840` used 78.26 s warmup and
+91.37 s measurement (2.83 minutes for 2.75 scheduled, excluding setup
+and exit). The portable reader verified source, pass 1 and generation
+1 → 2. Archive SHA-256
+`fce0ea094a6a23677185d92b1dc884929e84e0755b4c7fcb5e38b1472a1dc344`.
+The preceding and current windows both imply starting model version
+14,722,752 and use the same catalog, reference writer and full matching.
+Automatic sizes were 2/12/15 and 2/12/16. The initial work and arrivals
+differ, so these are short observations of fresh private histories.
+
+| Active interval | Previous | Current |
+| --- | ---: | ---: |
+| Submissions / optimizer steps | 0 / 1 | 1,356 / 58 |
+| Checked recipients / pairs | 2,896 / 73,027 | 135,025 / 2,287,428 |
+| New entries / improvements / alternatives | 0 / 0 / 4 | 26 / 1 / 134 |
+| SQLite claim and reply commits, seconds | 52.30 | 11.32 |
+| Pending obligations | 110 → 108 | 610 → 1,025 |
+| Parked / runnable at close | 19 / 89 | 153 / 872 |
+
+All 18 intervals included submissions and updates. Of 26 new entries,
+24 were cross-target and ten verified at least 10,000 terms. All were
+model proposals. There were 1,812 fit attempts including retries and 823
+fitted arrivals. Of 161 new offers, 79 reached an update in the window,
+including 53 of 134 alternatives. Eleven earlier offers also saw their
+first use. The remaining 1,766 uses were repeats. Neither long-term yield
+nor improvement to the learned model can be inferred here.
+
+The 21,927 replies include 58 completed background audits. Deferring 201
+raised the audit count from 77 to 220. Work added less retired was
+781 − 366 = 415. Unfinished recipients grew from 321,111 to 459,838.
+The owner spent 79.13 s handling results including 66.59 s of thread CPU.
+There were 19,520 refills in reply transactions out of 21,944 claims.
+Full comparisons reported 874 agreements, five improvements and 11,991
+inconclusive results. No semantic disagreement, pressure event or worker
+loss was reported. Keep background checks. Further coordinator optimization
+and field estimates of steady service remain separate questions.
+
+On CPU, repeated distant visible layouts exhausted fuel. With one active
+slot and two parked owners, 15 ordinary batches before save and five
+after restart all deferred. Explicit repair at the same fuel stalled
+again. An extra tier resolved this particular loop. A separate default
+ledger reproduction stopped admitting work at 8,192 parked owners using
+only 2,896,677 logical bytes. Neither a claim nor recovering abandoned
+leases could make space. The HIP capture never reached this state.

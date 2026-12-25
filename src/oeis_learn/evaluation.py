@@ -535,19 +535,6 @@ class FittedReplay:
             self.ledger = WorkLedger(db, **limits)
             # RecoveryPoints verified this exact image before installing it.
             self.ledger.recover()
-            if self.sql_profile is not None:
-                # TEMP triggers see rollback, fan-out, cancellations and
-                # maintenance too. The counters never enter a sealed save.
-                db.executescript("""
-                    CREATE TEMP TABLE flow(added INTEGER, removed INTEGER);
-                    INSERT INTO flow VALUES(0,0);
-                    CREATE TEMP TRIGGER added AFTER INSERT ON main.work_items BEGIN
-                        UPDATE flow SET added=added+1;
-                    END;
-                    CREATE TEMP TRIGGER removed AFTER DELETE ON main.work_items BEGIN
-                        UPDATE flow SET removed=removed+1;
-                    END;
-                """)
             self.storage_blocked = self._volume_full()
             self.spool = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=self.root)))
             self._resources = stack.pop_all()
@@ -1068,7 +1055,6 @@ class FittedReplay:
         if self.sql_profile is not None:
             data.update(self.sql_profile)
             data.setdefault("sql_refill_items", 0)
-            data["work_added"], data["work_removed"] = self.db.execute("SELECT * FROM temp.flow").fetchone()
         for key in ("sparse", "pairs", "positions", "checked", "reused", "extension_calls",
                     "extension_reused", "extension_failures", "guest_calls", "retries", "fuel",
                     "recipient_pages", "recipient_page_bytes", "recipient_opens", "resident_hits",

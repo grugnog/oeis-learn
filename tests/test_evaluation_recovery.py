@@ -98,8 +98,8 @@ def test_blocked_reserve_and_bounded_failure_retry(catalog, tmp_path):
             ledger.submit(label, b"v1", [(0, 1)], results=(b"x" * 3200 + label.encode(),))
             ledger.yield_work(ledger.claim("worker"), cursor=1, reason="paused")
         assert ledger.stats()["bytes"] <= 2 * ledger.max_bytes
-        with pytest.raises(WorkPressure):
-            ledger.submit("overflow", b"v1", [(0, 1)])
+        assert ledger.submit("more", b"v1", [(0, 1)])
+        assert ledger.stats()["bytes"] > ledger.max_bytes
 
 
 def test_growing_successor_rolls_back_to_acknowledged_cursor(catalog, tmp_path, monkeypatch):
@@ -864,7 +864,7 @@ def test_claim_and_reply_batches_do_not_expose_uncommitted_work(catalog, tmp_pat
         assert 0 < live.stats()["sql_reply_commit_ns"] <= live.stats()["sql_reply_ns"]
         live.drain()
         assert live.stats()["programs"] == 3 and not live.ledger.pending()
-        assert live.stats()["work_removed"] == 3 and not live.stats()["work_added"]
+        assert live.stats()["work_removed"] == 3 and live.stats()["work_added"] == 3
     with FittedReplay(root, state, restore=True) as live:
         assert "sql_reply_batches" not in live.stats()
         assert live.stats()["ready"] == 3  # Ignore an unsealed working tail.
