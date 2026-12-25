@@ -96,13 +96,14 @@ def activate(db, entry, structure, verdict, proposal, generation):
     incumbent = db.execute("SELECT verdict FROM current_examples WHERE entry=? AND structure=?",
                            (entry, structure)).fetchone()
     winner = refresh_example(db, entry, structure, generation)
-    historical = "first_historical" in seen
+    # Re-attestations are historical even before migration writes the audit.
+    # Looking up a representative here can scan the entire growing archive.
+    solver, = db.execute("SELECT solver FROM origin_summary WHERE proposal=?", (proposal,)).fetchone()
+    historical = solver == "reattest" or "first_historical" in seen
     if not historical and db.execute("SELECT 1 FROM sqlite_schema WHERE name='historical_audits'").fetchone():
         historical = bool(db.execute("SELECT 1 FROM historical_audits WHERE entry=? AND representative LIMIT 1",
                                      (entry,)).fetchone())
-    # Migration publishes a re-attestation before inserting its history row.
-    solver, = db.execute("SELECT solver FROM origin_summary WHERE proposal=?", (proposal,)).fetchone()
-    kinds = admission_events(historical=historical or solver == "reattest", admitted="first_current" in seen,
+    kinds = admission_events(historical=historical, admitted="first_current" in seen,
                              active=bool(active), improved=bool(incumbent) and winner == verdict)
     db.executemany("INSERT INTO membership_events VALUES(?,?,?,?)",
                    ((verdict, kind, proposal, generation) for kind in kinds))
