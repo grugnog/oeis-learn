@@ -96,7 +96,7 @@ def replay(root,case,mode,size=256,group=8):
                 x["wall"]+=elapsed
             if capture:
                 item["boundary"]=boundary(s)
-            elif mode=="check":
+            elif mode in ("check","oracle"):
                 same(index,item["boundary"],boundary(s))
             index+=1
         assert index==len(stream) and s.ledger.pending()==0

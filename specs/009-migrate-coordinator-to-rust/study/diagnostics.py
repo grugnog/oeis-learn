@@ -29,8 +29,37 @@ def diagnostic(opts):
         workers._EVALUATION_WIRE=opts.wire
     if opts.serial:
         workers._OVERLAP=False
+    if opts.slice:
+        original=FittedReplay.__init__
+        def init(self,*args,**kwargs):
+            if opts.slice=="adaptive":
+                original(self,*args,**kwargs)
+                self.ledger._adaptive=True
+            else:
+                kwargs["slice_limit"]=int(opts.slice)
+                original(self,*args,**kwargs)
+        FittedReplay.__init__=init
+    if opts.live:
+        fit=Run._fit_result
+        def observe(self,stage,job,reply):
+            metrics[stage+"."+reply["outcome"]]+=1
+            metrics[job["origin"]["operation"]]+=1
+            return fit(self,stage,job,reply)
+        Run._fit_result=observe
     if opts.measure:
         # Time the last successful outer release, never a savepoint.
+        observed=[]
+        def pressure(owner, event):
+            state=owner.ledger.stats()
+            remaining=owner.db.execute("SELECT coalesce(sum(recipients),0) FROM work_load").fetchone()[0]
+            point={key:state[key] for key in ("pending","oldest_age","parked","work_added","work_removed")}
+            observed.append(dict(event=event,recipients=remaining,**point))
+        admitting=FittedReplay.enqueue
+        def intake(self,*args,**kwargs):
+            accepted=admitting(self,*args,**kwargs)
+            pressure(self,"enqueue")
+            return accepted
+        FittedReplay.enqueue=intake
         finish=FittedReplay._batch
         latencies=[]
         first_seen={}
@@ -43,6 +72,7 @@ def diagnostic(opts):
             if kind!="reply":
                 return
             now=monotonic_ns()
+            pressure(self,"release")
             if started[0] is None:
                 started[0]=t
             for job, payload in items:
@@ -87,6 +117,11 @@ def diagnostic(opts):
         Publisher.publish=publish
         save=Run.save
         def seen(self,*a,**kw):
+            pressure(self.archive,"save")
+            s=self.archive.stats()
+            for k in ("audits_deferred","audits_finished","pending_audits","new_verdicts","new_eligible","slices",
+                      "reused","pairs","used_entries","offered_entries","sampled_entries","comparison_guest_calls"):
+                metrics[k]=s[k]
             totals.update(self.timing.snapshot() if self.timing.enabled else {})
             return save(self,*a,**kw)
         Run.save=seen
@@ -97,12 +132,17 @@ def diagnostic(opts):
         result["cohort"]=offer_cohort(offers,uses,withdrawals,start_ns=start,end_ns=start+opts.horizon*10**9)
         result["measured"]=metrics
         result["samples"]={key:(value["count"],value["total"]) for key,value in profiles.items()}
+        result["boundary"]=[v for v in observed if v["event"]!="release"]
+        result["peaks"]={k:max(v[k] for v in observed) for k in ("pending","oldest_age","recipients")}
+        assert all(v["pending"]==v["work_added"]-v["work_removed"] for v in observed)
         result["phases"]=totals.get("phase_ns")
         result["latency_ns"]=latencies
         result["service"]={k:[len(times),max((b-a for a,b in zip(times,times[1:])),default=None)]
                            for k,times in by_class.items()}
         result["first_entry_uses"]=len({first_seen[vid] for vid,now in uses if now<=start+opts.horizon*10**9})
         assert len(uses)==result["usage"][-1] and len(offers)==result["usage"][0]
+    if opts.live:
+        result["fits"]=metrics
     print(json.dumps(result,sort_keys=True))
 
 
@@ -112,6 +152,7 @@ if __name__=="__main__":
     p.add_argument("--wire",type=int)
     p.add_argument("--measure",action="store_true")
     p.add_argument("--detail",action="store_true")
+    p.add_argument("--slice",choices=["512","adaptive"])
     p.add_argument("--live",action="store_true")
     p.add_argument("--horizon",type=int,default=10)
     diagnostic(p.parse_args())
