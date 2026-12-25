@@ -29,7 +29,7 @@ def bound_program(root, directory, entry="A000001"):
 
 
 @pytest.mark.parametrize("compare", [False, True])
-def test_direct_and_recipient_qualification_follow_comparison_setting(catalog, tmp_path, monkeypatch, compare):
+def test_changed_matches_always_compared_and_optional_checks_include_misses(catalog, tmp_path, monkeypatch, compare):
     from oeis_learn.run import Run
 
     root = catalog({entry: [(i, i) for i in range(40)] for entry in ("A000001", "A000002")})
@@ -37,15 +37,20 @@ def test_direct_and_recipient_qualification_follow_comparison_setting(catalog, t
     monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
     options = {"compare_rewrites": True} if compare else {}
     with Run(root, tmp_path / "state", "cpu", **options) as run:
-        run.submit(json.loads(run.reader.prompt("A000001")), "(program (return (add $index (int 0))))")
+        prompt = json.loads(run.reader.prompt("A000001"))
+        run.submit(prompt, "(program (return (add $index (int 0))))")
         run.drain(learn=False)
         flow = run.workers.flow
         assert flow["evaluation.entered"] == flow["evaluation.exited"] > 0
         assert run.timing.handoffs.snapshot(run.workers)["counts"]["evaluation.request_frames"] > 0
         metrics = run.progress()["rewrite_checks"]["training"]
-        assert metrics["comparisons"] == (2 if compare else 0)
-        assert metrics["published"] == (80 if compare else 0)
+        assert metrics["comparisons"] == 2 and metrics["published"] == 80
         assert set(run.archive.entry_ids) == {"A000001", "A000002"}
+        run.submit(prompt, "(program (return (add (int 0) (int 1))))")
+        run.drain(learn=False)
+        final = run.progress()["rewrite_checks"]["training"]
+        assert final["comparisons"] == (3 if compare else 2)
+        assert final["published"] == (120 if compare else 80)
 
 
 def test_unchecked_simplification_must_still_match_the_visible_terms(catalog, tmp_path, monkeypatch):
