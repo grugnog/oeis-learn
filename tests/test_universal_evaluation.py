@@ -6,6 +6,7 @@ import pytest
 
 from fixtures.evaluation import evaluate
 from oeis_learn import _native, attribution, matching, qualification, rewrite
+from oeis_learn.evaluation import FittedReplay
 from oeis_learn.tested import RecipientResults, TestedStore as ResultsStore
 
 IDENTITY = "(program (return $index))"
@@ -519,8 +520,6 @@ def replay_fits():
 
 
 def test_durable_evaluation_requeues_only_unacknowledged_slices(catalog, tmp_path):
-    from oeis_learn.run import FittedReplay
-
     root = catalog({"A000001": [(i, i + (i == 2)) for i in range(40)],
                     "A000002": [(i, i) for i in range(24)],
                     "A000003": [(i, i) for i in range(46)],
@@ -565,8 +564,6 @@ def test_durable_evaluation_requeues_only_unacknowledged_slices(catalog, tmp_pat
 
 
 def test_authenticated_slices_cannot_skip_or_publish_bad_frames(catalog, tmp_path):
-    from oeis_learn.run import FittedReplay
-
     root = catalog({"A000001": [(i, i) for i in range(40)]})
     with FittedReplay(root, tmp_path / "out", slice_limit=64) as session:
         session.enqueue(replay_fits())
@@ -584,8 +581,6 @@ def test_authenticated_slices_cannot_skip_or_publish_bad_frames(catalog, tmp_pat
 
 @pytest.mark.parametrize("workers", [1, 3])
 def test_process_pool_publishes_every_earned_binding(catalog, tmp_path, workers):
-    from oeis_learn.run import FittedReplay
-
     root = catalog({f"A{i:06}": [(n, n if i != 1 else n + (n == 3)) for n in range(24)]
                     for i in range(1, 1002)})
     fits = list(replay_fits())
@@ -637,8 +632,6 @@ def test_current_run_real_fits_optimizer_order_and_pending_recovery(catalog, tmp
 
 
 def test_corrupt_newest_work_generation_uses_exact_predecessor(catalog, tmp_path):
-    from oeis_learn.evaluation import FittedReplay
-
     root = catalog({"A000001": [(i, i) for i in range(70)]})
     path = tmp_path / "state"
     with FittedReplay(root, path, slice_limit=8) as replay:
@@ -661,7 +654,7 @@ def test_corrupt_newest_work_generation_uses_exact_predecessor(catalog, tmp_path
 
 def test_evaluator_backpressure_and_staged_arguments(catalog, tmp_path, monkeypatch):
     from oeis_learn import native_workers
-    from oeis_learn.evaluation import FittedReplay, worker_slice
+    from oeis_learn.evaluation import worker_slice
     from oeis_learn.obligations import WorkPressure
 
     root = catalog({"A000001": [(i, i) for i in range(80)]})
@@ -694,8 +687,6 @@ def test_evaluator_backpressure_and_staged_arguments(catalog, tmp_path, monkeypa
 
 @pytest.mark.parametrize("rejected", [False, True])
 def test_compare_each_recipient_before_publication(catalog, tmp_path, monkeypatch, rejected):
-    from oeis_learn.evaluation import FittedReplay
-
     program = "(program (return (add $index (int 0))))"
     root = catalog({f"A{i:06}": [(n, n) for n in range(31)] for i in (1, 2)})
     original = rewrite.advance_comparison
@@ -725,8 +716,6 @@ def test_compare_each_recipient_before_publication(catalog, tmp_path, monkeypatc
 
 @pytest.mark.parametrize("detailed", [False, True])
 def test_evaluation_progress_is_per_session_and_replay_safe(catalog, tmp_path, detailed):
-    from oeis_learn.evaluation import FittedReplay
-
     root = catalog({"A000001": [(i, i) for i in range(35)],
                     "A000002": [(i, i + (i == 34)) for i in range(35)]})
     fits = list(replay_fits())
@@ -759,7 +748,6 @@ def test_stalled_slice_replaces_owner_and_resumes_the_whole_stream(catalog, tmp_
     import signal
     import time
 
-    from oeis_learn.evaluation import FittedReplay
     from oeis_learn import workers
 
     root = catalog({"A000001": [(i, i) for i in range(241)]})
