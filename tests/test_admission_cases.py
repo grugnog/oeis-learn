@@ -4,16 +4,12 @@ import hashlib
 import json
 import sqlite3
 from contextlib import closing
-from copy import deepcopy
 
-import pytest
-
-from fixtures.admission import check, panel
+from fixtures.admission import fitted, indexed, panel
 from fixtures.catalog import CatalogEntry
 from fixtures.evaluation import evaluate
-from oeis_learn import _native
+from oeis_learn import _native, qualification
 from oeis_learn.tested import TestedStore as Store
-from oeis_learn.workers import Workers, audit_job
 
 _IDENTITY = "(program (return $index))"
 
@@ -187,38 +183,51 @@ def test_serial_oracle_catches_failure_immediately_beyond_former_cap(catalog):
 
 
 def test_cold_partial_and_reopened_admissions(tmp_path):
-    catalog, jobs = panel(tmp_path, full=False)
-    assert [job["cursor"] for job in jobs.values()] == list(range(1, len(jobs) + 1))
-    reader = _native.CatalogReader(str(catalog))
-    path = tmp_path / "tested-v2.sqlite"
+    root, jobs = panel(tmp_path)
+    index, snapshot = indexed(root, tmp_path / "prompts")
+    path = tmp_path / "verdicts.sqlite"
+    for job in jobs:
+        group = fitted(index, snapshot, job)
+        delta = group.advance(500)
+        expected = evaluate(root, group.binding["executable"], [job["entry"]])
+        assert delta["origins"] == expected["origins"]
+        assert delta["survivors"] == expected["survivors"]
+        with closing(Store(path)) as store:
+            check = qualification.OriginalVerifier(root, snapshot, store).start(group)
+            got = {}
+            while True:
+                part = check.advance(17)
+                assert not got.keys() & part["checks"].keys()
+                got.update(part["checks"])
+                if not part["pending"]:
+                    break
+            assert got.keys() == expected["checks"].keys()
+            for entry, record in expected["checks"].items():
+                assert {key: got[entry][key] for key in record} == record
+        with closing(Store(path)) as reopened:
+            replay = qualification.OriginalVerifier(root, snapshot, reopened).start(group).advance(1)
+            assert replay["positions"] == 0 and set(replay["reused"]) == set(got)
+            assert replay["checks"] == got
 
-    def run(name, mode):
-        evidence, errors = audit_job(reader, jobs[name], cache=cache)
-        assert not errors
-        check(name, evidence)
-        assert evidence["rewrite"]["coverage"]["mode"] == mode
-        return evidence
 
-    with closing(Store(path)) as cache:
-        first = run("signed20", "fresh")
-        other = run("shift20", "fresh")
-        assert len(set(first["checked_indices"]) & set(other["checked_indices"])) == 10
-        run("signed20", "reused")
-        for name in sorted(jobs.keys() - {"signed20", "shift20"}):
-            run(name, "fresh")
+def test_managed_admissions_match_serial_oracle(tmp_path):
+    from oeis_learn.evaluation import FittedReplay
 
-    with closing(Store(path)) as cache:
-        for name in jobs:
-            run(name, "reused")
-
-    for section, field in [
-        ("qualification", "checked_indices"),
-        ("rewrite", "disposition"),
-    ]:
-        broken = deepcopy(first)
-        broken[section][field] = None
-        with pytest.raises(AssertionError):
-            check("signed20", broken)
+    root, jobs = panel(tmp_path)
+    with FittedReplay(root, tmp_path / "state", compare_rewrites=True, slice_limit=64) as session:
+        session.enqueue(jobs)
+        session.drain(workers=2)
+        assert not session.ledger.pending()
+        seen = set()
+        for identity, entry in session.db.execute("SELECT id,entry FROM recipient_verdicts"):
+            proof = session.publisher.verdict(identity)
+            expected = evaluate(root, proof["binding"]["executable"])["checks"][entry]
+            assert {k: proof["check"][k] for k in expected} == expected
+            if expected["eligible"]:
+                seen.add(entry)
+        # The last sequence is visibly wrong for the identity and its loop equivalent.
+        assert seen == {job["entry"] for job in jobs[:-1]}
+        assert set(session.publisher.training().entry_ids) == seen
 
 
 def test_frozen_pair_early_late_and_recovery():
@@ -272,76 +281,3 @@ def test_frozen_pair_early_late_and_recovery():
     exhausted = compare(costly, "(program (return (add $index (int 0))))", [0, 1], fuel=1)
     assert exhausted["stop_reason"] == "dual_exhaustion"
     assert exhausted["disposition"] == "inconclusive" and exhausted["executed"] == 1
-
-
-def test_managed_admissions_match_the_direct_receipts(tmp_path):
-    """Exercise the same source stamps and prompts on both sides of restart."""
-    catalog, jobs = panel(tmp_path)
-    names = list(jobs)
-    reader = _native.CatalogReader(str(catalog))
-    # The uncached loop witness is a tuple. The JSON-backed witness
-    # is a list, even on first publication. Use the same store in both.
-    reference = {}
-    with closing(Store(tmp_path / "direct.sqlite")) as direct:
-        for name, job in jobs.items():
-            progress = []
-
-            def report(source, receipt, indices, progress=progress):
-                progress.extend(indices)
-
-            evidence, errors = audit_job(reader, job, report=report, cache=direct)
-            assert not errors
-            check(name, evidence)
-            answer = evidence["qualification"]
-            assert progress == answer["checked_indices"][: len(progress)]
-            assert len(progress) <= answer["matched"]
-            if answer["eligible"]:
-                assert progress == answer["checked_indices"]
-            reference[name] = evidence
-        rows = _rows(direct)
-
-    path = tmp_path / "workers.sqlite"
-    known = set()
-    for subset in (names[::2], names, names[::-1]):
-        received = _collect(catalog, path, jobs, subset)
-        assert set(received) == set(subset)
-        for name, evidence in received.items():
-            coverage = evidence["rewrite"]["coverage"]
-            assert coverage["mode"] == ("reused" if name in known else "fresh")
-            coverage["mode"] = "fresh"
-            assert evidence == reference[name]
-        known.update(subset)
-        with closing(Store(path)) as reopened:
-            assert reopened.db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-            if len(known) == len(jobs):
-                assert _rows(reopened) == rows
-
-
-def _rows(store):
-    return store.db.execute(
-        "SELECT * FROM completed ORDER BY fingerprint, identity"
-    ).fetchall()
-
-
-def _collect(catalog, path, jobs, names):
-    results = {}
-
-    def collect(stage, job, evidence):
-        assert job["case"] not in results
-        results[job["case"]] = evidence
-
-    with closing(
-        Workers(str(catalog), fast_workers=1, solver_workers=1, check_workers=2)
-    ) as pool:
-        pool.tested_path = str(path)
-        pool.on_verified = lambda *args, **kwargs: None
-        pool.publish_audit = collect
-        workers = {s.process.pid for s in pool.slots}
-        for i, name in enumerate(names):
-            stage = "admit" if i % 2 == 0 else "cross_admit"
-            pool.submit(stage, {**jobs[name], "case": name})
-        while pool.depth():
-            for *_, error in pool.poll(0.05):
-                assert error is None
-            assert {s.process.pid for s in pool.slots} == workers
-    return results

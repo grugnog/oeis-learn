@@ -4,10 +4,11 @@ import json
 
 import pytest
 
+from fixtures.queues import take_job
 from oeis_learn.run import Run
 
 
-@pytest.mark.parametrize("lane", ["solver", "admit", "cross_admit"])
+@pytest.mark.parametrize("lane", ["solver", "evaluation"])
 def test_cpu_workers_survive_cancellation(tmp_path, lane):
     from worker_fixture import exercise_blocked
 
@@ -28,9 +29,10 @@ def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp
     source = "(program (return (mul (param.get p0) (param.get p0))))"
     with Run(root, state, "cpu", solver_workers=1, check_workers=1, seed=2) as run:
         for cursor, prompt in enumerate(run.page(), 1):
-            run.ordinal = cursor
-            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, structure=source, subset=[0],
-                                               stop_at=stop_at if cursor == 1 else None))
+            run.submit(prompt, source, subset=[0])
+            job = take_job(run.workers, "fast")
+            job["stop_at"] = stop_at if cursor == 1 else None
+            run.workers.submit("solver", job)
     with monkeypatch.context() as patch:
         ready = tmp_path / "started"
         if stop_at in ("check", "extraction"):
@@ -65,7 +67,7 @@ def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp
         assert run.archive.entry_ids == ["A000010", "A000011", "A000012"]
         run.submit(json.loads(run.reader.prompt("A000009")), source)
         run.drain()
-        assert run.archive.entry_ids[-1] == "A000009"
+        assert sorted(run.archive.entry_ids) == [f"A{i:06}" for i in range(9, 13)]
     assert saved_status(state)["save_generation"] == 3
     assert "timeout_receipts" not in saved_status(state)
 
@@ -79,10 +81,9 @@ def test_worker_exception_without_a_message_is_a_failed_solver_attempt(catalog, 
     dest = tmp_path / "state"
     monkeypatch.setattr(workers, "worker", solver_empty_error_worker)
     with Run(root, dest, "cpu", solver_workers=1, check_workers=1) as run:
-        for cursor, prompt in enumerate(run.page(), 1):
-            run.ordinal = cursor
-            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, subset=[0],
-                structure="(program (return (param.get p0)))"))
+        for prompt in run.page():
+            run.submit(prompt, "(program (return (param.get p0)))", subset=[0])
+            run.workers.submit("solver", take_job(run.workers, "fast"))
         run.drain()
         assert run.archive.entry_ids == ["A000016"]
 
@@ -214,7 +215,7 @@ def test_reply_arriving_after_its_queue_was_scanned_wakes_next_poll():
                 time.sleep(0.001)
             assert pool._selector.select(1)
 
-        finish("visible", 1, pool.slots[-1])
+        finish("evaluation", 1, pool.slots[-1])
         collect = pool.collect
 
         def collect_with_late_reply(slot):
@@ -228,7 +229,7 @@ def test_reply_arriving_after_its_queue_was_scanned_wakes_next_poll():
         assert pool._selector.select(0)
         second = pool.poll(10)
         assert [(s, j["cursor"], result, error) for s, j, result, error in first + second] == [
-            ("visible", 1, 1, None), ("fast", 2, 2, None)]
+            ("evaluation", 1, 1, None), ("fast", 2, 2, None)]
         assert not pool.depth()
 
 
@@ -269,9 +270,8 @@ def test_blocked_transport_preserves_owner_and_pending_cursor(catalog, tmp_path)
         pid = slot.process.pid
         os.kill(pid, signal.SIGSTOP)
         os.waitpid(pid, os.WUNTRACED)
-        run.ordinal = 1
-        run.workers.submit("solver", dict(prompt=slow, cursor=1, subset=[0],
-                                          structure="(program (return (param.get p0)))"))
+        run.submit(slow, "(program (return (param.get p0)))", subset=[0])
+        run.workers.submit("solver", take_job(run.workers, "fast"))
         run.submit(healthy, identity)
         released = threading.Event()
         def rescue():
