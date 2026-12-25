@@ -50,7 +50,12 @@ def test_visible_error_and_rare_parent():
     assert rows["errors"] == [1.0, 0.0, 1.0]
 
 
-def test_subset_fit_and_checker_do_not_choose_next_edit(catalog, tmp_path):
+def test_subset_fit_and_checker_do_not_choose_next_edit(catalog, tmp_path, monkeypatch):
+    from uuid import UUID
+
+    # Refit lineage includes the proposal ID derived from run ID and cursor.
+    # Hold both fixed so the hidden last term is the only difference.
+    monkeypatch.setattr("oeis_learn.run.uuid4", lambda: UUID(int=14))
     p = "(program (return (mul (param.get p5) $index)))"
     pairs = [(i, 3 * i) for i in range(-2, 98)]
     masks = []
@@ -636,20 +641,28 @@ def test_invalid_visible_index_can_still_supply_a_slotted_edit_parent(catalog, t
         assert run.execution_failures["invalid_operation"] >= 2 and not run.archive.examples
 
 
-def test_index_work_limit_retries_one_subset_and_keeps_partial_parent(catalog, tmp_path):
+@pytest.mark.parametrize("last_matches", [True, False])
+def test_index_work_limit_retries_one_subset_and_repairs_the_parent_score(catalog, tmp_path, last_matches):
     source = "(program (local $c control) (local $x bigint) (loop $c (to_control $index) (set $x (add (get $x) (param.get p0)))) (return (get $x)))"
     indices = [0, 1, 2, 1_000_001, 1_000_002, 1_000_003, 1_000_004, 1_000_005]
-    root = catalog({"A000001": [(i, 2*i) for i in indices]})
+    root = catalog({"A000001": [(i, 2*i + (not last_matches and i == indices[3])) for i in indices]})
     with Run(root, tmp_path / "run", "cpu") as run:
         run.retry_seed = f"{4:064x}"  # Cursor one retries positions 0, 1, 2.
         run.propose(run.page()[0], source, source="model")
         run.drain()
+        # The fourth position is unknown until a larger budget settles it.
+        # A failed attempt must not be learned as a genuine wrong answer.
+        assert run.archive.stats()["pending_layouts"] == 1
+        assert "A000001" not in run.parents and not run.archive.examples
+        assert run.archive.retry(extra_tiers=3) == 1
+        run.drain()
+        assert not run.archive.ledger.pending()
         parent = parent_choices(run.parents["A000001"])[0]
         assert parent["assignment"] == ["2"]
-        assert parent["score"]["match_mask"] == [True, True, True, False]
+        assert parent["score"]["match_mask"] == [True, True, True, last_matches]
         assert run.execution_failures["resource_exhausted"] == run.allocation.counts["subset_retries"] == 1
         assert not run.archive.examples and run.writer.version == 0
-        assert run.progress()["proposal_sources"]["model"] == {"submitted": 1}
+        assert run.progress()["proposal_sources"]["model"] == {"submitted": 1, "first_full_solves": 0}
 
 
 def test_optimizer_refills_only_fast_workers_before_training(catalog, tmp_path, monkeypatch):

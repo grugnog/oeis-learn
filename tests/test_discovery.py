@@ -44,12 +44,13 @@ def test_edit_and_held_out_recurrence_control(catalog, tmp_path, discovery_yield
         assert actual == dict(witness["terms"])["4"] == "40"
         assert frozen_value(neutral, [], "4") == "0"
 
-        # The G58 order-three reference chose these coefficients on the visible
-        # recurrence only. The audit is the first use of its reserved continuation.
-        candidate = ("(program (local $a bigint) (local $b bigint) (local $d bigint) (local $t bigint) (local $c control) "
-                     "(set $a (param.get p0)) (set $b (param.get p1)) (set $d (param.get p2)) "
-                     "(loop $c (to_control $index) (set $t (add (add (mul (param.get p3) (get $d)) (get $b)) "
-                     "(mul (param.get p4) (get $a)))) (set $a (get $b)) (set $b (get $d)) (set $d (get $t))) (return (get $a)))")
+        # The order-three recurrence uses only visible terms to choose its
+        # coefficients. Qualification first sees the reserved continuation.
+        candidate = ("(program (local $b0 bigint) (local $b1 bigint) (local $b2 bigint) (local $b3 bigint) "
+                     "(local $c0 control) (set $b0 (param.get p0)) (set $b1 (param.get p1)) (set $b2 (param.get p2)) "
+                     "(loop $c0 (to_control $index) (set $b3 (add (add (mul (param.get p3) (get $b2)) (get $b1)) "
+                     "(mul (param.get p4) (get $b0)))) (set $b0 (get $b1)) (set $b1 (get $b2)) (set $b2 (get $b3))) "
+                     "(return (get $b0)))")
         from oeis_learn.attribution import origin
 
         binding = [y for _, y in control["terms"][:3]] + ["7", "-5"]

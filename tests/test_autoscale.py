@@ -204,7 +204,7 @@ def test_inflight_timestamp_and_failure_survive_end_of_measurement(monkeypatch):
         assert sent == [True]
         pool.timing.handoffs = None
         # No diagnostics consumer remains for previously dispatched reply envelopes.
-        [(stage, _, result, error)] = pool.receive(slot, "done", ["ok"], (1000, 7))
+        [(stage, _, result, error)] = pool.receive(slot, "done", ["ok"], 1000)
         assert (stage, result, error) == ("evaluation", "ok", None)
         assert pool.receive(slot, "done", [None], (1003, "failed"))[0][-1] == "failed"
         assert not slot.active
