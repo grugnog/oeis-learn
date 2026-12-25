@@ -279,15 +279,16 @@ the same weights, a fresh optimizer, empty training history and seed 8.
 It reuses that image for a single system pass of `profile-hip.py` on a
 copy of the seed. Automatic worker sizing overrides fixed counts for
 this question. The last used writer is requested unless overridden by
-the ordinary writer environment. Maintenance and comparison are off.
+the ordinary writer environment. Maintenance and optional rewrite
+diagnostics are off. Normal simplification checks still apply.
 No live activation, migration, archive sweep, traces or extra passes
 are scheduled.
 
 The two scheduled windows total 2 minutes 45 seconds. Count warmup
 from the first live training report. It lasts at least 75 seconds and
 continues until the worker split settles and both decoding and optimizer
-steps advance. Measurement runs for 90 seconds, rounded up to the next
-progress report. The image build, seed preparation, catalog checks,
+steps advance. Measurement runs for 90 active seconds, rounded up to the
+next progress report. The image build, seed preparation, catalog checks,
 private restore, exit save and verification add wall time. The elapsed
 clock printed for the system pass excludes the initial image and seed.
 Use Ctrl-C to stop and the identical command to resume the same study.

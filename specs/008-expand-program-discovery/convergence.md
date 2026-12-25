@@ -180,4 +180,46 @@ when interpreting their proposed fixes.
 | T248 | A worker interruption cannot become a sparse observation. Resume it at the unresolved cursor, reject malformed cached or incoming verdicts and verify a clean probe leaves existing support active without a conflict. |
 | T250 | Resolve active provenance and rebuild selection from surviving proposals. Preserve distinct audit and qualification lists. Check entry status and replay after one shared proposal loses support. |
 | T252, T253 | Share recovery selection across managed startup, profile capture and current readers. Handle an unreadable learner and compacted work. Store summary separately and reuse the learner on unchanged offline saves. Rotate superseded full models only after verifying the fallback and the scoring replacement. Keep pre-existing bundles when a compact digest is unavailable. |
+| T254 | Include leased and ready evaluation work in deferral. With ten jobs and one worker the measured depth is ten, eight leased and two ready. Restore drains all ten. With three maintenance jobs the single lease returns and cancellation removes both waiting items without new credit. See the batching qualification above. |
 | T255, T256 | Capture opt-in save and restore phases and bytes, recursive history and page footprint, and execution storage in the portable report. Ignore symlinks. Check the archive round trip and prove named benchmark endpoints never open learner blobs. |
+
+### Validation after both reviews
+
+The locked release workspace passed 129 Rust tests. The Python and
+study checks covered 1,060 distinct CPU cases across the following groups.
+
+| Group | Result |
+| --- | --- |
+| Four work-stealing processes | 1,032 passed, one timeout and one optional dependency skip |
+| Independent index challenge with DuckDB 2.0.1 and Polars 2.2.0 | The skipped case passed with the pinned libraries |
+| Serial group including the clean-process check | 27 passed |
+
+The timeout was the separate PyTorch interpreter in the compact model
+score check. Its 20-second timeout also expired under contention in an
+[earlier run](results.md#final-local-matrix-before-selection). Run this case
+in the serial group with the same timeout and numerical comparison.
+The isolated interpreter needs the intended installation because it
+ignores `PYTHONPATH`. The installed wheel also passed this check, the
+index challenge, the workstation wrapper test and the standalone guest
+check. These repeats are excluded from the totals above.
+
+The wheel was built from
+[42ff5e5b](https://github.com/grugnog/oeis-learn/commit/42ff5e5bceb329a702c3d17f3459698ba42a518a)
+with SHA-256
+`d6768baee69903b998baed004eb4f00de2199b5dac159e45e834e30f85892d04`.
+Whitespace checks passed. Formatting the eight touched Rust files
+produced just the existing differences in `binding.rs` and
+`tests/qualification.rs`, identical to the patch base. This round did
+not repeat the unchanged Triton checks or exercise accelerator hardware.
+
+The [workstation wrapper](quickstart.md#single-workstation-check-before-selection)
+was then exercised twice on the installed wheel with the stopped CPU
+fixture. The first invocation seeded the model from format-6 generation 2,
+advanced the private save from 1 to 2 and verified its source. The second
+reused attempt 1. The portable reader validated the 44,861-byte ZIP,
+including the 2/2/1 split, 32 optimizer updates, zero worker losses,
+253 fitted arrivals, 232 new groups, 232 completed programs, 159 checks
+and 98 outstanding groups at each boundary. The eight-second target
+observed 10.05 active seconds across whole reports. Treat this as a
+rehearsal of capture and recovery. The short interval is correctly
+labelled limited. It supplies no workstation estimate of service capacity.

@@ -8,6 +8,8 @@ from oeis_learn.encoder import Encoder, features, positions
 from oeis_learn.writer import BOS, Writer
 
 
+# A fresh PyTorch interpreter competes with each xdist worker's native pools.
+@pytest.mark.serial
 def test_compact_model_reproduces_fixed_scores_in_a_clean_directory(catalog, tmp_path):
     import json
     import shutil
