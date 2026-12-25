@@ -1247,11 +1247,16 @@ def test_busy_intake_waits_for_replacement_or_another_service_round(catalog, tmp
 def test_parked_owners_repair_under_active_pressure_across_restarts(catalog, tmp_path):
     """Survive more parked cursors than the ordinary live work count."""
     from hashlib import sha256
+    from itertools import batched
+
+    from oeis_learn import publication
 
     n = 8193
     loop = ("(program (local $b0 bigint) (local $c0 control) "
             "(loop $c0 (to_control $index) (set $b0 (add (get $b0) (int 1)))) "
             "(return (get $b0)))")
+    constants = {i: proposal(n + i, "(program (return (int 1)))") for i in range(1024, n + 1, 1024)}
+    padded = proposal(2 * n + 1, PADDED)
 
     def observe(arc):
         d = arc.stats()
@@ -1263,7 +1268,7 @@ def test_parked_owners_repair_under_active_pressure_across_restarts(catalog, tmp
             WHERE state!='parked'""").fetchone()
 
     root = catalog({ENTRY: [(i, i) for i in range(24)],
-                                  "A000002": [(i, i) for i in range(50000, 50004)]})
+                    "A000002": [(i, i) for i in range(50000, 50004)]})
     options = dict(max_bytes=128 << 10, rules=['add-zero'])
     state = tmp_path / "state"
     feedback = sha256()
@@ -1277,15 +1282,15 @@ def test_parked_owners_repair_under_active_pressure_across_restarts(catalog, tmp
             arc.enqueue([proposal(i, loop)])
             arc.drain()
             consume(arc)
-            if i % 1024 == 0:
+            if i in constants:
                 observe(arc)
-                arc.enqueue([proposal(n + i, "(program (return (int 1)))")])
+                arc.enqueue([constants[i]])
                 arc.drain()
                 consume(arc)
         observe(arc)
         assert arc.stats()['parked'] == n and not arc.ledger.draining()
         assert arc.stats()['bytes'] > 2 * arc.ledger.max_bytes
-        arc.enqueue([proposal(2*n+1, PADDED)])
+        arc.enqueue([padded])
         assert arc.claim()  # In flight at the checkpoint.
         arc.save({})
     with FittedReplay(root, state, restore=True, **options) as arc:
@@ -1311,9 +1316,33 @@ def test_parked_owners_repair_under_active_pressure_across_restarts(catalog, tmp
         assert stats["work_added"] == stats["work_removed"] == 8202
         assert (stats["checked"], stats["reused"], stats["offered"]) == (16388, 16384, 2)
         assert feedback.hexdigest() == "81a49d88d4c1bf7948edf48fa09a612c10c1e3217b7ae15fef1b5c9d03b53c43"
-        assert arc.publisher.verify() == dict(
-            generation=2,
-            evidence="d275f2fe16ce6c7a843953d5294be21f366ad77c2c457e215b6dd1ea49735a5b",
-            membership="6880b77be86c98dd96caf303a259cb063e7729d49065bd363cf244eb07a06238",
-            learning="b609c4a669692608ff231fef4fa7a7e79063fdb7b1c2266f19c122dd444666a3",
-        )
+        recovered = arc.publisher.verify()
+        assert recovered["generation"] == 2
+        assert arc.db.execute("SELECT count(*) FROM fitted_proposals").fetchone() == (8202,)
+        assert arc.db.execute("""
+            SELECT v.entry, e.structure, json_extract(v.result, '$.matched'), json_extract(v.result, '$.eligible')
+            FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id = v.evaluation
+            ORDER BY v.entry, e.structure""").fetchall() == [
+                (ENTRY, loop, 24, 1), (ENTRY, IDENTITY, 24, 1),
+                ("A000002", loop, 4, 0), ("A000002", IDENTITY, 4, 0),
+            ]
+
+    # All three roots bind the exact guest and SQLite inventory bytes. Build
+    # the reference with the same wheel and catalog, without either restart.
+    with FittedReplay(root, tmp_path / "uninterrupted", **options) as control:
+        for fits in ([proposal(1, loop)], list(constants.values()), [padded]):
+            control.enqueue(fits)
+            control.drain()
+        assert control.retry(extra_tiers=1) == 1
+        control.drain()
+
+        # One loop owner suffices for the verdicts. Attach every other origin
+        # directly in batches so the reference need not park 8,192 more jobs.
+        for cursors in batched(range(2, n + 1), 256):
+            batch = matching.FittedBatch(control.index, control.snapshot, rules=control.rules,
+                                         policy=control.configuration["policy"])
+            for cursor in cursors:
+                batch.register(**proposal(cursor, loop))
+            group, = batch.start()
+            control.publisher.publish(publication.prepare(group, {}))
+        assert recovered == control.publisher.verify()

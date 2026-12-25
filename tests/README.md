@@ -23,8 +23,12 @@ python -m pytest -q -m 'serial and not hip' -n 0
 ```
 
 The serial group includes a long recovery test with 8,193 suspended jobs.
-It uses temporary state and checks an interrupted repair against saved
-receipts. Run endurance and performance comparisons on an otherwise idle
+It checks fixed work counts and feedback, then compares the recovered
+evidence, membership and learning hashes with an uninterrupted run using
+the same wheel and catalog. The hashes depend on the exact WebAssembly
+guest and SQLite inventory bytes.
+
+Run endurance and performance comparisons on an otherwise idle
 machine. Give each attempt its own state, worker metrics and writable
 caches. Keep the offline compiler checks separate from interpreter mode.
 

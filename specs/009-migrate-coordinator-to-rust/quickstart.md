@@ -205,11 +205,13 @@ git show 245386b04a1d011b78bbe9e54faa7c2d012cf84d:specs/008-expand-program-disco
 PYTHONPATH="$PWD/tests" python "$driver/endurance.py" 8193
 ```
 
-The serial recovery suite uses the same inputs and interruption positions. Compare
-[the expected counts and final receipts](../008-expand-program-discovery/results.md#cpu-endurance-and-recovery-t279).
-Require zero active charge, pins and pending work at close. Compare
-the original evidence, membership and learning roots separately from
-any additional history.
+The serial recovery suite uses the same inputs and interruption positions.
+Check the [expected counts and feedback](../008-expand-program-discovery/results.md#cpu-endurance-and-recovery-t279)
+and require zero active charge, pins and pending work at close. The archived
+evidence, membership and learning roots apply only to byte-identical guests
+and inventories. Guest build paths and the SQLite writer version can change
+those bytes. The test compares all three roots with an uninterrupted run
+using the same wheel and catalog.
 
 ## Complete local checks and compare
 
