@@ -571,6 +571,14 @@ def test_ordered_optimizer_permit(catalog, tmp_path, monkeypatch, change):
                 learner.capture()
             with pytest.raises(RuntimeError, match="recover"):
                 db.execute("SELECT 1")
+            # Direct callers may catch the error and try work outside batch().
+            # No member, dispatch or draw should reach the worker pools.
+            run = Run.__new__(Run)
+            run.learner = learner
+            for operation, args in ((run.submit, ({}, "")), (run.poll_results, ()),
+                                    (run.accept_results, ([],)), (run.train_pending, ())):
+                with pytest.raises(RuntimeError, match="recover"):
+                    operation(*args)
             return
         if change == "cancel":
             with pytest.raises(KeyboardInterrupt):

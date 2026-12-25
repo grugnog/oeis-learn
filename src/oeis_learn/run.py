@@ -783,6 +783,7 @@ class Run:
         return origin(operation, self.tags.milestones.get(entry), parent)
 
     def submit(self, prompt, structure, subset=None, retry_position=None, *, fast_only=False, source=None, tags=None):
+        self.learner.ensure_ready()
         version = self.writer.version if self.proposal_version is None else self.proposal_version
         if tags and tags["operation"] == "transfer_refit" and "retrieval" in tags:
             retrieval = tags["retrieval"]
@@ -822,6 +823,8 @@ class Run:
         self.workers.submit("fast", job)
 
     def accept_results(self, results):
+        self.learner.ensure_ready()
+
         def after_publication():
             # A failure, proposal or solver result is an ordering boundary.
             # Never submit downstream work under a tentative publication.
@@ -998,6 +1001,7 @@ class Run:
             self.training_metrics["optimizer_steps"] += 1
 
     def train_pending(self):
+        self.learner.ensure_ready()
         draws = self.pending_training_draws
         draws[:], batches = pending_draws(draws, len(self.archive.entry_ids), self.learn_due,
                                           not self.learner.optimizer.state, self.training_batch_size)
@@ -1049,6 +1053,7 @@ class Run:
         return sampled
 
     def poll_results(self, timeout=0):
+        self.learner.ensure_ready()
         # Thread CPU time excludes idle waits in poll and work done by child processes.
         started = time.thread_time()
         if not self.timing.enabled:

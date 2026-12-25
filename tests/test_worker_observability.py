@@ -161,6 +161,7 @@ def test_native_frames_wakes_and_distinct_waits(monkeypatch):
 @pytest.mark.parametrize("mixed", [False, True])
 def test_early_checks_overlap_model_work_without_splitting_a_burst(mixed):
     from collections import Counter
+    from types import SimpleNamespace
 
     from oeis_learn.run import Run
 
@@ -172,6 +173,7 @@ def test_early_checks_overlap_model_work_without_splitting_a_burst(mixed):
         Workers(None, handler=handle, fast_workers=1, solver_workers=1, check_workers=3, timing=timer)
     ) as pool:
         app = Run.__new__(Run)
+        app.learner = SimpleNamespace(ensure_ready=lambda: None)
         app.workers, app.timing = pool, timer
         app.training_metrics = Counter()
         snapshots = []
