@@ -3,7 +3,7 @@
 ## Baseline and inputs
 
 The reference is f722d1cf. Its src, crates and tests are identical to the
-locked d3454acb build used for the six [baseline groups](quickstart.md#setup-and-baseline).
+locked d3454acb build used for the six [baseline groups](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/quickstart.md#setup-and-baseline).
 85 passed in 57.06 s. Python 3.12.14, CPU Torch 2.15.0, Z3 5.4.1.0,
 Rust 1.100.1 with wasm32-unknown-unknown. Four-CPU quota, one thread per
 numerical library, default fixture workers 1/2/2 unless overridden by a test.
@@ -781,7 +781,7 @@ credit or selecting a new solver.
   for arithmetic, qualification ordering, offline retrieval or fitting.
   There is no need to repeat the writer competition or run a long
   discovery-yield study.
-* Request one [system pass](quickstart.md#single-workstation-check-before-selection)
+* Request one [system pass](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/quickstart.md#single-workstation-check-before-selection)
   with 75 s warmup including worker settling where possible and 90 s
   of measurement. Budget **2.75 minutes of scheduled windows, zero HIP
   minutes used locally**. Startup, extra settling and shutdown depend
@@ -893,7 +893,7 @@ support changing the default allocation or claiming device acceptance.
 
 ## Paired arrivals and scheduling controls
 
-The [public CPU controls](quickstart.md#fixed-input-evaluation) at
+The [public CPU controls](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/quickstart.md#fixed-input-evaluation) at
 [65c3299a](https://github.com/grugnog/oeis-learn/commit/65c3299a)
 ran sequentially on the release extension with no other tests or builds
 scheduled alongside them. Each study also checked for host interference.
@@ -1156,7 +1156,7 @@ and recovery. It cannot rank production worker counts.
 
 ### What to read in the next system profile
 
-Use the single [workstation repeat](quickstart.md#single-workstation-check-before-selection).
+Use the single [workstation repeat](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/quickstart.md#single-workstation-check-before-selection).
 Reconcile the opening queue plus `work_added` less `work_removed` with
 the closing queue. These process-local counters follow actual inserts
 and deletes including replacements, cancellations and maintenance.

@@ -212,7 +212,7 @@ produced just the existing differences in `binding.rs` and
 `tests/qualification.rs`, identical to the patch base. This round did
 not repeat the unchanged Triton checks or exercise accelerator hardware.
 
-The [workstation wrapper](quickstart.md#single-workstation-check-before-selection)
+The [workstation wrapper](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/quickstart.md#single-workstation-check-before-selection)
 was then exercised twice on the installed wheel with the stopped CPU
 fixture. The first invocation seeded the model from format-6 generation 2,
 advanced the private save from 1 to 2 and verified its source. The second

@@ -141,7 +141,7 @@ the overnight run. Timings are exploratory on a shared four-CPU VM, with
 concurrent work. Call counts and exact recipient checks are more useful
 than fine timing differences. Setup, fetching archives and validation are
 separate from lookup. CPU trials do not estimate HIP performance.
-The [six baseline suites](quickstart.md#setup-and-baseline) passed all 85
+The [six baseline suites](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/quickstart.md#setup-and-baseline) passed all 85
 selected tests on the existing implementation. The prototypes below ran
 outside the learner. No new production path or HIP benchmark was run.
 
