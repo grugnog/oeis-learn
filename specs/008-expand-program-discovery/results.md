@@ -1243,3 +1243,78 @@ Run timing away from tests. Use local learning receipts as a measure of
 consumption only. The primary field outcome remains new verified entries
 per active hour and per 1,000 fits with improved and alternative proofs
 reported separately. No new device request or default selection here.
+
+### Matched CPU replay (T269–T273)
+
+The admission reproducer queued 100 rows for one leased execution.
+The previous count was 100 even though a second worker could claim none.
+The new count is zero, then one when the lease is released. During spill or
+an ordinary backlog the fresh lane can refill when fast work and dispatchable
+fresh fits have run out. The ledger still enforces admission and byte
+pressure. A physical storage failure still suspends work. Cancellation,
+operator service, FIFO feedback and single ownership continue to apply.
+
+For the matched replay, use the Python tree at `077135d5` and its identical
+installed native runtime from `b5dc2aab` (only results and tasks changed)
+against the clean `01dc4610` wheel. Run reference, candidate, candidate,
+reference in separate processes, each with three new private catalogs and
+new archives. Use one PyTorch thread, seed 899, sampling seed 711,
+`FittedReplay` with detailed accounting, add-zero only, 256 positions per
+slice and 64 KiB of execution retention. Use the real native worker inline
+with one simulated dispatch slot and an eight-job batch. Each turn executes
+the outstanding jobs in order, commits the batch, processes new arrivals
+and consumes FIFO feedback. The candidate can refill in the reply commit.
+Use the first available training view for one successful CPU
+`Learner.update` with a draw size of eight. Drain, resubmit the first fit
+under a fresh cursor, and drain again. Rebuild membership and verify the
+ledger. The fitted inputs stay fixed across arms.
+
+The three source IDs A000001–A000003 start at index zero. All return
+the index except for a single +1 at index 20 of the last source. The
+first has 20 pairs and either just a main entry or an authenticated b-file.
+The second has 50 pairs. The last has 257 or 10,001 pairs. Submit
+`(program (return (add $index (int 0))))` for the first source at cursors
+1 and 100. On turns 3, 5 and 7 add eight distinct constant programs each,
+cursors 2 through 25, using a single slot bound to 100 plus the cursor.
+The limited first source vetoes the replacement. The short second source
+can independently qualify the original. A real wrong answer on the third
+source still requires resolving the comparison tail. The authenticated
+control requires full comparison before selecting the replacement.
+
+| Case | Arm | Positions compared by first offer | First optimizer use, s | Final drain, s | Nonempty claim + reply releases |
+| --- | --- | ---: | --- | --- | ---: |
+| Limited, 257 | Reference | 327 | 0.607 / 0.492 | 0.770 / 0.640 | 20 |
+| Limited, 257 | Candidate | 327 | 0.456 / 0.863 | 0.630 / 1.235 | 15 |
+| Limited, 10,001 | Reference | 10,071 | 1.992 / 1.815 | 2.034 / 1.862 | 94 |
+| Limited, 10,001 | Candidate | 768 | 0.225 / 0.350 | 1.874 / 2.603 | 50 |
+| Authenticated, 10,001 | Reference | 10,071 | 1.793 / 1.637 | 1.828 / 1.671 | 90 |
+| Authenticated, 10,001 | Candidate | 10,071 | 1.733 / 2.279 | 1.765 / 2.321 | 50 |
+
+All twelve runs had identical per-fixture digests for recipient verdicts,
+comparison evidence, ordered visible corrections and model parameter bytes
+after the update. Each finished 26 programs, checked six recipients and
+91 qualification pairs including the repeat, with no remaining work or
+pressure retries. Both arms used the same one entry in the limited cases
+and two in the authenticated control. No additional credit was awarded for
+a limited source. The long fallback gave useful training on turn 4 with
+three obligations still open, compared with turn 43 after all work ended.
+The 20-pair main-only comparison can now reuse its complete diagnostic
+as a veto. This removed 20 repeated positions. Both arms executed 20,242
+guest calls in each long case and 754 in the short case. The long fallback
+used 71 slices in both arms. The candidate claimed 49 jobs in the reply
+transactions. The time in outer releases ranged from 21.3 to 35.9 ms
+versus 18.7 to 25.3 ms in the control.
+
+Timers cover first submission through the stated outcome, including
+the optimizer. Builds, pytest and other studies ran separately.
+`study/replay.py` supplied the exclusive lock, preflight and resource
+checks. All observations passed isolation with zero throttling events
+and at most 9.82 ms of other accounted CPU per observation. VM timing
+still varied. The small controls support earlier use on long vetoes
+and fewer transaction boundaries. They leave overall speed, real parallel
+service, learning quality and sustained discovery yield unresolved.
+Retain exhaustive windows and measure live outcomes before adoption.
+The local driver and raw receipts stayed outside the package and Git.
+Receipt SHA-256 `72751727f27f652bb9e7e5516ca43f3470e2d6b58bff39e5730d48884c4d72d6`.
+The repeatable boundary tests are in `test_evaluation_recovery.py`,
+`test_rewrite_failures.py` and `test_verification_receipts.py`.

@@ -51,10 +51,10 @@ def exercise(directory):
         run.save()
         reports.append(sample(run))
     record, _ = capture.committed_files(state)
-    identity = capture.current_identity(state, record)
+    window = report.training(reports)
+    identity = capture.current_identity(state, record, verification=window["verification"])
     if identity["generation"] < 2 or identity["model_version"] != reports[-1]["model_version"]:
         raise ValueError("final publication differs from the measured model")
-    window = report.training(reports)
     system = dict(start_ns=reports[0]["monotonic_ns"], end_ns=reports[-1]["monotonic_ns"],
                   representative=False, training=window)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
@@ -78,6 +78,8 @@ def smoke(root):
     restored = review.rebuild(archive, root / "summary")
     work = restored["windows"]["system"]["verification"]
     if (work["net"] != 2 or work["gauges"]["pending"][-1] or work["counters"]["checked"] != 4
+            or not 0 < work["counters"]["new_offers_used"] <= work["counters"]["offered"]
+            or work["counters"]["offers_first_used"] != work["counters"]["new_offers_used"]
             or work["counters"].get("rewrite.training.comparisons", 0) < 3
             or not any(k.endswith(".sqlite_ns") for k in work["details"])):
         raise ValueError("unexpected publication, pending work or missing detailed counters")
