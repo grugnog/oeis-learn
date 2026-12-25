@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import time
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 from replay import Result, Unit, capture, run
@@ -15,6 +16,11 @@ from fixtures.catalog import fixture_catalog
 
 ARMS = ("owner", "slices", "no-cache", "spill", "one", "three")
 PROGRAMS = ("$index", "(int 1)", "(add $index $index)")
+
+
+class ColdReader(evaluation.EvaluationWorker):
+    def committed(self, evaluation, entries, allowance):
+        return {}
 
 
 def fixture():
@@ -45,7 +51,7 @@ def execute(unit, arm):
     workers = {"three": 3, "one": 1, "slices": 3}.get(arm, 0)
     work = dict(proposals=36, workers=workers, positions_per_slice=limit, oldest=0, peak_bytes=0,
                 pressure=0, staged_bytes=0)
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as readers:
         root = Path(tmp)
         catalog = fixture_catalog(root)(rows)
         state = root / "state"
@@ -53,10 +59,15 @@ def execute(unit, arm):
             for wave, name in enumerate(("cold", "warm")):
                 before = replay.stats()
                 if arm == "no-cache" and wave:
-                    replay.index = replay.worker.index = _native.CatalogIndex(
-                        replay.worker_args[2], replay.worker_args[3], cache_bytes=0, cache_entries=0)
-                    replay.worker.store.db.execute("DELETE FROM completed")
-                    replay.worker.store.hot.clear()
+                    # Retain proposals and publication history for exactly-once
+                    # credit. Exclude every cross-wave shortcut to the answer.
+                    # New index, execution pages and verdict store. Read only
+                    # work cursors and ownership from the existing publisher.
+                    fresh = ColdReader(*replay.worker_args[:4], root / "isolated" / "cache.sqlite",
+                                       *replay.worker_args[5:])
+                    fresh.publication = replay.worker.publication
+                    replay.worker = readers.enter_context(closing(fresh))
+                    replay.index = fresh.index
                 start = time.perf_counter()
                 groups = replay.enqueue(list(fits(unit.seed, wave)))
                 original = replay.claim
@@ -72,23 +83,27 @@ def execute(unit, arm):
                 if arm == "spill":
                     while lease := replay.claim():
                         # Force the production file path at a lower threshold.
-                        reply = replay.execute(lease)
                         path = replay.spool / "trial"
                         maximum = native_workers.MAX
                         try:
                             native_workers.MAX = 1
-                            assert native_workers.stage_frames(path, reply) is None
+                            frames = replay.worker.advance(lease, staging=path)
                         finally:
                             native_workers.MAX = maximum
-                        work["staged_bytes"] += path.stat().st_size
-                        replay.receive(lease, native_workers.read_frames(path))
+                        if frames is not None:
+                            raise ValueError("expected staged evaluation frames")
+                        size = path.stat().st_size
+                        work["staged_bytes"] += size
+                        replay.receive(lease, native_workers.read_frames(path), spilled=size)
                         path.unlink()
                 else:
                     replay.drain(workers=workers)
                 replay.claim = original
+                delivered = sum(len(rows) for rows, _ in replay.deliveries())
                 duration = time.perf_counter() - start
                 after = replay.stats()
-                work[name] = dict(after - before, groups=groups, seconds=duration, fits_s=18/duration)
+                work[name] = dict(after - before, groups=groups, seconds=duration, fits_s=18/duration,
+                                  delivered=delivered)
             start = time.perf_counter()
             replay.save({"model": unit.seed})
             work["save_s"] = time.perf_counter() - start
@@ -98,7 +113,17 @@ def execute(unit, arm):
             actual = dict(entries=restored.publisher.training().entry_ids, pending=restored.ledger.pending(),
                           model=restored.saved["model"], seen=restored.db.execute(
                               "SELECT count(*) FROM proposals_seen").fetchone()[0])
-    return Result(work, actual, dict(entries=expected, pending=0, model=unit.seed, seen=36))
+    cold, warm = work["cold"], work["warm"]
+    if arm == "no-cache":
+        actual["control"] = (not warm.get("reused") and warm.get("guest_calls") == cold["guest_calls"]
+                             and warm.get("pairs") == cold["pairs"])
+    elif arm == "spill":
+        actual["control"] = work["staged_bytes"] == cold["spill_bytes"] + warm["spill_bytes"] > 0
+    else:
+        actual["control"] = warm.get("reused") == cold["checked"]
+    actual["delivered"] = cold["delivered"] + warm["delivered"]
+    return Result(work, actual, dict(entries=expected, pending=0, model=unit.seed, seen=36,
+                                     delivered=36, control=True))
 
 
 if __name__ == "__main__":
