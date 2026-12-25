@@ -668,11 +668,15 @@ class FittedReplay:
         self.storage_blocked = self._volume_full()
         return activated
 
-    def defer_intake(self, waiting, seats):
-        # Keep accepting contenders while a long job runs alone. During
-        # spill, one waiting job per seat can refill the entire pool.
-        return (self.storage_blocked or self.ledger.draining()
-                or waiting >= seats and self.worker.executions.bytes() > self.execution_target)
+    def defer_intake(self, waiting, seats, *, backlog=False, fitting=0):
+        if self.storage_blocked or self.ledger.draining():
+            return True
+        # During spill or a long verification backlog, refill the fresh
+        # lane one page at a time. Its reserved turns can make progress
+        # even when every ordinary check seat has a long continuation.
+        if backlog or waiting >= seats and self.worker.executions.bytes() > self.execution_target:
+            return bool(fitting) or self.ledger.fresh_pending()
+        return False
 
     def claim(self, owner="local", *, only_review=None):
         if self.storage_blocked:

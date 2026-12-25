@@ -1486,9 +1486,11 @@ class Run:
         self.train_pending()
         depth = self.workers.depth(*self.ordinary_stages)
         waiting = self.archive.ledger.ready_training() if self.current else 0
-        depth += waiting
-        if (depth > FIT_BACKLOG_LIMIT or self.ready_fits
-                or self.current and self.archive.defer_intake(waiting, self.check_workers)):
+        backlog = depth + waiting > FIT_BACKLOG_LIMIT
+        defer = (self.archive.defer_intake(waiting, self.check_workers, backlog=backlog,
+                                           fitting=self.workers.depth("fast"))
+                 if self.current else backlog)
+        if defer or self.ready_fits:
             if self.timing.handoffs:
                 self.timing.handoffs.deferred(self.workers, self.ordinary_stages,
                                               waiting=("evaluation",) if waiting else ())

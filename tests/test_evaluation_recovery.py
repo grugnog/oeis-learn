@@ -892,3 +892,51 @@ def test_volume_full_stops_training_until_explicit_repair(catalog, tmp_path, mon
     assert cli.main([*args, "--drain", "--retry-verification"]) == 0
     with CurrentArchive(root, path) as restored:
         assert not restored.ledger.pending() and restored.entry_ids == [ENTRY]
+
+
+def test_intake_counts_executable_bindings_and_refills_during_long_checks(catalog, tmp_path):
+    root = catalog({ENTRY: [(i, i) for i in range(400)]})
+    with FittedReplay(root, tmp_path / "state", rules=[], execution_bytes=1024, slice_limit=32) as arc:
+        arc.enqueue([proposal()])
+        assert arc.step()
+        owner = arc.claim()
+        assert owner.queue == "check" and arc.stats()["execution_overage_bytes"] > 0
+        for i in range(2, 102):
+            arc.enqueue([proposal(i)])
+        assert arc.ledger.ready_training() == 0  # No second worker can take this binding.
+        assert not arc.defer_intake(0, 1)
+        arc.ledger.interrupt(owner)
+        assert arc.ledger.ready_training() == 1
+        assert arc.defer_intake(1, 1)
+        arc.enqueue([proposal(102, "(program (return (int 1)))")])
+        assert arc.ledger.ready_training() == 2
+        arc.ledger.max_pending = 102
+        assert arc.defer_intake(0, 1)
+
+
+def test_refill_one_fresh_page_while_independent_audits_continue(catalog, tmp_path, monkeypatch):
+    from oeis_learn.run import Run
+
+    root = catalog({ENTRY: [(i, i) for i in range(400)]})
+    with Run(root, tmp_path / "state", "cpu", current=True, fast_workers=1, solver_workers=1, check_workers=1) as run:
+        live = run.archive
+        live.enqueue([proposal()])
+        assert live.step()
+        live.execution_target = 1
+        assert live.ledger.ready_training() == 1
+        assert not live.defer_intake(1, 1)
+        released = []
+        monkeypatch.setattr(run, "poll_results", lambda *args: None)
+        monkeypatch.setattr(run, "decode_pages", lambda: released.append(True))
+        depths = {"evaluation": 110, "fast": 0}
+        monkeypatch.setattr(run.workers, "depth", lambda *stages: sum(depths.get(k, 0) for k in stages))
+        run.batch()
+        depths["fast"] = 1
+        run.batch()
+        depths["fast"] = 0
+        live.enqueue([proposal(2, "(program (return (int 1)))")])
+        run.batch()
+        assert released == [True]
+        live.storage_blocked = True
+        assert live.defer_intake(0, 1)
+        live.storage_blocked = False

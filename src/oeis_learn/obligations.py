@@ -167,8 +167,17 @@ class WorkLedger:
         return self.db.execute("UPDATE work_clock SET tick=tick+1,turn=turn+? RETURNING tick", (claim,)).fetchone()[0]
 
     def ready_training(self):
-        # Leased jobs are already included by Workers.depth.
-        return self.db.execute("SELECT count(*) FROM work_items WHERE state='ready' AND queue!='maintenance'").fetchone()[0]
+        # The lease index admits only one worker per execution. Count that
+        # capacity once even if a common program has many pending proposals.
+        return self.db.execute("""SELECT count(DISTINCT execution) FROM work_items w
+            WHERE state='ready' AND queue!='maintenance' AND NOT EXISTS(
+                SELECT 1 FROM work_items l WHERE l.execution=w.execution AND l.state='leased')""").fetchone()[0]
+
+    def fresh_pending(self):
+        return self.db.execute("""SELECT 1 FROM work_items w WHERE queue='fresh'
+            AND (state='leased' OR (state='ready' AND NOT EXISTS(
+                SELECT 1 FROM work_items l WHERE l.execution=w.execution AND l.state='leased')))
+            LIMIT 1""").fetchone() is not None
 
     def pending(self):
         return self.db.execute("SELECT count(*) FROM work_items").fetchone()[0]

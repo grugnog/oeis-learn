@@ -526,7 +526,9 @@ def test_live_pages_spill_and_survive_the_same_budget_restart(catalog, tmp_path)
         work, = run.db.execute("SELECT id FROM work_items").fetchone()
         saved = run.ledger.get(work)
         assert saved.cursor > 1 and unpack(saved.results[1])["remaining"] == 1
-        assert not run.defer_intake(1, 2) and run.defer_intake(2, 2)
+        assert not run.defer_intake(1, 2, fitting=1)
+        assert run.defer_intake(2, 2, fitting=1)
+        assert not run.defer_intake(2, 2)  # A long continuation alone leaves room for one fresh page.
         assert not run.publisher.training().entry_ids
         run.save({})
     with FittedReplay(root, state, restore=True, **options) as run:
