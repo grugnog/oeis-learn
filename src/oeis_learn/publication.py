@@ -36,7 +36,7 @@ def _binding(binding, guest):
                                            binding["executable"], guest))
 
 
-def _validate(batch, snapshot, epoch):
+def _validate(batch, snapshot, epoch, live):
     contents = batch.copy()
     seal = contents.pop("seal")
     if (batch["snapshot"] != snapshot or batch["epoch"] != epoch
@@ -76,11 +76,24 @@ def _validate(batch, snapshot, epoch):
             raise ValueError("inconsistent proposal lineage")
     # Validate every detached recipient before linking any proposals. The
     # transport checksum alone cannot establish a source end or a binding.
-    for entry, check in batch["checks"].items():
-        evidence.verdict_receipt(batch["evaluation"], [version, rules], entry, batch["prompts"][entry],
-                                 qualification.validation_only(check), policy=batch["policy"],
-                                 revision=revision, fuel=binding["executable"]["rules"]["fuel"])
-    return revision, [version, rules]
+    selected = [version, rules]
+    fuel = binding["executable"]["rules"]["fuel"]
+    inputs = []
+    for entry in sorted(batch["checks"]):
+        check = batch["checks"][entry]
+        prompt = batch["prompts"][entry]
+        result = qualification.validation_only(check)
+        if live:
+            observed = check.get("extension_observation")
+            qualification.extension_projection(batch["evaluation"], entry, result, observed)
+            inputs.append((entry, encode(prompt).decode(), encode(result).decode(),
+                           qualification.encode(observed) if observed is not None else None))
+        else:
+            evidence.verdict_receipt(batch["evaluation"], selected, entry, prompt, result,
+                                     policy=batch["policy"], revision=revision, fuel=fuel)
+    page = _native.verify_page(batch["evaluation"], encode(selected), batch["policy"], revision,
+                               fuel, inputs) if live and inputs else None
+    return revision, selected, page
 
 
 def _insert(db, table, row):
@@ -152,7 +165,7 @@ class Publisher:
         return row[0]
 
     def _link(self, batch, generation):
-        revision, rules = _validate(batch, self.snapshot, self.epoch)
+        revision, rules, page = _validate(batch, self.snapshot, self.epoch, isinstance(self.db, _native.Store))
         if self.revision is not None and self.revision != revision:
             raise ValueError("incompatible catalog revision")
         evaluation, binding = batch["evaluation"], batch["binding"]
@@ -178,10 +191,10 @@ class Publisher:
                 if n:
                     self.db.execute("UPDATE discovery_totals SET repeats=repeats+?", (n,))
         if proposals[0]["solver"] == "reattest":
-            return rules, proposals[0]["id"]
+            return rules, proposals[0]["id"], page
         first, = self.db.execute("""SELECT p.id FROM fitted_proposals p JOIN origin_summary a ON a.proposal=p.id
             WHERE p.evaluation=? AND a.solver!='reattest' ORDER BY p.rowid LIMIT 1""", (evaluation,)).fetchone()
-        return rules, first
+        return rules, first, page
 
     def _record(self, batch, entry, rules, proposal, generation):
         db = self.db
@@ -247,8 +260,15 @@ class Publisher:
                 for verdict in withdrawals:
                     changed |= compact.withdraw(self.db, verdict, generation)
                 if batch is not None:
-                    rules, proposal = self._link(batch, generation - 1)
-                    for entry in sorted(batch["checks"]):
+                    rules, proposal, page = self._link(batch, generation - 1)
+                    if page is not None:
+                        ids, existing, activated = page.publish(self.db, proposal, generation)
+                        receipts.update(ids)
+                        changed |= activated
+                    else:
+                        existing = sorted(batch["checks"])
+                    # Supplements and disputes compare with all prior proofs.
+                    for entry in existing:
                         receipts[entry], change = self._record(batch, entry, rules, proposal, generation)
                         qualification.publish_extension(self.db, receipts[entry], batch["checks"][entry])
                         changed |= change
@@ -374,7 +394,7 @@ class Publisher:
         with publication_transaction(self.db):
             if (view._db is not self.db or view._epoch != self.epoch or view._snapshot != self.snapshot):
                 raise ValueError("stale training snapshot")
-            entries = self.changed_entries(view.generation)
+            entries = sorted(set(self.changed_entries(view.generation)).union(view.lineage_changes()))
             if entries:
                 view.refresh(entries, self.generation)
             return view

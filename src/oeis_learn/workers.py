@@ -18,6 +18,8 @@ from . import (DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_SOLVER_FIT_S
 from .native_workers import Endpoint, completion_info
 
 RECOVERY_WALL_SECONDS = 300.0
+# Private comparison build. The worker and learner CLI have no transport selector.
+_EVALUATION_WIRE = 1
 TRANSPORT_SECONDS = 300.0  # Dispatch and reply watchdog, separate from native execution limits.
 
 
@@ -349,6 +351,8 @@ class Workers:
             identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
             slot.process.send(stage, batch, wall=TRANSPORT_SECONDS, fit=self.solver_fit_seconds,
                               identity=identity, measured=measured)
+        elif stage == "evaluation" and self.handler is native_stage:
+            slot.process.send(stage, batch, wall=TRANSPORT_SECONDS, measured=measured, wire=_EVALUATION_WIRE)
         else:
             slot.process.send(stage, batch, wall=TRANSPORT_SECONDS, measured=measured)
 

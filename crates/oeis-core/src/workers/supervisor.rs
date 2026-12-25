@@ -427,7 +427,7 @@ impl Supervisor {
         }
         self.command(Command::Send(id, requests))
     }
-    pub fn collect(&self, id: u64) -> Vec<Reply> {
+    pub fn collect(&mut self, id: u64) -> Vec<Reply> {
         self.replies
             .get(&id)
             .map(|rx| rx.try_iter().collect())

@@ -31,6 +31,15 @@ def with_lineage(binding, proposal):
     return dict(binding, refit=refit)
 
 
+def live_donor_parent(view, db, entry, structure):
+    """Read the surviving origin without exposing held-out outcomes to edits."""
+    from .attribution import recipient_route
+
+    binding, proposal = view.donor(entry, structure)
+    proposal["origin"]["route"] = recipient_route(proposal, entry)
+    return donor_parent(dict(entry=entry, binding=binding, supporting_proposal=proposal), db)
+
+
 def donor_parent(row, db):
     """Use the actual support even if another run was linked earlier in sort order."""
     from .attribution import reference

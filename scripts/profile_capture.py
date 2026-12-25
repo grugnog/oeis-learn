@@ -214,6 +214,11 @@ def source_identity(state, catalog, files, *, current=None):
     identity, required = current or current_inputs(state)
     if not set(required).issubset(files):
         raise ValueError("Current generation changed before profile lock")
+    # A clone contains only the accepted pair. Record the reason for
+    # skipping newer generations separately from this pair's identity.
+    if "recovery_warnings" in identity:
+        identity = dict(identity)
+        source["recovery_warnings"] = identity.pop("recovery_warnings")
     source["publication"] = identity
     return source
 
@@ -510,8 +515,12 @@ class Perf:
 def current_inputs(state, image=None):
     """Use the learner's selector. A HIP host need only have the standard library."""
     if image is None:
-        record, files = committed_files(state)
-        return current_identity(state, record), files
+        warnings = []
+        record, files = committed_files(state, warnings=warnings)
+        identity = current_identity(state, record)
+        if warnings:
+            identity["recovery_warnings"] = warnings
+        return identity, files
     tools = Path(__file__).parent.resolve()
     if any(c in str(path) for path in (state, tools) for c in ",\r\n"):
         raise ValueError("Unsupported profile mount")
@@ -539,7 +548,7 @@ print(json.dumps([identity, [str(p.relative_to(state)) for p in files]]))
     return identity, files
 
 
-def committed_files(state):
+def committed_files(state, *, warnings=None):
     """Copy just the selected pair, including any shared immutable ranges."""
     from oeis_learn import checkpoint_pages
     from oeis_learn.state import RecoveryPoints
@@ -548,7 +557,14 @@ def committed_files(state):
     if directory.is_symlink() or prompts.is_symlink():
         raise ValueError("Redirected recovery or prompt directory")
     points = RecoveryPoints(state)
-    record, _ = points.record()
+    record, rejected = points.record()
+    if warnings is not None:
+        # Never export exception text, local paths or tensor contents.
+        reasons = ("ambiguous", "parent", "optimizer", "step history", "membership", "learner",
+                   "pin", "work segment", "recovery range", "catalog cursor", "summary", "digest")
+        for generation, detail in rejected:
+            reason = next((s for s in reasons if s in detail.lower()), "inconsistent checkpoint")
+            warnings.append(dict(generation=generation, reason=reason))
     marker, = (p for p in points._records() if int(p.name[:16]) == record["generation"])
     files = [marker, directory / record["learner"]]
     work = directory / record["work"]

@@ -13,12 +13,8 @@ from . import _native
 from .compact import publication_transaction
 
 
-class StaleLease(ValueError):
-    """A handoff no longer owns the indicated continuation."""
-
-
-class WorkPressure(BufferError):
-    """Keep the prior owner and drain or make room before retrying."""
+StaleLease = _native.StaleLease
+WorkPressure = _native.WorkPressure
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +149,13 @@ class WorkLedger:
     The slice limit caps cursor progress per claim. The evaluator supplies
     exact residual state, including any sparse work, in the result objects.
     """
+
+    def __new__(cls, db, **limits):
+        # Only the native owner may touch the live file. Standalone sqlite3
+        # connections retain their existing savepoint and fixture semantics.
+        if cls is WorkLedger and isinstance(db, _native.Store):
+            return super().__new__(_LiveLedger)
+        return super().__new__(cls)
 
     def __init__(self, db, *, max_pending=4096, max_bytes=256 << 20, slice_limit=256, allowances=(1, 2, 4, 8)):
         self.db = db
@@ -612,3 +615,132 @@ class WorkLedger:
             merged = item.manifest.combine(other.manifest)
             self._store(other, None)
             self._store(item, replace(item, manifest=merged, waiting=min(item.waiting, other.waiting)))
+
+
+def _lease(snapshot):
+    if snapshot is None:
+        return None
+    (work, versions, queue, spans, cursor, results), state = snapshot
+    return Lease(work, versions, queue, tuple(spans), cursor, tuple(results), *state)
+
+
+class _LiveLedger(WorkLedger):
+    """Translate only boundary values. Rust owns all live transitions."""
+
+    _settings = None
+    _adaptive = False
+
+    @property
+    def _limits(self):
+        # Restarts and explicit operator actions may change these settings.
+        settings = self.max_pending, self.max_bytes, self.slice_limit, self.allowances
+        if self._settings != settings:
+            self._policy = _native.WorkLimits(*settings)
+            self._settings = settings
+        return self._policy
+
+    def _observe(self, work_id):
+        if self.handoffs is None or work_id is None:
+            return
+        row = self.db.execute("SELECT state,queue FROM work_items WHERE id=?", (work_id,)).fetchone()
+        if row and row[0] == "ready" and row[1] != "maintenance":
+            self.handoffs.check_ready(work_id)
+        else:
+            self.handoffs.check_waiting.pop(work_id, None)
+
+    def _active(self):
+        return self._limits.active(self.db)
+
+    def ready_training(self):
+        return self._limits.ready_training(self.db)
+
+    def fresh_pending(self):
+        return self._limits.fresh_pending(self.db)
+
+    def record_intake(self, admitted):
+        self._limits.record_intake(self.db, admitted)
+
+    def awaiting_service(self):
+        return self._limits.awaiting_service(self.db)
+
+    def training_room(self, idle, queued, refill):
+        return self._limits.training_room(self.db, idle, queued, refill)
+
+    def get(self, work_id):
+        return _lease(self._limits.get(self.db, work_id))
+
+    def submit(self, work_id, versions, spans, *, queue="fresh", cursor=0, results=(),
+               execution_key=None, successor=False, allowance=None):
+        if execution_key is not None and not isinstance(execution_key, bytes):
+            raise ValueError("expected opaque execution identity")
+        added = self._limits.submit(self.db, work_id, versions, list(spans), queue, cursor, list(results),
+                                    execution_key, successor, allowance)
+        if added:
+            self._observe(work_id)
+        return added
+
+    def discard_ready(self, work_id):
+        dropped = self._limits.discard_ready(self.db, work_id)
+        if dropped:
+            self._observe(work_id)
+        return dropped
+
+    def claim(self, owner, *, review=False, only_review=None):
+        if not isinstance(owner, str):
+            raise ValueError("expected bounded worker identity")
+        return _lease(self._limits.claim(self.db, owner, review, only_review))
+
+    def yield_work(self, lease, *, cursor, spans=None, results=None, queue=None, reason="yielded", positions=0):
+        policy = (positions,) if self._adaptive else ()
+        self._limits.yield_work(self.db, lease, cursor, lease.spans if spans is None else list(spans),
+                                None if results is None else list(results),
+                                lease.queue if queue is None else queue, reason, *policy)
+        self._observe(lease.work_id)
+
+    def finish(self, lease):
+        self._limits.finish(self.db, lease)
+        self._observe(lease.work_id)
+
+    def interrupt(self, lease):
+        self._limits.interrupt(self.db, lease, None)
+        self._observe(lease.work_id)
+
+    def failed(self, lease, reason):
+        self._limits.interrupt(self.db, lease, reason)
+        self._observe(lease.work_id)
+
+    def recover(self):
+        ids = self._limits.recover(self.db)
+        if self.handoffs is not None:
+            for work_id in ids:
+                self._observe(work_id)
+        return len(ids)
+
+    def request_repair(self, extra_tiers):
+        if extra_tiers not in range(4):
+            raise ValueError("invalid extra fuel tiers")
+        total, activated = self._limits.request_repair(self.db, extra_tiers)
+        self._observe(activated)
+        return total
+
+    def refill_repair(self):
+        self._observe(self._limits.refill_repair(self.db))
+
+    def activate(self, work_id, *, extra_tiers=None):
+        if extra_tiers is not None and extra_tiers not in range(4):
+            raise ValueError("invalid extra fuel tiers")
+        activated = self._limits.activate(self.db, work_id, extra_tiers)
+        if activated:
+            self._observe(work_id)
+        return activated
+
+    def split(self, work_id, child_id, count):
+        self._limits.split(self.db, work_id, child_id, count)
+        self._observe(child_id)
+
+    def merge(self, work_id, other_id):
+        self._limits.merge(self.db, work_id, other_id)
+        self._observe(other_id)
+
+    def update_load(self, key, pages, resolved, gaps, recipients, unresolved, reasons):
+        self._limits.update_load(self.db, key, pages, resolved, gaps, recipients, unresolved, reasons)

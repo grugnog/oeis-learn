@@ -199,7 +199,7 @@ def preview(state, catalog, operation):
     if operation not in OPERATIONS:
         raise ValueError("unknown review operation")
     points = RecoveryPoints(state)
-    saved, _ = points.record()
+    saved, warnings = points.record()
     snapshot = matching.read_projection(Path(state) / "prompts")
     root = Path(catalog)
     if (snapshot["revision"] != _native.CatalogReader(str(root)).revision
@@ -223,7 +223,7 @@ def preview(state, catalog, operation):
                 unavailable += 1
             else:
                 available += 1
-        return dict(operation=operation, snapshot=snapshot["snapshot"], generation=saved["generation"],
+        return dict(recovery_warnings=warnings, operation=operation, snapshot=snapshot["snapshot"], generation=saved["generation"],
                     cursor=None, through=through, stale=available, unavailable=unavailable,
                     eligible=db.execute("SELECT count(DISTINCT entry) FROM current_examples").fetchone()[0],
                     digest=address(encode([saved["work"], saved["generation"], identity, through])))
@@ -379,7 +379,7 @@ def committed_status(root, row):
     points = RecoveryPoints(root)
     if not points._records():
         return status(dict(row, report=None))
-    saved, _ = points.record()
+    saved, warnings = points.record()
     with (checkpoint_pages.readable(points.root / saved["work"]) as image,
           closing(archive_reader.immutable_image(image)) as db):
         result = status(dict(row, report=None))
@@ -392,6 +392,7 @@ def committed_status(root, row):
                 if pin:
                     result.update(input_generation=pin[0], input_digest=pin[1], through=json.loads(pin[2]))
         result["generation"] = saved["generation"]
+        result["recovery_warnings"] = warnings
         return result
 
 

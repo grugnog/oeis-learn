@@ -320,6 +320,8 @@ def test_managed_current_profile_copies_verified_fallback_pages(profile_cli, cat
     source = capture.source_identity(path, root, files)
     assert source["publication"]["generation"] == 1
     assert source["publication"]["work_bytes"] > 0
+    assert source["recovery_warnings"][0]["generation"] == 2
+    assert str(path) not in json.dumps(source["recovery_warnings"])
     # On a stdlib-only HIP host, read the same validated inputs in the pinned
     # image without a writable state mount or a device.
     identity, required = capture.current_inputs(path)
@@ -342,3 +344,112 @@ def test_managed_current_profile_copies_verified_fallback_pages(profile_cli, cat
     assert profile_cli.checkpoint(clone) == source["publication"]
     with CurrentArchive(root, clone) as archive:
         assert archive.generation == 1
+
+
+@pytest.mark.parametrize("fault", ["roots", "parent", "version", "duplicate", "format", "io", "projection"])
+def test_shared_current_selection_distinguishes_damage_from_unavailability(
+        profile_cli, catalog, tmp_path, monkeypatch, fault):
+    import hashlib
+    import profile_capture as capture
+    from oeis_learn import state
+    from oeis_learn.evaluation import CurrentArchive
+
+    root = catalog({"A000001": [(n, n) for n in range(32)]})
+    folder = tmp_path / "paired"
+    with CurrentArchive(root, folder) as run:
+        summary = dict(catalog_snapshot=run.snapshot["snapshot"], catalog_revision=run.snapshot["revision"],
+                       run_id="selector", model_version=0, membership_generation=0,
+                       policy_epoch=1, qualification_policy="current")
+        for generation in (1, 2):
+            run.publish({"version": generation}, summary, lambda: generation)
+        marker = run.points._records()[0]
+
+    row = json.loads(marker.read_bytes())
+    if fault == "io":
+        digest = state.RecoveryPoints.digest
+
+        def transient(path):
+            if path.name == row["work"]:
+                raise PermissionError("temporary denial")
+            return digest(path)
+
+        monkeypatch.setattr(state.RecoveryPoints, "digest", staticmethod(transient))
+        for select in (state.saved_status, capture.current_inputs):
+            with pytest.raises(PermissionError, match="temporary denial"):
+                select(folder)
+        return
+    if fault == "projection":
+        (folder / "prompts" / row["inputs"]["configuration"]["visible"]["digest"]).unlink()
+        for select in (state.saved_status, capture.current_inputs):
+            with pytest.raises((ValueError, FileNotFoundError), match="projection|catalog|No such file"):
+                select(folder)
+        return
+    if fault != "duplicate":
+        marker.unlink()
+    if fault == "roots":
+        row["inputs"]["roots"]["membership"] = "0" * 64
+    elif fault == "parent":
+        row["parent"] = [1, "0" * 64]
+    elif fault == "version":
+        row["summary"]["model_version"] += 1
+    elif fault == "format":
+        row["format"] = 2
+    data = json.dumps(row, indent=1).encode()
+    (marker.parent / f"{2:016}-{hashlib.sha256(data).hexdigest()}.commit").write_bytes(data)
+    if fault == "format":
+        for select in (state.saved_status, capture.current_inputs):
+            with pytest.raises(ValueError, match="unsupported recovery format"):
+                select(folder)
+        return
+    status = state.saved_status(folder)
+    profile, _ = capture.current_inputs(folder)
+    with CurrentArchive(root, folder) as restored:
+        assert status["save_generation"] == profile["generation"] == restored.generation == 1
+        assert restored.rejected == status["recovery_warnings"]
+        assert restored.rejected and len(restored.rejected) == 1
+    with pytest.raises(ValueError, match="no valid recovery point"):
+        state.RecoveryPoints(folder).record(2)
+
+
+def test_profile_restore_and_status_share_semantic_learner_probe(profile_cli, catalog, tmp_path):
+    """The newest files all hash correctly but the optimizer cannot resume."""
+    import hashlib
+    import random
+    import torch
+    from contextlib import closing
+    import profile_capture as capture
+    from fixtures.learner import admit_identity
+    from oeis_learn import state
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(n, n) for n in range(24)]})
+    folder = tmp_path / "semantic"
+    options = dict(fast_workers=1, solver_workers=1, check_workers=1)
+    with closing(Run(root, folder, "cpu", seed=9, **options)) as run:
+        admit_identity(run, "A000001")
+        run.update_learner(1)
+        run.save()
+        run.update_learner(1)
+        run.save()
+        marker = run.archive.points._records()[0]
+    row = json.loads(marker.read_bytes())
+    saved = torch.load(marker.parent / row["learner"], map_location="cpu", weights_only=True)
+    saved["bundle"]["learner"]["optimizer"]["state"].clear()
+    bad = marker.parent / "broken"
+    torch.save(saved, bad)
+    row["learner"] = hashlib.sha256(bad.read_bytes()).hexdigest()
+    bad.rename(marker.parent / row["learner"])
+    marker.unlink()
+    data = json.dumps(row, indent=1).encode()
+    (marker.parent / f"{2:016}-{hashlib.sha256(data).hexdigest()}.commit").write_bytes(data)
+    cpu, rng = torch.get_rng_state(), random.getstate()
+    status = state.saved_status(folder)
+    identity, files = capture.current_inputs(folder)
+    assert identity["generation"] == status["save_generation"] == 1
+    assert all(p.name != row["learner"] for p in files)
+    assert status["recovery_warnings"] and "optimizer" in status["recovery_warnings"][0][1]
+    assert identity["recovery_warnings"] == [dict(generation=2, reason="optimizer")]
+    assert torch.equal(cpu, torch.get_rng_state()) and random.getstate() == rng
+    with closing(Run(root, folder, "cpu", **options)) as restored:
+        assert restored.archive.generation == 1
+        assert restored.archive.rejected == status["recovery_warnings"]

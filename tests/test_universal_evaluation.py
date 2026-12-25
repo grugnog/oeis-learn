@@ -808,9 +808,9 @@ def test_regular_monitor_uses_incremental_aggregates(catalog, tmp_path):
         archive = run.archive
         expected = qualification.current_progress(archive.db, archive.stats())
         statements = []
-        archive.db.set_trace_callback(statements.append)
+        archive.db.trace(True)
         now = run.progress()
-        archive.db.set_trace_callback(None)
+        statements = archive.db.trace(False)
         for key in ("qualified_entries_by_band", "sequences_solved", "verified_structures", "verification"):
             assert now[key] == expected[key]
         assert now["verification"]["used"] == 3

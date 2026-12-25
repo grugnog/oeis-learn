@@ -187,3 +187,187 @@ impl Advance {
         Ok((self.count, self.bytes, self.checksum.to_vec()))
     }
 }
+
+// Inline evaluation results have a single list of Advance frames. A standard
+// sender emits at most 64 full chunks plus the terminal receipt. Reject
+// count and cumulative length before constructing the inner frame list.
+const MEMBERS: usize = 1 + MAX / (1 << 20);
+const VERSION: &[u8; 3] = b"OE\x02";
+
+pub fn pack_evaluation(nonce: &[u8], frames: &[&[u8]]) -> Result<Vec<u8>, String> {
+    if nonce.len() != 32 || !(1..=MEMBERS).contains(&frames.len()) {
+        return Err("invalid evaluation assignment or count".into());
+    }
+    let size = frames
+        .iter()
+        .try_fold(40usize, |n, frame| {
+            if frame.is_empty() {
+                return None;
+            }
+            n.checked_add(4)?
+                .checked_add(frame.len())
+                .filter(|&n| n <= MAX)
+        })
+        .ok_or("invalid evaluation frame length")?;
+    let mut data = Vec::with_capacity(size);
+    data.extend_from_slice(VERSION);
+    data.push(1);
+    data.extend_from_slice(nonce);
+    data.extend_from_slice(&(frames.len() as u32).to_be_bytes());
+    for frame in frames {
+        data.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+        data.extend_from_slice(frame);
+    }
+    Ok(data)
+}
+
+pub fn evaluation_frames<'a>(nonce: &[u8], data: &'a [u8]) -> Result<Vec<&'a [u8]>, String> {
+    if data.len() > MAX
+        || data.len() < 40
+        || !data.starts_with(VERSION)
+        || data[3] != 1
+        || nonce != &data[4..36]
+    {
+        return Err("wrong evaluation version, tag or incarnation".into());
+    }
+    let count = u32::from_be_bytes(data[36..40].try_into().unwrap()) as usize;
+    if !(1..=MEMBERS).contains(&count) {
+        return Err("invalid evaluation member count".into());
+    }
+    let mut bytes = &data[40..];
+    let mut frames = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (len, remaining) = bytes
+            .split_first_chunk::<4>()
+            .ok_or("truncated evaluation length")?;
+        let size = u32::from_be_bytes(*len) as usize;
+        if size == 0 || size > remaining.len() {
+            return Err("invalid evaluation length".into());
+        }
+        let (frame, rest) = remaining.split_at(size);
+        frames.push(frame);
+        bytes = rest;
+    }
+    if !bytes.is_empty() {
+        return Err("trailing evaluation bytes".into());
+    }
+    Ok(frames)
+}
+
+// A recognizer for exactly CPython protocol 5's successful, uninstrumented
+// ("done", [[bytes, ...]], stamp) tuple. No object construction, globals or
+// memo lookups. Byte strings larger than 64 KiB are written outside FRAME.
+struct Current<'a> {
+    bytes: &'a [u8],
+    remaining: usize,
+}
+impl<'a> Current<'a> {
+    fn read(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.remaining > 0 {
+            self.remaining = self
+                .remaining
+                .checked_sub(n)
+                .ok_or("evaluation crossed frame boundary")?;
+        }
+        self.bytes
+            .split_off(..n)
+            .ok_or_else(|| "truncated evaluation".into())
+    }
+    fn op(&mut self) -> Result<u8, String> {
+        if self.remaining == 0 && self.bytes.first() == Some(&0x95) {
+            let header = self.read(9)?;
+            let n = u64::from_le_bytes(header[1..].try_into().unwrap());
+            if n == 0 || n > self.bytes.len() as u64 {
+                return Err("invalid evaluation frame size".into());
+            }
+            self.remaining = n as usize;
+        }
+        Ok(self.read(1)?[0])
+    }
+    fn expect(&mut self, op: u8) -> Result<(), String> {
+        if self.op()? != op {
+            return Err("unexpected evaluation field".into());
+        }
+        Ok(())
+    }
+    fn stamp(&mut self) -> Result<u64, String> {
+        let n = match self.op()? {
+            b'K' => 1,
+            b'M' => 2,
+            b'J' => 4,
+            0x8a => self.read(1)?[0] as usize,
+            _ => return Err("invalid completion stamp".into()),
+        };
+        if !(1..=8).contains(&n) {
+            return Err("completion stamp overflow".into());
+        }
+        let mut bytes = [0; 8];
+        bytes[..n].copy_from_slice(self.read(n)?);
+        Ok(u64::from_le_bytes(bytes))
+    }
+}
+
+pub fn current_frames(data: &[u8], stamp: u64) -> Result<Option<Vec<&[u8]>>, String> {
+    if data.len() > MAX {
+        return Err("oversized evaluation".into());
+    }
+    let mut input = Current {
+        bytes: data
+            .strip_prefix(b"\x80\x05")
+            .ok_or("unknown evaluation protocol")?,
+        remaining: 0,
+    };
+    input.expect(0x8c)?;
+    if input.read(5)? != b"\x04done" {
+        return Err("unknown evaluation event".into());
+    }
+    for op in [0x94, b']', 0x94] {
+        input.expect(op)?;
+    }
+    match input.op()? {
+        // The existing Python adapter handles errors and private-file reads.
+        b'N' => return Ok(None),
+        b']' => (),
+        _ => return Err("invalid evaluation result".into()),
+    }
+    input.expect(0x94)?;
+    let mut frames = Vec::new();
+    let mut op = input.op()?;
+    let multiple = op == b'(';
+    if multiple {
+        op = input.op()?;
+    }
+    loop {
+        if frames.len() >= MEMBERS {
+            return Err("too many evaluation fragments".into());
+        }
+        let n = match op {
+            b'C' => input.read(1)?[0] as usize,
+            b'B' => u32::from_le_bytes(input.read(4)?.try_into().unwrap()) as usize,
+            _ => return Err("invalid evaluation fragment type".into()),
+        };
+        if n == 0 {
+            return Err("empty evaluation fragment".into());
+        }
+        frames.push(input.read(n)?);
+        input.expect(0x94)?;
+        op = input.op()?;
+        if multiple && op == b'e' || !multiple && op == b'a' {
+            break;
+        }
+        if !multiple {
+            return Err("invalid evaluation member".into());
+        }
+    }
+    input.expect(b'a')?;
+    if input.stamp()? != stamp {
+        return Err("inconsistent worker stamp".into());
+    }
+    for op in [0x87, 0x94, b'.'] {
+        input.expect(op)?;
+    }
+    if !input.bytes.is_empty() || input.remaining != 0 {
+        return Err("trailing evaluation data".into());
+    }
+    Ok(Some(frames))
+}

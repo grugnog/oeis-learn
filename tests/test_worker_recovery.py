@@ -431,3 +431,37 @@ def test_advance_recovers_thousand_recipients_at_durable_boundary(tmp_path, loss
             consume(db, job)
         assert [row[0] for row in db.execute("SELECT entry FROM done ORDER BY entry")] == ids
         assert db.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == workers + bool(completed)
+
+
+def test_rejected_dispatch_does_not_publish_assignment_or_advance_token():
+    from oeis_learn.native_workers import Endpoint
+
+    class Rejected:
+        def send(self, *_):
+            raise BufferError("no seat available")
+
+    ep = Endpoint.__new__(Endpoint)
+    ep.io, ep.id, ep.token, ep.requests, ep.probe = Rejected(), 7, 41, {}, False
+    with pytest.raises(BufferError):
+        ep.send("evaluation", [dict(cursor=1), dict(cursor=2)], wall=300)
+    assert ep.token == 41 and not ep.requests
+
+
+def test_native_scheduler_limits_dispatch_before_removing_queued_members():
+    from oeis_learn import _native
+
+    queue = _native.Scheduler()
+    slot = queue.open(44, "check")
+    for member in range(10):
+        queue.submit("evaluation", member)
+    with pytest.raises(ValueError):
+        queue.assign(slot, 44, "evaluation", list(range(9)))
+    assert queue.snapshot("evaluation") == list(range(10))
+    queue.assign(slot, 44, "evaluation", list(range(8)))
+    assert [queue.complete(slot, 44) for _ in range(3)] == [0, 1, 2]
+    queue.retire(slot, 44)
+    assert queue.snapshot("evaluation") == list(range(3, 10))
+    assert queue.open(45, "check") == slot
+    with pytest.raises(ValueError):
+        queue.complete(slot, 44)
+    assert queue.snapshot("evaluation") == list(range(3, 10))

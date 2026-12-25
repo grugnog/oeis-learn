@@ -212,6 +212,10 @@ impl Obligation {
         ))
     }
 
+    pub fn has_full_scope(&self) -> bool {
+        self.scope == self.spans
+    }
+
     /// Compatible repeat submissions may add consumers before dispatch.
     /// Later repeats join the already admitted scope without rewinding it.
     pub fn includes(&self, request: &Self) -> Result<bool, String> {

@@ -315,7 +315,7 @@ def test_stable_support_compact_repeats_and_learning(catalog, tmp_path):
             assert monitor.report()["repeat"] == 18
             assert monitor.report()["first_current"] == 9
             assert monitor.report()["by_route"][attribution.CROSS] == 8
-            draws = [arc.view.receipt(*draw) for draw in arc.view.sample_examples(random.Random(91), 3)]
+            draws, _ = arc.view.sample_batch(random.Random(91), (3,), 0)
             assert arc.view.apply(draws, 0, lambda: None)
             usage = arc.publisher.learning()
             for key in ("offered", "sampled", "used"):
@@ -817,7 +817,7 @@ def test_claim_and_reply_batches_do_not_expose_uncommitted_work(catalog, tmp_pat
             assert not live.db.in_transaction
 
     incoming = [dict(proposal(i, "(program (return (param.get p0)))"), assignment=[str(i)]) for i in (1, 2, 3)]
-    with FittedReplay(root, state, detailed=True) as live, closing(sqlite3.connect(state / "current.sqlite")) as reader:
+    with FittedReplay(root, state, detailed=True) as live, closing(_native.Store(state / "current.sqlite", readonly=True)) as reader:
         assert live.enqueue(incoming) == 3
         live.save({})
         with pytest.raises(OSError, match="broken queue"):
@@ -1030,7 +1030,7 @@ def test_reply_releases_replacement_leases_once_after_commit(catalog, tmp_path, 
 
     pool.submit = submit
     with FittedReplay(root, state, detailed=True, slice_limit=32) as live, closing(
-            sqlite3.connect(state / "current.sqlite")) as reader:
+            _native.Store(state / "current.sqlite", readonly=True)) as reader:
         live.enqueue([proposal()])
         lease = live.claim()
         replies = [(live.job(lease), (live.execute(lease), 1, 1))]
@@ -1083,18 +1083,36 @@ def test_first_optimizer_use_matches_the_offer_window_across_resume(catalog, tmp
         live.drain()
         view = live.publisher.training()
         new = view.support[ENTRY, PADDED]
-        with pytest.raises(RuntimeError):
-            view.apply([new], 0, lambda: (_ for _ in ()).throw(RuntimeError("no update")))
-        assert view.apply([old, old], 0, lambda: None)
+        def sample(view, version, *wanted):
+            # Select a reproducible CPython stream for this exact grouped draw.
+            for seed in range(1000):
+                rng = random.Random(seed)
+                choices = []
+                for _ in wanted:
+                    entry, = rng.sample(view.entry_ids, 1)
+                    choices.append(view.receipt(entry, rng.choice(view.training_rows[entry])))
+                if tuple(choices) == wanted:
+                    batch, rows = view.sample_batch(random.Random(seed), (1,) * len(wanted), version)
+                    assert [view.receipt(*row) for row in rows] == choices
+                    return batch
+            pytest.fail("no reproducible draw")
+
+        canceled = sample(view, 0, new)
+        assert _native.authorize_update(live.db, canceled, 0)
+        _native.finish_update(live.db, canceled, False)
+        with pytest.raises(ValueError, match="consumed"):
+            _native.finish_update(live.db, canceled, True)
+        assert view.apply(sample(view, 0, old), 0, lambda: None)
         before = snapshot()
-        assert view.apply([old, new, new], 1, lambda: None)
+        assert view.apply(sample(view, 1, old, old, new, new), 1, lambda: None)
         closing = snapshot()
         live.save({})
     with FittedReplay(root, state, rules=[], restore=True) as live:
         view = live.publisher.training()
-        assert view.apply([new], 2, lambda: None)
+        assert view.apply(sample(view, 2, new), 2, lambda: None)
+        pending = sample(view, 3, new)
         live.publisher.publish(withdraw=[new])
-        assert not view.apply([new], 3, lambda: None)
+        assert not view.apply(pending, 3, lambda: None)
         end = snapshot()
 
         def measure(a, b):
@@ -1128,11 +1146,24 @@ def test_legacy_learning_use_keeps_unknown_first_step_after_new_draw(catalog, tm
         live.drain()
         view = live.publisher.training()
         support = view.support[ENTRY, IDENTITY]
-        assert view.apply([support], 0, lambda: None)
+        # Reconstruct the aggregate-only predecessor, which recorded neither
+        # draw order nor the first successful step for this support.
+        list(view.sample_examples(random.Random(1), 1))
+        live.db.execute("UPDATE learning_state SET step=1,version=1,used=1")
+        live.db.execute("UPDATE learning_entries SET used=1")
+        live.db.execute("UPDATE discovery_totals SET uses=1")
+        live.db.execute("UPDATE learning_use SET used=1,applied_generation=?,step=1,model_version=1",
+                        (view.generation,))
         live.db.execute("ALTER TABLE learning_use DROP COLUMN first_step")
         live.save({})
     with FittedReplay(root, state, restore=True) as live:
-        assert live.publisher.training().apply([support], 1, lambda: None)
+        from oeis_learn import training_snapshot
+
+        view = live.publisher.training()
+        batch, _ = view.sample_batch(random.Random(2), (1,), 1)
+        assert view.apply(batch, 1, lambda: None)
+        assert training_snapshot.learning_step(live.db, 1) is None
+        assert training_snapshot.step_coverage(live.db)["first"] == 2
         used = live.publisher.learning()["by_verdict"][support]
         assert used["used"] == used["step"] == 2 and used["first_step"] is None
 
@@ -1211,3 +1242,79 @@ def test_busy_intake_waits_for_replacement_or_another_service_round(catalog, tmp
         while arc.stats()["pending"] > 5:
             assert arc.step()
         assert not arc.defer_intake(1, 1, backlog=True)
+
+
+@pytest.mark.serial
+def test_parked_owners_repair_under_active_pressure_across_restarts(catalog, tmp_path):
+    """Survive more parked cursors than the ordinary live work count."""
+    from hashlib import sha256
+
+    n = 8193
+    loop = ("(program (local $b0 bigint) (local $c0 control) "
+            "(loop $c0 (to_control $index) (set $b0 (add (get $b0) (int 1)))) "
+            "(return (get $b0)))")
+
+    def observe(arc):
+        d = arc.stats()
+        assert d['pending'] == d['work_added'] - d['work_removed']
+        assert d['parked'] == d['work_parked'] - d['work_reactivated']
+        assert d['active_bytes'] <= arc.ledger.max_bytes
+        assert (d['active_bytes'], d['runnable']) == arc.db.execute("""
+            SELECT coalesce(sum(bytes+extra),0),count(*) FROM work_items JOIN work_load USING(id)
+            WHERE state!='parked'""").fetchone()
+
+    root = catalog({ENTRY: [(i, i) for i in range(24)],
+                                  "A000002": [(i, i) for i in range(50000, 50004)]})
+    options = dict(max_bytes=128 << 10, rules=['add-zero'])
+    state = tmp_path / "state"
+    feedback = sha256()
+    def consume(arc):
+        for rows, delta in arc.deliveries():
+            feedback.update(json.dumps(([r['cursor'] for r in rows], delta), sort_keys=True).encode())
+
+    with FittedReplay(root, state, **options) as arc:
+        for i in range(1, n + 1):
+            assert not arc.defer_intake(0, 1)
+            arc.enqueue([proposal(i, loop)])
+            arc.drain()
+            consume(arc)
+            if i % 1024 == 0:
+                observe(arc)
+                arc.enqueue([proposal(n + i, "(program (return (int 1)))")])
+                arc.drain()
+                consume(arc)
+        observe(arc)
+        assert arc.stats()['parked'] == n and not arc.ledger.draining()
+        assert arc.stats()['bytes'] > 2 * arc.ledger.max_bytes
+        arc.enqueue([proposal(2*n+1, PADDED)])
+        assert arc.claim()  # In flight at the checkpoint.
+        arc.save({})
+    with FittedReplay(root, state, restore=True, **options) as arc:
+        arc.drain()
+        consume(arc)
+        assert arc.publisher.training().entry_ids == [ENTRY]
+        observe(arc)
+        assert arc.retry(extra_tiers=1) == n
+        for _ in range(n // 2):
+            assert arc.step()
+            consume(arc)
+        observe(arc)
+        arc.save({})
+    with FittedReplay(root, state, restore=True, **options) as arc:
+        while arc.step():
+            consume(arc)
+        observe(arc)
+        assert not arc.ledger.pending() and arc.stats()['work_reactivated'] == n
+        assert arc.stats()['work_parked'] == n and not arc.stats()['pending_visible']
+        assert arc.db.execute('PRAGMA integrity_check').fetchone() == ('ok',)
+        assert not arc.db.execute("SELECT 1 FROM work_objects").fetchone()
+        stats = arc.stats()
+        assert stats["work_added"] == stats["work_removed"] == 8202
+        assert (stats["checked"], stats["reused"], stats["offered"]) == (16388, 16384, 2)
+        assert feedback.hexdigest() == "81a49d88d4c1bf7948edf48fa09a612c10c1e3217b7ae15fef1b5c9d03b53c43"
+        assert arc.publisher.verify() == dict(
+            generation=2,
+            evidence="d275f2fe16ce6c7a843953d5294be21f366ad77c2c457e215b6dd1ea49735a5b",
+            membership="6880b77be86c98dd96caf303a259cb063e7729d49065bd363cf244eb07a06238",
+            learning="b609c4a669692608ff231fef4fa7a7e79063fdb7b1c2266f19c122dd444666a3",
+        )

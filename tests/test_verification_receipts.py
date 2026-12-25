@@ -723,3 +723,41 @@ def test_source_moves_at_cache_write_keeps_last_safe_cursor_and_sibling(catalog,
         resume = verifier.start(group, checkpoint=result["suspended"][SHORT])
         repaired = resume.advance(11)
         assert repaired["checks"][SHORT]["eligible"] and repaired["positions"] == 11
+
+
+@pytest.mark.parametrize("fault", ["length", "key", "origin", "weight", "transition", "gap", "aggregate", "marker"])
+def test_step_history_binds_order_origin_and_usage_after_withdrawal(catalog, tmp_path, fault):
+    from random import Random
+    from oeis_learn import training_snapshot
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(str(tmp_path / "live"))) as db:
+        publisher = publication.Publisher(db, snapshot)
+        ids = publisher.publish(publication.prepare(*evaluate()))
+        publisher.publish(publication.prepare(*evaluate(2)))
+        view = publisher.training()
+        for version in range(3):
+            sampled, rows = view.sample_batch(Random(version), (2, 2), version)
+            assert view.apply(sampled, version, lambda: None)
+            with pytest.raises(ValueError, match="consumed"):
+                view.apply(sampled, version, lambda: pytest.fail("duplicate completion"))
+        publisher.publish(withdraw=[ids[SHORT]])
+        marker = training_snapshot.step_coverage(db)
+        assert (marker["first"], marker["last"], marker["uses"], marker["supports"]) == (1, 3, 12, 2)
+        training_snapshot.verify_steps(db, {"step_history": marker})
+        step = training_snapshot.learning_step(db, 3)
+        assert step["draws"] == [2, 2] and (step["consumed"], step["produced"]) == (2, 3)
+        assert [support["verdict"] for support in step["supports"]] == [ids[entry] for entry, _ in rows]
+        assert [support["weight"] for support in step["supports"]] == [row[-1] for _, row in rows]
+        db.execute({
+            "length": "UPDATE learning_steps SET draws=x'ff' WHERE step=2",
+            "key": "UPDATE learning_steps SET refs=zeroblob(32) WHERE step=2",
+            "origin": "UPDATE learning_supports SET proposal=(SELECT id FROM fitted_proposals ORDER BY rowid DESC LIMIT 1)",
+            "weight": "UPDATE learning_supports SET weight=1",
+            "transition": "UPDATE learning_steps SET consumed=5 WHERE step=2",
+            "gap": "DELETE FROM learning_steps WHERE step=2",
+            "aggregate": "UPDATE learning_use SET used=used-1",
+            "marker": "DELETE FROM learning_coverage",
+        }[fault])
+        with pytest.raises(ValueError, match="history"):
+            training_snapshot.verify_steps(db, {"step_history": marker})

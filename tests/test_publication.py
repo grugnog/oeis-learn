@@ -191,3 +191,34 @@ def test_optional_observation_cannot_change_training_or_rebind_a_verdict(catalog
         assert publisher.roots()["evidence"] != prior
         with pytest.raises(ValueError, match="extension"):
             qualification.read_extension(db, ids[LONG])
+
+
+def test_verified_page_matches_independent_publication_and_rolls_back(catalog, tmp_path):
+    """A damaged final member must not leave the earlier winners visible."""
+    from oeis_learn import _native, publication, qualification
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    group, checks = evaluate(escalating=True)
+    pending = publication.prepare(group, checks)
+    with (closing(_native.Store(tmp_path / "live")) as native,
+          closing(sqlite3.connect(":memory:")) as independent):
+        a, b = (publication.Publisher(db, snapshot) for db in (native, independent))
+        assert a.verify() == b.verify()
+        bad = dict(checks["A000005"], held_out=1)
+        qualification.attest(group, "A000005", bad)
+        with pytest.raises(ValueError):
+            a.publish(publication.prepare(group, dict(checks, A000005=bad)))
+        assert a.verify() == b.verify()
+        for batch in (pending, pending, publication.prepare(*evaluate(2, origin=LONG, escalating=True))):
+            assert a.publish(batch) == b.publish(batch)
+            assert a.verify() == b.verify()
+            assert list(a.events()) == list(b.events())
+        assert a.training().entry_ids == b.training().entry_ids
+        changed = dict(checks[LONG], source_end=False, eligible=False, weight=0.0, matched=21,
+                       held_out=1, executed=22, stop_reason="mismatch",
+                       first_failure=dict(ordinal=21, index="21", expected="21", actual="-1", error=None))
+        qualification.attest(group, LONG, changed)
+        contrary = publication.prepare(group, {LONG: changed})
+        assert a.publish(contrary) == b.publish(contrary)
+        assert a.verify() == b.verify()
+        assert a.training().entry_ids == [SHORT]

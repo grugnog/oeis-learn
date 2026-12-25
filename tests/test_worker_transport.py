@@ -409,3 +409,159 @@ def test_advance_propagates_callback_failure_and_backpressure(failure):
         assert len(received) == 1
         notes = " ".join(exc.value.__notes__)
         assert all(part in notes for part in ("visible", "work-9", "worker-4", "11", "3", "26"))
+
+
+@pytest.mark.parametrize("fault", ["size", "count", "end", "reorder", "duplicate", "tag", "trailing", "stale"])
+def test_native_advance_rejection_does_not_consume_the_following_member(fault):
+    from oeis_learn import _native
+
+    frames, receipt = _advance()
+    context, limit = _ADVANCE, receipt[1]
+    bad = frames.copy()
+    if fault == "size":
+        limit -= 1
+    elif fault == "count":
+        # An impossible count must be rejected before allocating any storage.
+        bad[0] = bad[0][:-55] + bytes([255]) * 8 + bad[0][-47:]
+    elif fault == "end":
+        bad.pop()
+    elif fault == "reorder":
+        bad[0], bad[1] = bad[1], bad[0]
+    elif fault == "duplicate":
+        bad.append(bad[-1])
+    elif fault == "tag":
+        bad[0] = bad[0][:1] + bytes([5]) + bad[0][2:]
+    elif fault == "trailing":
+        bad[-1] += b"\x00"
+    else:
+        context = (*context[:2], "old-worker", *context[3:])
+    with pytest.raises(ValueError):
+        _native.collect_advance(context, bad, limit)
+    assert _native.collect_advance(_ADVANCE, frames, receipt[1]) == (b"abcdefghijklmnopqrstuvwxyz", receipt[2])
+
+
+def test_reject_spill_link_truncation_and_trailing_file_data(tmp_path):
+    from oeis_learn import native_workers
+
+    path = tmp_path / "issued"
+    other = tmp_path / "other"
+    frames, _ = _advance()
+    raw = b"".join(len(frame).to_bytes(4, "big") + frame for frame in frames)
+    other.write_bytes(raw)
+    path.symlink_to(other)
+    with pytest.raises((OSError, ValueError)):
+        list(native_workers.read_frames(path))
+    assert other.read_bytes() == raw
+    path.unlink()
+    for fault in (raw[:-1], raw + b"\0", b"\xff" * 4):
+        path.write_bytes(fault)
+        with pytest.raises(ValueError):
+            list(native_workers.read_frames(path))
+    path.write_bytes(raw)
+    assert list(native_workers.read_frames(path)) == frames
+
+
+def test_assignment_rejects_unknown_compressed_suffix_and_excess_expansion():
+    import zlib
+    from types import SimpleNamespace
+    from oeis_learn import native_workers
+
+    lease = SimpleNamespace(limit=1, results=(b"issued",))
+    raw = zlib.compress(b'{"pressure":true}')
+    assert native_workers.unpack_reply(raw, lease) == {"pressure": True}
+    for fault in (raw[:-1], raw + raw, raw + b"\0"):
+        with pytest.raises(ValueError):
+            native_workers.unpack_reply(fault, lease)
+    with pytest.raises(ValueError):
+        native_workers.unpack_reply(raw, lease, max_bytes=5)
+
+
+@pytest.mark.parametrize("fault", ["version", "tag", "nonce", "length", "member", "end", "crossed"])
+def test_direct_evaluation_envelope_is_bounded_and_versioned(fault):
+    from oeis_learn import _native
+
+    frames, receipt = _advance()
+    nonce = bytes(range(32))
+    body = _native.pack_evaluation(nonce, frames)
+    bad = bytearray(body)
+    expected = nonce
+    if fault == "version":
+        bad[2] = 0
+    elif fault == "tag":
+        bad[3] = 255
+    elif fault == "nonce":
+        expected = nonce[::-1]
+    elif fault == "length":
+        bad[40:44] = b"\xff" * 4
+    elif fault == "member":
+        bad[36:40] = b"\xff" * 4
+    elif fault == "end":
+        bad.extend(b"\0")
+    else:
+        bad = b"\x80\x05"
+    with pytest.raises(ValueError):
+        _native.unpack_evaluation(expected, _ADVANCE, bytes(bad), 256)
+    assert _native.unpack_evaluation(nonce, _ADVANCE, body, 256) == (b"abcdefghijklmnopqrstuvwxyz", receipt[2])
+
+
+def test_direct_evaluation_validates_same_frames_as_batched():
+    from oeis_learn import _native
+    from oeis_learn.native_workers import encode
+
+    for payload in (b"x", b"alt" * 400, bytes(1 << 20)):
+        frames = []
+        expected = _native.advance_frames(*_ADVANCE, payload, frames.append, max_bytes=1 << 20)
+        stamp = 123456789101112
+        data = encode(("done", [frames], stamp))
+        assert _native.unpack_current(_ADVANCE, data, stamp, len(payload)) == (payload, expected[2])
+        for invalid in (data + b"x", data[:-1], encode(("done", [frames[:-1]], stamp)),
+                        encode(("done", [frames], stamp + 1)), encode(("done", [frames, frames], stamp))):
+            with pytest.raises(ValueError):
+                _native.unpack_current(_ADVANCE, invalid, stamp, len(payload))
+
+
+def echo_assignment(reader, stage, jobs):
+    from oeis_learn import native_workers
+
+    (job,) = jobs
+    assert stage == "evaluation"
+    return [native_workers.frame_advance(job["lease"], bytes([job["cursor"]]) * 70_000)]
+
+
+@pytest.mark.parametrize("wire", [0, 1, 2])
+def test_direct_worker_checks_members_once_and_preserves_the_transport_prefix(wire):
+    from types import SimpleNamespace
+    from oeis_learn import _native, native_workers
+    from oeis_learn.workers import worker
+
+    io = _native.Supervisor()
+    ep = native_workers.Endpoint(io, worker, None, echo_assignment)
+    try:
+        jobs = [dict(lease=SimpleNamespace(queue="fresh", work_id=f"check-{i}", owner="worker",
+                                          cursor=i, attempt=1, epoch=i + 1), cursor=i) for i in range(3)]
+        ep.send("evaluation", jobs, wall=30, wire=wire)
+        for job in jobs:
+            # A high-level poll may group the entire prefix. The endpoint
+            # retains each original member even if all are already buffered.
+            def event():
+                from queue import Empty
+                end = time.monotonic() + 10
+                while time.monotonic() < end:
+                    try:
+                        return ep.get(.1)
+                    except Empty:
+                        continue
+                pytest.fail("worker did not deliver a completion")
+            assert event()[:2] == ("started", job["cursor"])
+            done, (result,), _ = event()
+            assert done == "done"
+            assert isinstance(result, _native.PreparedAdvance if wire else list)
+            captured = []
+            native_workers.receive_advance(job["lease"], result, lambda data, digest: captured.append(data) or digest)
+            assert captured == [bytes([job["cursor"]]) * 70_000]
+            if wire:
+                with pytest.raises(ValueError, match="consumed"):
+                    native_workers.receive_advance(job["lease"], result, pytest.fail)
+        assert not ep.requests and not ep.invalid
+    finally:
+        ep.stop()

@@ -185,7 +185,7 @@ fn render_batch(
 
 #[pyclass]
 #[derive(Default)]
-struct DonorIndex(crate::donors::Donors);
+pub(crate) struct DonorIndex(pub(crate) crate::donors::Donors);
 #[pymethods]
 impl DonorIndex {
     #[new]
@@ -751,6 +751,7 @@ impl BestCounts {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::workers::binding::register(module)?;
+    crate::discovery::register(module)?;
     module.add_class::<crate::related::RelatedIndex>()?;
     module.add_function(wrap_pyfunction!(
         crate::training_seal::training_seal,

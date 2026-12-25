@@ -3,6 +3,10 @@ use super::{
     supervisor,
     transport::{Advance, Receipt},
 };
+use crate::discovery::{
+    receipt::Context,
+    workers::{Assignments, Issued, PreparedAdvance},
+};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 use std::{io, os::fd::AsRawFd};
 
@@ -69,28 +73,58 @@ impl Scheduler {
         self.0.next_stage(lane)
     }
 }
+#[derive(IntoPyObject)]
+enum Body {
+    #[pyo3(transparent)]
+    Wire(Vec<u8>),
+    #[pyo3(transparent)]
+    Prepared(PreparedAdvance),
+}
 type Event = (
     u64,
     u8,
     u64,
     u64,
     bool,
-    Vec<u8>,
+    Body,
     u64,
     usize,
     Option<u64>,
     (u64, u64, Option<(u64, bool)>, u64),
 );
-fn events(rows: Vec<supervisor::Reply>) -> Vec<Event> {
+fn events(id: u64, rows: Vec<supervisor::Reply>, issued: &mut Assignments) -> Vec<Event> {
     rows.into_iter()
-        .map(|r| {
+        .map(|mut r| {
+            let checked = if r.event == 2 {
+                issued
+                    .take(id, r.id)
+                    .and_then(|assignment| match assignment {
+                        Some(bound) => bound.prepare(&r.data, r.stamp),
+                        None => Ok(None),
+                    })
+            } else {
+                if r.event == 7 || r.event == 8 {
+                    issued.retire(id);
+                }
+                Ok(None)
+            };
+            let body = match checked {
+                Ok(Some(ready)) => Body::Prepared(ready),
+                Ok(None) => Body::Wire(r.data),
+                Err(_) => {
+                    // Preserve the prefix. The owner will retire the seat
+                    // and return the unstarted suffix to its original queue.
+                    r.event = 9;
+                    Body::Wire(Vec::new())
+                }
+            };
             (
                 r.id,
                 r.event,
                 r.at,
                 r.elapsed,
                 r.started,
-                r.data,
+                body,
                 r.sent,
                 r.size,
                 r.peak,
@@ -106,13 +140,13 @@ fn events(rows: Vec<supervisor::Reply>) -> Vec<Event> {
 }
 
 #[pyclass(unsendable)]
-struct Supervisor(supervisor::Supervisor);
+struct Supervisor(supervisor::Supervisor, Assignments);
 #[pymethods]
 impl Supervisor {
     #[new]
     #[pyo3(signature = (measured=false))]
     fn new(measured: bool) -> io::Result<Self> {
-        supervisor::Supervisor::new(measured).map(Self)
+        supervisor::Supervisor::new(measured).map(|io| Self(io, Assignments::default()))
     }
     fn fileno(&self) -> i32 {
         self.0.wake.as_raw_fd()
@@ -140,17 +174,52 @@ impl Supervisor {
                 .collect(),
         )
     }
-    fn collect_many(&mut self, ids: Vec<u64>) -> Vec<Vec<Event>> {
-        ids.into_iter()
-            .map(|id| events(self.0.collect(id)))
-            .collect()
+    fn send_checks(
+        &mut self,
+        id: u64,
+        first: u64,
+        batch: Vec<(Vec<u8>, usize, u64, u64)>,
+        contexts: Vec<(Context, Vec<u8>, usize)>,
+    ) -> PyResult<()> {
+        if batch.len() != contexts.len() || batch.iter().any(|r| r.1 != 1) {
+            return Err(PyValueError::new_err("invalid evaluation reservation"));
+        }
+        self.1
+            .reserve(
+                id,
+                first,
+                contexts
+                    .into_iter()
+                    .map(|(context, nonce, limit)| Issued {
+                        context,
+                        nonce,
+                        limit,
+                    })
+                    .collect(),
+            )
+            .map_err(PyValueError::new_err)?;
+        if let Err(e) = self.send(id, batch) {
+            self.1.retire(id);
+            return Err(e.into());
+        }
+        Ok(())
     }
-    fn collect(&mut self, id: u64) -> Vec<Event> {
-        events(self.0.collect(id))
+    fn collect_many(&mut self, py: Python<'_>, ids: Vec<u64>) -> Vec<Vec<Event>> {
+        py.detach(|| {
+            ids.into_iter()
+                .map(|id| events(id, self.0.collect(id), &mut self.1))
+                .collect()
+        })
+    }
+    fn collect(&mut self, py: Python<'_>, id: u64) -> Vec<Event> {
+        py.detach(|| events(id, self.0.collect(id), &mut self.1))
     }
     fn stop(&mut self, py: Python<'_>, id: u64) -> io::Result<Vec<Event>> {
-        let s = &mut self.0;
-        py.detach(move || s.stop(id)).map(events)
+        py.detach(|| {
+            let result = self.0.stop(id).map(|rows| events(id, rows, &mut self.1));
+            self.1.retire(id);
+            result
+        })
     }
 }
 

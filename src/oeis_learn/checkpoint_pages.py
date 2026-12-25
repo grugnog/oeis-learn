@@ -10,6 +10,9 @@ import tempfile
 import zlib
 
 
+PAGE_BYTES = 64 << 10
+
+
 def archive(path, *, retire=True):
     """Keep the newest two standalone. Convert an older image atomically."""
     from .state import ensure_durable_directory, fsync_directory
@@ -23,7 +26,7 @@ def archive(path, *, retire=True):
     parts = []
     digest = hashlib.sha256()
     with tempfile.TemporaryDirectory(dir=folder) as tmp, path.open("rb") as image:
-        while block := image.read(64 << 10):
+        while block := image.read(PAGE_BYTES):
             digest.update(block)
             key = hashlib.sha256(block).hexdigest()
             dest = folder / key
@@ -60,10 +63,10 @@ def segments(path):
         raise ValueError("missing or indirect recovery ranges")
     yield manifest
     keys = json.loads(manifest.read_bytes())
-    if not isinstance(keys, list):
+    if not isinstance(keys, list) or not keys:
         raise ValueError("invalid recovery manifest")
     for key in keys:
-        if not re.fullmatch("[0-9a-f]{64}", key):
+        if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
             raise ValueError("invalid recovery range")
         part = folder / key
         if part.is_symlink() or not part.is_file():
@@ -75,11 +78,21 @@ def materialize(path, target=None):
     digest = hashlib.sha256()
     parts = segments(path)
     next(parts)  # skip the manifest
+    previous = PAGE_BYTES
     for part in parts:
+        # A valid final image digest alone does not authenticate the shared
+        # range names or bound expansion of a damaged compressed segment.
+        if previous != PAGE_BYTES or part.stat().st_size > PAGE_BYTES + 1024:
+            raise ValueError("invalid recovery range length")
+        reader = zlib.decompressobj()
         try:
-            block = zlib.decompress(part.read_bytes())
+            block = reader.decompress(part.read_bytes(), PAGE_BYTES + 1)
         except zlib.error as exc:
             raise ValueError("damaged recovery range") from exc
+        if (not reader.eof or reader.unused_data or reader.unconsumed_tail
+                or not 0 < len(block) <= PAGE_BYTES or hashlib.sha256(block).hexdigest() != part.name):
+            raise ValueError("corrupt recovery range")
+        previous = len(block)
         digest.update(block)
         if target is not None:
             target.write(block)

@@ -17,7 +17,7 @@ from pathlib import Path
 import torch
 
 from . import (
-    _native, archive_reader, attribution, compact, evidence, format6, learning,
+    _native, archive_reader, attribution, checkpoint_pages, compact, evidence, format6, learning,
     matching, novelty, publication, qualification, rewrite_failures, state,
 )
 from .evaluation import CurrentArchive
@@ -28,7 +28,7 @@ from .timing import CoordinatorTiming
 @dataclass
 class Source:
     root: Path
-    db: sqlite3.Connection
+    db: sqlite3.Connection | _native.Store
     receipt: dict
     bundle: dict
     summary: dict
@@ -93,7 +93,7 @@ def _current(root, stack):
         raise ValueError("recover the damaged current save before activating a new epoch")
     # A private scratch image lets Publisher verify its projections without
     # ever obtaining a write handle to a saved content-addressed segment.
-    db = stack.enter_context(closing(sqlite3.connect("", isolation_level=None)))
+    db = stack.enter_context(closing(_native.Store("")))
     config = row["inputs"]["configuration"]
     recovered, saved, rejected = points.restore(db, config)
     if rejected or recovered != row:
@@ -116,8 +116,11 @@ def _current(root, stack):
         if (directory / ranges["digest"]).is_file():
             path = stack.enter_context(matching.open_ranges(directory, ranges))
             source.visible = _native.CatalogIndex(path, ranges["digest"])
-    for name in (row["learner"], row["work"], points._records()[0].name):
+    for name in (row["learner"], points._records()[0].name):
         _asset(source, Path("recovery") / name)
+    work = points.root / row["work"]
+    for path in ([work] if work.is_file() else checkpoint_pages.segments(work)):
+        _asset(source, path.relative_to(root))
     if (root / "requests.sqlite").exists():
         with closing(archive_reader.immutable_image(_asset(source, "requests.sqlite"))) as inbox:
             # The command inbox is durable independently of the publisher.

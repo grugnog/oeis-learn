@@ -337,3 +337,22 @@ def test_check_pressure_includes_time_staged_for_worker_capacity(monkeypatch):
         now += 60_000_000
         queue.observe_waits(metrics)
         assert metrics.check_waiting == {"restored": now}
+
+
+def test_settled_scaler_ignores_delayed_capacity_windows(monkeypatch):
+    from types import SimpleNamespace
+    from oeis_learn import autoscale
+
+    # A late completion may refine service for a recorded window. A second
+    # observation must never add another worker or rewrite a settled decision.
+    scaler = StartupScaler(4)
+    scaler.observe(frame(.90), FREE, pytest.fail)
+    scaler.observe(frame(.90), FREE, pytest.fail)
+    scaler.observe(frame(.90), FREE, lambda lane: None)
+    scaler.observe(frame(), FREE, pytest.fail)
+    assert scaler.settled
+    before = scaler.report()
+    metrics = SimpleNamespace(window_index=10, windows=[], window_start=90_000_000_000, started=0)
+    monkeypatch.setattr(autoscale, "WorkerResources", lambda: pytest.fail("sample after settlement"))
+    scaler.advance(SimpleNamespace(slots=[], add_worker=pytest.fail), metrics)
+    assert scaler.report() == before

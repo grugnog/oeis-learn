@@ -958,3 +958,120 @@ def test_resumed_review_reacquires_global_capacity_before_dispatch(catalog, tmp_
         check = session.claim("review")
         assert check and check.queue == "maintenance"
         assert ledger.stats()["active_bytes"] == charge
+
+
+def test_review_rejects_mailbox_extending_a_committed_watermark(catalog, tmp_path):
+    root = catalog({FIRST: [(n, n) for n in range(23)]})
+    state = tmp_path / "state"
+    with CurrentArchive(root, state) as session:
+        add(session, "one")
+        save(session)
+        pin, _ = session.points.record()
+        inputs = review.preview(state, root, "qualify")
+        add(session, "later")
+        # The separately writable mailbox is not authoritative. Even a
+        # consistent digest must name the actual cut in the committed image.
+        identity = review.review_identity(session.configuration, session.publisher.epoch, "qualify")
+        inputs["through"] = review.watermark(session.db)
+        inputs["digest"] = review.address(review.encode(
+            [pin["work"], pin["generation"], identity, inputs["through"]]))
+        service = review.Service(session)
+        review.request(service.inbox, "invalid", root, inputs["snapshot"], "qualify", "once",
+                       1, 1 << 20, inputs=inputs)
+        assert service.tick() == 0
+        assert service.report("invalid")["waiting"] == "generation"
+        assert not session.db.execute("SELECT 1 FROM review_items").fetchone()
+        assert not session.ledger.pending()
+
+
+def test_cancel_shared_partial_fanout_after_restart(catalog, tmp_path, monkeypatch):
+    monkeypatch.setattr(review, "ENROLL_PAGE", 1)
+    root = catalog({k: [(n, n) for n in range(41)] for k in (FIRST, SECOND)})
+    state = tmp_path / "state"
+    with CurrentArchive(root, state) as session:
+        fill(session, [(2, INDEX), (3, INDEX)], entries=(FIRST, SECOND))
+        save(session)
+        jobs = [review.command("start", state, catalog=root, operation="both")["id"] for _ in range(2)]
+        service = review.Service(session)
+        assert service.tick() == 1
+        (cursor,) = session.db.execute("SELECT cursor FROM review_scans WHERE id=?", (jobs[1],)).fetchone()
+        assert json.loads(cursor)[-1] > 0
+        save(session)
+    with CurrentArchive(root, state) as session:
+        service = review.Service(session)
+        review.command("cancel", state, identity=jobs[0])
+        fill(session, [(4, INDEX)], entries=(FIRST, SECOND))
+        for _ in range(15):
+            service.tick()
+            session.drain()
+            if service.report(jobs[1])["state"] == "complete":
+                break
+        assert service.report(jobs[0])["state"] == "canceled"
+        assert service.report(jobs[1])["completed"] == 4
+        assert session.db.execute("SELECT count(DISTINCT source) FROM review_history").fetchone() == (4,)
+        assert not session.ledger.pending()
+
+
+def test_interrupted_repair_excludes_later_suspensions_with_review_off(catalog, tmp_path):
+    from oeis_learn.evaluation import FittedReplay
+
+    root = catalog({FIRST: [(i, i) for i in range(32)]})
+    state = tmp_path / "state"
+    with FittedReplay(root, state, max_pending=1, slice_limit=1) as session:
+        service, settings = review.configure(session, None, "off", None, None)
+        assert settings["mode"] == "off" and not service.tick()
+        for cursor in (1, 2):
+            session.enqueue([dict(run="check", cursor=cursor, entry=FIRST, origin=attribution.origin("model"),
+                                  model_version=0, solver="fast", policy="fit", rng_ref=f"r/{cursor}",
+                                  structure=INDEX, assignment=[])])
+            for _ in range(2):
+                session._failed(session.claim(), "worker_failure")
+        assert session.retry(extra_tiers=1) == 2
+        assert session.stats()["pending_repairs"] == 1
+        session.save({})
+    with FittedReplay(root, state, max_pending=1, slice_limit=1, restore=True) as session:
+        for _ in range(2):
+            session._failed(session.claim(), "worker_failure")
+        assert session.stats()["work_reactivated"] == 2
+        assert session.claim() is None and not session.stats()["pending_repairs"]
+        assert session.stats()["parked"] == 2
+
+
+def test_required_audit_survives_restart_with_maintenance_off(catalog, tmp_path, monkeypatch):
+    from oeis_learn.evaluation import FittedReplay
+
+    root = catalog({FIRST: [(i, i) for i in range(42)], SECOND: [(i, i) for i in range(100, 142)]})
+    state = tmp_path / "state"
+    normalize = _native.normalize
+
+    def faulty(structure, rules, assignment):
+        result = json.loads(normalize(structure, rules, assignment))
+        if structure == ADD and "add-zero" in rules:
+            result["structure"] = "(program (return (select (lt $index (param.get p0)) $index (int 0))))"
+            result["assignment"] = ["100"]
+        return json.dumps(result)
+
+    monkeypatch.setattr(_native, "normalize", faulty)
+    with FittedReplay(root, state, slice_limit=5) as session:
+        _, settings = review.configure(session, None, "off", None, None)
+        previous = json.loads(faulty(ADD, ["add-zero"], []))
+        warm = session.index.start(previous["structure"], previous["assignment"],
+            _native.frozen_package(previous["structure"], previous["assignment"]), [FIRST],
+            policy=json.dumps([session.snapshot["snapshot"], session.configuration["policy"],
+                               session.rules, session.snapshot["split"]], separators=(",", ":")))
+        assert json.loads(warm.advance(100))["survivors"] == [FIRST]
+        session.enqueue([dict(run="live", cursor=0, entry=FIRST, origin=attribution.origin("model"),
+                              model_version=1, solver="fast", policy="sample", rng_ref="seed/0",
+                              structure=ADD, assignment=[])])
+        while not session.stats()["original_successors"]:
+            assert session.step()
+        assert session.stats()["pending_audits"] == 1
+        session.save(dict(maintenance=settings))
+    with FittedReplay(root, state, slice_limit=5, restore=True) as session:
+        service, settings = review.configure(session, session.saved, None, None, None)
+        assert settings["mode"] == "off" and not service.tick()
+        session.drain()
+        assert session.stats()["original_successors"] == session.stats()["audits_finished"] == 1
+        assert not session.stats()["pending_audits"]
+        assert "add-zero" not in session.rules
+        assert len(list(session.deliveries())) == 1

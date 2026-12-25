@@ -191,11 +191,13 @@ def test_four_draws_keep_their_sizes_across_growth_resume_and_smaller_batches(ca
         run.train_pending()  # An idle poll cannot finish a group.
         assert run.pending_training_draws == [1, 3, 8] and run.learning_rng.getstate() == rng
         sizes = []
-        sample = run.archive.view.sample_examples
-        def observe(rng, size):
-            sizes.append(size)
-            return sample(rng, size)
-        monkeypatch.setattr(run.archive.view, "sample_examples", observe)
+        sample = run.archive.view.sample_batch
+
+        def observe(rng, group, version):
+            sizes.extend(group)
+            return sample(rng, group, version)
+
+        monkeypatch.setattr(run.archive.view, "sample_batch", observe)
         for _ in range(8):
             run.learn_due = True
             run.train_pending()
@@ -501,3 +503,81 @@ def test_entry_draw_does_not_multiply_family_mass_by_bindings(catalog, tmp_path)
         assert {entry: sum(x["sampled"] for x in sampled.values() if x["entry"] == entry)
                 for entry in (SHORT, LONG)} == {SHORT: 8, LONG: 8}
         assert not publisher.learning()["used"]
+
+
+@pytest.mark.parametrize("change", ["withdraw", "generation", "cancel", "complete", "late_error", "lost_ack"])
+def test_ordered_optimizer_permit(catalog, tmp_path, monkeypatch, change):
+    from contextlib import closing
+    from random import Random
+
+    from fixtures.publication import SHORT, evaluated
+    from oeis_learn import publication
+    from oeis_learn.learning import Learner
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(str(tmp_path / "live"))) as db:
+        publisher = publication.Publisher(db, snapshot)
+        ids = publisher.publish(publication.prepare(*evaluate()))
+        view = publisher.training()
+        learner = Learner("cpu")
+        before = [p.detach().clone() for p in learner.parameters]
+        rng = Random(42)
+        initial_rng = rng.getstate()
+        backward, step = torch.Tensor.backward, learner.optimizer.step
+        calls = []
+
+        def during_backward(*args, **kwargs):
+            backward(*args, **kwargs)
+            if change == "withdraw":
+                publisher.publish(withdraw=[ids[SHORT]])
+            if change == "generation":
+                publisher.publish(publication.prepare(*evaluate(2, assignment=["80", "1"])))
+            if change == "cancel":
+                raise KeyboardInterrupt()
+
+        def after_authorization():
+            assert not db.in_transaction
+            with pytest.raises(RuntimeError, match="permit"):
+                publisher.publish(withdraw=[ids[SHORT]])
+            calls.append("step")
+            step()
+            if change == "late_error":
+                raise RuntimeError("late error")
+
+        monkeypatch.setattr(torch.Tensor, "backward", during_backward)
+        monkeypatch.setattr(learner.optimizer, "step", after_authorization)
+        if change == "lost_ack":
+            finish = _native.finish_update
+
+            def lose(*args):
+                finish(*args)
+                raise RuntimeError("lost acknowledgment")
+
+            monkeypatch.setattr(_native, "finish_update", lose)
+        if change in ("late_error", "lost_ack"):
+            with pytest.raises(RuntimeError, match="late error|lost acknowledgment"):
+                learner.update(view, rng, (2,))
+            assert learner.writer.version == 0 and calls == ["step"]
+            with pytest.raises(RuntimeError, match="recover"):
+                learner.update(view, rng, (2,))
+            with pytest.raises(RuntimeError, match="recover"):
+                learner.capture()
+            with pytest.raises(RuntimeError, match="recover"):
+                db.execute("SELECT 1")
+            return
+        if change == "cancel":
+            with pytest.raises(KeyboardInterrupt):
+                learner.update(view, rng, (2,))
+        else:
+            assert learner.update(view, rng, (2,)) == (2 if change == "complete" else 0)
+        assert initial_rng != rng.getstate()
+        assert not learner.encoder.training and not learner.writer.training
+        if change == "complete":
+            publisher.publish(withdraw=[ids[SHORT]])
+            assert learner.writer.version == 1 and calls == ["step"]
+            assert learner.optimizer.state and any(not torch.equal(p, q) for p, q in zip(before, learner.parameters))
+            assert db.execute("SELECT step,sampled,used FROM learning_state").fetchone() == (1, 2, 2)
+        else:
+            assert learner.writer.version == 0 and not learner.optimizer.state and not calls
+            assert all(torch.equal(p, q) and q.grad is None for p, q in zip(before, learner.parameters))
+            assert db.execute("SELECT step,sampled,used FROM learning_state").fetchone() == (0, 2, 0)
