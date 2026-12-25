@@ -88,10 +88,15 @@ When sharing OEIS data, credit The On-Line Encyclopedia of Integer Sequences, li
 
 ## Getting started
 
-CPU and HIP share the [same training implementation](specs/007-optimize-discovery-throughput/quickstart.md).
-Rust schedules isolated worker processes and manages retained search
-state. Workers reuse WebAssembly results in memory and store verified
-results in SQLite. Use Linux with `/proc`, `pidfd_open` and `memfd_create`.
+CPU and HIP share one training path. Rust owns the live work database,
+schedules isolated workers and checks their replies in order. Python
+drives search, PyTorch training and operator commands. The learner
+checks its examples against current evidence before each update and
+records the examples used with the resulting model version. Older saves
+keep their aggregate counts.
+
+Use Linux with `/proc`, `pidfd_open` and `memfd_create`. Source builds
+also need the zlib development files (`zlib1g-dev` on Debian and Ubuntu).
 On HIP, the GPU handles the model and CPU workers fit and check programs.
 A new run needs a pinned [catalog](#building-a-catalog) and a writable state directory.
 Use a separate state directory for each independent run. The examples below
@@ -263,6 +268,11 @@ and Wasmtime timings come from the separate Python pass. Worker service
 times overlap. Shared cache transfers are logical bytes, and SQLite
 off-CPU time can include scheduling and storage waits. The normal
 launcher leaves the extra collectors off.
+
+On HIP, the learner waits for the current PyTorch stream to finish each
+optimizer step before recording a successful model update. The
+`optimizer_completion` span measures that wait when timing is enabled.
+It can include earlier work on the same stream.
 
 The profile records the selected save and, when available, why newer
 generations were skipped. Process CPU already includes coordinator helper

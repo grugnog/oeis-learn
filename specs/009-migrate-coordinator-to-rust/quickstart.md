@@ -8,12 +8,18 @@ running study. For the measured revisions, costs and decision, see
 
 ## Selected path
 
-The production path retains the Python coordinator, one SQLite writer,
-Rust worker management, fixed 256-position checks and the PyTorch learner.
-Automatic sizing, explicit worker counts, CPU and the three accelerator
-decoders keep their existing settings. No conversion or feature switch
-is required. The experimental owner is available at `c1a8efa5` for a
-separate checkout. Never copy its experimental state over a training save.
+The [optimized Rust coordinator](phase-9.md) owns the live SQLite writer,
+work assignments, publication checks, training support and step history.
+Python continues to run search, the PyTorch learner and operator commands.
+The check slice remains 256 positions. Automatic sizing, fixed worker
+counts, CPU and all three accelerator decoders keep their existing
+settings. No owner switch or offline conversion is required. Keep an
+untouched pre-upgrade copy for rollback. New generations can contain
+step evidence the old release cannot interpret.
+
+Build with zlib development headers and libraries installed. HIP records
+an event on the current stream after the optimizer step and waits before
+committing successful use. The CPU validation did not measure that wait.
 
 During normal operation the monitor shows coordinator state and fits
 waiting for admission. With profiling enabled, the session also counts
@@ -82,9 +88,9 @@ variants. Case count can change as coverage expands.
 
 ## Start, stop, resume and drain
 
-Use a private synthetic signed-index catalog. The five seconds below limit
-proposal generation for this smoke test. Startup, drain and saving take
-additional time.
+Use a private synthetic signed-index catalog. The run clock includes
+initialization. A busy host can spend the entire five seconds starting
+up. Finishing, saving and the separate drain may take additional time.
 
 ```bash
 case_root="$(mktemp -d)"
@@ -114,8 +120,13 @@ before, after = (json.loads((root / name).read_text())
 assert after["run_id"] == before["run_id"]
 assert after["save_generation"] > before["save_generation"]
 assert not after["recovery_warnings"]
+prior, drained = (status["allocation"]["counts"] for status in (before, after))
 for key in ("model_opportunities", "independent"):
-    assert before["allocation"]["counts"][key] == after["allocation"]["counts"][key]
+    assert prior.get(key, 0) == drained.get(key, 0)
+if not prior.get("model_opportunities"):
+    print("Only idle recovery was exercised. Repeat with a longer --run-seconds to cover proposals.")
+else:
+    print("Model opportunities before and after drain", prior["model_opportunities"])
 assert not any(after["pending_by_stage"].values())
 assert after["verification"]["pending"] == after["verification"]["parked"]
 assert after["verification"]["pending_visible"] == 0

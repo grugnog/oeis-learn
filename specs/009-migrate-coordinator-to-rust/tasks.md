@@ -18,11 +18,10 @@ The [measurement record](results.md) distinguishes completion of an
 experiment from selection for training. Paths under `study/` refer to the
 [archived drivers](https://github.com/grugnog/oeis-learn/tree/b16194b3139a22e64af2e2d8f91ec440da4e59fa/specs/009-migrate-coordinator-to-rust/study).
 Use the matching test inputs at that commit to reproduce the comparisons.
-See the [selection by responsibility](results.md#selection-by-responsibility)
-and [requirement coverage](results.md#coverage-and-limitations). For native
-tasks the [last clean implementation](https://github.com/grugnog/oeis-learn/tree/c1a8efa533b511c48a4ce0d42bd64959d0ec42de)
-retains the source and its own tests. The final tree retains the existing
-coordinator under the inconclusive-result rule.
+The [phase 9 comparison](phase-9.md) supersedes the original
+[inconclusive selection](results.md#selection-by-responsibility).
+The final tree uses one controller. The [decision and coverage](results.md#current-selection)
+identify the accepted code and hardware questions still open.
 
 | Phase | Tasks | Independently observable outcome |
 | --- | --- | --- |
@@ -323,11 +322,11 @@ before reconsidering the decision at `85828af6`. Follow the existing
 - [X] T127 Measure allocations, short-lived copies and repeated validation. Optimize the hottest safe paths under `crates/oeis-core/src/discovery/`. Keep independent input validation, collision checks and rollback at every trust boundary.
 - [X] T128 Measure and improve repeated bookkeeping and transactional writes in the ledger, evidence and publication paths. Verify batching, dependent claims, cancellation and late failure against the fixed oracle.
 - [X] T129 Profile save and restore on a populated checkpoint. Remove demonstrably redundant work where safe. Retest damage, verified fallback, maintenance and restart. Never trust an unverified image.
-- [ ] T130 Compare release code generation, link-time optimization and an alternative allocator locally. Include build costs, portability and process-wide effects. Keep temporary flags and tools outside normal training.
-- [ ] T131 Check exact replay and run isolated component comparisons of the combined changes and controls. Repeat close measurements. Record limits, regressions, per-program and per-recipient costs.
-- [ ] T132 Repeat end-to-end comparisons including real checks, optimizer, ordinary pauses, drain, durable save and separate restore. Alternate order, calibrate on reference pairs, retain every attempt and reconcile equivalent work before evaluating changes.
-- [ ] T133 Select one path using SC-001 through SC-008. Preserve the optimized Rust revision, measurement recipe and sanitized results. Remove temporary diagnostics and rejected alternatives from the active tree. Document any hardware question for later.
-- [ ] T134 Complete Rust and installed-wheel CPU validation, all pytest partitions, compiler and interpreter checks, operator rehearsal, profile parity, replay, rollback and endurance. Reconcile results, review the diff and update the operator instructions and decision after cleanup.
+- [X] T130 Compare release code generation, link-time optimization and an alternative allocator locally. Include build costs, portability and process-wide effects. Keep temporary flags and tools outside normal training.
+- [X] T131 Check exact replay and run isolated component comparisons of the combined changes and controls. Repeat close measurements. Record limits, regressions, per-program and per-recipient costs.
+- [X] T132 Repeat end-to-end comparisons including real checks, optimizer, ordinary pauses, drain, durable save and separate restore. Alternate order, calibrate on reference pairs, retain every attempt and reconcile equivalent work before evaluating changes.
+- [X] T133 Select one path using SC-001 through SC-008. Preserve the optimized Rust revision, measurement recipe and sanitized results. Remove temporary diagnostics and rejected alternatives from the active tree. Document any hardware question for later.
+- [X] T134 Complete Rust and installed-wheel CPU validation, all pytest partitions, compiler and interpreter checks, operator rehearsal, profile parity, replay, rollback and endurance. Reconcile results, review the diff and update the operator instructions and decision after cleanup.
 
 ## Dependencies and execution order
 

@@ -2,16 +2,29 @@
 
 [Protocol](contracts/validation.md) · [Scope](spec.md) · [Decision inputs](research.md)
 
-**Outcome** — [Retain the current coordinator](#selection-by-responsibility).
-The clean Rust candidate finished first in ten of ten matched pairs.
-Median paired elapsed time fell 4.23%. The improvement in one run order
-was smaller than the variation between identical reference installs.
-The [tested implementation](https://github.com/grugnog/oeis-learn/tree/c1a8efa533b511c48a4ce0d42bd64959d0ec42de)
-is preserved in the PR history.
-The branch keeps operator and recovery fixes and focused regression
-tests. No migration, new accelerator synchronization or HIP trial is
-required. The inventory and measurements below distinguish the
-experimental builds from the selected code.
+**Outcome** — Select the [optimized Rust coordinator](phase-9.md).
+It finished first in ten of ten end-to-end pairs against the merged
+reference, cutting paired elapsed time by 15.3% with unchanged verdicts
+and completed work. Both orders passed the repeatability rule. The
+earlier 4.23% result and the choice to retain Python applied to a
+different build. The new result is local to the CPU workload.
+
+## Current selection
+
+| Responsibility | Decision after optimization |
+| --- | --- |
+| Ownership and evidence (FR-001–006, SC-001) | Use the Rust writer, durable leases, grouped reply publication and ordered membership changes. Keep the existing policies and independent verification. |
+| Learning (FR-007–010, SC-002) | Use native support selection and per-step usage records. Retain Python random streams and PyTorch. New updates wait for successful completion before credit. Older histories retain their actual precision. |
+| Dispatch and pressure (FR-011–012, SC-004) | Use the Rust worker pool, direct reply handling and SQL reservations with the original 256-position slice. Keep startup sizing and fixed counts. Omit the memory scheduler, alternate wire codec and adaptive slices. |
+| Recovery (FR-013–015, SC-003) | Use the verified immutable work image for both reading and installation. Keep compatible saves and historical access. Accept the measured restore cost for the gain through final save. Roll back only on a separate pre-upgrade copy. |
+| Operation (FR-016, FR-020–021, SC-007) | Keep CPU and the three accelerator variants, operator commands, sparse ordinary counters, detailed opt-in profiling and review recovery. Physical HIP performance remains unknown. |
+| Measurement and cleanup (FR-017–019, FR-022, SC-005–006, SC-008) | The [new evidence](phase-9.md) supports the combined change. Keep one production path. The study drivers remain in history. No new allocator, profiling hook or alternative compiler profile is required to train. |
+
+All implementation changes were tested at
+[`f44ce759`](https://github.com/grugnog/oeis-learn/tree/f44ce75914c618a1c0f4333cc46b1706e513de83).
+See the [current operator checks](quickstart.md). The remainder of this
+file records phases 1–8 as measured, including the superseded selection
+and the reasons for reopening it.
 
 ## Before candidate measurements
 
@@ -599,6 +612,8 @@ the CPU saving credible. The preselected wall outcome remains
 
 ### Selection by responsibility
 
+This is the phase 8 decision, superseded by the [current selection](#current-selection).
+
 | Responsibility | Decision for the branch | Evidence and cost |
 | --- | --- | --- |
 | Single live owner, admission, claims, validation, publication and retained state | Retain the existing Python owner and SQLite transaction, including the existing Rust primitives. Defer the bundled Rust writer and prepared publication. | Strong CPU reduction for a thousand recipients. The small cases and integrated time did not clear the same test. Do not keep two live SQLite providers. |
@@ -645,6 +660,10 @@ of work shifted to workers leave the combined CPU charge unavailable.
 Neither profile mode nor the archived replay is required to train.
 
 ## Selected tree verification
+
+This section verifies the earlier Python selection. The [phase 9
+validation](phase-9.md#correctness-and-local-validation) covers the
+optimized build now on the branch.
 
 Training and profile code at `ffd91ad9ae561d72ba78f9ed9719dd84188972bc`,
 installed release wheel SHA-256
