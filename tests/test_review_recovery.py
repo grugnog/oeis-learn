@@ -927,3 +927,34 @@ def test_cancel_prevents_claiming_another_batch_behind_busy_worker(catalog, tmp_
                 session.complete(job, result, error)
         assert not session.ledger.pending()
         assert not session.publisher.training().entry_ids
+
+
+@pytest.mark.parametrize("limit", ["count", "bytes"])
+def test_resumed_review_reacquires_global_capacity_before_dispatch(catalog, tmp_path, limit):
+    root = catalog({FIRST: [(i, i) for i in range(27)]})
+    with CurrentArchive(root, tmp_path / "state") as session:
+        add(session, "one")
+        service = review.Service(session)
+        review_request(service, operation="qualify")
+        service.tick()
+        ledger = session.ledger
+        charge = ledger.stats()["active_bytes"]
+        assert charge > 0
+        review.command("pause", session.root, identity="test")
+        service.tick()
+        assert ledger.stats()["active_bytes"] == 0
+        if limit == "count":
+            ledger.max_pending = 1
+        else:
+            ledger.max_bytes = charge
+        ledger.submit("fresh", b"training", [(0, 1)])
+        review.command("resume", session.root, identity="test")
+        service.tick()
+        assert ledger.stats()["runnable"] == 1
+        assert service.report("test")["waiting"] == "queue"
+        fresh = ledger.claim("training", review=True)
+        assert fresh.work_id == "fresh"
+        ledger.finish(fresh)
+        check = session.claim("review")
+        assert check and check.queue == "maintenance"
+        assert ledger.stats()["active_bytes"] == charge

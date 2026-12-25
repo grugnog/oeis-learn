@@ -770,10 +770,14 @@ class Service:
         space = row["budget"] - used
         waiting = "space" if space < 0 else None
         if row["requested"] == "running":
-            rows = self.db.execute("""SELECT i.work,i.reserved,w.state FROM review_items i
-                JOIN work_items w ON w.id=i.work WHERE i.id=? AND i.state='sent' AND w.state!='leased'
+            # The review budget covers payloads. The global ledger must
+            # also reserve the manifest and pins when work resumes.
+            seats, remaining = self.session.ledger.available()
+            rows = self.db.execute("""SELECT i.work,i.reserved,w.state,l.bytes+l.extra FROM review_items i
+                JOIN work_items w ON w.id=i.work JOIN work_load l ON l.id=i.work
+                WHERE i.id=? AND i.state='sent' AND w.state!='leased'
                 ORDER BY i.entry=(SELECT entry FROM review_turn WHERE id=i.id),w.waiting,i.number""", (job,))
-            for work, cost, state in rows:
+            for work, cost, state, charge in rows:
                 if state == "parked":
                     waiting = waiting or "blocked"
                 elif cost > space:
@@ -781,7 +785,11 @@ class Service:
                 elif slots <= 0:
                     waiting = waiting or "workers"
                     break
+                elif seats <= 0 or charge > remaining:
+                    waiting = waiting or "queue"
                 else:
+                    remaining -= charge
+                    seats -= 1
                     self.db.execute("INSERT INTO review_runnable VALUES(?,?)", (job, work))
                     space -= cost
                     slots -= 1

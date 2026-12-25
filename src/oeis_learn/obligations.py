@@ -147,8 +147,9 @@ class WorkLedger:
     combine transitions with evidence. A standalone operation is atomic too.
     Call recover() only when taking over a stopped publisher's outstanding work.
 
-    Ages are logical publisher ticks. Bytes count encoded manifests and
-    distinct pinned objects, excluding the bounded SQLite row/index overhead.
+    Ages are logical publisher ticks. Durable bytes include encoded manifests
+    and distinct pins, excluding SQLite overhead. Active capacity charges
+    each runnable owner for its full set of pins, including shared ones.
     The slice limit caps cursor progress per claim. The evaluator supplies
     exact residual state, including any sparse work, in the result objects.
     """
@@ -204,6 +205,11 @@ class WorkLedger:
                     AND NOT EXISTS(SELECT 1 FROM review_runnable WHERE work=w.id)""").fetchone()
                 return count - paused, charge - held
         return count, charge
+
+    def available(self):
+        """Capacity that an operator can return to service beside active owners."""
+        count, charge = self._active()
+        return self.max_pending - count, self.max_bytes - charge
 
     def observe_waits(self, handoffs):
         self.handoffs = handoffs
