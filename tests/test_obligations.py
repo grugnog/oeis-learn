@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from oeis_learn.handoffs import StaleLease, WorkLedger, WorkPressure
+from oeis_learn.obligations import StaleLease, WorkLedger, WorkPressure
 
 
 @pytest.fixture

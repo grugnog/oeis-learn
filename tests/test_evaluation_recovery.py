@@ -711,7 +711,7 @@ def test_current_counters_across_first_window_reuse_and_withdrawal(catalog, tmp_
         assert inherited["proposal_sources"]["model"]["first_full_solves"] == 0
 
 
-def test_blocked_drain_preserves_completed_fit_until_repair(catalog, tmp_path, monkeypatch, capsys):
+def test_drain_admits_new_fit_beside_parked_work_before_repair(catalog, tmp_path, monkeypatch, capsys):
     import signal
     from oeis_learn import cli
     from oeis_learn.run import Run
@@ -741,16 +741,12 @@ def test_blocked_drain_preserves_completed_fit_until_repair(catalog, tmp_path, m
     monkeypatch.setattr(signal, "signal", lambda *args: None)
     args = ["run", "--catalog", str(root), "--state", str(path), "--device", "cpu",
             "--drain", "--fast-workers", "1", "--solver-workers", "1", "--check-workers", "1"]
-    original = Run.drain_step
-    with monkeypatch.context() as guard:
-        def expect_suspension(run):
-            assert original(run), "drain should stop when no owner is runnable"
-            return True
-        guard.setattr(Run, "drain_step", expect_suspension)
-        assert cli.main(args) == 0
-    assert "2 obligations and completed fits awaiting admission=1" in capsys.readouterr().err
+    assert cli.main(args) == 0
+    assert "2 obligations and completed fits awaiting admission=0" in capsys.readouterr().err
     with closing(Run(root, path, "cpu", **options)) as run:
-        assert run.archive.generation == 2 and len(run.ready_fits) == 1
+        assert run.archive.generation == 2 and not run.ready_fits
+        assert run.archive.ledger.stats()["parked"] == 2
+        assert run.archive.stats()["work_removed"] == 1
     assert cli.main([*args, "--retry-verification"]) == 0
     with closing(Run(root, path, "cpu", **options)) as run:
         assert not run.ready_fits and not run.archive.ledger.pending()
@@ -1148,3 +1144,60 @@ def test_legacy_learning_use_keeps_unknown_first_step_after_new_draw(catalog, tm
         assert live.publisher.training().apply([support], 1, lambda: None)
         used = live.publisher.learning()["by_verdict"][support]
         assert used["used"] == used["step"] == 2 and used["first_step"] is None
+
+
+def test_repair_pass_survives_save_and_never_spins_on_repeated_fuel_gaps(catalog, tmp_path):
+    count = ("(program (local $b0 bigint) (local $c0 control) "
+             "(loop $c0 (to_control $index) (set $b0 (add (get $b0) (int 1)))) "
+             "(return (get $b0)))")
+    root = catalog({ENTRY: [(n, n) for n in range(24)], "A000002": [(n, n) for n in range(50000, 50004)]})
+    path = tmp_path / "state"
+    with FittedReplay(root, path, max_pending=1) as arc:
+        for i in range(5):
+            arc.enqueue([proposal(i+1, count)])
+            arc.drain()
+            list(arc.deliveries())
+        assert arc.stats()["parked"] == 5 and not arc.defer_intake(0, 1)
+        assert arc.retry() == 5 and arc.stats()["runnable"] == 1
+        assert arc.step()
+        arc.save({})
+    with FittedReplay(root, path, max_pending=1, restore=True) as arc:
+        for _ in range(50):
+            assert arc.stats()["runnable"] <= 1
+            if not arc.step():
+                break
+            list(arc.deliveries())
+        else:
+            pytest.fail("unchanged gaps were retried indefinitely")
+        stats = arc.stats()
+        assert stats["work_parked"] == 10 and stats["work_reactivated"] == 5
+        assert stats["pending_repairs"] == 0 and stats["parked"] == 5
+        assert arc.retry(extra_tiers=1) == 5
+        while arc.step():
+            list(arc.deliveries())
+        assert arc.stats()["work_reactivated"] == 10
+        assert not arc.ledger.pending()
+        assert arc.publisher.training().entry_ids == [ENTRY]
+
+
+def test_repair_is_transactional_and_ignores_new_parked_work(catalog, tmp_path):
+    root = catalog({ENTRY: [(i, i) for i in range(32)]})
+    with FittedReplay(root, tmp_path / "state", max_pending=1, slice_limit=1) as arc:
+        def suspend(n):
+            arc.enqueue([proposal(n)])
+            for _ in range(2):
+                arc._failed(arc.claim(), "worker_failure")
+        suspend(1)
+        suspend(2)
+        arc.db.execute("SAVEPOINT interrupt_repair")
+        assert arc.retry() == 2
+        assert arc.stats()["pending_repairs"] == 1
+        arc.db.execute("ROLLBACK TO interrupt_repair")
+        arc.db.execute("RELEASE interrupt_repair")
+        assert arc.stats()["pending_repairs"] == arc.stats()["work_reactivated"] == 0
+        assert arc.retry() == 2
+        for _ in range(2):
+            arc._failed(arc.claim(), "worker_failure")
+        assert arc.stats()["work_reactivated"] == 2
+        assert not arc.claim() and arc.stats()["pending_repairs"] == 0
+        assert arc.stats()["parked"] == 2

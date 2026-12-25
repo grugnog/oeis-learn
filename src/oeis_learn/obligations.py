@@ -512,6 +512,44 @@ class WorkLedger:
                 self._store(item, self._transition(item, "interrupted"))
             return len(rows)
 
+    def request_repair(self, extra_tiers):
+        """Freeze one explicit repair pass, including its budget, across saves."""
+        if extra_tiers not in range(4):
+            raise ValueError("invalid extra fuel tiers")
+        with publication_transaction(self.db):
+            # A parked transition receives a new, unique clock tick. Work
+            # parked again during this pass is beyond the frozen watermark.
+            self.db.execute("INSERT OR REPLACE INTO work_repair VALUES(1,?,-1,?)",
+                            (self._clock()[0], extra_tiers))
+            total = self.db.execute("SELECT count(*) FROM work_items WHERE state='parked'").fetchone()[0]
+            self.refill_repair()
+            return total
+
+    def refill_repair(self):
+        """Return at most one additional owner to service per claim."""
+        if not self.db.execute("SELECT 1 FROM work_repair").fetchone():
+            return
+        with publication_transaction(self.db):
+            while not self.draining():
+                row = self.db.execute("""SELECT id,waiting,tiers FROM work_repair CROSS JOIN work_items
+                        WHERE state='parked' AND waiting>visited AND waiting<=through
+                        ORDER BY waiting,id LIMIT 1""").fetchone()
+                if row is None:
+                    self.db.execute("DELETE FROM work_repair")
+                    return
+                key, tick, tiers = row
+                try:
+                    activated = self.activate(key, extra_tiers=tiers)
+                except WorkPressure:
+                    # A busy pool can release its reservation on the next
+                    # reply. An oversized owner stays parked for repair.
+                    if self._active()[0]:
+                        return
+                    activated = False
+                self.db.execute("UPDATE work_repair SET visited=?", (tick,))
+                if activated:
+                    return
+
     def activate(self, work_id, *, extra_tiers=None):
         with publication_transaction(self.db):
             item = self._item(work_id)

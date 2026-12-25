@@ -550,7 +550,9 @@ class FittedReplay:
 
     def _volume_full(self):
         return bool(self.db.execute(
-            "SELECT 1 FROM work_items WHERE state='parked' AND reason='execution_full' LIMIT 1").fetchone())
+            """SELECT 1 FROM work_items WHERE state='parked' AND reason='execution_full'
+               AND NOT EXISTS(SELECT 1 FROM work_repair WHERE waiting>visited AND waiting<=through)
+               LIMIT 1""").fetchone())
 
     @contextmanager
     def _batch(self, kind, items):
@@ -668,11 +670,9 @@ class FittedReplay:
     def retry(self, extra_tiers=0):
         """One explicit repair pass. Revalidate the same pinned inputs first."""
         self.worker.verifier.validate()
-        with publication_transaction(self.db):
-            ids = self.db.execute("SELECT id FROM work_items WHERE state='parked' ORDER BY born").fetchall()
-            activated = sum(self.ledger.activate(key, extra_tiers=extra_tiers) for key, in ids)
+        scheduled = self.ledger.request_repair(extra_tiers)
         self.storage_blocked = self._volume_full()
-        return activated
+        return scheduled
 
     def defer_intake(self, waiting, seats, *, backlog=False, fitting=0):
         if self.storage_blocked or self.ledger.draining():
@@ -687,6 +687,8 @@ class FittedReplay:
     def claim(self, owner="local", *, only_review=None):
         if self.storage_blocked:
             return None
+        if not only_review:
+            self.ledger.refill_repair()
         if hasattr(self, "service"):
             self.service.before_claim(only_review)
         return self.ledger.claim(owner, review=hasattr(self, "service"), only_review=only_review)
@@ -912,7 +914,8 @@ class FittedReplay:
         idle = seats - sum(s.lane == "check" and bool(s.active) for s in pool.slots)
         if idle <= 0 or self.storage_blocked:
             return 0
-        review = self.db.execute("SELECT 1 FROM work_items WHERE queue='maintenance' LIMIT 1").fetchone()
+        review = self.db.execute("""SELECT 1 FROM work_items WHERE queue='maintenance'
+                                 AND state!='parked' LIMIT 1""").fetchone()
         if review and refill:
             return 0
         width = 1 if review else 8
