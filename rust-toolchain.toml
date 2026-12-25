@@ -1,0 +1,6 @@
+# Wasmtime charges fuel for the instructions emitted for the bigint guest.
+# Recheck the recorded fuel boundaries before upgrading the compiler.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+targets = ["wasm32-unknown-unknown"]

@@ -10,6 +10,10 @@ Run these groups one after another on a single host. The [CPU workflow](../.gith
 uses separate runners so the groups can overlap. It builds one wheel for all
 Python jobs and reuses the native compiler fixture built by Cargo.
 
+Run `rustup toolchain install` from the repository root to use the same
+[compiler and WebAssembly target](../rust-toolchain.toml) as CI and the workstation
+image. Changes to the compiled guest can shift the fuel required by a program.
+
 ```bash
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 cargo test --locked --workspace

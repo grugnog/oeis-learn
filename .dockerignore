@@ -2,6 +2,7 @@
 !LICENSE
 !Cargo.toml
 !Cargo.lock
+!rust-toolchain.toml
 !pyproject.toml
 !THIRD_PARTY_NOTICES.md
 !licenses/

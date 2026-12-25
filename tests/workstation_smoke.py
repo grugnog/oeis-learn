@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 from oeis_learn import _native
+from oeis_learn.state import RecoveryPoints
 
 
 def check_pinned_main(root):
@@ -54,8 +55,11 @@ def check_profiled_stop(root, collector):
     after = json.loads(subprocess.check_output(status, env=env, timeout=60))
     assert after["run_id"] == before["run_id"] and after["save_generation"] > before["save_generation"]
     assert after["checkpoint_digest"] != before["checkpoint_digest"]
-    with (state / f"generation-{after['save_generation']:08d}.pt").open("rb") as saved:
-        assert hashlib.file_digest(saved, "sha256").hexdigest() == after["checkpoint_digest"]
+    # Reopen and verify both segments. A fallback to an older save would mask a damaged stop.
+    record, rejected = RecoveryPoints(state).record()
+    assert not rejected, rejected
+    assert record["generation"] == after["save_generation"]
+    assert record["work"] == after["checkpoint_digest"]
     assert any(trace.rglob("*_results.db"))
     print(f"Profiled learner stopped cleanly and published G{after['save_generation']}", flush=True)
 
