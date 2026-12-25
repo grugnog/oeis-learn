@@ -1,0 +1,807 @@
+//! Bounded review enrollment and reservation on the publisher's connection.
+//! The request mailbox cannot grant itself work. The caller binds its input
+//! to a verified image before the first page. Later pages read the persisted
+//! watermarks and sibling cursor inside the publication transaction.
+use super::{
+    schedule,
+    store::{sqlite_error, Store},
+};
+use pyo3::{exceptions::PyValueError, prelude::*};
+use rusqlite::{named_params, params, Connection, OptionalExtension, Result};
+
+type Cut = [i64; 4];
+type Cursor = [i64; 5];
+type Source = (String, String, String);
+type Page = (Vec<Source>, Option<Cursor>);
+const REPAIRS: &str = "original-rechecks";
+
+fn exists(db: &Connection, table: &str) -> Result<bool> {
+    db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?)")?
+        .query_row([table], |r| r.get(0))
+}
+
+fn watermark(db: &Connection) -> Result<Cut> {
+    let mut marks = [0; 4];
+    for (index, table) in [
+        "historical_audits",
+        "recipient_verdicts",
+        "original_rechecks",
+        "fitted_proposals",
+    ]
+    .iter()
+    .enumerate()
+    {
+        if exists(db, table)? {
+            marks[index] = db
+                .prepare_cached(&format!("SELECT coalesce(max(rowid),0) FROM {table}"))?
+                .query_row([], |r| r.get(0))?;
+        }
+    }
+    Ok(marks)
+}
+
+#[pyfunction]
+fn review_watermark(py: Python<'_>, store: &Store) -> PyResult<Cut> {
+    py.detach(|| store.with_db(|db| watermark(db).map_err(sqlite_error)))
+}
+
+// Omit reusable rows before ranking, so they never consume an entry's turn.
+const ORDER: &str = "
+    WITH candidates AS (
+        SELECT rowid AS source,id,entry,representative,
+            CASE WHEN reason LIKE '%cap%' AND json_extract(data,'$.coverage.count')>matched THEN 2
+                 WHEN reason LIKE '%cap%' OR reason='extension' THEN 1 ELSE 0 END AS priority
+        FROM historical_audits WHERE rowid>:previous AND rowid<=:through
+        AND (:qualify=0 OR status!='reusable')),
+    ranked AS (
+        SELECT *,row_number() OVER(
+            PARTITION BY entry ORDER BY priority DESC,representative DESC,id) AS ordinal FROM candidates)
+    SELECT :qualify, row_number() OVER(ORDER BY ordinal,priority DESC,entry,id) AS position, source
+    FROM ranked";
+
+fn index_history(db: &Connection, temporary: bool) -> Result<()> {
+    let through: i64 = db.query_row(
+        "SELECT coalesce(max(rowid),0) FROM historical_audits",
+        [],
+        |r| r.get(0),
+    )?;
+    let mode = if temporary { "TEMP" } else { "" };
+    db.execute(
+        &format!(
+            "CREATE {mode} TABLE audit_order(qualify INTEGER,position INTEGER,source INTEGER,
+                  PRIMARY KEY(qualify,position)) WITHOUT ROWID"
+        ),
+        [],
+    )?;
+    let mut insert = db.prepare(&format!("INSERT INTO audit_order {ORDER}"))?;
+    for qualify in [0, 1] {
+        insert.execute(named_params! {":previous":0,":through":through,":qualify":qualify})?;
+    }
+    Ok(())
+}
+
+#[pyfunction]
+#[pyo3(signature=(store, *, temporary=false))]
+fn review_index(py: Python<'_>, store: &Store, temporary: bool) -> PyResult<()> {
+    py.detach(|| store.with_db(|db| index_history(db, temporary).map_err(sqlite_error)))
+}
+
+fn history(
+    db: &Connection,
+    qualify: bool,
+    previous: i64,
+    through: i64,
+    position: i64,
+    size: i64,
+    page: &mut Vec<Source>,
+) -> Result<i64> {
+    let indexed = previous == 0
+        && (exists(db, "audit_order")?
+            || db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='audit_order')",
+                [],
+                |r| r.get(0),
+            )?)
+        && db.query_row(
+            "SELECT max(position) FROM audit_order WHERE qualify=0",
+            [],
+            |r| r.get::<_, Option<i64>>(0),
+        )? == Some(through);
+    let order = if indexed {
+        "SELECT * FROM audit_order WHERE qualify=:qualify"
+    } else {
+        ORDER
+    };
+    let blocked = if exists(db, "rewrite_revocations")? {
+        "OR EXISTS(SELECT 1 FROM rewrite_revocations r
+          WHERE r.version=json_extract(original,'$.history.version')
+          AND r.rule IN (SELECT value FROM json_each(original,'$.history.trace')))"
+    } else {
+        ""
+    };
+    let mut statement = db.prepare_cached(&format!("WITH page AS MATERIALIZED (
+            SELECT position,source FROM ({order}) WHERE position>:position ORDER BY position LIMIT :size),
+        selected AS (
+            SELECT page.position,a.*,coalesce(h.data,a.data) AS original
+            FROM page JOIN historical_audits a ON a.rowid=page.source
+            LEFT JOIN historical_audits h ON h.id=json_extract(a.data,'$.original_ref'))
+        SELECT id,entry,
+            CASE WHEN reason='revoked_proof' OR json_extract(data,'$.revoked') {blocked}
+                   OR (verdict IS NOT NULL AND NOT EXISTS(
+                        SELECT 1 FROM current_support c WHERE c.verdict=selected.verdict))
+                   OR (:qualify=0 AND json_extract(original,'$.history.original') IS NULL)
+                 THEN 'unavailable' ELSE status END
+        FROM selected ORDER BY position"))?;
+    for (parameter, value) in [
+        (":previous", previous),
+        (":through", through),
+        (":qualify", qualify as i64),
+        (":position", position),
+        (":size", size + 1),
+    ] {
+        if let Some(i) = statement.parameter_index(parameter)? {
+            statement.raw_bind_parameter(i, value)?;
+        }
+    }
+    let mut rows = statement.raw_query();
+    for _ in 0..size {
+        let Some(row) = rows.next()? else {
+            return Ok(through);
+        };
+        page.push((row.get(0)?, row.get(1)?, row.get(2)?));
+    }
+    Ok(if rows.next()?.is_some() {
+        position + size
+    } else {
+        through
+    })
+}
+
+fn links(
+    db: &Connection,
+    index: usize,
+    previous: Cut,
+    through: Cut,
+    cursor: &mut Cursor,
+    size: i64,
+    page: &mut Vec<Source>,
+) -> Result<()> {
+    // Cover new verdicts x captured proposals first. The inverse pass
+    // considers only *older* verdicts for newly arrived origins.
+    let (left, right, maximum) = if index == 1 {
+        ("v", "p", through[3])
+    } else {
+        ("p", "v", previous[1])
+    };
+    let reviewed = if exists(db, "review_items")? {
+        "AND NOT (json_extract(p.data,'$.solver')='review'
+                      AND EXISTS (SELECT 1 FROM review_items i
+                                  WHERE i.receipt=json_extract(p.data,'$.rng_ref')
+                                    AND i.source LIKE 'current/%'))"
+    } else {
+        ""
+    };
+    let original = if exists(db, "selection_history")? {
+        "json_extract(coalesce((SELECT s.history FROM selection_history s WHERE s.proposal=p.id),
+                                  json_extract(p.data,'$.rewrite')),'$.original')"
+    } else {
+        "json_extract(p.data,'$.rewrite.original')"
+    };
+    let first = cursor[index] + 1;
+    let last = through[index].min(cursor[index].saturating_add(size));
+    let mut statement = db.prepare_cached(&format!(
+        "SELECT {left}.rowid,{right}.rowid,v.id,p.id,v.entry,
+             CASE WHEN EXISTS(SELECT 1 FROM current_support c WHERE c.verdict=v.id)
+                  AND json_extract(e.rules,'$[1]') !=
+                    json_extract((SELECT config FROM replay_inputs WHERE id=1),'$.rules')
+                  AND json_extract(p.data,'$.solver')!='reattest' {reviewed}
+                  AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)
+             THEN CASE WHEN {original} IS NULL THEN 'unavailable' ELSE 'current' END
+             END AS eligible
+        FROM recipient_verdicts v JOIN fitted_proposals p ON p.evaluation=v.evaluation
+        JOIN fitted_evaluations e ON e.id=v.evaluation
+        WHERE {left}.rowid BETWEEN ?1 AND ?2 AND ({left}.rowid>?1 OR {right}.rowid>?3)
+            AND {right}.rowid<=?4
+        ORDER BY {left}.rowid,{right}.rowid LIMIT ?5"
+    ))?;
+    let mut rows = statement.query([first, last, cursor[4], maximum, size])?;
+    for _ in 0..size {
+        let Some(row) = rows.next()? else {
+            cursor[index] = last;
+            cursor[4] = 0;
+            return Ok(());
+        };
+        if let Some(status) = row.get::<_, Option<String>>(5)? {
+            let verdict: String = row.get(2)?;
+            let proposal: String = row.get(3)?;
+            page.push((format!("current/{verdict}/{proposal}"), row.get(4)?, status));
+        }
+        // Ineligible links also consume their turn and advance the cursor.
+        cursor[index] = row.get::<_, i64>(0)? - 1;
+        cursor[4] = row.get(1)?;
+    }
+    Ok(())
+}
+
+fn page(
+    db: &Connection,
+    operation: &str,
+    previous: Cut,
+    through: Cut,
+    cursor: Option<Cursor>,
+    size: i64,
+    repairs: bool,
+) -> Result<Page> {
+    let [a, b, c, d] = previous;
+    let mut next = cursor.unwrap_or([a, b, c, d, 0]);
+    if !(1..=64).contains(&size)
+        || !matches!(operation, "qualify" | "simplify" | "both")
+        || next[4] < 0
+        || (0..4).any(|i| {
+            previous[i] < 0
+                || previous[i] > through[i]
+                || next[i] < 0
+                || next[i] > through[i]
+                || (i > 0 && next[i] < previous[i])
+        })
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let mut page = Vec::new();
+    if operation == "both" && next[2] < through[2] {
+        let mut statement = db.prepare_cached("SELECT rowid,'revoked/'||proposal,json_extract(data,'$.prompt.entry')
+            FROM original_rechecks WHERE rowid>? AND rowid<=? AND NOT completed ORDER BY rowid LIMIT ?")?;
+        let mut rows = statement.query([next[2], through[2], size + 1])?;
+        let mut last = next[2];
+        next[2] = through[2];
+        for n in 0..=size {
+            let Some(row) = rows.next()? else { break };
+            if n == size {
+                next[2] = last;
+                break;
+            }
+            last = row.get(0)?;
+            page.push((row.get(1)?, row.get(2)?, "revoked".into()));
+        }
+    } else {
+        next[2] = through[2]
+    }
+    let qualify = operation == "qualify";
+    next[0] = if !repairs && next[0] < through[0] {
+        history(
+            db,
+            qualify,
+            a,
+            through[0],
+            if cursor.is_some() { next[0] } else { 0 },
+            size,
+            &mut page,
+        )?
+    } else {
+        through[0]
+    };
+    if qualify || repairs {
+        next[1] = through[1];
+        next[3] = through[3];
+    } else {
+        for i in [1, 3] {
+            if next[i] == through[i] {
+                continue;
+            }
+            if i == 3 && b == 0 {
+                next[i] = through[i];
+                break;
+            }
+            links(db, i, previous, through, &mut next, size, &mut page)?;
+            if next[i] < through[i] {
+                break;
+            }
+        }
+    }
+    Ok((page, (next[..4] != through).then_some(next)))
+}
+
+#[pyfunction]
+fn review_page(
+    py: Python<'_>,
+    store: &Store,
+    operation: &str,
+    previous: Cut,
+    through: Cut,
+    size: i64,
+    cursor: Option<Cursor>,
+) -> PyResult<Page> {
+    py.detach(|| {
+        store.with_db(|db| {
+            page(db, operation, previous, through, cursor, size, false).map_err(sqlite_error)
+        })
+    })
+}
+
+// Python's persisted receipt = sha256(json.dumps([identity,source],
+// ensure_ascii=True, separators=(",",":"))). Escape supplementary characters
+// as a surrogate pair, including on pre-index historical source IDs.
+fn receipt(identity: &str, source: &str) -> Result<String> {
+    let encoded =
+        serde_json::to_string(&[identity, source]).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let mut ascii = String::with_capacity(encoded.len());
+    for unit in encoded.encode_utf16() {
+        if unit <= 126 {
+            ascii.push(unit as u8 as char);
+        } else {
+            ascii.push_str(&format!("\\u{unit:04x}"));
+        }
+    }
+    crate::identity::digest(ascii.as_bytes(), None).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+type Pin = (i64, String, Cut);
+
+fn enroll(
+    db: &Connection,
+    job: &str,
+    operation: &str,
+    identity: &str,
+    pin: Pin,
+    follow: bool,
+    size: i64,
+) -> Result<bool> {
+    let (generation, digest, mut through) = pin;
+    let scan = db
+        .query_row(
+            "SELECT through,cursor,previous,next_number FROM review_scans WHERE id=?",
+            [job],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let (previous, mut cursor, mut number) = if let Some((saved, cursor, previous, number)) = scan {
+        through = serde_json::from_str(&saved).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if let Some(raw) = cursor {
+            (
+                serde_json::from_str(&previous).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                Some(
+                    serde_json::from_str::<Cursor>(&raw)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                ),
+                number,
+            )
+        } else {
+            if !follow {
+                return Ok(false);
+            }
+            let previous = through;
+            through = watermark(db)?;
+            if previous == through {
+                return Ok(false);
+            }
+            (previous, None, number)
+        }
+    } else {
+        let number = db.query_row(
+            "SELECT coalesce(max(number)+1,0) FROM review_items WHERE id=?",
+            [job],
+            |r| r.get(0),
+        )?;
+        ([0; 4], None, number)
+    };
+
+    if job != REPAIRS && through[0] > 0 && !exists(db, "audit_order")? {
+        // Old scans stored rowids. Revisit the unfinished ranked range,
+        // deduplicating both committed and still-enrolled receipts.
+        index_history(db, false)?;
+        db.execute("UPDATE review_scans SET cursor=json_set(cursor,'$[0]',0)
+                WHERE cursor IS NOT NULL AND json_extract(cursor,'$[0]')<json_extract(through,'$[0]')",[])?;
+        if let Some(current) = &mut cursor {
+            if current[0] < through[0] {
+                current[0] = 0;
+            }
+        }
+    }
+    let (sources, next) = page(
+        db,
+        operation,
+        previous,
+        through,
+        cursor,
+        size,
+        job == REPAIRS,
+    )?;
+    let mut insert = db.prepare_cached(
+        "INSERT INTO review_items
+             SELECT ?1,?2,?3,?4,?5,?6,NULL,0 WHERE
+               NOT EXISTS(SELECT 1 FROM review_history WHERE receipt=?5)
+               AND NOT EXISTS(SELECT 1 FROM review_items WHERE id=?1 AND receipt=?5)",
+    )?;
+    for (source, entry, status) in sources {
+        let key = receipt(identity, &source)?;
+        let state = match status.as_str() {
+            "quarantined" | "unavailable" => "unavailable",
+            _ => "queued",
+        };
+        let added = insert.execute(params![job, number, source, entry, key, state])?;
+        number = number
+            .checked_add(added as i64)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+    }
+    // Debug-format integer arrays use the same decimal representation and
+    // whitespace as the persisted request_scope and old review_scans rows.
+    db.execute(
+        "INSERT INTO review_scans(id,generation,digest,through,cursor,previous,next_number)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET through=excluded.through,
+        cursor=excluded.cursor,previous=excluded.previous,next_number=excluded.next_number",
+        params![
+            job,
+            generation,
+            digest,
+            format!("{through:?}"),
+            next.map(|c| format!("{c:?}")),
+            format!("{previous:?}"),
+            number
+        ],
+    )?;
+    Ok(next.is_some())
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn review_enroll(
+    py: Python<'_>,
+    store: &Store,
+    job: &str,
+    operation: &str,
+    identity: &str,
+    pin: Pin,
+    follow: bool,
+    size: i64,
+) -> PyResult<bool> {
+    py.detach(|| {
+        store.with_db(|db| {
+            if db.is_autocommit() {
+                return Err(PyValueError::new_err(
+                    "review enrollment requires a publication transaction",
+                ));
+            }
+            enroll(db, job, operation, identity, pin, follow, size).map_err(sqlite_error)
+        })
+    })
+}
+
+type Limits = (i64, i64);
+type Pricing = (i64, i64, Option<&'static str>);
+
+fn price(
+    db: &Connection,
+    job: &str,
+    running: bool,
+    (workers, budget): Limits,
+    (max_pending, max_bytes): Limits,
+) -> Result<Pricing> {
+    db.prepare_cached("DELETE FROM review_runnable WHERE id=?")?
+        .execute([job])?;
+    let (mut slots, mut space): (i64, i64) = db
+        .prepare_cached(
+            "SELECT ?2-count(*),?3-coalesce(sum(i.reserved),0)
+            FROM review_items i JOIN work_items w ON w.id=i.work
+            WHERE i.id=?1 AND i.state='sent' AND w.state='leased'",
+        )?
+        .query_row(params![job, workers, budget], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    let mut waiting = (space < 0).then_some("space");
+    if running {
+        // Compute available global seats after dropping old reservations.
+        // A payload may fit the review budget but exhaust manifest headroom.
+        let (count, charge) = schedule::active(db)?;
+        let mut seats = max_pending - count as i64;
+        let mut remaining = max_bytes - charge as i64;
+        let mut statement = db.prepare_cached(
+            "SELECT i.work,i.reserved,w.state,l.bytes+l.extra FROM review_items i
+                JOIN work_items w ON w.id=i.work JOIN work_load l ON l.id=i.work
+                WHERE i.id=? AND i.state='sent' AND w.state!='leased'
+                ORDER BY i.entry=(SELECT entry FROM review_turn WHERE id=i.id),w.waiting,i.number",
+        )?;
+        let mut rows = statement.query([job])?;
+        let mut runnable = db.prepare_cached("INSERT INTO review_runnable VALUES(?,?)")?;
+        while let Some(row) = rows.next()? {
+            let state: String = row.get(2)?;
+            let cost: i64 = row.get(1)?;
+            let reserve: i64 = row.get(3)?;
+            if state == "parked" {
+                waiting = waiting.or(Some("blocked"));
+            } else if cost > space {
+                waiting = Some("space");
+            } else if slots <= 0 {
+                waiting = waiting.or(Some("workers"));
+                break;
+            } else if seats <= 0 || reserve > remaining {
+                waiting = waiting.or(Some("queue"));
+            } else {
+                remaining -= reserve;
+                seats -= 1;
+                let work: String = row.get(0)?;
+                runnable.execute(params![job, work])?;
+                space -= cost;
+                slots -= 1;
+            }
+        }
+    }
+    Ok((slots, space, waiting))
+}
+
+#[pyfunction]
+fn review_price(
+    py: Python<'_>,
+    store: &Store,
+    job: &str,
+    running: bool,
+    limits: Limits,
+    global: Limits,
+) -> PyResult<Pricing> {
+    py.detach(|| {
+        store.with_db(|db| {
+            if db.is_autocommit() || limits.0 <= 0 || limits.1 <= 0 {
+                return Err(PyValueError::new_err(
+                    "invalid review transaction or limits",
+                ));
+            }
+            price(db, job, running, limits, global).map_err(sqlite_error)
+        })
+    })
+}
+
+type QueuedItem = (i64, String, String, String);
+
+fn queued(row: &rusqlite::Row<'_>) -> Result<QueuedItem> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+}
+
+fn candidates(
+    db: &Connection,
+    job: &str,
+    (workers, budget): Limits,
+    size: i64,
+) -> Result<(i64, i64, Vec<QueuedItem>)> {
+    db.prepare_cached("UPDATE review_turn SET due=0 WHERE id=?")?
+        .execute([job])?;
+    let (busy, admitted, used): (i64,i64,i64) = db.prepare_cached(
+        "SELECT count(*) FILTER(WHERE w.state='leased' OR w.attempt=0),count(*),coalesce(sum(i.reserved),0)
+            FROM review_items i JOIN work_items w ON w.id=i.work
+            WHERE i.id=? AND i.state='sent' AND w.state!='parked'
+            AND (w.state='leased' OR i.reserved<=?)")?.query_row(params![job,budget], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    // A yielded cursor holds storage but no worker. At most one competing
+    // cursor per worker can be started beside an in-flight reservation.
+    let slots = (workers - busy).min(workers.saturating_mul(2) - admitted);
+    let space = budget - used;
+    if slots <= 0 || space <= 0 {
+        return Ok((slots, space, Vec::new()));
+    }
+    let start: i64 = db
+        .prepare_cached("SELECT rotate FROM review_scans WHERE id=?")?
+        .query_row([job], |r| r.get(0))?;
+    let mut queue = db.prepare_cached(
+        "SELECT number,source,entry,receipt FROM review_items
+                       WHERE id=? AND state='queued' AND number>? ORDER BY number LIMIT ?",
+    )?;
+    let mut items = queue
+        .query_map(params![job, start, size], queued)?
+        .collect::<Result<Vec<_>>>()?;
+    if items.is_empty() && start >= 0 {
+        items = queue
+            .query_map(params![job, -1, size], queued)?
+            .collect::<Result<Vec<_>>>()?;
+    }
+    let last = db
+        .prepare_cached("SELECT entry FROM review_turn WHERE id=?")?
+        .query_row([job], |r| r.get::<_, String>(0))
+        .optional()?;
+    if let Some(entry) = last.filter(|e| items.first().is_some_and(|item| item.2 == *e)) {
+        // A single verdict may have a full page of alternatives. Seek
+        // another entry by index without consuming that page's entire tail.
+        for direction in [">", "<"] {
+            let other = db
+                .prepare_cached(&format!(
+                    "SELECT number,source,entry,receipt FROM review_items
+                        WHERE id=? AND state='queued' AND entry{direction}?
+                        ORDER BY entry,number LIMIT 1"
+                ))?
+                .query_row(params![job, entry], queued)
+                .optional()?;
+            if let Some(item) = other {
+                items.retain(|old| old.0 != item.0);
+                items.insert(0, item);
+                items.truncate(size as usize);
+                break;
+            }
+        }
+    }
+    Ok((slots, space, items))
+}
+
+#[pyfunction]
+fn review_candidates(
+    py: Python<'_>,
+    store: &Store,
+    job: &str,
+    limits: Limits,
+    size: i64,
+) -> PyResult<(i64, i64, Vec<QueuedItem>)> {
+    py.detach(|| {
+        store.with_db(|db| {
+            if db.is_autocommit() || !(1..=64).contains(&size) || limits.0 <= 0 || limits.1 <= 0 {
+                return Err(PyValueError::new_err(
+                    "invalid review transaction or limits",
+                ));
+            }
+            candidates(db, job, limits, size).map_err(sqlite_error)
+        })
+    })
+}
+
+// Subscriber actions are applied to the frozen receipt, in the same
+// transaction as the ledger lease. Keep the worker's original job pointer
+// and source unchanged when transferring the work and its byte reservation.
+#[pyfunction]
+fn review_transfer(
+    py: Python<'_>,
+    store: &Store,
+    job: &str,
+    canceled: bool,
+    running: Vec<String>,
+) -> PyResult<Vec<(String, i64)>> {
+    let running =
+        serde_json::to_string(&running).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    py.detach(|| {
+        store.with_db(|db| {
+            if db.is_autocommit() {
+                return Err(PyValueError::new_err(
+                    "review cancellation requires a publication transaction",
+                ));
+            }
+            transfer(db, job, canceled, &running).map_err(sqlite_error)
+        })
+    })
+}
+
+fn transfer(
+    db: &Connection,
+    job: &str,
+    canceled: bool,
+    running: &str,
+) -> Result<Vec<(String, i64)>> {
+    let items = db
+        .prepare_cached(
+            "SELECT work,number,receipt,reserved FROM review_items
+            WHERE id=? AND state='sent' ORDER BY rowid",
+        )?
+        .query_map([job], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>>>()?;
+    let mut successor = db.prepare_cached("SELECT i.id,i.number FROM review_items i
+            JOIN review_jobs j ON j.id=i.id WHERE i.receipt=? AND i.state='queued'
+            AND j.state!='unavailable' AND i.id IN (SELECT value FROM json_each(?)) ORDER BY i.rowid LIMIT 1")?;
+    let mut abandoned = Vec::new();
+    for (work, number, receipt, cost) in items {
+        let owner = successor
+            .query_row(params![receipt, running], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .optional()?;
+        if let Some((other, index)) = owner {
+            let state = if canceled { "canceled" } else { "queued" };
+            db.execute(
+                "UPDATE review_items SET work=NULL,reserved=0,state=? WHERE id=? AND number=?",
+                params![state, job, number],
+            )?;
+            db.execute(
+                "UPDATE review_items SET work=?,reserved=?,state='sent' WHERE id=? AND number=?",
+                params![work, cost, other, index],
+            )?;
+        } else if canceled {
+            // Only WorkLedger can release ready work and its durable pins.
+            // A leased owner survives until its completion is invalidated.
+            abandoned.push((work, number));
+        }
+    }
+    if canceled {
+        db.execute(
+            "UPDATE review_items SET state='canceled' WHERE id=? AND state='queued'",
+            [job],
+        )?;
+    }
+    Ok(abandoned)
+}
+
+fn finish(
+    db: &Connection,
+    (job, number): (String, i64),
+    operation: &str,
+    status: &str,
+    evidence: Vec<u8>,
+    canceled: String,
+) -> Result<()> {
+    let (key, source, work): (String, String, Option<String>) = db
+        .prepare_cached("SELECT receipt,source,work FROM review_items WHERE id=? AND number=?")?
+        .query_row(params![job, number], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    if matches!(status, "done" | "stale") {
+        db.prepare_cached("INSERT OR IGNORE INTO review_history VALUES(?,?,?,?)")?
+            .execute(params![key, source, operation, evidence])?;
+        db.prepare_cached(
+            "UPDATE review_items SET state=CASE WHEN id IN
+              (SELECT value FROM json_each(?)) THEN 'canceled' ELSE ? END
+              WHERE receipt=? AND state='queued'",
+        )?
+        .execute(params![canceled, status, key])?;
+        if let Some(proposal) = source.strip_prefix("revoked/").filter(|_| status == "done") {
+            db.execute(
+                "UPDATE original_rechecks SET completed=1 WHERE proposal=?",
+                [proposal],
+            )?;
+        }
+    }
+    if matches!(status, "done" | "stale" | "queued") {
+        db.prepare_cached("DELETE FROM review_settled WHERE receipt=?")?
+            .execute([key])?;
+    }
+    db.prepare_cached("DELETE FROM review_runnable WHERE work=?")?
+        .execute([work])?;
+    db.prepare_cached(
+        "UPDATE review_items SET state=?,reserved=0,work=NULL WHERE id=? AND number=?",
+    )?
+    .execute(params![status, job, number])?;
+    Ok(())
+}
+
+#[pyfunction]
+fn review_finish(
+    py: Python<'_>,
+    store: &Store,
+    item: (String, i64),
+    operation: &str,
+    status: &str,
+    evidence: Vec<u8>,
+    canceled: Vec<String>,
+) -> PyResult<()> {
+    let canceled =
+        serde_json::to_string(&canceled).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    py.detach(|| {
+        store.with_db(|db| {
+            if db.is_autocommit()
+                || !matches!(
+                    status,
+                    "done" | "stale" | "queued" | "canceled" | "unavailable"
+                )
+            {
+                return Err(PyValueError::new_err(
+                    "invalid review completion transaction or status",
+                ));
+            }
+            finish(db, item, operation, status, evidence, canceled).map_err(sqlite_error)
+        })
+    })
+}
+
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(review_index, m)?)?;
+    m.add_function(wrap_pyfunction!(review_watermark, m)?)?;
+    m.add_function(wrap_pyfunction!(review_page, m)?)?;
+    m.add_function(wrap_pyfunction!(review_enroll, m)?)?;
+    m.add_function(wrap_pyfunction!(review_transfer, m)?)?;
+    m.add_function(wrap_pyfunction!(review_candidates, m)?)?;
+    m.add_function(wrap_pyfunction!(review_finish, m)?)?;
+    m.add_function(wrap_pyfunction!(review_price, m)?)
+}

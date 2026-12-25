@@ -163,11 +163,15 @@ def test_semantic_fallback_rebuilds_learner_and_search(catalog, tmp_path, fault)
         assert any(p.name.startswith("0000000000000002-") for p in restored.archive.points._records())
 
 
-def test_transient_allocation_failure_does_not_rewind_a_healthy_head(tmp_path, monkeypatch):
-    points = RecoveryPoints(tmp_path)
-    with closing(sqlite3.connect(":memory:")) as db:
+def test_transient_allocation_failure_does_not_rewind_a_healthy_head(catalog, tmp_path, monkeypatch):
+    from oeis_learn.evaluation import CurrentArchive
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    path = tmp_path / "state"
+    with CurrentArchive(root, path) as session:
         for version in (1, 2):
-            points.save(db, dict(configuration={}, roots={}), dict(version=version))
+            session.publish(dict(version=version), {}, lambda: 0)
+    points = RecoveryPoints(path)
     load = torch.load
 
     def fail_once(*args, **kwargs):

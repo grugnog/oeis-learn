@@ -1,5 +1,4 @@
 import json
-import sqlite3
 from contextlib import closing
 import pytest
 
@@ -41,7 +40,7 @@ def test_current_bindings_have_one_target_and_deterministic_fallback(catalog, tm
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
     first, better = [publication.prepare(*evaluate(i, assignment=["80", str(i)])) for i in (2, 1)]
-    with closing(sqlite3.connect(tmp_path / "current.sqlite")) as db:
+    with closing(_native.Store(tmp_path / "current.sqlite")) as db:
         publisher = publication.Publisher(db, snapshot)
         original = publisher.publish(first)
         replacement = publisher.publish(better)
@@ -64,7 +63,7 @@ def test_current_bindings_have_one_target_and_deterministic_fallback(catalog, tm
         assert publisher.publish(first) == original
         assert publisher.training().entry_ids == [LONG]
         seals = publisher.verify()
-    with closing(sqlite3.connect(tmp_path / "current.sqlite")) as db:
+    with closing(_native.Store(tmp_path / "current.sqlite")) as db:
         restored = publication.Publisher(db, snapshot)
         assert restored.verify() == seals
         assert restored.training().entry_ids == [LONG]
@@ -83,7 +82,7 @@ def test_incremental_training_view_tracks_only_changed_entries(catalog, tmp_path
     from oeis_learn import publication
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         current = publisher.training()
         group, checks = evaluate()
@@ -131,3 +130,153 @@ def test_capped_and_authenticated_ends_need_distinct_reassessment(catalog):
         else:
             assert q["stop_reason"] == "cap" and assessment["status"] == "pending"
             assert assessment["check"] is None
+
+
+def test_native_training_keeps_one_eligible_representative_and_tracks_surviving_origin(catalog, tmp_path):
+    from random import Random
+
+    from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
+    from oeis_learn import publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(str(tmp_path / "live"))) as db:
+        db.execute("CREATE TABLE revoked_proposals(proposal TEXT PRIMARY KEY, witness TEXT)")
+        publisher = publication.Publisher(db, snapshot)
+        first = publication.prepare(*evaluate())
+        ids = publisher.publish(first)
+        assert publisher.publish(first) == ids
+        second = publication.prepare(*evaluate(2, origin=SHORT))
+        assert publisher.publish(second) == ids
+        view = publisher.training()
+        # A limited file, a missing file and a late mismatch are never donors.
+        assert view.entry_ids == [SHORT, LONG]
+        assert [view.examples[e][IDENTITY][-1] for e in view.entry_ids] == [10 / 90, 20 / 100]
+        assert db.execute("SELECT offered FROM learning_state").fetchone() == (2,)
+        before = publisher.generation
+        original, replacement = (b["proposals"][0]["id"] for b in (first, second))
+        assert view.origins[SHORT, IDENTITY] == original
+        sampled, _ = view.sample_batch(Random(11), (2,), 0)
+        db.execute("INSERT INTO revoked_proposals VALUES(?,'witness')", (original,))
+        assert publisher.generation == before
+        assert not view.apply(sampled, 0, lambda: pytest.fail("revoked origin"))
+        assert publisher.refresh_training(view) is view
+        assert view.origins[SHORT, IDENTITY] == replacement
+        assert view.support[SHORT, IDENTITY] == ids[SHORT]
+        assert db.execute("SELECT offered,sampled,used FROM learning_state").fetchone() == (2, 2, 0)
+        publisher.publish(withdraw=[ids[SHORT]])
+        assert publisher.refresh_training(view).entry_ids == [LONG]
+        publisher.publish(publication.prepare(*evaluate(3, assignment=["80", "0"])))
+        assert publisher.refresh_training(view).entry_ids == [SHORT, LONG]
+        assert "restoration" in {event["kind"] for event in publisher.events()}
+        assert db.execute("SELECT offered FROM learning_state").fetchone() == (4,)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("coverage.verified_end", False), ("matched", 19), ("held_out", 0), ("weight", .7),
+])
+def test_native_training_rejects_incomplete_or_inconsistent_support(catalog, tmp_path, field, value):
+    from fixtures.publication import SHORT, evaluated
+    from oeis_learn import publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(str(tmp_path / "live"))) as db:
+        publisher = publication.Publisher(db, snapshot)
+        publisher.publish(publication.prepare(*evaluate()))
+        db.execute("UPDATE recipient_verdicts SET result=json_set(result,?,json(?)) WHERE entry=?",
+                   ("$." + field, json.dumps(value), SHORT))
+        with pytest.raises(ValueError, match="support"):
+            publisher.training()
+
+
+def test_native_delivery_acks_only_the_consumed_prefix(tmp_path):
+    with closing(_native.Store(str(tmp_path / "store"))) as db:
+        db.executescript("""
+          CREATE TABLE visible_delivery(seq INTEGER PRIMARY KEY,request BLOB,delta BLOB);
+          CREATE TABLE visible_order(seq INTEGER PRIMARY KEY,slot INTEGER,request BLOB,delta BLOB);
+          INSERT INTO visible_delivery VALUES(42,x'ff',x'00');
+          INSERT INTO visible_order VALUES(2,1,x'01',NULL),(1,2,x'02',x'04');
+        """)
+        pending = _native.delivery_page(db, 64)
+        assert pending.next(db) == (b"\xff", b"\0")
+        assert _native.feedback_ready(db)
+        replay = _native.delivery_page(db, 64)
+        assert replay.next(db) == (b"\xff", b"\0")
+        assert replay.next(db) is None
+        with pytest.raises(ValueError, match="delivery"):
+            pending.next(db)
+        assert not _native.feedback_ready(db)
+        db.execute("UPDATE visible_order SET delta=x'03' WHERE slot=1")
+        page = _native.delivery_page(db, 1)
+        assert page.next(db) == (b"\x01", b"\x03") and page.next(db) is None
+        assert _native.feedback_ready(db)
+        page = _native.delivery_page(db, 64)
+        assert page.next(db) == (b"\x02", b"\x04") and page.next(db) is None
+        assert not _native.feedback_ready(db)
+
+
+def test_native_donor_delta_matches_sorted_rebuild_after_withdrawal(catalog, tmp_path):
+    from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
+    from oeis_learn import publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(tmp_path / "live")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        ids = publisher.publish(publication.prepare(*evaluate()))
+        view = publisher.training()
+        donors = _native.DonorIndex()
+        view.refresh_donors(donors)
+        terms = view.examples[SHORT][IDENTITY][0]
+        assert donors.choose(SHORT, terms, 17) == LONG
+        publisher.publish(withdraw=[ids[LONG]])
+        publisher.refresh_training(view).refresh_donors(donors, [LONG])
+        assert donors.choose(SHORT, terms, 17) is None
+        publisher.publish(publication.prepare(*evaluate(2, assignment=["80", "0"])))
+        publisher.refresh_training(view).refresh_donors(donors, [SHORT, LONG])
+        rebuilt = _native.DonorIndex()
+        publisher.training().refresh_donors(rebuilt)
+        for seed in range(12):
+            assert donors.choose("A000007", terms, seed) == rebuilt.choose("A000007", terms, seed)
+
+
+def test_sampling_and_history_preserve_exact_weight_bits_on_decimal_roundtrip(catalog, tmp_path):
+    from random import Random
+
+    from fixtures.admission import proposal
+    from oeis_learn.evaluation import FittedReplay
+    from oeis_learn.training_snapshot import learning_step
+
+    # These two lengths have different visible splits but the same 15
+    # held-out pairs. Decoding the serialized decimal must recover the exact
+    # binary64 value used by the Python qualification policy.
+    root = catalog({"A000001": [(n, n) for n in range(29)],
+                    "A000002": [(n, n) for n in range(30)]})
+    with FittedReplay(root, tmp_path / "live") as run:
+        run.enqueue([proposal()])
+        run.drain()
+        view = run.publisher.training()
+        ticket, draws = view.sample_batch(Random(1), (2,), 0)
+        assert [row[-1].hex() for _, row in draws] == [(15 / 95).hex()] * 2
+        assert view.apply(ticket, 0, lambda: None)
+        step = learning_step(run.db, 1)
+        assert [s["weight"].hex() for s in step["supports"]] == [(15 / 95).hex()] * 2
+
+
+def test_archive_refresh_queries_changed_entries_once(catalog, tmp_path, monkeypatch):
+    from fixtures.admission import proposal
+    from oeis_learn.evaluation import CurrentArchive
+
+    root = catalog({"A000001": [(n, n) for n in range(30)]})
+    with CurrentArchive(root, tmp_path / "live") as archive:
+        archive.enqueue([proposal()])
+        archive.drain()
+        seen = []
+        changes = archive.publisher.changed_entries
+
+        def observed(generation):
+            seen.append(generation)
+            return changes(generation)
+
+        monkeypatch.setattr(archive.publisher, "changed_entries", observed)
+        assert archive.refresh() == (["A000001"], set())
+        assert archive.refresh() == ((), ())
+        assert seen == [0]

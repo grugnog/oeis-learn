@@ -6,12 +6,14 @@ from dataclasses import replace
 
 import pytest
 
+from oeis_learn import _native
+from oeis_learn.compact import publication_transaction
 from oeis_learn.obligations import StaleLease, WorkLedger, WorkPressure
 
 
 @pytest.fixture
 def db():
-    with closing(sqlite3.connect(":memory:")) as connection:
+    with closing(_native.Store(":memory:")) as connection:
         yield connection
 
 
@@ -80,14 +82,14 @@ def test_mismatched_merge_preserves_both_cursors_and_all_references(db):
 
 def test_thousand_recipients_only_uncommitted_slices_replay(tmp_path):
     path = tmp_path / "ledger.sqlite"
-    with closing(sqlite3.connect(path)) as db:
+    with closing(_native.Store(path)) as db:
         db.execute("CREATE TABLE evidence(recipient INTEGER PRIMARY KEY)")
         ledger = WorkLedger(db, slice_limit=113)
         ledger.submit("binding", VERSIONS, [(i, i + 1) for i in reversed(range(1000))])
         assert ledger.stats()["bytes"] < 1024  # no expanded recipient vector
         first = ledger.claim("worker")
         assert first.spans == ((0, 1000),) and first.cursor == 0
-        with db:
+        with publication_transaction(db):
             db.executemany("INSERT INTO evidence VALUES(?)", [(i,) for i in range(first.limit)])
             ledger.yield_work(first, cursor=113, spans=[(113, 1000)], results=(RESULT,), queue="check")
         lost = ledger.claim("worker")
@@ -96,7 +98,7 @@ def test_thousand_recipients_only_uncommitted_slices_replay(tmp_path):
         ledger.yield_work(lost, cursor=114, spans=[(114, 1000)], results=(b"uncommitted",))
         # Simulate a crash before acknowledgment. Closing rolls back the whole delta.
 
-    with closing(sqlite3.connect(path)) as db:
+    with closing(_native.Store(path)) as db:
         ledger = WorkLedger(db, slice_limit=83)
         assert ledger.get("binding").state == "leased"
         assert ledger.recover() == 1
@@ -111,13 +113,13 @@ def test_thousand_recipients_only_uncommitted_slices_replay(tmp_path):
             assert lease.results == (RESULT,) and lease.versions == VERSIONS
             assert lease.spans == ((lease.cursor, 1000),)
             stop = min(1000, lease.cursor + lease.limit)
-            with db:
+            with publication_transaction(db):
                 db.executemany("INSERT INTO evidence VALUES(?)", [(i,) for i in range(lease.cursor, stop)])
                 if stop < 1000:
                     ledger.yield_work(lease, cursor=stop, spans=[(stop, 1000)])
                 else:
                     ledger.finish(lease)
-    with closing(sqlite3.connect(path)) as db:
+    with closing(_native.Store(path)) as db:
         ledger = WorkLedger(db)
         assert ledger.recover() == 0 and ledger.pending() == 0 and ledger.get("binding") is None
         assert list(db.execute("SELECT recipient FROM evidence ORDER BY recipient")) == [(i,) for i in range(1000)]
@@ -272,7 +274,7 @@ def test_different_origins_share_one_owner_for_exact_execution(db):
 def test_damaged_continuation_cannot_issue_a_lease(db, damage):
     ledger = WorkLedger(db)
     ledger.submit("one", VERSIONS, [(0, 1)], results=(b"data",))
-    with db:
+    with publication_transaction(db):
         if damage == "manifest":
             db.execute("UPDATE work_items SET manifest=zeroblob(length(manifest))")
         elif damage == "payload":
@@ -284,18 +286,18 @@ def test_damaged_continuation_cannot_issue_a_lease(db, damage):
     assert ledger.stats()["ready"] == 1
 
 
-def test_digest_collision_is_not_an_equal_request(db, monkeypatch):
-    from oeis_learn import obligations
-
-    address = obligations._address
-    monkeypatch.setattr(obligations, "_address",
-                        lambda arg: bytes(32) if arg in {b"left", b"right"} else address(arg))
+def test_conflicting_bytes_at_the_same_address_cannot_coalesce_or_add_a_pin(db):
     ledger = WorkLedger(db)
     ledger.submit("one", VERSIONS, [(0, 1)], results=(b"left",))
+    db.execute("BEGIN")
+    db.execute("UPDATE work_objects SET payload=? WHERE payload=?", (b"right", b"left"))
     for work_id in ("one", "two"):
-        with pytest.raises(ValueError, match="conflict"):
-            ledger.submit(work_id, VERSIONS, [(0, 1)], results=(b"right",))
-    assert ledger.pending() == 1 and ledger.claim("worker").results == (b"left",)
+        with pytest.raises(ValueError, match="obligation result"):
+            ledger.submit(work_id, VERSIONS, [(0, 1)], results=(b"left",))
+        assert ledger.pending() == 1
+        assert db.execute("SELECT pins FROM work_objects WHERE payload=?", (b"right",)).fetchone() == (1,)
+    db.rollback()
+    assert ledger.claim("worker").results == (b"left",)
 
 
 def test_real_sqlite_full_preserves_lease_and_rollback(db):
@@ -306,13 +308,13 @@ def test_real_sqlite_full_preserves_lease_and_rollback(db):
     first = ledger.claim("worker")
     before = ledger.stats()
     db.execute("PRAGMA max_page_count=1")
-    with pytest.raises(sqlite3.OperationalError, match="full"), db:
+    with pytest.raises(sqlite3.OperationalError, match="full"), publication_transaction(db):
         db.execute("INSERT INTO evidence VALUES(1)")
         ledger.yield_work(first, cursor=1, results=(RESULT,))
     assert not list(db.execute("SELECT * FROM evidence"))
     assert before == ledger.stats() and ledger.get("one") == first
     db.execute("PRAGMA max_page_count=1024")
-    with db:
+    with publication_transaction(db):
         db.execute("INSERT INTO evidence VALUES(1)")
         ledger.yield_work(first, cursor=1, results=(RESULT,))
     replacement = ledger.claim("worker")
@@ -364,3 +366,184 @@ def test_parked_work_survives_the_old_production_ceiling(db):
     assert restored.submit("new", VERSIONS, [(0, 1)])
     restored.finish(restored.claim("worker"))
     assert restored.pending() == size and not restored.ready_training()
+
+
+def test_native_ledger_pressure_repair_and_recovery(tmp_path):
+    path = str(tmp_path / "work.sqlite")
+    with closing(_native.Store(path)) as connection:
+        ledger = WorkLedger(connection, max_pending=1, slice_limit=2)
+        for name in ("one", "two"):
+            ledger.submit(name, VERSIONS, [(0, 3)], results=(RESULT, RESULT))
+            ledger.yield_work(ledger.claim("check"), cursor=1, reason="missing_source")
+        assert connection.execute("SELECT pins FROM work_objects WHERE payload=?", (RESULT,)).fetchone() == (2,)
+        before = ledger.stats()
+        assert before["parked"] == 2 and before["active_bytes"] == 0
+        ledger.submit("short", VERSIONS, [(0, 1)], results=(RESULT,))
+        short = ledger.claim("lost")
+        assert ledger.request_repair(2) == 2 and ledger.stats()["pending_repairs"] == 2
+    with closing(_native.Store(path)) as connection:
+        ledger = WorkLedger(connection, max_pending=1, slice_limit=2)
+        assert ledger.recover() == 1
+        with pytest.raises(StaleLease):
+            ledger.finish(short)
+        ledger.finish(ledger.claim("replacement"))
+        ledger.refill_repair()
+        lease = ledger.claim("replacement")
+        assert (lease.work_id, lease.allowance, lease.cursor) == ("one", 4, 1)
+        ledger.failed(lease, "interrupted")
+        again = ledger.claim("replacement")
+        assert again.limit == 1 and again.results == (RESULT, RESULT)
+        ledger.failed(again, "interrupted")
+        assert ledger.get("one").state == "parked"
+        ledger.refill_repair()
+        second = ledger.claim("replacement")
+        assert (second.work_id, second.allowance) == ("two", 4)
+        ledger.finish(second)
+        ledger.refill_repair()
+        assert ledger.claim("replacement") is None
+        assert ledger.stats()["pending_repairs"] == 0 and ledger.stats()["parked"] == 1
+        assert ledger.request_repair(0) == 1
+        ledger.finish(ledger.claim("last"))
+        stats = ledger.stats()
+        assert stats["work_added"] == stats["work_removed"] == 3
+        assert stats["work_parked"] == stats["work_reactivated"] == 3
+        assert stats["bytes"] == stats["active_bytes"] == stats["pending"] == 0
+
+
+def test_native_pages_gaps_and_reservations_rollback_at_exact_limit(tmp_path):
+    with closing(_native.Store(str(tmp_path / "work.sqlite"))) as connection:
+        ledger = WorkLedger(connection)
+        ledger.submit("a", VERSIONS, [(0, 5)], results=(RESULT,))
+        lease = ledger.claim("worker")
+        ledger.max_bytes = ledger.stats()["active_bytes"] + 5
+        before = ledger.stats()
+        with pytest.raises(WorkPressure):
+            ledger.update_load("a", [(0, b"page")], [], [("e", 0, "gap", b"xx")], 4, 1, "{}")
+        assert ledger.stats() == before and ledger.get("a") == lease
+        ledger.update_load("a", [(0, b"page")], [], [("e", 0, "gap", b"x")], 4, 1, "{}")
+        assert ledger.stats()["active_bytes"] == ledger.max_bytes
+        ledger.update_load("a", [], [], [("e", 0, "gap", None)], 4, 1, "{}")
+        assert ledger.stats()["bytes"] == before["bytes"] + 4
+        ledger.finish(lease)
+        assert ledger.stats()["bytes"] == 0
+
+
+def expected_claim(db, *, review=False, only=None):
+    """Independent order from committed rows, without native scheduling helpers."""
+    turn, = db.execute("SELECT turn FROM work_clock").fetchone()
+    reserved = ("fresh", "group", "check", "rare", "maintenance", None)[turn % 6]
+    held = {key for key, in db.execute("SELECT execution FROM work_items WHERE state='leased'")}
+    rows = list(db.execute("SELECT id,queue,execution,born,waiting FROM work_items WHERE state='ready'"))
+    active = dict(db.execute("SELECT work,id FROM review_runnable")) if review else {}
+    candidates = []
+    for key, queue, execution, born, waiting in rows:
+        if execution in held:
+            continue
+        if queue == "check" and any(q == "check" and x == execution and b < born for _, q, x, b, _ in rows):
+            continue
+        if only and active.get(key) != only or review and queue == "maintenance" and key not in active:
+            continue
+        candidates.append((queue != reserved, waiting, key))
+    return min(candidates)[2] if candidates else None
+
+
+def test_claims_follow_committed_rotation_and_sibling_exclusion(db):
+    ledger = WorkLedger(db)
+    for index, queue in enumerate(("rare", "group", "check", "fresh", "maintenance", "check", "fresh")):
+        ledger.submit(str(index), VERSIONS, [(0, 10)], queue=queue, results=(RESULT, RESULT),
+                      execution_key=b"same" if index in (0, 2, 5) else bytes([index]))
+    ledger.split("1", "split", 5)
+    ledger.record_intake(3)
+    assert ledger.awaiting_service() and ledger.fresh_pending() and ledger.ready_training() == 4
+    while ledger.pending():
+        expected = expected_claim(db)
+        db.execute("BEGIN")
+        first = ledger.claim("held")
+        db.rollback()
+        held = ledger.claim("held")
+        assert first == held and held.work_id == expected
+        expected = expected_claim(db)
+        second = ledger.claim("other")
+        assert (second.work_id if second else None) == expected
+        if second:
+            ledger.finish(second)
+        if held.attempt == 1:
+            ledger.yield_work(held, cursor=held.cursor + 1, results=(RESULT,))
+        else:
+            ledger.finish(held)
+    assert not list(db.execute("SELECT * FROM work_objects"))
+    assert not ledger.awaiting_service() and not ledger.fresh_pending() and not ledger.ready_training()
+
+
+def test_review_selection_respects_pauses_and_check_birth_after_yield(db):
+    ledger = WorkLedger(db)
+    db.execute("CREATE TABLE review_runnable(id TEXT,work TEXT PRIMARY KEY)")
+    for name, queue in (("older", "check"), ("short", "fresh"), ("younger", "check"),
+                        ("review", "maintenance")):
+        ledger.submit(name, VERSIONS, [(0, 2)], queue=queue, execution_key=b"same" if queue == "check" else None)
+
+    def compare():
+        for turn in range(6):
+            for only in (None, "active", "paused"):
+                db.execute("BEGIN")
+                db.execute("UPDATE work_clock SET turn=?", (turn,))
+                expected = expected_claim(db, review=True, only=only)
+                selected = ledger.claim("owner", review=True, only_review=only)
+                assert (selected.work_id if selected else None) == expected
+                db.rollback()
+
+    compare()
+    db.execute("INSERT INTO review_runnable VALUES('active','review')")
+    compare()
+    first = ledger.claim("one", review=True)
+    assert first.work_id == "short"
+    older = ledger.claim("two", review=True)
+    assert older.work_id == "older"
+    compare()
+    ledger.yield_work(older, cursor=1)
+    compare()
+    assert ledger.claim("three", review=True).work_id == "older"
+
+
+@pytest.mark.parametrize("size", [64, 256, 512])
+def test_fixed_slice_preserves_coverage_and_fuel_across_rollback_and_retry(db, size):
+    ledger = WorkLedger(db, slice_limit=size)
+    ledger.submit("long", VERSIONS, [(0, 1025)], queue="check")
+    lease = ledger.claim("owner")
+    assert lease.limit == size
+    db.execute("BEGIN")
+    ledger.yield_work(lease, cursor=size, spans=[(size, 1025)])
+    db.rollback()
+    assert ledger.get("long") == lease
+    ledger.failed(lease, "interrupted")
+    covered = []
+    while held := ledger.claim("replacement"):
+        assert held.allowance == 1 and held.limit == (size if covered else size // 2)
+        assert held.spans == ((held.cursor, 1025),)
+        end = min(1025, held.cursor + held.limit)
+        covered.extend(range(held.cursor, end))
+        if end == 1025:
+            ledger.finish(held)
+        else:
+            ledger.yield_work(held, cursor=end, spans=[(end, 1025)])
+    assert covered == list(range(1025)) and not ledger.pending()
+
+
+@pytest.mark.parametrize("legacy", ["no_load", "no_extra"])
+def test_backfill_legacy_reservations_counts_each_distinct_object_once(db, legacy):
+    ledger = WorkLedger(db)
+    ledger.submit("work", VERSIONS, [(0, 1)], results=(RESULT, RESULT))
+    expected = ledger.stats()["active_bytes"]
+    for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='trigger'").fetchall():
+        db.execute(f'DROP TRIGGER "{name}"')
+    db.execute("DROP TABLE work_flow")
+    if legacy == "no_load":
+        db.execute("DROP TABLE work_load")
+    else:
+        db.execute("ALTER TABLE work_load DROP COLUMN extra")
+    restored = WorkLedger(db)
+    assert restored.stats()["active_bytes"] == expected
+    lease = restored.claim("worker")
+    assert lease.results == (RESULT, RESULT)
+    restored.finish(lease)
+    assert restored.stats()["bytes"] == 0

@@ -77,16 +77,9 @@ class Novelty:
                 self.saved_membership, archive.db, archive.generation)
 
     def record_template(self, digest):
-        key = self.period, digest
-        if self.archive.db.execute(
-            "SELECT 1 FROM proposal_templates WHERE period=? AND digest=? AND generation<=?",
-            (*key, self.archive.generation)
-        ).fetchone() is None:
-            inserted = self.archive.db.execute(
-                "INSERT OR IGNORE INTO templates VALUES(?,?)", key)
-            self.template_count += inserted.rowcount
-            if inserted.rowcount:
-                self.template_sum += template_term(*key)
+        if _native.record_template(self.archive.db, self.period, digest, self.archive.generation):
+            self.template_count += 1
+            self.template_sum += template_term(self.period, digest)
 
     def remember(self, key, fingerprint):
         if len(key) > MAX_BYTES:

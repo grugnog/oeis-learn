@@ -308,3 +308,42 @@ def test_two_settled_origins_keep_both_mutations_and_revoked_edits_reopen_origin
             monkeypatch.setattr(run.allocation, "stateful", lambda: stateful)
             run.edit_proposals([prompt], [0])
         assert starts == [CAST, CAST]
+
+
+def test_hidden_failures_and_check_order_leave_visible_edits_and_donors_unchanged(catalog, tmp_path):
+    from oeis_learn.evaluation import CurrentArchive
+    from oeis_learn import retained
+
+    observed = []
+    for arm, failure in enumerate((21, 37)):
+        root = catalog({
+            "A000001": [(n, n + (n == 2) + (n == failure)) for n in range(40)],
+            "A000002": [(n, n) for n in range(40)],
+            "A000003": [(n, n + (n == failure)) for n in range(40)],
+        }, name=f"c{arm}")
+        with CurrentArchive(root, tmp_path / f"o{arm}") as arc:
+            args = dict(run="visible", entry="A000001", solver="fast", model_version=0,
+                        policy="fixed", origin=attribution.origin("model"), structure=IDENTITY,
+                        assignment=[], rng_ref="fixture")
+            for cursor in (1, 2):
+                arc.enqueue([dict(args, cursor=cursor)])
+                # Warm the repeat only in one arm. The same admissions yield
+                # the same visible delivery order despite different checks.
+                if not arm:
+                    arc.drain()
+            arc.drain()
+            arc.refresh()
+            assert arc.entry_ids == ["A000002"]
+            donor = arc.donor_parent("A000002", IDENTITY)
+            outputs, parents, rng = [], {}, random.Random(22)
+            for proposals, delta in arc.deliveries():
+                for entry, fit, score, tags, proposal, encode in matching.visible_parents(
+                        arc.index, proposals, delta):
+                    outputs.append((entry, score, proposal["cursor"]))
+                    retained.remember(parents, entry, fit, score, tags, encoder=encode)
+            parent = parents["A000001"].choose(rng)
+            assert parent["score"]["match_mask"] == [True, True, False] + [True] * 17
+            edit = _native.edits([(parent["structure"], 20, rng.getrandbits(64), False)])
+            subset = sorted(rng.sample(range(20), rng.randrange(1, 20)))
+            observed.append((outputs, donor, parent, edit, subset, rng.getstate()))
+    assert observed[0] == observed[1]

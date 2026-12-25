@@ -648,16 +648,9 @@ def committed_files(state, *, warnings=None):
             pins.discard(generation)
         if not pins:
             break
-        parent, expected = row["parent"]
-        if type(parent) is not int or not 0 < parent < generation:
-            raise ValueError("Invalid review ancestor")
-        previous, = markers.get(parent, ())
-        if previous.is_symlink():
-            raise ValueError("Indirect review ancestor")
-        raw = previous.read_bytes()
-        row = json.loads(raw)
-        if (hashlib.sha256(raw).hexdigest() != previous.stem[17:]
-                or row["generation"] != parent or row["work"] != expected):
+        parent = row.get("parent")
+        row = points._parent(row, markers.get(parent[0], ())) if parent else None
+        if row is None:
             raise ValueError("Changed review ancestry")
     configuration = record["inputs"]["configuration"]
     for folder, key in ((prompts, configuration["visible"]["projection"]),

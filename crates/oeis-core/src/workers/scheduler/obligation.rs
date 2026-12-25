@@ -66,7 +66,6 @@ fn number(bytes: &[u8]) -> Result<u64, String> {
 }
 
 #[derive(Clone)]
-#[cfg_attr(feature = "pyo3", pyo3::pyclass(frozen))]
 pub struct Obligation {
     pub id: String,
     pub demand: String,
@@ -210,6 +209,10 @@ impl Obligation {
                 ..self.clone()
             },
         ))
+    }
+
+    pub fn has_full_scope(&self) -> bool {
+        self.scope == self.spans
     }
 
     /// Compatible repeat submissions may add consumers before dispatch.

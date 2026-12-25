@@ -305,7 +305,7 @@ def test_inconsistent_receipt_cannot_be_published(catalog, tmp_path, damage):
         record["extension_observation"]["prediction"]["value"] = "1.5"
     else:
         record.update(stop_reason="unknown", source_end=False, eligible=False)
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, group.snapshot)
         with pytest.raises(ValueError):
             publisher.publish(publication.prepare(group, result))

@@ -3,7 +3,9 @@
 import base64
 import json
 import zlib
-from collections import Counter
+from random import Random
+
+from . import _native
 
 PARENT_FORMAT = "visible-parents/v1"
 BLOCK_SIZE = 512
@@ -24,19 +26,15 @@ def unpack(blocks):
 class CurrentTraining:
     """Stable entry and structure order for a current membership generation."""
 
-    def __init__(self, db, snapshot, epoch, generation, entries=None):
+    def __init__(self, db, snapshot, epoch, generation, entries=None, *, index=None):
         self._db, self._snapshot, self._epoch = db, snapshot, epoch
         self.generation = generation
         self.revision = None
         self.examples, self.training_rows = {}, {}
-        self.support, self._receipts = {}, {}
-        where, args = ("", ()) if entries is None else (
-            " WHERE a.entry IN (SELECT value FROM json_each(?))", (json.dumps(entries),))
-        for entry, structure, verdict, revision, prompt, target, weight in db.execute("""
-                SELECT a.entry,a.structure,a.verdict,e.revision,s.prompt,e.target,json_extract(v.result,'$.weight')
-                FROM current_examples a JOIN recipient_verdicts v ON v.id=a.verdict AND v.entry=a.entry
-                JOIN fitted_evaluations e ON e.id=v.evaluation AND e.structure=a.structure
-                JOIN recipient_sources s ON s.entry=a.entry""" + where + " ORDER BY a.entry,a.structure", args):
+        self.support, self.origins, self._receipts = {}, {}, {}
+        self._index = _native.TrainingIndex(db, snapshot, epoch, generation) if index is None else index
+        rows = self._index.refresh(db, generation, entries)
+        for entry, structure, verdict, origin, revision, prompt, target, weight in rows:
             if self.revision is not None and self.revision != revision:
                 raise ValueError("mixed revisions in current training generation")
             self.revision = revision
@@ -44,23 +42,35 @@ class CurrentTraining:
             self.examples.setdefault(entry, {})[structure] = row
             self.training_rows.setdefault(entry, []).append(row)
             self.support[entry, structure] = verdict
+            self.origins[entry, structure] = origin
             self._receipts[entry, id(row)] = verdict
         self.entry_ids = list(self.examples)
+
+    def refresh_donors(self, donors, entries=None):
+        self._index.refresh_donors(donors, entries)
+
+    def donor(self, entry, structure):
+        binding, proposal = self._index.donor(self._db, entry, structure)
+        return json.loads(binding), json.loads(proposal)
+
+    def lineage_changes(self):
+        return self._index.lineage_changes(self._db)
 
     def refresh(self, entries, generation):
         # Read a complete delta before changing references held by the learner.
         from bisect import bisect_left, insort
 
-        changed = CurrentTraining(self._db, self._snapshot, self._epoch, generation, entries)
+        changed = CurrentTraining(self._db, self._snapshot, self._epoch, generation, entries, index=self._index)
         removed = {entry for entry in entries if entry in self.examples and entry not in changed.examples}
         added = [entry for entry in changed.entry_ids if entry not in self.examples]
         for entry in entries:
             for structure, row in self.examples.pop(entry, {}).items():
-                del self.support[entry, structure], self._receipts[entry, id(row)]
+                del self.support[entry, structure], self.origins[entry, structure], self._receipts[entry, id(row)]
             self.training_rows.pop(entry, None)
         self.examples.update(changed.examples)
         self.training_rows.update(changed.training_rows)
         self.support.update(changed.support)
+        self.origins.update(changed.origins)
         self._receipts.update(changed._receipts)
         # Most updates only change the supported binding for a known entry.
         # Preserve the sampler's list reference and avoid sorting every entry.
@@ -77,58 +87,90 @@ class CurrentTraining:
     def receipt(self, entry, row):
         return self._receipts[entry, id(row)]
 
+    def sample_batch(self, rng, sizes, version):
+        """Publish RNG state only after the entire ordered sample commits."""
+        speculative = Random(0)
+        speculative.setstate(rng.getstate())
+        try:
+            ticket, selected = self._index.sample(self._db, speculative, sizes, version)
+        except ValueError:
+            # The owner rejected the request before committing the sample.
+            raise
+        except BaseException:
+            _native.uncertain_update(self._db)
+            raise
+        try:
+            rng.setstate(speculative.getstate())
+            rows = []
+            # Prompt and target are immutable tuples from the verified projection.
+            # Reuse those objects after the owner rechecks the complete support.
+            for entry, structure, verdict, origin, revision, weight in selected:
+                row = self.examples[entry][structure]
+                if (revision != self.revision or self.receipt(entry, row) != verdict
+                        or self.origins[entry, structure] != origin or row[2] != weight):
+                    raise ValueError("changed training projection")
+                rows.append((entry, row))
+            return ticket, rows
+        except BaseException:
+            _native.uncertain_update(self._db)
+            raise
+
     def sample_examples(self, rng, limit):
-        from .compact import publication_transaction
-
-        entries = rng.sample(self.entry_ids, min(limit, len(self.entry_ids)))
-        draws = [(entry, rng.choice(self.training_rows[entry])) for entry in entries]
-        with publication_transaction(self._db):
-            self._db.executemany("""UPDATE learning_use SET sampled=sampled+1,sampled_generation=?
-                                    WHERE verdict=?""",
-                                 ((self.generation, self.receipt(*draw)) for draw in draws))
-            self._db.execute("UPDATE learning_state SET sampled=sampled+?", (len(draws),))
-            self._record_entries((self.receipt(*draw) for draw in draws), "sampled", "samples")
-        return iter(draws)
-
-    def _record_entries(self, proofs, flag, counter):
-        added = self._db.execute(f"""UPDATE learning_entries SET {flag}=1 WHERE {flag}=0 AND entry IN
-            (SELECT entry FROM recipient_verdicts WHERE id IN (SELECT value FROM json_each(?)))""",
-            (json.dumps(list(proofs)),)).rowcount
-        if added:
-            self._db.execute(f"UPDATE discovery_totals SET {counter}={counter}+?", (added,))
+        if not self.entry_ids or not limit:
+            return iter(())
+        return iter(self.sample_batch(rng, (limit,), None)[1])
 
     def apply(self, sampled, version, optimizer_step):
-        """Serialize the final membership check, optimizer and usage receipt.
-
-        Draws are already counted. A withdrawn batch cannot update weights,
-        and a failed optimizer cannot advance the applied-step counters.
-        """
-        from .compact import publication_transaction
-
-        db = self._db
-        with publication_transaction(db):
-            # Take the write lock before checking epoch or active support.
-            step, previous = db.execute(
-                "UPDATE learning_state SET step=step RETURNING step,version").fetchone()
-            if previous is not None and previous != version:
-                raise ValueError("stale optimizer model version")
-            current = db.execute("SELECT snapshot,epoch,generation FROM discovery_epoch").fetchone()
-            counts = Counter(sampled)
-            if (current != (self._snapshot, self._epoch, self.generation)
-                    or any(not db.execute("""SELECT 1 FROM current_examples
-                        JOIN current_support USING(entry,structure,verdict)
-                        JOIN learning_use USING(verdict) WHERE verdict=?""", (v,)).fetchone()
-                           for v in counts)):
-                return False
+        """The native permit excludes writes and saves until completion."""
+        if not _native.authorize_update(self._db, sampled, version):
+            return False
+        try:
             optimizer_step()
-            self._record_entries(counts, "used", "uses")
-            db.execute("UPDATE learning_state SET step=?,version=?,used=used+?",
-                       (step + 1, version + 1, sum(counts.values())))
-            db.executemany("""UPDATE learning_use SET used=used+?,applied_generation=?,
-                              first_step=CASE WHEN used=0 THEN ? ELSE first_step END,
-                              step=?,model_version=? WHERE verdict=?""",
-                           ((n, self.generation, step + 1, step + 1, version + 1, v) for v, n in counts.items()))
-            return True
+            _native.finish_update(self._db, sampled, True)
+        except BaseException:
+            _native.uncertain_update(self._db)
+            raise
+        return True
+
+
+def pending_draws(draws, available, due, first, batch_size):
+    """Return reconciled FIFO intent and all complete batches for this opportunity."""
+    return _native.pending_draws(draws, available, due, first, batch_size)
+
+
+def step_coverage(db):
+    """Rebuild the digest and reconcile usage on the paused writer."""
+    verified = _native.check_history(db, None)
+    return json.loads(verified)["marker"] if verified is not None else None
+
+
+def verify_steps(db, record, parent=None):
+    """A pre-extension save has aggregate history only, never inferred steps."""
+    prior = (parent or {}).get("step_history")
+    raw = _native.check_history(db, prior["last"] if prior is not None else None)
+    verified = json.loads(raw) if raw is not None else {}
+    if (verified.get("marker") != record.get("step_history") or verified.get("parent") != prior
+            or "step_history" in record and raw is None):
+        raise ValueError("inconsistent learning step history marker")
+    summary = record.get("summary", {})
+    if raw is not None:
+        marker = verified["marker"]
+        version = marker["baseline_version"] + marker["last"] - marker["baseline"]
+        if summary.get("model_version", version) != version:
+            raise ValueError("learning step history differs from model version")
+        if parent and not prior:
+            previous = parent.get("summary", {})
+            if (previous.get("model_version", marker["baseline_version"]) != marker["baseline_version"]
+                    or previous.get("verification", {}).get("learning_step", marker["baseline"]) != marker["baseline"]):
+                raise ValueError("learning step history differs from aggregate baseline")
+
+
+def learning_step(db, number):
+    """Resolve one ordered batch from a verified work image, or None when unknown."""
+    if type(number) is not int or not 1 <= number < 2 ** 63:
+        raise ValueError("invalid step number")
+    raw = _native.learning_step(db, number)
+    return json.loads(raw) if raw is not None else None
 
 
 def learning_summary(db):

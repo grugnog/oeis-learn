@@ -302,19 +302,21 @@ def test_current_writer_restores_policy_across_worker_modes(catalog, tmp_path, m
 
 
 def test_check_pressure_includes_time_staged_for_worker_capacity(monkeypatch):
-    import sqlite3
     from contextlib import closing
-    from oeis_learn import handoffs
+    from oeis_learn import _native, handoffs
     from oeis_learn.obligations import WorkLedger
 
     now = 1_000_000
     monkeypatch.setattr(handoffs, "monotonic_ns", lambda: now)
-    with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+    with closing(_native.Store(":memory:")) as db:
         queue = WorkLedger(db)
         metrics = handoffs.Handoffs()
         queue.observe_waits(metrics)
         queue.submit("fresh-one", b"v", [(0, 3)])
-        now += 30_000_000
+        now += 12_000_000
+        # Coalescing a larger request cannot reset the original queue age.
+        assert queue.submit("fresh-one", b"v", [(0, 4)])
+        now += 18_000_000
         lease = queue.claim("owner")
         job = {"lease": lease}
         metrics.arrival("evaluation", job)

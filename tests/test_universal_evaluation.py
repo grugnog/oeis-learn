@@ -752,11 +752,7 @@ def test_evaluation_progress_is_per_session_and_replay_safe(catalog, tmp_path, d
         assert counts["stop_source_end"] == counts["stop_mismatch"] == 1
         assert counts["pending_checks"] == counts["used"] == 0
         assert bool(replay.profile) == detailed
-        assert ("new_verdicts" in counts) == detailed
         if detailed:
-            assert counts["new_verdicts"] == replay.stats()["new_verdicts"] == 2
-            assert counts["new_eligible"] == 1
-            assert counts["service_check"] == replay.profile["check.completion_to_commit_ns"]["count"]
             assert replay.profile["check.worker_ns"]["max"] > 0
             for hist in replay.profile.values():
                 assert sum(hist["bins"].values()) == hist["count"]
@@ -832,9 +828,9 @@ def test_regular_monitor_uses_incremental_aggregates(catalog, tmp_path):
         archive = run.archive
         expected = qualification.current_progress(archive.db, archive.stats())
         statements = []
-        archive.db.set_trace_callback(statements.append)
+        archive.db.trace(True)
         now = run.progress()
-        archive.db.set_trace_callback(None)
+        statements = archive.db.trace(False)
         for key in ("qualified_entries_by_band", "sequences_solved", "verified_structures", "verification"):
             assert now[key] == expected[key]
         assert now["verification"]["used"] == 3
@@ -903,6 +899,34 @@ def test_prefetched_check_batch_replays_once_across_save(catalog, tmp_path):
         assert counts["pending"] == 0
         assert counts["checked"] == counts["programs"] == counts["arrivals"] == 10
         assert len(run.archive.entry_ids) == 10
+
+
+def test_incarnation_fences_identical_saved_ticks_and_completed_timing(catalog, tmp_path):
+    from oeis_learn.evaluation import FittedReplay, worker_slice
+
+    root = catalog({"A000001": [(i, i) for i in range(30)]})
+    state = tmp_path / "state"
+    with FittedReplay(root, state, detailed=True) as s:
+        s.enqueue([next(replay_fits())])
+        s.save({})
+        stale = s.job(s.claim())
+        stale_result = worker_slice(s.worker, stale)
+    with FittedReplay(root, state, detailed=True, restore=True) as s:
+        current = s.job(s.claim())
+        assert current["lease"] == stale["lease"]
+        assert current["incarnation"] != stale["incarnation"]
+        before = s.publisher.verify()
+        with pytest.raises(ValueError, match="incarnation"):
+            s.complete_batch([(stale, stale_result)])
+        assert s.publisher.verify() == before
+        assert s.ledger.get(current["lease"].work_id) == current["lease"]
+        s.complete_batch([(current, worker_slice(s.worker, current))])
+        stage = current["lease"].queue
+        for key in ("owner_cpu_ns", "completion_to_commit_ns", "release_ns"):
+            assert s.profile[stage + "." + key]["count"] == 1
+        s.drain()
+        assert s.stats()["new_verdicts"] == s.stats()["new_eligible"] == 1
+        assert s.stats()["service_" + stage] >= 1
 
 
 @pytest.mark.serial

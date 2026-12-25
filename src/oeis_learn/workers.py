@@ -349,6 +349,8 @@ class Workers:
             identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
             slot.process.send(stage, batch, wall=TRANSPORT_SECONDS, fit=self.solver_fit_seconds,
                               identity=identity, measured=measured)
+        elif stage == "evaluation" and self.handler is native_stage:
+            slot.process.send_checks(batch, wall=TRANSPORT_SECONDS, measured=measured)
         else:
             slot.process.send(stage, batch, wall=TRANSPORT_SECONDS, measured=measured)
 

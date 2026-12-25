@@ -1,0 +1,259 @@
+//! Training and donor rows are ordered by visible keys. A verdict ID does
+//! not identify its surviving origin, which can change without a new epoch.
+use super::learning::{Error, Result};
+use rusqlite::{Connection, OptionalExtension};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Support {
+    pub entry: String,
+    pub structure: String,
+    pub verdict: String,
+    pub proposal: String,
+    pub revision: String,
+    pub prompt: String,
+    pub target: String,
+    pub weight: i64,
+    source: String,
+    digest: String,
+}
+
+pub(super) fn exists(db: &Connection, table: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?)",
+        [table],
+        |row| row.get(0),
+    )?)
+}
+
+// Re-attestations apply to one recipient only. Other fits apply to the
+// entire evaluation. Older work images predate the explicit link table.
+pub(super) fn linked(db: &Connection) -> Result<&'static str> {
+    if exists(db, "attested_links")? {
+        Ok(
+            "(a.solver!='reattest' OR EXISTS(SELECT 1 FROM attested_links l
+             WHERE l.verdict=v.id AND l.proposal=p.id))",
+        )
+    } else if exists(db, "historical_audits")? {
+        Ok(
+            "(a.solver!='reattest' OR EXISTS(SELECT 1 FROM historical_audits h
+             WHERE h.verdict=v.id AND h.id=json_extract(p.data,'$.rng_ref')))",
+        )
+    } else {
+        Ok("1")
+    }
+}
+
+pub(super) fn proof_weight(raw: &str, source: &str, entry: &str, revision: &str) -> Result<i64> {
+    let bad = || Error::Invalid("incomplete or inconsistent training support");
+    let v: serde_json::Value = serde_json::from_str(raw).map_err(|_| bad())?;
+    let c = &v["coverage"];
+    let h = v["held_out"].as_u64().ok_or_else(bad)?;
+    let n = v["matched"].as_u64().ok_or_else(bad)?;
+    if v["eligible"] != true
+        || v["stop_reason"] != "source_end"
+        || v["source_end"] != true
+        || v["source_id"] != source
+        || !source.starts_with("sha256:")
+        || c["source_id"] != source
+        || c["entry"] != entry
+        || c["revision"] != revision
+        || c["verified_end"] != true
+        || c["count"] != n
+        || v["executed"] != n
+        || n < 20
+        || n > i64::MAX as u64
+        || h == 0
+        || h >= n
+        || c["visible_count"] != n - h
+        || !v["first_failure"].is_null()
+        || !v["first_unresolved"].is_null()
+    {
+        return Err(bad());
+    }
+    let exact = (h as f64 / (h + 80) as f64).to_bits();
+    // Use the original JSON spelling. The SQLite decimal parser is not the
+    // authority for exact support weight bits.
+    let stored: f64 = v["weight"].to_string().parse().map_err(|_| bad())?;
+    if stored.to_bits() != exact {
+        return Err(bad());
+    }
+    Ok(exact as i64)
+}
+
+fn revocation_cursor(db: &Connection) -> Result<i64> {
+    if !exists(db, "revoked_proposals")? {
+        return Ok(0);
+    }
+    Ok(db.query_row(
+        "SELECT coalesce(max(rowid),0) FROM revoked_proposals",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+#[derive(Default)]
+pub(super) struct Projection {
+    pub entries: Vec<String>,
+    pub by_entry: BTreeMap<String, Vec<Support>>,
+    pub revision: Option<String>,
+    revoked: i64,
+}
+
+impl Projection {
+    pub fn lineage_changes(&mut self, db: &Connection) -> Result<Vec<String>> {
+        let cursor = revocation_cursor(db)?;
+        if cursor == self.revoked {
+            return Ok(Vec::new());
+        }
+        if self.entries.is_empty() {
+            self.revoked = cursor;
+            return Ok(Vec::new());
+        }
+        if cursor < self.revoked {
+            return Ok(self.entries.clone());
+        }
+        let mut stmt = db.prepare_cached("SELECT DISTINCT v.entry FROM revoked_proposals r
+            JOIN fitted_proposals p ON p.id=r.proposal JOIN recipient_verdicts v ON v.evaluation=p.evaluation
+            JOIN current_examples c ON c.verdict=v.id WHERE r.rowid>? ORDER BY v.entry")?;
+        let rows = stmt.query_map([self.revoked], |row| row.get(0))?;
+        let affected = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        if affected.is_empty() {
+            // No refresh will follow for this prefix. Otherwise replace()
+            // advances the cursor only after the delta has been read.
+            self.revoked = cursor;
+        }
+        Ok(affected)
+    }
+
+    pub fn read(db: &Connection, entries: Option<&[String]>) -> Result<Self> {
+        let keys = entries.map(|e| serde_json::to_string(e).expect("strings encode as JSON"));
+        Self::select(db, "c.entry", keys)
+    }
+
+    pub fn approved(db: &Connection, ordered: &[Support]) -> Result<bool> {
+        // Each verdict identifies one recipient and its exact representative.
+        // A large family of unrelated alternatives must not enlarge this check.
+        let ids: Vec<_> = ordered.iter().map(|s| s.verdict.as_str()).collect();
+        let keys = serde_json::to_string(&ids).expect("strings encode as JSON");
+        let current = Self::select(db, "c.verdict", Some(keys))?;
+        Ok(ordered.iter().all(|s| current.contains(s)))
+    }
+
+    fn select(db: &Connection, column: &'static str, keys: Option<String>) -> Result<Self> {
+        let revoked = revocation_cursor(db)?;
+        let allowed = if revoked > 0 {
+            "AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)"
+        } else {
+            ""
+        };
+        let links = linked(db)?;
+        let subset = if keys.is_some() {
+            format!("WHERE {column} IN (SELECT value FROM json_each(?1))")
+        } else {
+            "WHERE ?1 IS NULL".into()
+        };
+        let sql = format!(
+            "SELECT c.entry,c.structure,c.verdict,e.revision,s.prompt,e.target,
+             v.result,s.source,v.digest,
+             (SELECT p.id FROM fitted_proposals p JOIN origin_summary a ON a.proposal=p.id
+              WHERE p.evaluation=v.evaluation AND {links} {allowed} ORDER BY p.rowid LIMIT 1)
+             FROM current_examples c
+             JOIN recipient_verdicts v ON v.id=c.verdict AND v.entry=c.entry
+             JOIN fitted_evaluations e ON e.id=v.evaluation AND e.structure=c.structure
+             JOIN recipient_sources s ON s.entry=c.entry
+             JOIN learning_use u ON u.verdict=c.verdict
+             {subset} AND NOT EXISTS (SELECT 1 FROM membership_events m
+             WHERE m.verdict=c.verdict AND m.kind='withdrawal') ORDER BY c.entry,c.structure"
+        );
+        let mut stmt = db.prepare_cached(&sql)?;
+        let mut rows = stmt.query([keys])?;
+        let mut result = Projection {
+            revoked,
+            ..Default::default()
+        };
+        while let Some(row) = rows.next()? {
+            let entry: String = row.get(0)?;
+            let revision: String = row.get(3)?;
+            if result.revision.get_or_insert_with(|| revision.clone()) != &revision {
+                return Err(Error::Invalid(
+                    "mixed revisions in current training generation",
+                ));
+            }
+            let source: String = row.get(7)?;
+            let weight = proof_weight(&row.get::<_, String>(6)?, &source, &entry, &revision)?;
+            let support = Support {
+                entry: entry.clone(),
+                structure: row.get(1)?,
+                verdict: row.get(2)?,
+                revision,
+                prompt: row.get(4)?,
+                target: row.get(5)?,
+                weight,
+                source,
+                digest: row.get(8)?,
+                proposal: row
+                    .get::<_, Option<String>>(9)?
+                    .ok_or(Error::Invalid("no surviving supporting proposal"))?,
+            };
+            result.by_entry.entry(entry).or_default().push(support);
+        }
+        result.entries = result.by_entry.keys().cloned().collect();
+        Ok(result)
+    }
+
+    pub fn replace(&mut self, entries: &[String], delta: Self) -> Result<()> {
+        if self.revision.is_some() && delta.revision.is_some() && self.revision != delta.revision {
+            return Err(Error::Invalid(
+                "mixed revisions in current training generation",
+            ));
+        }
+        self.revoked = delta.revoked;
+        if delta.revision.is_some() {
+            self.revision = delta.revision;
+        }
+        let rebuild = entries.len() > 512;
+        for entry in entries {
+            if !rebuild {
+                match (
+                    self.entries.binary_search(entry),
+                    delta.by_entry.contains_key(entry),
+                ) {
+                    (Ok(at), false) => {
+                        self.entries.remove(at);
+                    }
+                    (Err(at), true) => self.entries.insert(at, entry.clone()),
+                    _ => {}
+                }
+            }
+            self.by_entry.remove(entry);
+        }
+        self.by_entry.extend(delta.by_entry);
+        if rebuild {
+            self.entries = self.by_entry.keys().cloned().collect();
+        }
+        Ok(())
+    }
+
+    fn contains(&self, support: &Support) -> bool {
+        self.by_entry
+            .get(&support.entry)
+            .is_some_and(|rows| rows.contains(support))
+    }
+}
+
+pub(super) fn check_origin(
+    db: &Connection,
+    verdict: &str,
+    proposal: &str,
+    generation: i64,
+) -> Result<bool> {
+    let sql = format!("SELECT 1 FROM recipient_verdicts v
+             JOIN fitted_proposals p ON p.evaluation=v.evaluation JOIN origin_summary a ON a.proposal=p.id
+             WHERE v.id=? AND p.id=? AND a.generation<=? AND {}", linked(db)?);
+    Ok(db
+        .prepare_cached(&sql)?
+        .query_row((verdict, proposal, generation), |_| Ok(()))
+        .optional()?
+        .is_some())
+}

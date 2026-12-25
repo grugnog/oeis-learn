@@ -61,6 +61,16 @@ impl Donors {
         Ok(())
     }
 
+    pub fn remove(&mut self, id: &str) {
+        if let Some(profile) = self.profiles.remove(id) {
+            let bucket = &mut self.buckets[profile.bucket];
+            let pos = bucket
+                .binary_search_by(|key| key.as_str().cmp(id))
+                .expect("donor profile must occur in its bucket");
+            bucket.remove(pos);
+        }
+    }
+
     pub fn select(&self, id: &str, terms: Terms, seed: u64) -> Result<Option<String>, String> {
         let target = Profile::new(terms)?;
         let bucket = &self.buckets[target.bucket];

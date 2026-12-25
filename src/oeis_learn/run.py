@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import pickle
 import random
 import signal
 import sqlite3
@@ -12,7 +11,7 @@ import sys
 import time
 from collections import Counter, deque
 from contextlib import closing, nullcontext, suppress
-from itertools import groupby, islice
+from itertools import islice
 from pathlib import Path
 from uuid import uuid4
 
@@ -23,7 +22,6 @@ from . import (
     DEFAULT_SOLVER_FIT_SECONDS, DEFAULT_SOLVER_WORKERS, TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE,
     _native, retained, validate_solver_fit_seconds,
 )
-from .allocation import PolicyChange
 from .archive_reader import require_current
 from .attribution import Attribution, CurrentDiscovery, origin, reference, validate, validate_history
 from .evaluation import CurrentArchive
@@ -31,8 +29,9 @@ from .learning import Learner
 from .matching import visible_parents
 from .novelty import Novelty
 from .obligations import WorkPressure
+from .training_snapshot import pending_draws
 from .state import replay, reconcile_draws, restore_allocation, saved_status, timed_summary
-from .timing import CoordinatorTiming, RecoveryTimer, Substeps
+from .timing import CoordinatorTiming, RecoveryTimer, Substeps, record_sample
 from .workers import RecoveryInterrupted, RecoveryWorker, Workers, validate_worker_count
 
 
@@ -146,27 +145,15 @@ class Run:
                 torch.cuda.set_rng_state(device_rng, self.device)
 
         try:
-            self.recover(seed, stopped, restore_rng)
+            self.recover(seed, stopped)
         except BaseException:
             restore_rng()
             raise
 
-    def recover(self, seed, stopped, restore_rng):
-        while True:
-            try:
-                timer, bundle, summary, pending = self.restore_candidate(seed, stopped)
-            except (RecoveryInterrupted, PolicyChange):
-                raise
-            except (ValueError, KeyError, TypeError, IndexError, AttributeError,
-                    OverflowError, EOFError, pickle.UnpicklingError) as error:
-                if not self.archive.generation:
-                    raise
-                self.archive.previous(str(error))
-                self.elapsed_base = 0.
-                restore_rng()
-                continue
-            break
-
+    def recover(self, seed, stopped):
+        # Selection already verified the pair, RNGs and pending jobs on CPU.
+        # A later live startup failure must not rewind a healthy checkpoint.
+        timer, bundle, summary, pending = self.restore_candidate(seed, stopped)
         from .review import configure
         for identity, detail in self.archive.rejected:
             print(f"Rejected recovery {identity} ({detail})", file=sys.stderr, flush=True)
@@ -299,9 +286,7 @@ class Run:
     def start_workers(self, bundle, summary, pending, stopped, recovered):
         self.donors = _native.DonorIndex() if self.archive_transfer else None
         if self.donors is not None:
-            for entry in self.archive.entry_ids:
-                terms, _, _ = self.archive.training_rows[entry][0]
-                self.donors.add(entry, terms)
+            self.archive.view.refresh_donors(self.donors)
         recovered("donor_index")
         meta = provenance()
         if any(meta.values()) and (not self.metadata or self.metadata[-1] != meta):
@@ -523,6 +508,7 @@ class Run:
         return bool(results)
 
     def save(self):
+        self.learner.ensure_ready()
         # Release the captured bundle before the next stall deadline starts.
         with self.timing.checkpoint(self.archive.generation + 1):
             self._publish_checkpoint()
@@ -579,6 +565,7 @@ class Run:
         return True
 
     def finish(self, *, saved=False):
+        self.learner.ensure_ready()
         # Neither the first save nor a late worker result should rearm the
         # timer while draining, publishing again or reporting the final state.
         self.timing.stop_watchdog()
@@ -796,6 +783,7 @@ class Run:
         return origin(operation, self.tags.milestones.get(entry), parent)
 
     def submit(self, prompt, structure, subset=None, retry_position=None, *, fast_only=False, source=None, tags=None):
+        self.learner.ensure_ready()
         version = self.writer.version if self.proposal_version is None else self.proposal_version
         if tags and tags["operation"] == "transfer_refit" and "retrieval" in tags:
             retrieval = tags["retrieval"]
@@ -835,20 +823,24 @@ class Run:
         self.workers.submit("fast", job)
 
     def accept_results(self, results):
+        self.learner.ensure_ready()
+
         def after_publication():
             # A failure, proposal or solver result is an ordering boundary.
             # Never submit downstream work under a tentative publication.
-            for batch, rows in groupby(results, key=lambda row: "evaluation" in row[1] and row[3] is None):
+            buffered = isinstance(results, list)
+            events = results if buffered else list(results)
+            checks = ["evaluation" in job and error is None for _, job, _, error in events]
+            if not any(checks):
+                yield from events
+                return
+            refill = (buffered and not self.ready_fits and not self.draining
+                      and not getattr(self, "_finishing", False) and time.monotonic() < self.next_review)
+            for batch, first, end, replace in self.archive.writer.advance(checks, refill):
+                rows = events[first:end]
                 if batch:
                     replies = [(job, result) for _, job, result, _ in rows]
-                    # Only an evaluation-only poll can safely refill before
-                    # handling fits, operator requests or shutdown.
-                    refill = None
-                    if (isinstance(results, list) and len(replies) == len(results) and not self.ready_fits
-                            and not self.draining and not getattr(self, "_finishing", False)
-                            and time.monotonic() < self.next_review):
-                        refill = self.workers, self.check_workers
-                    self.archive.complete_batch(replies, refill=refill)
+                    self.archive.complete_batch(replies, refill=(self.workers, self.check_workers) if replace else None)
                 else:
                     yield from rows
 
@@ -891,19 +883,22 @@ class Run:
             self.transfer_metrics["solver_fits"] += 1
         if outcome in {"invalid_source", "invalid_operation", "resource_exhausted", "indeterminate"}:
             self.execution_failures[outcome] += 1
-        if outcome == "needs_solver":
-            if job.get("fast_only") and self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT:
-                if self.workers.depth("solver") >= self.solver_workers:
-                    self.solver_capacity_skips += 1
-                    self.allocation.counts["solver_deferrals"] += 1
-                    self.allocation.counts["fit_attempts"] += 1
-                    if transfer:
-                        self.transfer_metrics["solver_capacity_skips"] += 1
-                    return
-                self.solver_capacity_recoveries += 1
+        constrained = (outcome == "needs_solver" and job.get("fast_only", False)
+                       and self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT)
+        action = _native.fit_action(outcome, bool(constrained),
+                                    bool(constrained and self.workers.depth("solver") >= self.solver_workers),
+                                    1 < len(job["subset"]) == len(job["prompt"]["terms"]))
+        if action == "deferred":
+            self.solver_capacity_skips += 1
+            self.allocation.counts["solver_deferrals"] += 1
+            self.allocation.counts["fit_attempts"] += 1
+            if transfer:
+                self.transfer_metrics["solver_capacity_skips"] += 1
+            return
+        if action in ("solver", "recovered"):
+            self.solver_capacity_recoveries += action == "recovered"
             self.workers.submit("solver", job)
-        elif (outcome in {"inconsistent", "invalid_operation", "resource_exhausted"} and len(job["subset"]) > 1
-              and len(job["subset"]) == len(job["prompt"]["terms"])):
+        elif action == "retry":
             # A failed full fit has no assignment to edit yet. Give this
             # cursor one proper subset, then score any fit on every term.
             seed = None
@@ -944,6 +939,8 @@ class Run:
                 self.schedule_mutation(job)
 
     def advance_evaluation(self, visible_counts):
+        if self.archive.detailed:
+            delivering = time.monotonic_ns()
         for proposals, delta in self.archive.deliveries():
             for entry, fit, score, tags, proposal, encode in visible_parents(self.archive.index, proposals, delta):
                 self.record_visible(entry, fit, score, tags, proposal["cursor"], encode)
@@ -956,19 +953,15 @@ class Run:
                     row["hits_20"] += int(score["exact"] == 20)
                 if not all(score["match_mask"]):
                     self.schedule_mutation(proposal)
+        if self.archive.detailed:
+            record_sample(self.archive.profile, "visible", delivery_ns=time.monotonic_ns() - delivering)
         first = not self.archive.entry_ids
-        changed, prior = self.archive.refresh()
+        changed, _ = self.archive.refresh()
         if changed:
             if first and self.archive.entry_ids:
                 self.first_verified_version = self.writer.version
             if self.donors is not None:
-                if any(entry not in self.archive.examples for entry in prior):
-                    self.donors = _native.DonorIndex()
-                    additions = self.archive.entry_ids
-                else:
-                    additions = [e for e in changed if e not in prior and e in self.archive.examples]
-                for entry in additions:
-                    self.donors.add(entry, self.archive.training_rows[entry][0][0])
+                self.archive.view.refresh_donors(self.donors, changed)
             self.learn_due = True
         if self.execution_full:
             return
@@ -999,6 +992,7 @@ class Run:
         self.tags.partial(entry, tags["operation"], score, cursor, milestone)
 
     def update_learner(self, *draw_sizes):
+        self.learner.ensure_ready()
         if self.workers.next_stage("fast") is not None:
             self.workers.dispatch(fast_only=True)
         examples = self.learner.update(self.archive.view, self.learning_rng, draw_sizes)
@@ -1007,23 +1001,14 @@ class Run:
             self.training_metrics["optimizer_steps"] += 1
 
     def train_pending(self):
+        self.learner.ensure_ready()
         draws = self.pending_training_draws
-        if draws:
-            draws[:] = reconcile_draws(draws, len(self.archive.entry_ids))
-        if self.learn_due:
-            size = min(TRAINING_DRAW_SIZE, len(self.archive.entry_ids))
-            if size:
-                draws.append(size)
-            self.learn_due = False
-        if not draws:
-            return
-        if not self.learner.optimizer.state:  # The first verified draw updates immediately.
-            self.update_learner(draws[0])
-            del draws[0]
-        per_step = self.training_batch_size // TRAINING_DRAW_SIZE
-        while len(draws) >= per_step:
-            self.update_learner(*draws[:per_step])
-            del draws[:per_step]
+        draws[:], batches = pending_draws(draws, len(self.archive.entry_ids), self.learn_due,
+                                          not self.learner.optimizer.state, self.training_batch_size)
+        self.learn_due = False
+        for batch in batches:
+            self.update_learner(*batch)
+            del draws[:len(batch)]
 
     def propose(self, prompt, structure, subset=None, retry_position=None, *, source=None, tags=None):
         # Reserve against the combined backlog. Unreserved proposals can still
@@ -1032,6 +1017,7 @@ class Run:
                     source=source, tags=tags)
 
     def decode_pages(self):
+        self.learner.ensure_ready()
         count = (self.proposal_batch_size + CATALOG_PAGE_SIZE - 1) // CATALOG_PAGE_SIZE
         with self.timing.span("catalog_read"):
             pages = [page for page in self.catalog_pages(count) if page]
@@ -1067,6 +1053,7 @@ class Run:
         return sampled
 
     def poll_results(self, timeout=0):
+        self.learner.ensure_ready()
         # Thread CPU time excludes idle waits in poll and work done by child processes.
         started = time.thread_time()
         if not self.timing.enabled:
@@ -1111,6 +1098,7 @@ class Run:
                     self.workers.timing = None
 
     def batch(self):
+        self.learner.ensure_ready()
         self.poll_results()
         if self.worker_scaler and not self.worker_scaler.settled:
             self.scale_workers()
@@ -1144,6 +1132,7 @@ class Run:
             self.release_page()
 
     def release_page(self):
+        self.learner.ensure_ready()
         started = time.thread_time()
         if self.timing.enabled:
             self.timing.pages += 1
@@ -1336,6 +1325,43 @@ class Run:
                     log.close()
         print(line, flush=True)
         self.timing.heartbeat()
+
+
+class SearchRestore:
+    """Run the same CPU restore checks without opening a writer or starting workers."""
+
+    restore = Run.restore
+    restore_visible = Run.restore_visible
+
+    def __init__(self, db, generation, index, snapshot, entries):
+        from types import SimpleNamespace
+
+        self.reader = self
+        self.index, self.snapshot = index, snapshot
+        self.archive = SimpleNamespace(db=db, generation=generation, entry_ids=range(entries))
+        self.timing = CoordinatorTiming()
+        self.device = torch.device("cpu")
+        self.learner = Learner(self.device)
+        self.writer = self.learner.writer
+        self.learning_rng, self.rng = random.Random(0), random.Random(0)
+        self.transfer_ready, self.decoded_pages = deque(), deque()
+        self.tags = SimpleNamespace()
+        self.parents, self.execution_failures = {}, Counter()
+
+    def validate_cursor(self, cursor):
+        excluded = self.snapshot["coverage"]["unavailable"]
+        if cursor and cursor not in excluded and self.index.prompt(cursor) is None:
+            raise ValueError("invalid catalog cursor")
+
+    def prompt(self, entry):
+        terms = self.index.prompt(entry)
+        if terms is None:
+            raise ValueError("unknown visible prompt")
+        return json.dumps(dict(entry=entry, revision=self.snapshot["revision"], terms=terms))
+
+    def prompts(self, entries):
+        for entry in entries:
+            yield entry, self.prompt(entry)
 
 
 def open_progress_log(state):
