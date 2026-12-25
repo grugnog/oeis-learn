@@ -6,7 +6,7 @@ from contextlib import closing
 import pytest
 
 from oeis_learn import _native, attribution, matching, qualification, rewrite
-from oeis_learn.tested import TestedStore
+from oeis_learn.tested import TestedStore as ResultsStore
 
 
 def bound_program(root, directory, entry="A000001"):
@@ -108,7 +108,7 @@ def test_inconclusive_comparisons_cannot_be_reused_as_agreement(catalog, tmp_pat
     group = fit("(program (return (add $index (int 0))))", fuel=1)
     visible = group.advance(24)
     for _ in range(2):
-        with closing(TestedStore(tmp_path / "cache")) as cache:
+        with closing(ResultsStore(tmp_path / "cache")) as cache:
             result = rewrite.advance_comparison(reader, group, visible, None, 24, cache=cache)
         assert result["complete"] and not result["accepted"]
         assert result["positions"] == 24 and not result["reused"]
@@ -139,7 +139,7 @@ def test_supplemental_loss_never_affects_published_credit(catalog, tmp_path, mon
     assert result["original"]["matched"] == result["replacement"]["matched"] == (first_wrong or 25)
     original = fit(source, rules=[])
     assert original.advance(20)["complete"]
-    with closing(TestedStore(tmp_path / "cache")) as cache:
+    with closing(ResultsStore(tmp_path / "cache")) as cache:
         check = qualification.OriginalVerifier(root, snapshot, cache).start(original)
         verified = check.advance(100)["checks"]["A000001"]
     assert verified["matched"] == (first_wrong or 25)
@@ -157,7 +157,7 @@ def test_comparisons_preserve_limits_and_survive_cache_collisions_and_reordering
     decisions = []
     for batch in (runs, reversed(runs)):
         selected = {}
-        with closing(TestedStore(tmp_path / "cache", fingerprint=lambda _: b"collision")) as cache:
+        with closing(ResultsStore(tmp_path / "cache", fingerprint=lambda _: b"collision")) as cache:
             for value, rules, fuel in batch:
                 group = fit(source, [value], rules=rules, fuel=fuel)
                 assert group.binding["executable"]["rules"]["fuel"] == fuel

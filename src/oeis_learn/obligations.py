@@ -115,9 +115,9 @@ _ACCOUNTING = (
        END""",
     """CREATE TRIGGER IF NOT EXISTS suspend_work AFTER UPDATE OF state ON work_items
        WHEN (new.state='parked')!=(old.state='parked') BEGIN
-         UPDATE work_flow SET active=active+1-2*(new.state='parked'),
+         UPDATE work_flow SET active=active+(old.state='parked')-(new.state='parked'),
            parked=parked+(new.state='parked'),reactivated=reactivated+(old.state='parked'),
-           charge=charge+(1-2*(new.state='parked'))*(SELECT bytes+extra FROM work_load WHERE id=new.id);
+           charge=charge+((old.state='parked')-(new.state='parked'))*(SELECT bytes+extra FROM work_load WHERE id=new.id);
        END""",
     """CREATE TRIGGER IF NOT EXISTS open_load AFTER INSERT ON work_load
        WHEN EXISTS(SELECT 1 FROM work_items WHERE id=new.id AND state!='parked') BEGIN
