@@ -9,11 +9,17 @@ use pyo3::{
     types::{PyBytes, PyDict, PyFloat, PyInt, PyString, PyTuple},
     IntoPyObjectExt,
 };
-use rusqlite::{params_from_iter, types::Value, Connection, ErrorCode};
+use rusqlite::{
+    limits::Limit,
+    params_from_iter,
+    trace::{TraceEvent, TraceEventCodes},
+    types::Value,
+    Connection, ErrorCode,
+};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     thread::{self, ThreadId},
 };
 
@@ -235,7 +241,7 @@ pub(crate) struct Store {
     owner: ThreadId,
     destination: Mutex<Option<PathBuf>>,
     frozen: Mutex<Option<recovery::Freeze>>,
-    trace_log: Mutex<Option<Vec<String>>>,
+    trace_log: Arc<Mutex<Vec<String>>>,
     pub(crate) learning: Gate,
 }
 
@@ -278,12 +284,6 @@ impl Store {
         self.learning.ready()?;
         self.with_model_db(f)
     }
-
-    fn log(&self, sql: &str) {
-        if let Some(trace) = &mut *self.trace_log.lock().unwrap() {
-            trace.push(sql.to_owned());
-        }
-    }
 }
 
 #[pymethods]
@@ -324,7 +324,7 @@ impl Store {
             owner: thread::current().id(),
             destination: Mutex::new(restore.then_some(path)),
             frozen: Mutex::default(),
-            trace_log: Mutex::new(None),
+            trace_log: Arc::default(),
             learning: Gate::default(),
         })
     }
@@ -334,9 +334,39 @@ impl Store {
         self.with_model_db(|db| Ok(!db.is_autocommit()))
     }
 
-    fn trace(&self, enabled: bool) -> Vec<String> {
-        std::mem::replace(&mut *self.trace_log.lock().unwrap(), enabled.then(Vec::new))
-            .unwrap_or_default()
+    fn getlimit(&self, category: i32) -> PyResult<i32> {
+        let variables = Limit::SQLITE_LIMIT_VARIABLE_NUMBER;
+        if category != variables as i32 {
+            return Err(PyValueError::new_err("unsupported work database limit"));
+        }
+        self.with_db(|db| db.limit(variables).map_err(sqlite_error))
+    }
+
+    // Observe statements issued by both Rust and Python, without expanding
+    // bound values. With tracing off, ordinary queries touch no log or lock.
+    fn trace(&self, enabled: bool) -> PyResult<Vec<String>> {
+        self.check_thread()?;
+        self.require_unfrozen()?;
+        self.learning.ready()?;
+        let mut guard = self.db.lock().unwrap();
+        let db = guard
+            .as_mut()
+            .ok_or_else(|| ProgrammingError::new_err("closed work database"))?;
+        if enabled {
+            let log = Arc::clone(&self.trace_log);
+            db.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        log.lock().unwrap().push(sql.to_owned());
+                    }
+                }),
+            )
+        } else {
+            db.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        }
+        .map_err(sqlite_error)?;
+        Ok(std::mem::take(&mut *self.trace_log.lock().unwrap()))
     }
 
     #[pyo3(signature = (sql, args=None))]
@@ -350,7 +380,6 @@ impl Store {
             .map(Arguments::read)
             .transpose()?
             .unwrap_or_else(|| Arguments::Sequence(vec![]));
-        self.log(sql);
         py.detach(|| {
             self.with_db(|db| {
                 let mut query = db.prepare_cached(sql).map_err(sqlite_error)?;
@@ -380,7 +409,6 @@ impl Store {
     fn executemany(&self, py: Python<'_>, sql: &str, args: &Bound<'_, PyAny>) -> PyResult<Cursor> {
         let mut rows = args.try_iter()?;
         let mut rowcount = 0;
-        self.log(sql);
         loop {
             // Never enter Python while the database is borrowed.
             let batch: Vec<_> = rows
@@ -411,7 +439,6 @@ impl Store {
     }
 
     fn executescript(&self, py: Python<'_>, sql: &str) -> PyResult<()> {
-        self.log(sql);
         py.detach(|| self.with_db(|db| db.execute_batch(sql).map_err(sqlite_error)))
     }
 

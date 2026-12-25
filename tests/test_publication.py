@@ -11,6 +11,32 @@ from oeis_learn import _native
 from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
 
 
+@pytest.mark.parametrize("solver", ["reattest", "fast", "review"])
+def test_only_new_discoveries_need_a_representative_lookup(catalog, tmp_path, solver):
+    from oeis_learn import migration, publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    group, checks = evaluate()
+    group.proposals[0]["solver"] = solver
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        migration.create_history(db)
+        db.executemany("INSERT INTO historical_audits(id,entry,representative) VALUES(?,?,?)",
+                       [("old", LONG, 1), ("attempt", SHORT, 0)])
+        db.trace(True)
+        publisher.publish(publication.prepare(group, checks))
+        statements = db.trace(False)
+        lookups = [s for s in statements if "FROM historical_audits WHERE entry" in s]
+        assert len(lookups) == (0 if solver == "reattest" else 2)
+        assert all("entry=?" in query for query in lookups)
+        events = {(e["entry"], e["kind"]) for e in publisher.events()}
+        expected = {(LONG, "first_current"), (SHORT, "first_current")}
+        if solver != "reattest":
+            expected.add((SHORT, "first_historical"))
+        assert events == expected
+        publisher.verify()
+
+
 def test_atomic_publication_lineage_and_duplicate_routes(catalog, tmp_path):
     from oeis_learn import publication
 
@@ -75,6 +101,9 @@ def test_verified_page_owns_its_exact_rows_and_requires_an_ordered_set(catalog, 
         proposal = group.proposals[0]["id"]
         baseline = publisher.verify()
         db.execute("BEGIN")
+        with pytest.raises(ValueError, match="only re-attestations"):
+            page.publish(db, proposal, 1, append=True)
+        assert publisher.verify() == baseline
         ids, conflicts, n, eligible = page.publish(db, proposal, 1)
         assert [entry for entry, _ in ids] == sorted(checks)
         assert (conflicts, n, eligible) == ([], len(checks), 2)

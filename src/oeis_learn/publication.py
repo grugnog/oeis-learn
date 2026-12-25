@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from contextlib import nullcontext
 
 from . import _native, attribution, compact, evidence, matching, qualification, rewrite, training_snapshot
 from .compact import publication_transaction
@@ -221,13 +222,17 @@ class Publisher:
 
     def publish(self, batch=None, *, withdraw=()):
         """Return stable semantic receipts. Redelivery cannot undo withdrawal."""
+        return self._publish(batch, withdraw)
+
+    def _publish(self, batch, withdraw, *, append=False):
         with publication_transaction(self.db):
             withdrawals = sorted(set(withdraw))
             entries = set(batch["checks"]) if batch is not None else set()
             if withdrawals:
                 entries.update(entry for entry, in self.db.execute("""SELECT entry FROM recipient_verdicts
                     WHERE id IN (SELECT value FROM json_each(?))""", (json.dumps(withdrawals),)))
-            with qualification.track_bands(self.db, entries):
+            # Only the additive import path checks the previous length up front.
+            with nullcontext() if append else qualification.track_bands(self.db, entries):
                 generation, changed = self.generation + 1, False
                 receipts = {}
                 for verdict in withdrawals:
@@ -235,7 +240,7 @@ class Publisher:
                 if batch is not None:
                     proposal, page = self._link(batch, generation - 1)
                     if page is not None:
-                        ids, existing, added, eligible = page.publish(self.db, proposal, generation)
+                        ids, existing, added, eligible = page.publish(self.db, proposal, generation, append=append)
                         receipts.update(ids)
                         changed |= bool(eligible)
                         if self.count and added:

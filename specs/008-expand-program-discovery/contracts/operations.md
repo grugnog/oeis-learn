@@ -37,6 +37,36 @@ to resume. The importer must do the following.
    final reconciliation against preview. Keep OLD unchanged. On failure keep
    partial progress separate and resumable. Refuse incompatible destinations.
 
+### Optional staged approval
+
+Add `--stage PATH` on both preview and apply to use `migration/staged/v1`.
+The existing `migration/v1` preview remains disposable. A staged preview
+seals a closed database, projected prompts, converted checkpoint and summary
+in a new private directory on the destination filesystem. Write the manifest
+last and atomically expose the stage. The stage is inactive. Include its
+size in the estimate. Bind the digest to the complete report, stage version
+and location, file hashes, source receipt and assets, both catalog identities
+and referenced originals, target configuration, destination and expected
+restore results. Require a fresh path outside the inputs and installation.
+
+Apply requires the operator's digest. Lock the stopped source, check all
+pins, hashes, policy and blockers before loading staged content, and reuse
+only a compatible stage. Check the partial or installed destination before
+copying work. Reconcile an independent work copy before publication. Retain
+rollback evidence, require a fresh-process restore and atomically install
+under the destination lock. Preserve the sealed stage for retries. An
+unsealed interruption requires a fresh preview. Never promote a disposable
+preview by passing a staged path later.
+
+Format-6 `--workers N` controls bounded read-only proof checking. Keep one
+writer and require ordered results. Batch audit inserts before their links,
+retain keys and constraints, and build the secondary history indexes before
+review ordering in the same transaction. Emit throttled progress on stderr
+unless `--no-progress` is selected. Exclude worker count, timing and progress
+from the approval. Keep stdout to a single JSON report.
+
+### Resume and rollback
+
 Resume with the normal `run --state NEW --catalog PIN --device cpu|hip`.
 Restore from the last durable save in one action. Pin one catalog per active
 epoch. A later operator-directed catalog or policy activation uses the same

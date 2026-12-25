@@ -4,11 +4,11 @@ import fcntl
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
@@ -18,9 +18,11 @@ import torch
 
 from . import (
     _native, archive_reader, attribution, checkpoint_pages, compact, evidence, format6, learning,
-    matching, novelty, publication, qualification, rewrite_failures, state,
+    matching, migration_stage, novelty, publication, qualification, rewrite_failures, state,
 )
 from .evaluation import CurrentArchive
+from .migration_checks import ordered
+from .migration_io import AuditWriter, Progress
 from .tested import encode
 from .timing import CoordinatorTiming
 
@@ -37,17 +39,30 @@ class Source:
     publisher: publication.Publisher | None = None
     visible: object | None = None
     previous: object | None = None
+    previous_root: Path | None = None
 
 
-def _asset(source, relative):
+def _asset(source, relative, progress=None):
     path = source.root / relative
     if path.is_symlink() or not path.resolve().is_relative_to(source.root):
         raise ValueError(f"redirected source asset {relative}")
-    source.assets[str(relative)] = state.RecoveryPoints.digest(path)
+    if progress and progress.enabled:
+        total = path.stat().st_size
+        progress.begin("authenticate_archive", total_bytes=total)
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            while chunk := stream.read(1 << 20):
+                digest.update(chunk)
+                progress.update(stream.tell(), total, unit="bytes")
+            progress.update(stream.tell(), total, unit="bytes", final=True)
+        source.assets[str(relative)] = digest.hexdigest()
+        progress.begin("validate_membership")
+    else:
+        source.assets[str(relative)] = state.RecoveryPoints.digest(path)
     return path
 
 
-def _format6(root, stack):
+def _format6(root, stack, progress=None):
     db = stack.enter_context(closing(archive_reader.immutable_image(root / "archive.sqlite")))
     receipt, summary, filename = format6.publication(db)
     generation = receipt["generation"]
@@ -56,7 +71,7 @@ def _format6(root, stack):
         raise ValueError("incomplete format-6 save, restore it with its producing revision first")
     bundle = format6.load_checkpoint(root / filename, receipt["checkpoint_digest"])
     source = Source(root, db, dict(receipt, archive_format=6, epoch=0), bundle, summary, {})
-    _asset(source, "archive.sqlite")
+    _asset(source, "archive.sqlite", progress)
     _asset(source, filename)
     membership, = db.execute("SELECT membership FROM generations WHERE id=?", (generation,)).fetchone()
     if (bundle.get("format") != format6.FORMAT or bundle.get("archive_format") != 6
@@ -144,12 +159,12 @@ def _current(root, stack):
 
 
 @contextmanager
-def _read(root):
+def _read(root, progress=None):
     current = (root / "recovery").is_dir()
     if current and (root / "archive.sqlite").exists():
         raise ValueError("mixed archive formats in stopped source")
     with archive_reader.stopped(root, current=current), ExitStack() as stack:
-        source = (_current if current else _format6)(root, stack)
+        source = _current(root, stack) if current else _format6(root, stack, progress)
         if source.db.execute("PRAGMA foreign_key_check").fetchone():
             raise ValueError("broken archived reference")
         saved = source.bundle["learner"]
@@ -324,75 +339,85 @@ def provenance(data, index, recipient, fallback=0):
     return origin, version, attempted
 
 
-def _reattest(target, source, identity, entry, data, check):
-    """An attestation is a new receipt for the same executable, never a new fit."""
-    batch = matching.FittedBatch(target.index, target.snapshot, rules=[], policy=target.configuration["policy"])
-    origin, version, attempted = provenance(data, target.index, entry, source.receipt["model_version"])
-    owner = data.get("comparison_owner", identity)
-    proposal = batch.register(run=f"reattest/{owner}/{attempted}", cursor=0, entry=attempted, origin=origin,
-                              model_version=version, solver="reattest",
-                              policy="reattest/v1", rng_ref=owner, **data["binding"])
-    publication._insert(target.db, "selection_history",
-                        dict(proposal=proposal, history=encode(data["history"]).decode()))
-    group, = batch.start(prepare=False)
-    if group.binding != data["binding"]:
-        raise ValueError("attestation would change the selected executable")
-    group.recipients = (entry,)
-    qualification.attest(group, entry, check)
-    qualification.restore_extension(group, entry, check, data["qualification"].get("possible_extension"))
-    prepared = publication.prepare(group, {entry: check}, epoch=target.publisher.epoch)
-    return target.publisher.publish(prepared)[entry], proposal
-
-
-def create_history(db):
+def create_history(db, *, defer=False):
     db.execute("""CREATE TABLE historical_audits(
         id TEXT PRIMARY KEY, generation INTEGER, entry TEXT, representative INTEGER,
         status TEXT, reason TEXT, prefix INTEGER, matched INTEGER, data TEXT, verdict TEXT)""")
     db.execute("""CREATE TABLE attested_links(
         verdict TEXT REFERENCES recipient_verdicts, proposal TEXT REFERENCES fitted_proposals,
         audit TEXT UNIQUE REFERENCES historical_audits, PRIMARY KEY(verdict,proposal)) WITHOUT ROWID""")
+    if not defer:
+        _history_indexes(db)
+
+
+def _history_indexes(db):
+    db.execute("CREATE INDEX historical_reps ON historical_audits(entry) WHERE representative")
     db.execute("CREATE INDEX audit_verdict ON historical_audits(verdict)")
     db.execute("CREATE INDEX audit_queue ON historical_audits(status,entry)")
 
 
-def _rebuild(source, target, reader):
-    db = target.db
-    create_history(db)
+def _tasks(source, target):
+    guest_bytes = bytes(_native.guest_bytes())
     events = _active_events if source.publisher else _legacy_events
+    for key, data, guest, revoked in events(source):
+        data["revoked"] = bool(revoked or rewrite_failures.blocked(target.db, data.get("history")))
+        yield key, data, None if guest == guest_bytes else guest
+
+
+def _rebuild(source, target, reader, *, workers=None, progress=None):
+    progress = progress or Progress()
+    total = None
+    if not source.publisher:
+        total, = source.db.execute("SELECT count(*) FROM clean_events WHERE generation<=?",
+                                   (source.receipt["generation"],)).fetchone()
+    # Skip process startup on tiny fixtures. Epoch reactivation may read
+    # superseded lineage, so keep that separate path in the coordinator.
+    workers = 1 if source.publisher else workers or (2 if total >= 4096 else 1)
+    progress.begin("rebuild", total_events=total, workers=workers)
+    db = target.db
+    with compact.publication_transaction(db), evidence.binding_cache():
+        create_history(db, defer=True)
+        writer = AuditWriter(db, append=not source.publisher)
+        records = ordered(_tasks(source, target), source, target, reader, workers, progress)
+        with closing(records):
+            history = _write(records, target, writer, progress, total)
+        writer.flush()
+        if total is not None and total != history["events"]:
+            raise ValueError("unreconciled format-6 event count")
+        progress.begin("audit_indexes")
+        _history_indexes(db)
+        from .review import index_history
+
+        progress.begin("audit_order")
+        index_history(db)
+        return history
+
+
+def _write(records, target, writer, progress, total):
     reasons, statuses = Counter(), Counter()
     decisions = hashlib.sha256()
     reused_pairs = 0
-    for key, data, guest, revoked in events(source):
-        identity, generation, entry, representative = key
-        try:
-            prompt = target.index.prompt(entry)
-        except (KeyError, ValueError):
-            prompt = None
+    for count, (key, data, result, prepared) in enumerate(records, 1):
+        start = time.monotonic()
+        identity, _, entry, _ = key
         previous = data["qualification"]
-        old_reader = getattr(source, "previous", None)
-        if old_reader and previous.get("revision", (previous.get("coverage") or {}).get("revision")) != old_reader.revision:
-            old_reader = None
-        revoked = bool(revoked or rewrite_failures.blocked(db, data.get("history")))
-        data["revoked"] = revoked
-        inputs = dict(previous_prompt=data["prompt"], previous_binding=data["binding"],
-                      guest=guest, history=data["history"], revoked=revoked)
-        result = evidence.reassess(reader, entry, prompt, data["binding"], previous,
-                                   old_reader=old_reader, **inputs)
-        if old_reader and result["reason"] == "source_unavailable":
-            # A missing predecessor object cannot prevent fresh qualification
-            # on an otherwise authenticated replacement.
-            result = evidence.reassess(reader, entry, prompt, data["binding"], previous, **inputs)
         reused_pairs += result["prefix"]
         status, reason = result["status"], result["reason"]
-        # Absence of an executable, its source or its original is a limitation
-        # of this audit alone. Independent verified alternatives still count.
-        if not prompt:
-            status, reason = "unavailable", "prompt_unavailable"
-        elif revoked or reason in {"incompatible_history", "changed_guest", "missing_selection", "changed_execution"}:
-            status = "quarantined"
-        verdict = None
-        if status == "reusable":
-            verdict, proposal = _reattest(target, source, identity, entry, data, result["check"])
+        verdict = link = None
+        if (prepared is not None) != (status == "reusable"):
+            raise ValueError("missing or unexpected prepared attestation")
+        if prepared is not None:
+            batch, proposal = prepared
+            if (data["revoked"] or rewrite_failures.blocked(target.db, data.get("history"))
+                    or batch["binding"] != data["binding"] or list(batch["checks"]) != [entry]
+                    or len(batch["proposals"]) != 1 or batch["proposals"][0]["id"] != proposal
+                    or batch["proposals"][0]["rng_ref"] != data.get("comparison_owner", identity)
+                    or batch["proposals"][0]["solver"] != "reattest"):
+                raise ValueError("incompatible prepared attestation")
+            publication._insert(target.db, "selection_history",
+                                dict(proposal=proposal, history=encode(data["history"]).decode()))
+            verdict = writer.publish(target.publisher, batch, entry)
+            link = verdict, proposal, identity
         data.update(checkpoint=result.get("checkpoint"), coverage=result["coverage"])
         owner = data.get("comparison_owner", identity)
         if owner != identity:
@@ -400,15 +425,15 @@ def _rebuild(source, target, reader):
             for field in _ORIGINAL:
                 data.pop(field, None)
         fields = (*key, status, reason, result["prefix"], previous["matched"], encode(data).decode(), verdict)
-        db.execute("INSERT INTO historical_audits VALUES(?,?,?,?,?,?,?,?,?,?)", fields)
-        if verdict:
-            db.execute("INSERT INTO attested_links VALUES(?,?,?)", (verdict, proposal, identity))
+        writer.add(fields, link)
         decisions.update(encode(fields))
         reasons[reason] += 1
         statuses[status] += 1
-    from .review import index_history
-
-    index_history(db)
+        progress.timings["publication"] += time.monotonic() - start
+        progress.update(count, total, reusable=statuses["reusable"], pending=statuses["pending"],
+                        prefix_pairs=reused_pairs)
+    progress.update(statuses.total(), total, final=True, reusable=statuses["reusable"],
+                    pending=statuses["pending"], prefix_pairs=reused_pairs)
     return dict(events=statuses.total(), classification=dict(statuses), reasons=dict(reasons),
                 digest=decisions.hexdigest(), compatible_prefix_pairs=reused_pairs, missing_originals=reasons["missing_history"],
                 changed_splits=reasons["changed_split"], extensions=reasons["extension"] + reasons["legacy_cap"],
@@ -570,7 +595,8 @@ def _reconcile(target, bundle):
                     "SELECT count(*) FROM historical_audits").fetchone()[0])
 
 
-def _prepare(source, target, destination, archive_transfer):
+def _prepare(source, target, destination, archive_transfer, *, workers=None, progress=None):
+    progress = progress or Progress()
     revision = target.snapshot["revision"]
     db, bundle = target.db, source.bundle
     summary = source.summary.copy()
@@ -583,7 +609,10 @@ def _prepare(source, target, destination, archive_transfer):
     with compact.publication_transaction(db):
         if source.publisher:
             rewrite_failures.inherit_quarantine(source, target)
-        history = _rebuild(source, target, _native.CatalogReader(str(target.catalog)))
+        history = _rebuild(source, target, _native.CatalogReader(str(target.catalog)),
+                           workers=workers, progress=progress)
+        target.worker.verifier.validate()
+        progress.begin("pending_work")
         db.executemany("INSERT INTO proposal_templates VALUES(?,?,1)", source.db.execute(
             "SELECT period,digest FROM proposal_templates WHERE generation<=?", (source.receipt["generation"],)))
         step = summary["training_metrics"].get("optimizer_steps", 0)
@@ -602,6 +631,7 @@ def _prepare(source, target, destination, archive_transfer):
                 pending["blockers"]["unavailable_original_repairs"] = db.execute(
                     "SELECT count(*) FROM original_rechecks WHERE NOT completed").fetchone()[0]
                 break
+    progress.begin("reconcile")
     target.refresh()
     historical = dict(**history, entries=summary["sequences_solved"], programs=summary["verified_structures"])
     reconciled = _reconcile(target, bundle)
@@ -683,17 +713,24 @@ def _verify(catalog, root, expected):
     return actual
 
 
-def _retained(source, stage):
+def _retained(source, stage, progress):
+    total = sum((source.root / name).stat().st_size for name in source.assets)
+    progress.begin("rollback_copy", total_bytes=total)
+    copied = 0
     for relative, expected in source.assets.items():
         dest = stage / "history" / f'epoch-{source.receipt["epoch"]}' / relative
         dest.parent.mkdir(parents=True, exist_ok=True)
         with (source.root / relative).open("rb") as src, dest.open("xb") as out:
-            shutil.copyfileobj(src, out)
+            while chunk := src.read(1 << 20):
+                out.write(chunk)
+                copied += len(chunk)
+                progress.update(copied, total, unit="bytes")
             out.flush()
             os.fsync(out.fileno())
         if state.RecoveryPoints.digest(dest) != expected:
             raise ValueError("source changed while retaining rollback evidence")
         state.fsync_directory(dest.parent)
+    progress.update(copied, total, unit="bytes", final=True)
 
 
 def _compatible(path, report):
@@ -708,7 +745,7 @@ def _compatible(path, report):
             raise ValueError("damaged retained migration evidence")
 
 
-def _install(source, catalog, staged, destination, report):
+def _install(source, catalog, staged, destination, report, progress):
     # Keep recovery commits unreachable at NEW until the independent process
     # has validated the complete publication. The rename is the activation.
     partial = destination.with_name("." + destination.name + ".migrating")
@@ -726,8 +763,10 @@ def _install(source, catalog, staged, destination, report):
             return report["expected"]
         if partial.exists() or partial.is_symlink():
             _compatible(partial, report)
+        elif staged is None:
+            return None
         else:
-            _retained(source, staged)
+            _retained(source, staged, progress)
             with (staged / "migration.json").open("xb") as out:
                 out.write(encode(report))
                 out.flush()
@@ -735,6 +774,7 @@ def _install(source, catalog, staged, destination, report):
             state.fsync_directory(staged)
             staged.rename(partial)
             os.fsync(directory)
+        progress.begin("fresh_restore")
         verified = _verify(catalog, partial, report["expected"])
         partial.rename(destination)
         os.fsync(directory)
@@ -767,10 +807,16 @@ def _predecessor(source, supplied, destination):
             raise
         return
     source.previous = reader
+    source.previous_root = root
     source.receipt["predecessor_catalog"] = dict(revision=reader.revision, inventory=inventory)
 
 
-def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_transfer=None, previous_catalog=None):
+def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_transfer=None,
+            previous_catalog=None, workers=None, progress=False, stage=None):
+    if workers is not None and (type(workers) is not int or workers < 1):
+        raise ValueError("expected a positive migration worker count")
+    progress = Progress(progress)
+    progress.begin("validate_source")
     root, catalog = Path(state_path).resolve(), Path(catalog_path).resolve()
     destination = Path(destination_path)
     if destination.is_symlink():
@@ -779,28 +825,67 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
     for pinned in (root, catalog):
         if destination.is_relative_to(pinned) or pinned.is_relative_to(destination):
             raise ValueError("migration destination overlaps pinned inputs")
-    if digest is not None:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-    with _read(root) as source, tempfile.TemporaryDirectory(
-            dir=destination.parent if digest is not None else None) as directory:
+    with _read(root, progress) as source, ExitStack() as stack:
         _predecessor(source, previous_catalog, destination)
-        stage = Path(directory) / "import"
-        with CurrentArchive(catalog, stage, epoch=source.receipt["epoch"] + 1) as target:
-            report, summary = _prepare(source, target, destination, archive_transfer)
-            if digest is None:
-                return report
-            if report["digest"] != digest:
-                raise ValueError("preview digest does not match operation, publication or inputs")
-            if report["pending"]["blockers"]:
-                raise ValueError(f'resume the source and drain blocked work first: {report["pending"]["blockers"]}')
-            target.publish(source.bundle, summary, lambda: summary["elapsed_seconds"])
-        report["reconciled"] = _install(source, catalog, stage, destination, report)
+        if stage is not None:
+            stage = migration_stage.location(stage, source, catalog, destination, creating=digest is None)
+        if digest is not None:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+        reuse = stage is not None and digest is not None
+        if reuse:
+            report, stamps = migration_stage.approved(stage, source, catalog, destination, digest,
+                                                      archive_transfer, progress)
+            _check_approval(report, digest)
+            # Retry a completed or interrupted activation before copying work.
+            installed = _install(source, catalog, None, destination, report, progress)
+            if installed is not None:
+                progress.begin("installed")
+                return dict(report, reconciled=installed)
+        elif stage is not None:
+            catalogs = migration_stage.pins(source, catalog, progress)
+        parent = destination.parent if digest is not None else stage.parent if stage else None
+        directory = stack.enter_context(tempfile.TemporaryDirectory(dir=parent))
+        work = Path(directory) / "import"
+        progress.root = work
+        progress.begin("catalog_projection")
+        if reuse:
+            migration_stage.copy_prompts(stage, work, report)
+        with CurrentArchive(catalog, work, epoch=source.receipt["epoch"] + 1) as target:
+            if reuse:
+                source.bundle, summary = migration_stage.restore(stage, target, report, stamps, progress)
+                progress.begin("reconcile")
+                if _reconcile(target, source.bundle) != report["expected"]:
+                    raise ValueError("staged continuation disagrees with preview")
+            else:
+                report, summary = _prepare(source, target, destination, archive_transfer,
+                                           workers=workers, progress=progress)
+            if digest is not None:
+                _check_approval(report, digest)
+                progress.begin("publish")
+                target.publish(source.bundle, summary, lambda: summary["elapsed_seconds"])
+        if digest is None:
+            if stage:
+                if catalogs != migration_stage.pins(source, catalog, progress):
+                    raise ValueError("changed inputs during staged preview")
+                migration_stage.seal(stage, work, source, summary, report, catalogs, progress)
+            progress.begin("preview_complete")
+            return report
+        report["reconciled"] = _install(source, catalog, work, destination, report, progress)
+        progress.begin("installed")
         return report
+
+
+def _check_approval(report, digest):
+    if report["digest"] != digest:
+        raise ValueError("preview digest does not match operation, publication or inputs")
+    if report["pending"]["blockers"]:
+        raise ValueError(f'resume the source and drain blocked work first: {report["pending"]["blockers"]}')
 
 
 def command(args):
     result = migrate(args.state, args.catalog, args.destination, args.apply, archive_transfer=args.archive_transfer,
-                     previous_catalog=args.previous_catalog)
+                     previous_catalog=args.previous_catalog, workers=args.workers, progress=args.progress,
+                     stage=args.stage)
     print(json.dumps(result, sort_keys=True))
     return 0
 
