@@ -1,5 +1,11 @@
 # Local implementation evidence
 
+For the selected implementation and current checks see
+[selection and trade-offs](#selection-and-trade-offs) and the
+[cutover inventory](retirement.md). Earlier commands, cost comparisons
+and candidate descriptions refer to their recorded source revisions.
+The [quickstart](quickstart.md) covers the retained system.
+
 ## Baseline and inputs
 
 The reference is f722d1cf. Its src, crates and tests are identical to the
@@ -1394,3 +1400,118 @@ again. An extra tier resolved this particular loop. A separate default
 ledger reproduction stopped admitting work at 8,192 parked owners using
 only 2,896,677 logical bytes. Neither a claim nor recovering abandoned
 leases could make space. The HIP capture never reached this state.
+
+### Active limits and recovery (T275–T278)
+
+Reserve capacity for runnable owners, including work with a lease. Charge
+each owner for its manifests, pages, gaps and pins even when another owner
+shares a pin. Keep a separate total of distinct durable bytes. Parked
+obligations retain all inputs and partial evidence on disk. A paused
+maintenance job must reacquire both worker and byte capacity on resume.
+The first resume check exposed a bug here. The new count and byte
+regressions fail if a paused job can displace training work.
+
+An explicit repair pass records a cutoff, a cursor and a fuel allowance
+in the same database as the obligations. Admit one more repair per claim
+while space permits. A new failure falls beyond that pass. The same
+request survives restart. New fuel is opt-in. In saturation, wait for
+retirements to offset the last batch or give active work a round of
+service before replenishing the fresh lane. Preserve single ownership
+of each execution, FIFO ordering of competing checks and reserved turns
+for independent audits and maintenance.
+
+The monitor and portable windows distinguish queue events from finished
+programs. The change in pending work equals admissions minus retirements.
+The change in parked work equals new suspensions minus reactivations and
+canceled suspensions. Track runnable,
+blocked and repair counts together with active charges, durable bytes,
+age, first uses and completed checks. See the
+[operator contract](contracts/operations.md). A growing parked count can
+consume disk even when runnable work is stable. Repair the cause or
+authorize more fuel before explicitly retrying. Real storage exhaustion
+still stops intake.
+
+### CPU endurance and recovery (T279)
+
+Use [the pre-cutover driver](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/study/endurance.py)
+with the matching test fixtures and each build's native extension. Put
+`tests` on the import path. The driver submits 8,193 distinct proposals
+of one loop that counts to the index. The fixtures match at 0–23 and
+50,000–50,003. The latter layout exhausts the standard fuel. This stresses
+many owners sharing one computation. It does not model the distribution
+of live proposals. Every 1,024 arrivals also submit an ordinary constant.
+Keep the default 4,096 active slots and reduce the active byte budget
+to 128 KiB for this case.
+
+After all eight constants finished, 8,193 parked owners retained
+15,644,257 distinct logical bytes and used zero active seats or bytes.
+Checkpoint a fresh identity rewrite with a lease outstanding. Reopen,
+finish that proposal and check that only the first entry is trainable.
+Authorize one extra tier. Save again after 4,096 service steps and
+complete the repair pass after reopening without a new request.
+
+
+The pre-cutover run at `245386b0` and the installed wheel at `f47a366f`
+produced identical counters at every observation and identical final
+digests. Both runs admitted and retired 8,202 owners, including exactly 8,193 parking
+and 8,193 reactivation events. There were 16,388 recipient checks,
+16,384 reuses and 2 offers. No active charge, pinned object,
+pending delivery or unfinished work remained. Both databases passed
+`integrity_check`. The two counter logs had the same SHA-256 digest,
+`b7c5d886acdda6143f92b4237f32ec96e41f4c67513dc5745a9293706d40bf56`.
+Each run used a private save and counters. Builds and other checks
+shared the VM, so these runs establish correctness only.
+
+| Receipt | Value |
+|---|---|
+| feedback | `81a49d88d4c1bf7948edf48fa09a612c10c1e3217b7ae15fef1b5c9d03b53c43` |
+| generation | `2` |
+| evidence | `d275f2fe16ce6c7a843953d5294be21f366ad77c2c457e215b6dd1ea49735a5b` |
+| membership | `6880b77be86c98dd96caf303a259cb063e7729d49065bd363cf244eb07a06238` |
+| learning | `b609c4a669692608ff231fef4fa7a7e79063fdb7b1c2266f19c122dd444666a3` |
+
+For a separate default-budget check, submit 129 single-span owners to
+`WorkLedger`. Owner i pins its 4-byte little-endian ordinal repeated
+2²⁰ times. Claim each and suspend it using the pause transition.
+This retained 541,114,680 distinct logical bytes, more than twice the
+256 MiB active allowance. A fresh owner sharing the first pin survived
+closing the database mid-lease. Recover just that lease. Request repair
+and fill until the normal watermark. At 48 active owners (201,344,946
+charged bytes), 81 were still waiting. Reopen and finish each job in
+order, verifying every returned byte. All 130 owners retired, including
+the 129 repairs. All pins were released and SQLite integrity passed.
+This exercises real byte accounting and opaque pins separately from
+the fuel workload. Logical bytes exclude database and checkpoint overhead.
+
+## Selection and trade-offs
+
+The maintainer chose universal coverage, complete b-files, background
+work after an irreversible rewrite veto, opt-in review and guarded
+simplification. Throughput is one cost of those choices. The evidence
+below supports one implementation of them. It cannot establish a
+long-run improvement in learned quality. Keep the existing proposal,
+donor, assignment and solver defaults. The [cutover inventory](retirement.md)
+identifies the alternative builds, retained regression cases, exceptions
+for stored identities and rollback. This decision concerns the code.
+It does not activate a new workstation archive.
+
+| Criterion | Evidence and disposition |
+|---|---|
+| SC-001 · Exact coverage | The [range panel](comparisons.md) checked all 128 queries. The guest replay matched the independent lists on 64 archived bindings, with the same digest for isolated and concurrent readers. Keep signed ranges, shared execution and independent recipient evidence. Never substitute an arithmetic exclusion, a missed layout or a prefix-only verdict. |
+| SC-002 · Shared evaluation | A thousand eligible recipients used 24 calls on 24 positions. Reopening with cached verdicts used only the 12 origin calls. The long controls shared 1,578,727 calls across 2,078,729 comparisons. Count speculation, escalated budgets and reissued interrupted work separately. Preserve exact stamps and collision checks even where bypassing them might be cheaper. |
+| SC-003 · Honest extent | All five witnesses failed at 11,362 after 11,361 matches and earned zero weight. The valid expensive control reached 10,003 positions including index 245,060. Keep independent visible correction, source authentication and the full-end gate. Neither a sampled tail nor an exhausted prefix settles a source. See [the original-source results](#correctness-and-scale). |
+| SC-004 · Historical review | [Migration and maintenance](#stopped-state-migration-and-maintenance) cover missing sources, changed splits, provenance, duplicate and alternative supports, paused jobs and cancellation. An unchanged repeat gave no new credit or calls. Keep follow mode opt-in. Backfill takes worker capacity and can withdraw unsupported examples. |
+| SC-005 · Rewrite safety | Keep the [reviewed v6 selection](rewrites.md#follow-up-decision-before-convergence) under the live guard. Of 66 complete incremental reserve windows, 63 agreed and three exhausted together. No changed integer, changed trap or lost value was seen. The many missing original files preclude a blanket equivalence claim. Retain the original on inconclusive evidence, report fuel effects separately and withdraw dependent claims on disagreement. |
+| SC-006 · Related programs | Keep deterministic structure and model inspection. The [chronological controls](related-evidence.md) distinguish absent families from rank misses. Shape rediscovered three then two entries versus two then two for the incumbent. The extra result was family-specific. The live shortlist lost a useful donor. Keep the incumbent for edits. |
+| SC-007 · Proposal yield | [The allocation and fitter panels](policy-evidence.md) found 95 general calls in each incoming arm, identical eligible sets and some different assignments. The proposed redirection benefited from seeded parents in 17 of 21 extra first admissions. Mature timing failed isolation. Preserve the fast fitter, Z3, independent draws, existing stateful share and optional donor behavior. No alternative demonstrated a sustained yield advantage on held-back families. |
+| SC-008 · Sustainable service | Keep one durable scheduler. [Arrival controls](#paced-arrivals-t240) cost more than a non-durable independent loop. [Matched replay](#matched-cpu-replay-t269t273) restored first use on turn 4 versus 43 with identical eventual receipts and model bytes on the long veto. In the third HIP window runnable work still grew. The endurance checks remove a deterministic stall. They cannot establish a sustainable arrival rate. Track pressure, completed work, credit uptake and disk growth in ordinary monitoring. |
+| SC-009 · Recovery | Keep format-6 preview and one-way import, then use only paired checkpoints. Retain the stopped source for historical replay. Test model, optimizer, data position, RNG, unfinished work and eligibility on both sides of restart. The reader cannot infer total migration cost for the workstation. No automatic conversion or in-place downgrade. |
+| SC-010 · Evidence | The [replay controls](#paired-arrivals-and-scheduling-controls) and profile fault tests preserve zero discoveries, overruns, missing optional data, interruptions and verified partner observations. A changed source cannot join a previous run. Disagreement excludes the affected candidate. Preserve resumable profiling and the historical driver revisions. |
+
+The three already completed HIP system windows supplied 91.82, 91.13
+and 91.37 measured seconds. They identified execution storage pressure,
+admission starvation and remaining backlog respectively. All were useful
+despite the limited intervals. No device time was requested for this
+cutover. The third window predates the parked-work fix. There is no
+post-cutover device rate. Check the existing monitor during normal use
+before considering any additional device experiment.
