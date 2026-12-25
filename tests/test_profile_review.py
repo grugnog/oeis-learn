@@ -193,33 +193,43 @@ def test_worker_and_storage_counters_are_portable(profile_cli, tmp_path):
         review.validate(manifest, saved)
 
 
-def test_solver_deadlines_follow_fits_across_reports(profile_cli, tmp_path):
+def test_solver_deadlines_follow_fits_across_reports(profile_cli, catalog, tmp_path):
+    from fixtures.admission import proposal
     from fixtures.profile import NS, live
     from oeis_learn.attribution import SolverProfile
+    from oeis_learn.evaluation import FittedReplay
     import profile_review as review
 
     profile = SolverProfile()
     rows = [live(10 + i, i + 1) for i in range(3)]
     for row in rows:
         row["settings_history"] = [dict(settings={"solver_fit_seconds": 30})]
-        row["pending_by_stage"].update(solver=0, admit=0, cross_admit=0)
-    profile.complete(101, NS, "fitted")
-    rows[0]["profile_solver"] = profile.report()
-    # A warm-up fit published after the boundary must not get credit.
-    profile.visible(101, True)
-    profile.published(101, "admit", True, True)
-    profile.complete(102, NS // 10, "fitted")
-    profile.visible(102, False)
-    profile.complete(103, NS // 10 + 1, "inconsistent")
-    profile.complete(104, 2 * NS, "fitted")
-    profile.recipient(104, 105)
-    profile.recipient(104, 106)
-    profile.visible(104, True)
-    rows[1]["profile_solver"] = profile.report()
-    profile.published(104, "admit", True, False)
-    profile.published(105, "cross_admit", True, True)
-    profile.published(106, "cross_admit", False, False)
-    rows[2]["profile_solver"] = profile.report()
+        row["pending_by_stage"].update(solver=0, evaluation=0)
+
+    # The warm-up program solves only the shorter origin. Its later
+    # publication must not count toward the measured solver interval.
+    root = catalog({"A000001": [(i, i) for i in range(24)],
+                    "A000002": [(i, i) for i in range(25)],
+                    "A000003": [(i, i + (i == 24)) for i in range(25)]})
+    with FittedReplay(root, tmp_path / "state", slice_limit=7) as run:
+        run.solver_profile = profile
+
+        def fit(cursor, elapsed, structure, assignment=()):
+            profile.complete(cursor, elapsed, "fitted")
+            run.enqueue([proposal(cursor, structure, assignment, solver="solver")])
+
+        fit(101, NS, "(program (return (select (lt $index (param.get p0)) $index (int 0))))", ["24"])
+        rows[0]["profile_solver"] = profile.report()
+        run.drain()
+        fit(102, NS // 10, "(program (return (int 0)))")
+        run.drain()
+        profile.complete(103, NS // 10 + 1, "inconsistent")
+        fit(104, 2 * NS, "(program (return $index))")
+        while 104 not in profile.matched:
+            assert run.step()
+        rows[1]["profile_solver"] = profile.report()
+        run.drain()
+        rows[2]["profile_solver"] = profile.report()
     assert not profile.pending
     for row in rows[1:]:
         row["profile_flow"].update({"solver.entered": 5, "solver.exited": 5,

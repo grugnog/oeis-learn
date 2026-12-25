@@ -519,7 +519,7 @@ def render(summary):
         for diagnostic in summary["diagnostics"]:
             if diagnostic["pass"] != name:
                 continue
-            if diagnostic["kind"] == "handoffs" and "cross_target_mode" in info:
+            if diagnostic["kind"] == "handoffs" and "delays" in diagnostic:
                 lines.extend(workload.latency_lines(diagnostic))
             if diagnostic["kind"] in ("python","native"):
                 unit = "wall samples" if name == "python" else "sampled user CPU ns"

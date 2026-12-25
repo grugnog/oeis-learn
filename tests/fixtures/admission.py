@@ -40,8 +40,8 @@ _CASES = {
 }
 
 
-def proposal(cursor=1, structure="(program (return $index))", assignment=(), entry="A000001"):
-    return dict(run="fits", cursor=cursor, entry=entry, solver="fast", model_version=1,
+def proposal(cursor=1, structure="(program (return $index))", assignment=(), entry="A000001", *, solver="fast"):
+    return dict(run="fits", cursor=cursor, entry=entry, solver=solver, model_version=1,
                 policy="fit", origin=attribution.origin("model"), rng_ref=str(cursor),
                 structure=structure, assignment=list(assignment))
 

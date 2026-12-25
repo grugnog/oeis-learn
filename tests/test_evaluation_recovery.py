@@ -7,6 +7,7 @@ import sqlite3
 
 import pytest
 
+from fixtures.admission import proposal
 from oeis_learn import _native, attribution, matching, rewrite, state
 from oeis_learn.evaluation import CurrentArchive, FittedReplay, unpack
 from oeis_learn.obligations import WorkLedger, WorkPressure
@@ -15,12 +16,6 @@ from oeis_learn.obligations import WorkLedger, WorkPressure
 ENTRY = "A000001"
 IDENTITY = "(program (return $index))"
 PADDED = "(program (return (add $index (int 0))))"
-
-
-def proposal(n=1, source=IDENTITY, entry=ENTRY, solver="fast"):
-    return dict(run="fits", cursor=n, entry=entry, solver=solver, model_version=1,
-                policy="fit", origin=attribution.origin("model"), rng_ref=str(n),
-                structure=source, assignment=[])
 
 
 def test_visible_choice_precedes_guard_even_on_reversed_delivery(catalog, tmp_path, monkeypatch):
@@ -378,7 +373,7 @@ def test_per_binding_guard_failure_and_group_fallback(catalog, tmp_path, monkeyp
         return advance(reader, group, request, entry, *args, **kwargs)
     monkeypatch.setattr(rewrite, "_compare_slice", fail)
     with FittedReplay(root, tmp_path / "state", max_pending=1) as session:
-        session.enqueue([proposal(1, PADDED), proposal(2, "(program (return (sub $index (int 0))))", other)])
+        session.enqueue([proposal(1, PADDED), proposal(2, "(program (return (sub $index (int 0))))", entry=other)])
         session.drain()
         decisions = dict(session.db.execute("SELECT disposition,scopes FROM rewrite_decisions"))
         assert set(decisions) == {"group_fallback", "inconclusive"}

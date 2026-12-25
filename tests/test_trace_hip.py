@@ -168,8 +168,9 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile_cli, tmp_pat
         assert counters["used"] > 0 and "used_entries" in counters
         assert detailed["flow"]["wasm.executions"] > 0
         assert detailed["flow"]["evaluation.completed"] > 0
-        assert b"Original-source verification" in archive.read("review.md")
-        assert b"Worker latency" in archive.read("review.md")
+        report = archive.read("review.md")
+        assert b"Original-source verification" in report
+        assert b"Worker latency" in report and b"| evaluation | service |" in report
 
 
 def test_image_pin_requires_checkout_revision_and_bare_podman_id(profile_cli, monkeypatch):
