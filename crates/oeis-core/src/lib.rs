@@ -1,6 +1,5 @@
 pub mod catalog;
 pub mod comparison;
-pub mod discovery;
 pub mod donors;
 pub mod features;
 pub mod fit;

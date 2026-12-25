@@ -88,15 +88,10 @@ When sharing OEIS data, credit The On-Line Encyclopedia of Integer Sequences, li
 
 ## Getting started
 
-CPU and HIP share one training path. Rust owns the live work database,
-schedules isolated workers and checks their replies in the order received.
-Python drives the model, search and operator commands. The learner checks
-its examples against current evidence before each update and records the
-examples used with the resulting model version. Older saves retain their
-aggregate counts.
-
-Use Linux with `/proc`, `pidfd_open` and `memfd_create`. Source builds
-also need the zlib development files (`zlib1g-dev` on Debian and Ubuntu).
+CPU and HIP share the [same training implementation](specs/007-optimize-discovery-throughput/quickstart.md).
+Rust schedules isolated worker processes and manages retained search
+state. Workers reuse WebAssembly results in memory and store verified
+results in SQLite. Use Linux with `/proc`, `pidfd_open` and `memfd_create`.
 On HIP, the GPU handles the model and CPU workers fit and check programs.
 A new run needs a pinned [catalog](#building-a-catalog) and a writable state directory.
 Use a separate state directory for each independent run. The examples below

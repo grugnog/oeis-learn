@@ -36,8 +36,8 @@ def search(catalog, tmp_path):
         session.save({})  # fixed-input replay without a learner
         with torch.random.fork_rng():
             torch.manual_seed(51)
-            session.save(dict(bundle=dict(learner=Learner("cpu").capture())),
-                         summary=dict(model_version=0, save_generation=2))
+            session.save(dict(bundle=dict(learner=Learner("cpu").capture()),
+                              summary=dict(model_version=0, save_generation=2)))
         session.publisher.publish(withdraw=[row[0] for row in session.db.execute(
             "SELECT verdict FROM current_support WHERE entry='A000002'")])
         session.save({})

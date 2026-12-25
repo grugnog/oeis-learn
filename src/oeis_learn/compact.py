@@ -86,6 +86,28 @@ def refresh_example(db, entry, structure, generation):
     return winner[0]
 
 
+def activate(db, entry, structure, verdict, proposal, generation):
+    from .attribution import admission_events
+
+    seen = {row[0] for row in db.execute("""SELECT DISTINCT m.kind FROM membership_events m
+        JOIN recipient_verdicts v ON v.id=m.verdict WHERE v.entry=?
+        AND m.kind IN ('first_historical','first_current')""", (entry,))}
+    active = db.execute("SELECT 1 FROM current_examples WHERE entry=? LIMIT 1", (entry,)).fetchone()
+    incumbent = db.execute("SELECT verdict FROM current_examples WHERE entry=? AND structure=?",
+                           (entry, structure)).fetchone()
+    winner = refresh_example(db, entry, structure, generation)
+    historical = "first_historical" in seen
+    if not historical and db.execute("SELECT 1 FROM sqlite_schema WHERE name='historical_audits'").fetchone():
+        historical = bool(db.execute("SELECT 1 FROM historical_audits WHERE entry=? AND representative LIMIT 1",
+                                     (entry,)).fetchone())
+    # Migration publishes a re-attestation before inserting its history row.
+    solver, = db.execute("SELECT solver FROM origin_summary WHERE proposal=?", (proposal,)).fetchone()
+    kinds = admission_events(historical=historical or solver == "reattest", admitted="first_current" in seen,
+                             active=bool(active), improved=bool(incumbent) and winner == verdict)
+    db.executemany("INSERT INTO membership_events VALUES(?,?,?,?)",
+                   ((verdict, kind, proposal, generation) for kind in kinds))
+
+
 def withdraw(db, verdict, generation):
     row = db.execute("""SELECT v.entry,e.structure,v.proposal,json_extract(v.result,'$.eligible')
         FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id=v.evaluation

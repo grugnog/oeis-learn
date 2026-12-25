@@ -274,10 +274,9 @@ def test_resume_preserves_mixed_width_updates():
                 terms = [(str(x - 3), str((-123456789) ** x)) for x in range(n + 1)]
                 yield str(n), (terms, target, i / (i + 4))
 
-        def sample_batch(self, rng, sizes, version):
-            draws = [draw for size in sizes for draw in self.sample_examples(rng, size)]
-            self.labels.extend(row[1] for _, row in draws)
-            return [entry for entry, _ in draws], draws
+        def receipt(self, entry, row):
+            self.labels.append(row[1])
+            return entry
 
         def apply(self, sampled, version, step):
             assert sampled

@@ -3,10 +3,6 @@ use super::{
     process::Process,
     transport::{frame, Decoder, MAX},
 };
-use crate::discovery::{
-    session::{Prepare, Prepared},
-    workers::Issued,
-};
 use rustix::{
     event::{poll, PollFd, PollFlags},
     time::{clock_gettime, ClockId, Timespec},
@@ -61,7 +57,6 @@ impl Publications {
 }
 
 pub struct Reply {
-    pub prepared: Option<Receiver<Prepared>>,
     pub id: u64,
     pub event: u8,
     pub at: u64,
@@ -77,7 +72,6 @@ pub struct Reply {
     pub stamp: u64,
 }
 pub struct Request {
-    pub prepare: Option<(u64, Issued, Prepare)>,
     pub bytes: Vec<u8>,
     pub replies: usize,
     pub wall: u64,
@@ -94,7 +88,6 @@ struct Slot {
     child: Process,
     output: Sender<Reply>,
     queue: VecDeque<Request>,
-    prepare: Option<(u64, Issued, Prepare)>,
     request: u64,
     sending: Vec<u8>,
     offset: usize,
@@ -120,7 +113,6 @@ impl Slot {
             child,
             output,
             queue: VecDeque::new(),
-            prepare: None,
             request: 0,
             sending: frame(0, 0, 0, &intro),
             offset: 0,
@@ -149,7 +141,6 @@ impl Slot {
         }
         if let Some(request) = self.queue.pop_front() {
             self.request += 1;
-            self.prepare = request.prepare;
             let next = frame(0, self.request, 0, &request.bytes);
             if self.offset < self.sending.len() {
                 // Start the queued request's transport budget even when the
@@ -184,20 +175,7 @@ impl Slot {
         wake: Option<Wake>,
         stamp: u64,
     ) -> io::Result<()> {
-        let mut data = data;
-        let prepared = if event == 2 {
-            self.prepare.take().and_then(|(token, issued, endpoint)| {
-                if token == self.request {
-                    endpoint.offer(issued, &mut data, stamp)
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
         let reply = Reply {
-            prepared,
             id: self.request,
             event,
             at,
@@ -449,7 +427,7 @@ impl Supervisor {
         }
         self.command(Command::Send(id, requests))
     }
-    pub fn collect(&mut self, id: u64) -> Vec<Reply> {
+    pub fn collect(&self, id: u64) -> Vec<Reply> {
         self.replies
             .get(&id)
             .map(|rx| rx.try_iter().collect())

@@ -1,6 +1,6 @@
 # Validate the coordinator on CPU
 
-Use Linux with `/proc`, `pidfd_open`, `memfd_create`, a C linker, zlib development files, Git,
+Use Linux with `/proc`, `pidfd_open`, `memfd_create`, a C linker, Git,
 Rustup and CPython 3.12. Run from a clean checkout. Use a separate
 environment and private writable state for each revision. Never use a
 running study. For the measured revisions, costs and decision, see
@@ -160,7 +160,7 @@ rejections. Historical queries must stay bound to their requested generation.
 
 For **reference-only** reproduction of the 8,193-proposal stress case,
 use an installation of `8560932b` and a clone with the historical driver.
-It uses private temporary state and the former Python test interface.
+It uses private temporary state and the original Python test interface.
 
 ```bash
 driver="$(mktemp -d)"

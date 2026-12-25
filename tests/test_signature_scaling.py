@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import time
 from contextlib import closing
 
@@ -37,7 +38,7 @@ def test_fixed_probe_stream(tmp_path, history, capsys, catalog):
     with matching.open_ranges(directory, receipt) as mapping:
         index = _native.CatalogIndex(mapping, receipt["digest"])
     calls, rates = [], {}
-    with closing(_native.Store(":memory:")) as db:
+    with closing(sqlite3.connect(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
 
         def verify(cache, cursor):

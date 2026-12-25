@@ -29,8 +29,7 @@ def test_current_listing_uses_sealed_support_and_counts_entries_once(catalog, tm
     snapshot, evaluate = evaluated(catalog, tmp_path)
     state = tmp_path / "current"
     points = RecoveryPoints(state)
-    from oeis_learn import _native
-    with closing(_native.Store(":memory:")) as db:
+    with closing(sqlite3.connect(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         ids = publisher.publish(publication.prepare(*evaluate()))
         more = publisher.publish(publication.prepare(*evaluate(2, assignment=["80", "1"])))

@@ -246,31 +246,3 @@ def test_migration_requires_drained_loop_probes_before_retiring_the_queue():
     assert pending["blockers"] == {"drain_loop_probes": 2}
     assert search["parent_blocks"] == []
     assert set(search).isdisjoint({"parents", "coverage", "ordinary_since_optional", "probed_layouts"})
-
-
-def test_stopped_predecessor_can_be_relocated_and_opened_after_activation(
-        stopped_publication, tmp_path, monkeypatch):
-    from oeis_learn import archive_reader, state
-
-    src = stopped_publication
-    before = _unchanged_files(src.state)
-    original_connect = sqlite3.connect
-
-    def forbid_live_python_connection(path, *args, **kwargs):
-        assert "current.sqlite" not in str(path)
-        return original_connect(path, *args, **kwargs)
-
-    monkeypatch.setattr(sqlite3, "connect", forbid_live_python_connection)
-    destination = tmp_path / "new"
-    preview = migration.migrate(src.state, src.catalog, destination)
-    migration.migrate(src.state, src.catalog, destination, digest=preview["digest"])
-    old = src.state.rename(tmp_path / "relocated")
-    with closing(archive_reader.immutable_image(old / "archive.sqlite")) as db:
-        publication, summary, filename = format6.publication(db)
-        bundle = format6.load_checkpoint(old / filename, publication["checkpoint_digest"])
-        assert bundle["learner"]["version"] == summary["model_version"]
-        assert summary["qualification_policy"] == format6.POLICY
-    assert _unchanged_files(old) == before
-    selected, rejected = state.RecoveryPoints(destination).record()
-    assert not rejected and selected["generation"] == 1
-    assert state.saved_status(destination)["model_version"] == summary["model_version"]

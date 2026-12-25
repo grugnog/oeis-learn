@@ -1,12 +1,7 @@
 use super::{
-    scheduler,
+    scheduler::{self, Obligation, Spans},
     supervisor,
     transport::{Advance, Receipt},
-};
-use crate::discovery::{
-    receipt::Context,
-    session::PreparationThread,
-    workers::{Assignments, Issued, PreparedAdvance},
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 use std::{io, os::fd::AsRawFd};
@@ -74,69 +69,28 @@ impl Scheduler {
         self.0.next_stage(lane)
     }
 }
-#[derive(IntoPyObject)]
-enum Body {
-    #[pyo3(transparent)]
-    Wire(Vec<u8>),
-    #[pyo3(transparent)]
-    Prepared(PreparedAdvance),
-}
 type Event = (
     u64,
     u8,
     u64,
     u64,
     bool,
-    Body,
+    Vec<u8>,
     u64,
     usize,
     Option<u64>,
     (u64, u64, Option<(u64, bool)>, u64),
 );
-fn events(id: u64, rows: Vec<supervisor::Reply>, issued: &mut Assignments) -> Vec<Event> {
+fn events(rows: Vec<supervisor::Reply>) -> Vec<Event> {
     rows.into_iter()
-        .map(|mut r| {
-            let checked = if r.event == 2 {
-                issued
-                    .take(id, r.id)
-                    .and_then(|assignment| match assignment {
-                        Some(bound) => match r.prepared {
-                            Some(job) => {
-                                match job.recv().map_err(|_| "preparation thread exited")?? {
-                                    Ok(advance) => Ok(Some(advance)),
-                                    Err(wire) => {
-                                        r.data = wire;
-                                        Ok(None)
-                                    }
-                                }
-                            }
-                            None => bound.prepare(&r.data, r.stamp),
-                        },
-                        None => Ok(None),
-                    })
-            } else {
-                if r.event == 7 || r.event == 8 {
-                    issued.retire(id);
-                }
-                Ok(None)
-            };
-            let body = match checked {
-                Ok(Some(ready)) => Body::Prepared(ready),
-                Ok(None) => Body::Wire(r.data),
-                Err(_) => {
-                    // Preserve the prefix. The owner will retire the seat
-                    // and return the unstarted suffix to its original queue.
-                    r.event = 9;
-                    Body::Wire(Vec::new())
-                }
-            };
+        .map(|r| {
             (
                 r.id,
                 r.event,
                 r.at,
                 r.elapsed,
                 r.started,
-                body,
+                r.data,
                 r.sent,
                 r.size,
                 r.peak,
@@ -152,21 +106,13 @@ fn events(id: u64, rows: Vec<supervisor::Reply>, issued: &mut Assignments) -> Ve
 }
 
 #[pyclass(unsendable)]
-struct Supervisor(
-    supervisor::Supervisor,
-    Assignments,
-    Option<PreparationThread>,
-);
+struct Supervisor(supervisor::Supervisor);
 #[pymethods]
 impl Supervisor {
     #[new]
     #[pyo3(signature = (measured=false))]
     fn new(measured: bool) -> io::Result<Self> {
-        Ok(Self(
-            supervisor::Supervisor::new(measured)?,
-            Assignments::default(),
-            None,
-        ))
+        supervisor::Supervisor::new(measured).map(Self)
     }
     fn fileno(&self) -> i32 {
         self.0.wake.as_raw_fd()
@@ -186,7 +132,6 @@ impl Supervisor {
             batch
                 .into_iter()
                 .map(|(bytes, replies, wall, fit)| supervisor::Request {
-                    prepare: None,
                     bytes,
                     replies,
                     wall,
@@ -195,71 +140,17 @@ impl Supervisor {
                 .collect(),
         )
     }
-    fn send_checks(
-        &mut self,
-        id: u64,
-        first: u64,
-        batch: Vec<(Vec<u8>, usize, u64, u64)>,
-        contexts: Vec<(Context, usize)>,
-    ) -> PyResult<()> {
-        if batch.len() != contexts.len() || batch.iter().any(|r| r.1 != 1) {
-            return Err(PyValueError::new_err("invalid evaluation reservation"));
-        }
-        // Fitting and recovery-only supervisors need no evaluation thread.
-        if self.2.is_none() {
-            self.2 = Some(PreparationThread::start()?);
-        }
-        let endpoint = self.2.as_ref().unwrap().endpoint();
-        self.1
-            .reserve(
-                id,
-                first,
-                contexts
-                    .into_iter()
-                    .map(|(context, limit)| Issued { context, limit })
-                    .collect(),
-            )
-            .map_err(PyValueError::new_err)?;
-        let requests = batch
-            .into_iter()
-            .enumerate()
-            .map(|(i, (bytes, replies, wall, fit))| {
-                let token = first + i as u64;
-                let prepare = self
-                    .1
-                    .lookup(id, token)
-                    .map(|issued| (token, issued, endpoint.clone()));
-                supervisor::Request {
-                    bytes,
-                    replies,
-                    wall,
-                    fit,
-                    prepare,
-                }
-            })
-            .collect();
-        if let Err(e) = self.0.send(id, requests) {
-            self.1.retire(id);
-            return Err(e.into());
-        }
-        Ok(())
+    fn collect_many(&mut self, ids: Vec<u64>) -> Vec<Vec<Event>> {
+        ids.into_iter()
+            .map(|id| events(self.0.collect(id)))
+            .collect()
     }
-    fn collect_many(&mut self, py: Python<'_>, ids: Vec<u64>) -> Vec<Vec<Event>> {
-        py.detach(|| {
-            ids.into_iter()
-                .map(|id| events(id, self.0.collect(id), &mut self.1))
-                .collect()
-        })
-    }
-    fn collect(&mut self, py: Python<'_>, id: u64) -> Vec<Event> {
-        py.detach(|| events(id, self.0.collect(id), &mut self.1))
+    fn collect(&mut self, id: u64) -> Vec<Event> {
+        events(self.0.collect(id))
     }
     fn stop(&mut self, py: Python<'_>, id: u64) -> io::Result<Vec<Event>> {
-        py.detach(|| {
-            let result = self.0.stop(id).map(|rows| events(id, rows, &mut self.1));
-            self.1.retire(id);
-            result
-        })
+        let s = &mut self.0;
+        py.detach(move || s.stop(id)).map(events)
     }
 }
 
@@ -384,9 +275,97 @@ impl AdvanceReceiver {
     }
 }
 
+#[pymethods]
+impl Obligation {
+    #[new]
+    fn from_parts(
+        work_id: String,
+        versions: Vec<u8>,
+        queue: String,
+        cursor: u64,
+        spans: Spans,
+        refs: Vec<Vec<u8>>,
+    ) -> PyResult<Self> {
+        Self::new(work_id, versions, queue, cursor, spans, refs).map_err(PyValueError::new_err)
+    }
+    #[staticmethod]
+    fn restore(blob: &[u8]) -> PyResult<Self> {
+        Self::decode(blob).map_err(PyValueError::new_err)
+    }
+    fn to_bytes(&self) -> PyResult<Vec<u8>> {
+        self.encode().map_err(PyValueError::new_err)
+    }
+    #[getter]
+    fn work_id(&self) -> &str {
+        &self.id
+    }
+    #[getter]
+    fn demand(&self) -> &str {
+        &self.demand
+    }
+    #[getter]
+    fn versions(&self) -> &[u8] {
+        &self.versions
+    }
+    #[getter]
+    fn queue(&self) -> &str {
+        &self.queue
+    }
+    #[getter]
+    fn cursor(&self) -> u64 {
+        self.cursor
+    }
+    #[getter]
+    fn spans(&self) -> Spans {
+        self.spans.clone()
+    }
+    #[getter]
+    fn refs(&self) -> Vec<Vec<u8>> {
+        self.refs.clone()
+    }
+    fn continued(
+        &self,
+        cursor: u64,
+        limit: u64,
+        queue: String,
+        spans: Spans,
+        refs: Vec<Vec<u8>>,
+    ) -> PyResult<Self> {
+        self.successor(cursor, limit, queue, spans, refs)
+            .map_err(PyValueError::new_err)
+    }
+    fn partition(&self, child: String, count: u64) -> PyResult<(Self, Self)> {
+        self.split(child, count).map_err(PyValueError::new_err)
+    }
+    fn combine(&self, other: &Self) -> PyResult<Self> {
+        self.merge(other).map_err(PyValueError::new_err)
+    }
+    fn contains(&self, request: &Self) -> PyResult<bool> {
+        self.includes(request).map_err(PyValueError::new_err)
+    }
+}
+
+#[pyfunction]
+fn reserved_queue(turn: u64) -> Option<&'static str> {
+    scheduler::reserved_queue(turn)
+}
+
+#[pyfunction]
+fn work_transition(
+    previous: supervisor::LeaseState,
+    event: &str,
+    now: u64,
+    allowances: Vec<u64>,
+) -> PyResult<supervisor::LeaseState> {
+    supervisor::work_transition(previous, event, now, &allowances).map_err(PyValueError::new_err)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(advance_frames, m)?)?;
     m.add_class::<AdvanceReceiver>()?;
+    m.add_class::<Obligation>()?;
+    m.add_function(wrap_pyfunction!(reserved_queue, m)?)?;
+    m.add_function(wrap_pyfunction!(work_transition, m)?)?;
     m.add_class::<Scheduler>()?;
     m.add_class::<Supervisor>()
 }

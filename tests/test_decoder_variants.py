@@ -188,10 +188,12 @@ def test_current_writer_restored_cpu_draws_ignore_requested_device_variant(monke
     class Archive:
         revision, examples = prompt["revision"], 1
 
-        def sample_batch(self, rng, sizes, version):
-            assert sizes == (1,)
-            row = terms, json.loads(_native.tokens("(program (return $index))")), 0.2
-            return [prompt["entry"]], [(prompt["entry"], row)]
+        def sample_examples(self, rng, size):
+            assert size == 1
+            yield prompt["entry"], (terms, json.loads(_native.tokens("(program (return $index))")), 0.2)
+
+        def receipt(self, entry, row):
+            return entry
 
         def apply(self, sampled, version, step):
             assert sampled == [prompt["entry"]]

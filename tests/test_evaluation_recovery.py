@@ -3,6 +3,7 @@
 from contextlib import closing
 import json
 import random
+import sqlite3
 
 import pytest
 
@@ -86,7 +87,7 @@ def test_blocked_reserve_and_bounded_failure_retry(catalog, tmp_path):
         assert session.retry() == 1
         session.drain()
         assert not session.ledger.pending() and session.publisher.generation == 1
-    with closing(_native.Store(":memory:")) as db:
+    with closing(sqlite3.connect(":memory:")) as db:
         ledger = WorkLedger(db, max_pending=1, max_bytes=4096)
         for label in ("park", "fresh"):
             ledger.submit(label, b"v1", [(0, 1)], results=(b"x" * 3200 + label.encode(),))
@@ -314,7 +315,7 @@ def test_stable_support_compact_repeats_and_learning(catalog, tmp_path):
             assert monitor.report()["repeat"] == 18
             assert monitor.report()["first_current"] == 9
             assert monitor.report()["by_route"][attribution.CROSS] == 8
-            draws, _ = arc.view.sample_batch(random.Random(91), (3,), 0)
+            draws = [arc.view.receipt(*draw) for draw in arc.view.sample_examples(random.Random(91), 3)]
             assert arc.view.apply(draws, 0, lambda: None)
             usage = arc.publisher.learning()
             for key in ("offered", "sampled", "used"):
@@ -816,7 +817,7 @@ def test_claim_and_reply_batches_do_not_expose_uncommitted_work(catalog, tmp_pat
             assert not live.db.in_transaction
 
     incoming = [dict(proposal(i, "(program (return (param.get p0)))"), assignment=[str(i)]) for i in (1, 2, 3)]
-    with FittedReplay(root, state, detailed=True) as live, closing(_native.Store(state / "current.sqlite", readonly=True)) as reader:
+    with FittedReplay(root, state, detailed=True) as live, closing(sqlite3.connect(state / "current.sqlite")) as reader:
         assert live.enqueue(incoming) == 3
         live.save({})
         with pytest.raises(OSError, match="broken queue"):
@@ -1029,7 +1030,7 @@ def test_reply_releases_replacement_leases_once_after_commit(catalog, tmp_path, 
 
     pool.submit = submit
     with FittedReplay(root, state, detailed=True, slice_limit=32) as live, closing(
-            _native.Store(state / "current.sqlite", readonly=True)) as reader:
+            sqlite3.connect(state / "current.sqlite")) as reader:
         live.enqueue([proposal()])
         lease = live.claim()
         replies = [(live.job(lease), (live.execute(lease), 1, 1))]
@@ -1049,6 +1050,9 @@ def test_reply_releases_replacement_leases_once_after_commit(catalog, tmp_path, 
         live.complete_batch([(live.job(lease), (live.execute(lease), 1, 1))], refill=(pool, 1))
         assert len(sent) == 1 and sent[0]["lease"].cursor == 1
         assert live.stats()["sql_reply_batches"] == live.stats()["sql_refill_items"] == 1
+        assert live.stats()["service_" + lease.queue] == 1
+        for field in ("completion_to_commit_ns", "release_ns", "refill_ns"):
+            assert live.profile[lease.queue + "." + field]["count"] == 1
         assert not live.stats()["sql_claim_batches"]
         # An unsent replacement must be interruptible without undoing
         # the already visible response or leaking a lease.
@@ -1082,36 +1086,18 @@ def test_first_optimizer_use_matches_the_offer_window_across_resume(catalog, tmp
         live.drain()
         view = live.publisher.training()
         new = view.support[ENTRY, PADDED]
-        def sample(view, version, *wanted):
-            # Select a reproducible CPython stream for this exact grouped draw.
-            for seed in range(1000):
-                rng = random.Random(seed)
-                choices = []
-                for _ in wanted:
-                    entry, = rng.sample(view.entry_ids, 1)
-                    choices.append(view.receipt(entry, rng.choice(view.training_rows[entry])))
-                if tuple(choices) == wanted:
-                    batch, rows = view.sample_batch(random.Random(seed), (1,) * len(wanted), version)
-                    assert [view.receipt(*row) for row in rows] == choices
-                    return batch
-            pytest.fail("no reproducible draw")
-
-        canceled = sample(view, 0, new)
-        assert _native.authorize_update(live.db, canceled, 0)
-        _native.finish_update(live.db, canceled, False)
-        with pytest.raises(ValueError, match="consumed"):
-            _native.finish_update(live.db, canceled, True)
-        assert view.apply(sample(view, 0, old), 0, lambda: None)
+        with pytest.raises(RuntimeError):
+            view.apply([new], 0, lambda: (_ for _ in ()).throw(RuntimeError("no update")))
+        assert view.apply([old, old], 0, lambda: None)
         before = snapshot()
-        assert view.apply(sample(view, 1, old, old, new, new), 1, lambda: None)
+        assert view.apply([old, new, new], 1, lambda: None)
         closing = snapshot()
         live.save({})
     with FittedReplay(root, state, rules=[], restore=True) as live:
         view = live.publisher.training()
-        assert view.apply(sample(view, 2, new), 2, lambda: None)
-        pending = sample(view, 3, new)
+        assert view.apply([new], 2, lambda: None)
         live.publisher.publish(withdraw=[new])
-        assert not view.apply(pending, 3, lambda: None)
+        assert not view.apply([new], 3, lambda: None)
         end = snapshot()
 
         def measure(a, b):
@@ -1145,24 +1131,11 @@ def test_legacy_learning_use_keeps_unknown_first_step_after_new_draw(catalog, tm
         live.drain()
         view = live.publisher.training()
         support = view.support[ENTRY, IDENTITY]
-        # Reconstruct the aggregate-only predecessor, which recorded neither
-        # draw order nor the first successful step for this support.
-        list(view.sample_examples(random.Random(1), 1))
-        live.db.execute("UPDATE learning_state SET step=1,version=1,used=1")
-        live.db.execute("UPDATE learning_entries SET used=1")
-        live.db.execute("UPDATE discovery_totals SET uses=1")
-        live.db.execute("UPDATE learning_use SET used=1,applied_generation=?,step=1,model_version=1",
-                        (view.generation,))
+        assert view.apply([support], 0, lambda: None)
         live.db.execute("ALTER TABLE learning_use DROP COLUMN first_step")
         live.save({})
     with FittedReplay(root, state, restore=True) as live:
-        from oeis_learn import training_snapshot
-
-        view = live.publisher.training()
-        batch, _ = view.sample_batch(random.Random(2), (1,), 1)
-        assert view.apply(batch, 1, lambda: None)
-        assert training_snapshot.learning_step(live.db, 1) is None
-        assert training_snapshot.step_coverage(live.db)["first"] == 2
+        assert live.publisher.training().apply([support], 1, lambda: None)
         used = live.publisher.learning()["by_verdict"][support]
         assert used["used"] == used["step"] == 2 and used["first_step"] is None
 

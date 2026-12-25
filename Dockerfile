@@ -1,6 +1,6 @@
 FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS native
 
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl zlib1g-dev \
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 ENV CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup PATH="/opt/cargo/bin:${PATH}"
 WORKDIR /build

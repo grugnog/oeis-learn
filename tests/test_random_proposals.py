@@ -57,44 +57,6 @@ def test_same_count_substitution_blocks_restart(catalog, tmp_path):
             pytest.fail("accepted changed proposal identity")
 
 
-def test_template_promotion_requires_writer_transaction_and_rolls_back():
-    from contextlib import closing
-    from types import SimpleNamespace
-
-    import pytest
-    from oeis_learn.compact import publication_transaction
-
-    with closing(_native.Store(":memory:")) as db:
-        db.executescript("""
-            CREATE TABLE templates(period, digest, PRIMARY KEY(period, digest));
-            CREATE TABLE proposal_templates(period, digest, generation, PRIMARY KEY(period, digest));
-        """)
-        history = Novelty()
-        archive = SimpleNamespace(db=db, generation=0)
-        history.attach(archive)
-        key = "a" * 64
-        history.record_template(key)
-        history.record_template(key)
-        assert history.template_count == 1
-        assert not db.in_transaction
-        with pytest.raises(ValueError, match="writer transaction"):
-            _native.promote_templates(db, 1)
-        with pytest.raises(RuntimeError, match="interrupt"):
-            with publication_transaction(db):
-                _native.promote_templates(db, 1)
-                raise RuntimeError("interrupt")
-        assert db.execute("SELECT digest FROM templates").fetchall() == [(key,)]
-        assert not db.execute("SELECT * FROM proposal_templates").fetchall()
-        with publication_transaction(db):
-            _native.promote_templates(db, 1)
-        archive.generation = 1
-        restored = Novelty(history.snapshot())
-        restored.attach(archive)
-        restored.record_template(key)
-        assert restored.snapshot() == history.snapshot()
-        assert not db.execute("SELECT * FROM templates").fetchall()
-
-
 def test_template_commitment_is_required_and_excludes_future_rows():
     import sqlite3
     from types import SimpleNamespace

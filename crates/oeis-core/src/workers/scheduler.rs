@@ -154,7 +154,7 @@ impl Scheduler {
         if seat.incarnation != id
             || stage != STAGES[lane_index(&seat.lane)?]
             || !seat.active.is_empty()
-            || !(1..=8).contains(&keys.len())
+            || keys.is_empty()
             || !queue.iter().take(keys.len()).eq(keys.iter())
         {
             return None;

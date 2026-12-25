@@ -6,8 +6,6 @@ from contextlib import closing
 
 import pytest
 
-from oeis_learn import _native
-
 from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
 
 
@@ -17,7 +15,7 @@ def test_atomic_publication_lineage_and_duplicate_routes(catalog, tmp_path):
     snapshot, evaluate = evaluated(catalog, tmp_path)
     group, checks = evaluate()
     pending = publication.prepare(group, checks)
-    with closing(_native.Store(":memory:")) as db:
+    with closing(sqlite3.connect(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         before = publisher.roots()
         db.execute("BEGIN IMMEDIATE")
@@ -54,7 +52,7 @@ def test_reject_stale_or_forged_inputs_and_quarantine_contradictions(catalog, tm
     snapshot, evaluate = evaluated(catalog, tmp_path)
     group, checks = evaluate()
     pending = publication.prepare(group, checks)
-    with closing(_native.Store(":memory:")) as db:
+    with closing(sqlite3.connect(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         before = publisher.roots()
         with pytest.raises(ValueError, match="snapshot|epoch"):
@@ -94,25 +92,24 @@ def test_reject_stale_or_forged_inputs_and_quarantine_contradictions(catalog, tm
         assert publisher.verify() == quarantined
 
 
-def test_rollback_whole_delta_on_collision_or_misaligned_binding(catalog, tmp_path):
-    from oeis_learn import publication
+def test_rollback_whole_delta_on_collision_or_misaligned_binding(catalog, tmp_path, monkeypatch):
+    from oeis_learn import evidence, publication
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
     group, checks = evaluate(assignment=["80", "1"])
     batch = publication.prepare(group, checks)
-    with closing(_native.Store(":memory:")) as db:
+    with closing(sqlite3.connect(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         before = publisher.verify()
-        # Seed the last member with an existing digest over different bytes.
-        # Replaying a whole page must roll back all its earlier members too.
-        db.execute("BEGIN")
-        publisher.publish(publication.prepare(group, {"A000005": checks["A000005"]}))
-        db.execute("UPDATE recipient_verdicts SET result='{}'")
-        damaged = publisher.roots()
-        with pytest.raises(ValueError, match="conflicting evidence digest"):
-            publisher.publish(batch)
-        assert publisher.roots() == damaged
-        db.rollback()
+        receipt = evidence.receipt_key
+
+        def collide(domain, *fields):
+            return "0" * 64 if domain == "verdict/v1" else receipt(domain, *fields)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(evidence, "receipt_key", collide)
+            with pytest.raises(ValueError, match="conflicting verdict"):
+                publisher.publish(batch)
         assert publisher.verify() == before
         group.proposals[0]["rewrite"]["preconditions"]["assignment"] = ["80", "2"]
         with pytest.raises(ValueError, match="lineage"):
@@ -128,7 +125,7 @@ def test_extended_receipts_bind_source_end_split_and_ordered_ranges(catalog, tmp
     group, checks = evaluate(escalating=True)
     result = checks[LONG]
     source = result["coverage"]
-    with closing(_native.Store(":memory:")) as db:
+    with closing(sqlite3.connect(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         assert source["count"] == 40
         for change in [dict(count=41), dict(verified_end=False), dict(visible_count=19),
@@ -156,7 +153,7 @@ def test_optional_observation_cannot_change_training_or_rebind_a_verdict(catalog
     snapshot, evaluate = evaluated(catalog, tmp_path)
     group, checks = evaluate(escalating=True)
     picked = {entry: checks[entry] for entry in (LONG, SHORT)}
-    with closing(_native.Store(":memory:")) as db, closing(TestedStore(tmp_path / "cache")) as store:
+    with closing(sqlite3.connect(":memory:")) as db, closing(TestedStore(tmp_path / "cache")) as store:
         publisher = publication.Publisher(db, snapshot)
         ids = publisher.publish(publication.prepare(group, picked))
         before = publisher.verify()
@@ -182,9 +179,10 @@ def test_optional_observation_cannot_change_training_or_rebind_a_verdict(catalog
         assert saved["extension_observation"] == picked[SHORT]["extension_observation"]
         live = SimpleNamespace()
         assert qualification._extension_total(db, live) == qualification._extension_total(db, None) == 2
-        db.trace(True)
+        sql = []
+        db.set_trace_callback(sql.append)
         assert qualification._extension_total(db, live) == 2
-        sql = db.trace(False)
+        db.set_trace_callback(None)
         assert not any("recipient_verdicts" in query for query in sql)
         publisher.publish(withdraw=[ids[SHORT]])
         assert qualification._extension_total(db, live) == qualification._extension_total(db, None) == 1
@@ -193,46 +191,3 @@ def test_optional_observation_cannot_change_training_or_rebind_a_verdict(catalog
         assert publisher.roots()["evidence"] != prior
         with pytest.raises(ValueError, match="extension"):
             qualification.read_extension(db, ids[LONG])
-
-
-def test_resealed_false_coverage_cannot_publish_a_prefix(catalog, tmp_path):
-    from oeis_learn import publication, qualification
-
-    snapshot, evaluate = evaluated(catalog, tmp_path)
-    group, checks = evaluate(escalating=True)
-    with closing(_native.Store(tmp_path / "live")) as db:
-        publisher = publication.Publisher(db, snapshot)
-        before = publisher.verify()
-        bad = dict(checks["A000005"], held_out=1)
-        qualification.attest(group, "A000005", bad)
-        with pytest.raises(ValueError, match="coverage"):
-            publisher.publish(publication.prepare(group, dict(checks, A000005=bad)))
-        assert publisher.verify() == before
-        publisher.publish(publication.prepare(group, checks))
-        assert publisher.verify() == publisher.roots()
-        assert publisher.training().entry_ids == [SHORT, LONG]
-
-
-def test_pinned_bytes_and_typed_order_survive_backup(tmp_path):
-    from fixtures.publication import saved_payload
-    from oeis_learn.evaluation import address, encode, pack, unpack
-
-    payload = saved_payload()
-    raw, packed = encode(payload), pack(payload)
-    # Regenerate these on the original installed writer with
-    # [address(f(saved_payload())) for f in (encode, pack)].
-    assert address(raw) == "c3429ca8c3fb45221e4357cdf8da033f1a3d3b341e2edc6259f93603d8e24b0e"
-    assert address(packed) == "d8396908e2a7c49a8dfe9a19bb0b09e81d0839d1b8ce9094dbea92bcb014d3f2"
-    assert encode(unpack(packed)) == raw
-    columns = "SELECT typeof(value),value FROM saved ORDER BY value"
-    expected = [("null", None), ("text", raw.decode()), ("blob", raw), ("blob", packed)]
-    expected[2:] = sorted(expected[2:])
-    path = tmp_path / "image"
-    with closing(_native.Store(tmp_path / "live")) as db:
-        db.execute("CREATE TABLE saved(value TEXT)")
-        for _, value in reversed(expected):
-            db.execute("INSERT INTO saved VALUES (?)", (value,))
-        assert db.execute(columns).fetchall() == expected
-        db.backup_to(path)
-    with closing(sqlite3.connect(path)) as image:
-        assert image.execute(columns).fetchall() == expected
