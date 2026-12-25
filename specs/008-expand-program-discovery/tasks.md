@@ -536,3 +536,17 @@ useful feedback and completed discoveries separately from raw proposal rate.
 - [X] T272 [US5] In training_snapshot.py and the portable profile, connect newly offered verdicts to subsequent successful optimizer use. Test a repeated draw, old replay, withdrawal, failed step, restart and an interval boundary. Keep diagnostics bounded and exclude held-out information from selection.
 - [X] T273 [US1] Run isolated matched CPU replays against 077135d5 with identical arrivals, sources, limits and learning opportunities. Compare time to useful outcomes, complete receipts, actual training use, guest calls, releases, backlog and drain. Record raw observations, limitations, and cleanup in results.md. No automatic device run.
 - [X] T274 Run the locked Rust workspace, clean installed wheel and guest check, parallel and isolated Python and study suites, offline kernel checks and CPU profile rehearsal. Verify both HIP archives still read, inspect the full diff and publish the phase on the PR branch. Leave T143–T159 for the acceptance decision.
+
+## Phase 17 — Keep verification resumable through long training runs
+
+The third HIP capture at `4bbe9840` and a local reproduction motivate this
+phase. Resolve the stall before T143. Preserve every obligation, independent
+qualification, retry budgets, monitoring, checkpoint order and migration.
+No new HIP run is needed for the scheduling decision.
+
+- [ ] T275 [US1] Record the third receipt in results.md. First reproduce both count and byte starvation. Separate parked work from active admission and scheduling in obligations.py and evaluation.py. Keep durable identity, cursor, pins, gaps, visible order and finite active reservations. Preserve hard physical failure handling.
+- [ ] T276 [US2] Test explicit recovery after interruption and restart. In obligations.py, evaluation.py and run.py re-admit only bounded waves, at most once per requested repair pass, honoring unchanged budgets or explicit tiers. Avoid automatically repeating unchanged failures. Preserve review ownership and handle paused jobs, new failures, exhaustion and genuine storage issues.
+- [ ] T277 [US1] Exercise sustained arrivals alongside long checks and background audits. Apply fair backpressure to runnable work, reserving opportunities for new fits and progress for checks, audits and enabled review. Avoid a silent idle loop when nothing can make progress. Never discard a recipient or infer a verdict from pressure.
+- [ ] T278 [US1] Expose admissions, completions, parking, reactivation and remaining work separately in training reports, monitor-progress.py and portable profile summaries. Test deltas, old receipts, reset windows and durable counts. Document live and deferred costs and operator recovery.
+- [ ] T279 [US1] Run CPU endurance beyond both former limits, using actual fuel gaps and mixed arrivals, saves, interruption, resume and explicit repair. Reconcile counts, proofs and learning. Compare retained paths on identical inputs and record methods, limits, costs and results. Run focused tests and isolate measurements from parallel validation.
+- [ ] T280 Complete the acceptance review and cleanup in T143–T154 once T275–T279 pass. Retain incumbent search and solver defaults unless evidence and approval support a change. Complete T155–T159 on the retained tree including the endurance regression, document results and push the verified PR head.
