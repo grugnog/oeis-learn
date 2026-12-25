@@ -648,12 +648,10 @@ def collect(args):
 
         identity, files = inspect_source()
         total = sum(f["size"] for f in identity["files"].values())
-        reserve = max((f["size"] for k, f in identity["files"].items() if k.endswith(".pt")), default=0)
-        if "publication" in identity:
-            # A new writer database, plus the next sealed work and learner pair.
-            segments = identity["files"]
-            publication = identity["publication"]
-            reserve = 2 * publication["work_bytes"] + segments["recovery/" + publication["learner_digest"]]["size"]
+        # A new writer database, plus the next sealed work and learner pair.
+        publication = identity["publication"]
+        learner = identity["files"]["recovery/" + publication["learner_digest"]]
+        reserve = 2 * publication["work_bytes"] + learner["size"]
         kinds = host.schedule(args.mode, args.device)
         runtime = dict(kernel=platform.release(), machine=platform.machine(), cpu_count=os.cpu_count(),
                        affinity=sorted(os.sched_getaffinity(0)), python=platform.python_version(),
