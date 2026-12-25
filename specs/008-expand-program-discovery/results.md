@@ -1318,3 +1318,32 @@ The local driver and raw receipts stayed outside the package and Git.
 Receipt SHA-256 `72751727f27f652bb9e7e5516ca43f3470e2d6b58bff39e5730d48884c4d72d6`.
 The repeatable boundary tests are in `test_evaluation_recovery.py`,
 `test_rewrite_failures.py` and `test_verification_receipts.py`.
+
+### Local release checks (T274)
+
+The locked Rust release workspace passed 130 tests. A clean install of
+the release wheel at `01dc4610` passed the standalone guest, training,
+replay and scoring check. The installed package passed 1,046 parallel
+CPU and study tests, 27 serial tests, one AMD offline compilation and
+five kernel interpreter tests. Test workers ran outside replay timings.
+The monitor, study checks and documentation at `e0d841ee` use the same
+package code. No HIP hardware run was made for this phase.
+
+A private CPU system profile used automatic sizing (2/2/1), verified the
+stopped source and catalog, and advanced the copy from generation 1 to 2.
+Rerunning the command reused verified attempt 1. Offline reconstruction
+of the 45,158-byte archive recovered 540 proposals, 127 recipient checks
+and 45 optimizer steps in 10.11 active seconds. Of 180 uses, 23 were first
+uses. Fourteen of those were among the 30 new alternatives offered in
+the interval. The other nine came from earlier offers. No new entry was
+solved. Reply transactions included 188 refill claims. There were no
+storage suspensions. Pending work grew from 193 to 269 (318 added, 242
+removed). This limited run exercised reporting and recovery. It had no
+deferred audits and cannot establish steady-state capacity or learning
+quality. The matched replays above cover the audit transition.
+
+A second fixture deleted the private database before rebuilding its
+portable report. Both new offers reached the optimizer. Four checks left
+two net solved entries and zero pending work. Both earlier HIP archives
+still rebuilt with their original check and pair counts. First-use
+evidence remains unavailable for those captures.
