@@ -229,3 +229,32 @@ def evaluate(root, executable, origins=(), *, guest=None):
     for aid, (source, prompt) in sources.items():
         result["checks"][aid] = _check(source, prompt, execute)
     return result
+
+
+def coordinator_inputs(directory, case):
+    """Pinned successful fits, including an origin miss and a decisive late sibling."""
+    from fixtures.catalog import fixture_catalog
+    from fixtures.admission import proposal
+
+    sizes = {"wide": (1000, 24), "small": (96, 24), "tail": (8, 1024), "mixed": (96, 24)}
+    n, length = sizes[case]
+    rows = {"A000001": [(k, k + (k == 3)) for k in range(24)]}
+    requests = []
+    for i in range(1, n + 1):
+        shift = 0 if case == "wide" else i
+        count = 1024 if case == "mixed" and i > 88 else length
+        rows[f"A{i+1:06}"] = [(k, k + shift + (k == count - 1 and i % 4 == 0))
+                               for k in range(count)]
+        if shift:
+            requests.append(proposal(i, "(program (return (add $index (param.get p0))))", [str(i)]))
+    if case == "mixed":
+        rows.update({f"A{1000+i:06}": [(k, k + (k == 23 and i % 4 == 0)) for k in range(24)]
+                     for i in range(1000)})
+        rows["A003000"] = [(k, k + (k == 11361)) for k in range(11362)]
+        rows["A003001"] = [(k, k) for k in range(-50, 100, 3)]
+        requests += [proposal(97), proposal(98), proposal(99, "(program (return (add $index (int 0))))")]
+    if case == "wide":
+        requests.append(proposal())
+    for req in requests:
+        req.update(run="replay", model_version=12, policy="standard", rng_ref="seed/8/" + str(req["cursor"]))
+    return fixture_catalog(directory)(rows), requests
