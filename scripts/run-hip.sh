@@ -10,12 +10,20 @@ if [[ $# == 1 && $1 == --monitor ]]; then
 fi
 rebuild=0
 detach=()
-for option in "$@"; do
-    case "$option" in
+run_options=()
+while (( $# )); do
+    case "$1" in
         --rebuild) rebuild=1 ;;
         --detach) detach=(--detach) ;;
-        *) echo "Usage: $0 [--rebuild] [--detach] | --monitor" >&2; exit 2 ;;
+        --drain|--retry-verification) run_options+=("$1") ;;
+        --extra-fuel-tiers)
+            [[ ${2:-} =~ ^[0-3]$ ]] || { echo "Expected --extra-fuel-tiers 0 through 3" >&2; exit 2; }
+            run_options+=("$1" "$2")
+            shift ;;
+        *) echo "Usage: $0 [--rebuild] [--detach] [--drain] [--retry-verification] [--extra-fuel-tiers N] | --monitor" >&2
+           exit 2 ;;
     esac
+    shift
 done
 
 automatic=1
@@ -34,7 +42,6 @@ case ${OEIS_AUTO_WORKERS:-$automatic} in
     *) echo "OEIS_AUTO_WORKERS must be 0 or 1" >&2; exit 2 ;;
 esac
 
-run_options=()
 case ${OEIS_WRITER_BACKEND:-reference} in
     reference)
         if [[ -n ${OEIS_WRITER_VARIANT:-} ]]; then
@@ -56,20 +63,18 @@ case ${OEIS_COMPARE_REWRITES:-0} in
     1) run_options+=(--compare-rewrites) ;;
     *) echo "OEIS_COMPARE_REWRITES must be 0 or 1" >&2; exit 2 ;;
 esac
-case ${OEIS_CROSS_TARGET_MODE:-full} in
-    full) ;;
-    *) echo "Universal evaluation requires OEIS_CROSS_TARGET_MODE=full" >&2; exit 2 ;;
-esac
-
 state=$(realpath -m -- "${OEIS_RUN:-$HOME/oeis-state}")
 mkdir -p -- "$state"
+if [[ -e $state/archive.sqlite || -L $state/archive.sqlite ]]; then
+    echo "Historical archive. Use migrate --preview on a stopped format-6 save first." >&2
+    exit 1
+fi
 if [[ -e $state/switch.pending || -L $state/launch.json || -L $state/history ]]; then
     echo "Incomplete or redirected state directory" >&2
     exit 1
 fi
 
 # Always validate the managed mounts, even when building a different image.
-options=()
 pinned=
 if [[ -f $state/launch.json ]]; then
     exec 9>>"$state/launch.json.lock"
@@ -82,15 +87,13 @@ root = Path(sys.argv[1])
 config = json.loads((root / "launch.json").read_bytes())
 catalog = Path(config["catalog"])
 recovery = root / "recovery"
-current = (not recovery.is_symlink() and not (root / "archive.sqlite").exists()
+current = (not recovery.is_symlink()
            and any(re.fullmatch(r"[0-9]{16}-[0-9a-f]{64}\.commit", p.name)
                    and not p.is_symlink() and p.is_file() for p in recovery.glob("*.commit")))
-legacy = (not recovery.exists() and (root / "archive.sqlite").is_file()
-          and (root / "history/lineage.sqlite").is_file())
 if (config["state"] != str(root) or config["history"] != str(root / "history")
         or config.get("history_roots") or not catalog.is_absolute() or not catalog.is_dir()
         or any(ch in str(catalog) for ch in ",\r\n")
-        or not (current or legacy)):
+        or not current):
     raise SystemExit("Incomplete managed installation or invalid launch paths")
 if not re.fullmatch("sha256:[0-9a-f]{64}", config["image"]) or not re.fullmatch("[0-9a-f]{40}", config["revision"]):
     raise SystemExit("Expected immutable image and revision")
@@ -103,7 +106,6 @@ PYTHON
         pinned=${launch[1]}
         revision=${launch[2]}
     fi
-    options+=(-e OEIS_HISTORY_DIR=/state/history)
 elif [[ -e $state/records/switch.json ]]; then
     echo "Missing managed launch selection" >&2
     exit 1
@@ -165,7 +167,6 @@ command=(podman --runtime=crun run "${detach[@]}" --rm --init --name "$container
     --userns=keep-id --group-add=keep-groups \
     --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" \
     --mount "type=bind,src=$catalog,dst=/catalog,readonly" --mount "type=bind,src=$state,dst=/state" \
-    "${options[@]}" \
     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=sha256:$image" \
     "$image" run --catalog /catalog --state /state --device hip --log-progress \
     "${workers[@]}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \

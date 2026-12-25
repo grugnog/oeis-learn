@@ -171,7 +171,9 @@ def space(directory, required=0):
 @contextmanager
 def locked(state, catalog, out):
     roots = (state, catalog, out)
-    guard = state / ('publisher.lock' if (state / 'recovery').is_dir() else 'writer.lock')
+    if (state / "archive.sqlite").exists() or not (state / "recovery").is_dir():
+        raise ValueError("Expected a stopped publication. Use migrate --preview on a format-6 save first")
+    guard = state / "publisher.lock"
     if (not catalog.is_dir() or any(p.is_symlink() or p.resolve() != p.absolute() for p in roots)
             or any(x.is_relative_to(y) for i, x in enumerate(roots) for j, y in enumerate(roots) if i != j)
             or guard.is_symlink()):
@@ -209,11 +211,10 @@ def source_identity(state, catalog, files, *, current=None):
     source = dict(state=str(state), root=str(catalog), catalog=catalog_identity(catalog),
                   launch=file_digest(launch) if launch.exists() else None,
                   files=files_digest(state, files))
-    if (state / "recovery").is_dir():
-        identity, required = current or current_inputs(state)
-        if not set(required).issubset(files):
-            raise ValueError("Current generation changed before profile lock")
-        source["publication"] = identity
+    identity, required = current or current_inputs(state)
+    if not set(required).issubset(files):
+        raise ValueError("Current generation changed before profile lock")
+    source["publication"] = identity
     return source
 
 

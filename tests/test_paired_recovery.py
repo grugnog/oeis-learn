@@ -46,9 +46,9 @@ def test_shared_selection_reports_and_replays_only_surviving_origins(catalog, tm
     assert sum(r["membership"] == "support" for r in summary["qualifications"]) == 1
     select, reopen = rewrite.select_bound, matching.reopen_group
 
-    def check_selection(prompt, structure, *args, **kwargs):
+    def check_selection(structure, *args, **kwargs):
         assert structure != PADDED
-        return select(prompt, structure, *args, **kwargs)
+        return select(structure, *args, **kwargs)
 
     def check_group(index, snapshot, payload):
         assert all(p["id"] != original["id"] for p in payload["proposals"])
@@ -250,9 +250,9 @@ def test_rotation_preserves_exact_historical_models(catalog, tmp_path, monkeypat
             row = session.points.record()[0]
             files.append(session.points.root / row["learner"])
             if i == 0:
-                before = score_model(path, 1, None)
+                before = score_model(path, 1)
         assert [p.is_file() for p in files] == [False, True, True]
-        after = score_model(path, 1, None)
+        after = score_model(path, 1)
         assert before["score"] == after["score"]
         assert before["compact_weights_sha256"] == after["compact_weights_sha256"]
         compact = session.points.root / after["file"]
@@ -264,7 +264,7 @@ def test_rotation_preserves_exact_historical_models(catalog, tmp_path, monkeypat
         assert report["model"]["segment"] == compact.name
         compact.write_bytes(b"damaged scoring model")
         with pytest.raises(ValueError):
-            score_model(path, 1, None)
+            score_model(path, 1)
 
 
 def test_range_pointer_is_durable_before_use_and_repairable(catalog, tmp_path, monkeypatch):

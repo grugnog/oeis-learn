@@ -448,8 +448,6 @@ class FittedReplay:
                 # Decide under the publisher lock, including on the very first start.
                 restore = bool(self.points._records())
                 if not restore:
-                    if (self.root / "archive.sqlite").exists():
-                        raise ValueError("migrate the stopped archive before continuing")
                     tails = [self.root / ("current.sqlite" + suffix) for suffix in ("", "-wal", "-shm", "-journal")]
                     if any(p.exists() for p in tails):
                         quarantine = Path(tempfile.mkdtemp(prefix="uncommitted-", dir=self.root))
@@ -1164,7 +1162,6 @@ class CurrentArchive(FittedReplay):
     def __init__(self, catalog, root, *, epoch=None, detailed=False, timing=None):
         super().__init__(catalog, root, restore=None, slice_limit=256, epoch=epoch, detailed=detailed, timing=timing)
         try:
-            self.staging = self.db
             self.db.executescript("""
                 CREATE TABLE IF NOT EXISTS proposal_templates(period TEXT,digest TEXT,generation INTEGER,
                                                              PRIMARY KEY(period,digest));

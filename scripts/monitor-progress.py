@@ -302,7 +302,7 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
         if window > 0 and all(key in delta for key, _ in rates):
             lines.append("Verification   " + "   ·   ".join(
                 f"{label} {delta[key] / window:.2f}/s" for key, label in rates))
-        if "pending_repairs" in verification:
+        if {"pending_repairs", "runnable", "active_bytes", "bytes"} <= verification.keys():
             lines.append(f"Runnable {verification['runnable']:,}   ·   queued repairs {verification['pending_repairs']:,}"
                          f"   ·   active {verification['active_bytes'] / 2**20:.1f} MiB"
                          f"   ·   durable {verification['bytes'] / 2**20:.1f} MiB")

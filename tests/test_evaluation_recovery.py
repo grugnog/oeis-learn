@@ -213,10 +213,6 @@ def test_source_limits_status_and_withdrawn_replay(catalog, tmp_path, capsys):
         assert cli.main(args) == 0
         text = capsys.readouterr().out
         assert "main-only" in text and "short-end" in text
-        for argv in (["score-model", "--checkpoint", "a"*64], ["restore-evidence", "--destination", str(tmp_path/"dest"),
-                    "--manifest-sha256", "b"*64], ["list", "programs", "--catalog", str(root), "--min-savings", "1"]):
-            assert cli.main([*argv, "--state", str(path)]) != 0
-            assert "current" in capsys.readouterr().err
         verdict, = archive.view.support.values()
         archive.publisher.publish(withdraw=[verdict])
         archive.refresh()
@@ -263,7 +259,7 @@ def test_semantic_fallback_and_elapsed_clock(catalog, tmp_path, monkeypatch, cap
 
     root = catalog({ENTRY: [(n, n) for n in range(30)]})
     dest = tmp_path / "state"
-    options = dict(current=True, clock=clock, fast_workers=1, solver_workers=1, check_workers=1)
+    options = dict(clock=clock, fast_workers=1, solver_workers=1, check_workers=1)
     with closing(Run(root, dest, "cpu", seed=3, **options)) as run:
         now[0] += 7
         with monkeypatch.context() as patch:
@@ -398,7 +394,7 @@ def test_draining_recovered_work_before_migration(catalog, tmp_path, monkeypatch
 
     root = catalog({ENTRY: [(n, n) for n in range(28)]})
     path, target = tmp_path / "source", tmp_path / "target"
-    workers = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1)
+    workers = dict(fast_workers=1, solver_workers=1, check_workers=1)
     with closing(Run(root, path, "cpu", seed=27, **workers)) as run:
         session = run.archive
         session.ledger.slice_limit = 1
@@ -435,7 +431,7 @@ def test_pending_draws_shrink_with_live_and_offline_withdrawals(catalog, tmp_pat
 
     root = catalog({f"A{n:06}": [(j, j) for j in range(25)] for n in range(1, 4)})
     path = tmp_path / "train"
-    workers = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1, training_batch_size=32)
+    workers = dict(fast_workers=1, solver_workers=1, check_workers=1, training_batch_size=32)
     with closing(Run(root, path, "cpu", seed=98, **workers)) as run:
         arc = run.archive
         arc.enqueue([proposal()])
@@ -718,7 +714,7 @@ def test_drain_admits_new_fit_beside_parked_work_before_repair(catalog, tmp_path
 
     root = catalog({ENTRY: [(n, n) for n in range(40)]})
     path = tmp_path / "train"
-    options = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1)
+    options = dict(fast_workers=1, solver_workers=1, check_workers=1)
     init = WorkLedger.__init__
 
     def one_slot(ledger, *args, **kwargs):
@@ -873,7 +869,7 @@ def test_volume_full_stops_training_until_explicit_repair(catalog, tmp_path, mon
 
     root = catalog({ENTRY: [(i, i) for i in range(30)]})
     path = tmp_path / "train"
-    options = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1)
+    options = dict(fast_workers=1, solver_workers=1, check_workers=1)
     with closing(Run(root, path, "cpu", **options)) as run:
         run.archive.enqueue([proposal()])
         run.archive._failed(run.archive.claim(), "execution_full")
@@ -914,7 +910,7 @@ def test_refill_one_fresh_page_while_independent_audits_continue(catalog, tmp_pa
     from oeis_learn.run import Run
 
     root = catalog({ENTRY: [(i, i) for i in range(400)]})
-    with Run(root, tmp_path / "state", "cpu", current=True, fast_workers=1, solver_workers=1, check_workers=1) as run:
+    with Run(root, tmp_path / "state", "cpu", fast_workers=1, solver_workers=1, check_workers=1) as run:
         live = run.archive
         live.enqueue([proposal()])
         assert live.step()

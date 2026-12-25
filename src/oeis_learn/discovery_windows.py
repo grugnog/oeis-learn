@@ -158,30 +158,24 @@ def benchmark_window(before, after):
 
 
 def benchmark(state, start, end):
-    """Compare completed checkpoints from a single read transaction."""
+    """Compare two immutable recovery points in the same run."""
+    import json
     from contextlib import closing
-    from .archive_reader import open_reader, publication
+    from .archive_reader import immutable_image
+    from .checkpoint_pages import readable
+    from .state import RecoveryPoints
 
     if start >= end:
         raise ValueError("expected a start generation earlier than the end")
-    from pathlib import Path
+    points = RecoveryPoints(state)
 
-    if (Path(state) / "recovery").is_dir():
-        import json
-        from .archive_reader import immutable_image
-        from .state import RecoveryPoints
+    def summary(generation):
+        record, _ = points.record(generation, require_learner=False)
+        with readable(points.root / record["work"]) as path, closing(immutable_image(path)) as db:
+            row, = db.execute("SELECT summary FROM training_status").fetchone()
+            return points.reconcile_clock(record, json.loads(row))
 
-        points = RecoveryPoints(state)
-        def summary(generation):
-            row, _ = points.record(generation, require_learner=False)
-            from .checkpoint_pages import readable
-            with readable(points.root / row["work"]) as path, closing(immutable_image(path)) as db:
-                return points.reconcile_clock(row, json.loads(db.execute("SELECT summary FROM training_status").fetchone()[0]))
-        before, after = summary(start), summary(end)
-    else:
-        with closing(open_reader(state)) as db:
-            db.execute("BEGIN")
-            before, after = (publication(db, n)[1] for n in (start, end))
+    before, after = summary(start), summary(end)
     return benchmark_window(before, after)
 
 

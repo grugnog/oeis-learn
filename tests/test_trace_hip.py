@@ -89,17 +89,6 @@ def test_clone_inputs_and_mounts(profile_cli, tmp_path, monkeypatch):
     from argparse import Namespace
 
     state, catalog, out, clone = [tmp_path / name for name in ("state", "catalog", "out", "clone")]
-    history = state / "history"
-    history.mkdir(parents=True)
-    required = ["archive.sqlite", "archive.sqlite-wal", "generation-00000002.pt", "model-00000002.pt",
-                "history/lineage.sqlite", "history/lineage.sqlite-shm", "history/tested-v2.sqlite",
-                "visible-index.sqlite"]
-    for name in required + ["model-00000001.pt", "writer.lock", "unrelated"]:
-        (state / name).touch()
-    config = dict(state=str(state), catalog=str(catalog), history=str(history))
-    (state / "launch.json").write_text(json.dumps(config))
-    selected, files = profile_cli.source_files(state)
-    assert selected == catalog and {str(p.relative_to(state)) for p in files} == set(required)
     args = Namespace(device="hip", output=out, system_seconds=5, python_seconds=5,
                      rocm_seconds=5, warmup_seconds=0, pmc=[], render_node="/dev/dri/renderD128")
     monkeypatch.setattr(profile_cli, "find_spy", lambda: Path("/nix/store/pkg/bin/py-spy"))
@@ -120,9 +109,6 @@ def test_clone_inputs_and_mounts(profile_cli, tmp_path, monkeypatch):
     cmd, _ = profile_cli.invocation(args, "system", clone, catalog, "revision", "image")
     assert "--auto-workers" not in cmd
     assert cmd[-6:] == ["--fast-workers", "2", "--solver-workers", "16", "--check-workers", "8"]
-    (state / "archive.sqlite-shm").symlink_to(tmp_path / "elsewhere")
-    with pytest.raises(ValueError, match="regular files"):
-        profile_cli.source_files(state)
 
 
 @pytest.mark.serial
@@ -134,7 +120,7 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile_cli, tmp_pat
 
     root = catalog({"A000001": [(i, i) for i in range(100)]})
     state, out = tmp_path / "source", tmp_path / "benchmark"
-    with Run(root, state, "cpu", seed=11, archive_transfer=True, current=True) as run:
+    with Run(root, state, "cpu", seed=11, archive_transfer=True) as run:
         run.submit(run.page()[0], "(program (return $index))")
         run.drain()
 
@@ -146,7 +132,6 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile_cli, tmp_pat
     monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
     monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
     monkeypatch.setenv("OEIS_AUTO_WORKERS", "0")
-    monkeypatch.delenv("OEIS_CROSS_TARGET_MODE", raising=False)
     for name in ("FAST", "SOLVER", "CHECK"):
         monkeypatch.setenv("OEIS_" + name + "_WORKERS", "1")
     with (state / "publisher.lock").open("rb") as lock:
@@ -174,7 +159,7 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile_cli, tmp_pat
         assert "review.md" in archive.namelist()
         assert not any(".sqlite" in name or name.endswith(".pt") for name in archive.namelist())
         windows = {w["id"]: w for w in map(json.loads, archive.open("windows.jsonl"))}
-        assert windows and all(w["cross_target_mode"] == "full" for w in windows.values())
+        assert windows and all("verification" in w for w in windows.values())
         assert "draws" not in windows["system"]
         # Universal training counts actual uses and distinct recipients.
         # The historical draw lanes applied only to direct and cross audits.

@@ -427,7 +427,7 @@ def training(rows, *, windows=None):
                               if r["collected_ns"] >= first["monotonic_ns"]]
         result["delays"] = delays(a, b) if "histograms" in a and "histograms" in b else {}
         result["handoffs"] = dict(counts=delta(a["counts"], b["counts"]), pools=pools,
-                                  trailing_pools=b["pools"], trailing_direct_p95_ms=b["direct_p95_ms"])
+                                  trailing_pools=b["pools"])
     return result
 
 

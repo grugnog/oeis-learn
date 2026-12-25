@@ -235,7 +235,7 @@ def test_pinned_predecessor_guides_activation_and_resumed_review(catalog, tmp_pa
                    same: misses, changed: misses[1:]}, name="new", revision="after")
     source = tmp_path / "before"
     dest = tmp_path / "after"
-    counts = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1)
+    counts = dict(fast_workers=1, solver_workers=1, check_workers=1)
     with Run(old, source, "cpu", seed=400, **counts) as run:
         fill(run.archive, [(1, INDEX)], entries=(a, b, c, d))
         run.archive.refresh()
@@ -661,7 +661,7 @@ def test_activation_restores_unscheduled_original_repair_once(catalog, tmp_path,
             result["structure"] = "(program (return (int 0)))"
         return json.dumps(result)
 
-    with Run(root, source, "cpu", current=True, seed=10, maintenance="off",
+    with Run(root, source, "cpu", seed=10, maintenance="off",
              fast_workers=1, solver_workers=1, check_workers=1) as run:
         session = run.archive
         fill(session, [(8, ADD)], rules=session.rules)

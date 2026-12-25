@@ -2,7 +2,7 @@
 """Benchmark ordinary training and collect separate Python and ROCm traces on disposable copies."""
 
 import argparse
-from contextlib import closing, suppress
+from contextlib import suppress
 import hashlib
 import json
 import os
@@ -169,21 +169,9 @@ def write(path, result):
 
 
 def checkpoint(state, verification=None):
-    if (state / "recovery").is_dir():
-        from profile_capture import committed_files, current_identity
-        record, _ = committed_files(state)
-        return current_identity(state, record, verification=verification)
-    from oeis_learn.archive_reader import open_reader, publication
-
-    with closing(open_reader(state)) as db:
-        head = int(db.execute("SELECT value FROM info WHERE key='head'").fetchone()[0])
-        identity, _, name = publication(db, head)
-    if name != f"generation-{head:08d}.pt":
-        raise ValueError("Invalid checkpoint path")
-    with (state / name).open("rb") as file:
-        if hashlib.file_digest(file, "sha256").hexdigest() != identity["checkpoint_digest"]:
-            raise ValueError("Checkpoint digest mismatch")
-    return identity
+    from profile_capture import committed_files, current_identity
+    record, _ = committed_files(state)
+    return current_identity(state, record, verification=verification)
 
 
 def stop(process):
@@ -246,7 +234,6 @@ def capture(args, options):
                   initial_files=report.footprint(state), device="hip" if hip else "cpu")
     # Direct in-image traces can supply plain learner arguments and
     # inherit the learner's default. Scheduled passes always pin the mode.
-    matching = options[options.index("--cross-target-mode") + 1] if "--cross-target-mode" in options else None
     rows, observed = [], {}
     spy = terminal = last_row = None
     result["limitations"] = []
@@ -321,11 +308,6 @@ def capture(args, options):
                         result["last_live_to_final_phase_ns"] = report.phases(
                             rows[-1]["coordinator_timing"], row["coordinator_timing"], "phase_ns")
                     continue
-                if matching is None:
-                    matching = row["cross_target_mode"]
-                if row["cross_target_mode"] != matching:
-                    raise ValueError("Learner matching policy differs from the profile request")
-                result["cross_target_mode"] = matching
                 last_row = row
                 last_live = time.monotonic()
                 if stage == "recovery":
@@ -468,7 +450,7 @@ def continued(rows):
 
 
 def source_catalog(state):
-    if any((state / name).is_symlink() for name in ("writer.lock", "launch.json", "history", "switch.pending")) \
+    if any((state / name).is_symlink() for name in ("publisher.lock", "launch.json", "history", "switch.pending")) \
             or (state / "switch.pending").exists():
         raise ValueError("Redirected or incomplete state")
     config = state / "launch.json"
@@ -476,7 +458,7 @@ def source_catalog(state):
         selection = json.loads(config.read_text())
         if (selection["state"] != str(state) or selection["history"] != str(state / "history")
                 or selection.get("history_roots")
-                or (not (state / "recovery").is_dir() and not (state / "history/lineage.sqlite").is_file())):
+                or not (state / "recovery").is_dir()):
             raise ValueError("Invalid managed history or state")
         catalog = Path(selection["catalog"])
     elif (state / "records/switch.json").exists():
@@ -488,48 +470,25 @@ def source_catalog(state):
 
 def source_files(state, *, current=None):
     catalog = source_catalog(state)
-    if (state / "recovery").is_dir():
-        from profile_capture import committed_files
-        if (state / "archive.sqlite").exists():
-            raise ValueError("Ambiguous legacy and current publications")
-        _, selected = current or committed_files(state)
-        files = list(selected)
-        for name in ("cache.sqlite", "requests.sqlite", "executions.sqlite"):
-            for suffix in ("", "-shm", "-wal", "-journal"):
-                path = state / (name + suffix)
-                if path.is_symlink() or path.exists() and not path.is_file():
-                    raise ValueError("Indirect current cache or requests")
-                if path.is_file():
-                    files.append(path)
-        return catalog, files
-    files = list(state.glob("generation-*.pt"))
-    if not files or not (state / "archive.sqlite").is_file():
-        raise ValueError("Expected a stopped archive with a completed checkpoint")
-    for path in list(files):
-        model = state / path.name.replace("generation-", "model-")
-        if model.exists():
-            files.append(model)
-    for db in ("archive.sqlite", "visible-index.sqlite", "history/lineage.sqlite", "history/tested-v2.sqlite"):
+    from profile_capture import committed_files
+    if (state / "archive.sqlite").exists() or (state / "archive.sqlite").is_symlink():
+        raise ValueError("Profile a stopped, migrated publication")
+    _, selected = current or committed_files(state)
+    files = list(selected)
+    for name in ("cache.sqlite", "requests.sqlite", "executions.sqlite"):
         for suffix in ("", "-shm", "-wal", "-journal"):
-            path = state / (db + suffix)
-            if path.exists() or path.is_symlink():
+            path = state / (name + suffix)
+            if path.is_symlink() or path.exists() and not path.is_file():
+                raise ValueError("Indirect current cache or requests")
+            if path.is_file():
                 files.append(path)
-    if any(path.is_symlink() or not path.is_file() for path in files):
-        raise ValueError("Archive inputs must be regular files")
     return catalog, files
 
 
-def learner_options(state, catalog, device, settled=None, *, host_state=None):
-    matching = os.getenv("OEIS_CROSS_TARGET_MODE") or "full"
-    if matching != "full":
-        raise ValueError("Universal evaluation requires OEIS_CROSS_TARGET_MODE=full")
+def learner_options(state, catalog, device, settled=None):
     options = ["--state", str(state), "--catalog", str(catalog), "--device", device, "--log-progress",
-               "--cross-target-mode", matching,
                "--proposal-batch-size", os.getenv("OEIS_PROPOSAL_BATCH_SIZE") or "64",
                "--training-batch-size", os.getenv("OEIS_TRAINING_BATCH_SIZE") or "32"]
-    # A mounted state may be named /state only inside the container.
-    if not (Path(host_state or state) / "recovery").is_dir():
-        options.append("--archive-transfer")
     backend = os.getenv("OEIS_WRITER_BACKEND") or "reference"
     variant = os.getenv("OEIS_WRITER_VARIANT")
     if backend not in ("device", "reference"):
@@ -643,7 +602,7 @@ def invocation(args, kind, clone, catalog, revision, image, settled=None):
             mount(spy, "/opt/py-spy")
             cmd += ["-e", "OEIS_PY_SPY=/opt/py-spy"]
     return [*cmd, "--entrypoint", "python3", image, "/tools/profile-hip.py", *inner,
-            "--output", f"/report/{kind}", "--", *learner_options("/state", "/catalog", "hip", settled, host_state=clone)], env
+            "--output", f"/report/{kind}", "--", *learner_options("/state", "/catalog", "hip", settled)], env
 
 
 def prepare(state, files, temp):
@@ -681,7 +640,7 @@ def collect(args):
         image = image_id(revision) if args.device == "hip" else None
 
         def inspect_source():
-            current = host.current_inputs(state, image) if (state / "recovery").is_dir() else None
+            current = host.current_inputs(state, image)
             active, files = source_files(state, current=current)
             if selected != active:
                 raise ValueError("Managed selection changed before profile lock")

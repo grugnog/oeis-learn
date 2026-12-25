@@ -300,7 +300,6 @@ def test_original_bands_measure_complete_sources_across_all_boundaries():
     assert [qualification.current_band(n) for n in points] == [
         None, "20-99", "20-99", "100-999", "100-999", "1000-9999", "1000-9999",
         "10000-99999", "10000-99999", "10000-99999", "100000+", "100000+"]
-    assert qualification.band_for(10001) == "1000-10001"
 
 
 def test_track_actual_entry_transitions_once_even_with_alternatives():

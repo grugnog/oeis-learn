@@ -285,7 +285,7 @@ def test_worker_replays_a_later_sparse_disproof_after_save(catalog, tmp_path):
         assert replay.enqueue([dict(fit, cursor=2)], probes=[(LONG, 65)]) == 1
         replay.drain()
         replay.save({})
-    report, = state.replay_current(root, save, LONG, 2)
+    report, = state.replay(root, save, LONG, generation=2)
     assert report["outcome"] == "pass"
     assert report["ordinals"] == [0, 32]
     assert report["recorded"]["matched"] == 31
@@ -572,7 +572,7 @@ def test_trainer_resume_rebuilds_damaged_execution_bucket_and_keeps_neighbor(cat
 
     root = catalog({LONG: [(i, i) for i in range(40)]})
     state = tmp_path / "train"
-    options = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1)
+    options = dict(fast_workers=1, solver_workers=1, check_workers=1)
 
     def arrivals(start):
         return [dict(run="repair", cursor=start + n, entry=LONG, solver="fast", model_version=1,

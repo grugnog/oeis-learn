@@ -205,7 +205,7 @@ def test_successful_routes_share_selection_not_attribution(catalog, tmp_path, mo
     prepare = rewrite.select_bound
 
     def count(*args, **kwargs):
-        calls.append(args[1])
+        calls.append(args[0])
         return prepare(*args, **kwargs)
 
     monkeypatch.setattr(rewrite, "select_bound", count)
@@ -605,7 +605,7 @@ def test_current_run_real_fits_optimizer_order_and_pending_recovery(catalog, tmp
     root = catalog({"A000001": [(i, i + (i == 1)) for i in range(40)],
                     "A000002": [(i, i) for i in range(25)], "A000003": [(i, i) for i in range(50)]})
     state = tmp_path / "train"
-    opts = dict(current=True, fast_workers=1, solver_workers=1, check_workers=2, archive_transfer=True)
+    opts = dict(fast_workers=1, solver_workers=1, check_workers=2, archive_transfer=True)
     with Run(root, state, "cpu", seed=123, **opts) as run:
         prompt = json.loads(run.reader.page("", 1))[0]["prompt"]
         for op in attribution.OPERATIONS:
@@ -812,7 +812,7 @@ def test_regular_monitor_uses_incremental_aggregates(catalog, tmp_path):
 
     root = catalog({f"A{i:06}": [(n, n) for n in range(95 + 5*i)] for i in range(1, 4)})
     state = tmp_path / "metrics"
-    options = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1)
+    options = dict(fast_workers=1, solver_workers=1, check_workers=1)
     with Run(root, state, "cpu", seed=8, **options) as run:
         run.submit(json.loads(run.reader.prompt("A000001")), IDENTITY)
         run.drain()
@@ -870,7 +870,7 @@ def test_prefetched_check_batch_replays_once_across_save(catalog, tmp_path):
     from oeis_learn.run import Run
 
     root = catalog({f"A{i+1:06}": [(n, n+i) for n in range(40)] for i in range(10)})
-    opts = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1)
+    opts = dict(fast_workers=1, solver_workers=1, check_workers=1)
     state = tmp_path / "batch"
     with Run(root, state, "cpu", seed=8, **opts) as run:
         sample = next(replay_fits())

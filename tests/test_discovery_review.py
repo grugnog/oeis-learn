@@ -102,7 +102,7 @@ def test_live_review_settings_and_controls_survive_exit(catalog, tmp_path, capsy
 
     state = tmp_path / "state"
     root = catalog({"A000001": [(n, n) for n in range(40)]})
-    counts = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1)
+    counts = dict(fast_workers=1, solver_workers=1, check_workers=1)
     with Run(root, state, "cpu", seed=1, maintenance="follow", review_workers=1, review_bytes=8800,
              **counts) as run:
         assert run.progress()["maintenance"]["mode"] == "follow"
@@ -133,18 +133,18 @@ def test_migrated_fit_drains_and_training_advances(stopped_publication, tmp_path
         assert main(["score-model", "--state", str(state), "--generation", str(generation)]) == 0
         return json.loads(capsys.readouterr().out)
 
-    before, after = score(old.state, 2), score(new, 1)
+    before, after = old.score, score(new, 1)
     assert before["score"] == after["score"]
     assert before["compact_weights_sha256"] == after["compact_weights_sha256"]
     assert after["generation"] == 1 and after["model_version"] == before["model_version"]
-    with Run(old.catalog, new, "cpu", current=True, fast_workers=1, solver_workers=1, check_workers=1,
+    with Run(old.catalog, new, "cpu", fast_workers=1, solver_workers=1, check_workers=1,
              training_batch_size=8) as run:
         version = run.writer.version
         run.drain()
         run.batch()
         run.drain()
         assert run.writer.version > version
-    with Run(old.catalog, new, "cpu", current=True, fast_workers=1, solver_workers=1, check_workers=1) as resumed:
+    with Run(old.catalog, new, "cpu", fast_workers=1, solver_workers=1, check_workers=1) as resumed:
         assert resumed.writer.version > version
         assert resumed.archive.publisher.verify()
 

@@ -104,11 +104,9 @@ def test_learner_traceback_only_for_profile(profile_cli, tmp_path, monkeypatch, 
 @pytest.fixture
 def profile_inputs(tmp_path):
     state, catalog = tmp_path / "source", tmp_path / "catalog"
-    (state / "history").mkdir(parents=True)
+    (state / "recovery").mkdir(parents=True)
     catalog.mkdir()
-    for path in ("writer.lock", "archive.sqlite", "archive.sqlite-wal", "generation-00000002.pt",
-                 "model-00000002.pt", "visible-index.sqlite", "history/lineage.sqlite",
-                 "history/tested-v2.sqlite", "history/tested-v2.sqlite-shm"):
+    for path in ("publisher.lock", "cache.sqlite", "cache.sqlite-wal", "current.sqlite", "recovery/point"):
         (state / path).write_text(path)
     (catalog / "inventory.sqlite").write_bytes(b"fixed catalog")
     (state / "launch.json").write_text(json.dumps(dict(state=str(state), catalog=str(catalog),
@@ -120,11 +118,16 @@ def test_inventory_and_locking(profile_inputs, tmp_path, profile_cli):
     import profile_capture as c
     state, catalog = profile_inputs
     before = inventory(state, catalog)
+    committed = ({"generation": 1}, [state / "recovery/point"])
+
     def seal():
-        return c.source_identity(state, catalog, profile_cli.source_files(state)[1])
+        root, files = profile_cli.source_files(state, current=committed)
+        assert set(files) == {state / p for p in ("recovery/point", "cache.sqlite", "cache.sqlite-wal")}
+        return c.source_identity(state, root, files, current=committed)
+
     initial = seal()
     assert before == inventory(state, catalog)
-    (state / "archive.sqlite-wal").write_bytes(b"changed")
+    (state / "cache.sqlite-wal").write_bytes(b"changed")
     assert seal() != initial
     (catalog / "inventory.sqlite").write_bytes(b"changed")
     assert seal()["catalog"] != initial["catalog"]
@@ -139,6 +142,9 @@ def test_inventory_and_locking(profile_inputs, tmp_path, profile_cli):
         with pytest.raises(ValueError, match="already running"):
             with c.locked(state, catalog, out):
                 pytest.fail()
+    (state / "cache.sqlite-shm").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(ValueError, match="Indirect"):
+        profile_cli.source_files(state, current=committed)
     (out / "unrelated").touch()
     with pytest.raises(ValueError, match="Unrelated"):
         with c.locked(state, catalog, out):
@@ -202,24 +208,6 @@ def test_native_failure_and_requested_interrupt(tmp_path, profile_cli, monkeypat
     assert "secret" not in str(m)
 
 
-def test_matching_mode_follows_launcher_and_binds_resume(profile_cli, monkeypatch):
-    import profile_capture
-
-    keys = set()
-    for mode in ("full", ""):
-        monkeypatch.setenv("OEIS_CROSS_TARGET_MODE", mode)
-        for split in (None, [2, 12, 14]):
-            options = profile_cli.learner_options("/state", "/catalog", "hip", split)
-            assert options[options.index("--cross-target-mode") + 1] == (mode or "full")
-            if not split:
-                keys.add(profile_capture.manifest(dict(options=options))["id"])
-    assert len(keys) == 1
-    for mode in ("disabled", "visible-only", "unrecognized"):
-        monkeypatch.setenv("OEIS_CROSS_TARGET_MODE", mode)
-        with pytest.raises(ValueError, match="OEIS_CROSS_TARGET_MODE"):
-            profile_cli.learner_options("/state", "/catalog", "cpu")
-
-
 def test_solver_deadline_and_rewrite_checks_follow_launch_settings(profile_cli, monkeypatch):
     import profile_capture
 
@@ -269,7 +257,7 @@ def test_profile_selects_committed_current_inputs_and_lock(catalog, tmp_path, pr
 
     root = catalog({"A000001": [(x, x) for x in range(40)]})
     state = tmp_path / "state"
-    with closing(Run(root, state, "cpu", current=True, seed=3, fast_workers=1,
+    with closing(Run(root, state, "cpu", seed=3, fast_workers=1,
                      solver_workers=1, check_workers=1)) as run:
         run.save()
         assert "evaluation_profile" not in run.progress()

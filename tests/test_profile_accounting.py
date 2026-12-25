@@ -75,9 +75,9 @@ def test_latency_resolution_and_coverage(profile_cli):
         return json.loads(json.dumps(handoffs.snapshot(pool)))
 
     for _ in range(20):
-        handoffs.observe("admit", "wait_ns", 100_000_000)
+        handoffs.observe("fast", "wait_ns", 100_000_000)
     left = snapshot()
-    for stage, ns in [("admit", 26_140_000), ("cross_admit", 26_860_000)]:
+    for stage, ns in [("fast", 26_140_000), ("evaluation", 26_860_000)]:
         handoffs.observe(stage, "wait_ns", ns)
         handoffs.observe(stage, "queue_ns", 1)
     handoffs.observe("solver", "replacement_ns", 0)
@@ -86,10 +86,10 @@ def test_latency_resolution_and_coverage(profile_cli):
     right = snapshot()
     assert right["counts"]["invalid_intervals"] == 1
     delays = profile_cli.report.delays(left, right)
-    assert delays["admit.wait_ns"]["n"] == 1
-    assert delays["admit.wait_ns"]["p95"][0] <= 26_140_000 <= delays["admit.wait_ns"]["p95"][1]
-    assert delays["admit.wait_ns"]["p95"][1] < delays["cross_admit.wait_ns"]["p95"][0]
-    assert delays["cross_admit.queue_ns"]["p50"] == [1, 1]
+    assert delays["fast.wait_ns"]["n"] == 1
+    assert delays["fast.wait_ns"]["p95"][0] <= 26_140_000 <= delays["fast.wait_ns"]["p95"][1]
+    assert delays["fast.wait_ns"]["p95"][1] < delays["evaluation.wait_ns"]["p95"][0]
+    assert delays["evaluation.queue_ns"]["p50"] == [1, 1]
     lo, hi = delays["solver.replacement_ns"]["p99"]
     assert lo <= 7_000_000_000 <= hi and hi / lo < 1.04
     with pytest.raises(ValueError):
