@@ -81,3 +81,34 @@ def test_evaluation_spool_crosses_socket_limit_and_lost_callback_can_retry(tmp_p
         f.truncate(path.stat().st_size - 1)
     with pytest.raises(ValueError, match="truncated"):
         native_workers.receive_advance(lease, native_workers.read_frames(path), pytest.fail)
+
+
+def test_preparation_preserves_poll_prefix_through_owner_close(catalog, tmp_path, monkeypatch):
+    """A full batch can finish while the learner is busy. Claims stay ordered."""
+    import time
+    from oeis_learn import workers
+    from oeis_learn.evaluation import FittedReplay
+    from fixtures.admission import proposal
+
+    root = catalog({"A000001": [(n, n) for n in range(44)]})
+    results = []
+    for overlap in (False, True):
+        monkeypatch.setattr(workers, "_OVERLAP", overlap)
+        with FittedReplay(root, tmp_path / str(overlap)) as live:
+            live.enqueue([proposal(i, "(program (return (add $index (param.get p0))))", [str(i)])
+                          for i in range(8)])
+            pool = workers.Workers(str(root), fast_workers=1, solver_workers=1, check_workers=1)
+            try:
+                live.dispatch_training(pool, 1)
+                time.sleep(.1)
+                rows = []
+                while pool.pending():
+                    rows.extend(pool.poll(.1))
+                assert len(rows) == 8 and not any(error for _, _, _, error in rows)
+                assert live.ledger.stats()["leased"] == 8
+                live.complete_batch([(job, result) for _, job, result, _ in rows])
+            finally:
+                pool.close()
+            live.drain()
+            results.append(([job["lease"].work_id for _, job, _, _ in rows], live.publisher.verify()))
+    assert results[0] == results[1]

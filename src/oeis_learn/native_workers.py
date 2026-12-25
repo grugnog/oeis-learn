@@ -248,7 +248,7 @@ class Endpoint:
                 wakeup = dict(notify_ns=ns, notified=int(notified), coalesced=int(not notified))
             terminal = (dict(wakeup, published=at),) if wakeup and kind in (7, 8) else ()
             if kind == 8:
-                self.buffer.append(("closed", None, None, *terminal))
+                self.buffer.append(("closed", None, at, *terminal))
                 continue
             if token != next(iter(self.requests), None):
                 raise ValueError("unexpected assignment")
@@ -371,6 +371,8 @@ def advance_context(lease):
 
 def frame_advance(lease, payload, *, staging=None):
     """Stream large messages to disk directly from the authenticated framer."""
+    if len(payload) > _reply_limit(lease):
+        raise ValueError("oversized Advance result")
     if staging is not None and len(payload) >= MAX // 4:
         with open(staging, "xb") as out:
             def emit(frame):

@@ -13,6 +13,7 @@ import zlib
 
 from . import _native, matching, native_workers, qualification, rewrite, rewrite_failures, rewrite_metrics
 from .compact import publication_transaction
+from .discovery_windows import SERVICE_CLASSES
 from .obligations import WorkPressure
 from .tested import encode, TestedStore
 from .timing import record_sample
@@ -521,7 +522,7 @@ class FittedReplay:
             prior = db.execute("SELECT epoch FROM discovery_epoch").fetchone() if existing else None
             if epoch is None:
                 epoch = prior[0] if prior else 1
-            self.publisher = Publisher(db, self.snapshot, epoch=epoch)
+            self.publisher = Publisher(db, self.snapshot, epoch=epoch, count=self.count)
             # Upgrade only the verified working copy. A previously consumed
             # verdict has no recoverable first step, even if drawn again.
             if "first_step" not in {r[1] for r in db.execute("PRAGMA table_info(learning_use)")}:
@@ -766,7 +767,13 @@ class FittedReplay:
     def receive(self, lease, frames, *, spilled=0):
         start = time.monotonic_ns() if self.detailed else None
         def commit(payload, checksum):
+            if self.detailed:
+                arrived = time.monotonic_ns()
+                owner = time.thread_time_ns()
             reply = native_workers.unpack_reply(payload, lease)
+            if self.detailed:
+                prepared = time.monotonic_ns()
+                prepared_cpu = time.thread_time_ns() - owner
             if reply.get("pressure"):
                 # Reducing positions cannot free the execution volume.
                 with publication_transaction(self.db):
@@ -794,6 +801,8 @@ class FittedReplay:
                     self.count(stale=len(stale))
                     return checksum
                 self._correction(lease, reply.get("correction"))
+                if self.detailed:
+                    validated = time.monotonic_ns()
                 channel = "maintenance" if target else "training"
                 for identity, decision in reply.get("decisions", {}).items():
                     verdict = decision["disposition"]
@@ -847,7 +856,7 @@ class FittedReplay:
                         self._next_original(lease, original, base64.b64decode(identity))
                 else:
                     parked = reply["status"] == "parked"
-                    self.ledger.yield_work(lease, cursor=lease.cursor + 1,
+                    self.ledger.yield_work(lease, cursor=lease.cursor + 1, positions=reply["counts"].get("positions", 0),
                         results=(lease.results[0], pack(reply["progress"])),
                         queue="maintenance" if target else "rare" if parked else reply["stage"],
                         reason="paused" if parked else "yielded")
@@ -855,17 +864,25 @@ class FittedReplay:
                 receipts = {}
                 if reply.get("progress"):
                     self._load(lease, reply)
+                if self.detailed:
+                    mapped = time.monotonic_ns()
                 if batch is not None and (not target or batch["checks"]):
                     receipts = self.publisher.publish(batch)
                     self.db.executemany("INSERT OR REPLACE INTO verified_source VALUES(?,?,?)",
                         ((batch["evaluation"], e, reply["stamps"][e]) for e in receipts if reply["stamps"].get(e)))
+                if self.detailed:
+                    recorded = time.monotonic_ns()
                 if target:
                     self.service.progress(target, receipts, status=reply["status"])
                 self.count(spill_bytes=spilled, **reply["counts"])
             self._profile_solver(lease, reply, receipts)
             if self.detailed:
-                record_sample(self.profile, lease.queue, publish_ns=time.monotonic_ns() - start,
-                              sqlite_ns=time.monotonic_ns() - sql_start,
+                ended = time.monotonic_ns()
+                record_sample(self.profile, lease.queue, publish_ns=ended - start,
+                              sqlite_ns=ended - sql_start, transfer_ns=arrived - start,
+                              preparation_ns=prepared - arrived, preparation_cpu_ns=prepared_cpu,
+                              owner_cpu_ns=time.thread_time_ns() - owner, mutable_ns=validated - prepared,
+                              bookkeeping_ns=mapped - validated + ended - recorded, evidence_ns=recorded - mapped,
                               request_bytes=sum(map(len, lease.results)), reply_bytes=len(payload),
                               continuation_bytes=len(pack(reply["progress"])) if reply["progress"] else 0,
                               **{k: reply["counts"].get(k, 0) for k in
@@ -874,7 +891,9 @@ class FittedReplay:
             return checksum
 
         try:
-            return native_workers.receive_advance(lease, frames, commit)
+            receipt = native_workers.receive_advance(lease, frames, commit)
+            self.count(**{"service_" + lease.queue: 1})
+            return receipt
         except WorkPressure:
             # The savepoint rolled back publication, comparison and lease together.
             self._failed(lease, "storage_pressure")
@@ -948,8 +967,12 @@ class FittedReplay:
             with self._batch("reply", replies):
                 for job, result in replies:
                     self.complete(job, result, None)
+                if self.detailed:
+                    completed = time.monotonic_ns()
                 if refill:
                     self._claim_into(leases, self._training_room(*refill, refill=True))
+                if self.detailed:
+                    release = time.monotonic_ns()
         except BaseException:
             # All savepoints inside this batch have rolled back. Invalidate
             # only the issued epochs, including unread spill files.
@@ -964,6 +987,17 @@ class FittedReplay:
                         self.ledger.interrupt(lease)
                     self._discard_staging(issued)
             raise
+        if self.detailed and replies:
+            committed = time.monotonic_ns()
+            # Outer release is shared by the whole poll. Count it once.
+            record_sample(self.profile, replies[0][0]["lease"].queue, release_ns=committed - release,
+                          refill_ns=release - completed if refill else None)
+            for job, result in replies:
+                if job.get("sent_ns") is not None:
+                    _, queue_ns, worker_ns = result
+                    finished = job["sent_ns"] + queue_ns + worker_ns
+                    if finished <= committed:
+                        record_sample(self.profile, job["lease"].queue, completion_to_commit_ns=committed - finished)
         if leases:
             if self.sql_profile is not None:
                 self.sql_profile["sql_refill_items"] += len(leases)
@@ -1003,7 +1037,9 @@ class FittedReplay:
                 raise RuntimeError(f"{native_workers.advance_context(lease)}: {error}")
             if job.get("sent_ns") is not None:
                 result, queue_ns, worker_ns = result
-                record_sample(self.profile, lease.queue, queue_ns=queue_ns, worker_ns=worker_ns)
+                observed = time.monotonic_ns() - job["sent_ns"] - queue_ns - worker_ns
+                record_sample(self.profile, lease.queue, queue_ns=queue_ns, worker_ns=worker_ns,
+                              completion_to_observe_ns=observed if observed >= 0 else None)
             spilled = (sum(map(len, lease.results)) if job.get("packed") else 0)
             if result is None:
                 spilled += path.stat().st_size
@@ -1044,13 +1080,15 @@ class FittedReplay:
         if self.sql_profile is not None:
             data.update(self.sql_profile)
             data.setdefault("sql_refill_items", 0)
-        for key in ("sparse", "pairs", "positions", "checked", "reused", "extension_calls",
+        for key in ("new_verdicts", "new_eligible", "sparse", "pairs", "positions", "checked", "reused", "extension_calls",
                     "extension_reused", "extension_failures", "guest_calls", "retries", "fuel",
                     "recipient_pages", "recipient_page_bytes", "recipient_opens", "resident_hits",
                     "reclaimed_bytes", "reclaim_passes", "live_spills", "owner_probes", "page_write_bytes",
                     "page_decodes", "comparison_guest_calls", "comparison_fuel", "execution_full",
                     "replaced_groups", "original_successors", "pressure_events", "slices", "programs"):
             data.setdefault(key, 0)
+        for queue in SERVICE_CLASSES:
+            data.setdefault("service_" + queue, 0)
         data.setdefault("audits_deferred", 0)
         data.setdefault("audits_finished", 0)
         data["pending_audits"] = data["audits_deferred"] - data["audits_finished"]

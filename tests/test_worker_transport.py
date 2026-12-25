@@ -565,3 +565,16 @@ def test_direct_worker_checks_members_once_and_preserves_the_transport_prefix(wi
         assert not ep.requests and not ep.invalid
     finally:
         ep.stop()
+
+
+def test_reject_oversized_advance_before_spill(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from oeis_learn import native_workers
+
+    lease = SimpleNamespace(queue="fresh", work_id="job", owner="worker", cursor=1, attempt=1, epoch=1)
+    path = tmp_path / "staged"
+    monkeypatch.setattr(native_workers, "MAX", 16)
+    monkeypatch.setattr(native_workers, "_reply_limit", lambda lease: 6)
+    with pytest.raises(ValueError, match="oversized Advance result"):
+        native_workers.frame_advance(lease, bytes(7), staging=path)
+    assert not path.exists()

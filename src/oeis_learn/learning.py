@@ -4,7 +4,7 @@ import hashlib
 import json
 from collections import OrderedDict
 from itertools import chain
-from time import thread_time
+from time import thread_time, monotonic_ns
 
 import torch
 from torch.nn import functional as F
@@ -164,6 +164,9 @@ class Learner:
         def optimize():
             # A return from AdamW only confirms submission on an accelerator.
             # Backward and step depend on the current PyTorch stream.
+            if self.timing.details:
+                self.timing.counters["optimizer.permit_ns"] += monotonic_ns() - requested
+                self.timing.counters["optimizer.permits"] += 1
             self._unsettled = managed
             self.optimizer.step()
             if torch.device(self.device).type == "cuda":
@@ -194,6 +197,7 @@ class Learner:
             with self.timing.span("backward"):
                 loss.backward()
             with self.timing.span("optimizer"):
+                requested = monotonic_ns() if self.timing.details else None
                 if not archive.apply(sampled, self.writer.version, optimize):
                     return 0
                 # Never expose a changed writer while the usage outcome is unknown.

@@ -143,7 +143,8 @@ def linked_proposal(db, verdict="v.id"):
 class Publisher:
     """One fixed current policy, sharing its owner's SQLite connection."""
 
-    def __init__(self, db, snapshot, epoch=1):
+    def __init__(self, db, snapshot, epoch=1, *, count=None):
+        self.count = count
         self.db, self.epoch = db, epoch
         self.revision = snapshot.get("revision") if isinstance(snapshot, dict) else None
         if isinstance(snapshot, dict):
@@ -262,9 +263,11 @@ class Publisher:
                 if batch is not None:
                     rules, proposal, page = self._link(batch, generation - 1)
                     if page is not None:
-                        ids, existing, activated = page.publish(self.db, proposal, generation)
+                        ids, existing, added, eligible = page.publish(self.db, proposal, generation)
                         receipts.update(ids)
-                        changed |= activated
+                        changed |= bool(eligible)
+                        if self.count and added:
+                            self.count(new_verdicts=added, new_eligible=eligible)
                     else:
                         existing = sorted(batch["checks"])
                     # Supplements and disputes compare with all prior proofs.

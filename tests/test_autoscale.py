@@ -356,3 +356,26 @@ def test_settled_scaler_ignores_delayed_capacity_windows(monkeypatch):
     monkeypatch.setattr(autoscale, "WorkerResources", lambda: pytest.fail("sample after settlement"))
     scaler.advance(SimpleNamespace(slots=[], add_worker=pytest.fail), metrics)
     assert scaler.report() == before
+
+
+def test_service_ends_at_worker_loss_even_if_owner_pauses():
+    from collections import Counter, deque
+    from oeis_learn.native_workers import Endpoint
+    from oeis_learn.workers import Slot, Workers
+
+    endpoint = Endpoint.__new__(Endpoint)
+    endpoint.id, endpoint.probe, endpoint.invalid = None, False, False
+    endpoint.buffer = deque()
+    endpoint.ingest([(7, 8, 125, 75, True, b"", 0, 0, None, (0, 0, None, 0))])
+    slot = Slot("check", endpoint, stage="evaluation", opened_ns=1, assigned_at=50,
+                serving_at=100, running=True)
+    workers = Workers.__new__(Workers)
+    workers.timing = None
+    assert workers.collect(slot) == ([], True)
+    assert workers.collect(slot) == ([], False)
+    # Classification still needs the started marker until retirement.
+    assert slot.running
+    totals = Counter()
+    slot.account(totals, 10_000)
+    assert totals["service_ns"] == 25
+    assert totals["assigned_ns"] == 9950

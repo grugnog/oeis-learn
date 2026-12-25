@@ -118,7 +118,7 @@ fn activate(
     Ok(())
 }
 
-type Receipts = (Vec<(String, String)>, Vec<String>, bool);
+type Receipts = (Vec<(String, String)>, Vec<String>, i64, i64);
 
 impl Page {
     fn apply(&self, db: &Connection, proposal: &str, generation: i64) -> PyResult<Receipts> {
@@ -138,7 +138,7 @@ impl Page {
         .map_err(sqlite_error)?;
         let mut ids = vec![];
         let mut existing = vec![];
-        let mut changed = false;
+        let mut eligible = 0;
         let mut extension = false;
         let mut source = cached(
             db,
@@ -203,7 +203,7 @@ impl Page {
             added += 1;
             if row.eligible {
                 activate(db, row, &structure, proposal, generation, history, reattest)?;
-                changed = true;
+                eligible += 1;
             }
             if let Some(observed) = &row.observation {
                 if !extension {
@@ -227,7 +227,7 @@ impl Page {
                     .map_err(sqlite_error)?;
             }
         }
-        Ok((ids, existing, changed))
+        Ok((ids, existing, added, eligible))
     }
 }
 

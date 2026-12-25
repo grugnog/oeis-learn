@@ -879,3 +879,31 @@ def test_prefetched_check_batch_replays_once_across_save(catalog, tmp_path):
         assert counts["pending"] == 0
         assert counts["checked"] == counts["programs"] == counts["arrivals"] == 10
         assert len(run.archive.entry_ids) == 10
+
+
+def test_incarnation_fences_identical_saved_ticks_and_completed_timing(catalog, tmp_path):
+    from oeis_learn.evaluation import FittedReplay, worker_slice
+
+    root = catalog({"A000001": [(i, i) for i in range(30)]})
+    state = tmp_path / "state"
+    with FittedReplay(root, state, detailed=True) as s:
+        s.enqueue([next(replay_fits())])
+        s.save({})
+        stale = s.job(s.claim())
+        stale_result = worker_slice(s.worker, stale)
+    with FittedReplay(root, state, detailed=True, restore=True) as s:
+        current = s.job(s.claim())
+        assert current["lease"] == stale["lease"]
+        assert current["incarnation"] != stale["incarnation"]
+        before = s.publisher.verify()
+        with pytest.raises(ValueError, match="incarnation"):
+            s.complete_batch([(stale, stale_result)])
+        assert s.publisher.verify() == before
+        assert s.ledger.get(current["lease"].work_id) == current["lease"]
+        s.complete_batch([(current, worker_slice(s.worker, current))])
+        stage = current["lease"].queue
+        for key in ("owner_cpu_ns", "completion_to_commit_ns", "release_ns"):
+            assert s.profile[stage + "." + key]["count"] == 1
+        s.drain()
+        assert s.stats()["new_verdicts"] == s.stats()["new_eligible"] == 1
+        assert s.stats()["service_" + stage] >= 1

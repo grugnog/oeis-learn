@@ -87,3 +87,84 @@ mod bindings {
         }
     }
 }
+
+// The I/O thread must remain free to service solver deadlines. This single
+// consumer prepares immutable receipts only. Publication stays with the
+// writer, in poll order, even if a later result was prepared first.
+use super::workers::{Issued, PreparedAdvance};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::thread::{self, JoinHandle};
+
+pub type Prepared = Result<Result<PreparedAdvance, Vec<u8>>, String>;
+struct Task {
+    issued: Issued,
+    data: Vec<u8>,
+    stamp: u64,
+    result: mpsc::Sender<Prepared>,
+}
+#[derive(Clone)]
+pub struct Prepare(SyncSender<Task>);
+
+pub struct PreparationThread {
+    endpoint: Option<Prepare>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PreparationThread {
+    pub fn start() -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Task>(8);
+        let worker = thread::Builder::new()
+            .name("oeis-checks".into())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    let outcome = task
+                        .issued
+                        .prepare(&task.data, task.stamp)
+                        .map(|ready| ready.ok_or(task.data));
+                    let _ = task.result.send(outcome);
+                }
+            })?;
+        Ok(Self {
+            endpoint: Some(Prepare(tx)),
+            worker: Some(worker),
+        })
+    }
+    pub fn endpoint(&self) -> Prepare {
+        self.endpoint.as_ref().unwrap().clone()
+    }
+}
+
+impl Drop for PreparationThread {
+    fn drop(&mut self) {
+        // Owned by the supervisor binding after all slots have been dropped.
+        self.endpoint.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Prepare {
+    pub fn offer(
+        &self,
+        issued: Issued,
+        data: &mut Vec<u8>,
+        stamp: u64,
+    ) -> Option<Receiver<Prepared>> {
+        let (result, rx) = mpsc::channel();
+        let task = Task {
+            issued,
+            data: std::mem::take(data),
+            stamp,
+            result,
+        };
+        match self.0.try_send(task) {
+            Ok(()) => Some(rx),
+            Err(TrySendError::Full(task) | TrySendError::Disconnected(task)) => {
+                // Fall back to preparation at collect, never lose a reply.
+                *data = task.data;
+                None
+            }
+        }
+    }
+}

@@ -406,3 +406,20 @@ def test_service_window_rates_omit_missing_periods_and_reject_reset():
     new["verification"]["work_reactivated"] = 0
     with pytest.raises(ValueError, match="reset"):
         verification_window(old, new)
+
+
+def test_coordinator_state_reports_blockers_and_delivery_without_tracing():
+    from oeis_learn.discovery_windows import coordinator_state
+
+    backlog = dict(parked=2, pending=4, leased=1, pending_checks=16, pending_visible=1, pending_repairs=1)
+    assert coordinator_state(backlog, {}, False, False) == "repairing"
+    assert coordinator_state(backlog, {}, True, False) == "draining"
+    assert coordinator_state(backlog, {}, False, True) == "storage full"
+    backlog.update(pending=2, leased=0, pending_visible=0, pending_repairs=0)
+    assert coordinator_state(backlog, {}, True, False) == "suspended"
+    backlog.update(parked=0, pending=0)
+    assert coordinator_state(backlog, {}, True, False) == "drained"
+    assert coordinator_state(backlog, {}, False, False) == "idle"
+    assert coordinator_state(backlog, {"fast": 1}, False, False) == "working"
+    backlog.update(pending=1)
+    assert coordinator_state(backlog, {}, False, False) == "waiting for capacity"

@@ -5,6 +5,7 @@ use super::receipt::{collect, Context};
 use crate::workers::transport;
 use std::collections::BTreeMap;
 
+#[derive(Clone)]
 pub struct Issued {
     pub context: Context,
     pub nonce: Vec<u8>,
@@ -79,6 +80,9 @@ impl Assignments {
                 .collect(),
         );
         Ok(())
+    }
+    pub fn lookup(&self, slot: u64, token: u64) -> Option<Issued> {
+        self.0.get(&slot)?.get(&token).cloned()
     }
     pub fn take(&mut self, slot: u64, token: u64) -> Result<Option<Issued>, String> {
         let Some(issued) = self.0.get_mut(&slot) else {

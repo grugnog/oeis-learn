@@ -31,7 +31,7 @@ from .novelty import Novelty
 from .obligations import WorkPressure
 from .training_snapshot import pending_draws
 from .state import replay, reconcile_draws, restore_allocation, saved_status, timed_summary
-from .timing import CoordinatorTiming, RecoveryTimer, Substeps
+from .timing import CoordinatorTiming, RecoveryTimer, Substeps, record_sample
 from .workers import RecoveryInterrupted, RecoveryWorker, Workers, validate_worker_count
 
 
@@ -936,6 +936,8 @@ class Run:
                 self.schedule_mutation(job)
 
     def advance_evaluation(self, visible_counts):
+        if self.archive.detailed:
+            delivering = time.monotonic_ns()
         for proposals, delta in self.archive.deliveries():
             for entry, fit, score, tags, proposal, encode in visible_parents(self.archive.index, proposals, delta):
                 self.record_visible(entry, fit, score, tags, proposal["cursor"], encode)
@@ -948,6 +950,8 @@ class Run:
                     row["hits_20"] += int(score["exact"] == 20)
                 if not all(score["match_mask"]):
                     self.schedule_mutation(proposal)
+        if self.archive.detailed:
+            record_sample(self.archive.profile, "visible", delivery_ns=time.monotonic_ns() - delivering)
         first = not self.archive.entry_ids
         changed, _ = self.archive.refresh()
         if changed:
@@ -1260,6 +1264,11 @@ class Run:
         allocation = self.allocation.report()
         counts.update(current_progress(self.archive.db, self.archive.stats(), live=self.archive,
                                        events=self.current_discovery.membership))
+        from .discovery_windows import coordinator_state
+        stages = dict(counts["pending_by_stage"], admission=len(self.ready_fits))
+        counts["coordinator_state"] = coordinator_state(counts["verification"], stages,
+                                                        self.draining, self.execution_full)
+        counts["waiting_fits"] = len(self.ready_fits)
         counts.update(self.archive.rewrite_settings(), current_discovery=discovery,
                       rewrite_checks=self.archive.rewrite_report(),
                       discovery_policy=self.allocation.identity, allocation=allocation,

@@ -1,21 +1,38 @@
-use std::{env, path::{Path, PathBuf}, process::Command};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").current_dir(root).args(args).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    let out = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 fn build_revision(root: &Path) {
     println!("cargo:rerun-if-env-changed=OEIS_CODE_REVISION");
-    let explicit = env::var("OEIS_CODE_REVISION").ok().filter(|s| !s.trim().is_empty());
+    let explicit = env::var("OEIS_CODE_REVISION")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let revision = explicit.or_else(|| {
-        if !root.join(".git").exists() { return None; }
+        if !root.join(".git").exists() {
+            return None;
+        }
         let mut paths = vec!["HEAD".to_owned(), "packed-refs".to_owned()];
         if let Some(reference) = git(root, &["symbolic-ref", "-q", "HEAD"]) {
             paths.push(reference);
         }
         for name in paths {
-            if let Some(path) = git(root, &["rev-parse", "--path-format=absolute", "--git-path", &name]) {
+            if let Some(path) = git(
+                root,
+                &["rev-parse", "--path-format=absolute", "--git-path", &name],
+            ) {
                 let path = Path::new(&path);
                 // Updating a packed branch creates a loose ref without changing
                 // HEAD or packed-refs. Watch its directory until that ref exists.
@@ -31,7 +48,9 @@ fn build_revision(root: &Path) {
         }
         git(root, &["rev-parse", "--verify", "HEAD"])
     });
-    if let Some(revision) = revision { println!("cargo:rustc-env=OEIS_BUILD_REVISION={}", revision.trim()); }
+    if let Some(revision) = revision {
+        println!("cargo:rustc-env=OEIS_BUILD_REVISION={}", revision.trim());
+    }
 }
 
 fn main() {

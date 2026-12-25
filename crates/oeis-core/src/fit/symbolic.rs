@@ -186,7 +186,8 @@ impl Builder {
                     let Value::Control(count) = self.expression(e)? else {
                         return Err("invalid_source".into());
                     };
-                    self.iterations_left = self.iterations_left
+                    self.iterations_left = self
+                        .iterations_left
                         .checked_sub(count as usize)
                         .ok_or("symbolic_iteration_limit")?;
                     for i in 0..count {
@@ -218,11 +219,18 @@ impl Problem {
             .map(|(_, n)| n.parse::<IBig>().map_err(|_| "invalid value"))
             .collect::<Result<Vec<_>, _>>()?;
         let affine = Self::evaluate(p, &exact, &expected, false)?;
-        if affine.affine_rows.is_some() { return Ok(affine); }
+        if affine.affine_rows.is_some() {
+            return Ok(affine);
+        }
         Self::evaluate(p, &exact, &expected, true)
     }
 
-    fn evaluate(p: &Program, exact: &[IBig], expected: &[IBig], build_dag: bool) -> Result<Self, String> {
+    fn evaluate(
+        p: &Program,
+        exact: &[IBig],
+        expected: &[IBig],
+        build_dag: bool,
+    ) -> Result<Self, String> {
         let mut b = Builder {
             problem: Self {
                 nodes: vec![],

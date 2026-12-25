@@ -296,7 +296,17 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
                      f"   ·   oldest {verification.get('oldest_age', '—')} ticks")
         if "pending_audits" in verification:
             lines[-1] += f"   ·   background audits {verification['pending_audits']:,}"
+        if "coordinator_state" in current:
+            lines.append(f"Coordinator {current['coordinator_state']}   ·   fits waiting {current['waiting_fits']:,}"
+                         f"   ·   visible deliveries {verification['pending_visible']:,}"
+                         f"   ·   in service {verification['leased']:,}")
         delta = verification_window(previous, current)
+        service = [f"{k[8:]} {v:,}" for k, v in delta.items() if k.startswith("service_") and v]
+        if service and window > 0:
+            lines.append("Replies   " + "   ·   ".join(service))
+        if window > 0 and {"new_verdicts", "new_eligible"} <= delta.keys():
+            lines.append(f"New proofs {delta['new_verdicts']:,}   ·   eligible {delta['new_eligible']:,}"
+                         f"   ·   pairs checked {delta.get('pairs', 0):,}")
         rates = (("work_added", "admitted"), ("work_removed", "retired"), ("programs", "completed"),
                  ("work_parked", "parked"), ("work_reactivated", "reactivated"))
         if window > 0 and all(key in delta for key, _ in rates):

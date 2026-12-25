@@ -1,7 +1,9 @@
 """Counter differences for a single uninterrupted settings period (stdlib only)."""
 
 CURRENT_BANDS = ("20-99", "100-999", "1000-9999", "10000-99999", "100000+")
-VERIFICATION_COUNTERS = ("pairs", "positions", "checked", "sparse", "reused", "retries", "guest_calls",
+SERVICE_CLASSES = ("fresh", "group", "visible", "check", "rare", "maintenance", "compare")
+VERIFICATION_COUNTERS = ("new_verdicts", "new_eligible", *("service_" + key for key in SERVICE_CLASSES),
+                         "pairs", "positions", "checked", "sparse", "reused", "retries", "guest_calls",
                          "recipient_pages", "recipient_page_bytes", "recipient_opens", "first_historical", "first_current",
                          "restoration", "withdrawal", "improvement", "alternative", "repeat",
                          "losses", "reclassifications", "extension_calls", "extension_reused",
@@ -205,3 +207,22 @@ def allocation_window(start, end):
     return dict(events=events, counts=counts, active_seconds=active, save_stalls=stalls,
                 per_active_hour=first * 3600 / active if active else None,
                 per_1000_fits=first * 1000 / attempts if attempts else None)
+
+
+def coordinator_state(work, stages, draining, storage_blocked):
+    """State at this observation. Suspended debt is never a successful drain."""
+    if storage_blocked:
+        return "storage full"
+    active = any(stages.values()) or work.get("leased") or work.get("pending_visible")
+    ready = work["pending"] > work["parked"]
+    if draining and (active or ready or work.get("pending_repairs")):
+        return "draining"
+    if work.get("pending_repairs"):
+        return "repairing"
+    if active:
+        return "working"
+    if ready:
+        return "waiting for capacity"
+    if work["parked"]:
+        return "suspended"
+    return "drained" if draining else "idle"

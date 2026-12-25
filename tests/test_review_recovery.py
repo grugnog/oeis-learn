@@ -1075,3 +1075,57 @@ def test_required_audit_survives_restart_with_maintenance_off(catalog, tmp_path,
         assert not session.stats()["pending_audits"]
         assert "add-zero" not in session.rules
         assert len(list(session.deliveries())) == 1
+
+
+def test_review_cursor_and_unicode_receipts_rollback_together(catalog, tmp_path):
+    import sqlite3
+
+    root = catalog({FIRST: [(i, i) for i in range(31)]})
+    with CurrentArchive(root, tmp_path / "state") as session:
+        source = 'input-🏔-"Ω"\x7f'
+        add(session, source)
+        service = review.Service(session)
+        review_request(service, operation="qualify")
+        session.db.execute("""CREATE TEMP TRIGGER stop_enrollment BEFORE INSERT ON review_scans BEGIN
+                            SELECT raise(ABORT,'interrupt review cursor'); END""")
+        with pytest.raises(sqlite3.IntegrityError, match="interrupt review cursor"):
+            service.tick()
+        for table in ("review_jobs", "review_scans", "review_items", "review_totals"):
+            assert session.db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+        session.db.execute("DROP TRIGGER stop_enrollment")
+        assert service.tick() == 1
+        identity = review.review_identity(session.configuration, session.publisher.epoch, "qualify")
+        assert session.db.execute("SELECT receipt FROM review_items").fetchone() == (
+            review.address(review.encode([identity, source])),)
+        # A changed operator envelope cannot repurpose a queued lease.
+        service.inbox.execute("UPDATE requests SET operation='simplify' WHERE id='test'")
+        with pytest.raises(ValueError, match="policy epoch"):
+            session.claim()
+        assert session.db.execute("SELECT state FROM work_items").fetchone() == ("ready",)
+
+
+def test_native_review_cursor_counts_ineligible_links_in_each_direction(catalog, tmp_path):
+    root = catalog({k: [(n, n) for n in range(41)] for k in (FIRST, SECOND)})
+    with CurrentArchive(root, tmp_path / "state") as session:
+        db = session.db
+        fill(session, [(2, INDEX), (3, INDEX)], entries=(FIRST, SECOND))
+        cut = review.watermark(db)
+        origins = [p for p, in db.execute("SELECT id FROM fitted_proposals ORDER BY rowid")]
+        verdicts = [v for v, in db.execute("SELECT id FROM recipient_verdicts ORDER BY rowid")]
+        db.execute("INSERT INTO revoked_proposals VALUES(?,'withdrawn')", (origins[0],))
+        page, cursor = _native.review_page(db, "both", review.EMPTY, cut, 1, None)
+        assert page == [] and cursor[-1] > 0
+        fill(session, [(4, INDEX)], entries=(FIRST, SECOND))
+        # The old cut excludes the late proposal even when resuming inside
+        # the fan-out. Only the reverse pass can visit that new origin.
+        seen = []
+        for _ in range(10):
+            page, cursor = _native.review_page(db, "both", review.EMPTY, cut, 1, cursor)
+            seen.extend(source for source, _, _ in page)
+            if cursor is None:
+                break
+        assert cursor is None
+        assert seen == [f"current/{v}/{origins[1]}" for v in verdicts]
+        late, = db.execute("SELECT id FROM fitted_proposals ORDER BY rowid DESC LIMIT 1").fetchone()
+        assert [s for s, _, _ in review.sources(db, "both", cut)] == [
+            f"current/{v}/{late}" for v in verdicts]

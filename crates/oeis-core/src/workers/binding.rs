@@ -5,6 +5,7 @@ use super::{
 };
 use crate::discovery::{
     receipt::Context,
+    session::PreparationThread,
     workers::{Assignments, Issued, PreparedAdvance},
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
@@ -99,7 +100,18 @@ fn events(id: u64, rows: Vec<supervisor::Reply>, issued: &mut Assignments) -> Ve
                 issued
                     .take(id, r.id)
                     .and_then(|assignment| match assignment {
-                        Some(bound) => bound.prepare(&r.data, r.stamp),
+                        Some(bound) => match r.prepared {
+                            Some(job) => {
+                                match job.recv().map_err(|_| "preparation thread exited")?? {
+                                    Ok(advance) => Ok(Some(advance)),
+                                    Err(wire) => {
+                                        r.data = wire;
+                                        Ok(None)
+                                    }
+                                }
+                            }
+                            None => bound.prepare(&r.data, r.stamp),
+                        },
                         None => Ok(None),
                     })
             } else {
@@ -140,13 +152,22 @@ fn events(id: u64, rows: Vec<supervisor::Reply>, issued: &mut Assignments) -> Ve
 }
 
 #[pyclass(unsendable)]
-struct Supervisor(supervisor::Supervisor, Assignments);
+struct Supervisor(
+    supervisor::Supervisor,
+    Assignments,
+    Option<PreparationThread>,
+);
 #[pymethods]
 impl Supervisor {
     #[new]
-    #[pyo3(signature = (measured=false))]
-    fn new(measured: bool) -> io::Result<Self> {
-        supervisor::Supervisor::new(measured).map(|io| Self(io, Assignments::default()))
+    #[pyo3(signature = (measured=false,overlap=false))]
+    fn new(measured: bool, overlap: bool) -> io::Result<Self> {
+        let helper = overlap.then(PreparationThread::start).transpose()?;
+        Ok(Self(
+            supervisor::Supervisor::new(measured)?,
+            Assignments::default(),
+            helper,
+        ))
     }
     fn fileno(&self) -> i32 {
         self.0.wake.as_raw_fd()
@@ -166,6 +187,7 @@ impl Supervisor {
             batch
                 .into_iter()
                 .map(|(bytes, replies, wall, fit)| supervisor::Request {
+                    prepare: None,
                     bytes,
                     replies,
                     wall,
@@ -198,7 +220,26 @@ impl Supervisor {
                     .collect(),
             )
             .map_err(PyValueError::new_err)?;
-        if let Err(e) = self.send(id, batch) {
+        let requests = batch
+            .into_iter()
+            .enumerate()
+            .map(|(i, (bytes, replies, wall, fit))| {
+                let token = first + i as u64;
+                let prepare = self.2.as_ref().and_then(|thread| {
+                    self.1
+                        .lookup(id, token)
+                        .map(|issued| (token, issued, thread.endpoint()))
+                });
+                supervisor::Request {
+                    bytes,
+                    replies,
+                    wall,
+                    fit,
+                    prepare,
+                }
+            })
+            .collect();
+        if let Err(e) = self.0.send(id, requests) {
             self.1.retire(id);
             return Err(e.into());
         }

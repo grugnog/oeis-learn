@@ -20,6 +20,7 @@ from .native_workers import Endpoint, completion_info
 RECOVERY_WALL_SECONDS = 300.0
 # Private comparison build. The worker and learner CLI have no transport selector.
 _EVALUATION_WIRE = 1
+_OVERLAP = True
 TRANSPORT_SECONDS = 300.0  # Dispatch and reply watchdog, separate from native execution limits.
 
 
@@ -230,7 +231,7 @@ class Workers:
         self._resources = ExitStack()
         self._vacant = set()
         try:
-            self.io = _native.Supervisor(measured=self.profile_transport)
+            self.io = _native.Supervisor(measured=self.profile_transport, overlap=_OVERLAP)
             self._selector = self._resources.enter_context(DefaultSelector())
             self._selector.register(self.io, EVENT_READ)
             for lane, size in (("fast", fast_workers), ("solver", solver_workers), ("check", check_workers)):
@@ -436,7 +437,9 @@ class Workers:
                 if event == "timeout":
                     slot.timeout = data
                     slot.cutoff_ns = error
-                    # The watchdog stopped the job before the owner collected it.
+                # A native disconnect or watchdog expiry can precede the
+                # owner collecting it by an entire training interval.
+                if error is not None:
                     slot.finish_service(error)
             else:
                 if detail:

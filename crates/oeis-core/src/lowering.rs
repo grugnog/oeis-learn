@@ -169,7 +169,9 @@ pub fn validate_candidate(bytes: &[u8]) -> Result<(), String> {
             Payload::ImportSection(s) => {
                 for i in s.into_imports() {
                     let i = i.map_err(|_| "invalid_source")?;
-                    let TypeRef::Func(index) = i.ty else { return Err("invalid_source".into()); };
+                    let TypeRef::Func(index) = i.ty else {
+                        return Err("invalid_source".into());
+                    };
                     let args: &[ValType] = match i.name {
                         "from_i64" => &[ValType::I64],
                         "constant" | "to_control" => &[ValType::I32],
@@ -197,7 +199,10 @@ pub fn validate_candidate(bytes: &[u8]) -> Result<(), String> {
             Payload::FunctionSection(s) => {
                 functions = s.count();
                 for index in s {
-                    if !signature(types.get(index.map_err(|_| "invalid_source")? as usize), &[ValType::I32]) {
+                    if !signature(
+                        types.get(index.map_err(|_| "invalid_source")? as usize),
+                        &[ValType::I32],
+                    ) {
                         return Err("invalid_source".into());
                     }
                 }

@@ -16,6 +16,8 @@ mod publication;
 pub mod receipt;
 #[cfg(feature = "pyo3")]
 mod recovery;
+#[cfg(feature = "pyo3")]
+mod review;
 pub mod schedule;
 pub mod session;
 #[cfg(feature = "pyo3")]
@@ -35,5 +37,6 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     receipt::register(module)?;
     learning::register(module)?;
     delivery::register(module)?;
+    review::register(module)?;
     Ok(())
 }
