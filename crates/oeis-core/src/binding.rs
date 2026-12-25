@@ -514,34 +514,6 @@ fn evaluation_identity(binding: &[u8], snapshot: &str, policy: &str) -> PyResult
     identity::evaluation(binding, snapshot, policy).map_err(err)
 }
 
-#[pyfunction(signature = (structure, assignment, indices, guest=None, rules=None))]
-fn stateful_witness(
-    py: Python<'_>,
-    structure: &str,
-    assignment: Vec<String>,
-    indices: Vec<String>,
-    guest: Option<&[u8]>,
-    rules: Option<&str>,
-) -> PyResult<Option<(String, String, String)>> {
-    if !structure.contains("(loop ") {
-        return Ok(None);
-    }
-    py.detach(|| {
-        let (_, ground) = score::grounded(structure, &assignment)?;
-        let program = parse(&ground, false)?;
-        let guest = guest.unwrap_or(GUEST);
-        let rules = rules
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        let witness =
-            |runtime: &mut Runtime| grammar::stateful_witness(&program, &indices, runtime, &rules);
-        with_runtime(guest, witness)
-    })
-    .map_err(err)
-}
-
 #[pyfunction]
 fn draws(py: Python<'_>, budgets: Vec<(usize, u64)>) -> PyResult<Vec<String>> {
     py.detach(|| {
@@ -822,7 +794,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(prompt_identity, module)?)?;
     module.add_function(wrap_pyfunction!(binding_identity, module)?)?;
     module.add_function(wrap_pyfunction!(evaluation_identity, module)?)?;
-    module.add_function(wrap_pyfunction!(stateful_witness, module)?)?;
     module.add_function(wrap_pyfunction!(edits, module)?)?;
     module.add_function(wrap_pyfunction!(
         crate::matching::evaluation::build_ranges,
