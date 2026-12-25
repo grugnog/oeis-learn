@@ -296,6 +296,16 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
                      f"   ·   oldest {verification.get('oldest_age', '—')} ticks")
         if "pending_audits" in verification:
             lines[-1] += f"   ·   background audits {verification['pending_audits']:,}"
+        delta = verification_window(previous, current)
+        rates = (("work_added", "admitted"), ("work_removed", "retired"), ("programs", "completed"),
+                 ("work_parked", "parked"), ("work_reactivated", "reactivated"))
+        if window > 0 and all(key in delta for key, _ in rates):
+            lines.append("Verification   " + "   ·   ".join(
+                f"{label} {delta[key] / window:.2f}/s" for key, label in rates))
+        if "pending_repairs" in verification:
+            lines.append(f"Runnable {verification['runnable']:,}   ·   queued repairs {verification['pending_repairs']:,}"
+                         f"   ·   active {verification['active_bytes'] / 2**20:.1f} MiB"
+                         f"   ·   durable {verification['bytes'] / 2**20:.1f} MiB")
         gaps = (("unavailable", "sources"), ("stale", "stale"), ("fuel_exhausted", "fuel"),
                 ("memory_exhausted", "memory"), ("worker_failure", "workers"),
                 ("interrupted", "interruptions"), ("storage_pressure", "storage"))

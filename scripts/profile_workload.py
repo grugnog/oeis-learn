@@ -385,13 +385,13 @@ GAUGES = ("pending", "pending_checks", "pending_layouts", "ready", "leased", "pa
           "pending_unavailable", "pending_stale", "pending_fuel_exhausted", "pending_memory_exhausted",
           "pending_interrupted", "pending_worker_failure", "pending_storage_pressure",
           "pending_visible", "visible_bytes", "visible_age", "execution_bytes", "pending_execution_full",
-          "pending_audits", "learning_step",
+          "pending_audits", "learning_step", "pending_repairs", "active_bytes",
           "execution_owners", "idle_executions", "execution_target_bytes", "execution_overage_bytes")
 REVIEWS = ("completed", "remaining", "unavailable", "stale", "reserved")
 WORK = set("""guest_calls fuel positions pairs checked retries reused slices arrivals failed_fits
 groups programs visible_recipients exclusions unresolved sparse spill_bytes pressure_events
 execution_full audits_deferred audits_finished resident_hits page_decodes page_write_bytes owner_probes reclaimed_bytes reclaim_passes live_spills
-comparison_guest_calls comparison_fuel sql_refill_items work_added work_removed replaced_groups original_successors
+comparison_guest_calls comparison_fuel sql_refill_items work_added work_removed work_parked work_reactivated work_discarded_parked replaced_groups original_successors
 extension_calls extension_reused extension_failures comparison_positions visible_comparison_positions
 recipient_pages recipient_page_bytes recipient_opens
 maintenance_slices offered sampled used offered_entries sampled_entries used_entries
@@ -581,6 +581,14 @@ def validate_verification(q):
         if any(key not in keys or len(pair) != 2 or not all(map(natural, pair))
                for key, pair in q[name].items()):
             raise ValueError("Invalid verification gauge")
+    if "work_parked" in c:
+        gauges = q["gauges"]
+        needed = {"work_added", "work_removed", "work_reactivated", "work_discarded_parked"}
+        if (not needed.issubset(c) or not {"pending", "parked"}.issubset(gauges)
+                or gauges["pending"][0] + c["work_added"] - c["work_removed"] != gauges["pending"][1]
+                or gauges["parked"][0] + c["work_parked"] - c["work_reactivated"]
+                - c["work_discarded_parked"] != gauges["parked"][1]):
+            raise ValueError("Inconsistent verification queue balance")
     if q["details"] is not None:
         for key, row in q["details"].items():
             if not detail_key(key):
@@ -626,6 +634,10 @@ def verification_summary(q, seconds):
         exclusions_per_group=per("exclusions", c.get("groups")),
         programs_per_active_second=per("programs", seconds),
         maintenance_share=per("maintenance_slices", c.get("slices")))
+    for key in ("work_added", "work_removed", "work_parked", "work_reactivated", "work_discarded_parked",
+                "audits_deferred", "audits_finished"):
+        if key in c:
+            rates[key + "_per_active_second"] = per(key, seconds)
     for phase in SQL_PHASES:
         prefix = f"sql_{phase}_"
         batches = c.get(prefix + "batches")
@@ -662,6 +674,10 @@ def verification_lines(q):
         lines += ["", "First use counts each verdict once on its first successful optimizer step. "
                   "New offers and alternatives count only those offered within the measured interval. "
                   "Their use fractions exclude later updates. Repeated draws still contribute to used."]
+    if "work_parked" in q["counters"]:
+        lines += ["", "Parking retains work. An explicit repair reactivates it. Removal counts retired "
+                  "obligations, including cancellations. Programs count completed evaluations. "
+                  "Active bytes reserve each owner's pins. Durable bytes count shared storage once."]
     if "sql_claim_batches" in q["counters"]:
         lines.extend(["", "SQL times cover coordinator batches. Commit time measures the outer SQLite release, "
                       "including any automatic checkpoint. It is part of the batch time.",

@@ -216,3 +216,20 @@ or draw alone establishes no training effect. Preserve the time ordering
 of offers and uses across window boundaries. Retain older portable archives
 with these observations absent. Background audits and ordinary qualification
 share cancellation, recovery and actual storage-failure handling.
+
+### Service counters
+
+The monitor shows interval rates for admissions, retirements, completed
+programs, parking and reactivation. The profile reports deltas per active
+second. Commit the counters with their transitions, including cancellations
+and replacements. Check both balances across compatible endpoints.
+
+* Change in pending equals admitted less retired.
+* Change in parked equals newly parked less reactivated and canceled
+  parked items. An unsuccessful retry can cause both a reactivation and
+  another parking event in one interval.
+
+Inspect pending repairs, runnable owners, active reservations and durable
+bytes separately. Preserve missing fields on earlier captures. A counter
+decrease requires a new interval. A growing durable history consumes disk
+space even while the active reservation stays flat.

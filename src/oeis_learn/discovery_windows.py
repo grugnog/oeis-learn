@@ -5,7 +5,8 @@ VERIFICATION_COUNTERS = ("pairs", "positions", "checked", "sparse", "reused", "r
                          "recipient_pages", "recipient_page_bytes", "recipient_opens", "first_historical", "first_current",
                          "restoration", "withdrawal", "improvement", "alternative", "repeat",
                          "losses", "reclassifications", "extension_calls", "extension_reused",
-                         "extension_failures")
+                         "extension_failures", "programs", "work_added", "work_removed",
+                         "work_parked", "work_reactivated", "work_discarded_parked")
 
 SETTINGS = ("run_id", "catalog_revision", "source_revision", "fast_workers", "solver_workers",
             "check_workers", "proposal_batch_size", "training_batch_size", "solver_fit_seconds",
@@ -40,7 +41,7 @@ def verification_window(start, end):
             raise ValueError(f"counter reset for {key}")
     # Outstanding work is a gauge. Completion and cancellation decrease it.
     for key in set(before) | set(after):
-        if key.startswith("pending_") or key in ("pending", "ready", "blocked", "parked", "leased"):
+        if key.startswith("pending_") or key in ("pending", "ready", "blocked", "parked", "leased", "runnable"):
             result[key] = after.get(key, 0) - before.get(key, 0)
     a, b = start["qualified_entries_by_band"], end["qualified_entries_by_band"]
     changes = {band: b[band] - a[band] for band in CURRENT_BANDS}

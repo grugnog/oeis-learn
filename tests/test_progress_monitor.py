@@ -386,3 +386,24 @@ def test_reporting_epochs_and_resets_cannot_mix_v4_and_capped_samples(monkeypatc
         assert "Window 0s" in second and "0.0/h" not in second
         assert "100,000+ terms" in first and ("1,000–10,001" in second) == ("verification" not in end)
     assert verification_window(old, old)["pairs_per_second"] is None
+
+
+def test_service_window_rates_omit_missing_periods_and_reject_reset():
+    import pytest
+    from oeis_learn.discovery_windows import verification_window
+
+    old, new = original_sample(2), original_sample(12)
+    fields = dict(work_added=10, work_removed=5, work_parked=3, work_reactivated=1, programs=4)
+    for row in (old, new):
+        row["verification"].update(active_bytes=128, bytes=512, runnable=2)
+    new["verification"].update(fields, pending_repairs=2)
+    assert "work_parked" not in verification_window(old, new)
+    old["verification"].update({k: 1 for k in fields}, pending_repairs=3)
+    window = verification_window(old, new)
+    assert window["work_parked"] == 2 and window["pending_repairs"] == -1
+    frame = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["frame"]
+    rendered = str(frame(old, old, new, False, False))
+    assert "parked 0.20/s" in rendered and "reactivated 0.00/s" in rendered
+    new["verification"]["work_reactivated"] = 0
+    with pytest.raises(ValueError, match="reset"):
+        verification_window(old, new)

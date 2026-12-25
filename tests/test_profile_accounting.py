@@ -332,3 +332,27 @@ def test_current_checkpoint_timing_and_recursive_storage(profile_cli, catalog, t
     assert after["recovery_bytes"] - before["recovery_bytes"] == 3
     assert after["state_bytes"] - before["state_bytes"] == 15
     assert after["executions.sqlite_bytes"] == 7
+
+
+def test_portable_verification_service_rates_and_balance(profile_cli):
+    from fixtures.profile import published
+    import profile_review as review
+
+    left, right = published(), published(15, 3)
+    before = dict(work_added=10, work_removed=5, work_parked=2, work_reactivated=0, work_discarded_parked=0,
+                  pending=5, parked=2, active_bytes=123, pending_repairs=1, programs=2)
+    after = dict(work_added=16, work_removed=10, work_parked=5, work_reactivated=1, work_discarded_parked=1,
+                 pending=6, parked=3, active_bytes=64, pending_repairs=0, programs=5)
+    left["verification"].update(before)
+    right["verification"].update(after)
+    q = profile_cli.report.training([left, right])["verification"]
+    rates = review.workload.verification_summary(q, 5)["rates"]
+    assert rates["work_added_per_active_second"] == 1.2
+    assert rates["work_removed_per_active_second"] == 1
+    assert rates["work_parked_per_active_second"] == rates["programs_per_active_second"] == 0.6
+    assert rates["work_reactivated_per_active_second"] == 0.2
+    assert q["gauges"]["active_bytes"] == [123, 64]
+    assert q["gauges"]["pending_repairs"] == [1, 0]
+    q["gauges"]["parked"][1] += 1
+    with pytest.raises(ValueError, match="balance"):
+        review.workload.validate_verification(q)
