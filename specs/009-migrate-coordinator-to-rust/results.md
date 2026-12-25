@@ -2,6 +2,17 @@
 
 [Protocol](contracts/validation.md) · [Scope](spec.md) · [Decision inputs](research.md)
 
+**Outcome** — [Retain the current coordinator](#selection-by-responsibility).
+The clean Rust candidate finished first in ten of ten matched pairs.
+Median paired elapsed time fell 4.23%. The improvement in one run order
+was smaller than the variation between identical reference installs.
+The [tested implementation](https://github.com/grugnog/oeis-learn/tree/c1a8efa533b511c48a4ce0d42bd64959d0ec42de)
+is preserved in the PR history.
+The branch keeps operator and recovery fixes and focused regression
+tests. No migration, new accelerator synchronization or HIP trial is
+required. The inventory and measurements below distinguish the
+experimental builds from the selected code.
+
 ## Before candidate measurements
 
 The reference is merged `8560932bcab895313e4ca36937fcb3b566aa7378`. The
@@ -554,7 +565,7 @@ Log ratios × 100, median 4.33, orders 3.09 and 8.84, typical absolute 4.33, str
 | State including caches | 48.69 MB | 41.18 MB |
 | Parent peak | 307,944 KiB | 313,900 KiB |
 
-All 52 attempts across the three groups agreed on scheduled inputs,
+All 52 attempts across the three selection groups agreed on scheduled inputs,
 99 admissions and retirements, 1,098 new verdicts with the pinned digest,
 2,004 reuses, 45,716 pairs, 33,061 executions, 823 eligible entries and
 offers, 24 sampled and applied examples and three updates. No failed
@@ -567,10 +578,12 @@ bandwidth, processor frequency or all effects of neighboring VMs.
 Scaling the counts by the separate median wall times gives 320,072 vs
 341,931 resolved recipients, 239,908 vs 256,293 new eligible entries
 and offers, 6,996 vs 7,474 draws and uses and 875 vs 934 steps per
-hour. For the 23 first entry uses and one repeat observed in the plain
-diagnostic cohort, the corresponding illustration is 6,705 vs 7,162
-first uses and 292 vs 311 repeats per hour. The primary receipts count
-total uses only. These short synthetic rates cannot predict an hour of
+hour. The primary receipts count total uses only. In the separate
+ten-second diagnostic window the plain pairs each had 23 first entry
+uses and one repeat. These correspond to 8,280 and 360 per hour at that
+horizon. In the detailed windows the respective first-use rates were
+5,400 and 8,280 per hour. All eight diagnostics had used 23 distinct
+entries by drain. Short synthetic rates cannot predict an hour of
 training or changes in learning quality.
 
 **Decision for SC-006**. Every clean pair favored the candidate. Median
@@ -603,3 +616,106 @@ no such wait or device dependency. The workstation, long-run state growth
 and learning yield remain unmeasured. A future trial can start from
 `c1a8efa5` in this branch's history on separate copies with the
 [archived driver and rollback procedure](#reproduction-and-reversal).
+
+## Coverage and limitations
+
+The task checklist tracks work performed, including rejected experiments.
+The candidate is retrievable from history. Only the selected path runs in
+the final tree. No feature flag switches between owners.
+
+| Requirements | What the checks establish | What survives selection |
+| --- | --- | --- |
+| FR-001 to FR-003, SC-001 | The candidate ordered claims, evidence, ledger changes and releases under one writer. Faults included duplicate replies, obsolete leases, invalid bounds, failed release and collision. | Current publisher lock, ordered poll groups and transactional replacement claims. The tested native session and its additional incarnation checks are deferred. |
+| FR-004 to FR-006, SC-001 | Independent evaluation covered shared work, signed indices, exact failure position, source exhaustion, retries, rewrites and veto. A short solution was available before the other recipient failed at 11,362. | Existing universal evaluation, fallback and background audit. The 1,000-recipient and late-failure cases are permanent regressions. |
+| FR-007 to FR-010, SC-002 | Visible-only inputs, hidden changes, donor and support order, cancellation and ordered AdamW replay agreed. Interrupted work had no unearned step. | Existing draw and membership rules and existing historical precision. No new step-history format. The process-loss test checks the next decision and version after recovery. |
+| FR-011, FR-012, SC-004 | Actual worker overlap on CPU, fixed and alternate slice costs, blocked queues, replacement, delayed completions and bounded repair were exercised separately. | Existing supervision, startup sizing and admission. Worker occupancy freezes on disconnection or retirement. Settled sizing ignores later windows. |
+| FR-013 to FR-015, SC-003, SC-004 | Save, crash, explicit retry, withdrawal, paused work, review, import, historical access and reversal were exercised on private copies. The endurance test checks charges, roots and suspended work across both restarts. | No new file format or migration. Detect partial search bundles and retain pending review ancestry during copying. Scoring stays pinned even if a training resume must fall back. |
+| FR-016, SC-007 | CPU, decoder settings, progress and saved-state repair, portable review, historical reads and offline kernel tests were exercised. | Keep all existing device choices. Physical HIP execution, stream completion and memory traffic were not measured. |
+| FR-017 to FR-019, SC-005, SC-006 | CPU improved clearly in the shared case and in the mixed process. The small and long fixed cases were uncertain. The clean integrated comparison missed one order threshold. | **No adoption** on CPU savings alone. Publication latency and a median feedback gain are unproven. The live proposal run is a correctness check. |
+| FR-020, FR-021, SC-007 | Interruption, digest mismatch, resuming compatible results, redaction, sparse observations, missing clocks, serving prior offers and non-closing queue balances are covered. | Keep optional profile and recovery diagnostics. The portable review excludes individual offers and program data. No claim of universal timing coverage. |
+| FR-022, SC-008 | The [decision matrix](#selection-by-responsibility) identifies selected and removed components. Reproduction and rollback use separate directories. | Removed the second SQLite owner, new optimizer wait, alternative protocols, trial controls and drivers. No added Rust exports, CLI modes, dependencies or guest changes. |
+
+Detailed timing observes completion relative to the worker handoff,
+including the wait for the next poll. The estimate depends on consistent
+monotonic clocks. Only the first queue of a group is charged its shared
+release time. The profiling session reads new committed verdict rows
+incrementally at observations. It never derives new verdict counts from
+guest calls or from the number of distinct sequences. Missing measurements
+of work shifted to workers leave the combined CPU charge unavailable.
+Neither profile mode nor the archived replay is required to train.
+
+## Selected tree verification
+
+Training and profile code at `ffd91ad9ae561d72ba78f9ed9719dd84188972bc`,
+installed release wheel SHA-256
+`1385610e38346ff2efd861a64468a62e03de22fd5a94f5e29a16943b929517cd`.
+Same guest and toolchain. Source review compared all changes with
+`8560932b`, including exports, CLI, ownership inventory, profile consumers,
+scripts and tests. The active crate, lockfile, image definition and CLI
+match the reference. The production archive continues to own `current.sqlite`
+in the Python process under `publisher.lock`. The Rust worker supervisor,
+native evaluator, solver, training seal and decoders retain their existing
+roles. Temporary inputs, benchmark switches and private logs are absent.
+
+The first post-selection wheel revealed that a damaged generation
+could be identified by marker filename in status and number at restart.
+Both selected the same usable predecessor. The corrected selector derives
+the generation from the validated marker name, including when its contents
+are unreadable. Review exports contain only the number and a bounded reason.
+The command rehearsal, pinned scoring, fallback and recovery checks were
+repeated on the corrected wheel.
+
+- Locked workspace on the selected Rust source, 124 passed. The additional
+  candidate-only tests are in the historical implementation.
+- Fresh installed-guest and learner check, 26 focused checks and a separate
+  set of 150 diagnostics and recovery tests passed. The ordinary environment
+  reported the optional NumPy import warning. The kernel environment has
+  NumPy and Triton.
+- Private stop, status, review preview, start, cancel, drain, retry and
+  rollback passed. Each copy advanced from generation 2 to 3 on rollback
+  with unchanged starting files and no outstanding work.
+- All 864 local pytest cases passed on the corrected installed wheel.
+  The four-worker group passed 824 and the serial group passed 34.
+  One offline AMD compiler check and five Triton interpreter cases passed
+  in their separate environments. The two physical HIP cases were excluded.
+  The focused and diagnostic counts above are subsets of this suite.
+  The ordinary CPU profile, direct reply and grouped commit clocks,
+  unchanged state across ordinary, summary and detailed replay, monitor,
+  process death and saturated dispatch passed. The 8,193-owner recovery
+  case finished in 261.94 seconds, with the expected counters, receipts,
+  database integrity and zero residual reservations. The workstation
+  container build and real ROCm traces belong to device validation.
+
+### Cost of the retained changes
+
+The [archived runner](#reproduction-and-reversal) was also used after
+the last tests exited, with the reference as arm 0 and the selected
+wheel as arm 1. Reproduce by calling `runner.py` with a new private
+`"$W/check-retained-wall"` directory, the two interpreters, `6 mixed`
+then `10 mixed` for four more alternating pairs. Append
+`check-retained-wall` to the list of groups for `summarize.py`.
+This checks the overhead of the retained changes on the ordinary
+path. It cannot change the separate Rust comparison.
+
+All twenty selected-path attempts matched the same schedule, work,
+verdicts, final membership, draws counted, uses, updates and empty
+queues as the 52 selection attempts. As before, actual independent
+completion order varied. [Individual records](mixed.csv) retain all
+observations. Host load was 1.09–1.28, steal 173–455 ticks and throttling
+0–49.2 ms per attempt.
+
+| Measure | Reference median | Selected median | Paired log points [95%] | Reference first / selected first |
+| --- | ---: | ---: | ---: | ---: |
+| Scheduled arrivals through save | 12.144 s | 12.150 s | 1.79 [−2.34, 4.83] | 6.80 / −0.31 |
+| Parent CPU | 3.683 s | 3.713 s | 0.59 [−3.75, 5.39] | −2.50 / 3.17 |
+| Whole tree CPU | 15.627 s | 15.483 s | 2.66 [−0.27, 4.97] | 5.87 / −0.51 |
+| Final drain | 9.092 s | 9.082 s | 3.40 [−3.14, 9.49] | 5.68 / −1.45 |
+| Final save and close | 188 ms | 184 ms | −1.31 [−6.27, 10.74] | −1.36 / −1.27 |
+| Restore | 360 ms | 344 ms | 4.37 [−1.42, 7.94] | 10.12 / 1.53 |
+
+The apparent 4.83-point advantage over six pairs dropped to 1.79
+over ten, with opposite signs by order. Neither an ordinary overhead
+nor a speedup was distinguishable. Both state directories were about
+48.7 MB. Median parent peak rose by 916 KiB (0.3%). This check does
+not constrain overhead with optional collection enabled. It leaves
+the selection unchanged.

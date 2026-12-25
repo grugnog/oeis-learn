@@ -6,6 +6,32 @@ environment and private writable state for each revision. Never use a
 running study. For the measured revisions, costs and decision, see
 [results](results.md).
 
+## Selected path
+
+The production path retains the Python coordinator, one SQLite writer,
+Rust worker management, fixed 256-position checks and the PyTorch learner.
+Automatic sizing, explicit worker counts, CPU and the three accelerator
+decoders keep their existing settings. No conversion or feature switch
+is required. The experimental owner is available at `c1a8efa5` for a
+separate checkout. Never copy its experimental state over a training save.
+
+During normal operation the monitor shows coordinator state and fits
+waiting for admission. With profiling enabled, the session also counts
+new committed verdicts and eligible outcomes independently of executions,
+and replies by queue. Detailed mode estimates worker completion from the
+send, queue and service clocks and measures time to the outer commit.
+Several replies can share a commit. Do not add the shared release time
+to each reply. A missing stamp or worker CPU attribution remains unknown.
+
+For a controlled private replay with a common clock, use
+`offer_cohort` in [the offline reader](../../scripts/profile_workload.py)
+with maps of first offers and withdrawals, a list of successful uses and
+the same start and end times in nanoseconds. Include prior offers and
+uses. `compare_feedback` checks cohort and duration, censoring, served
+fraction, order, rate and queue growth. Preserve any limitations alongside
+the estimates. A shared review omits the identities needed to reconstruct
+such a cohort. Never infer first-use latency from the aggregate use rate.
+
 ## Install the revision under test
 
 ```bash
