@@ -1,9 +1,11 @@
 //! Final WASM execution. Compiled code is reusable, an arena belongs to one input.
 mod budget;
+mod pages;
 use crate::{
     identity,
     lowering::{validate_candidate, Lowered},
 };
+pub(crate) use budget::tiers;
 use dashu_int::{IBig, UBig};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -255,6 +257,8 @@ pub struct ExecutionOwner {
 pub struct OwnerStats {
     pub calls: u64,
     pub retries: u64,
+    pub comparison_calls: u64,
+    pub comparison_fuel: u64,
     pub fuel_used: u64,
     pub hits: u64,
     pub restored: u64,
@@ -265,6 +269,9 @@ pub struct OwnerStats {
 #[derive(Default)]
 struct Ledger {
     stats: OwnerStats,
+    scope: Option<pages::Scope>,
+    pages: Option<pages::Pages>,
+    page_error: Option<String>,
     retries: HashMap<String, Vec<(u64, Execution)>>,
     results: HashMap<String, Execution>,
     // Only interruptions can precede a completed same-budget execution.
@@ -334,10 +341,8 @@ impl ExecutionOwner {
                 false,
             ));
         }
-        ledger.stats.calls += 1;
-        let (result, fuel) = self
-            .prepared
-            .execute_budget(index, self.prepared.rules.fuel);
+        let (result, fuel, called) = self.invoke(&mut ledger, index, self.prepared.rules.fuel);
+        ledger.stats.calls += u64::from(called);
         ledger.stats.fuel_used = ledger.stats.fuel_used.saturating_add(fuel);
         if reusable(&result) {
             ledger.results.insert(index.into(), result.clone());
@@ -345,7 +350,7 @@ impl ExecutionOwner {
             ledger.stats.interrupted += 1;
             *ledger.interruptions.entry(index.into()).or_default() += 1;
         }
-        Some((result, true))
+        Some((result, called))
     }
 
     /// Import one authenticated batch. Check every record and every conflict

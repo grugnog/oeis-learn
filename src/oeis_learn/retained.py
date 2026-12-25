@@ -14,6 +14,69 @@ def perfect_score(length):
                 mean_error=0.0, error_ratio=["0", "1"])
 
 
+def with_lineage(binding, proposal):
+    """Keep the pre-rewrite request for a refit, without copying its WASM."""
+    history = proposal["rewrite"]
+    original = history.get("original")
+    if not original or (original["structure"], original["assignment"]) == (
+            binding["structure"], binding["assignment"]):
+        return binding
+    # Older selections predate precondition receipts. The complete original
+    # still lets the fitter re-establish every premise under the current policy.
+    premises = history.get("preconditions") or dict(assignment=original["assignment"])
+    refit = dict(proposal=proposal["id"], structure=original["structure"],
+                 selected={k: binding[k] for k in ("structure", "assignment")},
+                 slot_map=history.get("slot_map"), preconditions=premises,
+                 trace=history.get("trace", []), version=history.get("version"))
+    return dict(binding, refit=refit)
+
+
+def donor_parent(row, db):
+    """Use the actual support even if another run was linked earlier in sort order."""
+    from .attribution import reference
+
+    proposal = row["supporting_proposal"]
+    if proposal["solver"] in ("reattest", "review"):
+        prior = db.execute("SELECT history FROM selection_history WHERE proposal=?",
+                           (proposal["id"],)).fetchone()
+        if prior and prior[0]:
+            proposal = dict(proposal, rewrite=json.loads(prior[0]) or proposal["rewrite"])
+    selected = with_lineage(row["binding"], proposal)
+    return dict(origin=proposal["origin"], proposal=proposal["id"],
+                reference=reference(row["entry"], selected["structure"], selected["assignment"]),
+                refit=selected.get("refit"))
+
+
+def refit_request(parent, structure, tags):
+    """Mutations are new structures. Only a refit reopens the parent request."""
+    if "proposal" in parent:
+        tags["parent_proposal"] = parent["proposal"]
+    if refit := parent.get("refit"):
+        tags["refit"] = refit
+        return refit["structure"]
+    return structure
+
+
+def validate_refit(origin, structure):
+    from .attribution import reference
+
+    refit = origin.get("refit")
+    if not refit:
+        return
+    selected = refit["selected"]
+    parent = origin["parent"]
+    slots = refit["slot_map"]
+    assignment = refit["preconditions"]["assignment"]
+    if (origin["operation"] not in ("constant_refit", "transfer_refit")
+            or structure != refit["structure"] or not parent
+            or parent != reference(parent["entry"], selected["structure"], selected["assignment"])
+            or slots is not None and (
+                any(type(i) is not int or not 0 <= i < len(assignment) for i in slots)
+                or [assignment[i] for i in slots] != selected["assignment"])):
+        raise ValueError("incompatible refit lineage")
+    _native.validate_assignment(structure, assignment)
+
+
 def remember(pools, entry, fit, score, tags, previous_best=0, encoder=None):
     """Keep complementary positions even when this is a weaker overall parent."""
     pool = pools.get(entry)
@@ -23,6 +86,8 @@ def remember(pools, entry, fit, score, tags, previous_best=0, encoder=None):
         return None
     parent = dict(structure=fit["structure"], assignment=fit["assignment"], score=score,
                   origin={key: tags[key] for key in ("operation", "route", "parents")})
+    if "refit" in fit:
+        parent["refit"] = fit["refit"]
     return pool.add(parent, previous_best, encoder)
 
 

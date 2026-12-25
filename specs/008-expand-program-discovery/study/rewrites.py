@@ -10,6 +10,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import time
 import zipfile
 
 from inputs import Export, check, rows
@@ -192,13 +193,21 @@ def require_freeze(expected, actual):
         raise ValueError("different frozen identity")
 
 
-def registration():
+def discovery_trials():
+    from oeis_learn import _native
+
+    rules = list(_native.DISCOVERY_REWRITE_RULES)
+    return [[rule] for rule in sorted(set(rules) - set(_native.REWRITE_RULES))] + [rules]
+
+
+def registration(*, original=False):
     from oeis_learn import _native
 
     here = Path(__file__).resolve()
     crate = here.parents[3] / "crates/oeis-core/src"
     code = [*sorted((crate / "simplify").glob("*.rs")), crate / "comparison.rs",
-            crate / "lowering.rs", crate / "runtime.rs", here]
+            crate / "lowering.rs", crate / "runtime.rs", here, here.with_name("rewrite_receipt.py"),
+            crate / "runtime/budget.rs", here.parents[3] / "src/oeis_learn/rewrite.py"]
     trials = list(_native.TRIAL_REWRITE_RULES)
     isolated = [[rule] for rule in trials]
     interactions = [
@@ -206,7 +215,7 @@ def registration():
         ["bound-conversion", "same-arm", "repeated-term"],
         ["control-literal", "literal-neutral", "disjoint-literals"],
     ]
-    return dict(panel=PANEL, sources=RECEIPT, seeds=list(SEEDS),
+    result = dict(panel=PANEL, sources=RECEIPT, seeds=list(SEEDS),
                 projection="fe875be2043819502f38a61b2c5853d9f9133ac31a28ca6d8554858315b5a09a",
                 policy="study-comparison/v1", version=_native.TRIAL_REWRITE_VERSION,
                 trials=isolated + interactions + [trials],
@@ -224,6 +233,12 @@ def registration():
                 guest=sha256(_native.guest_bytes()).hexdigest(),
                 limits=json.loads(_native.frozen_package("(program (return $index))", []))["rules"],
                 code={str(p.relative_to(here.parents[3])): sha256(p.read_bytes()).hexdigest() for p in code})
+    if original:
+        selection = "first 12 by original 8 hash plus first trace witnesses"
+        result.update(version=_native.DISCOVERY_REWRITE_VERSION, trials=discovery_trials(),
+                      start="pre-rewrite original", representative=selection, reserved=selection,
+                      seeds=[8], criteria=dict(scope="diagnostic only, no adoption decision"))
+    return result
 
 
 def cohort(data, split, name):
@@ -341,10 +356,13 @@ def run_pairs(index, reader, files, records, registration, output):
             stats["missing"] += len(missing)
             accepted &= not missing
             identity = dict(row=number, origin=entry, rules=rules, original=original,
-                            proposed=changed, trace=result["trace"], missing=missing)
+                            proposed=changed, trace=result["trace"], missing=missing,
+                            before=sorted(before), after=sorted(after), unresolved=[unresolved, pending])
             output.write(json.dumps(identity, separators=(",", ":")) + "\n")
             for recipient in sorted(recipients & files):
+                start = time.thread_time_ns()
                 evidence = compared(reader, index, original, changed, recipient, rules)
+                stats["guard_cpu_ns"] += time.thread_time_ns() - start
                 stats[evidence["disposition"]] += 1
                 stats["published"] += evidence["published"]
                 stats["observed_recoveries"] += int(bool(evidence["first_recovery"]))
@@ -360,12 +378,45 @@ def run_pairs(index, reader, files, records, registration, output):
     return dict(metrics)
 
 
+def check_selection(row, rules):
+    """Regenerate the candidate with the live, verifier-blind selection API."""
+    from inputs import REVISION
+    from oeis_learn import _native
+    from oeis_learn.rewrite import select_bound
+    original = binding(row["structure"], row["assignment"])
+    chosen, lineage, _, _ = select_bound(dict(entry=row["entry"], revision=REVISION),
+                                         **original, guest=_native.guest_bytes(), rules=rules)
+    result = normalize(row, rules)
+    require_freeze(chosen, binding(result["structure"], result["assignment"]))
+    require_freeze(lineage["trace"], result["trace"])
+
+
+def original_panel(data, split, name):
+    """Fixed hash sample plus one witness per active switch, before verifier access."""
+    trials = discovery_trials()
+    rules = trials[-1]
+    switches = [rule for rule, in trials[:-1]]
+    records = [(i, dict(row, **row["rewrite"]["original"])) for i, row in cohort(data, split, name)]
+    records.sort(key=lambda pair: sha256(f"original 8 {pair[0]}".encode()).digest())
+    seen = set()
+    for rank, (i, row) in enumerate(records):
+        trace = set(normalize(row, rules)["trace"]) & set(switches)
+        for rule in switches:
+            if rule not in seen and rule in normalize(row, [rule])["trace"]:
+                trace.add(rule)
+        if rank < 12 or trace - seen:
+            for trial in trials:
+                check_selection(row, trial)
+            yield (i, row), trials
+            seen.update(trace)
+
+
 def confirm(args):
     import tempfile
 
     from oeis_learn import _native, matching
 
-    expected = registration()
+    expected = registration(original=args.original)
     require_freeze(expected, json.loads(args.freeze.read_bytes()))
     split = json.loads(args.panel.read_bytes())
     receipt = json.loads((args.index / "receipt.json").read_bytes())
@@ -373,7 +424,12 @@ def confirm(args):
     with matching.open_ranges(args.index, receipt) as path, tempfile.TemporaryDirectory() as temporary:
         index = _native.CatalogIndex(path, receipt["digest"])
         reader, files = open_sources(Path(temporary), index, args.parts)
-        selected = cohort(Export(args.export), split, args.cohort)
+        if args.original:
+            panel = list(original_panel(Export(args.export), split, args.cohort))
+            selected = [row for row, _ in panel]
+            require_freeze(expected["trials"], panel[0][1])
+        else:
+            selected = cohort(Export(args.export), split, args.cohort)
         with args.log.open("x") as log:
             return run_pairs(index, reader, files, selected, expected, log)
 
@@ -386,16 +442,18 @@ if __name__ == "__main__":
         describe.add_argument(arg, type=Path)
     lock = ops.add_parser("freeze")
     lock.add_argument("output", type=Path)
+    lock.add_argument("--original", action="store_true", help="register the original-input v6 diagnostic")
     paired = ops.add_parser("compare")
     for arg in ("freeze", "panel", "index", "export", "log"):
         paired.add_argument(arg, type=Path)
     paired.add_argument("cohort", choices=("representative", "reserved"))
     paired.add_argument("parts", nargs="+", type=Path)
+    paired.add_argument("--original", action="store_true", help="start at the pre-rewrite input for v6")
     args = parser.parse_args()
     if args.command == "survey":
         result = survey(Export(args.export), args.older, args.sources)
     elif args.command == "freeze":
-        frozen = registration()
+        frozen = registration(original=args.original)
         with args.output.open("x") as f:
             json.dump(frozen, f, indent=2, sort_keys=True)
         result = dict(registration=digest(frozen))

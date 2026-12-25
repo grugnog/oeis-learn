@@ -24,6 +24,7 @@ fn stage_index(stage: &str) -> usize {
         "admit" => 3,
         "cross_admit" => 4,
         "visible" => 5,
+        "evaluation" => 6,
         _ => unreachable!("internal scheduler stage"),
     }
 }
@@ -69,8 +70,8 @@ impl Scheduler {
     fn priorities(lane: &str, ordinary: usize) -> &'static [&'static str] {
         match lane {
             "solver" => &["stateful", "solver"],
-            "check" if ordinary >= 8 => &["cross_admit", "admit", "visible"],
-            "check" => &["admit", "visible", "cross_admit"],
+            "check" if ordinary >= 8 => &["cross_admit", "admit", "evaluation", "visible"],
+            "check" => &["admit", "evaluation", "visible", "cross_admit"],
             _ => &["fast"],
         }
     }
@@ -87,7 +88,7 @@ impl Scheduler {
     // exactly the prefix that actually reached dispatch.
     pub fn select(&self, lane: Option<&str>) -> Vec<Batch> {
         let mut ordinary = self.ordinary;
-        let mut used_counts = [0usize; 6];
+        let mut used_counts = [0usize; 7];
         let lane_index = |lane: &str| match lane {
             "solver" => 1,
             "check" => 2,
@@ -113,7 +114,7 @@ impl Scheduler {
             let mut n = depth(stage).div_ceil(*shared).min(8);
             *shared -= 1;
             if stage == "cross_admit" {
-                if depth("visible") + depth("admit") > 0 {
+                if depth("visible") + depth("admit") + depth("evaluation") > 0 {
                     n = 1;
                 }
                 ordinary = 0;

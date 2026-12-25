@@ -85,7 +85,7 @@ def failure_counts(counts):
                     if count and cause != "from_generation") or "none"
 
 
-POOLS = {"fast": ("fast",), "solver": ("solver", "stateful"), "check": ("visible", "admit", "cross_admit")}
+POOLS = {"fast": ("fast",), "solver": ("solver", "stateful"), "check": ("evaluation", "visible", "admit", "cross_admit")}
 
 
 def queue_snapshot(row):
@@ -102,7 +102,9 @@ def queue_snapshot(row):
             continue
         jobs = sum(pending.get(s, 0) for s in stages)
         assigned = sum(slots[s] for s in stages)
-        waiting = sum(queued[s] for s in stages) if all(s in queued for s in stages) else None
+        # A log from an older producer has no evaluation stage at all.
+        observed = [s for s in stages if s in pending or s in queued or slots[s]]
+        waiting = sum(queued[s] for s in observed) if observed and all(s in queued for s in observed) else None
         sample[lane] = (assigned, count, waiting, jobs)
     return sample
 
@@ -143,7 +145,9 @@ def queue_lines(previous, current, samples, compact):
         yield columns(pool.capitalize(), f"{assigned}/{count}", queued if queued is not None else "—",
                       batch, total, percent(avg), percent(service), peak)
     p = current["pending_by_stage"]
-    if "visible" in p:
+    if "evaluation" in p and ("verification" in current or p["evaluation"]):
+        yield f"Pending  Universal evaluation {p['evaluation']}  ·  fit {p.get('fast', 0)}  ·  solver {p.get('solver', 0)}"
+    elif "visible" in p:
         yield (f"Pending  Score {p['visible']}  Direct {p.get('admit', 0)}  Cross {p.get('cross_admit', 0)}"
                + (f"  Loop {p['stateful']}" if p.get("stateful") else ""))
     elapsed = current["elapsed_seconds"] - previous["elapsed_seconds"]
@@ -290,6 +294,13 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
                      f"   ·   obligations {verification.get('pending', '—')}"
                      f"   ·   parked {verification.get('parked', '—')}"
                      f"   ·   oldest {verification.get('oldest_age', '—')} ticks")
+        gaps = (("unavailable", "sources"), ("stale", "stale"), ("fuel_exhausted", "fuel"),
+                ("memory_exhausted", "memory"), ("worker_failure", "workers"),
+                ("interrupted", "interruptions"), ("storage_pressure", "storage"))
+        blocked = [f"{label} {verification['pending_' + key]:,}" for key, label in gaps
+                   if verification.get("pending_" + key)]
+        if blocked:
+            lines.append("Suspended   " + "   ·   ".join(blocked))
         if "arrivals" in verification:
             checks = verification.get("checked", 0)
             calls = verification.get("guest_calls", 0)

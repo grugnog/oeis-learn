@@ -125,8 +125,11 @@ def test_verification_window_signed_changes_gauges_and_unavailable_counters(prof
 
     a, b = published(), published(15, 3)
     a["possible_extensions"], b["possible_extensions"] = 2, 1
-    a["verification"].update(extension_calls=1, extension_failures=0, extension_reused=0)
-    b["verification"].update(extension_calls=4, extension_failures=1, extension_reused=3)
+    a["verification"].update(extension_calls=1, extension_failures=0, extension_reused=0,
+                             pending_fuel_exhausted=2, used_entries=1)
+    b["verification"].update(extension_calls=4, extension_failures=1, extension_reused=3,
+                             pending_fuel_exhausted=0, used_entries=3)
+    b["verification"]["rewrite.training.selection_inconclusive"] = 4
     report = profile_cli.report
     w = report.training([a, b])
     q = w["verification"]
@@ -135,6 +138,9 @@ def test_verification_window_signed_changes_gauges_and_unavailable_counters(prof
     assert q["counters"]["extension_calls"] == 3
     assert q["counters"]["extension_failures"] == 1 and q["counters"]["extension_reused"] == 3
     assert q["gauges"]["possible_extensions"] == [2, 1]
+    assert q["gauges"]["pending_fuel_exhausted"] == [2, 0]
+    assert q["counters"]["used_entries"] == 2
+    assert q["counters"]["rewrite.training.selection_inconclusive"] == 4
     assert q["counters"]["tier_64000000"] == 2 and q["counters"]["stop_mismatch"] == 2
     assert q["gauges"]["pending"] == [9, 7] and "pending" not in q["counters"]
     assert q["details"]["check.worker_ns"]["total"] == 16
@@ -157,3 +163,110 @@ def test_profile_detects_stale_epoch_resets_and_invalid_histograms(profile_cli):
     b["evaluation_profile"]["check.worker_ns"]["count"] += 1
     with pytest.raises(ValueError, match="histogram"):
         r.training([a, b])
+
+
+def test_portable_current_allocation_and_sparse_rates(profile_cli):
+    import json
+    from fixtures.profile import published
+
+    left, right = published(), published(15, 3)
+    counters = dict(fast_calls=10, solver_calls=4, fitted=5, fit_failures=1, timeouts=2, solver_deferrals=3,
+                    subset_retries=2, chain_unchanged=4, chain_duplicate=3, chain_invalid=2)
+    right["allocation"]["counts"].update(counters, private_settings=55)
+    right["verification"]["sparse"] = 3
+    left["verification"]["sparse"] = 1
+    right["tested_signatures"].update({"recipient.hot_hits": 8, "recipient.misses": 5})
+    right["profile_flow"].update({"evaluation.entered": 8, "evaluation.completed": 7})
+    left["pending_by_stage"]["evaluation"], right["pending_by_stage"]["evaluation"] = 0, 1
+    window = profile_cli.report.training([left, right])
+    import profile_review as review
+    portable = json.loads(json.dumps(review.window_record("current", window)))
+    verification = portable["verification"]
+    assert verification["discovery"]["counts"] == dict(counters, fit_attempts=8)
+    assert review.workload.verification_summary(verification, 5)["rates"]["sparse_per_check"] == 0.5
+    assert portable["tested_signatures"]["recipient.hot_hits"] == 8
+    assert portable["flow"]["evaluation.completed"] == 7
+
+
+def test_universal_solver_profile_tracks_direct_and_cross_publications(catalog, tmp_path):
+    from oeis_learn import attribution
+    from oeis_learn.evaluation import FittedReplay
+
+    root = catalog({f"A{n:06}": [(i, i) for i in range(24 if n == 1 else 135)] for n in (1, 2)})
+    with FittedReplay(root, tmp_path / "profile", slice_limit=7) as run:
+        profile = run.solver_profile = attribution.SolverProfile()
+        profile.complete(17, 1_000_000, "fitted")
+        assert dict(run.stats())["sparse"] == 0
+        run.enqueue([dict(run="p", cursor=17, entry="A000001", origin=attribution.origin("model"),
+                          model_version=0, solver="solver", policy="fit", rng_ref="p/17",
+                          structure="(program (return $index))", assignment=[])],
+                    probes=[("A000002", 123)])
+        while not run.stats()["checked"]:
+            assert run.step()
+        assert 17 in profile.pending
+        run.drain()
+        assert not profile.pending and run.stats()["sparse"] == 1
+        _, _, counts = profile.report()["rows"][0]
+        assert counts["full_visible"] == 1
+        for stage in ("admit", "cross_admit"):
+            assert counts[stage + ".published"] == counts[stage + ".eligible"] == counts[stage + ".first"] == 1
+        for cursor in range(100):
+            profile.complete(cursor, 1, "fitted")
+        assert len(profile.pending) == 100
+        profile.limit = 100
+        profile.complete(200, 1, "fitted")
+        assert len(profile.pending) == 100 and 0 not in profile.pending
+        assert profile.report()["rows"][0][2]["censored"] == 1
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_worker_evaluation_cache_is_profiled_only_on_request(catalog, tmp_path, monkeypatch, enabled):
+    from contextlib import closing
+    from oeis_learn import attribution
+    from oeis_learn.evaluation import CurrentArchive
+    from oeis_learn.timing import CoordinatorTiming
+    from oeis_learn.workers import Workers
+
+    if enabled:
+        monkeypatch.setenv("OEIS_PHASE_TIMING", "summary")
+    else:
+        monkeypatch.delenv("OEIS_PHASE_TIMING", raising=False)
+    root = catalog({"A000001": [(i, i) for i in range(25)]})
+    with CurrentArchive(root, tmp_path / "state") as run, closing(Workers(
+            str(root), fast_workers=1, solver_workers=1, check_workers=1,
+            timing=CoordinatorTiming("summary" if enabled else False))) as pool:
+        run.enqueue([dict(run="p", cursor=6, entry="A000001", origin=attribution.origin("model"),
+                          model_version=1, solver="fast", policy="fit", rng_ref="p/6",
+                          structure="(program (return $index))", assignment=[])])
+        while run.ledger.pending():
+            run.dispatch(pool, 1)
+            pool.dispatch_checks()
+            for stage, job, result, error in pool.poll(0.1):
+                assert stage == "evaluation" and not error
+                run.complete(job, result, error)
+        assert run.publisher.training().entry_ids == ["A000001"]
+        if enabled:
+            assert pool.tested_metrics["recipient.misses"] == 1
+            assert pool.flow["cache.read_ns"] > 0 and pool.flow["cache.write_ns"] > 0
+        else:
+            assert "recipient.misses" not in pool.tested_metrics
+            assert "cache.read_ns" not in pool.flow and "cache.write_ns" not in pool.flow
+
+
+def test_solver_tracking_retires_failed_worker_after_retry_across_reports(catalog, tmp_path):
+    from oeis_learn import attribution
+    from oeis_learn.evaluation import FittedReplay
+
+    root = catalog({"A000001": [(i, i) for i in range(33)]})
+    with FittedReplay(root, tmp_path / "profile", slice_limit=1) as run:
+        profile = run.solver_profile = attribution.SolverProfile()
+        profile.complete(8, 2, "fitted")
+        run.enqueue([dict(run="p", cursor=8, entry="A000001", origin=attribution.origin("model"),
+                          model_version=1, solver="solver", policy="fit", rng_ref="p/8",
+                          structure="(program (return $index))", assignment=[])])
+        run.complete(run.job(run.claim()), None, "worker_failure")
+        assert 8 in profile.pending and profile.report()["rows"][0][2]["fitted"] == 1
+        run.complete(run.job(run.claim()), None, {"cause": "transport_timeout"})
+        assert not profile.pending
+        report = profile.report()
+        assert report["report"] == 1 and report["rows"] == [[0, 0, {"censored": 1}]]

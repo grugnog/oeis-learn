@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import pickle
 import re
 import sqlite3
 import struct
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import torch
 
-from . import _native, compact, qualification, training_snapshot
+from . import _native, checkpoint_pages, compact, qualification, training_snapshot
 from .archive_reader import ARCHIVE_FORMAT, FORMAT, check_format, check_stopped_format, latest, open_reader, publication, read_assets
 from .attribution import historical, reference, validate
 from .learning import compact_model, compact_weights_digest
@@ -112,18 +113,47 @@ def check_model_receipt(model, expected, weight_digest):
         raise ValueError("compact weights lack a matching publication digest")
 
 
+def reconcile_draws(draws, available):
+    """Pending draws express intent only. No entries or RNG draws have been consumed."""
+    from . import TRAINING_BATCH_SIZES, TRAINING_DRAW_SIZE
+
+    if type(draws) is int:
+        draws = [draws] if draws else []
+    if (not isinstance(draws, list) or len(draws) >= max(TRAINING_BATCH_SIZES) // TRAINING_DRAW_SIZE
+            or any(type(size) is not int or not 1 <= size <= TRAINING_DRAW_SIZE for size in draws)):
+        raise ValueError("invalid pending training draws")
+    return [min(available, size) for size in draws] if available else []
+
+
 def saved_status(state, entry=None, *, immutable=False):
     if (Path(state) / "recovery").is_dir():
         points = RecoveryPoints(state)
         if points._records():
             record, reasons = points.record()
-            uri = (points.root / record["work"]).resolve().as_uri() + "?immutable=1"
-            with closing(sqlite3.connect(uri, uri=True)) as db:
-                summary = json.loads(db.execute("SELECT summary FROM training_status").fetchone()[0])
+            from .archive_reader import immutable_image
+            with checkpoint_pages.readable(points.root / record["work"]) as path, closing(immutable_image(path)) as db:
+                summary = points.reconcile_clock(record, json.loads(
+                    db.execute("SELECT summary FROM training_status").fetchone()[0]))
                 summary.update(checkpoint_digest=record["work"], recovery_warnings=reasons)
                 if entry:
-                    summary.update(entry=entry, audits=[json.loads(row[0]) for row in db.execute(
-                        "SELECT result FROM recipient_verdicts WHERE entry=? ORDER BY id", (entry,))])
+                    from .publication import Publisher
+                    snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
+                    publisher = Publisher(db, snapshot, epoch)
+                    if publisher.verify() != record["inputs"]["roots"]:
+                        raise ValueError("wrong publication roots")
+                    audits, active = [], []
+                    for identity, membership in _entry_receipts(db, entry):
+                        proof = publisher.verdict(identity)
+                        candidate = dict(structure=proof["binding"]["structure"], audit_id=identity,
+                                         assignment=proof["binding"]["assignment"],
+                                         origin=proof["supporting_proposal"]["origin"],
+                                         qualification=proof["check"], membership=membership,
+                                         representative=membership == "active")
+                        audits.append(candidate)
+                        if membership == "active":
+                            active.append(candidate)
+                    summary.update(entry=entry, first_solution=next(iter(active), None), alternatives=active[1:],
+                                   qualifications=audits, audits=[r["qualification"] for r in active])
                 return summary
     if not (Path(state) / "archive.sqlite").exists():
         return {"save_generation": None}
@@ -167,6 +197,49 @@ def saved_status(state, entry=None, *, immutable=False):
                     alternatives=records[1:], qualifications=audits)
 
 
+def _entry_receipts(db, entry):
+    return db.execute("""SELECT v.id, CASE
+            WHEN EXISTS(SELECT 1 FROM membership_events m WHERE m.verdict=v.id AND m.kind='withdrawal')
+                THEN 'withdrawn'
+            WHEN NOT json_extract(v.result,'$.eligible') THEN 'failed'
+            WHEN EXISTS(SELECT 1 FROM current_examples e WHERE e.verdict=v.id) THEN 'active'
+            ELSE 'support' END
+        FROM recipient_verdicts v WHERE v.entry=? ORDER BY v.rowid""", (entry,))
+
+
+def _rebuild_selection(proof):
+    """Redo binding, lowering and rule selection before admitting any saved WASM."""
+    from . import rewrite
+
+    for proposal in proof["proposals"]:
+        source, assignment = proposal["structure"], proposal["assignment"]
+        package = json.loads(_native.frozen_package(source, assignment))
+        history = proposal["rewrite"]
+        # Binding limits are part of the signed input. Preserve them across
+        # changes to defaults, while deriving the instructions independently.
+        package["rules"] = history["preconditions"]["rules"]
+        selected, trace, _, _ = rewrite.select_bound(
+            proposal["prompt"], source, assignment, package, _native.guest_bytes(), rules=proof["rules"][1])
+        if (trace["original"] != history["original"] or trace["version"] != history["version"]
+                or trace["trace"] != history["trace"] or selected != proof["binding"]
+                or history["selected"] != selected):
+            raise ValueError("saved selection differs from rebuilt original")
+        proposal["rewrite"]["selected"] = selected
+
+
+def _replay_check(verifier, group, entry, check):
+    probes = [(entry, s["ordinal"]) for s in check.get("sparse", ())]
+    escalating = json.loads(group.policy)[1] == "prefix-fuel/v1"
+    cursor = verifier.start(group, escalating=escalating, exclusive=True,
+                            allowance=check.get("allowance", 0), probes=probes)
+    while True:
+        delta = cursor.advance(256)
+        if entry in delta["checks"]:
+            return delta["checks"][entry]
+        if not delta["pending"] or not (delta["positions"] or delta["new_calls"]):
+            raise ValueError("recipient replay made no progress")
+
+
 def replay_current(catalog, state, entry, generation):
     """Re-execute the saved selection from its original inputs, with a private empty cache."""
     from . import evaluation, matching
@@ -180,12 +253,12 @@ def replay_current(catalog, state, entry, generation):
             raise ValueError("use the original guest to replay this generation")
         snapshot = matching.read_projection(directory, expected=inputs["snapshot"])
         with matching.open_ranges(directory, inputs["visible"]) as mapping, tempfile.TemporaryDirectory() as scratch:
-            index = _native.CatalogIndex(mapping, inputs["visible"]["digest"])
-            for identity, in publisher.db.execute(
-                    "SELECT id FROM recipient_verdicts WHERE entry=? ORDER BY id", (entry,)):
+            for identity, membership in _entry_receipts(publisher.db, entry):
+                index = _native.CatalogIndex(mapping, inputs["visible"]["digest"])
                 proof = publisher.verdict(identity)
+                _rebuild_selection(proof)
                 check = proof["check"]
-                row = dict(audit_id=identity, generation=record["generation"], recorded=check,
+                row = dict(audit_id=identity, generation=record["generation"], recorded=check, membership=membership,
                            structure=proof["binding"]["structure"], assignment=proof["binding"]["assignment"],
                            ordinals=proof["ordinals"])
                 payload = dict(identity=proof["evaluation"], proposals=proof["proposals"], policy=proof["policy"])
@@ -197,6 +270,8 @@ def replay_current(catalog, state, entry, generation):
                     continue
                 # Authenticate the visible match again before entering the
                 # verifier. Recheck the entire original from ordinal zero.
+                allowance = check.get("allowance", 0)
+                group.work.allowance(allowance)
                 while entry not in (group.recipients or ()):
                     visible = group.advance(256)
                     if visible["complete"] or not visible["new_calls"]:
@@ -207,17 +282,15 @@ def replay_current(catalog, state, entry, generation):
                 group.recipients = (entry,)
                 with closing(evaluation.TestedStore(Path(scratch) / identity)) as empty:
                     verifier = qualification.OriginalVerifier(catalog, snapshot, empty)
-                    cursor = verifier.start(group, escalating=True, exclusive=True)
-                    while True:
-                        delta = cursor.advance(256)
-                        if entry in delta["checks"]:
-                            break
-                        if not delta["pending"] or not delta["positions"]:
-                            raise ValueError("recipient replay made no progress")
-                    actual = delta["checks"][entry]
+                    actual = _replay_check(verifier, group, entry, check)
+                    extra = [_replay_check(verifier, group, entry, report) for report in proof["supplements"]]
                 row.update(executed=actual["executed"], outcome="pass" if actual == check else "different")
                 if actual != check:
                     row["actual"] = actual
+                if proof["supplements"]:
+                    row["supplements"] = proof["supplements"]
+                    if extra != proof["supplements"]:
+                        row.update(outcome="different", actual_supplements=extra)
                 rows.append(row)
     if not rows:
         raise ValueError("no saved discovery for " + entry)
@@ -1169,6 +1242,11 @@ class RecoveryPoints:
                         raise ValueError("conflicting checkpoint object")
                 else:
                     os.replace(path, dest)
+            self._compact(records, record)
+            # Sample after both large images are safely installed. The commit
+            # carries the final interval without rewriting either image.
+            if getattr(self, "clock_at_commit", None):
+                record["discovery_clock"] = self.clock_at_commit()
             marker = staging / "commit"
             with marker.open("xb") as f:
                 f.write(json.dumps(record, allow_nan=False, sort_keys=True).encode())
@@ -1179,9 +1257,23 @@ class RecoveryPoints:
             fsync_directory(self.root)
         return record
 
-    def record(self, generation=None, *, require_learner=True):
+    def _compact(self, records, record):
+        if len(records) >= 2:
+            try:
+                latest, prior = (json.loads(p.read_bytes()) for p in records[:2])
+                key = prior["work"]
+                if (self.digest(records[1]) == records[1].stem[17:]
+                        and re.fullmatch("[0-9a-f]{64}", key)
+                        and key not in (latest["work"], record["work"])):
+                    checkpoint_pages.archive(self.root / key)
+            except (ValueError, TypeError, KeyError, OSError) as exc:
+                print(f"Kept standalone historical image ({exc})", file=sys.stderr)
+
+    def record(self, generation=None, *, require_learner=True, before=None):
         reasons = []
         for path in self._records():
+            if before is not None and int(path.name[:16]) >= before:
+                continue
             if generation is not None and generation != int(path.name[:16]):
                 continue
             try:
@@ -1190,6 +1282,8 @@ class RecoveryPoints:
                 row = json.loads(path.read_bytes())
                 if row["format"] != 1 or row["generation"] != int(path.stem[:16]):
                     raise ValueError("invalid recovery point")
+                if not isinstance(row["inputs"]["configuration"], dict) or not isinstance(row["inputs"]["roots"], dict):
+                    raise ValueError("missing recovery configuration or membership roots")
                 for name in ("work", "learner"):
                     key = row[name]
                     if not re.fullmatch("[0-9a-f]{64}", key):
@@ -1197,7 +1291,9 @@ class RecoveryPoints:
                     # Structure-only readers need just the committed SQLite image.
                     if name == "learner" and not require_learner:
                         continue
-                    if self.digest(self.root / key) != key:
+                    if name == "work" and not (self.root / key).exists():
+                        checkpoint_pages.materialize(self.root / key)
+                    elif self.digest(self.root / key) != key:
                         raise ValueError(f"corrupt {name} segment")
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 reasons.append((path.name, str(exc)))
@@ -1234,8 +1330,8 @@ class RecoveryPoints:
         from .publication import Publisher
 
         record, _ = self.record(generation, require_learner=False)
-        uri = (self.root / record["work"]).resolve().as_uri() + "?immutable=1"
-        with closing(sqlite3.connect(uri, uri=True)) as db:
+        from .archive_reader import immutable_image
+        with checkpoint_pages.readable(self.root / record["work"]) as path, closing(immutable_image(path)) as db:
             snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
             owner = Publisher(db, snapshot, epoch)
             if (record["inputs"]["configuration"]["snapshot"] != snapshot
@@ -1243,15 +1339,45 @@ class RecoveryPoints:
                 raise ValueError("wrong publication roots")
             yield record, owner
 
-    def restore(self, db, expected):
-        row, reasons = self.record()
-        if row["inputs"]["configuration"] != expected:
-            raise ValueError("checkpoint configuration or catalog changed")
-        saved = torch.load(self.root / row["learner"], map_location="cpu", weights_only=True)
-        uri = (self.root / row["work"]).resolve().as_uri() + "?immutable=1"
-        with closing(sqlite3.connect(uri, uri=True)) as backup:
-            backup.backup(db)
-        return row, saved, reasons
+    @staticmethod
+    def reconcile_clock(record, summary):
+        if "discovery_clock" in record:
+            summary["discovery_clock"] = record["discovery_clock"]
+        return summary
+
+    def restore(self, db, expected, *, before=None):
+        from .archive_reader import immutable_image
+        from .publication import Publisher
+
+        rejected = []
+        while True:
+            try:
+                row, reasons = self.record(before=before)
+            except ValueError as exc:
+                if rejected:
+                    raise ValueError(f"no complete recovery pair ({rejected})") from exc
+                raise
+            rejected.extend(reasons)
+            if row["inputs"]["configuration"] != expected:
+                raise ValueError("checkpoint configuration or catalog changed")
+            try:
+                saved = torch.load(self.root / row["learner"], map_location="cpu", weights_only=True)
+                with checkpoint_pages.readable(self.root / row["work"]) as path, closing(immutable_image(path)) as backup:
+                    snapshot, epoch = backup.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
+                    owner = Publisher(backup, snapshot, epoch)
+                    if snapshot != expected["snapshot"] or owner.verify() != row["inputs"]["roots"]:
+                        raise ValueError("changed membership at recovery")
+                    if isinstance(saved, dict) and "summary" in saved:
+                        persisted = json.loads(backup.execute("SELECT summary FROM training_status").fetchone()[0])
+                        if json.loads(json.dumps(saved["summary"])) != persisted:
+                            raise ValueError("inconsistent recovery summaries")
+                        self.reconcile_clock(row, saved["summary"])
+                    backup.backup(db)
+                return row, saved, rejected
+            except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError,
+                    EOFError, sqlite3.DatabaseError, pickle.UnpicklingError) as error:
+                rejected.append((row["generation"], str(error)))
+                before = row["generation"]
 
 
 def restore_allocation(bundle, summary, seed_state, policy=None, archive_transfer=None):
@@ -1260,7 +1386,7 @@ def restore_allocation(bundle, summary, seed_state, policy=None, archive_transfe
     First activation of a historical publication uses a deterministic seed
     derived from its saved search RNG without advancing that RNG.
     """
-    from .allocation import Allocation
+    from .allocation import Allocation, PolicyChange
 
     snapshot = (bundle or {}).get("allocation")
     if snapshot is None:
@@ -1273,6 +1399,6 @@ def restore_allocation(bundle, summary, seed_state, policy=None, archive_transfe
     if summary and "archive_transfer" in summary:
         saved = summary["archive_transfer"]
         if archive_transfer is not None and saved != archive_transfer:
-            raise ValueError("use migrate --preview to change the saved archive transfer policy")
+            raise PolicyChange("use migrate --preview to change the saved archive transfer policy")
         archive_transfer = saved
     return allocation, bool(archive_transfer)

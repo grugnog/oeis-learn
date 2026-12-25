@@ -105,11 +105,38 @@ class RelatedSearch:
         self.prompts = {entry: _prompt(p) for entry, p in prompts.items()}
         if any(entry != p["entry"] for entry, p in self.prompts.items()):
             raise ValueError("mismatched donor prompt")
-        self.donors = {}
+        self.donors, self.by_entry, self.structures = {}, {}, {}
+        self._insert(donors)
+        self.index = _native.RelatedIndex(generation, membership, list(self.donors))
+        self.prepared = False
+
+    def _insert(self, donors):
+        added = set()
         for donor in donors:
             if self.donors.setdefault(donor.key, donor) != donor:
                 raise ValueError("conflicting related donor")
-        self.index = _native.RelatedIndex(generation, membership, sorted(self.donors))
+            self.by_entry.setdefault(donor.entry, set()).add(donor.key)
+            added.add(donor.entry)
+        for entry in added:
+            self.structures[entry] = sorted({s for _, s, _ in self.by_entry[entry]})
+
+    def refresh(self, generation, membership, changed, donors, prompts):
+        """Replace precisely the entries touched since the pinned live generation."""
+        delta = {e: _prompt(p) for e, p in prompts.items()}
+        rows = {d.key: d for d in donors}
+        if (not delta.keys() <= set(changed) or any(e != p["entry"] for e, p in delta.items())
+                or any(d.entry not in delta or rows[d.key] != d for d in donors)):
+            raise ValueError("incompatible related update")
+        visible = [(e, p["terms"]) for e, p in delta.items()] if self.prepared else []
+        self.index.refresh(generation, membership, list(changed), list(rows), visible)
+        for entry in changed:
+            self.prompts.pop(entry, None)
+            self.structures.pop(entry, None)
+            for key in self.by_entry.pop(entry, ()):
+                del self.donors[key]
+        self._insert(donors)
+        self.prompts.update(delta)
+        self.generation, self.membership = generation, membership
 
     def query(self, *, entry=None, program=None, assignment=None, target=None,
               mode="combined", group="entry", limit=20):
@@ -129,8 +156,8 @@ class RelatedSearch:
             if assignment is not None:
                 ground = _native.validate_assignment(program, list(assignment))
         else:
-            structures = sorted({s for e, s, _ in self.donors if e == entry})
-        if target and not any(e == target for e, _, _ in self.donors):
+            structures = self.structures.get(entry, []).copy()
+        if target and target not in self.by_entry:
             omissions.append(f"unsolved target {target}")
         query = dict(entry=entry, target=target, program=program, structures=structures,
                      constants=assignment, ground=ground, mode=mode, group=group)
@@ -147,14 +174,16 @@ class RelatedSearch:
         entry = prompt["entry"]
         if entry in self.prompts and prompt != self.prompts[entry]:
             raise ValueError("stale visible prompt")
-        own = sorted(set(structures) | {s for e, s, _ in self.donors if e == entry})
-        proposals = sorted(set(proposals))
-        entries = sorted({e for e, _, _ in self.donors if e != entry})
-        visible = [(e, self.prompts[e]["terms"]) for e in entries]
-        pool = dict(self.index.shortlist(entry, prompt["terms"], visible, own, proposals, limit))
+        if not self.prepared:
+            self.index.prepare([(e, self.prompts[e]["terms"]) for e in self.by_entry])
+            self.prepared = True
+        own = sorted(set(structures).union(self.structures.get(entry, ())[:limit]))[:limit]
+        proposals = sorted(set(proposals))[:limit]
+        pool = dict(self.index.shortlist(entry, prompt["terms"], own, proposals, limit))
         query = dict(entry=entry, target=entry, structures=own or proposals,
                      mode="combined", group="entry", writer_proposals=proposals)
         report = self._rank(query, prompt, pool, limit, [], live=True)
+        report["scope"].update(candidate_policy="bounded-postings/v1", per_channel=limit)
         for row in report["results"]:
             row["selection"] = self._selection(row, prompt)
         return report
@@ -163,12 +192,13 @@ class RelatedSearch:
         signature = self.learner.parameter_versions() if self.learner is not None else None
         return _identity([self.membership, self.generation, prompt, row, signature])
 
-    def dispatch(self, result, prompt, membership, learner):
+    def dispatch(self, result, prompt, membership, learner, *, model_version=None):
         """Revalidate a live choice, including its prompt and exact selected binding."""
         row = result.copy()
         seal = row.pop("selection", None)
         key = row["entry"], row["structure"], row["binding"]
         if (membership != self.membership or key not in self.donors
+                or model_version is not None and model_version != row["model_version"]
                 or seal != self._selection(row, _prompt(prompt))
                 or learner is not self.learner
                 or learner is not None and
@@ -186,14 +216,13 @@ class RelatedSearch:
         mode = query["mode"]
         channels = ("structure", "encoder", "writer") if mode == "combined" else (mode,)
         scores, structural = {}, {}
-        if "structure" in channels:
-            if queries:
-                # One comparison per distinct donor structure, regardless of aliases.
-                data = json.loads(self.index.scores(queries, structures))
-                structural = dict(zip(structures, data, strict=True))
-                scores["structure"] = {s: v["weighted"] for s, (_, v) in structural.items()}
-            else:
-                omissions.append("no structure for query")
+        if not queries:
+            omissions.append("no structure for query")
+        elif "structure" in channels:
+            # One comparison per distinct donor structure, regardless of aliases.
+            data = json.loads(self.index.scores(queries, structures))
+            structural = dict(zip(structures, data, strict=True))
+            scores["structure"] = {s: v["weighted"] for s, (_, v) in structural.items()}
         learned = None
         if "encoder" in channels or "writer" in channels:
             if prompt is None:
@@ -230,6 +259,11 @@ class RelatedSearch:
             ranked = list(best.values())
         ties = Counter(s for s, *_ in ranked)
         version = learned.version if learned else None
+        if queries and ranked and not structural:
+            # Explain only the final learned rows. This comparison has no vote.
+            selected = sorted({key[1] for _, key, *_ in ranked[:limit]})
+            data = json.loads(self.index.scores(queries, selected))
+            structural = dict(zip(selected, data, strict=True))
         rows = []
         for i, (score, key, values, ranks) in enumerate(ranked[:limit], 1):
             donor = self.donors[key]
@@ -239,7 +273,8 @@ class RelatedSearch:
                 index, parts = structural[source]
                 witness = json.loads(self.index.witness(queries[index], source))
                 witness["query_structure"] = queries[index]
-                values.update({k: parts[k] for k in ("body", "updates", "idf")})
+                if "structure" in scores:
+                    values.update({k: parts[k] for k in ("body", "updates", "idf")})
             ground = _native.validate_assignment(source, list(donor.assignment), donor.ground)
             rows.append(dict(rank=i, entry=donor.entry, id=donor.id, binding=donor.binding,
                              structure=source, constants=list(donor.assignment), ground=ground,
@@ -280,14 +315,21 @@ def _program_file(path):
     return data["structure"], assignment
 
 
-def _archive_donors(db, snapshot):
-    """Current support supplies identities and prompts only. Read verdicts later."""
-    donors, prompts, receipts = [], {}, {}
+def _archive_donors(db, snapshot, entries=None):
+    """Load current witnesses, optionally just a membership delta.
+
+    A rule policy is part of evaluation identity, not binding identity.
+    Tie-break equivalent support exactly as compact.refresh_example does.
+    """
+    donors, prompts, receipts = {}, {}, {}
     bindings = {}
-    for entry, evaluation, verdict, raw in db.execute("""
+    where = "" if entries is None else "WHERE c.entry IN (SELECT value FROM json_each(?))"
+    args = () if entries is None else (json.dumps(list(entries)),)
+    for entry, evaluation, verdict, raw in db.execute(f"""
             SELECT c.entry, v.evaluation, c.verdict, s.prompt
             FROM current_support c JOIN recipient_verdicts v ON v.id=c.verdict
-            JOIN recipient_sources s ON s.entry=c.entry ORDER BY c.entry, v.evaluation"""):
+            JOIN recipient_sources s ON s.entry=c.entry {where}
+            ORDER BY c.entry, c.verdict""", args):
         if evaluation not in bindings:
             revision, encoded, policy = db.execute(
                 "SELECT revision,binding,policy FROM fitted_evaluations WHERE id=?", (evaluation,)).fetchone()
@@ -304,13 +346,36 @@ def _archive_donors(db, snapshot):
             bindings[evaluation] = name, _native.identity_digest(key), tuple(assignment)
         structure, key, constants = bindings[evaluation]
         donor = Donor(entry, structure, key, constants)
-        donors.append(donor)
-        if donor.id in receipts and receipts[donor.id] != verdict:
-            raise ValueError("ambiguous related binding")
-        receipts[donor.id] = verdict
+        if donors.setdefault(donor.id, donor) != donor:
+            raise ValueError("conflicting related binding")
+        receipts.setdefault(donor.id, verdict)
         if entry not in prompts:
             prompts[entry] = dict(entry=entry, revision=snapshot["revision"], terms=json.loads(raw))
-    return donors, prompts, receipts
+    return list(donors.values()), prompts, receipts
+
+
+def live_membership(archive, generation):
+    # One publisher exclusively owns this in-process projection. Its monotonic
+    # generation invalidates live rows. Saved queries still check all sealed roots.
+    return _identity(["related-live/v1", archive.snapshot["snapshot"], archive.publisher.epoch, generation])
+
+
+def live_search(archive, learner, generation, search=None):
+    membership = live_membership(archive, generation)
+    changed = archive.publisher.changed_entries(search.generation) if search is not None else None
+    donors, prompts, receipts = _archive_donors(archive.db, archive.snapshot, changed)
+    if archive.publisher.generation != generation:
+        raise ValueError("membership changed during refresh")
+    if search is None:
+        search = RelatedSearch(generation, membership, donors, prompts, learner)
+        search.receipts = receipts
+    else:
+        replaced = [search.donors[key].id for entry in changed for key in search.by_entry.get(entry, ())]
+        search.refresh(generation, membership, changed, donors, prompts)
+        for identity in replaced:
+            del search.receipts[identity]
+        search.receipts.update(receipts)
+    return search
 
 
 def saved_search(args):
@@ -341,7 +406,8 @@ def saved_search(args):
             or matching._inputs(catalog) != before):
         raise ValueError("catalog differs from the pinned publication")
     roots = record["inputs"]["roots"]
-    with closing(archive_reader.immutable_image(points.root / record["work"])) as db:
+    from .checkpoint_pages import readable
+    with readable(points.root / record["work"]) as path, closing(archive_reader.immutable_image(path)) as db:
         snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
         publisher = Publisher(db, snapshot, epoch)
         if snapshot != manifest["snapshot"] or publisher.verify() != roots:
@@ -370,7 +436,7 @@ def saved_search(args):
         report["model"].update(digest=digest, segment=record["learner"])
         # The only qualification reads in the ranking path come after final top-k.
         for result in report["results"]:
-            receipt = publisher.verdict(receipts[result["id"]])
+            receipt = publisher.verdict(receipts[result["id"]], supporting_only=True)
             check = receipt["check"]
             report["evidence"][result["id"]] = dict(
                 verdict=receipt["id"], source=receipt["source"], policy=receipt["qualification"],

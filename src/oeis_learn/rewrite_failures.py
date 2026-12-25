@@ -283,8 +283,13 @@ def full_replay(row, witness=None):
         raise ValueError("inconsistent comparison inputs")
     qualification.integer_key(left["index"])
     observed = replay_pair(saved, guest, left["index"])
-    if (observed["disposition"] != evidence["disposition"]
-            or observed["first_difference"] != [left, right]):
+    expected = evidence["disposition"]
+    if not evidence.get("complete", True) and witness == evidence.get("first_difference"):
+        expected = "rejected"
+    if any(item["first"] == witness for kind, item in evidence.get("effects", {}).items()
+           if kind in ("invalid_change", "numeric_disagreement")):
+        expected = "rejected"
+    if observed["disposition"] != expected or observed["first_difference"] != [left, right]:
         raise ValueError("could not reproduce archived comparison")
     return observed
 
@@ -303,9 +308,28 @@ def restore_revocations(session):
         version TEXT, rule TEXT, witness TEXT NOT NULL, PRIMARY KEY (version,rule))""")
     db.execute("""CREATE TABLE IF NOT EXISTS revoked_proposals(
         proposal TEXT PRIMARY KEY REFERENCES fitted_proposals(id), witness TEXT NOT NULL)""")
+    # A re-attestation or qualification-only review has an empty execution
+    # trace. Keep the archived selection that justified it as a dependency.
+    db.execute("""CREATE TABLE IF NOT EXISTS selection_history(
+        proposal TEXT PRIMARY KEY, history TEXT)""")
+    # A required safety repair is independent of optional maintenance and of
+    # the epoch containing the withdrawn evidence. Retain its input and the
+    # comparison witness even after the old publisher has been retired.
+    db.execute("""CREATE TABLE IF NOT EXISTS original_rechecks(
+        proposal TEXT PRIMARY KEY, witness TEXT NOT NULL, data TEXT NOT NULL, completed INTEGER DEFAULT 0)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS pending_originals ON original_rechecks(completed)
+                  WHERE NOT completed""")
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='fitted_proposals'").fetchone():
+        db.execute("""INSERT OR IGNORE INTO original_rechecks(proposal,witness,data)
+            SELECT p.id,r.witness,json_set(p.data,'$.rewrite',
+                json(coalesce(s.history,json_extract(p.data,'$.rewrite'))))
+            FROM revoked_proposals r JOIN fitted_proposals p ON p.id=r.proposal
+            LEFT JOIN selection_history s ON s.proposal=p.id""")
     # Removing the last structural rule can select the v4 inventory.
     # Respect earlier revocations in that inventory before activating it.
     session.rules = tuple(session.configuration["rules"])
+    if db.execute("SELECT 1 FROM rewrite_revocations LIMIT 1").fetchone():
+        session.compare_rewrites = True
     while session.rules:
         version = rewrite.rule_version(session.rules)
         disabled = {name for name, in db.execute(
@@ -317,6 +341,45 @@ def restore_revocations(session):
         session.compare_rewrites = True
 
 
+def inherit_quarantine(source, target):
+    """Copy the block list, reproducible witnesses and targeted repair queue."""
+    from .evaluation import unpack
+    from .tested import encode
+
+    old, db = source.db, target.db
+    if not old.execute("SELECT 1 FROM sqlite_schema WHERE name='rewrite_revocations'").fetchone():
+        return
+    db.executemany("INSERT INTO rewrite_revocations VALUES(?,?,?)",
+                   old.execute("SELECT * FROM rewrite_revocations ORDER BY version,rule"))
+    if old.execute("SELECT 1 FROM sqlite_schema WHERE name='original_rechecks'").fetchone():
+        db.executemany("INSERT INTO original_rechecks VALUES(?,?,?,?)",
+                       old.execute("SELECT * FROM original_rechecks ORDER BY rowid"))
+    else:
+        db.executemany("INSERT INTO original_rechecks VALUES(?,?,?,0)", old.execute("""
+            SELECT r.proposal,r.witness,p.data FROM revoked_proposals r
+            JOIN fitted_proposals p ON p.id=r.proposal ORDER BY r.rowid"""))
+    for key, in db.execute("SELECT witness FROM rewrite_revocations UNION SELECT witness FROM original_rechecks"):
+        row = old.execute("""SELECT l.data,c.proposal,c.entry,c.digest FROM comparison_log l
+            JOIN comparison_links c ON c.key=l.key WHERE l.key=?""", (key,)).fetchone()
+        if not row:
+            raise ValueError("missing revocation witness")
+        evidence = unpack(row[0])
+        if ((evidence["key"], evidence["proposal"], evidence["entry"]) != (key, row[1], row[2])
+                or hashlib.sha256(encode(evidence)).hexdigest() != row[3]):
+            raise ValueError("damaged revocation witness")
+        db.execute("INSERT INTO comparison_log VALUES(?,?)", (key, row[0]))
+        db.execute("INSERT INTO comparison_links VALUES(?,?,?,?)", (key, *row[1:]))
+    restore_revocations(target)
+
+
+def blocked(db, history):
+    if not history or not history.get("trace"):
+        return False
+    return bool(db.execute("""SELECT 1 FROM rewrite_revocations
+        WHERE version=? AND rule IN (SELECT value FROM json_each(?)) LIMIT 1""",
+        (history["version"], json.dumps(history["trace"]))).fetchone())
+
+
 def affected_selection(db, proposals):
     """An in-flight selection cannot outlive a revocation."""
     disabled = set(db.execute("SELECT version,rule FROM rewrite_revocations"))
@@ -326,10 +389,10 @@ def affected_selection(db, proposals):
 
 def affected_records(db):
     """Enumerate each original once, preserving every recipient and prior verdict."""
-    query = """SELECT p.id,p.data,r.witness, json_group_array(v.id) FILTER(WHERE v.id IS NOT NULL)
-        FROM revoked_proposals r JOIN fitted_proposals p ON p.id=r.proposal
+    query = """SELECT r.proposal,r.data,r.witness, json_group_array(v.id) FILTER(WHERE v.id IS NOT NULL)
+        FROM original_rechecks r LEFT JOIN fitted_proposals p ON p.id=r.proposal
         LEFT JOIN recipient_verdicts v ON v.evaluation=p.evaluation
-        GROUP BY p.id ORDER BY p.id"""
+        GROUP BY r.proposal ORDER BY r.proposal"""
     for proposal, data, witness, verdicts in db.execute(query):
         saved = json.loads(data)
         yield dict(proposal=proposal, witness=witness, entry=saved["prompt"]["entry"],
@@ -353,12 +416,11 @@ def revoke_on_difference(session, row):
         if db.execute("SELECT proposal,entry,digest FROM comparison_links WHERE key=?",
                       (row["key"],)).fetchone() != link:
             raise ValueError("conflicting comparison receipt")
-    if row["evidence"]["disposition"] != "rejected":
-        return 0
+    # A partial window can still contain a reproducible counterexample.
     # Only a definite semantic change warrants revoking other bindings.
     # A resource loss still rejects this selection. A later wrong integer
     # takes precedence even if the first difference was an exhausted call.
-    effects = row["evidence"]["effects"]
+    effects = row["evidence"].get("effects", {})
     for kind in ("numeric_disagreement", "invalid_change"):
         if kind in effects:
             witness = effects[kind]["first"]
@@ -379,9 +441,10 @@ def revoke_on_difference(session, row):
         if not changed.rowcount:
             return 0
         db.execute("""INSERT OR IGNORE INTO revoked_proposals
-            SELECT p.id,? FROM fitted_proposals p
-            WHERE json_extract(p.data,'$.rewrite.version')=?
-                AND EXISTS(SELECT 1 FROM json_each(p.data,'$.rewrite.trace') t
+            SELECT p.id,? FROM fitted_proposals p LEFT JOIN selection_history s ON s.proposal=p.id
+            WHERE json_extract(coalesce(s.history,json_extract(p.data,'$.rewrite')),'$.version')=?
+                AND EXISTS(SELECT 1 FROM json_each(
+                            coalesce(s.history,json_extract(p.data,'$.rewrite')),'$.trace') t
                             WHERE t.value IN (SELECT value FROM json_each(?)))""",
                    (row["key"], version, json.dumps(trace)))
         # Another proposal can support exactly the same selected executable
@@ -421,11 +484,15 @@ def _export_current(state, since, stream):
     if not 0 <= since <= head:
         raise ValueError(f"--since-generation must be between 0 and {head}")
 
+    from .checkpoint_pages import readable
+    from contextlib import ExitStack
+
     def uri(record):
-        return (points.root / record["work"]).resolve().as_uri() + "?mode=ro&immutable=1"
+        path = images.enter_context(readable(points.root / record["work"]))
+        return path.resolve().as_uri() + "?mode=ro&immutable=1"
 
     guests = {}
-    with closing(sqlite3.connect(uri(current), uri=True)) as db:
+    with ExitStack() as images, closing(sqlite3.connect(uri(current), uri=True)) as db:
         query = "SELECT key,data FROM comparison_log"
         if since:
             previous, _ = points.record(since, require_learner=False)

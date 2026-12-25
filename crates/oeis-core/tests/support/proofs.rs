@@ -1,4 +1,4 @@
-//! Temporary driver. The normal offline test uses just a synthetic recipient.
+//! Differential proof oracle. The offline test uses a synthetic recipient.
 //! Private inputs and the comparison clocks live outside the installed crate.
 use super::*;
 use oeis_core::{

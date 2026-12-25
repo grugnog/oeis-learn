@@ -68,6 +68,12 @@ def _validate(batch, snapshot, epoch):
                                                     assignment=original["assignment"],
                                                     rules=original["executable"]["rules"])):
             raise ValueError("inconsistent proposal lineage")
+    # Validate every detached recipient before linking any proposals. The
+    # transport checksum alone cannot establish a source end or a binding.
+    for entry, check in batch["checks"].items():
+        evidence.verdict_receipt(batch["evaluation"], [version, rules], entry, batch["prompts"][entry],
+                                 qualification.validation_only(check), policy=batch["policy"],
+                                 revision=revision, fuel=binding["executable"]["rules"]["fuel"])
     return revision, [version, rules]
 
 
@@ -83,6 +89,23 @@ def _insert(db, table, row):
     if db.execute(f"SELECT {fields} FROM {table} WHERE {keys[0]}=?", args[:1]).fetchone() != args:
         raise ValueError(f"conflicting {table} identity")
     return False
+
+
+def _compatible_checks(previous, current):
+    """A changed ceiling or extra probe can accompany an identical ordered result."""
+    def ordered(check):
+        return encode({k: v for k, v in check.items() if k not in ("coverage_seal", "sparse", "allowance")})
+
+    probes = {s["ordinal"]: s for s in previous.get("sparse", ())}
+    return (ordered(previous) == ordered(current)
+            and all(probes.get(s["ordinal"], s) == s for s in current.get("sparse", ())))
+
+
+def _supplements(db, verdict):
+    if db.execute("""SELECT 1 FROM sqlite_schema WHERE type='table'
+                     AND name='verdict_supplements'""").fetchone():
+        yield from db.execute("""SELECT digest,result FROM verdict_supplements
+            WHERE verdict=? ORDER BY digest""", (verdict,))
 
 
 class Publisher:
@@ -117,18 +140,25 @@ class Publisher:
         if _insert(self.db, "fitted_evaluations", dict(
                 id=evaluation, revision=revision, policy=batch["policy"], rules=encode(rules),
                 binding=encode(binding).decode(), target=_native.tokens(binding["structure"]))):
-            self.db.execute("INSERT OR IGNORE INTO fitted_shapes VALUES(?)",
-                            (hashlib.sha256(binding["structure"].encode()).digest(),))
+            if self.db.execute("INSERT OR IGNORE INTO fitted_shapes VALUES(?)",
+                               (hashlib.sha256(binding["structure"].encode()).digest(),)).rowcount:
+                self.db.execute("UPDATE discovery_totals SET shapes=shapes+1")
+            self.db.execute("INSERT INTO evaluation_sizes VALUES(?,0,0)", (evaluation,))
         proposals = sorted(batch["proposals"], key=lambda p: (p["run"], p["cursor"], p["id"]))
         for p in proposals:
             if _insert(self.db, "fitted_proposals", dict(id=p["id"], evaluation=evaluation,
                                                          data=encode(p).decode())):
-                # A visible message can introduce this origin well before
-                # the separate verifier delta references a known receipt.
-                self.db.execute("""INSERT INTO membership_events
-                    SELECT id,'repeat',?,? FROM recipient_verdicts WHERE evaluation=?""",
-                                (p["id"], generation, evaluation))
-        return rules, proposals[0]["id"]
+                # The relationship is the evaluation key. Never materialize
+                # every proposal × recipient edge in the work database.
+                self.db.execute("INSERT INTO origin_summary VALUES(?,?,?,?,?)",
+                                (p["id"], p["solver"], p["prompt"]["entry"], encode(p["origin"]).decode(), generation))
+                n, = self.db.execute("""UPDATE evaluation_sizes SET proposals=proposals+1
+                                       WHERE evaluation=? RETURNING verdicts""", (evaluation,)).fetchone()
+                if n:
+                    self.db.execute("UPDATE discovery_totals SET repeats=repeats+?", (n,))
+        first, = self.db.execute("SELECT id FROM fitted_proposals WHERE evaluation=? ORDER BY rowid LIMIT 1",
+                                 (evaluation,)).fetchone()
+        return rules, first
 
     def _record(self, batch, entry, rules, proposal, generation):
         db = self.db
@@ -147,6 +177,10 @@ class Publisher:
         if not prior:
             db.execute("INSERT INTO recipient_verdicts VALUES(?,?,?,?,?,?)",
                        (verdict, evaluation, entry, proposal, data, digest))
+            n, = db.execute("""UPDATE evaluation_sizes SET verdicts=verdicts+1
+                                WHERE evaluation=? RETURNING proposals""", (evaluation,)).fetchone()
+            if n > 1:
+                db.execute("UPDATE discovery_totals SET repeats=repeats+?", (n - 1,))
             if result["eligible"]:
                 compact.activate(db, entry, batch["binding"]["structure"], verdict, proposal, generation)
             return verdict, result["eligible"]
@@ -155,6 +189,20 @@ class Publisher:
         if prior[2:] != (data, digest):
             if prior[3] == digest:
                 raise ValueError("conflicting evidence digest")
+            # The semantic verdict stays immutable. Supplemental probes do
+            # not activate, withdraw or multiply a training example.
+            proof = self.verdict(verdict, supporting_only=True)
+            saved = [proof["check"], *proof["supplements"]]
+            if all(_compatible_checks(check, result) for check in saved):
+                if result.get("sparse") and not any(check.get("sparse") == result["sparse"] for check in saved):
+                    db.execute("""CREATE TABLE IF NOT EXISTS verdict_supplements(
+                        verdict TEXT NOT NULL REFERENCES recipient_verdicts,
+                        digest TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(verdict,digest))""")
+                    db.execute("INSERT OR IGNORE INTO verdict_supplements VALUES(?,?,?)", (verdict, digest, data))
+                    if db.execute("SELECT result FROM verdict_supplements WHERE verdict=? AND digest=?",
+                                  (verdict, digest)).fetchone() != (data,):
+                        raise ValueError("conflicting supplement digest")
+                return verdict, False
             db.execute("INSERT OR IGNORE INTO verdict_conflicts VALUES(?,?,?)", (verdict, digest, data))
             if db.execute("SELECT result FROM verdict_conflicts WHERE verdict=? AND digest=?",
                           (verdict, digest)).fetchone() != (data,):
@@ -185,14 +233,14 @@ class Publisher:
                     self.db.execute("UPDATE discovery_epoch SET generation=?", (generation,))
             return receipts
 
-    def verdict(self, identity):
+    def verdict(self, identity, *, supporting_only=False):
         row = self.db.execute("""SELECT v.entry,v.evaluation,v.result,v.digest,e.binding,e.policy,
-            e.rules,s.prompt,s.source,e.revision FROM recipient_verdicts v
+            e.rules,s.prompt,s.source,e.revision,v.proposal FROM recipient_verdicts v
             JOIN fitted_evaluations e ON e.id=v.evaluation JOIN recipient_sources s ON s.entry=v.entry
             WHERE v.id=?""", (identity,)).fetchone()
         if not row:
             raise ValueError("missing publication receipt")
-        entry, evaluation, data, digest, binding, policy, rules, prompt, source, revision = row
+        entry, evaluation, data, digest, binding, policy, rules, prompt, source, revision, supporter = row
         prompt, rules, result = json.loads(prompt), json.loads(rules), json.loads(data)
         binding = json.loads(binding)
         expected = evidence.verdict_receipt(evaluation, rules, entry, prompt, result,
@@ -200,16 +248,43 @@ class Publisher:
                                             fuel=binding["executable"]["rules"]["fuel"])
         if result["source_id"] != source or expected != (identity, digest):
             raise ValueError("damaged publication receipt")
-        proposals = [json.loads(p) for p, in self.db.execute(
-            "SELECT data FROM fitted_proposals WHERE evaluation=?", (evaluation,))]
-        proposals.sort(key=lambda p: (p["run"], p["cursor"], p["id"]))
+        supplements = []
+        for seal, raw in _supplements(self.db, identity):
+            extra = json.loads(raw)
+            actual = evidence.verdict_receipt(evaluation, rules, entry, prompt, extra, policy=policy,
+                                              revision=revision, fuel=binding["executable"]["rules"]["fuel"])
+            if (actual != (identity, seal) or not extra.get("sparse") or not _compatible_checks(result, extra)
+                    or any(not _compatible_checks(other, extra) for other in supplements)):
+                raise ValueError("damaged supplementary coverage")
+            supplements.append(extra)
+        if supporting_only:
+            # A revoked rewrite may share a still-active evaluation. Use the
+            # earliest surviving proposal for transfer, retaining the historical
+            # first in the full verdict. Older read-only images lack this table.
+            if (self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='revoked_proposals'").fetchone()
+                    and self.db.execute("SELECT 1 FROM revoked_proposals WHERE proposal=?", (supporter,)).fetchone()):
+                active = self.db.execute("""SELECT p.id FROM fitted_proposals p WHERE p.evaluation=?
+                    AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)
+                    ORDER BY p.rowid LIMIT 1""", (evaluation,)).fetchone()
+                if active is None:
+                    raise ValueError("no surviving supporting proposal")
+                supporter, = active
+            records = self.db.execute("SELECT data FROM fitted_proposals WHERE id=? AND evaluation=?",
+                                      (supporter, evaluation))
+        else:
+            records = self.db.execute("SELECT data FROM fitted_proposals WHERE evaluation=?", (evaluation,))
+        proposals = sorted((json.loads(p) for p, in records), key=lambda p: (p["run"], p["cursor"], p["id"]))
+        supported = next((p for p in proposals if p["id"] == supporter), None)
+        if supported is None:
+            raise ValueError("missing supporting proposal")
+        supported = dict(supported, origin=dict(supported["origin"], route=attribution.recipient_route(supported, entry)))
         conflicts = [json.loads(c) for c, in self.db.execute(
             "SELECT result FROM verdict_conflicts WHERE verdict=? ORDER BY digest", (identity,))]
         return dict(id=identity, entry=entry, evaluation=evaluation, binding=binding,
                     revision=revision, prompt=prompt, source=source, snapshot=self.snapshot,
                     policy=policy, rules=rules, split=matching.SPLIT, qualification=evidence.ORIGINAL_POLICY,
                     coverage=result.get("coverage"), ordinals=[0, result["executed"]], digest=digest, check=result,
-                    proposals=proposals, conflicts=conflicts)
+                    proposals=proposals, supporting_proposal=supported, conflicts=conflicts, supplements=supplements)
 
     def comparisons(self, identity):
         """Load the paired decisions, including a decision that caused fallback."""
@@ -233,7 +308,12 @@ class Publisher:
     def events(self):
         for generation, entry, verdict, kind, proposal in self.db.execute("""
             SELECT m.generation,v.entry,m.verdict,m.kind,m.proposal FROM membership_events m
-            JOIN recipient_verdicts v ON v.id=m.verdict ORDER BY m.generation,v.entry,m.kind,m.verdict,m.proposal"""):
+            JOIN recipient_verdicts v ON v.id=m.verdict
+            UNION ALL SELECT max(a.generation,coalesce((SELECT min(generation) FROM membership_events
+                WHERE verdict=v.id),0)),v.entry,v.id,'repeat',p.id
+                FROM fitted_proposals p JOIN origin_summary a ON a.proposal=p.id
+                JOIN recipient_verdicts v ON p.evaluation=v.evaluation AND p.id!=v.proposal
+            ORDER BY 1,2,4,3,5"""):
             yield dict(generation=generation, entry=entry, verdict=verdict, kind=kind, proposal=proposal)
 
     def training(self):

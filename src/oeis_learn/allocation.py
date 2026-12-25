@@ -9,6 +9,10 @@ from . import ALLOCATION_VERSION, DISCOVERY_ALLOCATIONS
 from .tested import encode
 
 
+class PolicyChange(ValueError):
+    """A requested policy change cannot be repaired by loading an older save."""
+
+
 @dataclass(frozen=True)
 class Policy:
     """The shipping control preserves the cold and mature independent rate."""
@@ -117,8 +121,10 @@ class Allocation:
     @classmethod
     def restore(cls, snapshot, policy=None):
         saved = Policy(**snapshot["policy"])
-        if saved.identity != snapshot["identity"] or policy is not None and saved != policy:
-            raise ValueError("allocation policy change requires explicit migration")
+        if saved.identity != snapshot["identity"]:
+            raise ValueError("damaged allocation policy identity")
+        if policy is not None and saved != policy:
+            raise PolicyChange("allocation policy change requires explicit migration")
         obj = cls(0, saved)
         obj.availability = snapshot["availability"]
         obj.counts.update(snapshot["counts"])

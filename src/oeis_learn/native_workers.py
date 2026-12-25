@@ -352,8 +352,15 @@ def advance_context(lease):
     return (lease.queue, lease.work_id, lease.owner, lease.epoch, lease.attempt, lease.cursor)
 
 
-def frame_advance(lease, payload):
-    """A bounded stream for a single cut of an evaluation."""
+def frame_advance(lease, payload, *, staging=None):
+    """Stream large messages to disk directly from the authenticated framer."""
+    if staging is not None and len(payload) >= MAX // 4:
+        with open(staging, "xb") as out:
+            def emit(frame):
+                out.write(len(frame).to_bytes(4, "big"))
+                out.write(frame)
+            _native.advance_frames(*advance_context(lease), payload, emit, max_bytes=1 << 20)
+        return None
     frames = []
     _native.advance_frames(*advance_context(lease), payload, frames.append, max_bytes=1 << 20)
     return frames
@@ -361,21 +368,24 @@ def frame_advance(lease, payload):
 
 def receive_advance(lease, frames, persist):
     receiver = _native.AdvanceReceiver(*advance_context(lease), max_bytes=1 << 20)
-    chunks = bytearray()
-    for frame in frames:
-        receiver.push(frame, chunks.extend)
-    return receiver.finish(lambda count, size, checksum: persist(chunks, bytes(checksum)))
-
-
-def stage_frames(path, frames):
-    """Keep large replies off the supervisor socket. Missing files leave the lease live."""
-    if sum(map(len, frames)) < MAX // 4:
-        return frames
-    with open(path, "xb") as f:
+    if isinstance(frames, list):
+        chunks = bytearray()
         for frame in frames:
-            f.write(len(frame).to_bytes(4, "big"))
-            f.write(frame)
-    return None
+            receiver.push(frame, chunks.extend)
+        return receiver.finish(lambda count, size, checksum: persist(chunks, bytes(checksum)))
+
+    import mmap
+    import tempfile
+    with tempfile.TemporaryFile() as data:
+        for frame in frames:
+            receiver.push(frame, data.write)
+        def commit(count, size, checksum):
+            data.flush()
+            if not size:
+                return persist(b"", bytes(checksum))
+            with mmap.mmap(data.fileno(), 0, access=mmap.ACCESS_READ) as mapping, memoryview(mapping) as view:
+                return persist(view, bytes(checksum))
+        return receiver.finish(commit)
 
 
 def read_frames(path):

@@ -1,7 +1,7 @@
 //! Sample distinct verified entries, then rank them using only visible pairs.
 use crate::catalog::Terms;
 use dashu_int::IBig;
-use rand::{SeedableRng, rngs::StdRng, seq::index::sample};
+use rand::{rngs::StdRng, seq::index::sample, SeedableRng};
 use std::collections::BTreeMap;
 
 struct Profile {
@@ -116,7 +116,7 @@ pub struct Feature {
 
 pub type Features = BTreeMap<Feature, Vec<String>>;
 
-use crate::language::{Expr, Program, Statement, Type, parse};
+use crate::language::{parse, Expr, Program, Statement, Type};
 use std::collections::BTreeSet;
 
 struct Extract<'a> {
@@ -316,10 +316,16 @@ impl Extract<'_> {
                     defined.retain(|role| other.contains(role));
                 }
                 Statement::Loop(counter, _, nested) => {
-                    // A nested loop may execute zero times.
-                    let mut inner = defined.clone();
-                    inner.insert(counter.clone());
-                    self.dependencies(nested, &format!("{p}/body"), depth, written, &mut inner);
+                    // Lowering evaluates the bound, initializes the counter,
+                    // then checks for zero trips. Only the body is conditional.
+                    defined.insert(counter.clone());
+                    self.dependencies(
+                        nested,
+                        &format!("{p}/body"),
+                        depth,
+                        written,
+                        &mut defined.clone(),
+                    );
                 }
             }
         }
@@ -345,22 +351,113 @@ pub fn features(source: &str) -> Result<Features, String> {
     Ok(features)
 }
 
-/// Shape and exact visible agreement for the independent live proposal pool.
-pub fn neighbors(
-    target: Terms,
-    candidates: Vec<(String, Terms)>,
-    n: usize,
-) -> Result<Vec<String>, String> {
-    let prompt = Profile::new(target)?;
-    let mut ranked = Vec::with_capacity(candidates.len());
-    for (id, terms) in candidates {
-        let candidate = Profile::new(terms)?;
-        let score = (
-            candidate.bucket == prompt.bucket,
-            candidate.similarity(&prompt),
-        );
-        ranked.push((std::cmp::Reverse(score), id));
+/// Indexed visible values and direction buckets bound the candidate pool before
+/// pairwise scoring. They never stand in for a visible match or a verdict.
+#[cfg(feature = "pyo3")]
+#[derive(Default)]
+pub(crate) struct VisibleIndex {
+    profiles: BTreeMap<String, Profile>,
+    buckets: [BTreeSet<String>; 4],
+    anchors: BTreeMap<(IBig, IBig), BTreeSet<String>>,
+}
+
+#[cfg(feature = "pyo3")]
+impl Profile {
+    fn anchors(&self) -> impl Iterator<Item = (IBig, IBig)> + '_ {
+        self.values
+            .iter()
+            .take(3)
+            .chain(
+                self.values
+                    .last_key_value()
+                    .filter(|_| self.values.len() > 3),
+            )
+            .map(|(i, v)| (i.clone(), v.clone()))
     }
-    ranked.sort_unstable();
-    Ok(ranked.into_iter().take(n).map(|(_, id)| id).collect())
+}
+
+#[cfg(feature = "pyo3")]
+impl VisibleIndex {
+    pub fn remove(&mut self, id: &str) {
+        if let Some(profile) = self.profiles.remove(id) {
+            self.buckets[profile.bucket].remove(id);
+            for key in profile.anchors() {
+                if let Some(rows) = self.anchors.get_mut(&key) {
+                    rows.remove(id);
+                    if rows.is_empty() {
+                        self.anchors.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn insert(&mut self, id: String, terms: Terms) -> Result<(), String> {
+        let profile = Profile::new(terms)?;
+        self.buckets[profile.bucket].insert(id.clone());
+        for key in profile.anchors() {
+            self.anchors.entry(key).or_default().insert(id.clone());
+        }
+        self.profiles.insert(id, profile);
+        Ok(())
+    }
+
+    pub fn neighbors<'a>(
+        &'a self,
+        entry: &str,
+        target: Terms,
+        limit: usize,
+    ) -> Result<Vec<&'a str>, String> {
+        let prompt = Profile::new(target)?;
+        let mut pool = BTreeSet::new();
+        for key in prompt.anchors() {
+            // Read up to k neighbors on either side of each visible value.
+            // Adjacent values distinguish long runs of same-shape programs
+            // when there is no shared exact term.
+            let left = self.anchors.range(..key.clone()).rev();
+            let right = self.anchors.range(key.clone()..);
+            let nearby = |row: &(&(IBig, IBig), &BTreeSet<String>)| row.0 .0 == key.0;
+            pool.extend(
+                left.take_while(nearby)
+                    .flat_map(|(_, rows)| rows)
+                    .filter(|id| *id != entry)
+                    .take(limit),
+            );
+            pool.extend(
+                right
+                    .take_while(nearby)
+                    .flat_map(|(_, rows)| rows)
+                    .filter(|id| *id != entry)
+                    .take(limit),
+            );
+        }
+        for bucket in &self.buckets {
+            pool.extend(bucket.iter().filter(|id| *id != entry).take(limit));
+        }
+        let mut ranked = pool
+            .into_iter()
+            .map(|id| {
+                let candidate = &self.profiles[id];
+                let score = (
+                    candidate.bucket == prompt.bucket,
+                    candidate.similarity(&prompt),
+                );
+                let distance = prompt
+                    .values
+                    .iter()
+                    .filter_map(|(i, a)| {
+                        let b = candidate.values.get(i)?;
+                        Some(a.max(b) - a.min(b))
+                    })
+                    .fold(IBig::ZERO, |sum, term| sum + term);
+                (std::cmp::Reverse(score), distance, id.as_str())
+            })
+            .collect::<Vec<_>>();
+        ranked.sort_unstable();
+        Ok(ranked
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, id)| id)
+            .collect())
+    }
 }

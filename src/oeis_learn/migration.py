@@ -18,7 +18,7 @@ import torch
 
 from . import (
     _native, archive_reader, attribution, compact, evidence, learning,
-    matching, novelty, publication, qualification, state, training_snapshot,
+    matching, novelty, publication, qualification, rewrite_failures, state, training_snapshot,
 )
 from .evaluation import CurrentArchive
 from .tested import encode
@@ -35,6 +35,8 @@ class Source:
     assets: dict
     history: sqlite3.Connection | None = None
     publisher: publication.Publisher | None = None
+    visible: object | None = None
+    previous: object | None = None
 
 
 def _asset(source, relative):
@@ -97,7 +99,9 @@ def _current(root, stack):
     # ever obtaining a write handle to a saved content-addressed segment.
     db = stack.enter_context(closing(sqlite3.connect("", isolation_level=None)))
     config = row["inputs"]["configuration"]
-    _, saved, _ = points.restore(db, config)
+    recovered, saved, rejected = points.restore(db, config)
+    if rejected or recovered != row:
+        raise ValueError("recover the damaged current save before activating a new epoch")
     epoch, = db.execute("SELECT epoch FROM discovery_epoch").fetchone()
     publisher = publication.Publisher(db, config["snapshot"], epoch=epoch)
     if publisher.verify() != row["inputs"]["roots"]:
@@ -107,6 +111,15 @@ def _current(root, stack):
                    archive_format="current", snapshot=config["snapshot"],
                    **{k: summary.get(k) for k in ("catalog_revision", "run_id", "model_version", "source_revision")})
     source = Source(root, db, receipt, saved["bundle"], summary, {}, publisher=publisher)
+    directory = root / "prompts"
+    if (directory / "projection.json").exists():
+        manifest = matching.read_projection(directory, expected=config["snapshot"])
+        ranges = config["visible"]
+        if ranges["projection"] != manifest["visible"]:
+            raise ValueError("wrong predecessor projection")
+        if (directory / ranges["digest"]).is_file():
+            path = stack.enter_context(matching.open_ranges(directory, ranges))
+            source.visible = _native.CatalogIndex(path, ranges["digest"])
     for name in (row["learner"], row["work"], points._records()[0].name):
         _asset(source, Path("recovery") / name)
     if (root / "requests.sqlite").exists():
@@ -114,9 +127,13 @@ def _current(root, stack):
             # The command inbox is durable independently of the publisher.
             # Compare against the *saved* job states, never a live report.
             jobs = dict(db.execute("SELECT id,state FROM review_jobs")) if _has(db, "review_jobs") else {}
+            automatic = inbox.execute("SELECT requested FROM requests WHERE id=?",
+                                      ("follow-" + config["snapshot"],)).fetchone()
+            if automatic == ("canceled",) and "maintenance" in summary:
+                summary["maintenance"] = dict(summary["maintenance"], mode="off")
             waiting = 0
             for job, mode in inbox.execute("SELECT id,requested FROM requests WHERE requested!='canceled'"):
-                if jobs.get(job) == "complete":
+                if jobs.get(job) == "complete" or job == "original-rechecks":
                     continue
                 if (job == "follow-" + config["snapshot"] and mode == "running"
                         and summary.get("maintenance", {}).get("mode") == "follow"):
@@ -176,6 +193,8 @@ def _legacy_events(source):
                         qualification=payload["qualification"], rule=rule,
                         attempt=payload.get("attempt"), origin=payload.get("origin"),
                         guest_sha256=hashlib.sha256(guest).hexdigest())
+            if "model_version" in payload:
+                data["model_version"] = payload["model_version"]
             yield (identity, gen, entry, representative), data, guest, False
     if (members != source.summary["verified_structures"]
             or (members,) != source.db.execute("SELECT count(*) FROM discovery_members").fetchone()):
@@ -201,41 +220,84 @@ def _active_events(source):
             check["possible_extension"] = prediction
         return check
 
-    where = ""
-    if _has(db, "historical_audits"):
-        where = "WHERE NOT EXISTS(SELECT 1 FROM historical_audits h WHERE h.verdict=v.id)"
+    previous = _has(db, "historical_audits")
+    if previous:
         for row in db.execute("""SELECT id,generation,entry,representative,data,verdict
                               FROM historical_audits ORDER BY rowid"""):
             data, prior = json.loads(row[4]), row[5]
             if prior:
                 record = source.publisher.verdict(prior)
                 revoked = not db.execute("SELECT 1 FROM current_support WHERE verdict=?", (prior,)).fetchone()
-                data.update(qualification=historical_check(prior, record), prompt=record["prompt"], revoked=revoked)
+                data.update(qualification=historical_check(prior, record), prompt=record["prompt"],
+                            revoked=revoked or data.get("revoked", False))
             yield row[:4], data, guest if data["guest_sha256"] == guest_id else b"", data.get("revoked", False)
-    for identity, gen, representative, revoked in db.execute(f"""
+    dependencies = _has(db, "selection_history")
+    decisions = _has(db, "rewrite_decisions")
+    for identity, gen, representative, revoked in db.execute("""
             SELECT v.id,coalesce((SELECT min(generation) FROM membership_events WHERE verdict=v.id),0),
                    EXISTS(SELECT 1 FROM current_examples c WHERE c.verdict=v.id),
                    EXISTS(SELECT 1 FROM membership_events m WHERE m.verdict=v.id AND kind='withdrawal')
-            FROM recipient_verdicts v {where} ORDER BY v.rowid"""):
+            FROM recipient_verdicts v ORDER BY v.rowid"""):
         record = source.publisher.verdict(identity)
-        proposal = record["proposals"][0]
-        data = dict(binding=record["binding"], prompt=record["prompt"], history=proposal["rewrite"],
-                    origin=proposal["origin"], qualification=historical_check(identity, record), rule=record["rules"],
-                    guest_sha256=proposal["rewrite"]["guest_sha256"], attempt=proposal,
-                    revoked=bool(revoked))
-        yield (identity, gen, record["entry"], representative), data, guest, revoked
+        # An evaluation can have many recipients. Preserve full paired
+        # decisions once per proposal and link the other recipient audits.
+        first, = db.execute("SELECT id FROM recipient_verdicts WHERE evaluation=? ORDER BY rowid LIMIT 1",
+                            (record["evaluation"],)).fetchone()
+        comparisons = {}
+        if identity == first:
+            for comparison in source.publisher.comparisons(identity):
+                comparisons.setdefault(comparison["proposal"], []).append(comparison)
+        for proposal in record["proposals"]:
+            # Re-attestation is a link to one of the events emitted above.
+            # Later fits of this same executable are separate origins.
+            if previous and proposal["solver"] == "reattest" and db.execute(
+                    "SELECT 1 FROM historical_audits WHERE id=?",
+                    (proposal["rng_ref"],)).fetchone():
+                continue
+            key = evidence.receipt_key("audit-proposal/v1", identity.encode(), proposal["id"].encode())
+            owner = evidence.receipt_key("audit-proposal/v1", first.encode(), proposal["id"].encode())
+            history = proposal["rewrite"]
+            if dependencies:
+                saved = db.execute("SELECT history FROM selection_history WHERE proposal=?",
+                                   (proposal["id"],)).fetchone()
+                if saved:
+                    history = json.loads(saved[0])
+            data = dict(binding=record["binding"], prompt=record["prompt"], history=history,
+                        origin=proposal["origin"], model_version=proposal["model_version"],
+                        qualification=historical_check(identity, record), rule=record["rules"],
+                        guest_sha256=proposal["rewrite"]["guest_sha256"], attempt=proposal,
+                        predecessor=identity, comparison_owner=owner,
+                        comparisons=comparisons.get(proposal["id"], []), revoked=bool(revoked))
+            if decisions:
+                choice = db.execute("SELECT disposition,scopes FROM rewrite_decisions WHERE proposal=?",
+                                    (proposal["id"],)).fetchone()
+                if choice:
+                    data["decision"] = dict(disposition=choice[0], scopes=json.loads(choice[1]))
+            yield (key, gen, record["entry"], representative), data, guest, revoked
+
+
+def provenance(data, fallback=0):
+    attempt = data.get("attempt") or {}
+    if not isinstance(attempt, dict):
+        attempt = {}
+    origin = data.get("origin") or attempt.get("origin") or attribution.historical()
+    version = data.get("model_version", attempt.get("model_version", fallback))
+    return origin, version
 
 
 def _reattest(target, source, identity, entry, data, check):
     """An attestation is a new receipt for the same executable, never a new fit."""
     batch = matching.FittedBatch(target.index, target.snapshot, rules=[], policy=target.configuration["policy"])
-    batch.register(run=f"reattest/{identity}", cursor=0, entry=entry, origin=data["origin"] or attribution.historical(),
-                   model_version=source.receipt["model_version"], solver="reattest",
-                   policy="reattest/v1", rng_ref=identity, **data["binding"])
+    origin, version = provenance(data, source.receipt["model_version"])
+    proposal = batch.register(run=f"reattest/{identity}", cursor=0, entry=entry, origin=origin,
+                              model_version=version, solver="reattest",
+                              policy="reattest/v1", rng_ref=identity, **data["binding"])
+    target.db.execute("INSERT INTO selection_history VALUES(?,?)", (proposal, encode(data["history"]).decode()))
     group, = batch.start()
     if group.binding != data["binding"]:
         raise ValueError("attestation would change the selected executable")
     group.recipients = (entry,)
+    qualification.attest(group, entry, check)
     qualification.restore_extension(group, entry, check, data["qualification"].get("possible_extension"))
     prepared = publication.prepare(group, {entry: check}, epoch=target.publisher.epoch)
     return target.publisher.publish(prepared)[entry]
@@ -255,6 +317,7 @@ def _rebuild(source, target, reader):
     events = _active_events if source.publisher else _legacy_events
     reasons, statuses = Counter(), Counter()
     decisions = hashlib.sha256()
+    reused_pairs = 0
     for key, data, guest, revoked in events(source):
         identity, generation, entry, representative = key
         try:
@@ -262,15 +325,26 @@ def _rebuild(source, target, reader):
         except (KeyError, ValueError):
             prompt = None
         previous = data["qualification"]
+        old_reader = getattr(source, "previous", None)
+        if old_reader and previous.get("revision", (previous.get("coverage") or {}).get("revision")) != old_reader.revision:
+            old_reader = None
+        revoked = bool(revoked or rewrite_failures.blocked(db, data.get("history")))
+        data["revoked"] = revoked
+        inputs = dict(previous_prompt=data["prompt"], previous_binding=data["binding"],
+                      guest=guest, history=data["history"], revoked=revoked)
         result = evidence.reassess(reader, entry, prompt, data["binding"], previous,
-                                    previous_prompt=data["prompt"], previous_binding=data["binding"],
-                                    guest=guest, history=data["history"], revoked=revoked)
+                                   old_reader=old_reader, **inputs)
+        if old_reader and result["reason"] == "source_unavailable":
+            # A missing predecessor object cannot prevent fresh qualification
+            # on an otherwise authenticated replacement.
+            result = evidence.reassess(reader, entry, prompt, data["binding"], previous, **inputs)
+        reused_pairs += result["prefix"]
         status, reason = result["status"], result["reason"]
         # Absence of an executable, its source or its original is a limitation
         # of this audit alone. Independent verified alternatives still count.
         if not prompt:
             status, reason = "unavailable", "prompt_unavailable"
-        elif reason in {"incompatible_history", "changed_guest", "missing_selection", "changed_execution"}:
+        elif revoked or reason in {"incompatible_history", "changed_guest", "missing_selection", "changed_execution"}:
             status = "quarantined"
         verdict = None
         if status == "reusable":
@@ -282,7 +356,7 @@ def _rebuild(source, target, reader):
         reasons[reason] += 1
         statuses[status] += 1
     return dict(events=statuses.total(), classification=dict(statuses), reasons=dict(reasons),
-                digest=decisions.hexdigest(), missing_originals=reasons["missing_history"],
+                digest=decisions.hexdigest(), compatible_prefix_pairs=reused_pairs, missing_originals=reasons["missing_history"],
                 changed_splits=reasons["changed_split"], extensions=reasons["extension"] + reasons["legacy_cap"],
                 quarantined=statuses["quarantined"])
 
@@ -316,7 +390,9 @@ def _pending(source, target):
                 "SELECT count(*) FROM review_items WHERE state IN ('sent','queued')").fetchone()
             if active:
                 blockers["drain_or_cancel_review"] = active
-        for table in ("work_items", "visible_delivery"):
+        for table in ("work_items", "visible_delivery", "visible_order"):
+            if not _has(source.db, table):
+                continue
             count, = source.db.execute(f"SELECT count(*) FROM {table}").fetchone()
             if count:
                 blockers[f"drain_{table}"] = count
@@ -365,18 +441,30 @@ def _pending(source, target):
         from .timing import CoordinatorTiming
 
         parents, timing = {}, CoordinatorTiming(False)
-        queries = """SELECT json_extract(data,'$.prompt') FROM historical_audits WHERE entry=? LIMIT 1"""
+        def predecessor(entry):
+            # Near misses have no verdict. An arbitrary historical prompt
+            # can refer to an older split than the saved parent score.
+            try:
+                if source.visible is not None:
+                    return source.visible.prompt(entry)
+                if source.previous is not None:
+                    return json.loads(source.previous.prompt(entry))["terms"]
+            except (KeyError, ValueError, OSError):
+                pass
+            return None
+
         for group in retained.batches(search, timing):
             for entry, values in group.items():
-                row = target.db.execute(queries, (entry,)).fetchone()
-                if row and same(entry, json.loads(row[0])):
-                    parents[entry] = retained.Parents.from_checkpoint(len(json.loads(row[0])), *values)
+                prompt = predecessor(entry)
+                if prompt and same(entry, prompt):
+                    parents[entry] = retained.Parents.from_checkpoint(len(prompt), *values)
                 else:
                     dropped += 1
         for key in ("parents", "tied_parents"):
             search.pop(key, None)
         search.update(retained.capture(parents, timing))
-        bundle["best_visible"] = {k: n for k, n in bundle["best_visible"].items() if k in parents}
+        bundle["best_visible"] = {k: n for k, n in bundle["best_visible"].items()
+                                  if k in parents or ((old := predecessor(k)) and same(k, old))}
         search.update(probed_layouts={}, milestones={}, coverage={}, decoded_history={})
     return dict(jobs=len(jobs), converted=len(fits)-previous, ready_fits=len(fits), blockers=dict(blockers),
                 discarded_draws=draws if type(draws) is int else sum(draws), dropped_parents=dropped,
@@ -427,6 +515,8 @@ def _prepare(source, target, destination, archive_transfer):
                    independent_draw_rate=allocation.policy.independent_floor,
                    archive_transfer=transfer if archive_transfer is None else archive_transfer)
     with compact.publication_transaction(db):
+        if source.publisher:
+            rewrite_failures.inherit_quarantine(source, target)
         history = _rebuild(source, target, _native.CatalogReader(str(target.catalog)))
         db.executemany("INSERT INTO proposal_templates VALUES(?,?,1)", source.db.execute(
             "SELECT period,digest FROM proposal_templates WHERE generation<=?", (source.receipt["generation"],)))
@@ -568,7 +658,34 @@ def _install(source, catalog, staged, destination, report):
         os.close(directory)
 
 
-def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_transfer=None):
+def _predecessor(source, supplied, destination):
+    """A recorded path is a hint. Authenticate it against the saved epoch."""
+    reference = supplied or source.summary.get("catalog_reference")
+    if not reference:
+        return
+    root = Path(reference).resolve()
+    if destination.is_relative_to(root) or root.is_relative_to(destination):
+        raise ValueError("migration destination overlaps predecessor catalog")
+    try:
+        matching._inputs(root)
+        reader = _native.CatalogReader(str(root))
+        if reader.revision != source.receipt["catalog_revision"]:
+            raise ValueError("wrong predecessor catalog revision")
+        inventory = matching._digest(root / "inventory.sqlite")
+        if source.publisher:
+            snapshot = matching.read_projection(source.root / "prompts", expected=source.receipt["snapshot"])
+            objects = matching._digest(root / "result.json") if (root / "result.json").exists() else None
+            if inventory != snapshot["inventory"] or objects != snapshot["objects"]:
+                raise ValueError("wrong predecessor catalog identity")
+    except (OSError, ValueError):
+        if supplied is not None:
+            raise
+        return
+    source.previous = reader
+    source.receipt["predecessor_catalog"] = dict(revision=reader.revision, inventory=inventory)
+
+
+def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_transfer=None, previous_catalog=None):
     root, catalog = Path(state_path).resolve(), Path(catalog_path).resolve()
     destination = Path(destination_path)
     if destination.is_symlink():
@@ -581,6 +698,7 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
         destination.parent.mkdir(parents=True, exist_ok=True)
     with _read(root) as source, tempfile.TemporaryDirectory(
             dir=destination.parent if digest is not None else None) as directory:
+        _predecessor(source, previous_catalog, destination)
         stage = Path(directory) / "import"
         with CurrentArchive(catalog, stage, epoch=source.receipt["epoch"] + 1) as target:
             report, summary = _prepare(source, target, destination, archive_transfer)
@@ -596,7 +714,8 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
 
 
 def command(args):
-    result = migrate(args.state, args.catalog, args.destination, args.apply, archive_transfer=args.archive_transfer)
+    result = migrate(args.state, args.catalog, args.destination, args.apply, archive_transfer=args.archive_transfer,
+                     previous_catalog=args.previous_catalog)
     print(json.dumps(result, sort_keys=True))
     return 0
 

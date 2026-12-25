@@ -73,20 +73,16 @@ fn distinguish_context_dependencies_and_nested_control() {
         (&nested, "control"),
     ] {
         let explanation = index.explain(LOOP, source).unwrap();
-        assert!(
-            explanation["differences"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|w| w["key"]["field"] == field)
-        );
-        assert!(
-            explanation["shared"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|w| w["key"]["field"] == "update")
-        );
+        assert!(explanation["differences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["key"]["field"] == field));
+        assert!(explanation["shared"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["key"]["field"] == "update"));
     }
 }
 
@@ -116,5 +112,47 @@ fn exact_keys_distinguish_colliding_addresses_and_withdrawn_membership() {
     assert_eq!(new.locations().len(), 3);
     for feature in features(identity).unwrap().keys() {
         assert_eq!(new.frequency(feature), 1);
+    }
+}
+
+#[test]
+fn nested_counter_is_defined_even_when_the_body_never_runs() {
+    for bound in [0, 1] {
+        let query = format!(
+            "(program (local $x bigint) (local $i control) (local $j control) \
+             (loop $i (to_control $index) (loop $j (control {bound}) (set $x (int 1))) \
+             (set $x (add (get $x) (to_bigint (get $j))))) (return (get $x)))"
+        );
+        let renamed = query.replace("$j", "$counter");
+        // This branch initializes j on the first outer trip only. Later
+        // trips read the counter carried from the previous iteration.
+        let carried = query
+            .replace(
+                "(loop $j",
+                "(if (lt (to_bigint (get $i)) (int 1)) (then (loop $j",
+            )
+            .replace("(int 1)))", "(int 1)))) (else))");
+        let index = RelatedIndex::build(
+            1,
+            "root".into(),
+            vec![
+                location("A000001", &renamed, "a"),
+                location("A000002", &carried, "b"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(index.compare(&query, &renamed).unwrap().weighted, 1.);
+        assert!(index.compare(&query, &carried).unwrap().weighted < 1.);
+        let report = index.explain(&query, &carried).unwrap();
+        let has = |kind: &str, value: &str| {
+            report[kind]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["key"]["value"] == value)
+        };
+        assert!(has("differences", "local@1 ctrl1 -> big0"));
+        assert!(has("differences", "carried@1 ctrl1 -> big0"));
+        assert!(has("shared", "carried@1 big0 -> big0"));
     }
 }

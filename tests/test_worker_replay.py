@@ -67,7 +67,7 @@ def test_evaluation_spool_crosses_socket_limit_and_lost_callback_can_retry(tmp_p
     payload = b"position" * (native_workers.MAX // 8 + 1)
     frames = native_workers.frame_advance(lease, payload)
     assert len(frames) > 2
-    assert native_workers.stage_frames(path, frames) is None
+    assert native_workers.frame_advance(lease, payload, staging=path) is None
     with pytest.raises(ValueError):
         native_workers.receive_advance(lease, [frames[1], frames[0], *frames[2:]], pytest.fail)
     frames.clear()

@@ -5,7 +5,7 @@ use super::FirstFailure;
 use crate::{
     catalog::{Catalog, PublishedSource, SourceReceipt, Terms},
     identity,
-    runtime::{Execution, ExecutionOwner},
+    runtime::{tiers, Execution, ExecutionOwner},
 };
 use dashu_int::IBig;
 use serde::{Deserialize, Serialize};
@@ -98,10 +98,18 @@ struct Progress {
     held_out: usize,
     sparse: Vec<Observation>,
     retries: Vec<Retry>,
+    // A suspended base attempt is an ordered execution, never a probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<Execution>,
 }
 
 impl Progress {
     fn record_limits(&mut self, attempts: &[(u64, Execution)]) {
+        // Replace an earlier suspension at this same ordinal. Its attempts
+        // are already the prefix of the newly resolved history.
+        if self.retries.last().is_some_and(|r| r.start == self.matched) {
+            self.retries.pop();
+        }
         if attempts.len() <= 1 {
             return;
         }
@@ -189,14 +197,17 @@ impl Stream {
 }
 
 pub struct Checks {
-    owner: Arc<ExecutionOwner>,
+    pub(crate) owner: Arc<ExecutionOwner>,
     requests: BTreeMap<IBig, Vec<Stream>>,
     ready: BTreeMap<String, Verdict>,
+    // Streams unavailable at reopen retain their exact authenticated gap.
+    unavailable: BTreeMap<String, Progress>,
     probes: VecDeque<(String, usize)>,
     completed: BTreeSet<String>,
     pinned: HashSet<String>,
     suspended: bool,
     pub escalating: bool,
+    pub allowance: usize,
     /// Only the coordinator can establish there are no future consumers.
     /// The visible owner's earlier calls remain pinned in either mode.
     pub release_completed: bool,
@@ -223,11 +234,20 @@ struct Checkpoint {
     policy: String,
     suspended: bool,
     escalating: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    allowance: usize,
     release_completed: bool,
     pending: BTreeMap<String, Progress>,
     ready: BTreeMap<String, Verdict>,
+    // Streams unavailable at reopen retain their exact authenticated gap.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unavailable: BTreeMap<String, Progress>,
     probes: VecDeque<(String, usize)>,
     completed: BTreeSet<String>,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl Checkpoint {
@@ -269,15 +289,18 @@ pub(crate) fn prefix_checkpoint(
         matched,
         held_out: receipt.held_out(matched),
         sparse: Vec::new(),
+        base: None,
         retries,
     };
     let state = Checkpoint {
         policy: POLICY.into(),
         suspended: false,
         escalating: true,
+        allowance: 0,
         release_completed: false,
         pending: BTreeMap::from([(receipt.entry.clone(), progress)]),
         ready: BTreeMap::new(),
+        unavailable: BTreeMap::new(),
         probes: VecDeque::new(),
         completed: BTreeSet::new(),
     };
@@ -295,10 +318,12 @@ impl Checks {
             owner,
             requests: BTreeMap::new(),
             ready: BTreeMap::new(),
+            unavailable: BTreeMap::new(),
             probes: VecDeque::new(),
             completed: BTreeSet::new(),
             suspended: false,
             escalating: false,
+            allowance: 0,
             release_completed: false,
         };
         for (entry, prompt) in recipients {
@@ -315,6 +340,7 @@ impl Checks {
                             matched: 0,
                             held_out: 0,
                             sparse: Vec::new(),
+                            base: None,
                             retries: Vec::new(),
                         },
                     })
@@ -350,16 +376,19 @@ impl Checks {
     pub fn checkpoint(&self) -> Result<String, String> {
         let mut pending = BTreeMap::new();
         for stream in self.requests.values().flatten() {
-            stream.source.verify_current().map_err(|(_, d)| d)?;
+            // The cursor describes the earlier authenticated source. Reopen
+            // each stream independently if its file moved after this slice.
             pending.insert(stream.entry().into(), stream.progress.clone());
         }
         let state = Checkpoint {
             policy: POLICY.into(),
             suspended: self.suspended,
             escalating: self.escalating,
+            allowance: self.allowance,
             release_completed: self.release_completed,
             pending,
             ready: self.ready.clone(),
+            unavailable: self.unavailable.clone(),
             probes: self.probes.clone(),
             completed: self.completed.clone(),
         };
@@ -377,57 +406,116 @@ impl Checks {
         if state.policy != POLICY || state.digest(owner.identity())? != digest {
             return Err("incompatible verification checkpoint".into());
         }
+        if state.allowance > 3 {
+            return Err("invalid verifier allowance".into());
+        }
         recipients.retain(|entry, _| !state.completed.contains(entry));
+        if recipients.len() != state.pending.len() + state.ready.len()
+            || !recipients
+                .keys()
+                .all(|e| state.pending.contains_key(e) || state.ready.contains_key(e))
+        {
+            return Err("missing pending recipient".into());
+        }
         let mut this = Self::new(owner, catalog, recipients);
-        if this.ready != state.ready {
-            return Err("changed source availability at restart".into());
+        this.suspended = state.suspended;
+        this.escalating = state.escalating;
+        this.allowance = state.allowance;
+        this.release_completed = state.release_completed;
+        this.completed = state.completed;
+        state.pending.append(&mut state.unavailable);
+        for (entry, verdict) in &mut this.ready {
+            if let Some(progress) = state.pending.remove(entry) {
+                *verdict = progress.verdict(&verdict.stop_reason);
+                this.unavailable.insert(entry.clone(), progress);
+            }
         }
         let mut sparse = Vec::new();
-        for mut stream in std::mem::take(&mut this.requests).into_values().flatten() {
-            let mut p = state
-                .pending
-                .remove(stream.entry())
-                .ok_or("unexpected recipient")?;
+        let mut exhausted = Vec::new();
+        'streams: for mut stream in std::mem::take(&mut this.requests).into_values().flatten() {
+            let Some(mut p) = state.pending.remove(stream.entry()) else {
+                // The pinned file has returned after an initial open failure.
+                if !state.ready.contains_key(stream.entry()) {
+                    return Err("unexpected recipient".into());
+                }
+                this.request(stream);
+                continue;
+            };
             // Pre-observer checkpoints carry the same full source and
             // authenticated metadata. Rebuild only this derived index.
             if p.receipt.next_unpublished.is_none() {
                 p.receipt.next_unpublished = stream.source.receipt().next_unpublished.clone();
             }
-            if p.receipt != *stream.source.receipt()
-                || p.matched >= p.receipt.count
-                || p.held_out != p.receipt.held_out(p.matched)
-            {
+            if p.receipt != *stream.source.receipt() {
+                this.block(p, "source_conflict");
+                continue;
+            }
+            if p.matched >= p.receipt.count || p.held_out != p.receipt.held_out(p.matched) {
                 return Err("incompatible source or prefix".into());
             }
+            let mut restored = Vec::new();
             for sample in &p.sparse {
                 let ordinal = sample.observed.ordinal;
-                let (index, expected) = stream.source.pinned_pair(ordinal).map_err(|(_, d)| d)?;
+                let (index, expected) = match stream.source.pinned_pair(ordinal) {
+                    Ok(pair) => pair,
+                    Err((reason, _)) => {
+                        this.block(p, reason);
+                        continue 'streams;
+                    }
+                };
                 let answer = sample.answer();
                 if answer.index != index || sample != &Observation::new(ordinal, expected, &answer)
                 {
                     return Err("conflicting sparse observation".into());
                 }
                 if ordinal >= p.matched && answer.outcome != "worker_failure" {
-                    this.pinned.remove(&index);
-                    sparse.push(answer);
+                    restored.push(answer);
                 }
             }
-            stream.head = stream.source.pinned_pair(p.matched).map_err(|(_, d)| d)?;
+            stream.head = match stream.source.pinned_pair(p.matched) {
+                Ok(pair) => pair,
+                Err((reason, _)) => {
+                    this.block(p, reason);
+                    continue;
+                }
+            };
+            sparse.extend(restored);
+            if let Some(base) = p.base.take() {
+                if base.index != stream.head.0 {
+                    return Err("wrong suspended index".into());
+                }
+                sparse.push(base);
+            }
+            if let Some(retry) = p.retries.last().filter(|r| r.start == p.matched) {
+                let prefix = if this.escalating { p.matched } else { 0 };
+                exhausted.push((
+                    stream.head.0.clone(),
+                    retry.attempts.clone(),
+                    tiers(prefix, this.allowance),
+                ));
+            }
             stream.progress = p;
             this.request(stream);
         }
         if !state.pending.is_empty() {
             return Err("missing pending recipient".into());
         }
-        this.suspended = state.suspended;
-        this.escalating = state.escalating;
-        this.release_completed = state.release_completed;
-        this.completed = state.completed;
         for (entry, ordinal) in state.probes {
-            this.probe(&entry, ordinal)?;
+            if !this.ready.contains_key(&entry) {
+                this.probe(&entry, ordinal)?;
+            }
         }
         this.owner.restore(this.owner.identity(), &sparse)?;
+        for (index, attempts, limit) in exhausted {
+            this.owner.restore_exhausted(&index, &attempts, limit)?;
+        }
         Ok(this)
+    }
+
+    fn block(&mut self, progress: Progress, reason: &str) {
+        let entry = progress.receipt.entry.clone();
+        self.ready.insert(entry.clone(), progress.verdict(reason));
+        self.unavailable.insert(entry, progress);
     }
 
     /// Queue a bounded verifier-only demand. It consumes the next advance
@@ -493,34 +581,28 @@ impl Checks {
         if let Err((reason, _)) = stream.source.verify_current() {
             verdict = stream.progress.verdict(reason);
         }
-        let entry = stream.entry().to_owned();
+        let mut progress = stream.progress;
         if matches!(
             verdict.stop_reason.as_str(),
             "fuel_exhausted" | "memory_exhausted" | "worker_failure"
         ) {
-            // An interrupted invocation is never a reusable observation. Keep
-            // a deterministic lower-tier exhaustion across an allowance change.
-            let mut progress = stream.progress.clone();
-            if let Some(base) = self.owner.known(&stream.head.0) {
-                if !progress
-                    .sparse
-                    .iter()
-                    .any(|v| v.observed.ordinal == progress.matched)
-                {
-                    progress.sparse.push(Observation::new(
-                        progress.matched,
-                        stream.head.1.clone(),
-                        &base,
-                    ));
-                }
-            }
+            progress.base = self.owner.known(&stream.head.0);
+        }
+        self.settle(progress, verdict, delta);
+    }
+
+    fn settle(&self, progress: Progress, verdict: Verdict, delta: &mut Delta) {
+        let entry = progress.receipt.entry.clone();
+        if verdict.first_unresolved.is_some() && progress.matched < progress.receipt.count {
             let paused = Checkpoint {
                 policy: POLICY.into(),
                 suspended: true,
                 escalating: self.escalating,
+                allowance: self.allowance,
                 release_completed: self.release_completed,
-                pending: BTreeMap::from([(entry.clone(), progress)]),
+                pending: BTreeMap::from([(entry.clone(), progress.clone())]),
                 ready: BTreeMap::new(),
+                unavailable: BTreeMap::new(),
                 probes: VecDeque::new(),
                 completed: BTreeSet::new(),
             };
@@ -531,15 +613,13 @@ impl Checks {
                     .expect("finite, serializable verification checkpoint"),
             );
         }
-        if !stream.progress.sparse.is_empty() {
-            delta.sparse.insert(entry.clone(), stream.progress.sparse);
+        if !progress.sparse.is_empty() {
+            delta.sparse.insert(entry.clone(), progress.sparse);
         }
-        if !stream.progress.retries.is_empty() {
-            delta.retries.insert(entry.clone(), stream.progress.retries);
+        if !progress.retries.is_empty() {
+            delta.retries.insert(entry.clone(), progress.retries);
         }
-        delta
-            .receipts
-            .insert(entry.clone(), stream.progress.receipt);
+        delta.receipts.insert(entry.clone(), progress.receipt);
         delta.checks.insert(entry, verdict);
     }
 
@@ -549,6 +629,10 @@ impl Checks {
             checks: std::mem::take(&mut self.ready),
             ..Delta::default()
         };
+        for (entry, progress) in std::mem::take(&mut self.unavailable) {
+            let verdict = delta.checks.remove(&entry).expect("unavailable stream");
+            self.settle(progress, verdict, &mut delta);
+        }
         // Check the current object before consuming prefetched answers.
         for (index, mut streams) in std::mem::take(&mut self.requests) {
             let mut live = Vec::new();
@@ -564,16 +648,16 @@ impl Checks {
                 self.requests.insert(index, live);
             }
         }
-        while delta.positions < budget {
+        while delta.positions < budget && delta.new_calls < budget {
             if self.speculate(&mut delta) {
                 continue;
             }
             let Some((index, streams)) = self.requests.pop_first() else {
                 break;
             };
-            let index = index.to_string();
+            let key = index;
+            let index = key.to_string();
             delta.positions += 1;
-            delta.pairs += streams.len();
             let mut answers = BTreeMap::new();
             for mut stream in streams {
                 let prefix = if self.escalating {
@@ -581,16 +665,32 @@ impl Checks {
                 } else {
                     0
                 };
-                let (answer, attempts) = answers.entry(prefix).or_insert_with(|| {
-                    let (answer, calls) = self.owner.demand_verified(&index, prefix);
+                let level = tiers(prefix, self.allowance);
+                let (answer, attempts) = answers.entry(level).or_insert_with(|| {
+                    let (answer, calls) =
+                        self.owner
+                            .demand_tiers(&index, level, budget - delta.new_calls);
                     delta.new_calls += calls;
-                    let attempts = if prefix >= 20 {
+                    let mut attempts = if level > 0 {
                         self.owner.attempts(&index)
                     } else {
                         Vec::new()
                     };
+                    // A longer sibling may have already used more tiers at this
+                    // same signed index than this particular ordinal permits.
+                    attempts.truncate(1 + level);
                     (answer, attempts)
                 });
+                let Some(answer) = answer else {
+                    // Preserve mid-tier exhaustion independently of the
+                    // evictable pages and the visible caller's snapshot.
+                    stream.progress.base = self.owner.known(&index);
+                    stream.progress.record_limits(attempts);
+                    self.request(stream);
+                    continue;
+                };
+                stream.progress.base = None;
+                delta.pairs += 1;
                 stream.progress.record_limits(attempts);
                 if let Some(verdict) = stream.observe(answer) {
                     self.finish(stream, verdict, &mut delta);
@@ -600,7 +700,10 @@ impl Checks {
             }
             // All streams are strictly increasing and the smallest live index
             // just drained. Later consumers can no longer demand this value.
-            if self.release_completed && !self.pinned.contains(&index) {
+            if self.release_completed
+                && !self.pinned.contains(&index)
+                && !self.requests.contains_key(&key)
+            {
                 self.owner.release(&index);
             }
         }

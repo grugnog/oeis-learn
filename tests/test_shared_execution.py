@@ -188,7 +188,8 @@ def test_execution_owner_keeps_a_single_live_binding_across_slices(pages):
     assert all([item["value"] for item in row] == ["-188", "16", "20", "-188"] for row in rows)
     metrics = json.loads(owner.stats())
     assert metrics.pop('fuel_used') > 0
-    assert metrics == dict(calls=3, hits=29, restored=0, interrupted=0, pinned=3, retries=0)
+    assert metrics == dict(calls=3, hits=29, restored=0, interrupted=0, pinned=3, retries=0,
+                           comparison_calls=0, comparison_fuel=0)
     assert owner.identity() == native.binding_identity(source, ["-12"], exe, guest)
     # A restarted worker imports only validated, committed outcomes.
     native.configure_indexed(pages)

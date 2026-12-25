@@ -261,6 +261,9 @@ def test_worker_service_is_counted_once_across_boundary(monkeypatch, cause):
     assert sum(sum(w["failures"].values()) for w in windows) == int(not finish)
 
 
+# A real stopped subprocess and a two-second wall clock must not compete
+# with simultaneous worker startups in other xdist processes.
+@pytest.mark.serial
 @pytest.mark.parametrize("stage,stall", [("fast", "partial"), ("visible", "before"), ("solver", "before")])
 def test_stalled_transport_replaced_once(monkeypatch, stage, stall):
     from oeis_learn import workers

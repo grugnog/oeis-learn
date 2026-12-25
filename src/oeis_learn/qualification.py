@@ -351,32 +351,71 @@ class OriginalVerifier:
         if matching._inputs(self.root) != self.inputs:
             raise ValueError("changed verifier snapshot")
 
-    def start(self, group, *, checkpoint=None, escalating=False, exclusive=False):
-        from . import matching, tested
+    def stale(self, stamps):
+        """Revalidate only this handoff's settled sources at publication."""
+        self.validate()
+        return {entry for entry, stamp in stamps.items()
+                if not stamp or self.reader.reuse_identity(entry, self.reader.revision) != stamp}
+
+    def start(self, group, *, checkpoint=None, escalating=False, exclusive=False, allowance=0, probes=(), committed=None):
+        """Ordered by default. Explicit probes consume the same slice allowance."""
+        from . import evidence, matching, tested
 
         self.validate()
         if group.snapshot != self.snapshot or group.recipients is None:
             raise ValueError("missing or incompatible visible evaluation")
+        if type(allowance) is not int or not 0 <= allowance <= 3:
+            raise ValueError("invalid verifier allowance")
         lineage = group.proposals[0]["rewrite"]
+        policy = [group.policy, "prefix-fuel/v1" if escalating else "ordinary/v1", allowance]
+        evaluation = evidence.identity_digest(group.identity)
+
+        def validate(entry, check):
+            prompt = group.index.prompt(entry)
+            evidence.verdict_receipt(evaluation, [lineage["version"], lineage["rules"]], entry,
+                                     prompt, check, policy=group.policy, revision=self.reader.revision,
+                                     fuel=group.binding["executable"]["rules"]["fuel"])
+            # Reopen the authenticated directory rather than trusting a
+            # detached count, a plausible digest or the cache's own checksum.
+            source, _, _ = json.loads(self.reader.source_prefix(
+                entry, prompt, "", 0, group.work.identity, "[]"))
+            if source != check["coverage"]:
+                raise ValueError("substituted ordered source coverage")
+
+        probes = tuple(probes)
         resolved = tested.RecipientResults(
             self.store, self.reader, self.reader.revision, group.recipients,
             split=matching.SPLIT, rules=[lineage["version"], *lineage["rules"]],
-            policy=[group.policy, "prefix-fuel/v1"] if escalating else group.policy,
-            binding=group.work.identity, lookup=checkpoint is None,
+            policy=policy, binding=group.work.identity, lookup=checkpoint is None and not probes,
+            validate=validate, committed=committed,
         )
-        options = {}
-        if checkpoint is not None or escalating or exclusive:
-            options.update(checkpoint=checkpoint, escalating=escalating, release_completed=exclusive)
-        pending = group.work.check(str(self.root), self.reader.revision, resolved.missing, **options)
+        pending = group.work.check(str(self.root), self.reader.revision, resolved.missing,
+                                   checkpoint=checkpoint, escalating=escalating,
+                                   release_completed=exclusive, allowance=allowance)
+        for entry, ordinal in probes:
+            if entry not in resolved.missing:
+                raise ValueError("probe outside current recipients")
+            if resolved._stamps[entry]:
+                pending.probe(entry, ordinal)
         self.validate()
-        return RecipientCheck(self, resolved, pending, escalating)
+        return RecipientCheck(self, resolved, pending, group, allowance)
+
+
+def attest(group, entry, check):
+    """Seal an authenticated native delta or a reassessed complete source."""
+    from . import evidence
+
+    check["coverage_seal"] = evidence.coverage_seal(
+        evidence.identity_digest(group.identity), group.policy, entry, group.index.prompt(entry), check,
+        group.binding["executable"]["rules"]["fuel"])
 
 
 class RecipientCheck:
     """Yield each reused or freshly settled recipient once per dispatch."""
 
-    def __init__(self, verifier, resolved, pending, coverage):
-        self.coverage = coverage
+    def __init__(self, verifier, resolved, pending, group, allowance):
+        self.group = group
+        self.allowance = allowance
         self.verifier = verifier
         self.resolved = resolved
         self.pending = pending
@@ -391,13 +430,24 @@ class RecipientCheck:
             self._staged = self.pending.advance(positions)
         result = json.loads(self._staged)
         self.verifier.validate()
-        self.resolved.check_stamps(self.reused)
-        if self.coverage:
-            for entry, check in result["checks"].items():
-                if entry in result["receipts"]:
-                    check["coverage"] = result["receipts"][entry]
-                    check["retries"] = result["retries"].get(entry, [])
+        stamps = self.resolved.check_stamps(self.reused)
+        for entry, check in self.reused.items():
+            self.resolved.validate(entry, check)
+        for entry, check in result["checks"].items():
+            if entry in result["receipts"]:
+                check["coverage"] = result["receipts"][entry]
+                check["retries"] = result["retries"].get(entry, [])
+            if entry in result["sparse"]:
+                check["sparse"] = result["sparse"][entry]
+            if self.allowance:
+                check["allowance"] = self.allowance
+            if check["first_unresolved"] is None:
+                if not self.resolved._settled(check) or not self.resolved._stamps[entry]:
+                    raise ValueError("incomplete recipient coverage")
+                attest(self.group, entry, check)
+                stamps[entry] = self.resolved._stamps[entry]
         self.resolved.record(result["checks"])
+        result["stamps"] = stamps
         result["reused"] = list(self.reused)
         result["checks"].update(self.reused)
         self.reused = {}
@@ -529,7 +579,7 @@ def restore_extension(group, entry, check, prior):
 
 
 def observe_extensions(store, group, checks):
-    """Worker-only post-verification observation, outside the visible execution owner."""
+    """Use compatible base calls without adding a verifier ordinal or visible input."""
     from collections import defaultdict
     from itertools import batched
     import sqlite3
@@ -545,9 +595,6 @@ def observe_extensions(store, group, checks):
         return counts
     identity = bytes(group.identity).hex()
     evaluation = _native.identity_digest(group.identity)
-    executable = encode(group.binding["executable"])
-    guest = _native.guest_bytes()
-
     def attach(index, prediction):
         for entry in recipients[index]:
             check = checks[entry]
@@ -567,18 +614,18 @@ def observe_extensions(store, group, checks):
                 pending.append(index)
         if not pending:
             continue
-        counts["extension_calls"] += len(pending)
-        counts["extension_reused"] += sum(len(recipients[i]) - 1 for i in pending)
         try:
-            answers = json.loads(_native.execute_frozen(executable, guest, pending))
+            answers = json.loads(group.work.predict(pending))
         except (RuntimeError, ValueError, OSError):
             counts["extension_failures"] += len(pending)
             continue
-        if [answer["index"] for answer in answers] != pending:
+        if [answer["index"] for answer, _ in answers] != pending:
             counts["extension_failures"] += len(pending)
             continue
-        for answer in answers:
+        for answer, called in answers:
             index, value = answer["index"], answer.get("value")
+            counts["extension_calls"] += int(called)
+            counts["extension_reused"] += len(recipients[index]) - int(called)
             if answer["outcome"] != "value" or not isinstance(value, str) or not DECIMAL.fullmatch(value):
                 counts["extension_failures"] += 1
                 continue
@@ -650,7 +697,11 @@ def publish_extension(db, verdict, check):
     if row is None:
         return
     evaluation, entry, raw = row
-    extension_projection(evaluation, entry, json.loads(raw), observed)
+    # Validate the submitted observation against its own sealed check,
+    # then bind the prediction to the immutable original verdict. A later
+    # compatible report may include additional probes or a higher ceiling.
+    prediction = extension_projection(evaluation, entry, validation_only(check), observed)
+    observed = _observation(evaluation, entry, json.loads(raw), prediction)
     db.execute("""CREATE TABLE IF NOT EXISTS extension_observations(
         verdict TEXT PRIMARY KEY REFERENCES recipient_verdicts, observation TEXT NOT NULL)""")
     data = encode(observed)

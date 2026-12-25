@@ -6,7 +6,7 @@ from math import isfinite
 AUDITS = ("admit", "cross_admit")
 SOLVER_OUTCOMES = ("fitted", "inconsistent", "resource_exhausted", "invalid_operation",
                    "invalid_source", "unsupported", "indeterminate")
-SOLVER_FIELDS = (*SOLVER_OUTCOMES, "service_ns", "fitted_ns", "full_visible",
+SOLVER_FIELDS = (*SOLVER_OUTCOMES, "service_ns", "fitted_ns", "full_visible", "censored",
                  *(stage + "." + key for stage in AUDITS for key in ("published", "eligible", "first")))
 OUTCOMES = ("first", "reactivated", "alternative", "replacement", "unchanged")
 PAYLOAD = ("bundle_bytes", "parent_entries", "parent_block_bytes", "loop_records",
@@ -87,6 +87,7 @@ def validate_solver(w):
                 raise ValueError("Inconsistent solver duration")
         if (counts["fitted_ns"] > counts["service_ns"] or (counts["cross_admit.published"] and not counts["fitted"]) or
                 not counts["admit.published"] <= counts["full_visible"] <= counts["fitted"] or
+                counts["censored"] > counts["fitted"] or
                 any(not counts[s+".first"] <= counts[s+".eligible"] <= counts[s+".published"] for s in AUDITS)):
             raise ValueError("Inconsistent solver qualification counts")
         total.update(counts)
@@ -203,6 +204,8 @@ def solver_lines(w):
              "| --- | ---: | ---: |",
              f"| Direct | {total['admit.eligible']} | {total['admit.first']} |",
              f"| Cross-target | {total['cross_admit.eligible']} | {total['cross_admit.first']} |", ""]
+    if total["censored"]:
+        lines.append(f"{total['censored']} fitted replies have incomplete follow-up after suspension or tracking pressure.")
     if not w["solver_cutoffs"]:
         return [*lines, "No recorded duration boundary is shorter than the configured deadline."]
     lines += ["Each row below counts replies later than the proposed limit, excluding queue time. "
@@ -259,10 +262,10 @@ def qualification_lines(w):
 def cache_lines(w):
     flow, tested = w["flow"], w["tested_signatures"]
     lines = ["", "### Execution and data reuse", ""]
-    if "indexed.executions" in flow:
+    if "verification" not in w and "indexed.executions" in flow:
         lines += [f"Indexed evaluations reused {flow['indexed.local_hits']} local and "
                   f"{flow['indexed.shared_hits']} shared results. {flow['indexed.executions']} required execution."]
-    if "shared.reads" in flow:
+    if "verification" not in w and "shared.reads" in flow:
         lines += [f"The shared cache received {flow['shared.reads']} page reads and "
                   f"{tested.get('shared.writes', 0)} writes with {tested.get('shared.bypasses', 0)} bypasses. "
                   f"Complete transfers read {flow['shared.read_bytes']/1e6:.2f} MB and wrote "
@@ -274,7 +277,9 @@ def cache_lines(w):
                      f"{flow.get('catalog.prompt_hits', 0)} prompt hits.")
     if "cache.read_ns" in flow or "cache.write_ns" in flow:
         lines += ["", "| Verdict | Local hits | SQLite hits | Misses |", "| --- | ---: | ---: | ---: |"]
-        for kind in ("qualification", "comparison", "extension", "loop_witness"):
+        for kind in ("qualification", "recipient", "comparison", "extension", "loop_witness"):
+            if not any(k.startswith(kind + ".") for k in tested):
+                continue
             lines.append(f"| {kind} | {tested.get(kind+'.hot_hits', 0)} | "
                          f"{tested.get(kind+'.durable_hits', 0)} | {tested.get(kind+'.misses', 0)} |")
         lines += ["", f"SQLite reads took {flow.get('cache.read_ns', 0)/1e6:.2f} ms and writes took "
@@ -341,8 +346,11 @@ def render(w):
     if "qualification" in w:
         lines.extend(qualification_lines(w))
     flow = w["flow"]
-    if "indexed.executions" in flow:
+    if (("verification" not in w and "indexed.executions" in flow)
+            or "cache.read_ns" in flow or "cache.write_ns" in flow):
         lines.extend(cache_lines(w))
+    elif "verification" in w:
+        lines.append("No worker cache timing was recorded in this interval.")
     if "supervisor" in w:
         s = w["supervisor"]
         delay = f"{s['runnable_ns']/1e6:.2f} ms" if "runnable_ns" in s else "an unknown duration"
@@ -372,15 +380,20 @@ def render(w):
 
 # Keep this reader usable under Python -I -S on a machine without the learner.
 BANDS = ("20-99", "100-999", "1000-9999", "10000-99999", "100000+")
-GAUGES = ("pending", "pending_checks", "ready", "leased", "parked", "bytes", "oldest_age", "possible_extensions")
+GAUGES = ("pending", "pending_checks", "pending_layouts", "ready", "leased", "parked", "bytes",
+          "blocked", "blocked_bytes", "runnable", "oldest_age", "possible_extensions",
+          "pending_unavailable", "pending_stale", "pending_fuel_exhausted", "pending_memory_exhausted",
+          "pending_interrupted", "pending_worker_failure", "pending_storage_pressure")
 REVIEWS = ("completed", "remaining", "unavailable", "stale", "reserved")
 WORK = set("""guest_calls fuel positions pairs checked retries reused slices arrivals failed_fits
 groups programs visible_recipients exclusions unresolved sparse spill_bytes pressure_events
 extension_calls extension_reused extension_failures comparison_positions visible_comparison_positions
-maintenance_slices offered sampled used first_historical first_current restoration withdrawal
-improvement alternative repeat losses reclassifications exhausted source_limited""".split())
+maintenance_slices offered sampled used offered_entries sampled_entries used_entries
+first_historical first_current restoration withdrawal
+improvement alternative repeat losses reclassifications exhausted source_limited
+catch_up coordinated""".split())
 STOPS = {"stop_" + key for key in """source_end source_limited invalid_operation mismatch
-source_conflict source_unavailable memory_exhausted fuel_exhausted worker_interrupted""".split()}
+source_conflict source_unavailable memory_exhausted fuel_exhausted worker_interrupted worker_failure""".split()}
 QUEUES = {"fresh", "group", "visible", "check", "rare", "maintenance", "catalog", "review", "compare"}
 MEASURES = set("""worker_ns publish_ns enqueue_ns queue_ns index_ns request_bytes reply_bytes
 continuation_bytes guest_calls pairs positions fuel retries refresh_ns sqlite_ns save_ns""".split())
@@ -389,11 +402,15 @@ transfer_mutation unknown stateful_mutation cross_target requalification coordin
 ALLOCATION = set("""model_opportunities visible_parents independent released released_stateful
 released_related unused donor_unavailable transfer_disabled transfer_opportunities transfer_selected
 edit_opportunities stateful_selected coordinated_opportunities coordinated fit_attempts
-chain_valid unused_after_release""".split())
+chain_valid unused_after_release fast_calls solver_calls fitted fit_failures timeouts
+solver_deferrals subset_retries chain_unchanged chain_duplicate chain_invalid""".split())
 
 
 REWRITE_METRICS = {"comparisons", "published", "fresh", "reused", "unavailable", "visible_events",
-                   "agreement", "improvement", "rejected", "inconclusive"}
+                   "agreement", "improvement", "rejected", "inconclusive", "supplemental",
+                   "visible_agreement", "visible_improvement", "visible_rejected", "visible_inconclusive",
+                   "visible_fresh", "selection_group_fallback", "selection_accepted", "selection_rejected",
+                   "selection_unchecked", "selection_inconclusive"}
 REWRITE_EFFECTS = {"numeric_disagreement", "invalid_change", "fuel_triggered", "fuel_resolved",
                    "dual_fuel", "dual_memory", "mixed_limits", "memory_triggered", "memory_resolved", "worker_failure",
                    "invalid_to_fuel", "fuel_to_invalid", "invalid_to_memory", "memory_to_invalid"}

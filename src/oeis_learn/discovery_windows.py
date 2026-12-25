@@ -37,6 +37,10 @@ def verification_window(start, end):
         result[key] = after[key] - before[key]
         if result[key] < 0:
             raise ValueError(f"counter reset for {key}")
+    # Outstanding work is a gauge. Completion and cancellation decrease it.
+    for key in set(before) | set(after):
+        if key.startswith("pending_") or key in ("pending", "ready", "blocked", "parked", "leased"):
+            result[key] = after.get(key, 0) - before.get(key, 0)
     a, b = start["qualified_entries_by_band"], end["qualified_entries_by_band"]
     changes = {band: b[band] - a[band] for band in CURRENT_BANDS}
     return dict(result, seconds=seconds, changes=changes, net=sum(changes.values()),
@@ -168,8 +172,9 @@ def benchmark(state, start, end):
         points = RecoveryPoints(state)
         def summary(generation):
             row, _ = points.record(generation)
-            with closing(immutable_image(points.root / row["work"])) as db:
-                return json.loads(db.execute("SELECT summary FROM training_status").fetchone()[0])
+            from .checkpoint_pages import readable
+            with readable(points.root / row["work"]) as path, closing(immutable_image(path)) as db:
+                return points.reconcile_clock(row, json.loads(db.execute("SELECT summary FROM training_status").fetchone()[0]))
         before, after = summary(start), summary(end)
     else:
         with closing(open_reader(state)) as db:

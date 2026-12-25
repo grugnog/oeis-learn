@@ -37,7 +37,13 @@ pub(crate) fn seal_ranges(path: &str) -> PyResult<()> {
     .map_err(error)
 }
 
-type MatchCache = Arc<Mutex<crate::tested_cache::Cache<Arc<ranges::Matches>>>>;
+#[derive(PartialEq)]
+struct Completed {
+    matches: Arc<ranges::Matches>,
+    answers: Vec<Execution>,
+}
+
+type MatchCache = Arc<Mutex<crate::tested_cache::Cache<Arc<Completed>>>>;
 
 #[pyclass(frozen)]
 pub(crate) struct CatalogIndex(Arc<Ranges>, MatchCache);
@@ -148,11 +154,13 @@ impl CatalogIndex {
                 .map_err(error)?;
             // A survivor list alone omits the inputs that excluded other
             // recipients. A different original can disagree on those inputs.
-            let reused = if probe {
-                None
-            } else {
-                self.1.lock().unwrap().get(&key)
-            };
+            let cached = self.1.lock().unwrap().get(&key);
+            if let Some(hit) = cached.as_ref() {
+                owner
+                    .restore(owner.identity(), &hit.answers)
+                    .map_err(error)?;
+            }
+            let reused = cached.filter(|_| !probe).map(|hit| hit.matches.clone());
             Ok(Evaluation {
                 cache: self.1.clone(),
                 key,
@@ -163,6 +171,7 @@ impl CatalogIndex {
                 survivors: Vec::new(),
                 answers: BTreeMap::new(),
                 visible_calls: 0,
+                allowance: 0,
             })
         })
     }
@@ -179,20 +188,24 @@ pub(crate) struct Evaluation {
     survivors: Vec<String>,
     answers: BTreeMap<String, Execution>,
     visible_calls: u64,
+    allowance: usize,
 }
 
 struct Slice<'a> {
     owner: &'a ExecutionOwner,
     answers: &'a mut BTreeMap<String, Execution>,
     remaining: usize,
+    allowance: usize,
 }
 
 impl Slice<'_> {
     fn get(&mut self, index: &str) -> Option<&Execution> {
         if !self.answers.contains_key(index) {
-            let (answer, executed) = self.owner.demand(index, self.remaining != 0)?;
-            self.remaining -= usize::from(executed);
-            self.answers.insert(index.into(), answer);
+            let (answer, calls) = self
+                .owner
+                .demand_tiers(index, self.allowance, self.remaining);
+            self.remaining -= calls;
+            self.answers.insert(index.into(), answer?);
         }
         self.answers.get(index)
     }
@@ -203,6 +216,51 @@ impl Evaluation {
     #[getter]
     fn identity(&self) -> Vec<u8> {
         self.owner.identity().to_vec()
+    }
+
+    /// The publisher protects live execution pages by obligation ID.
+    #[pyo3(signature = (path, work, live=None))]
+    fn share(&self, path: &str, work: &str, live: Option<Py<PyAny>>) -> PyResult<()> {
+        let lookup = live.map(|callback| {
+            Arc::new(move |candidates: Vec<String>| {
+                Python::attach(|py| {
+                    callback
+                        .bind(py)
+                        .call1((candidates,))
+                        .and_then(|response| response.extract::<Vec<String>>())
+                        .map_err(|e| e.to_string())
+                })
+            }) as Arc<dyn Fn(Vec<String>) -> Result<Vec<String>, String> + Send + Sync>
+        });
+        self.owner.share(path, work, lookup).map_err(error)
+    }
+
+    fn allowance(&mut self, level: usize) -> PyResult<()> {
+        if level > 3 || level < self.allowance {
+            return Err(error("incompatible execution allowance"));
+        }
+        if level != self.allowance {
+            self.answers.clear();
+            self.reused = None;
+            self.allowance = level;
+        }
+        Ok(())
+    }
+
+    /// A successor has no qualification authority. Distinguish actual
+    /// optional executions from answers already supplied by a sibling.
+    fn predict(&self, py: Python<'_>, indices: Vec<String>) -> PyResult<String> {
+        py.detach(|| {
+            self.owner.with_pages(None, || {
+                let mut answers = Vec::new();
+                for index in indices {
+                    crate::identity::decimal(&index)?;
+                    answers.push(self.owner.predict(&index));
+                }
+                serde_json::to_string(&answers).map_err(|e| e.to_string())
+            })
+        })
+        .map_err(error)
     }
 
     fn snapshot(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyBytes>> {
@@ -245,33 +303,32 @@ impl Evaluation {
         use crate::comparison::{record_effect, Effects};
 
         py.detach(|| {
-            let exe: Lowered = serde_json::from_str(original).map_err(error)?;
-            if !self.owner.same_limits(&exe.rules) {
+            let bound: crate::comparison::BoundProgram =
+                serde_json::from_str(original).map_err(error)?;
+            if !self.owner.same_limits(&bound.executable.rules) {
                 return Err(error("different comparison limits"));
             }
-            let indexed = with_runtime(GUEST, |rt| rt.indexed(&exe)).map_err(error)?;
-            let mut execute = indexed.stream();
-            let mut effects = Effects::new();
-            for (ordinal, index) in indices.iter().enumerate() {
-                let answer = self
-                    .owner
-                    .known(index)
-                    .ok_or_else(|| error("missing visible answer"))?;
-                // A transient failure leaves the original in force. Preserve
-                // independent counterexamples in the rest of this slice.
-                record_effect(
-                    &mut effects,
-                    &execute(index),
-                    &answer,
-                    true,
-                    offset + ordinal,
-                );
-            }
-            serde_json::to_string(&effects).map_err(error)
+            let left = with_runtime(GUEST, |rt| bound.owner(rt)).map_err(error)?;
+            self.owner
+                .with_pages(Some(&left), || {
+                    let mut effects = Effects::new();
+                    for (ordinal, index) in indices.iter().enumerate() {
+                        let answer = self.owner.known(index).ok_or("missing visible answer")?;
+                        record_effect(
+                            &mut effects,
+                            &left.compare(index, &self.owner),
+                            &answer,
+                            true,
+                            offset + ordinal,
+                        );
+                    }
+                    serde_json::to_string(&effects).map_err(|e| e.to_string())
+                })
+                .map_err(error)
         })
     }
 
-    #[pyo3(signature=(root,revision,entries,*,checkpoint=None,escalating=false,release_completed=false))]
+    #[pyo3(signature=(root,revision,entries,*,checkpoint=None,escalating=false,release_completed=false,allowance=0))]
     fn check(
         &self,
         py: Python<'_>,
@@ -281,6 +338,7 @@ impl Evaluation {
         checkpoint: Option<&str>,
         escalating: bool,
         release_completed: bool,
+        allowance: usize,
     ) -> PyResult<Verification> {
         py.detach(|| {
             let mut requests = BTreeMap::new();
@@ -306,13 +364,16 @@ impl Evaluation {
                         .map_err(error)?
                 }
             };
-            if checkpoint.is_some()
-                && (checks.release_completed != release_completed
-                    || checks.escalating != escalating && !(escalating && checks.is_suspended()))
+            if allowance > 3
+                || allowance < checks.allowance
+                || checkpoint.is_some()
+                    && checks.escalating != escalating
+                    && !(escalating && checks.is_suspended())
             {
                 return Err(error("incompatible verifier settings"));
             }
             checks.escalating = escalating;
+            checks.allowance = allowance;
             checks.release_completed = release_completed;
             Ok(Verification(checks))
         })
@@ -322,7 +383,15 @@ impl Evaluation {
         if budget == 0 {
             return Err(error("zero work slice"));
         }
-        py.detach(|| self.step(budget).map(|v| v.to_string()).map_err(error))
+        let owner = self.owner.clone();
+        py.detach(|| {
+            owner.with_pages(None, || {
+                self.step(budget)
+                    .map(|v| v.to_string())
+                    .map_err(|e| e.to_string())
+            })
+        })
+        .map_err(error)
     }
 }
 
@@ -334,6 +403,7 @@ impl Evaluation {
             owner: &self.owner,
             answers: &mut self.answers,
             remaining: budget,
+            allowance: self.allowance,
         };
         let mut origins = BTreeMap::new();
         let mut observed = HashMap::new();
@@ -371,11 +441,32 @@ impl Evaluation {
             let finished = Arc::new(result);
             // This covers only the complete catalog match set. Unknown
             // origins and verifier work remain separate obligations.
-            if finished.unresolved == 0 {
+            if finished.unresolved == 0 && self.allowance == 0 {
+                // Only actual visible demands enter this bounded cache.
+                // A future origin must independently score every position,
+                // including positions not needed to reject its layout.
+                let answers: Vec<_> = slice
+                    .answers
+                    .values()
+                    .filter(|a| a.outcome != "worker_failure")
+                    .cloned()
+                    .collect();
+                let bytes = answers.capacity() * std::mem::size_of::<Execution>()
+                    + answers
+                        .iter()
+                        .map(|a| {
+                            a.index.capacity()
+                                + a.outcome.capacity()
+                                + a.value.as_ref().map_or(0, String::capacity)
+                        })
+                        .sum::<usize>();
                 self.cache.lock().unwrap().put_checked(
                     self.key.clone(),
-                    finished.clone(),
-                    finished.retained_bytes(),
+                    Arc::new(Completed {
+                        matches: finished.clone(),
+                        answers,
+                    }),
+                    finished.retained_bytes().saturating_add(bytes),
                     0,
                 );
             }
@@ -403,6 +494,9 @@ impl Evaluation {
         report["new_calls"] = json!(budget - slice.remaining);
         self.visible_calls += (budget - slice.remaining) as u64;
         report["calls"] = json!(self.visible_calls);
+        if self.answers.values().any(|a| a.outcome == "worker_failure") {
+            report["worker_failure"] = json!(true);
+        }
         report["answers"] = json!(self.answers.values().collect::<Vec<_>>());
         Ok(report)
     }
@@ -425,6 +519,12 @@ impl Verification {
         if budget == 0 {
             return Err(error("zero verification slice"));
         }
-        py.detach(|| serde_json::to_string(&self.0.advance(budget)).map_err(error))
+        let owner = self.0.owner.clone();
+        py.detach(|| {
+            owner.with_pages(None, || {
+                serde_json::to_string(&self.0.advance(budget)).map_err(|e| e.to_string())
+            })
+        })
+        .map_err(error)
     }
 }

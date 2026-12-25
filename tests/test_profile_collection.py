@@ -204,20 +204,20 @@ def test_native_failure_and_requested_interrupt(tmp_path, profile_cli, monkeypat
 
 def test_matching_mode_follows_launcher_and_binds_resume(profile_cli, monkeypatch):
     import profile_capture
-    from oeis_learn import CROSS_TARGET_MODES
 
     keys = set()
-    for mode in (*CROSS_TARGET_MODES, ""):
+    for mode in ("full", ""):
         monkeypatch.setenv("OEIS_CROSS_TARGET_MODE", mode)
         for split in (None, [2, 12, 14]):
             options = profile_cli.learner_options("/state", "/catalog", "hip", split)
             assert options[options.index("--cross-target-mode") + 1] == (mode or "full")
             if not split:
                 keys.add(profile_capture.manifest(dict(options=options))["id"])
-    assert len(keys) == len(CROSS_TARGET_MODES)
-    monkeypatch.setenv("OEIS_CROSS_TARGET_MODE", "unrecognized")
-    with pytest.raises(ValueError, match="OEIS_CROSS_TARGET_MODE"):
-        profile_cli.learner_options("/state", "/catalog", "cpu")
+    assert len(keys) == 1
+    for mode in ("disabled", "visible-only", "unrecognized"):
+        monkeypatch.setenv("OEIS_CROSS_TARGET_MODE", mode)
+        with pytest.raises(ValueError, match="OEIS_CROSS_TARGET_MODE"):
+            profile_cli.learner_options("/state", "/catalog", "cpu")
 
 
 def test_solver_deadline_and_rewrite_checks_follow_launch_settings(profile_cli, monkeypatch):

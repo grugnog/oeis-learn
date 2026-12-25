@@ -350,7 +350,11 @@ def visible_probes(group, delta, answers, full):
             if not remaining:
                 break
     if remaining:
-        return dict(indices=sorted(remaining, key=qualification.integer_key), offset=0, effects={}, full=full)
+        # Compare magnitudes in reverse order below zero, including equal widths.
+        negatives = sorted((i for i in remaining if i.startswith("-")),
+                           key=lambda i: (len(i), i), reverse=True)
+        positives = sorted((i for i in remaining if not i.startswith("-")), key=qualification.integer_key)
+        return dict(indices=negatives + positives, offset=0, effects={}, full=full)
 
 
 DUAL_LIMITS = {"dual_fuel", "dual_memory", "mixed_limits"}
@@ -377,7 +381,7 @@ def advance_probes(group, pending, limit):
     while offset < stop:
         number, first = divmod(offset, len(indices))
         key = keys[number]
-        original = originals[key][0]["rewrite"]["original"]["executable"]
+        original = originals[key][0]["rewrite"]["original"]
         chunk = indices[first:first + stop - offset]
         result = json.loads(group.work.visible_effects(json.dumps(original), chunk, first))
         if result:
@@ -392,7 +396,8 @@ def advance_probes(group, pending, limit):
     if stop < len(originals) * len(indices):
         return None, stop - start
     rows = []
-    for key, effects in pending["effects"].items():
+    for key in originals:
+        effects = pending["effects"].get(key, {})
         first = {}
         for kind, item in effects.items():
             mode = effect_disposition(kind)
@@ -401,7 +406,8 @@ def advance_probes(group, pending, limit):
         result = dict(complete=True, effects=effects, published=0, supplemental=len(indices),
                       first_difference=first.get("rejected"), first_inconclusive=first.get("inconclusive"),
                       first_recovery=first.get("improvement"),
-                      disposition=next(k for k in ("rejected", "inconclusive", "improvement") if k in first))
+                      disposition=next((k for k in ("rejected", "inconclusive", "improvement") if k in first),
+                                       "agreement"))
         for proposal in originals[key]:
             rows.append(_receipt(group, proposal, proposal["prompt"]["entry"], "fresh", result, "visible"))
     return rows, stop - start
@@ -455,6 +461,8 @@ def _compare_slice(reader, group, proposal, entry, saved, allowance, cache):
     result = pair.advance(allowance)
     advanced = result["published"] + result["supplemental"] - prior["published"] - prior["supplemental"]
     if not result["complete"]:
+        if "worker_failure" in result.get("effects", {}):
+            return result, "unavailable", advanced, None
         return result, "pending", advanced, pair.checkpoint()
     if cache is not None and result["disposition"] != "inconclusive":
         cache.put(FULL_COMPARISON, key, pair.checkpoint())
@@ -492,13 +500,16 @@ def advance_comparison(reader, group, delta, state, limit, *, cache=None):
             if "checkpoint" in str(exc):
                 raise
             status, count, continuation = "unavailable", 0, None
-            result = dict(complete=False, disposition="inconclusive", detail=str(exc),
-                          first_difference=None, first_inconclusive=None, first_recovery=None)
+            # Keep replayable witnesses even if the source disappeared mid-slice.
+            prior = json.loads(pending)[1] if pending else {}
+            result = dict(prior, complete=False, disposition="inconclusive", detail=str(exc))
+            for key in ("first_difference", "first_inconclusive", "first_recovery"):
+                result.setdefault(key, None)
         positions += count
         if continuation is not None:
             checkpoint = dict(cursor=cursor, accepted=accepted, pending=continuation)
             break
-        accepted &= result["disposition"] in ("agreement", "improvement")
+        accepted &= result["complete"] and result["disposition"] in ("agreement", "improvement")
         reused += status == "reused"
         rows.append(_receipt(group, proposal, entry, status, result, "published"))
         cursor += 1

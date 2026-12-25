@@ -14,6 +14,11 @@ from oeis_learn.run import Run
 from oeis_learn.state import saved_status
 
 
+def legacy_writer(*args, **kwargs):
+    # Exercise Archive.write_bundle watchdog and timeout paths in isolation.
+    return Run(*args, **dict(kwargs, current=False))
+
+
 class Clock:
     def __init__(self):
         self.now = 100.0
@@ -93,7 +98,7 @@ def test_run_deadline_and_hourly_save_share_one_generation(catalog, tmp_path, mo
     dest = tmp_path / "timed"
     clock = Clock()
     monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
-    monkeypatch.setattr(run_module, "Run", partial(Run, clock=clock))
+    monkeypatch.setattr(run_module, "Run", partial(legacy_writer, clock=clock))
     monkeypatch.setattr(run_module.signal, "signal", lambda *_: None)
     completed = []
 
@@ -164,7 +169,7 @@ def test_clean_stop_persists_timeout_collected_after_hourly_save(catalog, tmp_pa
     monkeypatch.setattr(Run, "batch", batch)
     # The in-process CLI must leave the test runner's interrupt handlers intact.
     monkeypatch.setattr(runner.signal, "signal", lambda *_: None)
-    monkeypatch.setattr(runner, "Run", partial(Run, clock=clock))
+    monkeypatch.setattr(runner, "Run", partial(legacy_writer, clock=clock))
     monkeypatch.setattr(runner, "Workers", partial(Workers, handler=solver_stall))
     monkeypatch.setattr(state.Archive, "write_bundle", write)
     monkeypatch.setenv("OEIS_TEST_READY", str(tmp_path / "started"))
@@ -223,7 +228,7 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(
         if entrypoint == "cli":
             patch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
             patch.setattr(runner.signal, "signal", lambda *_: None)
-            patch.setattr(runner, "Run", partial(Run, clock=clock))
+            patch.setattr(runner, "Run", partial(legacy_writer, clock=clock))
             patch.setattr(Run, "batch", batch)
             assert cli.main(["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu",
                              "--run-seconds", "1", "--solver-fit-seconds", "0.1",

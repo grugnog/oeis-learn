@@ -111,6 +111,9 @@ def record(db, channel, rows):
         values = Counter()
         if row["scope"] == "visible":
             values["visible_events"] = 1
+            values["visible_" + result["disposition"]] += 1
+            values["visible_" + row["status"]] += 1
+            values["supplemental"] += result["supplemental"]
         else:
             values[row["status"]] += 1
             values[result["disposition"]] += 1

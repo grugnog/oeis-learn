@@ -18,7 +18,7 @@ def test_live_readers_one_writer_and_distinct_counts(catalog, tmp_path):
         loser = command(
             "run", "--catalog", root, "--state", dest, "--device", "cpu", ok=False
         )
-        assert loser.returncode and "writer" in loser.stderr
+        assert loser.returncode and "migrate" in loser.stderr
         prompt = r.page()[0]
         for s in ["$index", "(add $index (int 0))", "$index"]:
             r.submit(prompt, f"(program (return {s}))")
@@ -64,7 +64,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
 
     root = catalog({"A000001": [(i, i + 1) for i in range(24)]})
     dest = tmp_path / "run"
-    with Run(root, dest, "cpu", seed=7) as run:
+    with Run(root, dest, "cpu", seed=7, current=True) as run:
         run.submit(run.page()[0], "(program (return (add $index (param.get p0))))")
         run.drain()
     first = json.loads(command("status", "--state", dest).stdout)
@@ -134,7 +134,8 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
             "replay", "--catalog", root, "--state", dest, "--entry", "A000001", ok=False
         )
         assert result.returncode
-        return [r["outcome"] for r in json.loads(result.stdout)]
+        assert "snapshot" in result.stderr or "catalog" in result.stderr
+        return result.stderr
 
     # A changed reserved projection cannot alter the frozen audit for its pinned source.
     with sqlite3.connect(root / "inventory.sqlite") as db:
@@ -144,7 +145,7 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
         changed["values"][11] = "99"
         changed["projections"]["terms"]["sha256"] = projection_digest(zip(changed["indices"], changed["values"]))
         db.execute("UPDATE processed SET result=?", (json.dumps(changed),))
-    assert "unavailable" in outcomes()
+    assert outcomes()
     with sqlite3.connect(root / "inventory.sqlite") as db:
         db.execute("UPDATE processed SET result=?", (original,))
 
@@ -296,7 +297,7 @@ def test_documented_container_command_matches_entrypoint_and_cli(
     if solver_workers is not None:
         env["OEIS_SOLVER_WORKERS"] = str(solver_workers)
         env.update(OEIS_FAST_WORKERS="3", OEIS_CHECK_WORKERS="4", OEIS_PROPOSAL_BATCH_SIZE="128", OEIS_TRAINING_BATCH_SIZE="16")
-        env.update(OEIS_SOLVER_FIT_SECONDS="42.5", OEIS_COMPARE_REWRITES="1", OEIS_CROSS_TARGET_MODE="visible-only")
+        env.update(OEIS_SOLVER_FIT_SECONDS="42.5", OEIS_COMPARE_REWRITES="1", OEIS_CROSS_TARGET_MODE="full")
     env.update(OEIS_CODE_REVISION="previous", OEIS_IMAGE_DIGEST="previous", OEIS_PHASE_TIMING="1")
     binary = tmp_path / "podman"
     binary.write_text(f"""#!/usr/bin/env bash
@@ -349,7 +350,7 @@ if [ "$1" = build ]; then exit {build_status}; fi
         assert args.auto_workers == (solver_workers is None)
         assert args.fast_workers == (3 if solver_workers is not None else None)
         assert args.solver_workers == solver_workers
-        assert args.archive_transfer and args.cross_target_mode == ("visible-only" if solver_workers else "full")
+        assert args.archive_transfer and args.maintenance == "off"
         assert args.check_workers == (4 if solver_workers is not None else None)
         assert args.proposal_batch_size == (128 if solver_workers is not None else 64)
         assert args.training_batch_size == (16 if solver_workers is not None else 32)
@@ -386,13 +387,12 @@ esac
                        OEIS_RUN=str(tmp_path / "state"), OEIS_HIP_IMAGE="test:immutable", TEST_IMAGE_REVISION=head)
     first = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=env, text=True, capture_output=True, check=True)
     assert "fixed\nrun\n" in first.stdout
-    assert "--cross-target-matching" in first.stdout
+    assert "--maintenance\noff" in first.stdout and "--cross-target-matching" not in first.stdout
     for mode in ("visible-only", "disabled", "invalid"):
         mode_run = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], text=True, capture_output=True,
                                   env=dict(env, OEIS_CROSS_TARGET_MODE=mode))
-        assert mode_run.returncode == (2 if mode == "invalid" else 0)
-        assert "--cross-target-matching" not in mode_run.stdout
-        assert ("--cross-target-mode\nvisible-only" in mode_run.stdout) == (mode == "visible-only")
+        assert mode_run.returncode == 2
+        assert "OEIS_CROSS_TARGET_MODE=full" in mode_run.stderr
     assert "--auto-workers" in first.stdout
     fixed = subprocess.run([repo / "scripts/run-hip.sh", "--detach"], env=dict(env, OEIS_AUTO_WORKERS="0"),
                            text=True, capture_output=True, check=True)

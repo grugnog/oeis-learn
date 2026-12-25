@@ -150,6 +150,19 @@ def worker(pipe, catalog, handler):
             current.update(cache.stats)
             if cache.observed is not None:
                 current.update({"profile.cache." + k: v for k, v in cache.observed.items()})
+        if profile and evaluator is not None:
+            # Evaluation owns a verifier-only reader and a separate TestedStore.
+            # Translate versioned stage names to the portable metric families.
+            from .rewrite import FULL_COMPARISON
+
+            def family(name):
+                return name.replace(FULL_COMPARISON + ".", "comparison.").replace("successor/v1.", "extension.")
+            for key, n in evaluator.store.stats.items():
+                current[family(key)] += n
+            for key, n in (evaluator.store.observed or {}).items():
+                current["profile.cache." + family(key)] += n
+            current.update({"profile.catalog." + k: v
+                            for k, v in json.loads(evaluator.verifier.reader.profile_stats()).items()})
         if reader is not None and profile:
             current.update({"profile.catalog." + k: v for k, v in json.loads(reader.profile_stats()).items()})
         delta = current - previous
@@ -299,7 +312,7 @@ def validate_worker_count(option, count):
 
 
 class Workers:
-    stages = ("fast", "solver", "visible", "admit", "cross_admit", "stateful")
+    stages = ("fast", "solver", "evaluation", "visible", "admit", "cross_admit", "stateful")
 
     def __init__(self, catalog, *, fast_workers=DEFAULT_FAST_WORKERS, solver_workers=DEFAULT_SOLVER_WORKERS,
                  check_workers=DEFAULT_CHECK_WORKERS, handler=native_stage, on_verified=None, on_failures=None,

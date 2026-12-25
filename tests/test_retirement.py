@@ -120,3 +120,20 @@ def test_retired_commands_are_absent(command, capsys):
         main([command, "--help"])
     assert exc.value.code == 2
     assert "invalid choice" in capsys.readouterr().err
+
+
+def test_permanent_suites_do_not_import_temporary_studies():
+    """A source-only checkout must build and collect after retiring the experiments."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    dependency = re.compile(r"\bspecs[/\\.][\w-]+[/\\.]study\b")
+    example = "/".join(("specs", "008-example", "study"))
+    assert dependency.search(f'#[path = "../../../{example}/proofs.rs"]')
+    assert dependency.search(f'monkeypatch.syspath_prepend("{example}")')
+    assert dependency.search("from " + example.replace("/", ".") + " import witness")
+    offenders = [str(path.relative_to(root)) for area in ("crates", "tests")
+                 for path in (root / area).rglob("*") if path.suffix in {".py", ".rs"}
+                 and dependency.search(path.read_text())]
+    assert not offenders

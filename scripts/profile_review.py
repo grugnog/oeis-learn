@@ -51,7 +51,7 @@ FAMILIES = re.compile(
     r"guest_instances|program_instances|instance_ns|warm_memory_reuses)|"
     r"dispatch_slots|lane_count_slots|drain_slots|wakeups|queue_stamps_dropped|invalid_intervals|"
     r"recent_receipts_overwritten|parent_block_bytes|parent_entries|loop_records|loop_text_bytes|"
-    r"(?:fast|check|solver|admit|cross_admit|visible|stateful|coordinator|comparison|fit|"
+    r"(?:fast|check|solver|admit|cross_admit|visible|evaluation|stateful|coordinator|comparison|fit|"
     r"qualification|extension|loop_witness|catalog|cache|origin|submitted|recipient|calls|"
     r"unresolved_cache_deltas|blocking_poll|empty_reply|reply_messages|worker|accepted|not_accepted|"
     r"eligible|ineligible|assignments|encoder|feature|input|train|decode|released|gc|censored|"

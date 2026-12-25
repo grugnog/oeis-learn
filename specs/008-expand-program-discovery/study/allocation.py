@@ -2,6 +2,7 @@
 
 check PANEL EXPORT
 time PANEL EXPORT PRIVATE_RESULTS
+unseeded PANEL EXPORT PRIVATE_RESULTS
 
 Visible candidates, model draws, donor membership and learner weights stay
 fixed within each arm. The screen measures direct rediscovery and lineage on
@@ -25,7 +26,7 @@ from oeis_learn import _native, attribution, retained
 from oeis_learn.allocation import Policy
 from oeis_learn.run import Run
 from panels import SEEDS
-from replay import Result, run
+from replay import Result, eligible_trials, run
 from workloads import paired
 
 
@@ -53,6 +54,8 @@ def schedule():
     # prevents all three from releasing a draw when no parents are available.
     cold = ["control", "release-stateful", "release-related", "release-both"]
     yield from paired(("cold",), cold)
+    # Same donor cohort and writer as mature, no perfect target parents.
+    yield from paired(("unseeded",), ("control", "fixed-0.25", "release-related"))
     for unit in paired(("mature",), tuple(policies())):
         # The deeper sensitivity screen uses the first two predeclared seeds.
         if unit.seed not in SEEDS[:2]:
@@ -77,7 +80,8 @@ class Trial(Run):
                         for r in data["rows"]}
         self.families = {r["entry"]: str(r["family"]) for r in data["rows"]}
         self.panel = list(zip(data["rows"], data["requests"][str(unit.seed)], strict=True))
-        if unit.name == "mature":
+        self.seeded = set()
+        if unit.name in ("mature", "unseeded"):
             initial = []
             for i, row in enumerate(data["rows"]):
                 entry, terms = row["entry"], row["prompt"]
@@ -88,7 +92,8 @@ class Trial(Run):
                     raise ValueError("invalid visible parent")
                 # Withhold one in five parents by opportunity order alone.
                 # All-parent cohorts make both maturity controls identical.
-                if i % 5 != 4:
+                if unit.name == "mature" and i % 5 != 4:
+                    self.seeded.add(entry)
                     retained.remember(self.parents, entry, binding, retained.perfect_score(len(terms)),
                                       attribution.historical())
                 if i % 4 == 0:
@@ -142,12 +147,17 @@ class Trial(Run):
             self.archive.enqueue(fits)
             self.archive.drain()
             eligible = {e for e, in self.archive.db.execute("SELECT DISTINCT entry FROM current_examples")} - self.initial
-            steps.append(dict(attempts=counts["attempts"], entries=sorted(eligible),
+            steps.append(dict(attempts=counts["attempts"], entries=sorted(eligible - self.seeded),
+                              rediscoveries=sorted(eligible & self.seeded),
                               elapsed_ns=perf_counter_ns() - started if timed else None))
         stats = self.archive.stats()
         diversity = self.current_discovery.report()
+        unseeded = eligible - self.seeded
         result = dict(eligible=sorted(eligible), inherited=sorted(self.initial), pending=stats["pending"],
-                      families=dict(Counter(self.families[e] for e in eligible)), invalid=counts["invalid"],
+                      exposure={e: dict(donor=e in self.initial, seeded_parent=e in self.seeded)
+                                for e in self.prompts},
+                      unseeded=sorted(unseeded), rediscoveries=sorted(eligible & self.seeded),
+                      families=dict(Counter(self.families[e] for e in unseeded)), invalid=counts["invalid"],
                       blocks=steps)
         for k in ("first_current", "improvement", "alternative", "behaviors", "coordinated", "retried"):
             result[k] = diversity[k] - self.prior[k]
@@ -164,16 +174,18 @@ def matched(results):
     """Use common completed blocks. Report seed, family and time variation."""
     rows = []
     for key, pair in results["pairs"].items():
-        trials = pair["observations"]
+        trials = eligible_trials(results, pair)
+        if not trials:
+            continue
         timed = key in results["timing_pairs"]
-        duration = min(t["outcomes"]["blocks"][-1]["elapsed_ns"] for t in trials)
+        duration = min(t["outcomes"]["blocks"][-1]["elapsed_ns"] for t in trials) if timed else None
         boundaries = set.intersection(*({b["attempts"] for b in t["outcomes"]["blocks"]} for t in trials))
         fits = max(boundaries, default=0)
-        control = next(t for t in trials if t["arm"] == "control")
+        control = next((t for t in trials if t["arm"] == "control"), None)
         for trial in trials:
             blocks = trial["outcomes"]["blocks"]
-            by_fit = next((len(b["entries"]) for b in blocks if b["attempts"] == fits), None)
-            by_time = [b for b in blocks if b["elapsed_ns"] <= duration]
+            by_fit = next((b for b in blocks if b["attempts"] == fits), None)
+            by_time = [b for b in blocks if timed and b["elapsed_ns"] <= duration]
             # Compare completed blocks, never fractional credit for work
             # crossing a boundary. Keep the time windows paired within seed.
             windows, previous = [], 0
@@ -185,21 +197,27 @@ def matched(results):
                     previous = done
             work, outcomes = trial["work"], trial["outcomes"]
             allocation = work["allocation"]["counts"]
-            n, seconds = outcomes["first_current"], trial["cost"]["elapsed_s"]
-            saved = control["work"].get("independent_fit_cpu_ns", 0) - work.get("independent_fit_cpu_ns", 0)
+            n, seconds = len(outcomes["unseeded"]), trial["cost"]["elapsed_s"]
+            saved = None
+            if timed and control:
+                saved = control["work"].get("independent_fit_cpu_ns", 0) - work.get("independent_fit_cpu_ns", 0)
             rows.append(dict(arm=trial["arm"], unit=pair["unit"]["name"], seed=pair["unit"]["seed"],
-                             completed=n, families=outcomes["families"], improvements=outcomes["improvement"],
-                             strategy=outcomes["by_strategy"], route=outcomes["by_route"],
-                             behavior=outcomes["behaviors"], indirect=outcomes["indirect"],
+                             completed=n, rediscoveries=len(outcomes["rediscoveries"]),
+                             all_firsts=outcomes["first_current"], families=outcomes["families"],
+                             improvements=outcomes["improvement"], all_strategy=outcomes["by_strategy"],
+                             all_route=outcomes["by_route"], behavior=outcomes["behaviors"],
+                             all_indirect=outcomes["indirect"],
                              effective_rate=allocation.get("independent", 0) / allocation["model_opportunities"],
-                             released_fit_cpu_ns=saved if timed else None,
+                             released_fit_cpu_ns=saved,
                              per_1000_fits=n * 1000 / work["attempts"],
                              per_hour=n * 3600 / seconds if timed and seconds else None,
                              seconds_per_entry=seconds / n if timed and n else None,
                              window_gains=windows,
-                             common_fits=fits, fit_matched=by_fit, timed=timed,
-                             common_ns=duration if timed else None,
-                             time_matched=len(by_time[-1]["entries"]) if timed and by_time else (0 if timed else None),
+                             common_fits=fits, fit_matched=len(by_fit["entries"]) if by_fit else None,
+                             fit_rediscoveries=len(by_fit["rediscoveries"]) if by_fit else None, timed=timed,
+                             common_ns=duration,
+                             time_rediscoveries=len(by_time[-1]["rediscoveries"]) if by_time else (0 if timed else None),
+                             time_matched=len(by_time[-1]["entries"]) if by_time else (0 if timed else None),
                              elapsed_s=seconds if timed else None, work=work))
     return rows
 
@@ -211,7 +229,9 @@ def sensitivity(rows, families):
     for row in rows:
         if row["arm"] == "control":
             continue
-        other = controls[row["unit"], row["seed"]]
+        other = controls.get((row["unit"], row["seed"]))
+        if other is None:
+            continue
         group = differences.setdefault((row["unit"], row["arm"]), [])
         group.append((row, other))
 
@@ -234,7 +254,7 @@ def sensitivity(rows, families):
     return reports
 
 
-def compare(directory, export, destination=None):
+def compare(directory, export, destination=None, *, unseeded=False):
     torch.set_num_threads(1)
     data, learner = read(directory), model(Export(export))
     active = None
@@ -263,8 +283,12 @@ def compare(directory, export, destination=None):
                                        for name in ("allocation", "run", "attribution"))]
             settings = dict(work_limit=LIMIT, arms={name: asdict(p) for name, p in policies().items()},
                             fit="control", bootstrap=512, block=8, initial_donor_stride=4,
-                            missing_every=5, warm=data.get("warm"))
-            results = run(destination, receipts(data, files), settings, list(schedule()), execute, setup=setup)
+                            missing_every=5, unseeded="donors only", warm=data.get("warm"))
+            units = list(schedule())
+            if unseeded:
+                # Small paired diagnostic with the same number of opportunities.
+                units = list(paired(("unseeded",), ("control", "release-related"), seeds=SEEDS[:1]))
+            results = run(destination, receipts(data, files), settings, units, execute, setup=setup)
             samples = matched(results)
             families = {str(r["family"]) for r in data["rows"]}
             print(json.dumps(dict(timing_pairs=len(results["timing_pairs"]), unsafe=results["unsafe"],
@@ -277,16 +301,18 @@ def compare(directory, export, destination=None):
                 if any(result.outcomes[k] != v for k, v in result.expected.items()):
                     raise ValueError("unreconciled experiment")
                 print(json.dumps(dict(arm=arm, attempts=result.work["attempts"],
-                                      first=result.outcomes["first_current"], pending=result.work["pending"])))
+                                      unseeded=len(result.outcomes["unseeded"]),
+                                      rediscoveries=len(result.outcomes["rediscoveries"]),
+                                      pending=result.work["pending"])))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("check", "time"))
+    parser.add_argument("mode", choices=("check", "time", "unseeded"))
     parser.add_argument("directory", type=Path)
     parser.add_argument("export", type=Path)
     parser.add_argument("destination", type=Path, nargs="?")
     args = parser.parse_args()
-    if (args.mode == "time") != (args.destination is not None):
-        parser.error("only timing requires a new results directory")
-    compare(args.directory, args.export, args.destination)
+    if (args.mode != "check") != (args.destination is not None):
+        parser.error("paired comparisons require a results directory")
+    compare(args.directory, args.export, args.destination, unseeded=args.mode == "unseeded")

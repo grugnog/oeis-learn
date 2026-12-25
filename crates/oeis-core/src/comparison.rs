@@ -3,7 +3,7 @@ use crate::{
     catalog::{PublishedSource, SourceReceipt, QUALIFICATION_CAP},
     identity,
     lowering::Lowered,
-    runtime::{Execution, Indexed, Runtime},
+    runtime::{Execution, ExecutionOwner, Runtime},
 };
 use dashu_int::IBig;
 use serde::{Deserialize, Serialize};
@@ -165,9 +165,8 @@ pub struct BoundProgram {
 }
 
 impl BoundProgram {
-    fn key(&self, runtime: &mut Runtime) -> Result<String, String> {
-        let owner = runtime.owner(&self.structure, &self.assignment, &self.executable)?;
-        identity::digest(owner.identity(), None)
+    pub(crate) fn owner(&self, runtime: &mut Runtime) -> Result<Arc<ExecutionOwner>, String> {
+        runtime.owner(&self.structure, &self.assignment, &self.executable)
     }
 }
 
@@ -316,7 +315,9 @@ impl PairEvidence {
         };
         record_effect(&mut self.effects, &a, &b, supplemental, ordinal);
         let target = match relation(&a, &b) {
-            Relation::Unknown("worker_failure") => return Err("interrupted pair execution".into()),
+            // Keep completed witnesses in this same slice. Never count an
+            // interrupted pair toward the ordered comparison window.
+            Relation::Unknown("worker_failure") => return Ok(()),
             Relation::Unknown(_) => Some(&mut self.first_inconclusive),
             Relation::Different => Some(&mut self.first_difference),
             Relation::Recovered => Some(&mut self.first_recovery),
@@ -351,8 +352,8 @@ impl PairEvidence {
 
 pub struct FullWindow {
     source: PublishedSource,
-    original: Arc<Indexed>,
-    replacement: Arc<Indexed>,
+    original: Arc<ExecutionOwner>,
+    replacement: Arc<ExecutionOwner>,
     supplemental: Vec<String>,
     state: PairEvidence,
 }
@@ -388,8 +389,10 @@ impl FullWindow {
                 previous = next;
             }
         }
-        let left = original.key(runtime)?;
-        let right = replacement.key(runtime)?;
+        let original = original.owner(runtime)?;
+        let replacement = replacement.owner(runtime)?;
+        let left = identity::digest(original.identity(), None)?;
+        let right = identity::digest(replacement.identity(), None)?;
         let material = serde_json::to_vec(&(&receipt, policy, &left, &right, &supplemental))
             .map_err(|e| e.to_string())?;
         let identity =
@@ -417,8 +420,8 @@ impl FullWindow {
         };
         Ok(Self {
             source,
-            original: runtime.indexed(&original.executable)?,
-            replacement: runtime.indexed(&replacement.executable)?,
+            original,
+            replacement,
             supplemental,
             state,
         })
@@ -459,24 +462,38 @@ impl FullWindow {
         }
         self.source.verify_current().map_err(diagnostic)?;
         let mut next = self.state.clone();
-        let (mut left, mut right) = (self.original.stream(), self.replacement.stream());
-        for _ in 0..limit {
-            if next.published < next.source.count {
-                let (i, value) = self
-                    .source
-                    .pinned_pair(next.published)
-                    .map_err(diagnostic)?;
-                next.observe(Some(&value), left(&i), right(&i))?;
-            } else if let Some(i) = self.supplemental.get(next.supplemental) {
-                next.observe(None, left(i), right(i))?;
-            } else {
-                break;
+        let right = &self.replacement;
+        let left = &self.original;
+        right.with_pages(Some(left), || {
+            for _ in 0..limit {
+                if next.effects.contains_key("worker_failure") {
+                    break;
+                }
+                let (index, value) = if next.published < next.source.count {
+                    let (i, value) = self
+                        .source
+                        .pinned_pair(next.published)
+                        .map_err(diagnostic)?;
+                    (i, Some(value))
+                } else if let Some(i) = self.supplemental.get(next.supplemental) {
+                    (i.clone(), None)
+                } else {
+                    break;
+                };
+                next.observe(
+                    value.as_deref(),
+                    left.compare(&index, right),
+                    right.compare(&index, right),
+                )?;
             }
-        }
+            Ok(())
+        })?;
         self.source.verify_current().map_err(diagnostic)?;
         next.complete =
             next.published == next.source.count && next.supplemental == self.supplemental.len();
-        next.disposition = if next.first_difference.is_some() {
+        next.disposition = if next.effects.contains_key("worker_failure") {
+            "inconclusive"
+        } else if next.first_difference.is_some() {
             "rejected"
         } else if !next.complete || !next.source.verified_end || next.first_inconclusive.is_some() {
             "inconclusive"

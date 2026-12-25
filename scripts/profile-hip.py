@@ -511,11 +511,9 @@ def source_files(state):
 
 
 def learner_options(state, catalog, device, settled=None, *, host_state=None):
-    from profile_review import MATCHING_MODES
-
     matching = os.getenv("OEIS_CROSS_TARGET_MODE") or "full"
-    if matching not in MATCHING_MODES:
-        raise ValueError("OEIS_CROSS_TARGET_MODE must be full, visible-only or disabled")
+    if matching != "full":
+        raise ValueError("Universal evaluation requires OEIS_CROSS_TARGET_MODE=full")
     options = ["--state", str(state), "--catalog", str(catalog), "--device", device, "--log-progress",
                "--cross-target-mode", matching,
                "--proposal-batch-size", os.getenv("OEIS_PROPOSAL_BATCH_SIZE") or "64",

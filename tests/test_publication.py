@@ -75,6 +75,12 @@ def test_reject_stale_or_forged_inputs_and_quarantine_contradictions(catalog, tm
         contrary = dict(checks[LONG], source_end=False, eligible=False, weight=0.0, matched=21,
                         held_out=1, executed=22, stop_reason="mismatch",
                         first_failure=dict(ordinal=21, index="21", expected="21", actual="-1", error=None))
+        # An altered observation alone fails its ordered coverage seal.
+        with pytest.raises(ValueError, match="coverage"):
+            publisher.publish(publication.prepare(group, {LONG: contrary}))
+        # Inject a second, independently sealed conflicting verifier report.
+        from oeis_learn import qualification
+        qualification.attest(group, LONG, contrary)
         poisoned = publication.prepare(group, {LONG: contrary})
         publisher.publish(poisoned)
         assert publisher.training().entry_ids == [SHORT]
@@ -153,8 +159,9 @@ def test_optional_observation_cannot_change_training_or_rebind_a_verdict(catalog
         before = publisher.verify()
         assert qualification.read_extension(db, ids[LONG]) is None
         calls = json.loads(group.work.stats())
-        assert qualification.observe_extensions(store, group, picked)["extension_calls"] == 2
-        assert json.loads(group.work.stats()) == calls
+        counts = qualification.observe_extensions(store, group, picked)
+        assert counts == dict(extension_calls=1, extension_reused=1, extension_failures=0)
+        assert json.loads(group.work.stats())["calls"] == calls["calls"]
         forged = dict(picked[SHORT], extension_observation=picked[LONG]["extension_observation"])
         with pytest.raises(ValueError, match="extension"):
             publisher.publish(publication.prepare(group, {SHORT: forged}))

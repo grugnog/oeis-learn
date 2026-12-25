@@ -10,7 +10,7 @@ from .timing import WorkerResources
 
 __all__ = ["Handoffs", "Lease", "StaleLease", "WorkLedger", "WorkPressure"]
 
-POOLS = {"fast": ("fast",), "solver": ("solver", "stateful"), "check": ("visible", "admit", "cross_admit")}
+POOLS = {"fast": ("fast",), "solver": ("solver", "stateful"), "check": ("visible", "admit", "cross_admit", "evaluation")}
 LANES = {stage: lane for lane, stages in POOLS.items() for stage in stages}
 
 
@@ -98,7 +98,7 @@ class Handoffs:
         self.counts[f"{stage}.arrived"] += 1
         # Fitted checks can wait for capacity before reaching the worker pool.
         stamp = monotonic_ns()
-        if stage == "visible" and (lease := job.get("lease")) is not None:
+        if stage in ("visible", "evaluation") and (lease := job.get("lease")) is not None:
             stamp = self.check_waiting.pop(lease.work_id, stamp)
         if len(self.enqueued) < 4096:
             self.enqueued[stage, id(job)] = stamp

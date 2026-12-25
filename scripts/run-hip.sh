@@ -57,10 +57,8 @@ case ${OEIS_COMPARE_REWRITES:-0} in
     *) echo "OEIS_COMPARE_REWRITES must be 0 or 1" >&2; exit 2 ;;
 esac
 case ${OEIS_CROSS_TARGET_MODE:-full} in
-    full) run_options+=(--cross-target-matching) ;;
-    visible-only) run_options+=(--cross-target-mode visible-only) ;;
-    disabled) ;;
-    *) echo "OEIS_CROSS_TARGET_MODE must be full, visible-only or disabled" >&2; exit 2 ;;
+    full) ;;
+    *) echo "Universal evaluation requires OEIS_CROSS_TARGET_MODE=full" >&2; exit 2 ;;
 esac
 
 state=$(realpath -m -- "${OEIS_RUN:-$HOME/oeis-state}")
@@ -143,6 +141,7 @@ fi
 # Current checkpoints carry their own versioned proposal policy.
 if [[ ! -d "$state/recovery" ]]; then
     run_options+=(--archive-transfer)
+    : "${OEIS_MAINTENANCE:=off}"
 fi
 if [[ -n ${OEIS_MAINTENANCE:-} ]]; then
     run_options+=(--maintenance "$OEIS_MAINTENANCE")

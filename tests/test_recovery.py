@@ -45,7 +45,7 @@ def test_unsafe_writer_error_does_not_commit_advanced_catalog(catalog, tmp_path,
 
     root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 20)})
     path = tmp_path / "state"
-    with Run(root, path, "cpu", seed=64):
+    with Run(root, path, "cpu", seed=64, current=True):
         pass
     first = saved_status(path)
     calls = []
@@ -62,7 +62,7 @@ def test_unsafe_writer_error_does_not_commit_advanced_catalog(catalog, tmp_path,
                      "--writer-backend", "device", "--run-seconds", "20"])
     assert code == 1 and calls
     assert saved_status(path)["checkpoint_digest"] == first["checkpoint_digest"]
-    with Run(root, path, "cpu") as run:
+    with Run(root, path, "cpu", current=True) as run:
         assert run.cursor == "" and not run.decoded_pages
         run.decode_pages()
         assert len(run.decoded_pages[0]) == 8

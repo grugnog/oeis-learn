@@ -30,7 +30,8 @@ from .obligations import WorkPressure
 from .matching import prepare_index
 from .novelty import Novelty
 from .tested import LIVE_CACHE
-from .state import Archive, UnsupportedBundle, replay, restore_allocation, saved_status, timed_summary
+from .allocation import PolicyChange
+from .state import Archive, UnsupportedBundle, replay, reconcile_draws, restore_allocation, saved_status, timed_summary
 from .timing import CoordinatorTiming, RecoveryTimer, Substeps
 from .workers import RecoveryInterrupted, RecoveryWorker, Workers, interrupted_audit, validate_worker_count
 
@@ -70,7 +71,7 @@ class Run:
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS,
         clock=time.monotonic, started=None, stopped=lambda: False,
         writer_backend="reference", writer_variant=None, current=False, allocation_policy=None,
-        maintenance=None, review_workers=None, review_bytes=None,
+        maintenance=None, review_workers=None, review_bytes=None, drain=False, retry=False, extra_tiers=0,
     ):
         self.worker_scaler = None
         if auto_workers:
@@ -96,7 +97,7 @@ class Run:
         self.training_batch_size = training_batch_size
         if cross_target_mode not in CROSS_TARGET_MODES:
             raise ValueError("invalid cross-target mode")
-        self.cross_target_mode = cross_target_mode
+        self.cross_target_mode = "full" if current else cross_target_mode
         self.compare_rewrites = compare_rewrites
         self.archive_transfer = bool(archive_transfer)
         self.requested_transfer = archive_transfer
@@ -126,6 +127,9 @@ class Run:
         self.catalog_path = str(Path(catalog).resolve())
         self.reader = _native.CatalogReader(self.catalog_path)
         self.current = current
+        self.draining = drain
+        self.retry = retry or extra_tiers
+        self.extra_tiers = extra_tiers
         self.allocation_policy = allocation_policy
         if allocation_policy is not None and not current:
             raise ValueError("versioned allocations require a current run")
@@ -164,14 +168,24 @@ class Run:
     def recover(self, seed, stopped, restore_rng):
         rejected = None
         with self.timing.span("save_selection"):
+            # A current attempt replaces the working image in place under its
+            # writer lock. Legacy candidates carry their own generation rows.
             candidates = [None] if self.current else self.archive.candidates()
-        for row in candidates:
+        while candidates:
+            row = candidates[0]
             try:
                 timer, bundle, summary, pending = self.restore_candidate(row, seed, stopped)
-            except (RecoveryInterrupted, UnsupportedBundle):
+            except (RecoveryInterrupted, UnsupportedBundle, PolicyChange):
                 raise
             except (ValueError, KeyError, TypeError, IndexError, AttributeError,
                     OverflowError, EOFError, pickle.UnpicklingError) as error:
+                if self.current:
+                    if not self.archive.generation:
+                        raise
+                    self.archive.previous(str(error))
+                    self.elapsed_base = 0.
+                    restore_rng()
+                    continue
                 if row is None:
                     raise
                 reason = f"generation {row[0]} failed {self.recovery_stage} verification: {error}"
@@ -183,10 +197,20 @@ class Run:
                 rejected = reason
                 restore_rng()
                 self.archive.reset_activation()
+                candidates = candidates[1:]
                 continue
             break
 
-        if not self.current:
+        if self.current:
+            from .review import configure
+            for identity, detail in self.archive.rejected:
+                print(f"Rejected recovery {identity} ({detail})", file=sys.stderr, flush=True)
+            self.service, self.maintenance = configure(self.archive, summary, *self.review_options)
+            if self.retry:
+                self.archive.retry(self.extra_tiers)
+            self.service.tick(draining=self.draining)
+            self.next_review = time.monotonic() + 1
+        else:
             self.archive.finish_activation(rejected)
         recovered = timer.finish
         recovered("archive_examples")
@@ -244,10 +268,10 @@ class Run:
             saved = self.archive.saved or {}
             bundle, summary = saved.get("bundle"), saved.get("summary")
             self.archive.saved = None
-            from .review import configure
-            self.service, self.maintenance = configure(self.archive, summary, *self.review_options)
-            self.service.tick()
-            self.next_review = time.monotonic() + 1
+            if gen and (not bundle or not summary or summary["save_generation"] != gen
+                        or bundle["learner"]["version"] != summary["model_version"]
+                        or summary["sequences_solved"] != len(self.archive.entry_ids)):
+                raise ValueError("inconsistent saved learner and publication")
         else:
             gen, bundle, summary = self.archive.select(row)
         recovered("select_checkpoint")
@@ -363,6 +387,8 @@ class Run:
         if self.current and self.timing.handoffs is not None:
             self.archive.ledger.observe_waits(self.timing.handoffs)
         self.workers.tested_path = str(self.archive.root / "cache.sqlite" if self.current else self.archive.lineage.directory / LIVE_CACHE)
+        if self.current and self.timing.enabled:
+            self.archive.solver_profile = self.timing.solver
         self.workers.tested_metrics.update((summary or {}).get("tested_signatures", {}))
         self.workers.ordinary_since_optional = (bundle or {}).get("pending_search", {}).get("ordinary_since_optional", 0)
         with self.timing.span("pending_dispatch"):
@@ -462,6 +488,8 @@ class Run:
             pending = search.get("pending_training_examples", 0)
             if type(pending) is int:  # A single pending draw is stored as an integer.
                 pending = [pending] if pending else []
+            if self.current:
+                pending = reconcile_draws(pending, len(self.archive.entry_ids))
             max_draw = min(TRAINING_DRAW_SIZE, summary["sequences_solved"])
             if (not isinstance(pending, list) or len(pending) >= max(TRAINING_BATCH_SIZES) // TRAINING_DRAW_SIZE
                     or any(type(size) is not int or not 1 <= size <= max_draw for size in pending)):
@@ -560,6 +588,8 @@ class Run:
     def capture(self):
         position = (self.cursor, self.passes, self.ordinal)
         draws = self.pending_training_draws
+        if self.current:
+            draws = reconcile_draws(draws, len(self.archive.entry_ids))
         if self.decoded_pages:
             # The catalog cursor has read ahead. Older readers that only handle a
             # three-part position must reject this save instead of skipping rows.
@@ -640,11 +670,33 @@ class Run:
             del progress["model_writer"]["requested"]
             if self.active_start is not None:
                 progress["discovery_clock"]["save_stalls"] += self.clock() - saving
+            if self.current and self.active_start is not None:
+                def clock_at_commit():
+                    end = self.clock()
+                    return dict(progress["discovery_clock"],
+                                save_stalls=self.save_stalls + end - saving,
+                                active_seconds=self.active_base + end - self.active_start)
+                self.archive.points.clock_at_commit = clock_at_commit
             self.archive.publish(bundle, progress, self.elapsed)
         self.timeout_receipts.clear()
         self.last_save = self.clock()
         if self.active_start is not None:
             self.save_stalls += self.last_save - saving
+
+    def drain_step(self):
+        """Finish saved proposals and review work, preserving a finite intake watermark."""
+        self.poll_results(0.05)
+        self.advance_evaluation([])
+        if self.workers.depth() or self.ready_fits:
+            return False
+        started = self.service.tick(draining=True)
+        self.archive.dispatch(self.workers, self.check_workers * 8)
+        if self.workers.depth() or started or self.service.scanning:
+            return False
+        if self.archive.ledger.pending():
+            print(f"Drain suspended with {self.archive.ledger.pending()} obligations. "
+                  "Repair sources, resume paused reviews or retry with --extra-fuel-tiers.", file=sys.stderr)
+        return True
 
     def finish(self, *, saved=False):
         # Neither the first save nor a late worker result should rearm the
@@ -746,9 +798,9 @@ class Run:
         refit = bool(parent["assignment"]) and self.rng.random() < 0.5
         return parent["structure"], len(prompt["terms"]), self.rng.getrandbits(64), refit
 
-    def transfer_available(self, entry):
-        return self.archive_transfer and (bool(self.transfer_ready) or
-                                         len(self.archive.entry_ids) > int(entry in self.archive.examples))
+    def transfer_available(self, entry, *, followups=True):
+        return self.archive_transfer and (
+            followups and bool(self.transfer_ready) or len(self.archive.entry_ids) > int(entry in self.archive.examples))
 
     def related_edit(self, prompt, proposals):
         """Pin the donor and model at selection, then return an unbound refit."""
@@ -757,13 +809,13 @@ class Run:
 
         archive = self.archive
         generation = archive.publisher.generation
+        version = self.writer.version if self.proposal_version is None else self.proposal_version
+        if version != self.writer.version:
+            raise ValueError("stale related writer proposal")
         search = getattr(self, "related", None)
         if search is None or search.generation != generation:
             with self.timing.span("related_refresh"):
-                donors, prompts, receipts = related._archive_donors(archive.db, archive.snapshot)
-                root = archive.publisher.roots()["membership"]
-                self.related = search = related.RelatedSearch(generation, root, donors, prompts, self.learner)
-                self.related_receipts = receipts
+                self.related = search = related.live_search(archive, self.learner, generation, search)
         with self.timing.span("related_query"):
             rows = search.live(prompt, proposals)["results"]
             if not rows:
@@ -771,12 +823,13 @@ class Run:
             row = rows[0]
             if archive.publisher.generation != generation:
                 raise ValueError("membership changed during transfer")
-            donor = search.dispatch(row, prompt, search.membership, self.learner)
-            proof = archive.publisher.verdict(self.related_receipts[donor.id])
-            parent = dict(origin=proof["proposals"][0]["origin"],
-                          reference=reference(donor.entry, donor.structure, list(donor.assignment)))
+            donor = search.dispatch(row, prompt, related.live_membership(archive, generation),
+                                    self.learner, model_version=version)
+            proof = archive.publisher.verdict(search.receipts[donor.id], supporting_only=True)
+            parent = retained.donor_parent(proof, archive.db)
             tags = related_origin(row, prompt["entry"], generation, parent, self.tags.milestones)
-            return donor.structure, tags
+            tags["retrieval"]["writer_proposals"] = list(proposals)
+            return retained.refit_request(parent, donor.structure, tags), tags
 
     def edit_proposals(self, prompts, rows, *, forced=None, proposals=None):
         inputs, pending, edits = [], [], {}
@@ -795,11 +848,16 @@ class Run:
                 self.transfer_metrics["eligible_slots"] += 1
                 if selected:
                     self.transfer_metrics["selected_slots"] += 1
-                    if self.transfer_ready:
+                    # A released related opportunity belongs to this prompt.
+                    # Only ordinary transfer service may consume a follow-up.
+                    if self.transfer_ready and not forced:
                         req = self.transfer_ready.popleft()
                         prompt = req["prompt"]
                         tags = dict(req["origin"], operation="transfer_mutation",
                                     earlier=self.tags.milestones.get(prompt["entry"], {}))
+                        if self.current:
+                            for key in ("refit", "retry"):
+                                tags.pop(key, None)
                         inputs.append((req["structure"], len(prompt["terms"]), self.rng.getrandbits(64), False))
                         pending.append((i, prompt, tags))
                         self.transfer_metrics["mutations"] += 1
@@ -814,12 +872,16 @@ class Run:
                             continue
                         self.allocation.counts["unused_after_release"] += 1
                         continue
-                    donor = self.donors.choose(entry, prompt["terms"], self.rng.getrandbits(64))
+                    seed = self.rng.getrandbits(64)
+                    donor = self.donors.choose(entry, prompt["terms"], seed)
                     if donor is not None:
                         structure = self.rng.choice(sorted(self.archive.examples[donor]))
                         with self.timing.span("donor_parent"):
                             archived = self.archive.donor_parent(donor, structure)
                         tags = origin("transfer_refit", self.tags.milestones.get(entry), archived)
+                        if self.current:
+                            tags["donor_seed"] = seed
+                            structure = retained.refit_request(archived, structure, tags)
                         self.transfer_metrics["donor_hits"] += 1
                         self.transfer_metrics["refits"] += 1
                         edits[i] = prompt, (structure, None), tags
@@ -839,6 +901,8 @@ class Run:
                 refine = "(loop " in parent["structure"] and 0 < score["exact"] < len(prompt["terms"])
                 op = "stateful_mutation"
             tags = self.child_origin(op, entry, parent)
+            if self.current and job[-1]:
+                job = (retained.refit_request(parent, job[0], tags), *job[1:])
             if self.current and not job[-1] and not forced:
                 kind = "refine" if refine else "insert" if stateful else "expression"
                 steps = self.allocation.chain(kind)
@@ -855,7 +919,11 @@ class Run:
             inputs.append(job)
             pending.append((i, prompt, tags))
         changes = _native.edits(inputs, accumulator_rows, refine_rows) if accumulator_rows else (_native.edits(inputs) if inputs else [])
-        for (i, prompt, tags), change in zip(pending, changes, strict=True):
+        for (i, prompt, tags), change, job in zip(pending, changes, inputs, strict=True):
+            if change is not None and self.current:
+                kind = ("refit" if job[-1] else "refine" if i in retry_positions else
+                        "insert" if tags["operation"] == "stateful_mutation" else "expression")
+                tags["operator"] = dict(kind=kind, structure=job[0], seed=job[2])
             if change is not None and i in retry_positions:
                 change = (*change, retry_positions[i])
             edits[i] = prompt, change, tags
@@ -875,6 +943,13 @@ class Run:
         return origin(operation, self.tags.milestones.get(entry), parent)
 
     def submit(self, prompt, structure, subset=None, retry_position=None, *, fast_only=False, source=None, tags=None):
+        version = self.writer.version if self.proposal_version is None else self.proposal_version
+        if self.current and tags and tags["operation"] == "transfer_refit" and "retrieval" in tags:
+            retrieval = tags["retrieval"]
+            if (version != retrieval["version"] or version != self.writer.version
+                    or retrieval["target"] != prompt["entry"]
+                    or retrieval["generation"] != self.archive.publisher.generation):
+                raise ValueError("stale related submission")
         self.ordinal += 1
         self.submitted += 1
         if tags is None:
@@ -904,7 +979,7 @@ class Run:
             self.proposal_sources[source]["submitted"] += 1
             job["proposal_source"] = source
         if self.current:
-            job["model_version"] = self.writer.version if self.proposal_version is None else self.proposal_version
+            job["model_version"] = version
         self.workers.submit("fast", job)
 
     def accept_results(self, results):
@@ -983,22 +1058,42 @@ class Run:
                       and len(job["subset"]) == len(job["prompt"]["terms"])):
                     # A failed full fit has no assignment to edit yet. Give this
                     # cursor one proper subset, then score any fit on every term.
+                    seed = None
                     if "retry_position" in job:
                         subset = [job["retry_position"]]
                     else:
-                        size = self.rng.randrange(1, len(job["subset"]))
-                        subset = sorted(self.rng.sample(job["subset"], size))
+                        # Per-request sampling survives a different completion
+                        # order and never advances the model's proposal stream.
+                        rng = self.rng
+                        if self.current:
+                            seed = f'{self.run_id}/{job["cursor"]}/retry'
+                            rng = random.Random(seed)
+                        size = rng.randrange(1, len(job["subset"]))
+                        subset = sorted(rng.sample(job["subset"], size))
                     if self.timing.enabled:
                         self.timing.counters["proposal.subset_retry." + stage] += 1
                     if self.current:
                         self.allocation.counts["subset_retries"] += 1
-                        job = dict(job, origin=dict(job["origin"], retry=True))
+                        retry = dict(stage=stage, outcome=outcome, seed=seed, subset=subset,
+                                     solver_fit_seconds=self.solver_fit_seconds, solver_work_limit=self.solver_work_limit)
+                        job = dict(job, origin=dict(job["origin"], retry=True), fit_retry=retry)
                     self.workers.submit(stage, dict(job, subset=subset))
                 elif self.current:
+                    retry = job.get("fit_retry")
+                    subset = job["subset"]
+                    if retry is None and job["origin"].get("retry"):
+                        # Pending jobs from earlier checkpoints carried the
+                        # chosen positions, but no cause or random seed.
+                        retry = dict(legacy=True, subset=subset, seed=None, stage=None, outcome=None)
+                    initial = list(range(len(job["prompt"]["terms"]))) if retry else subset
+                    inputs = dict(structure=job["structure"], initial_subset=initial, subset=subset,
+                                  retry_position=job.get("retry_position"), retry=retry,
+                                  fast_only=job.get("fast_only", False), solver_fit_seconds=self.solver_fit_seconds,
+                                  solver_work_limit=self.solver_work_limit)
                     self.ready_fits.append(dict(
                         run=self.run_id, cursor=job["cursor"], entry=job["prompt"]["entry"], origin=job["origin"],
                         model_version=job["model_version"], solver=stage, policy=self.allocation.identity,
-                        rng_ref=f'{self.run_id}/{job["cursor"]}', structure=result.get("structure") or job["structure"],
+                        rng_ref=None, fit_inputs=inputs, structure=result.get("structure") or job["structure"],
                         assignment=result["assignment"] if result["ground"] is not None else None))
                     if outcome == "inconsistent":
                         self.schedule_mutation(job)
@@ -1048,7 +1143,7 @@ class Run:
                 score = delta["origins"].get(entry)
                 if score is None:
                     continue
-                self.record_visible(entry, binding, score, tags, proposal["cursor"])
+                self.record_visible(entry, retained.with_lineage(binding, proposal), score, tags, proposal["cursor"])
                 visible_counts.append((entry, score["exact"]))
                 if len(score["match_mask"]) == 20:
                     row = self.tags.rows[tags["operation"]]
@@ -1061,7 +1156,7 @@ class Run:
             for entry in delta["survivors"]:
                 if entry not in delta["origins"]:
                     length = len(self.archive.index.prompt(entry))
-                    self.record_visible(entry, binding, retained.perfect_score(length),
+                    self.record_visible(entry, retained.with_lineage(binding, proposals[0]), retained.perfect_score(length),
                                         tags, proposals[0]["cursor"], encode)
                     visible_counts.append((entry, length))
         first = not self.archive.entry_ids
@@ -1093,7 +1188,7 @@ class Run:
                     break
         if not getattr(self, "_finishing", False):
             if time.monotonic() >= self.next_review:
-                self.service.tick()
+                self.service.tick(draining=self.draining)
                 self.next_review = time.monotonic() + 1
             # Fill one native batch per seat while training runs. The ledger
             # still owns each unacknowledged member across save or worker loss.
@@ -1249,6 +1344,8 @@ class Run:
 
     def train_pending(self):
         draws = self.pending_training_draws
+        if self.current and draws:
+            draws[:] = reconcile_draws(draws, len(self.archive.entry_ids))
         if self.learn_due:
             size = min(TRAINING_DRAW_SIZE, len(self.archive.entry_ids))
             if size:
@@ -1277,17 +1374,7 @@ class Run:
         if not pages:
             return
         prompts = [prompt for page in pages for prompt in page]
-        sampled = []
-        for start in range(0, len(prompts), self.proposal_batch_size):
-            group = prompts[start:start + self.proposal_batch_size]
-            if self.timing.enabled:
-                self.timing.begin_batch(self.writer.version)
-            with self.timing.span("encode"):
-                memory, padding = self.encode(group)
-            self.proposal_version = self.writer.version
-            with self.timing.span("sample"):
-                programs = self.writer.sample(memory, padding, [self.budget() for _ in group])
-            sampled.extend(zip(group, programs, strict=True))
+        sampled = self._sample_prompts(prompts)
         self.decoded_history = {p["entry"]: self.tags.milestones.get(p["entry"], {}) for p in prompts}
         rows = iter(sampled)
         self.decoded_pages.extend(list(islice(rows, len(page))) for page in pages)
@@ -1295,6 +1382,25 @@ class Run:
                 and self.first_verified_version is not None
                 and self.proposal_version > self.first_verified_version):
             self.later_proposal_version = self.proposal_version
+
+    def _sample_prompts(self, prompts):
+        sampled = []
+        version = None
+        for start in range(0, len(prompts), self.proposal_batch_size):
+            group = prompts[start:start + self.proposal_batch_size]
+            if self.timing.enabled:
+                self.timing.begin_batch(self.writer.version)
+            with self.timing.span("encode"):
+                memory, padding = self.encode(group)
+            if version is None:
+                version = self.writer.version
+            self.proposal_version = version
+            with self.timing.span("sample"):
+                programs = self.writer.sample(memory, padding, [self.budget() for _ in group])
+            if self.writer.version != version:
+                raise ValueError("model changed while decoding proposals")
+            sampled.extend(zip(group, programs, strict=True))
+        return sampled
 
     def poll_results(self, timeout=0):
         # Thread CPU time excludes idle waits in poll and work done by child processes.
@@ -1369,6 +1475,15 @@ class Run:
             self.release_page()
 
     def release_page(self):
+        buffered = self.proposal_version
+        try:
+            self._release_page()
+        finally:
+            # Any pages still buffered were decoded together before this release.
+            if self.decoded_pages:
+                self.proposal_version = buffered
+
+    def _release_page(self):
         started = time.thread_time()
         if self.timing.enabled:
             self.timing.pages += 1
@@ -1380,8 +1495,17 @@ class Run:
         rows = [i for i, prompt in enumerate(prompts) if prompt["entry"] in self.parents]
         destinations = ["independent"] * len(prompts)
         if self.current:
-            destinations = [self.allocation.model(i in rows, related=self.transfer_available(prompt["entry"]))
-                            for i, prompt in enumerate(prompts)]
+            destinations = [self.allocation.model(i in rows, related=self.transfer_available(
+                prompt["entry"], followups=False)) for i, prompt in enumerate(prompts)]
+            if "related" in destinations:
+                if self.learner.signature != self.learner.parameter_versions():
+                    self.learner.invalidate()
+                if self.proposal_version != self.writer.version:
+                    # Only a released page using live learned ranking depends
+                    # on current weights. Refresh its writer prefixes together.
+                    model = [s for _, s in self._sample_prompts(list(prompts))]
+                    self.decoded_history.update({p["entry"]: self.tags.milestones.get(p["entry"], {})
+                                                 for p in prompts})
         # Pair the random budget and grammar seed at the same model position
         # even when a comparison arm releases some independent opportunities.
         opportunities = [(self.budget(), self.rng.getrandbits(64)) for _ in prompts]
@@ -1409,7 +1533,7 @@ class Run:
                 model_tags["opportunity"] = position
             self.propose(prompt, structure, source="model", tags=model_tags)
             if i in draws:
-                budget, _ = draw_inputs[i]
+                budget, seed = draw_inputs[i]
                 fast_only = self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT
                 opportunity = (DISCOVERY_SETTINGS["discovery_policy"], self.solver_fit_seconds,
                                self.solver_work_limit, fast_only)
@@ -1420,7 +1544,8 @@ class Run:
                     detail.finish("novelty")
                 tags = None
                 if self.current:
-                    tags = dict(origin("independent", self.tags.milestones.get(prompt["entry"])), opportunity=position)
+                    tags = dict(origin("independent", self.tags.milestones.get(prompt["entry"])),
+                                opportunity=position, operator=dict(kind="draw", budget=budget, seed=seed))
                 self.propose(prompt, draws[i], source="independent", tags=tags)
             for choices in (edits, extra):
                 if i not in choices:
@@ -1617,15 +1742,21 @@ def dispatch_command(args, started=None):
             print(json.dumps(benchmark(args.state, args.start, args.end)))
         elif args.command == "score-model":
             from .evidence import score_model
+            if args.checkpoint and (Path(args.state) / "recovery").is_dir():
+                raise ValueError("current score-model requires --generation, --checkpoint is for legacy models.json")
             print(json.dumps(score_model(Path(args.state), args.generation, args.checkpoint)))
         elif args.command == "restore-evidence":
             from .evidence import restore_evidence
+            if (Path(args.state) / "recovery").is_dir():
+                raise ValueError("restore-evidence requires a legacy cold archive. Use replay --generation for current saves.")
             print(json.dumps(restore_evidence(Path(args.state), Path(args.destination), args.manifest_sha256)))
         elif args.command == "replay":
             rows = replay(args.catalog, args.state, args.entry, generation=args.generation)
             print(json.dumps(rows))
             return int(any(r["outcome"] != "pass" for r in rows))
         else:
+            if args.cross_target_mode != "full":
+                raise ValueError("universal evaluation requires full matching, remove the legacy cross-target setting")
             stop = False
 
             def request_stop(*_):
@@ -1639,7 +1770,7 @@ def dispatch_command(args, started=None):
                     args.catalog, args.state, args.device, fast_workers=args.fast_workers,
                     solver_workers=args.solver_workers, check_workers=args.check_workers,
                     auto_workers=args.auto_workers,
-                    current=(args.maintenance is not None or (Path(args.state) / "recovery").is_dir()),
+                    current=True, drain=args.drain, retry=args.retry_verification, extra_tiers=args.extra_fuel_tiers,
                     maintenance=args.maintenance, review_workers=args.review_workers, review_bytes=args.review_bytes,
                     proposal_batch_size=args.proposal_batch_size, training_batch_size=args.training_batch_size,
                     solver_fit_seconds=args.solver_fit_seconds,
@@ -1655,7 +1786,11 @@ def dispatch_command(args, started=None):
                 next_report = 0.0
                 saved = False
                 while not stop and (args.run_seconds is None or run.clock() - run.started < args.run_seconds):
-                    run.batch()
+                    if args.drain:
+                        if run.drain_step():
+                            break
+                    else:
+                        run.batch()
                     saved = run.maybe_save()
                     solved = len(run.archive.examples)
                     if run.clock() >= next_report or (solved and not reported):

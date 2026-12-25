@@ -296,5 +296,5 @@ fn signed_wide_aliases_preserve_every_ordered_write() {
     ));
 }
 
-#[path = "../../../specs/008-expand-program-discovery/study/proofs.rs"]
+#[path = "support/proofs.rs"]
 mod study;

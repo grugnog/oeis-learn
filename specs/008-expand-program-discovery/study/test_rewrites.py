@@ -59,6 +59,11 @@ def test_study_window_uses_full_indices_and_forced_pairing(tmp_path):
 
     spec = registration()
     assert spec["trials"][-1] == list(_native.TRIAL_REWRITE_RULES)
+    direct = registration(original=True)
+    assert direct["version"] == _native.DISCOVERY_REWRITE_VERSION
+    assert direct["start"] == "pre-rewrite original"
+    assert direct["trials"][-1] == list(_native.DISCOVERY_REWRITE_RULES)
+    assert len(direct["trials"]) == 5
     entry = "A000001"
     root = fixture_catalog(tmp_path)({entry: [(i, i if i != 26 else 0) for i in range(41)]}, revision=REVISION)
     store = tmp_path / "visible"
@@ -80,8 +85,9 @@ def test_aggregate_receipt_requires_complete_windows_and_all_recipients():
     import json
     from rewrite_receipt import audit
 
-    header = dict(row=1, origin="A000001", original={}, proposed={}, rules=["unit"], trace=["unit"],
+    header = dict(row=1, origin="A000001", before=[], after=[], unresolved=[0, 0], original={}, proposed={}, rules=["unit"], trace=["unit"],
                   missing=["A000002"])
+    header["after"] = ["A000002"]
     side = dict(matched=1, numeric=2, invalid=0, exhausted=0, held_out=0)
     record = dict(row=1, recipient="A000001", rules=["unit"],
                   evidence=dict(source=dict(entry="A000001", verified_end=True, count=2),
@@ -104,13 +110,19 @@ def test_aggregate_receipt_rejects_missing_origin_even_if_total_pairs_agree():
     import json
     from rewrite_receipt import audit
 
-    header = dict(row=1, origin="A000001", original={}, proposed={}, rules=["unit"], trace=["unit"],
+    header = dict(row=1, origin="A000001", before=[], after=[], unresolved=[0, 0], original={}, proposed={}, rules=["unit"], trace=["unit"],
                   missing=["A000002"])
     counts = dict(unit=dict(rows=1, changed=1, recipient_pairs=1, missing=1, kept_original=1))
     with pytest.raises(ValueError, match="origin"):
         audit([json.dumps(header)], counts)
     header["missing"] = ["A000001"]
     assert audit([json.dumps(header)], counts)["missing"] == 1
+    counts["unit"].update(kept_original=0, complete_agreement_or_recovery=1)
+    with pytest.raises(ValueError, match="decision"):
+        audit([json.dumps(header)], counts)
+    header["before"] = ["A000002"]
+    with pytest.raises(ValueError, match="union"):
+        audit([json.dumps(header)], counts)
 
 
 def test_normalization_counts_include_unchanged_inputs():
@@ -131,7 +143,7 @@ def test_receipt_counts_recoveries_even_when_dual_exhaustion_blocks_selection():
     import json
     from rewrite_receipt import audit
 
-    header = dict(row=1, origin="A000001", original={}, proposed={}, rules=["unit"], trace=["unit"], missing=[])
+    header = dict(row=1, origin="A000001", before=[], after=[], unresolved=[0, 0], original={}, proposed={}, rules=["unit"], trace=["unit"], missing=[])
     original = dict(matched=0, numeric=0, invalid=1, exhausted=5, held_out=0)
     proposed = dict(matched=0, numeric=3, invalid=1, exhausted=2, held_out=0)
     record = dict(row=1, recipient="A000001", rules=["unit"],
@@ -148,3 +160,82 @@ def test_receipt_counts_recoveries_even_when_dual_exhaustion_blocks_selection():
     record["evidence"]["first_recovery"] = None
     with pytest.raises(ValueError, match="recovery"):
         audit(map(json.dumps, [header, record]), counts)
+
+
+def test_bound_original_selection_on_conversion_boundaries(tmp_path):
+    """Fresh signed controls, isolated transforms and the shipped inventory."""
+    import sys
+    from pathlib import Path
+
+    from inputs import REVISION
+    from oeis_learn import _native, matching
+    from rewrites import binding, compared, normalize
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests"))
+    try:
+        from fixtures.catalog import fixture_catalog
+    finally:
+        sys.path.pop(0)
+    entry = "A000001"
+    root = fixture_catalog(tmp_path)({entry: [(i, i) for i in range(-12, 37)]}, revision=REVISION)
+    store = tmp_path / "projected"
+    snapshot = matching.project_catalog(root, store)
+    receipt = matching.build_ranges(store, snapshot)
+    with matching.open_ranges(store, receipt) as path:
+        index = _native.CatalogIndex(path, receipt["digest"])
+    reader = _native.CatalogReader(str(root))
+    x = "(param.get p0)"
+    expr = f"(select (lt {x} (int 0)) (sub (int 0) {x}) {x})"
+    source = f"(program (return (to_bigint (to_control {expr}))))"
+    for n in (-2147483648, -2147483647, 0, 2147483647, 2147483648):
+        before = binding(source, [str(n)])
+        for rules in (["bound-conversion"], list(_native.DISCOVERY_REWRITE_RULES)):
+            selection = normalize(before, rules)
+            if rules == ["bound-conversion"]:
+                assert ("bound-conversion" in selection["trace"]) == (abs(n) <= 2147483647)
+            after = binding(selection["structure"], selection["assignment"])
+            evidence = compared(reader, index, before, after, entry, rules)
+            assert evidence["complete"] and evidence["published"] == 49
+            assert evidence["disposition"] == "agreement"
+    for rule, source in [
+        ("dominated-store", "(program (local $c0 control) (set $c0 (to_control $index)) "
+                            "(set $c0 (to_control $index)) (return $index))"),
+        ("unused-local", "(program (local $c0 control) (return $index))"),
+        ("disjoint-literals", "(program (return (to_bigint (control 1))))"),
+    ]:
+        before = binding(source, [])
+        for rules in ([rule], list(_native.DISCOVERY_REWRITE_RULES)):
+            result = normalize(before, rules)
+            after = binding(result["structure"], result["assignment"])
+            if rule != "disjoint-literals" and rules == [rule]:
+                assert before != after
+            evidence = compared(reader, index, before, after, entry, rules)
+            assert evidence["published"] == 49 and evidence["disposition"] == "agreement"
+
+
+def test_replay_binds_original_limits_and_recomputes_both_sets(monkeypatch):
+    import json
+    import rewrite_receipt
+    from rewrites import binding
+    entry = "A000001"
+    original = binding("(program (local $c0 control) (return $index))", [])
+    after = binding("(program (return $index))", [])
+    row = dict(entry=entry, **original)
+    expected, _ = rewrite_receipt.expected_bindings([(1, row)], [["unused-local"]])
+    header = dict(row=1, origin=entry, before=[entry], after=[entry, "A000002"],
+                  unresolved=[0, 1], original=original, proposed=after, rules=["unused-local"],
+                  trace=["unused-local"], missing=[entry, "A000002"])
+    counts = {"unused-local": dict(rows=1, changed=1, recipient_pairs=2, missing=2,
+                                    unresolved=1, kept_original=1)}
+    def visible(index, origin, b):
+        return ({entry}, 0, {}) if b == original else ({entry, "A000002"}, 1, {})
+    monkeypatch.setattr(rewrite_receipt, "visible", visible)
+    def audit(data):
+        return rewrite_receipt.audit([json.dumps(data)], counts, expected, replay=(None, None, set()))
+    assert audit(header)["missing"] == 2
+    with pytest.raises(ValueError):
+        audit(dict(header, after=[entry, "A000003"], missing=[entry, "A000003"]))
+    altered = copy.deepcopy(header)
+    altered["original"]["executable"]["rules"]["fuel"] = 100
+    with pytest.raises(ValueError):
+        audit(altered)

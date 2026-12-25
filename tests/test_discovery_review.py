@@ -13,7 +13,7 @@ def add_history(session, count=1, missing=False):
     original = dict(structure=PROGRAM, assignment=[],
                     executable=json.loads(_native.frozen_package(PROGRAM, [])))
     for i in range(count):
-        data = dict(binding=original, history=None, origin=attribution.origin("model"))
+        data = dict(binding=original, history=dict(original=original), origin=attribution.origin("model"))
         session.db.execute("INSERT INTO historical_audits VALUES(?,?,?,?,?,?,?,?,?,NULL)",
                            (f"p{i}", 1, f"A{i+1:06}", 1, "pending", "cap", 0, 10001, json.dumps(data)))
     if missing:
@@ -178,7 +178,7 @@ def test_follow_watermark_and_reduced_limit_preserve_ready_cursor(catalog, tmp_p
         assert service.report(ident)["completed"] == 2
 
 
-def test_review_stale_reply_cannot_advance_newer_membership(catalog, tmp_path):
+def test_review_survives_a_new_alternative_for_the_same_entry(catalog, tmp_path):
     root = catalog({"A000001": [(n,n) for n in range(34)]})
     state = tmp_path / "state"
     with CurrentArchive(root, state) as run:
@@ -197,8 +197,12 @@ def test_review_stale_reply_cannot_advance_newer_membership(catalog, tmp_path):
         newer = run.publisher.verify()
         run.receive(lease, late)
         service.tick()
-        assert service.report(ident)["stale"] == 1
-        assert newer == run.publisher.verify()
+        assert service.report(ident)["stale"] == 0
+        run.drain()
+        service.tick()
+        assert service.report(ident)["completed"] == 1
+        assert newer["generation"] + 1 == run.publisher.generation
+        assert len(run.publisher.training().support) == 2
 
 
 def test_live_simplification_returns_to_training_between_items(catalog, tmp_path):

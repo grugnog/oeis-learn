@@ -43,7 +43,7 @@ def verify(index, query, row, summary, digest):
     del work
     repeated = index.start(source, params, frozen, [entry])
     warm = json.loads(repeated.advance(len(prompt)))
-    if (not warm["reused_set"] or not warm["complete"] or warm["calls"] != len(prompt)
+    if (not warm["reused_set"] or not warm["complete"] or warm["calls"] != 0
             or warm["survivors"] != delta["survivors"] or warm["origins"] != delta["origins"]):
         raise ValueError("incompatible completed match set")
     summary.update(repeat_calls=warm["calls"])

@@ -1,14 +1,44 @@
 """Private long-source verification controls. No ranking or proposal inputs."""
 
+import hashlib
+import json
+import zipfile
 from pathlib import Path
 
-from inputs import Export, REVISION, check, rows
-
+REVISION = "57bbd254e161585873f56950ff19ba6dc4aeb66c"
+CHECKPOINT = "1800550ae85cb6a20e62dfe87d5754a67faa7b478ea3cc854583fc10d77cf84e"
+MANIFEST = "6205d5e9bc733ac102dce5ba4575cf8505481af4c70ed7c91bc400f968abe32f"
 REWRITES = "bbdefdabddedc60cdf7dca97f234fafd45618a457ca61b3d015642db7bf56ca5"
 ORIGINALS = {
     "A317439": (245051, "f53b2ae2ad3c7f977f66b9951fb0896df9b3ead226fcf36bf28bf0d01776ef46"),
     "A317440": (245060, "ea8382ec3d73f64deecf36d2f0d8f9caffbf4af792175ca789a934adcee4ec0e"),
 }
+
+
+def check(path, expected):
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+            raise ValueError(f"receipt mismatch for {path.name}")
+    return path
+
+
+def rows(path):
+    with zipfile.ZipFile(path) as archive:
+        for name in archive.namelist():
+            with archive.open(name) as stream:
+                for line in stream:
+                    yield json.loads(line)
+
+
+def verification_rows(export):
+    """Read only the manifest and the verifier part of the pinned publication."""
+    folder = Path(export)
+    manifest, = rows(check(folder / "00-manifest-001.zip", MANIFEST))
+    if (manifest["generation"], manifest["revision"], manifest["checkpoint_digest"]) != (
+            29, REVISION, CHECKPOINT):
+        raise ValueError("different publication")
+    name, = [key for key in manifest["files"] if key.startswith("05-")]
+    return rows(check(folder / name, manifest["files"][name]))
 
 
 def controls(rewrites):
@@ -37,7 +67,7 @@ def catalog_from_export(export, tmp_path, catalog):
     counts = {}
     with ExitStack() as stack:
         files = {entry: stack.enter_context(path.open("xb")) for entry, path in paths.items()}
-        for row in Export(export).verification():
+        for row in verification_rows(export):
             if isinstance(row, dict):
                 entry = row["entry"]
                 if entry in ORIGINALS:

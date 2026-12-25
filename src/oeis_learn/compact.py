@@ -381,6 +381,12 @@ CREATE VIEW current_support AS
 CREATE TABLE current_examples(entry TEXT NOT NULL, structure TEXT NOT NULL,
     verdict TEXT NOT NULL UNIQUE REFERENCES recipient_verdicts, PRIMARY KEY(entry,structure));
 CREATE TABLE qualification_changes(key TEXT PRIMARY KEY, n INTEGER NOT NULL CHECK(n>=0));
+CREATE TABLE learning_entries(entry TEXT PRIMARY KEY,sampled INTEGER DEFAULT 0,used INTEGER DEFAULT 0);
+CREATE TABLE discovery_totals(id INTEGER PRIMARY KEY, repeats INTEGER, shapes INTEGER,
+                               offers INTEGER, samples INTEGER, uses INTEGER);
+INSERT INTO discovery_totals VALUES(1,0,0,0,0,0);
+CREATE TABLE origin_summary(proposal TEXT PRIMARY KEY, solver TEXT, entry TEXT, tags TEXT, generation INTEGER);
+CREATE TABLE evaluation_sizes(evaluation TEXT PRIMARY KEY, proposals INTEGER, verdicts INTEGER);
 CREATE TABLE fitted_shapes(digest BLOB PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE learning_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     step INTEGER NOT NULL, version INTEGER, offered INTEGER NOT NULL DEFAULT 0,
@@ -415,6 +421,8 @@ def refresh_example(db, entry, structure, generation):
     if db.execute("INSERT OR IGNORE INTO learning_use(verdict,offered_generation) VALUES(?,?)",
                   (*winner, generation)).rowcount:
         db.execute("UPDATE learning_state SET offered=offered+1")
+        if db.execute("INSERT OR IGNORE INTO learning_entries(entry) VALUES(?)", (entry,)).rowcount:
+            db.execute("UPDATE discovery_totals SET offers=offers+1")
     return winner[0]
 
 
@@ -428,7 +436,13 @@ def activate(db, entry, structure, verdict, proposal, generation):
     incumbent = db.execute("SELECT verdict FROM current_examples WHERE entry=? AND structure=?",
                            (entry, structure)).fetchone()
     winner = refresh_example(db, entry, structure, generation)
-    kinds = admission_events(historical="first_historical" in seen, admitted="first_current" in seen,
+    historical = "first_historical" in seen
+    if not historical and db.execute("SELECT 1 FROM sqlite_schema WHERE name='historical_audits'").fetchone():
+        historical = bool(db.execute("SELECT 1 FROM historical_audits WHERE entry=? AND representative LIMIT 1",
+                                     (entry,)).fetchone())
+    # Migration publishes a re-attestation before inserting its history row.
+    solver, = db.execute("SELECT solver FROM origin_summary WHERE proposal=?", (proposal,)).fetchone()
+    kinds = admission_events(historical=historical or solver == "reattest", admitted="first_current" in seen,
                              active=bool(active), improved=bool(incumbent) and winner == verdict)
     db.executemany("INSERT INTO membership_events VALUES(?,?,?,?)",
                    ((verdict, kind, proposal, generation) for kind in kinds))

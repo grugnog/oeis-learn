@@ -1,0 +1,485 @@
+"""Cross-boundary checks for proposals, evidence, migration and saved training state."""
+
+from contextlib import closing
+import json
+import random
+import sqlite3
+
+import pytest
+
+from oeis_learn import _native, attribution, matching, rewrite, state
+from oeis_learn.evaluation import CurrentArchive, FittedReplay, unpack
+from oeis_learn.obligations import WorkLedger, WorkPressure
+
+
+ENTRY = "A000001"
+IDENTITY = "(program (return $index))"
+PADDED = "(program (return (add $index (int 0))))"
+
+
+def proposal(n=1, source=IDENTITY, entry=ENTRY, solver="fast"):
+    return dict(run="fits", cursor=n, entry=entry, solver=solver, model_version=1,
+                policy="fit", origin=attribution.origin("model"), rng_ref=str(n),
+                structure=source, assignment=[])
+
+
+def test_visible_choice_precedes_guard_even_on_reversed_delivery(catalog, tmp_path, monkeypatch):
+    results = []
+    for i in range(2):
+        root = catalog({ENTRY: [(n, n + int(i and n == 29)) for n in range(40)]}, f"catalog{i}")
+        with CurrentArchive(root, tmp_path / f"state{i}") as session:
+            session.enqueue([proposal(1, PADDED), proposal(2, "(program (return (int 1)))")])
+            a, b = session.claim(), session.claim()
+            for lease in ((b, a) if i else (a, b)):
+                session.receive(lease, session.execute(lease))
+                if i and lease == b:
+                    assert not list(session.deliveries())
+            deliveries = list(session.deliveries())
+            assert [p["cursor"] for rows, _ in deliveries for p in rows] == [1, 2]
+            rng = random.Random(711)
+            jobs = [(p["rewrite"]["selected"]["structure"], len(p["prompt"]["terms"]),
+                     rng.getrandbits(64), False) for rows, _ in deliveries for p in rows]
+            results.append(([delta["origins"] for _, delta in deliveries], _native.edits(jobs), rng.getstate()))
+            if i:
+                compare = rewrite.advance_comparison
+                def reject(*args, **kwargs):
+                    return dict(compare(*args, **kwargs), accepted=False)
+                monkeypatch.setattr(rewrite, "advance_comparison", reject)
+            session.drain()
+            assert not list(session.deliveries())
+            assert session.publisher.training().entry_ids == ([] if i else [ENTRY])
+    assert results[0] == results[1]
+
+
+def test_duplicate_mid_slice_and_after_cache_eviction(catalog, tmp_path):
+    root = catalog({ENTRY: [(n, n) for n in range(50)]})
+    path = tmp_path / "state"
+    with CurrentArchive(root, path) as live:
+        live.ledger.slice_limit = 6
+        live.enqueue([proposal()])
+        assert live.step()
+        live.enqueue([proposal(2)])
+        live.drain()
+        assert live.stats()["guest_calls"] == 50
+        assert live.stats()["reused"] == 1
+        live.publish({}, {}, lambda: 0)
+    for name in ("executions.sqlite", "cache.sqlite"):
+        (path / name).unlink(missing_ok=True)
+    with CurrentArchive(root, path) as resumed:
+        resumed.enqueue([proposal(3)])
+        resumed.drain()
+        assert resumed.stats()["guest_calls"] <= 70
+        assert resumed.stats()["reused"] == 2
+        assert [p["cursor"] for rows, _ in resumed.deliveries() for p in rows] == [1, 2, 3]
+        assert sum(e["kind"] == "repeat" for e in resumed.publisher.events()) == 2
+
+
+def test_blocked_reserve_and_bounded_failure_retry(catalog, tmp_path):
+    root = catalog({ENTRY: [(i, i) for i in range(31)]})
+    path = tmp_path / "state"
+    with FittedReplay(root, path, max_pending=1, slice_limit=4) as session:
+        session.enqueue([proposal()])
+        for size in (4, 2, 1):
+            lease = session.claim()
+            assert lease.limit == size
+            session.complete(session.job(lease), None, dict(cause="transport_timeout"))
+        assert not session.claim() and not session.ledger.draining()
+        session.enqueue([proposal(2, "(program (return (int 1)))")])
+        session.drain()
+        assert session.stats()["pending_interrupted"] == 1
+        session.save({})
+    with FittedReplay(root, path, max_pending=1, slice_limit=4, restore=True) as session:
+        assert session.retry() == 1
+        session.drain()
+        assert not session.ledger.pending() and session.publisher.generation == 1
+    with closing(sqlite3.connect(":memory:")) as db:
+        ledger = WorkLedger(db, max_pending=1, max_bytes=4096)
+        for label in ("park", "fresh"):
+            ledger.submit(label, b"v1", [(0, 1)], results=(b"x" * 3200 + label.encode(),))
+            ledger.yield_work(ledger.claim("worker"), cursor=1, reason="paused")
+        assert ledger.stats()["bytes"] <= 2 * ledger.max_bytes
+        with pytest.raises(WorkPressure):
+            ledger.submit("overflow", b"v1", [(0, 1)])
+
+
+def test_growing_successor_rolls_back_to_acknowledged_cursor(catalog, tmp_path, monkeypatch):
+    root = catalog({ENTRY: [(n, n) for n in range(40)]})
+    with FittedReplay(root, tmp_path / "work", slice_limit=4) as session:
+        session.enqueue([proposal()])
+        assert session.step()
+        lease = session.claim()
+        with monkeypatch.context() as m:
+            def fail(*args, **kwargs):
+                raise WorkPressure("full")
+            m.setattr(session.ledger, "yield_work", fail)
+            session.receive(lease, session.execute(lease))
+        after = session.ledger.get(lease.work_id)
+        assert after.cursor == lease.cursor and after.results == lease.results and after.limit == 2
+        session.drain()
+        assert session.publisher.generation == 1
+
+
+def test_residuals_repair_after_save_and_source_recheck(catalog, tmp_path):
+    other = "A000002"
+    root = catalog({ENTRY: [(i, i) for i in range(24)], other: [(i, i) for i in range(30)]})
+    path = tmp_path / "out"
+    source = next(p for p in (root / "git-bfiles").iterdir() if len(p.read_bytes().splitlines()) == 30)
+    original = source.read_bytes()
+    with FittedReplay(root, path) as session:
+        session.enqueue([proposal()])
+        session.step()
+        lease = session.claim()
+        frames = session.execute(lease)
+        source.unlink()
+        session.receive(lease, frames)
+        assert not session.publisher.generation
+        session.drain()
+        assert session.publisher.training().entry_ids == [ENTRY]
+        assert session.stats()["pending_checks"] == session.stats()["pending_unavailable"] == 1
+        session.save({})
+    source.write_bytes(original)
+    with FittedReplay(root, path, restore=True) as resumed:
+        assert resumed.retry() == 1
+        resumed.drain()
+        assert resumed.stats()["pending_checks"] == 0
+        assert resumed.publisher.training().entry_ids == [ENTRY, other]
+
+
+def test_visible_scope_and_numeric_probe_order(catalog, tmp_path):
+    wide = "9" * 5000
+    values = ["-" + wide, "-19", "-11", "-2", "0", "91", wide]
+    assert rewrite.visible_probes(None, {}, [dict(index=i, outcome="value") for i in reversed(values)],
+                                  False)["indices"] == values
+    root = catalog({ENTRY: [(n, n + 1) for n in range(21)]})
+    with FittedReplay(root, tmp_path / "work", slice_limit=6) as session:
+        session.enqueue([proposal(1, PADDED)])
+        while session.step():
+            pass
+        log, = session.db.execute("SELECT data FROM comparison_log").fetchone()
+        report = unpack(log)
+        assert report["scope"] == "visible" and report["evidence"]["disposition"] == "agreement"
+        assert session.rewrite_report()["training"]["visible_agreement"] == 1
+
+
+def test_reconcile_before_restore():
+    assert state.reconcile_draws([8, 4, 3], 1) == [1, 1, 1]
+    assert state.reconcile_draws([8, 4, 3], 0) == []
+    with pytest.raises(ValueError):
+        state.reconcile_draws([999], 1)
+
+
+def test_settled_origin_and_repaired_visible_layout(catalog, tmp_path):
+    count = ("(program (local $b0 bigint) (local $c0 control) "
+             "(loop $c0 (to_control $index) (set $b0 (add (get $b0) (int 1)))) "
+             "(return (get $b0)))")
+    root = catalog({ENTRY: [(n, n) for n in range(24)], "A000002": [(n, n) for n in range(50000, 50004)]})
+    path = tmp_path / "state"
+    with CurrentArchive(root, path) as session:
+        session.enqueue([proposal(1, count)])
+        session.drain()
+        assert session.stats()["parked"] == session.stats()["pending_layouts"] == 1
+        assert session.db.execute("SELECT count(*) FROM visible_behaviors").fetchone()[0] == 1
+        first, = session.deliveries()
+        assert first[1]["survivors"] == [ENTRY]
+        session.publish({}, {}, lambda: 0)
+    with CurrentArchive(root, path) as resumed:
+        assert resumed.retry(extra_tiers=1) == 1
+        resumed.drain()
+        assert not resumed.ledger.pending()
+        delta, = resumed.deliveries()
+        assert not delta[1]["origins"] and delta[1]["survivors"] == ["A000002"]
+        assert resumed.publisher.generation == 1
+
+
+def test_source_limits_status_and_withdrawn_replay(catalog, tmp_path, capsys):
+    from fixtures.catalog import CatalogEntry
+    from oeis_learn import cli
+    root = catalog({ENTRY: [(n, n) for n in range(25)],
+                    "A000002": CatalogEntry([(n, n) for n in range(25)], source="main"),
+                    "A000003": [(n, n) for n in range(10)]})
+    path = tmp_path / "state"
+    with CurrentArchive(root, path) as archive:
+        archive.enqueue([proposal(1, PADDED)])
+        archive.drain()
+        archive.refresh()
+        archive.publish({}, {}, lambda: 0)
+        assert state.saved_status(path, ENTRY)["first_solution"]["origin"]["operation"] == "model"
+        args = ["list", "sequences", "--state", str(path), "--category", "full-match"]
+        assert cli.main([*args, "--format", "jsonl"]) == 0
+        a, b, c = map(json.loads, capsys.readouterr().out.splitlines())
+        assert a["qualified"] and a["full_match"]
+        assert b["stop_reason"] == "source_limited" and not b["full_match"] and not b["qualified"]
+        assert c["stop_reason"] == "source_end" and c["full_match"] and not c["qualified"]
+        assert cli.main(args) == 0
+        text = capsys.readouterr().out
+        assert "main-only" in text and "short-end" in text
+        for argv in (["score-model", "--checkpoint", "a"*64], ["restore-evidence", "--destination", str(tmp_path/"dest"),
+                    "--manifest-sha256", "b"*64], ["list", "programs", "--catalog", str(root), "--min-savings", "1"]):
+            assert cli.main([*argv, "--state", str(path)]) != 0
+            assert "current" in capsys.readouterr().err
+        verdict, = archive.view.support.values()
+        archive.publisher.publish(withdraw=[verdict])
+        archive.refresh()
+        archive.publish({}, {}, lambda: 0)
+    report = state.saved_status(path, ENTRY)
+    assert not report["first_solution"] and not report["audits"]
+    assert report["qualifications"][0]["membership"] == "withdrawn"
+    replay, = state.replay(root, path, ENTRY)
+    assert replay["membership"] == "withdrawn" and replay["outcome"] == "pass"
+
+
+def test_old_images_and_changed_saves_share_ranges(catalog, tmp_path):
+    from oeis_learn.tested import TestedStore
+    root = catalog({ENTRY: [(n, n) for n in range(30)]})
+    path = tmp_path / "state"
+    with CurrentArchive(root, path) as arc:
+        arc.db.execute("CREATE TABLE retained(id INTEGER PRIMARY KEY,data BLOB)")
+        arc.db.execute("INSERT INTO retained VALUES(1,randomblob(300000))")
+        for i in range(5):
+            arc.db.execute("INSERT INTO retained VALUES(?,?)", (i+2, b"x"))
+            arc.publish({}, {}, lambda: 0)
+        for i in range(1, 6):
+            with arc.points.publication(i) as (_, reader):
+                assert reader.db.execute("SELECT count(*) FROM retained").fetchone()[0] == i+1
+        assert sum(p.stat().st_size for p in (arc.points.root/"pages").iterdir()) < 750000
+    with closing(TestedStore(tmp_path / "disposable", durable_bytes=1024)) as store:
+        for i in range(100):
+            store.put("case", i, "data" * 30)
+        assert store.db.execute("SELECT bytes FROM cache_size").fetchone()[0] <= 1024
+
+
+def test_semantic_fallback_and_elapsed_clock(catalog, tmp_path, monkeypatch, capsys):
+    from oeis_learn.run import Run
+    from oeis_learn import cli
+
+    now = [100.]
+    def clock():
+        return now[0]
+    import torch
+    save = torch.save
+    def delayed(*args, **kwargs):
+        save(*args, **kwargs)
+        now[0] += 11
+
+    root = catalog({ENTRY: [(n, n) for n in range(30)]})
+    dest = tmp_path / "state"
+    options = dict(current=True, clock=clock, fast_workers=1, solver_workers=1, check_workers=1)
+    with closing(Run(root, dest, "cpu", seed=3, **options)) as run:
+        now[0] += 7
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "save", delayed)
+            run.save()
+        published = state.saved_status(dest)["discovery_clock"]
+        assert published == run.progress()["discovery_clock"]
+        assert published["save_stalls"] == 11 and published["active_seconds"] == 18
+        # Make a valid commit with an inconsistent cursor. Then one whose
+        # learner is unreadable despite matching its new content address.
+        saved = run.capture()
+        saved["catalog_order_cursor"] = ("bad", 0, 0)
+        run.archive.publish(saved, run.progress(), run.elapsed)
+        marker = run.archive.points._records()[0]
+        record = json.loads(marker.read_bytes())
+        record.update(generation=3)
+        import hashlib
+        data = b"unreadable learner"
+        record["learner"] = hashlib.sha256(data).hexdigest()
+        (marker.parent / record["learner"]).write_bytes(data)
+        raw = json.dumps(record).encode()
+        (marker.parent / f"{3:016}-{hashlib.sha256(raw).hexdigest()}.commit").write_bytes(raw)
+    from oeis_learn import migration
+    with pytest.raises(ValueError, match="recover the damaged"):
+        migration.migrate(dest, root, tmp_path / "epoch")
+    with closing(Run(root, dest, "cpu", **options)) as run:
+        assert run.archive.generation == 1
+        assert len(run.archive.rejected) == 2
+        assert run.progress()["discovery_clock"] == published
+        assert "Rejected recovery" in capsys.readouterr().err
+    # The actual public command starts a fresh run on the universal path.
+    import signal
+    monkeypatch.setattr(signal, "signal", lambda *args: None)
+    path = tmp_path / "fresh"
+    assert cli.main(["run", "--catalog", str(root), "--state", str(path), "--drain", "--device", "cpu",
+                     "--fast-workers", "1", "--check-workers", "1", "--solver-workers", "1"]) == 0
+    assert (path / "recovery").is_dir()
+    assert state.saved_status(path)["maintenance"]["mode"] == "off"
+
+
+def test_stable_support_compact_repeats_and_learning(catalog, tmp_path):
+    root = catalog({f"A{i:06}": [(n, n) for n in range(22)] for i in range(1, 10)})
+    for grouped in (True, False):
+        with CurrentArchive(root, tmp_path / str(grouped)) as arc:
+            rows = [proposal(2), proposal(3)]
+            for batch in ([rows] if grouped else [[r] for r in rows]):
+                arc.enqueue(batch)
+                arc.drain()
+            arc.refresh()
+            before = arc.donor_parent("A000009", IDENTITY)
+            arc.enqueue([proposal(1, entry="A000009")])
+            arc.drain()
+            assert arc.donor_parent("A000009", IDENTITY) == before
+            assert before["origin"]["route"] == attribution.CROSS
+            assert not arc.db.execute("SELECT 1 FROM membership_events WHERE kind='repeat'").fetchone()
+            assert sum(e["kind"] == "repeat" for e in arc.publisher.events()) == 18
+            monitor = attribution.CurrentDiscovery(arc.db)
+            assert monitor.report()["repeat"] == 18
+            assert monitor.report()["first_current"] == 9
+            assert monitor.report()["by_route"][attribution.CROSS] == 8
+            draws = [arc.view.receipt(*draw) for draw in arc.view.sample_examples(random.Random(91), 3)]
+            assert arc.view.apply(draws, 0, lambda: None)
+            usage = arc.publisher.learning()
+            for key in ("offered", "sampled", "used"):
+                assert arc.stats()[key + "_entries"] == len(usage[key])
+
+
+def test_review_catchup_is_never_fresh_credit(catalog, tmp_path):
+    root = catalog({ENTRY: [(n, n) for n in range(21)]})
+    with CurrentArchive(root, tmp_path / "state") as session:
+        session.enqueue([proposal(solver="review")])
+        session.drain()
+        report = attribution.CurrentDiscovery(session.db).report()
+        assert report["catch_up"] == 1 and report["first_current"] == 0
+        assert not report["by_strategy"] and not report["by_route"]
+
+
+def test_partial_comparison_replays_semantic_counterexample(catalog, tmp_path, monkeypatch):
+    root = catalog({ENTRY: [(n, n) for n in range(35)]})
+    normalize = _native.normalize
+
+    def faulty(source, rules, assignment):
+        n = json.loads(normalize(source, rules, assignment))
+        if "add-zero" in rules:
+            n["structure"] = "(program (return (select (lt $index (param.get p0)) $index (int 0))))"
+            n["assignment"] = ["21"]
+        return json.dumps(n)
+
+    monkeypatch.setattr(_native, "normalize", faulty)
+    path = tmp_path / "state"
+    with FittedReplay(root, path, slice_limit=6) as session:
+        session.enqueue([proposal(1, PADDED)])
+        while session.stats()["comparison_positions"] < 24:
+            assert session.step()
+        session.save({})
+    with FittedReplay(root, path, restore=True, slice_limit=6) as resumed:
+        def fail(*args, **kwargs):
+            raise OSError("source moved")
+        monkeypatch.setattr(rewrite, "_compare_slice", fail)
+        resumed.drain()
+        row, = resumed.db.execute("SELECT data FROM comparison_log").fetchone()
+        proof = unpack(row)
+        assert proof["status"] == "unavailable" and not proof["evidence"]["complete"]
+        assert proof["evidence"]["effects"]["numeric_disagreement"]["first"]["ordinal"] == 21
+        assert "add-zero" not in resumed.rules
+        assert resumed.publisher.training().entry_ids == [ENTRY]
+
+
+def test_per_binding_guard_failure_and_group_fallback(catalog, tmp_path, monkeypatch):
+    other = "A000002"
+    root = catalog({ENTRY: [(n, n) for n in range(25)], other: [(n, n+1) for n in range(30)]})
+    advance = rewrite._compare_slice
+    def fail(reader, group, request, entry, *args, **kwargs):
+        if entry == other:
+            raise OSError("unavailable original")
+        return advance(reader, group, request, entry, *args, **kwargs)
+    monkeypatch.setattr(rewrite, "_compare_slice", fail)
+    with FittedReplay(root, tmp_path / "state", max_pending=1) as session:
+        session.enqueue([proposal(1, PADDED), proposal(2, "(program (return (sub $index (int 0))))", other)])
+        session.drain()
+        decisions = dict(session.db.execute("SELECT disposition,scopes FROM rewrite_decisions"))
+        assert set(decisions) == {"group_fallback", "inconclusive"}
+        assert "published_unavailable" in json.loads(decisions["inconclusive"])
+        assert not session.ledger.pending()
+        assert len(session.publisher.training().examples[ENTRY]) == 2
+
+
+def test_draining_recovered_work_before_migration(catalog, tmp_path, monkeypatch):
+    import signal
+    from oeis_learn import cli, migration
+    from oeis_learn.run import Run
+
+    root = catalog({ENTRY: [(n, n) for n in range(28)]})
+    path, target = tmp_path / "source", tmp_path / "target"
+    workers = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1)
+    with closing(Run(root, path, "cpu", seed=27, **workers)) as run:
+        session = run.archive
+        session.ledger.slice_limit = 1
+        session.enqueue([proposal()])
+        for _ in range(2):
+            first = session.claim()
+            session.complete(session.job(first), None, dict(cause="transport_timeout"))
+        assert session.stats()["parked"] == 1
+        session.ledger.slice_limit = 40
+        session.enqueue([proposal(2, "(program (return (int 1)))"), proposal(3, "(program (return (int 0)))")])
+        assert session.claim()
+        assert session.ledger.pending() == 3
+        run.save()
+    blocked = migration.migrate(path, root, target)
+    assert blocked["pending"]["blockers"]["drain_work_items"] == 3
+    monkeypatch.setattr(signal, "signal", lambda *args: None)
+    args = ["run", "--catalog", str(root), "--state", str(path), "--device", "cpu",
+            "--drain", "--fast-workers", "1", "--solver-workers", "1", "--check-workers", "1"]
+    assert cli.main(args) == 0
+    assert migration.migrate(path, root, target)["pending"]["blockers"]["drain_work_items"] == 1
+    assert cli.main([*args, "--retry-verification"]) == 0
+    preview = migration.migrate(path, root, target)
+    assert not preview["pending"]["blockers"]
+    migration.migrate(path, root, target, preview["digest"])
+    for folder in (target, path):
+        with closing(Run(root, folder, "cpu", **workers)) as run:
+            assert not run.archive.ledger.pending() and not run.submitted
+            assert run.archive.entry_ids == [ENTRY]
+
+
+def test_pending_draws_shrink_with_live_and_offline_withdrawals(catalog, tmp_path):
+    from oeis_learn import review
+    from oeis_learn.run import Run
+
+    root = catalog({f"A{n:06}": [(j, j) for j in range(25)] for n in range(1, 4)})
+    path = tmp_path / "train"
+    workers = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1, training_batch_size=32)
+    with closing(Run(root, path, "cpu", seed=98, **workers)) as run:
+        arc = run.archive
+        arc.enqueue([proposal()])
+        arc.drain()
+        list(arc.deliveries())
+        arc.refresh()
+        assert len(arc.entry_ids) == 3
+        run.learn_due = True
+        run.train_pending()
+        run.pending_training_draws = [3, 2, 3]
+        rng = run.learning_rng.getstate()
+        version = run.writer.version
+        assert version > 0
+        keys = list(arc.view.support.values())
+        arc.publisher.publish(withdraw=keys[:2])
+        arc.refresh()
+        assert run.capture()["pending_search"]["pending_training_examples"] == [1, 1, 1]
+        run.train_pending()
+        assert run.pending_training_draws == [1, 1, 1]
+        run.save()
+    with CurrentArchive(root, path) as session:
+        assert session.saved["bundle"]["pending_search"]["pending_training_examples"] == [1, 1, 1]
+        session.publisher.publish(withdraw=keys[2:])
+        review.checkpoint(session)
+    with closing(Run(root, path, "cpu", **workers)) as run:
+        assert not run.archive.entry_ids and not run.pending_training_draws
+        assert run.writer.version == version and run.learning_rng.getstate() == rng
+
+
+def test_replay_regenerates_instructions_and_preserves_bound_limits(catalog, tmp_path):
+    root = catalog({ENTRY: [(n, n) for n in range(25)]})
+    path = tmp_path / "current"
+    executable = json.loads(_native.frozen_package(PADDED, []))
+    executable["rules"]["fuel"] = 10_000_000
+    with CurrentArchive(root, path) as session:
+        session.enqueue([dict(proposal(1, PADDED), executable=executable)])
+        session.drain()
+        session.refresh()
+        session.publish({}, {}, lambda: 0)
+        verdict, = session.view.support.values()
+        proof = session.publisher.verdict(verdict)
+        state._rebuild_selection(proof)
+        proof["proposals"][0]["rewrite"]["original"]["executable"]["wasm"] = "wrong"
+        with pytest.raises(ValueError, match="rebuilt original"):
+            state._rebuild_selection(proof)
+    report, = state.replay(root, path, ENTRY)
+    assert report["outcome"] == "pass" and report["membership"] == "active"

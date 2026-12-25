@@ -359,9 +359,12 @@ def print_rows(kind, rows, output, limit, scoring=False):
         elif output == "ids":
             print(row["entry"])
         else:
-            fields = row["generation"], row["entry"], row["tier"] or "-", row["matched"]
+            label = row["tier"] or "-"
+            if "qualified" in row and not row["qualified"]:
+                label = "main-only" if row["stop_reason"] == "source_limited" else "short-end"
+            fields = row["generation"], row["entry"], label, row["matched"]
             if kind == "sequences":
-                print(SEQUENCE_TABLE.format(*fields, row["program_count"], "yes",
+                print(SEQUENCE_TABLE.format(*fields, row["program_count"], "yes" if row["full_match"] else "no",
                                             "yes" if row["possible_extension"] else "no"))
             else:
                 prediction = row["possible_extension"] or {}
@@ -428,7 +431,7 @@ def _original_programs(db, generation, args, entries):
     from .evidence import ORIGINAL_POLICY
 
     if args.rank or args.min_savings is not None or args.min_ratio is not None:
-        raise ValueError("bit ranking needs authenticated full-source values for this generation")
+        raise ValueError("current listings do not support --rank, --min-savings or --min-ratio, even with --catalog")
     extensions = qualification.has_extensions(db)
     if args.category == "possible-extension" and not extensions:
         return
@@ -472,7 +475,8 @@ def _original_programs(db, generation, args, entries):
         binding = json.loads(encoded)
         assignment = binding["assignment"]
         yield dict(generation=generation, entry=entry, tier=tier, matched=check["matched"],
-                   held_out=check["held_out"], qualification_policy=ORIGINAL_POLICY, full_match=True,
+                   held_out=check["held_out"], qualification_policy=ORIGINAL_POLICY,
+                   full_match=check["stop_reason"] == "source_end", qualified=check["eligible"],
                    stop_reason=check["stop_reason"], possible_extension=prediction, audit_id=verdict,
                    source_id=check["source_id"], assignment=assignment, rule=json.loads(rules)[0],
                    program=_native.validate_assignment(binding["structure"], assignment))
@@ -488,7 +492,8 @@ def _original_sequences(rows):
                 best = row
         yield dict(generation=best["generation"], entry=entry, tier=best["tier"], matched=best["matched"],
                    qualification_policy=best["qualification_policy"], program_count=count,
-                   full_match=True, possible_extension=extension)
+                   full_match=best["full_match"], stop_reason=best["stop_reason"],
+                   qualified=best["qualified"], possible_extension=extension)
 
 
 def _original_listing(args, entries):

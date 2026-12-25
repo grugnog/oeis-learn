@@ -259,7 +259,8 @@ def test_completed_sets_allow_empty_and_preserve_new_origins(catalog, tmp_path):
     del cold, repeat
     warm = json.loads(begin(IDENTITY, ["A000002"]).advance(100))
     assert warm["reused_set"] and warm["origins"]["A000002"]["exact"] == 20
-    assert warm["new_calls"] == 20  # new origin must be scored even on a hit
+    # Score the new origin using positions already proven by the visible search.
+    assert warm["new_calls"] == 0 and len(warm["answers"]) == 20
     assert warm["survivors"] == full["survivors"]
     assert not json.loads(begin(IDENTITY, policy="changed").advance(100))["reused_set"]
     never = "(program (return (int 0)))"
@@ -267,28 +268,43 @@ def test_completed_sets_allow_empty_and_preserve_new_origins(catalog, tmp_path):
     assert not absent["survivors"] and absent["complete"]
     cached = json.loads(begin(never).advance(1))
     assert cached["reused_set"] and not cached["survivors"] and cached["new_calls"] == 0
+    # Rejection needed just one position for the second layout. A new
+    # origin also needs each later position, including those after a miss.
+    late = json.loads(begin(never, ["A000002"]).advance(30))
+    assert late["reused_set"] and 0 < late["new_calls"] < 20
+    assert len(late["answers"]) == 20 and late["origins"]["A000002"]["exact"] == 0
     after_eviction = json.loads(begin(IDENTITY).advance(100))
     assert not after_eviction["reused_set"] and after_eviction["survivors"] == full["survivors"]
 
 
 def test_only_exact_current_siblings_can_skip_checks(catalog, tmp_path):
     root = catalog({f"A{i:06}": [(n, n) for n in range(40)] for i in (1, 2, 3)})
-    work, delta, revision = visible(root, tmp_path / "store")
+    index, snapshot = indexed(root, tmp_path / "store")
+    group = fitted(index, snapshot, 1)
+    entries = group.advance(100)["survivors"]
     db = ResultsStore(tmp_path / "results", entries=0, fingerprint=lambda _: b"conflict")
-    reader = _native.CatalogReader(str(root))
-    entries = delta["survivors"]
-    keys = dict(split=matching.SPLIT, rules=["rule"], policy="ordinary", binding=work.identity)
+    verifier = qualification.OriginalVerifier(root, snapshot, db)
+    reader, revision = verifier.reader, snapshot["revision"]
     try:
-        first = RecipientResults(db, reader, revision, entries[:1], **keys)
-        assert first.missing == entries[:1]
-        actual = json.loads(work.check(str(root), revision, first.missing).advance(100))["checks"]
-        first.record(actual)
-        partial = RecipientResults(db, reader, revision, entries, **keys)
-        assert partial.missing == entries[1:] and partial.reused == actual
-        pending = work.check(str(root), revision, partial.missing)
-        assert not json.loads(pending.advance(3))["checks"]
-        assert RecipientResults(db, reader, revision, entries, **keys).missing == entries[1:]
-        partial.record(json.loads(pending.advance(100))["checks"])
+        group.recipients = tuple(entries[:1])
+        first = verifier.start(group)
+        assert first.resolved.missing == entries[:1]
+        raw = json.loads(group.work.check(str(root), revision, entries[:1]).advance(100))
+        with pytest.raises(ValueError, match="coverage"):
+            first.resolved.record(raw["checks"])
+        assert not verifier.start(group).reused
+        actual = first.advance(100)["checks"]
+        group.recipients = tuple(entries)
+        partial = verifier.start(group)
+        assert partial.resolved.missing == entries[1:] and partial.reused == actual
+        assert partial.advance(3)["checks"] == actual
+        assert verifier.start(group).resolved.missing == entries[1:]
+        assert sorted(partial.advance(100)["checks"]) == entries[1:]
+        assert not verifier.start(group).resolved.missing
+        lineage = group.proposals[0]["rewrite"]
+        keys = dict(split=matching.SPLIT, rules=[lineage["version"], *lineage["rules"]],
+                    policy=[group.policy, "ordinary/v1", 0], binding=group.work.identity,
+                    validate=first.resolved.validate)
         assert not RecipientResults(db, reader, revision, entries, **keys).missing
         for k, v in (("split", "different"), ("rules", []), ("policy", "revoked"), ("binding", b"other")):
             changed = RecipientResults(db, reader, revision, entries, **{**keys, k: v})
@@ -356,7 +372,7 @@ def test_thousand_exact_recipients_share_one_guest_stream(catalog, tmp_path):
         del group, pending
         warm = verifier.start(evaluate_once(2)).advance(1)
         assert warm["checks"] == last["checks"] and len(warm["reused"]) == 1000
-        assert warm["positions"] == 0 and warm["calls"] == 12
+        assert warm["positions"] == 0 and warm["calls"] == 0
         assert not warm["pending"]
     finally:
         db.close()
@@ -521,17 +537,20 @@ def test_durable_evaluation_requeues_only_unacknowledged_slices(catalog, tmp_pat
         while session.stats()["guest_calls"] < 25:
             session.step()
         assert session.ledger.pending() == 1
+        committed_calls = session.stats()["guest_calls"]
         session.save(dict(order=[8], policy="fixed"))
         session.drain()
         assert session.ledger.pending() == 0
         one = session.publisher.verify()
-        assert session.stats()["guest_calls"] == 46
+        # The seven calls from the interrupted handoff are already in the
+        # execution store. Only acknowledged frames contribute to the counters.
+        assert session.stats()["guest_calls"] == 46 - stale.limit
         assert set(session.publisher.training().entry_ids) == {"A000002", "A000003"}
     with FittedReplay(root, state, slice_limit=7, restore=True) as session:
         assert session.saved == dict(order=[8], policy="fixed")
         assert session.ledger.pending() == 1
         session.drain()
-        assert session.stats()["guest_calls"] == 46
+        assert session.stats()["guest_calls"] == committed_calls
         assert session.publisher.verify() == one
         assert session.enqueue(rows) == 0
 
@@ -626,7 +645,8 @@ def test_corrupt_newest_work_generation_uses_exact_predecessor(catalog, tmp_path
         assert replay.stats()["guest_calls"] == initial
         replay.drain()
         # The exact successful proof remains reusable outside the torn learner generation.
-        assert replay.stats()["guest_calls"] == 20 and replay.stats()["reused"] == 1
+        # The indexed calls already made by the saved owner survive loss of the newest learner.
+        assert replay.stats()["guest_calls"] == initial and replay.stats()["reused"] == 1
         assert replay.publisher.training().entry_ids == ["A000001"]
 
 
@@ -843,7 +863,7 @@ def test_prefetched_check_batch_replays_once_across_save(catalog, tmp_path):
                           structure="(program (return (add $index (param.get p0))))") for i in range(10)]
         run.archive.enqueue(proposals)
         run.accept_results([])
-        assert run.workers.depth("visible") == 8
+        assert run.workers.depth("evaluation") == 8
         assert run.archive.ledger.stats()["ready"] == 2
         run.save()
     with Run(root, state, "cpu", **opts) as run:

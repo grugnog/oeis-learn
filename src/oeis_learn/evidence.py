@@ -147,18 +147,64 @@ def receipt_key(domain, *fields):
     return identity_digest(bytes(_native.identity_bytes(domain, fields)))
 
 
-def _coverage(result, entry, revision, visible, fuel):
+def coverage_seal(evaluation, policy, entry, prompt, result, fuel):
+    """Commit the verifier's authenticated record before any cache or handoff."""
+    from . import matching
+    from .tested import encode
+
+    ordered = {k: v for k, v in result.items() if k not in ("coverage_seal", "extension_observation")}
+    return receipt_key("verified-source/v1", evaluation.encode(), policy.encode(), ORIGINAL_POLICY.encode(),
+                       bytes(_native.prompt_identity(entry, matching.SPLIT, prompt)), encode(fuel), encode(ordered))
+
+
+def _sparse(result, count):
+    """Probes describe only their own ordinal, including failed attempts."""
+    from .qualification import integer_key, increasing_indices
+
+    probes = result.get("sparse", [])
+    if not isinstance(probes, list):
+        raise ValueError("inconsistent sparse coverage")
+    seen = {}
+    for sample in probes:
+        if not isinstance(sample, dict) or sample.keys() != {
+            "ordinal", "index", "expected", "actual", "error", "matched",
+        }:
+            raise ValueError("incomplete sparse observation")
+        i, error, actual = sample["ordinal"], sample["error"], sample["actual"]
+        if type(i) is not int or not 0 < i < count or i in seen:
+            raise ValueError("inconsistent sparse ordinal")
+        seen[i] = sample["index"]
+        integer_key(sample["expected"])
+        if error is None:
+            integer_key(actual)
+        elif error not in ("invalid_operation", "worker_failure", "fuel_exhausted", "memory_exhausted") or actual is not None:
+            raise ValueError("inconsistent sparse outcome")
+        if sample["matched"] is not (actual == sample["expected"]):
+            raise ValueError("inconsistent sparse observation")
+        if error in (None, "invalid_operation"):
+            failure = result["first_failure"]
+            if not sample["matched"] and (i < result["matched"] or not failure):
+                raise ValueError("sparse counterexample contradicts ordered coverage")
+            if failure and i == result["matched"] and any(sample.get(k) != v for k, v in failure.items()):
+                raise ValueError("inconsistent first sparse counterexample")
+    if not increasing_indices([seen[i] for i in sorted(seen)]):
+        raise ValueError("inconsistent sparse indices")
+
+
+def _coverage(result, entry, revision, visible, fuel, *, escalating=True):
     """Cross-check the native source proof and ordinal ranges before use."""
     receipt = result.get("coverage")
     if not isinstance(receipt, dict):
         raise ValueError("missing source coverage")
     count, start = receipt.get("count"), receipt.get("prompt_start")
     k, n, reason = result["matched"], result["executed"], result["stop_reason"]
-    if (receipt.get("entry") != entry or receipt.get("revision") != revision
+    if (not isinstance(result["source_id"], str)
+            or receipt.get("entry") != entry or receipt.get("revision") != revision
             or receipt.get("parser") != "oeis-signed-pairs/v1"
             or receipt.get("source_id") != result["source_id"]
             or receipt.get("verified_end") is not result["source_id"].startswith("sha256:")
-            or any(not re.fullmatch("sha256:[a-f0-9]{64}", receipt.get(name, ""))
+            or any(not isinstance(receipt.get(name), str)
+                   or not re.fullmatch("sha256:[a-f0-9]{64}", receipt[name])
                    for name in ("context", "pair_digest", "chain"))
             or type(count) is not int or type(start) is not int or not 0 <= start < count < 2**63
             or type(receipt.get("visible_count")) is not int
@@ -166,15 +212,33 @@ def _coverage(result, entry, revision, visible, fuel):
             or n > count or (reason in ("source_end", "source_limited") and n != count)
             or k - min(visible, max(0, k - start)) != result["held_out"]):
         raise ValueError("inconsistent ordered source coverage")
+    _sparse(result, count)
     previous = 0
-    for retry in result.get("retries", ()):
+    retries = result.get("retries")
+    allowance = result.get("allowance", 0)
+    if (type(allowance) is not int or not 0 <= allowance <= 3 or not isinstance(retries, list)
+            or type(fuel) is not int or not 0 <= fuel < 2**64):
+        raise ValueError("invalid retry policy")
+    for retry in retries:
+        if not isinstance(retry, dict) or retry.keys() != {"start", "end", "attempts"}:
+            raise ValueError("incomplete retry range")
         start, end, attempts = retry["start"], retry["end"], retry["attempts"]
-        if (type(start) is not int or type(end) is not int or not previous <= start < end <= n
-                or len(attempts) < 2 or attempts[0][0] != fuel
-                or any(status != "fuel_exhausted" for _, status in attempts[:-1])
-                or any(type(b) is not int or not a < b < 2**64 for (a, _), (b, _) in zip(attempts, attempts[1:]))
-                or attempts[-1][1] != ("invalid_operation" if end == n and reason == "invalid_operation" else "value")):
+        if type(start) is not int or type(end) is not int or not previous <= start < end <= n:
             raise ValueError("inconsistent execution retry range")
+        # prefix-fuel/v1. The least prefix in a run determines whether
+        # every member can use the reported tier, including after resume.
+        tiers = allowance + (sum(start >= threshold for threshold in (20, 1000, 10000)) if escalating else 0)
+        if not isinstance(attempts, list) or not 2 <= len(attempts) <= 1 + tiers:
+            raise ValueError("inconsistent execution retry tier")
+        final = "invalid_operation" if end == n and reason == "invalid_operation" else "value"
+        if final == "invalid_operation" and start != end - 1:
+            raise ValueError("inconsistent execution retry outcome")
+        for tier, item in enumerate(attempts):
+            limit = fuel * 4**tier
+            status = final if tier == len(attempts) - 1 else "fuel_exhausted"
+            if (not isinstance(item, list) or len(item) != 2 or type(item[0]) is not int
+                    or not 0 < limit < 2**64 or item != [limit, status]):
+                raise ValueError("inconsistent execution retry range")
         previous = end
 
 
@@ -186,7 +250,7 @@ def verdict_receipt(evaluation, rules, entry, prompt, result, *, policy, revisio
     values is needed in a claim, and a different outcome cannot create a
     second independent claim.
     """
-    from . import matching, qualification
+    from . import matching, qualification, rewrite
     from .tested import RecipientResults, encode
 
     if (not RecipientResults._settled(result) or type(result["executed"]) is not int
@@ -194,8 +258,12 @@ def verdict_receipt(evaluation, rules, entry, prompt, result, *, policy, revisio
             or not qualification.increasing_indices([i for i, _ in prompt])):
         raise ValueError("incomplete or inconsistent recipient evidence")
     source, reason = result["source_id"], result["stop_reason"]
-    if "coverage" in result or json.loads(policy)[1] == "prefix-fuel/v1":
-        _coverage(result, entry, revision, len(prompt), fuel)
+    _, mode, selected, split = json.loads(policy)
+    if split != matching.SPLIT or rules != [rewrite.rule_version(selected), selected]:
+        raise ValueError("incompatible ordered coverage policy")
+    _coverage(result, entry, revision, len(prompt), fuel, escalating=mode == "prefix-fuel/v1")
+    if result.get("coverage_seal") != coverage_seal(evaluation, policy, entry, prompt, result, fuel):
+        raise ValueError("incompatible ordered coverage seal")
     limited = ((source.startswith("git:") and len(source) > 4)
                or bool(re.fullmatch("main-sha256:[a-f0-9]{64}", source)))
     if not limited and not re.fullmatch(r"sha256:[a-f0-9]{64}", source):
@@ -293,4 +361,7 @@ def reassess(reader, entry, prompt, binding, previous, *, previous_prompt, previ
                  first_failure=None, first_unresolved=None, source_end=True, stop_reason="source_end",
                  eligible=True, weight=evidence_weight(h), coverage=coverage,
                  retries=previous.get("retries", []))
+    for field in ("allowance", "sparse"):
+        if field in previous:
+            check[field] = previous[field]
     return decision("verified_end", "reusable", prefix, coverage, check)

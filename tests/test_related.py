@@ -144,3 +144,97 @@ def test_structure_only_survives_missing_model_but_never_uses_damaged_weights(se
     assert run_query(search, capsys, generation=2)["results"]
     unavailable = run_query(search, capsys, generation=2, mode="writer", entry="A000001")
     assert "no saved model" in unavailable["omissions"]
+
+
+def test_writer_grammar_required_even_for_structural_queries(search, capsys):
+    base = ["related", "--state", search["state"], "--generation", "1", "--catalog", search["catalog"],
+            "--mode", "structure", "--program", search["program"]]
+    for text in ("(program (return (int 2)))",
+                 json.dumps(dict(structure="(program (return (int 2)))", assignment=[]))):
+        Path(search["program"]).write_text(text)
+        failures = []
+        for fmt in ("json", "text"):
+            assert main([*base, "--format", fmt]) == 2
+            failures.append(capsys.readouterr().err)
+        assert failures[0] == failures[1] and "nonstructural literal" in failures[0]
+    Path(search["program"]).write_text(QUERY)
+    report = run_query(search, capsys)
+    assert report["query"]["constants"] is None and report["results"]
+
+
+@pytest.mark.parametrize("mode", ["encoder", "writer"])
+def test_learned_explanations_are_independent_of_ranking(search, capsys, mode):
+    settings = dict(generation=2, mode=mode, target="A000001")
+    report = run_query(search, capsys, **settings)
+    text = run_query(search, capsys, **settings, fmt="text")
+    for row in report["results"]:
+        assert set(row["scores"]) == set(row["ranks"]) == {mode}
+        assert row["witness"]["query_structure"] == QUERY
+        assert row["witness"]["shared"] and row["witness"]["differences"]
+    assert "Shared  " in text and "Differences  " in text and f"Matched query  {QUERY}" in text
+    absent = run_query(search, capsys, generation=2, mode=mode, entry="A000001")
+    assert "no structure for query" in absent["omissions"] and absent["results"]
+
+
+def test_live_refresh_updates_only_changed_entries_and_evicts_old_postings():
+    from oeis_learn.related import Donor, RelatedSearch
+
+    target = dict(entry="A000100", revision="fixture", terms=[("0", "0")])
+    prompts = {"A%06d" % i: dict(entry="A%06d" % i, revision="fixture", terms=[("0", str(i))])
+               for i in range(1, 100)}
+    donors = [Donor(name, IDENTITY, "b") for name in prompts]
+    search = RelatedSearch(1, "first", donors, prompts)
+    result = search.live(target, [IDENTITY], limit=2)
+    assert result["scope"]["shortlist"] <= 6
+    old = result["results"][0]
+    changed = {"A000001", "A000099"}
+    replacement = Donor("A000099", QUERY, "slot", ("0",))
+    search.refresh(2, "second", changed, [replacement], {"A000099": prompts["A000099"]})
+    with pytest.raises(ValueError, match="stale"):
+        search.dispatch(old, target, "first", None)
+    expected = RelatedSearch(2, "second", donors[1:-1] + [replacement],
+                             {e: p for e, p in prompts.items() if e != "A000001"})
+    assert search.live(target, [QUERY], limit=2) == expected.live(target, [QUERY], limit=2)
+    assert search.query(program=QUERY) == expected.query(program=QUERY)
+    assert "A000099" in [row["entry"] for row in search.live(target, [QUERY], limit=2)["results"]]
+
+
+@pytest.mark.parametrize("withdraw_primary", [False, True])
+def test_same_binding_multiple_proofs_keeps_one_donor(search, tmp_path, capsys, withdraw_primary):
+    from oeis_learn.related import _archive_donors, live_search
+
+    state = tmp_path / "multiple"
+    args = dict(search, state=str(state))
+    with FittedReplay(Path(search["catalog"]), state, slice_limit=32, rules=[]) as session:
+        for i, rules in enumerate(([], ["cast-round-trip"])):
+            session.rules = rules
+            session.enqueue([dict(run="multiple", cursor=i, entry="A000001", solver="fast",
+                                  model_version=0, policy="fixed", origin=attribution.origin("model"),
+                                  rng_ref=f"seed/{i}", structure=IDENTITY, assignment=[])])
+            session.drain()
+        proofs = [row[0] for row in session.db.execute(
+            "SELECT verdict FROM current_support WHERE entry='A000002' ORDER BY verdict")]
+        assert len(proofs) == 2
+        view = session.publisher.training()
+        assert len(view.training_rows["A000002"]) == 1
+        donors, prompts, receipts = _archive_donors(session.db, session.snapshot)
+        item, = [d for d in donors if d.entry == "A000002"]
+        assert receipts[item.id] == view.support["A000002", IDENTITY]
+        index = live_search(session, None, session.publisher.generation)
+        assert index.receipts[item.id] == receipts[item.id]
+        before = index.live(prompts["A000003"], [IDENTITY])
+        session.save({})
+        victim = next(v for v in proofs if (v == receipts[item.id]) == withdraw_primary)
+        session.publisher.publish(withdraw=[victim])
+        session.save({})
+        session.publisher.refresh_training(view)
+        assert len(view.training_rows["A000002"]) == 1
+        assert view.support["A000002", IDENTITY] == next(v for v in proofs if v != victim)
+        updated = live_search(session, None, session.publisher.generation, index)
+        assert updated is index and index.receipts[item.id] == view.support["A000002", IDENTITY]
+        after = index.live(prompts["A000003"], [IDENTITY])
+        assert [row["id"] for row in before["results"]] == [row["id"] for row in after["results"]] == [item.id]
+    first = run_query(args, capsys, generation=1)
+    second = run_query(args, capsys, generation=2)
+    assert first["results"] == second["results"]
+    assert second["evidence"][item.id]["verdict"] != victim

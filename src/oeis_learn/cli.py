@@ -37,12 +37,19 @@ def main(argv=None):
             command.add_argument("--catalog", required=True)
         if name == "run":
             matching = command.add_mutually_exclusive_group()
-            command.set_defaults(cross_target_mode="disabled")
+            command.set_defaults(cross_target_mode="full")
             matching.add_argument("--cross-target-matching", dest="cross_target_mode", action="store_const",
                                   const="full", help="enable full cross-target matching")
             matching.add_argument("--cross-target-mode", choices=CROSS_TARGET_MODES,
-                                  help="check other entries, retain only visible hits as parents, or disable matching")
-            command.add_argument("--maintenance", choices=("off", "follow"))
+                                  help="current discovery requires full matching")
+            command.add_argument("--maintenance", choices=("off", "follow"),
+                                 help="new runs default to off, resume keeps the saved policy")
+            command.add_argument("--retry-verification", action="store_true",
+                                 help="retry suspended work once after repairing pinned inputs")
+            command.add_argument("--extra-fuel-tiers", type=int, choices=range(4), default=0,
+                                 help="retry suspended work with this many extra fourfold tiers")
+            command.add_argument("--drain", action="store_true",
+                                 help="settle outstanding work without submitting new pages, save and exit")
             command.add_argument("--review-workers", type=positive_integer)
             command.add_argument("--review-bytes", type=positive_integer)
             command.add_argument("--archive-transfer", action="store_true", default=None,
@@ -107,7 +114,7 @@ def main(argv=None):
     score.add_argument("--state", required=True)
     selected = score.add_mutually_exclusive_group(required=True)
     selected.add_argument("--generation", type=positive_integer, help="active run generation")
-    selected.add_argument("--checkpoint", help="full checkpoint digest in models.json")
+    selected.add_argument("--checkpoint", help="legacy models.json digest (use --generation on current saves)")
     restore = commands.add_parser("restore-evidence", help="recover the archived predecessor for offline replay")
     restore.add_argument("--state", required=True)
     restore.add_argument("--destination", required=True, help="new directory for the archive and its history")
@@ -122,6 +129,7 @@ def main(argv=None):
     migrate = commands.add_parser("migrate", help="preview or activate a stopped publication")
     migrate.add_argument("--state", required=True)
     migrate.add_argument("--catalog", required=True)
+    migrate.add_argument("--previous-catalog", help="authenticate the previous source when changing snapshots")
     migrate.add_argument("--destination", required=True)
     migrate.add_argument("--archive-transfer", action=argparse.BooleanOptionalAction,
                          help="explicitly change donor availability for the new epoch")
@@ -161,6 +169,9 @@ def main(argv=None):
     if args.command == "review":
         return review.dispatch(args)
     if args.command == "run":
+        from pathlib import Path
+        if args.maintenance is None and not (Path(args.state) / "recovery").is_dir():
+            args.maintenance = "off"
         manual = any(n is not None for n in (args.fast_workers, args.solver_workers, args.check_workers))
         if args.auto_workers is None:
             args.auto_workers = not manual

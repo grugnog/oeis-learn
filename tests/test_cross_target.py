@@ -549,7 +549,7 @@ def test_cli_cross_target_default_modes_and_full_shortcut(tmp_path):
     base = ["run", "--state", str(tmp_path), "--catalog", "unused", "--device", "cpu"]
     with patch("oeis_learn.run.dispatch_command", return_value=0) as call:
         cli.main(base)
-        assert call.call_args.args[0].cross_target_mode == "disabled"
+        assert call.call_args.args[0].cross_target_mode == "full"
         for mode in ("full", "visible-only", "disabled"):
             cli.main(base + ["--cross-target-mode", mode])
             assert call.call_args.args[0].cross_target_mode == mode

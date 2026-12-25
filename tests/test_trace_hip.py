@@ -134,7 +134,7 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile_cli, tmp_pat
 
     root = catalog({"A000001": [(i, i) for i in range(100)]})
     state, out = tmp_path / "source", tmp_path / "benchmark"
-    with Run(root, state, "cpu", seed=11, archive_transfer=True, cross_target_mode="full") as run:
+    with Run(root, state, "cpu", seed=11, archive_transfer=True, current=True) as run:
         run.submit(run.page()[0], "(program (return $index))")
         run.drain()
 
@@ -146,10 +146,10 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile_cli, tmp_pat
     monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
     monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
     monkeypatch.setenv("OEIS_AUTO_WORKERS", "0")
-    monkeypatch.setenv("OEIS_CROSS_TARGET_MODE", "visible-only")
+    monkeypatch.delenv("OEIS_CROSS_TARGET_MODE", raising=False)
     for name in ("FAST", "SOLVER", "CHECK"):
         monkeypatch.setenv("OEIS_" + name + "_WORKERS", "1")
-    with (state / "writer.lock").open("rb") as lock:
+    with (state / "publisher.lock").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with pytest.raises(ValueError, match="Stop training"):
             profile_cli.main()
@@ -174,10 +174,16 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile_cli, tmp_pat
         assert "review.md" in archive.namelist()
         assert not any(".sqlite" in name or name.endswith(".pt") for name in archive.namelist())
         windows = {w["id"]: w for w in map(json.loads, archive.open("windows.jsonl"))}
-        assert all(w["cross_target_mode"] == "visible-only" for w in windows.values())
+        assert windows and all(w["cross_target_mode"] == "full" for w in windows.values())
         assert "draws" not in windows["system"]
-        assert "draws" in windows["python"] and "wasm.executions" in windows["python"]["flow"]
-        assert b"Independent checks" in archive.read("review.md")
+        # Universal training counts actual uses and distinct recipients.
+        # The historical draw lanes applied only to direct and cross audits.
+        detailed = windows["python"]
+        counters = detailed["verification"]["counters"]
+        assert counters["used"] > 0 and "used_entries" in counters
+        assert detailed["flow"]["wasm.executions"] > 0
+        assert detailed["flow"]["evaluation.completed"] > 0
+        assert b"Original-source verification" in archive.read("review.md")
         assert b"Worker latency" in archive.read("review.md")
 
 

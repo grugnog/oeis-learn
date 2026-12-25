@@ -319,3 +319,90 @@ def test_real_evaluation_retains_work_through_pressure_and_refuses_bad_arm(tmp_p
     assert compare(tmp_path, execute=pytest.fail, estimate_s=0)["completed"] == 2
     with pytest.raises(ValueError):
         run(tmp_path / "study", dict(RECEIPTS, catalog="different"), SETTINGS, UNITS, pytest.fail)
+
+
+def test_unsafe_candidate_never_sets_a_paid_budget_or_gain(tmp_path):
+    from allocation import matched, sensitivity
+    from fits import summarize
+
+    def measured(unit, arm):
+        doomed = arm == "wrong"
+        size = 1 if doomed else 8
+        block = dict(attempts=size, elapsed_ns=size * 10, entries=["new"], rediscoveries=["parent"])
+        return Result(dict(attempts=size, allocation=dict(counts=dict(model_opportunities=1))),
+                      dict(invalid=int(doomed), decisions=[], eligible=["new", "parent"],
+                           unseeded=["new"], rediscoveries=["parent"], first_current=2,
+                           families={"fresh": 1}, blocks=[block], by_strategy={}, by_route={},
+                           indirect={}, behaviors=1, improvement=0), expected=dict(invalid=0))
+
+    plan = [Unit("mature", 8, ("control", "wrong", "valid"))]
+    summary = run(tmp_path / "study", RECEIPTS, SETTINGS, plan, measured)
+    assert summary["completed"] == 1 and summary["unsafe"] == ["wrong"]
+    assert not summary["timing_pairs"] and summary["unsafe_pairs"]
+    for result in (summary, run(tmp_path / "study", RECEIPTS, SETTINGS, plan, pytest.fail)):
+        # The two valid observations survive an unsafe partner. The shorter
+        # unsafe block cannot set the matched cutoff or supply a comparison.
+        assert len(next(iter(result["pairs"].values()))["observations"]) == 3
+        rows = matched(result)
+        assert [row["arm"] for row in rows] == ["control", "valid"]
+        assert [row["arm"] for row in summarize(result)] == ["control", "valid"]
+        assert all(row["common_fits"] == 8 and row["completed"] == row["fit_matched"] == 1
+                   and row["rediscoveries"] == 1 and row["time_matched"] is None for row in rows)
+        assert [r["arm"] for r in sensitivity(rows, ["fresh"])] == ["valid"]
+        result["unsafe"].append("control")
+        assert [row["arm"] for row in summarize(result)] == ["valid"]
+        assert not sensitivity(matched(result), ["fresh"])
+
+
+def test_changed_evaluator_implementation_cannot_resume(tmp_path, monkeypatch):
+    from pathlib import Path
+    from oeis_learn import qualification
+
+    compare(tmp_path)
+    before = replay.capture.file_digest
+    changed = Path(qualification.__file__).resolve()
+    monkeypatch.setattr(replay.capture, "file_digest",
+                        lambda path: "different" if Path(path).resolve() == changed else before(path))
+    with pytest.raises(ValueError, match="incompatible"):
+        compare(tmp_path)
+
+
+def test_unseeded_control_has_no_solved_parents_and_matching_opportunities(tmp_path):
+    import allocation
+    from fixtures.catalog import fixture_catalog
+    from oeis_learn.learning import Learner
+
+    # Six visible control prompts. Only the zeroth and fourth bootstraps
+    # can qualify as donors. The remaining four targets have no primed parent.
+    catalog = fixture_catalog(tmp_path)({f"A{i+1:06}": [(j, i) for j in range(24)] for i in range(6)})
+    program = "(program (return (param.get p0)))"
+    rows = [dict(entry=f"A{i+1:06}", structure=program, assignment=[str(i)], family=i,
+                 prompt=[[str(j), str(i)] for j in range(12)]) for i in range(6)]
+    units = [u for u in allocation.schedule() if u.name == "unseeded"]
+    assert units
+    unit = units[0]
+    data = dict(rows=rows, requests={str(unit.seed): [dict(model=program)]*len(rows)})
+    learner = Learner("cpu")
+    records = []
+    for arm in ("control", "release-related"):
+        policy = allocation.policies()[arm]
+        trial = allocation.Trial(catalog, tmp_path / arm, "cpu", current=True, archive_transfer=True,
+                                 seed=unit.seed, allocation_policy=policy)
+        try:
+            trial.prime(data, learner, unit)
+            assert not trial.parents and len(trial.initial) == 2
+            result = trial.execute(True)
+            assert result.outcomes["rediscoveries"] == [] and len(result.outcomes["unseeded"]) == 4
+            assert not result.outcomes["pending"] and not result.outcomes["invalid"]
+            records.append(dict(arm=arm, work=result.work, outcomes=result.outcomes, cost=dict(elapsed_s=1)))
+        finally:
+            trial.close()
+    # Exercise both matching boundaries. Synthetic time verifies arithmetic only.
+    for row in records:
+        for b in row["outcomes"]["blocks"]:
+            b["elapsed_ns"] = b["attempts"] * 10
+    summary = dict(timing_pairs=["one"], unsafe=[], pairs={"one": dict(
+        unit=dict(name="unseeded", seed=unit.seed), observations=records)})
+    matched = allocation.matched(summary)
+    assert len(matched) == 2 and all(row["common_fits"] == 12 and row["common_ns"] == 120 for row in matched)
+    assert all(row["fit_matched"] == row["time_matched"] == 4 for row in matched)

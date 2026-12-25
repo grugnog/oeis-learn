@@ -183,6 +183,13 @@ def test_live_related_refit_pins_scores_and_rechecks_constants(catalog, tmp_path
         run.submit(second, structure, tags=tags, source="archive_transfer")
         run.drain()
         assert run.archive.entry_ids == ["A000001", "A000002"]
-        row = run.archive.publisher.verdict(run.archive.view.support["A000002", structure])
+        # Refit the original request. The new binding's own normalization
+        # decides its independently verified training structure.
+        assert structure == LINE
+        selected, = run.archive.examples["A000002"]
+        row = run.archive.publisher.verdict(run.archive.view.support["A000002", selected])
         assert list(map(int, row["binding"]["assignment"])) == [5, 2]
-        assert row["proposals"][0]["origin"]["retrieval"] == tags["retrieval"]
+        proposal = row["supporting_proposal"]
+        assert proposal["rewrite"]["original"]["structure"] == structure
+        assert proposal["rewrite"]["selected"] == row["binding"]
+        assert proposal["origin"]["retrieval"] == tags["retrieval"]

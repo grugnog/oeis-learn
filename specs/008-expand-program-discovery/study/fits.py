@@ -28,7 +28,7 @@ import torch
 from inputs import Export, MANIFEST, REVISION, CHECKPOINT
 from oeis_learn import _native, attribution, evaluation, learning, matching, state
 from panels import SEEDS
-from replay import Result, capture, run
+from replay import Result, capture, code_receipts, eligible_trials, run
 from sources import PANEL
 from verification import coverage, RECEIPT
 from workloads import paired
@@ -291,24 +291,25 @@ def run_arm(session, population, placement, timed):
 def receipts(data, files=()):
     return dict(panel=digest(data), model=CHECKPOINT, catalog=data["inventory"], split=matching.SPLIT,
                 guest=sha256(_native.guest_bytes()).hexdigest(),
-                code={p.name: capture.file_digest(p) for p in (Path(__file__), Path(_native.__file__),
-                      Path(evaluation.__file__), Path(matching.__file__), Path(attribution.__file__), *files)},
+                code=code_receipts((Path(_native.__file__), *files)),
                 features="CPU reference, complete fixed visible panel and authenticated originals")
 
 
 def summarize(results):
     samples = []
     for key, pair in results["pairs"].items():
-        observations = {r["arm"]: r for r in pair["observations"]}
-        baseline = observations["control"]
+        observations = {r["arm"]: r for r in eligible_trials(results, pair)}
+        baseline = observations.get("control")
         for placement, arm in observations.items():
             decisions = arm["outcomes"]["decisions"]
-            control = baseline["outcomes"]["decisions"]
-            alternatives = 0
-            for a, b in zip(decisions, control, strict=True):
-                if any(a[k] != b[k] for k in ("entry", "structure", "attempt")):
-                    raise ValueError("unpaired fit requests")
-                alternatives += a["visible"] and b["visible"] and a["assignment"] != b["assignment"] or 0
+            alternatives = None
+            if baseline is not None:
+                control = baseline["outcomes"]["decisions"]
+                alternatives = 0
+                for a, b in zip(decisions, control, strict=True):
+                    if any(a[k] != b[k] for k in ("entry", "structure", "attempt")):
+                        raise ValueError("unpaired fit requests")
+                    alternatives += a["visible"] and b["visible"] and a["assignment"] != b["assignment"] or 0
             timed = key in results["timing_pairs"]
             samples.append(dict(seed=pair["unit"]["seed"], population=pair["unit"]["name"], arm=placement,
                                 counts=arm["work"], valid_alternatives=alternatives,

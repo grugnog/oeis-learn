@@ -228,17 +228,19 @@ class FittedGroup:
             raise ValueError("unfinished visible delta")
         origins = {}
         for proposal in self.proposals:
-            origins.setdefault(proposal["prompt"]["entry"], proposal["origin"])
+            origins.setdefault(proposal["prompt"]["entry"], proposal)
         if origins.keys() != delta["origins"].keys():
             raise ValueError("missing origin score")
-        for entry, tags in origins.items():
-            retained.remember(parents, entry, self.binding, delta["origins"][entry], tags)
+        for entry, proposal in origins.items():
+            retained.remember(parents, entry, retained.with_lineage(self.binding, proposal),
+                              delta["origins"][entry], proposal["origin"])
+        cross = retained.with_lineage(self.binding, self.proposals[0])
         tags = dict(self.proposals[0]["origin"], route=attribution.CROSS)
         encode = retained.perfect_encoder()
         for entry in delta["survivors"]:
             if entry not in origins:
                 score = retained.perfect_score(len(self.index.prompt(entry)))
-                retained.remember(parents, entry, self.binding, score, tags, encoder=encode)
+                retained.remember(parents, entry, cross, score, tags, encoder=encode)
 
 
 class FittedBatch:
@@ -265,8 +267,8 @@ class FittedBatch:
         self._sealed = False
 
     def register(self, *, run, cursor, entry, origin, model_version, solver, policy,
-                 rng_ref, structure, assignment, executable=None):
-        from . import attribution, rewrite
+                 rng_ref, structure, assignment, executable=None, fit_inputs=None):
+        from . import attribution, retained, rewrite
         from .tested import encode
 
         if self._sealed:
@@ -275,8 +277,10 @@ class FittedBatch:
         if not terms:
             raise ValueError("unavailable origin")
         prompt = dict(entry=entry, revision=self.revision, terms=terms)
+        if solver not in ("reattest", "review"):
+            retained.validate_refit(origin, structure)
         proposal = attribution.proposal(run, cursor, prompt, origin, model_version,
-                                        policy, rng_ref, solver, structure, assignment)
+                                        policy, rng_ref, solver, structure, assignment, fit_inputs=fit_inputs)
         identity = proposal["id"]
         request = encode([proposal, executable])
         if identity in self._requests:
@@ -305,7 +309,7 @@ class FittedBatch:
         self._requests[identity] = request
         return identity
 
-    def start(self):
+    def start(self, *, prepare=True):
         from .tested import encode
 
         if self._sealed:
@@ -316,8 +320,11 @@ class FittedBatch:
             policy = encode([self.snapshot, self.policy, self.rules, SPLIT]).decode()
             evaluation = bytes(_native.evaluation_identity(key, self.snapshot, policy))
             origins = sorted({p["prompt"]["entry"] for p in proposals})
-            work = self.index.start(binding["structure"], binding["assignment"],
-                                    json.dumps(binding["executable"]), origins, policy=policy)
+            # Queue admission freezes identity only. Cranelift runs in the reader.
+            work = None
+            if prepare:
+                work = self.index.start(binding["structure"], binding["assignment"],
+                                        json.dumps(binding["executable"]), origins, policy=policy)
             yield FittedGroup(evaluation, binding, work, tuple(proposals), self.index,
                               self.snapshot, policy)
 

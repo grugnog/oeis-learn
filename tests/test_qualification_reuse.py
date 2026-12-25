@@ -31,16 +31,19 @@ def test_direct_and_cross_reuse_without_extra_sql(tmp_path, monkeypatch, name, s
     path = tmp_path / "tested.sqlite"
 
     def run(cache, stage, origin, sql):
-        statements = []
-
-        def trace(statement):
-            op = statement.split()[0]
-            statements.append(statement if op == "PRAGMA" else op)
-
-        cache.db.set_trace_callback(trace)
+        # Count calls crossing the connection boundary. SQLite's trace callback
+        # repeats the parent INSERT for each byte-accounting trigger instruction.
+        connection = Mock(wraps=cache.db)
         reader.reset_mock()
         ordered.reset_mock()
-        evidence, errors = audit_job(reader, job, cache=cache)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(cache, "db", connection)
+            evidence, errors = audit_job(reader, job, cache=cache)
+        statements = []
+        for call in connection.execute.call_args_list:
+            statement = call.args[0]
+            op = statement.split()[0]
+            statements.append(statement if op == "PRAGMA" else op)
         assert not errors
         check(name, evidence)
         assert statements == sql

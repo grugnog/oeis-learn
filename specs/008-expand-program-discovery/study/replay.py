@@ -13,10 +13,12 @@ import os
 import platform
 import resource
 import signal
+import sqlite3
 import sys
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from importlib import metadata
 from pathlib import Path
 
 from oeis_learn.discovery_windows import window
@@ -164,11 +166,40 @@ def observe(unit, arm, execute):
     return json.loads(json.dumps(observation, allow_nan=False))
 
 
+def code_receipts(files=()):
+    """Include lazy evaluator imports and distinguish study and product basenames."""
+    import oeis_learn
+
+    study = Path(__file__).resolve().parent
+    product = Path(oeis_learn.__file__).resolve().parent
+    repo = study.parents[2]
+    paths = {*product.rglob("*.py"), *study.glob("*.py"), Path(capture.__file__), Path(report.__file__),
+             repo / "tests/fixtures/catalog.py", *(Path(f).resolve() for f in files)}
+    result = {}
+    for path in paths:
+        if path.is_relative_to(product):
+            key = "oeis_learn/" + path.relative_to(product).as_posix()
+        elif path.is_relative_to(repo):
+            key = path.relative_to(repo).as_posix()
+        else:
+            key = str(path)
+        result[key] = capture.file_digest(path)
+    return result
+
+
+def eligible_trials(results, pair):
+    """Keep all original receipts. A disqualified arm supplies no comparison."""
+    unsafe = set(results["unsafe"])
+    return [t for t in pair["observations"] if t["arm"] not in unsafe
+            and t.get("selection") != "unsafe" and t.get("validity", "valid") == "valid"]
+
+
 def prepare(root, receipts, settings, units):
     required = {"panel", "code", "features", "guest", "model", "catalog", "split"}
     if required - receipts.keys():
         raise ValueError(f"undeclared inputs {sorted(required - receipts.keys())}")
-    env = dict(python=sys.version, platform=platform.platform(),
+    env = dict(python=sys.version, platform=platform.platform(), sqlite=sqlite3.sqlite_version,
+               packages={k: metadata.version(k) for k in ("torch", "z3-solver")},
                cores=WorkerResources.cpu_capacity(), affinity=sorted(os.sched_getaffinity(0)),
                threads={k: os.getenv(k) for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS",
                                                   "OPENBLAS_NUM_THREADS", "RAYON_NUM_THREADS")})
@@ -178,8 +209,9 @@ def prepare(root, receipts, settings, units):
         if key in plan or not unit.order or len(set(unit.order)) != len(unit.order):
             raise ValueError("duplicate unit or invalid paired order")
         plan[key] = unit
-    identity = dict(format="study-v1", receipts=receipts, environment=env,
-                    driver=capture.file_digest(Path(__file__)), configuration=settings,
+    identity = dict(format="study-v2", receipts=receipts, environment=env,
+                    driver=capture.file_digest(Path(__file__)), dependencies=code_receipts(),
+                    configuration=settings,
                     units={key: asdict(unit) for key, unit in plan.items()}, order=list(plan))
     manifest = capture.manifest(json.loads(json.dumps(identity, allow_nan=False)))
     path = root / "manifest.json"
@@ -290,11 +322,15 @@ def run(root, receipts, settings, units, execute, *, setup=None, estimate_s=None
         # Unavailable counters are different from observed interference.
         # Keep the completed work without rerunning it on an uninstrumented host.
         retry = {k for k, pair in pairs.items() if pair["contaminated"]}
-        clean = [k for k, pair in pairs.items() if k not in retry and timing_verified(pair)]
+        disqualified = {k for k, pair in pairs.items()
+                        if any(t["arm"] in unsafe for t in pair["observations"])}
+        clean = [k for k, pair in pairs.items()
+                 if k not in retry | disqualified and timing_verified(pair)]
         arms = {arm["arm"] for pair in pairs.values() for arm in pair["observations"]}
         summary.update(pending=[k for k in plan if k not in pairs], timing_pairs=clean,
                        retry_timing=sorted(retry),
-                       unverified_timing=sorted(pairs.keys() - retry - set(clean)),
+                       unverified_timing=sorted(pairs.keys() - retry - set(clean) - disqualified),
+                       unsafe_pairs=sorted(disqualified),
                        unsafe=sorted(unsafe), eligible=sorted(arms - unsafe))
         capture.write(root / "summary.json", summary)
         return dict(summary, pairs=pairs)

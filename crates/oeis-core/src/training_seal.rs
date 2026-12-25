@@ -142,19 +142,27 @@ fn current_seal(db: &Bound<'_, PyAny>, scope: &str) -> PyResult<String> {
     };
     let mut hash = Sha256::new();
     hash.update(format!("current-{domain}/v1\0"));
-    // The optional observer owns no learning or membership state. Retain
-    // compatibility with sealed work images that predate observations.
-    let observations = scope == "evidence"
-        && !db
-            .call_method1(
-                "execute",
-                ("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='extension_observations'",),
-            )?
-            .call_method0("fetchone")?
-            .is_none();
+    // Supplementary evidence cannot affect learning or membership. Omit
+    // absent tables to preserve roots for images predating observations.
+    let has = |table: &str| -> PyResult<bool> {
+        Ok(scope == "evidence"
+            && !db
+                .call_method1(
+                    "execute",
+                    (
+                        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
+                        (table,),
+                    ),
+                )?
+                .call_method0("fetchone")?
+                .is_none())
+    };
+    let observations = has("extension_observations")?;
+    let supplements = has("verdict_supplements")?;
     for query in std::iter::once("SELECT * FROM discovery_epoch")
         .chain(queries.iter().copied())
         .chain(observations.then_some("SELECT * FROM extension_observations ORDER BY verdict"))
+        .chain(supplements.then_some("SELECT * FROM verdict_supplements ORDER BY verdict,digest"))
     {
         let rows = db.call_method1("execute", (query,))?;
         let mut segment = Sha256::new();

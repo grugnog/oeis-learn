@@ -192,7 +192,17 @@ class CurrentTraining:
                                     WHERE verdict=?""",
                                  ((self.generation, self.receipt(*draw)) for draw in draws))
             self._db.execute("UPDATE learning_state SET sampled=sampled+?", (len(draws),))
+            self._record_entries((self.receipt(*draw) for draw in draws), "sampled", "samples")
         return iter(draws)
+
+    def _record_entries(self, proofs, flag, counter):
+        import json
+
+        added = self._db.execute(f"""UPDATE learning_entries SET {flag}=1 WHERE {flag}=0 AND entry IN
+            (SELECT entry FROM recipient_verdicts WHERE id IN (SELECT value FROM json_each(?)))""",
+            (json.dumps(list(proofs)),)).rowcount
+        if added:
+            self._db.execute(f"UPDATE discovery_totals SET {counter}={counter}+?", (added,))
 
     def apply(self, sampled, version, optimizer_step):
         """Serialize the final membership check, optimizer and usage receipt.
@@ -218,6 +228,7 @@ class CurrentTraining:
                            for v in counts)):
                 return False
             optimizer_step()
+            self._record_entries(counts, "used", "uses")
             db.execute("UPDATE learning_state SET step=?,version=?,used=used+?",
                        (step + 1, version + 1, sum(counts.values())))
             db.executemany("""UPDATE learning_use SET used=used+?,applied_generation=?,

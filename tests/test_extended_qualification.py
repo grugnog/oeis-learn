@@ -2,7 +2,6 @@
 
 import json
 import os
-from pathlib import Path
 
 import pytest
 
@@ -150,16 +149,17 @@ def test_reject_changed_source_binding_or_cursor_on_restart(catalog, tmp_path):
     with pytest.raises(ValueError):
         different.check(str(root), revision, [entry], checkpoint=saved)
     next((root / "git-bfiles").iterdir()).write_bytes(b"0 0\n")
-    with pytest.raises(ValueError):
-        work.check(str(root), revision, [entry], checkpoint=saved)
+    reopened = work.check(str(root), revision, [entry], checkpoint=saved)
+    delta = json.loads(reopened.advance(30))
+    assert delta["checks"][entry]["stop_reason"] == "source_conflict"
+    assert delta["checks"][entry]["first_unresolved"] == 14
+    assert entry in delta["suspended"]
 
 
 # Private replay uses only the original five named witnesses. No archive is needed in CI.
 if "OEIS_LONG_REWRITES" in os.environ or "OEIS_LONG_EXPORT" in os.environ:
-    def test_five_pinned_historical_bindings(catalog, tmp_path, monkeypatch):
-        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] /
-                                       "specs/008-expand-program-discovery/study"))
-        from long_controls import ORIGINALS, catalog_from_export, controls
+    def test_five_pinned_historical_bindings(catalog, tmp_path):
+        from fixtures.long_controls import ORIGINALS, catalog_from_export, controls
 
         root = catalog_from_export(os.environ["OEIS_LONG_EXPORT"], tmp_path, catalog)
         index, revision = indexed(root, tmp_path / "index")
@@ -359,7 +359,8 @@ def test_extension_projection_is_separate_reusable_and_uncapped(catalog, tmp_pat
     with FittedReplay(root, state, rules=[], restore=True, slice_limit=128) as session:
         session.drain()
         counts = session.stats()
-        assert counts["extension_calls"] == 2 and counts["extension_reused"] == 1
+        # Both successor indices (0 and 6) were already mandatory inputs.
+        assert counts["extension_calls"] == 0 and counts["extension_reused"] == 3
         assert counts["extension_failures"] == 0
         assert qualification.current_progress(session.db, counts)["possible_extensions"] == 3
         ids = dict(session.db.execute("SELECT entry,id FROM recipient_verdicts"))
@@ -368,7 +369,7 @@ def test_extension_projection_is_separate_reusable_and_uncapped(catalog, tmp_pat
         first = session.publisher.roots()
         session.enqueue([dict(proposal, cursor=2)])
         session.drain()
-        assert session.stats()["extension_calls"] == 2 and session.stats()["extension_reused"] == 4
+        assert session.stats()["extension_calls"] == 0 and session.stats()["extension_reused"] == 6
         assert session.publisher.verify()["membership"] == first["membership"]
         session.save({})
         session.publisher.publish(withdraw=[ids["A000001"]])
