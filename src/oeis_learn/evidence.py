@@ -1,21 +1,15 @@
-"""Evidence identities, independent model checks and predecessor recovery."""
+"""Evidence identities, independent model checks and migration decisions."""
 
-import hashlib
 import json
 import math
 import pickle
 import re
-import tempfile
-import zlib
-from contextlib import closing
-from pathlib import Path
 
 import torch
 
 from . import _native
-from .archive_reader import open_reader, publication
-from .learning import Learner, targets
-from .state import RecoveryPoints, check_model_receipt
+from .learning import targets
+from .state import RecoveryPoints
 
 
 def binding_identity(structure, assignment, executable, guest):
@@ -36,62 +30,30 @@ def identity_digest(content, *, stored=None):
 
 
 @torch.no_grad()
-def score_model(state, generation, checkpoint):
+def score_model(state, generation):
     """Run the fixed A001477 probe used in the retained model receipts."""
     try:
-        return _score_model(state, generation, checkpoint)
+        return _score_model(state, generation)
     except (AttributeError, KeyError, TypeError, EOFError, pickle.UnpicklingError) as exc:
         raise ValueError("invalid compact model or publication receipt") from exc
 
 
-def _score_model(state, generation, checkpoint):
+def _score_model(state, generation):
     torch.set_num_threads(1)
-    if checkpoint is None and (state / "recovery").is_dir():
-        points = RecoveryPoints(state)
-        record, _ = points.record(generation, require_learner=False)
-        learner, weight_digest, status = points.scoring_model(record)
-        if learner is None:
-            raise ValueError("generation has no published learner")
-        if status.get("catalog_snapshot") != record["inputs"]["configuration"]["snapshot"]:
-            raise ValueError("inconsistent model catalog snapshot")
-        path = points.scoring_path(record)
-        digest = record["learner"] if path.name == record["learner"] else points.digest(path)
-        return dict(generation=record["generation"], checkpoint_digest=record["work"],
-                    catalog_revision=status["catalog_revision"], run_id=status["run_id"],
-                    source_revision=status.get("source_revision"), model_version=learner.writer.version,
-                    compact_weights_sha256=weight_digest, file=path.name, sha256=digest,
-                    score=_probe(learner, status["catalog_revision"]))
-    if checkpoint is None:
-        with closing(open_reader(state)) as db:
-            db.execute("BEGIN")
-            expected, summary, _ = publication(db, generation)
-        path = state / f"model-{generation:08d}.pt"
-        weight_digest = summary["compact_weights_sha256"]
-    else:
-        if not re.fullmatch("[0-9a-f]{64}", checkpoint):
-            raise ValueError("expected a full checkpoint digest")
-        path = state / "models" / (checkpoint + ".pt")
-        rows = json.loads((state / "models.json").read_bytes())
-        matches = [r for r in rows if r["checkpoint_digest"] == checkpoint]
-        if len(matches) != 1 or matches[0]["file"] != path.name:
-            raise ValueError("expected one preserved model receipt for this checkpoint")
-        expected = matches[0].copy()
-        for field in ("score", "file", "sha256"):
-            expected.pop(field)
-        weight_digest = expected.pop("compact_weights_sha256")
-    if path.is_symlink():
-        raise ValueError("refusing a redirected model")
-    with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if checkpoint and digest != matches[0]["sha256"]:
-            raise ValueError("preserved model file digest mismatch")
-        stream.seek(0)
-        model = torch.load(stream, weights_only=True, map_location="cpu")
-    check_model_receipt(model, expected, weight_digest)
-    learner = Learner(torch.device("cpu"))
-    learner.load_compact(model)
-    return dict(expected, compact_weights_sha256=weight_digest, file=path.name, sha256=digest,
-                score=_probe(learner, expected["catalog_revision"]))
+    points = RecoveryPoints(state)
+    record, _ = points.record(generation, require_learner=False)
+    learner, weight_digest, status = points.scoring_model(record)
+    if learner is None:
+        raise ValueError("generation has no published learner")
+    if status.get("catalog_snapshot") != record["inputs"]["configuration"]["snapshot"]:
+        raise ValueError("inconsistent model catalog snapshot")
+    path = points.scoring_path(record)
+    digest = record["learner"] if path.name == record["learner"] else points.digest(path)
+    return dict(generation=record["generation"], checkpoint_digest=record["work"],
+                catalog_revision=status["catalog_revision"], run_id=status["run_id"],
+                source_revision=status.get("source_revision"), model_version=learner.writer.version,
+                compact_weights_sha256=weight_digest, file=path.name, sha256=digest,
+                score=_probe(learner, status["catalog_revision"]))
 
 
 def _probe(learner, revision):
@@ -106,40 +68,6 @@ def _probe(learner, revision):
     score = dict(entry=prompt["entry"], tokens=labels.numel(), loss=loss,
                  correct=logits.argmax(-1).eq(labels).sum().item())
     return score
-
-
-def restore_evidence(state, destination, digest):
-    """Restore only the predecessor archive and lineage, without opening either."""
-    directory = state / "cold"
-    data = (directory / "manifest.json").read_bytes()
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise ValueError("cold evidence manifest digest mismatch")
-    manifest = json.loads(data)
-    if destination.exists() or destination.is_symlink():
-        raise ValueError("evidence destination must be new")
-    files = {"source/archive.sqlite": "archive.sqlite",
-             "source.history/lineage.sqlite": "history/lineage.sqlite"}
-    size = 0
-    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
-        root = Path(tmp)
-        (root / "history").mkdir()
-        for source, name in files.items():
-            blocks = manifest.get(source)
-            if not isinstance(blocks, list) or not blocks:
-                raise ValueError(f"missing evidence for {source}")
-            with (root / name).open("xb") as output:
-                for key in blocks:
-                    if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
-                        raise ValueError("invalid evidence block digest")
-                    try:
-                        block = zlib.decompress((directory / (key + ".z")).read_bytes())
-                    except zlib.error as exc:
-                        raise ValueError(f"corrupt cold evidence {key}") from exc
-                    if hashlib.sha256(block).hexdigest() != key:
-                        raise ValueError(f"cold evidence digest mismatch for {key}")
-                    size += output.write(block)
-        root.rename(destination)
-    return dict(destination=str(destination), restored_bytes=size, manifest_sha256=digest)
 
 
 ORIGINAL_POLICY = "oeis-original-pairs/v4"
@@ -339,7 +267,9 @@ def reassess(reader, entry, prompt, binding, previous, *, previous_prompt, previ
             _coverage(previous, entry, prior["revision"], len(prompt),
                       binding["executable"]["rules"]["fuel"])
         else:
-            qualification.validate(previous, entry, previous["revision"], previous_prompt)
+            from . import format6
+
+            format6.validate(previous, entry, previous["revision"], previous_prompt)
     except (KeyError, TypeError, ValueError, OverflowError):
         return decision("incompatible_history")
 

@@ -17,12 +17,12 @@ from pathlib import Path
 import torch
 
 from . import (
-    _native, archive_reader, attribution, compact, evidence, learning,
-    matching, novelty, publication, qualification, rewrite_failures, state, training_snapshot,
+    _native, archive_reader, attribution, compact, evidence, format6, learning,
+    matching, novelty, publication, qualification, rewrite_failures, state,
 )
 from .evaluation import CurrentArchive
 from .tested import encode
-from .timing import RecoveryTimer
+from .timing import CoordinatorTiming
 
 
 @dataclass
@@ -48,36 +48,32 @@ def _asset(source, relative):
 
 
 def _format6(root, stack):
-    db = stack.enter_context(closing(archive_reader.open_reader(root, immutable=True)))
-    latest = archive_reader.latest(db)
-    if not latest:
-        raise ValueError("no completed publication to migrate")
-    generation, _ = latest
-    receipt, summary, filename = archive_reader.publication(db, generation)
+    db = stack.enter_context(closing(archive_reader.immutable_image(root / "archive.sqlite")))
+    receipt, summary, filename = format6.publication(db)
+    generation = receipt["generation"]
     count, maximum = db.execute("SELECT count(*),max(id) FROM generations").fetchone()
     if count != maximum or count != generation or filename != f"generation-{generation:08d}.pt":
         raise ValueError("incomplete format-6 save, restore it with its producing revision first")
-    bundle = state.load_checkpoint(root / filename, receipt["checkpoint_digest"])
+    bundle = format6.load_checkpoint(root / filename, receipt["checkpoint_digest"])
     source = Source(root, db, dict(receipt, archive_format=6, epoch=0), bundle, summary, {})
     _asset(source, "archive.sqlite")
     _asset(source, filename)
-    counts, membership = db.execute("SELECT counts,membership FROM generations WHERE id=?", (generation,)).fetchone()
-    if (bundle.get("format") != archive_reader.FORMAT or bundle.get("archive_format") != 6
+    membership, = db.execute("SELECT membership FROM generations WHERE id=?", (generation,)).fetchone()
+    if (bundle.get("format") != format6.FORMAT or bundle.get("archive_format") != 6
             or bundle.get("generation") != generation or bundle.get("revision") != receipt["catalog_revision"]
             or bundle.get("withdrawal") or bundle.get("rebuild_inventory") or summary.get("rebuild_inventory")
-            or summary["qualification_policy"] != qualification.POLICY
-            or state.timed_summary(json.loads(counts), summary["elapsed_seconds"]) != summary
+            or summary["qualification_policy"] != format6.POLICY
             or sum(bundle["best_visible"].values()) != summary["visible_terms_matched"]
             or any(bundle.get(key) != summary.get(key) for key in ("clean_source", "rebuild_source"))):
         raise ValueError("incompatible format-6 checkpoint or summary")
-    state.ArchivedEvidence(db).validate_members(generation)
-    qualification.admission_order(db, generation, bundle)
+    format6.validate_members(db, generation)
+    format6.validate_order(db, generation, bundle)
     manifest = db.execute("SELECT digest FROM qualification_manifests WHERE generation=?", (generation,)).fetchone()
     if membership != bundle["membership_digest"] or manifest != (bundle["qualification_membership"],):
         raise ValueError("incompatible saved discovery or qualification membership")
     if summary.get("training_seal"):
         rows = _native.training_seal(db, "{}")
-        seal = hashlib.sha256(f'{training_snapshot.VERSION}/{receipt["checkpoint_digest"]}/{rows}'.encode())
+        seal = hashlib.sha256(f'{format6.TRAINING_VERSION}/{receipt["checkpoint_digest"]}/{rows}'.encode())
         if seal.hexdigest() != summary["training_seal"]:
             raise ValueError("changed training seal")
     model = f"model-{generation:08d}.pt"
@@ -168,9 +164,8 @@ def _read(root):
 
 def _legacy_events(source):
     generation, revision = source.receipt["generation"], source.receipt["catalog_revision"]
-    reader = compact.DirectReader(source.db, revision, RecoveryTimer())
-    archived = state.ArchivedEvidence(source.db)
-    rows = source.db.execute(compact.DIRECT_EVENTS, (generation, revision, generation))
+    reader = format6.DirectReader(source.db, revision)
+    rows = source.db.execute(format6.DIRECT_EVENTS, (generation, revision, generation))
     members = 0
     while batch := rows.fetchmany(128):
         reader.prefetch(batch)
@@ -179,15 +174,15 @@ def _legacy_events(source):
             structure, payload = reader.read(row)
             members += representative
             wasm, assignment = reader.raw[wasm_id], payload["assignment"]
-            rules, guest = archived.assets(rule)
+            rules, guest = reader.assets(rule)
             _native.validate_frozen(structure, assignment, wasm, payload["literals"])
             if json.loads(_native.tokens(structure)) != payload["target"]:
                 raise ValueError("incompatible archived target")
             binding = dict(structure=structure, assignment=assignment, executable=dict(
                 wasm=list(wasm), rules=rules, literals=payload["literals"]))
             try:
-                history = compact.expand(payload.get("rewrite"), source.history)
-            except compact.HistoryUnavailable:
+                history = format6.expand(payload.get("rewrite"), source.history)
+            except format6.HistoryUnavailable:
                 history = None
             data = dict(binding=binding, history=history, prompt=payload["prompt"],
                         qualification=payload["qualification"], rule=rule,
@@ -421,6 +416,8 @@ def _pending(source, target):
     """Retain jobs that still reference the same visible input and solver."""
     bundle = source.bundle
     search = bundle["pending_search"]
+    for field in ("coverage", "ordinary_since_optional", "probed_layouts"):
+        search.pop(field, None)
     draws = search.get("pending_training_examples", 0)
     search["pending_training_examples"] = 0
     blockers = Counter()
@@ -492,9 +489,9 @@ def _pending(source, target):
     # Retain visible correction candidates only under a proven unchanged split.
     # Parent snapshots without a prompt cannot establish that proof themselves.
     dropped = 0
-    if changed:
+    inline = source.publisher is None and "parent_format" not in search
+    if changed or inline:
         from . import retained
-        from .timing import CoordinatorTiming
 
         parents, timing = {}, CoordinatorTiming(False)
         def predecessor(entry):
@@ -509,19 +506,26 @@ def _pending(source, target):
                 pass
             return None
 
-        for group in retained.batches(search, timing):
+        if inline and "parent_blocks" in search:
+            raise ValueError("missing visible parent format")
+        groups = [format6.inline_batch(search)] if inline else retained.batches(search, timing)
+        for group in groups:
             for entry, values in group.items():
-                prompt = predecessor(entry)
-                if prompt and same(entry, prompt):
-                    parents[entry] = retained.Parents.from_checkpoint(len(prompt), *values)
+                if changed:
+                    prompt = predecessor(entry)
+                    if not prompt or not same(entry, prompt):
+                        dropped += 1
+                        continue
                 else:
-                    dropped += 1
+                    prompt = target.index.prompt(entry)
+                parents[entry] = retained.Parents.from_checkpoint(len(prompt), *values)
         for key in ("parents", "tied_parents"):
             search.pop(key, None)
         search.update(retained.capture(parents, timing))
-        bundle["best_visible"] = {k: n for k, n in bundle["best_visible"].items()
-                                  if k in parents or ((old := predecessor(k)) and same(k, old))}
-        search.update(probed_layouts={}, milestones={}, coverage={}, decoded_history={})
+        if changed:
+            bundle["best_visible"] = {k: n for k, n in bundle["best_visible"].items()
+                                      if k in parents or ((old := predecessor(k)) and same(k, old))}
+            search.update(milestones={}, decoded_history={})
     return dict(jobs=len(jobs), converted=len(fits)-previous, ready_fits=len(fits), blockers=dict(blockers),
                 discarded_draws=draws if type(draws) is int else sum(draws), dropped_parents=dropped,
                 transfers=len(search.get("transfer_ready", [])))
@@ -569,8 +573,9 @@ def _prepare(source, target, destination, archive_transfer):
     summary = source.summary.copy()
     allocation, transfer = state.restore_allocation(bundle, summary, bundle["rng"]["search"])
     bundle["allocation"] = allocation.snapshot()
-    summary.update(discovery_policy=allocation.identity, allocation=allocation.report(),
-                   independent_draw_rate=allocation.policy.independent_floor,
+    report = allocation.report()
+    summary.update(discovery_policy=allocation.identity, allocation=report,
+                   independent_draw_rate=report["rate"],
                    archive_transfer=transfer if archive_transfer is None else archive_transfer)
     with compact.publication_transaction(db):
         if source.publisher:
@@ -606,18 +611,21 @@ def _prepare(source, target, destination, archive_transfer):
         "discovery_events", "qualified_entries_by_band", "qualification_policy", "qualification_stop_reasons",
         "training_seal", "verification", "historical", "rewrite_metrics", "pending_rewrite_metrics",
         "current_discovery", "rewrite_checks", "rewrite_rules", "rewrite_guard", "comparison_rate",
-        "discovery_clock", "new_full_solves_per_hour", "fresh_full_solves")
+        "discovery_clock", "new_full_solves_per_hour", "fresh_full_solves",
+        "qualification_bands", "full_matches", "cross_target_matching", "cross_target_mode",
+        "matching_metrics", "recipient_audits", "indexed_ids_in_probed_layouts", "visible_index",
+        "archive_recovery_path", "archive_recovery_seconds", "archive_index_checks", "settings_history",
+        "trial_allocations", "pending_by_stage", "proposal_deferral_depths")
         if key in summary}
     summary["historical"].update(historical)
-    bundle.pop("training_snapshot", None)
-    bundle.pop("discovery_events", None)
-    bundle["loop_pool"] = None
+    for key in ("training_snapshot", "discovery_events", "loop_pool", "qualification_membership",
+                "membership_digest", "archive_format", "admission_order", "format", "generation", "revision"):
+        bundle.pop(key, None)
     summary.update(qualification.current_progress(db, target.stats()))
     summary.update(target.rewrite_settings(), rewrite_checks=target.rewrite_report())
     summary["current_discovery"] = attribution.CurrentDiscovery(db).report()
     summary["discovery_clock"] = dict(from_generation=1, active_seconds=0., save_stalls=0.,
                                       scope="dispatch through commit, including saves")
-    summary["discovery_events"] = attribution.DiscoveryEvents().summary()
     summary.update(catalog_revision=revision, solved_full=target.full, solved_short=target.short,
                    first_verified_entry=target.entry_ids[0] if target.entry_ids else None,
                    visible_terms_matched=sum(bundle["best_visible"].values()), reserved_terms_verified=target.reserved)
@@ -654,7 +662,7 @@ def _validate_restore(catalog, root):
 
     # Keep optional follow disabled. Mandatory repairs still run through
     # normal restore, including the work staged during preview.
-    run = Restore(catalog, root, "cpu", current=True, maintenance="off")
+    run = Restore(catalog, root, "cpu", maintenance="off")
     try:
         return run.result
     finally:

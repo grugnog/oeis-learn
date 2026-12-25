@@ -1,6 +1,5 @@
 """Helpers for exercising the learner and comparing saved state."""
 
-import json
 import subprocess
 
 
@@ -35,19 +34,41 @@ def training_signature(run):
     """Observe actual upcoming draws without advancing the persisted stream."""
     import copy
     rng = copy.deepcopy(run.learning_rng)
-    archive = run.archive
-    return (list(archive.entry_ids), copy.deepcopy(archive.training_rows),
-            {key: rank[:-1] for key, rank in archive.representatives.items()},
-            [list(archive.sample_examples(rng, 2)) for _ in range(6)], rng.getstate())
+    view = run.archive.view
+    db = run.archive.db
+    db.execute("SAVEPOINT next_draws")
+    try:
+        draws = [list(view.sample_examples(rng, 2)) for _ in range(6)]
+    finally:
+        db.execute("ROLLBACK TO next_draws")
+        db.execute("RELEASE next_draws")
+    return (list(view.entry_ids), copy.deepcopy(view.training_rows), view.support.copy(), draws, rng.getstate())
 
 
 def admit_identity(run, aid):
-    from oeis_learn import _native
-    from oeis_learn.rewrite import review
-    prompt = json.loads(run.reader.prompt(aid))
-    source = "(program (return $index))"
-    package = json.loads(_native.frozen_package(source, []))
-    run.verified(review(run.reader, prompt, source, [], package, _native.guest_bytes()))
+    """Publish one fixture receipt without touching another entry's training rows."""
+    from contextlib import closing
+    from oeis_learn import attribution, matching, publication, qualification
+    from oeis_learn.tested import TestedStore
+    from .publication import IDENTITY
+
+    archive = run.archive
+    batch = matching.FittedBatch(archive.index, archive.snapshot, rules=[])
+    batch.register(run="fixture/" + aid, cursor=1, entry=aid, origin=attribution.origin("model"),
+                   model_version=run.writer.version, solver="fast", policy="fixed", rng_ref="fixture",
+                   structure=IDENTITY, assignment=[])
+    group, = batch.start()
+    assert group.advance(256)["complete"]
+    assert aid in group.recipients
+    group.recipients = (aid,)
+    with closing(TestedStore(archive.root / "fixture.sqlite")) as cache:
+        verifier = qualification.OriginalVerifier(archive.catalog, archive.snapshot, cache)
+        check = verifier.start(group)
+        delta = check.advance(256)
+        assert not delta["pending"]
+    assert delta["checks"][aid]["eligible"]
+    archive.publisher.publish(publication.prepare(group, delta["checks"], epoch=archive.publisher.epoch))
+    archive.refresh()
 
 
 def same_checkpoint_value(left, right):

@@ -7,14 +7,12 @@ import shutil
 import sqlite3
 import sys
 import tempfile
-import time
 import zipfile
 from collections import Counter
 from contextlib import ExitStack, closing
 from pathlib import Path
 
 from . import compact, qualification
-from .archive_reader import latest, open_reader, publication, read_assets
 from .rewrite_metrics import FAILURES, failure_reason
 
 FORMAT = "oeis-rewrite-failures/v1"
@@ -50,43 +48,6 @@ def case_identity(rewrite):
     return hashlib.sha256(encoded(key)).hexdigest(), replayable
 
 
-def failure_rows(db, since, head):
-    # Filter the small event headers before reading any interned program or qualification arrays.
-    query = """SELECT id,generation FROM clean_events WHERE generation>? AND generation<=?
-        AND json_extract(extra,'$.rewrite.disposition') IN (?,?) ORDER BY generation,rowid"""
-    for identity, generation in db.execute(query, (since, head, *FAILURES)):
-        row = db.execute("SELECT * FROM qualification_audits WHERE id=?", (identity,)).fetchone()
-        if row is None or row[1] != generation:
-            raise ValueError(f"missing qualification for audit {identity}")
-        yield qualification.AuditRow(*row)
-
-
-def read_failure(db, audit, revision, history, guests):
-    payload = qualification.read_record(audit, revision)
-    header = payload["rewrite"]
-    rewrite = compact.expand(header, history)
-    # Conversions can carry older, retired attempts. Only the new decision belongs to this event.
-    rewrite = {k: v for k, v in rewrite.items() if k not in ("prior_attempts", "incoming_audit")}
-    rules, guest = read_assets(db, audit.rule, guests)
-    digest = hashlib.sha256(guest).hexdigest()
-    if rewrite.setdefault("guest_sha256", digest) != digest:  # v1 stored the guest only on the audit.
-        raise ValueError("rewrite guest differs from archived execution rule")
-    original = rewrite["original"]
-    if (original["structure"] != audit.structure or original["assignment"] != payload["assignment"]
-            or original["executable"] != dict(wasm=list(audit.wasm), literals=payload["literals"], rules=rules)
-            or (rewrite.get("proposed") and rewrite["proposed"]["executable"]["rules"] != rules)):
-        raise ValueError("failure does not match the archived fallback or execution limits")
-    identity, replayable = case_identity(rewrite)
-    occurrence = dict(case_id=identity, entry=audit.entry, generation=audit.generation, audit_id=audit.id,
-                      history_ref=header.get("history_ref"), representative=bool(audit.representative),
-                      attempt=payload.get("attempt"), origin=payload.get("origin"),
-                      qualification_stop=payload["qualification"]["stop_reason"])
-    if not replayable:
-        occurrence.update(prompt=payload["prompt"], source_id=payload["qualification"]["source_id"],
-                          qualification_detail=payload["qualification"].get("detail"))
-    return occurrence, rewrite, replayable
-
-
 def write_cases(archive, rows, guests):
     """Stream published comparisons into the CPU replay format."""
     seen, reasons = set(), Counter()
@@ -112,54 +73,6 @@ def write_cases(archive, rows, guests):
         archive.writestr(f"guests/{digest}.wasm", guest)
     return dict(format=FORMAT, occurrences=occurrences, cases=len(seen), by_reason=dict(reasons),
                 replayable=len(seen) - diagnostics, diagnostic_only=diagnostics)
-
-
-def export_failures(state, since, stream):
-    if (Path(state) / "recovery").is_dir():
-        return _export_current(Path(state), since, stream)
-    with ExitStack() as stack:
-        db = stack.enter_context(closing(open_reader(state)))
-        db.execute("BEGIN")
-        row = latest(db)
-        if row is None:
-            raise ValueError("no completed generation")
-        head = row[0]
-        if not 0 <= since <= head:
-            raise ValueError(f"--since-generation must be between 0 and {head}")
-        pin, _, _ = publication(db, head)
-        print(f"Reading published rewrite failures after G{since} through G{head}", file=sys.stderr, flush=True)
-        history = stack.enter_context(compact.history_reader(state))
-        guests, totals = {}, Counter()
-        archive = stack.enter_context(zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED))
-
-        def rows():
-            last = time.monotonic()
-            for audit in failure_rows(db, since, head):
-                try:
-                    event, rewrite, replayable = read_failure(db, audit, pin["catalog_revision"], history, guests)
-                except (ValueError, TypeError, KeyError) as exc:
-                    raise ValueError(f"G{audit.generation} audit {audit.id}: {exc}") from exc
-                totals[audit.generation, rewrite["disposition"]] += 1
-                yield event, rewrite, replayable
-                if time.monotonic() - last >= 15:
-                    print(f"G{audit.generation}/{head}, {sum(totals.values())} occurrences", file=sys.stderr, flush=True)
-                    last = time.monotonic()
-
-        manifest = write_cases(archive, rows(), guests)
-        with archive.open("generations.jsonl", "w") as generations:
-            query = "SELECT id,digest,summary FROM generations WHERE id>? AND id<=? ORDER BY id"
-            for number, digest, summary in db.execute(query, (since, head)):
-                status = json.loads(summary)
-                metrics = status.get("rewrite_metrics")
-                if metrics and any(metrics[k] != totals[number, k] for k in FAILURES):
-                    raise ValueError(f"failure counts disagree with publication G{number}")
-                generations.write(encoded(dict(generation=number, checkpoint_digest=digest,
-                    source_revision=status.get("source_revision"), rewrite_metrics=metrics,
-                    occurrences={k: totals[number, k] for k in FAILURES})))
-        db.rollback()
-        manifest.update(since_generation=since, through_generation=head, publication=pin)
-        archive.writestr("manifest.json", encoded(manifest))
-        return manifest
 
 
 def frozen_program(side):
@@ -477,7 +390,7 @@ def comparison_events(evidence):
             yield "comparison_unavailable", dict(first=None, count=0)
 
 
-def _export_current(state, since, stream):
+def export_failures(state, since, stream):
     """Subtract the saved comparison keys at the requested lower boundary."""
     from . import _native
     from .evaluation import unpack
@@ -491,7 +404,6 @@ def _export_current(state, since, stream):
         raise ValueError(f"--since-generation must be between 0 and {head}")
 
     from .checkpoint_pages import readable
-    from contextlib import ExitStack
 
     def uri(record):
         path = images.enter_context(readable(points.root / record["work"]))

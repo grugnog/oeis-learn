@@ -93,8 +93,7 @@ def remember(pools, entry, fit, score, tags, previous_best=0, encoder=None):
 
 def perfect_encoder():
     """One probe fixes structure, binding and origin. Only the visible length
-    can differ across its perfect scores. Even a reserved recipient that was
-    split out for scheduling can share this encoding. Never retain it across
+    can differ across its perfect scores. Never retain this encoding across
     probes or place it in a worker message or checkpoint.
     """
     records = {}
@@ -151,35 +150,12 @@ def capture(pools, timing):
                   for batch in batched(rows, training_snapshot.BLOCK_SIZE)]
     if timing.enabled:
         timing.counters["parent_entries"] += len(pools)
+        timing.counters["parent_block_bytes"] += sum(map(len, blocks))
     return {"parent_format": training_snapshot.PARENT_FORMAT, "parent_blocks": blocks}
 
 
-def inline_batch(search):
-    # Format 6 also permits inline dictionaries for small saves. Restore the
-    # same row references as the block decoder, preserving distinct equal values.
-    parents, ties = search["parents"], search.get("tied_parents", {})
-    if ties.keys() - parents.keys():
-        raise ValueError("orphaned tied parents")
-    batch = {}
-    for entry, (winner, witnesses) in parents.items():
-        tied = ties.get(entry, ())
-        candidates = {id(p): p for p in (winner, *witnesses.values(), *tied)}
-        refs = {key: i for i, key in enumerate(candidates)}
-        batch[entry] = (list(candidates.values()), [(i, refs[id(p)]) for i, p in witnesses.items()],
-                        [refs[id(p)] for p in tied])
-    return batch
-
-
 def batches(search, timing):
-    if "parent_format" not in search:
-        if "parent_blocks" in search:
-            raise ValueError("missing visible parent format")
-        batch = inline_batch(search)
-        if timing.enabled:
-            timing.counters["recovery_parent_entries"] += len(batch)
-        yield batch
-        return
-    if search["parent_format"] != training_snapshot.PARENT_FORMAT or "parents" in search or "tied_parents" in search:
+    if search.get("parent_format") != training_snapshot.PARENT_FORMAT or "parents" in search or "tied_parents" in search:
         raise ValueError("incompatible visible parent encoding")
     if timing.enabled:
         timing.counters.setdefault("recovery_parent_entries", 0)

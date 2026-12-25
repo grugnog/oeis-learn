@@ -1,21 +1,15 @@
-"""Exercise both rewrite policies with a real resource regression."""
+"""Exercise rewrite comparisons and rollback with real resource regressions."""
 
 import io
 import json
 import sqlite3
-import subprocess
 import zipfile
 from contextlib import closing
 
 import pytest
-from fixtures.learner import command
 
 from oeis_learn import _native
-from oeis_learn.rewrite import review
 from oeis_learn.rewrite_failures import export_failures, replay_failures
-from oeis_learn.rewrite_metrics import RewriteMetrics
-from oeis_learn.run import Run
-from oeis_learn.state import saved_status
 
 # A015936, G52 audit 6ab8d8 with the historical v4 policy.
 HISTORICAL = (
@@ -26,221 +20,6 @@ HISTORICAL = (
     "(loop $c0 (to_control $index) (set $b0 (add (mul (sub $index (int 1)) (sub (int 0) "
     "(get $b0))) (to_bigint (control 1))))) (return (int 1)))"
 )
-
-
-# A361374, G52 audit a2d6beb79. The proposal alone runs out of fuel at 1979 under v5.
-PROGRAM = (
-    "(program (local $b0 bigint) (local $b1 bigint) (local $c0 control) (local $c1 control) "
-    "(set $b0 (int 0)) (loop $c0 (to_control $index) (set $b0 (add (mul (to_bigint "
-    "(increment (get $c0))) (get $b0)) (to_bigint (get $c0))))) (return $index))"
-)
-
-
-def test_historical_fuel_failure_remains_reproducible(catalog):
-    root = catalog({"A015936": [(i, 1) for i in range(24)] + [(1226, 1)]})
-    reader = _native.CatalogReader(str(root))
-    prompt = json.loads(reader.prompt("A015936"))
-    package = json.loads(_native.frozen_package(HISTORICAL, []))
-    package["rules"]["fuel"] = 10_000_000
-    result = review(reader, prompt, HISTORICAL, [], package, _native.guest_bytes(),
-                    rules=list(_native.DEFAULT_REWRITE_RULES), compare=True)
-    assert result["structure"] == HISTORICAL and result["rewrite"]["disposition"] == "rejected"
-    assert result["rewrite"]["comparison"]["first_difference"][1]["index"] == "1226"
-
-
-def test_breakdown_and_denominators():
-    counts = RewriteMetrics()
-
-    def record(disposition, left, right, mode="fresh"):
-        pair = [{"outcome": left}, {"outcome": right}] if left else None
-        counts.observe(dict(disposition=disposition, trace=["branch", "compare", "branch"],
-                            comparison=dict(first_difference=pair), coverage=dict(mode=mode)))
-
-    record("agreement", None, None)
-    record("improvement", None, None)
-    record("rejected", "value", "value", "reused")
-    record("rejected", "value", "invalid_operation")
-    record("inconclusive", "fuel_exhausted", "memory_exhausted")
-    record("inconclusive", "worker_failure", "value")
-    counts.observe(dict(disposition="inconclusive", retry=True, detail="comparison worker interrupted"))
-    counts.observe(dict(disposition="identical", trace=[], declined=["cost"]))
-    counts.observe(dict(disposition="unchecked"))
-    stats = counts.snapshot(7)
-    assert stats["attempts"] == 7 and stats["comparisons"] == 6
-    assert stats["fresh"] == 5 and stats["reused"] == 1
-    assert stats["rejected"] == 2 and stats["inconclusive"] == 3 and stats["retryable"] == 1
-    assert stats["alerts"] == dict(numeric_disagreement=1, resource_exhaustion=1)
-    assert stats["by_reason"] == dict(numeric_disagreement=1, dual_exhaustion=1, worker_failure=1,
-                                     worker_interrupted=1, value_to_invalid_operation=1)
-    assert stats["by_rule"]["unattributed"]["attempts"] == 1
-    rule = stats["by_rule"]["branch"]
-    assert rule == stats["by_rule"]["compare"]
-    assert rule["comparisons"] == 6 and rule["rejected"] == 2 and rule["inconclusive"] == 2
-    assert "worker_interrupted" not in rule["by_reason"]
-
-
-def test_live_rejection_save_and_restart(catalog, tmp_path):
-    root = catalog({"A361374": [(i, i) for i in range(24)] + [(1979, 1979)]})
-    state = tmp_path / "state"
-    with closing(Run(root, state, "cpu", compare_rewrites=True)) as run:
-        prompt, = run.page()
-        # The default qualifies just the proposal. It cannot recover this original.
-        package = json.loads(_native.frozen_package(PROGRAM, []))
-        ordinary = review(run.reader, prompt, PROGRAM, [], package, _native.guest_bytes())
-        assert ordinary["rewrite"]["disposition"] == "unchecked"
-        assert ordinary["structure"] != PROGRAM
-        assert ordinary["qualification"]["stop_reason"] == "fuel_exhausted"
-        assert not ordinary["qualification"]["eligible"]
-        run.submit(prompt, PROGRAM)
-        run.drain()
-        live = run.progress()["pending_rewrite_metrics"]
-        assert live["generation"] == live["comparisons"] == live["rejected"] == 1
-        assert live["alerts"] == dict(numeric_disagreement=0, resource_exhaustion=1)
-        assert live["by_reason"] == {"value_to_fuel_exhausted": 1}
-        assert live["by_rule"]["redundant-set"]["rejected"] == 1
-        assert saved_status(state)["save_generation"] is None
-        run.save()
-        status = saved_status(state)
-        assert status["rewrite_metrics"] == live
-        assert "pending_rewrite_metrics" not in status
-        assert saved_status(state, "A361374")["first_solution"]["structure"] == PROGRAM
-        assert run.progress()["pending_rewrite_metrics"]["attempts"] == 0
-
-        # Keep several MiB of the next save in flight, enough for SQLite to spill dirty
-        # pages and block readers if the live writer holds an unbounded transaction.
-        for i in range(300):
-            run.archive.lineage.store(dict(disposition="rejected", detail=str(i) + "x" * 16_000))
-        archive = tmp_path / "failures.zip"
-        export = command("export-rewrite-failures", "--state", state, "--since-generation", 0,
-                         "--output", archive)
-        report = json.loads(export.stdout)
-        assert report["through_generation"] == report["occurrences"] == report["cases"] == 1
-        assert report["by_reason"] == live["by_reason"]
-        with zipfile.ZipFile(archive) as z:
-            case = json.loads(z.read("cases.jsonl"))
-            assert case["rewrite"]["comparison"]["first_difference"][0]["index"] == "1979"
-        replay = command("replay-rewrite-failures", "--input", archive)
-        assert json.loads(replay.stdout) == dict(cases=1, occurrences=1, reproduced=1,
-                                                diagnostic_only=0, mismatches=[])
-    with Run(root, state, "cpu") as resumed:
-        assert resumed.progress()["rewrite_metrics"] == live
-        assert resumed.progress()["pending_rewrite_metrics"]["generation"] == 2
-    assert saved_status(state)["rewrite_metrics"]["rejected"] == 0
-
-
-@pytest.fixture
-def failure_state(tmp_path, catalog, monkeypatch):
-    root = catalog({"A000001": [(i, i) for i in range(-3, 25)]})
-    reader = _native.CatalogReader(str(root))
-    prompt = json.loads(reader.prompt("A000001"))
-    source = "(program (return (add $index (param.get p0))))"
-    package = json.loads(_native.frozen_package(source, ["0"]))
-    # Fault injection at normalization. Use the real comparator and fallback qualification.
-    broken = json.loads(_native.normalize(source, ["add-zero"], ["0"]))
-    broken["structure"] = "(program (return (int 0)))"
-    with monkeypatch.context() as patch:
-        patch.setattr(_native, "normalize", lambda *args: json.dumps(broken))
-        bad = review(reader, prompt, source, ["0"], package, _native.guest_bytes(), rules=["add-zero"], compare=True)
-    assert bad["rewrite"]["disposition"] == "rejected"
-    state = tmp_path / "training"
-    with closing(Run(root, state, "cpu")) as run:
-        archive = run.archive
-        first = archive.record_audit(bad)
-        assert first == archive.record_audit(bad)
-        run.save()
-        assert archive.record_audit(bad) == first
-        assert run.progress()["pending_rewrite_metrics"]["attempts"] == 0
-        for cursor in (17, 18):
-            archive.record_audit(dict(bad, attempt=dict(cursor=cursor)))
-        interrupted = dict(bad["rewrite"], disposition="inconclusive", detail="comparison worker interrupted",
-                           retry=True)
-        interrupted.pop("comparison")
-        archive.record_audit(dict(bad, rewrite=interrupted))
-        run.save()
-        metrics = saved_status(state)["rewrite_metrics"]
-        assert metrics["comparisons"] == metrics["alerts"]["numeric_disagreement"] == 2
-        assert metrics["inconclusive"] == metrics["retryable"] == 1
-    return state
-
-
-def test_export_window_dedup_and_unavailable_comparison(failure_state, monkeypatch):
-    state = failure_state
-    proc = subprocess.run(["oeis-learn", "export-rewrite-failures", "--state", state,
-                           "--since-generation", "1", "--output", "-"], capture_output=True, check=True)
-    stream = io.BytesIO(proc.stdout)
-    with zipfile.ZipFile(stream) as archive:
-        manifest = json.loads(archive.read("manifest.json"))
-        assert (manifest["since_generation"], manifest["through_generation"]) == (1, 2)
-        assert manifest["occurrences"] == 3 and manifest["cases"] == 2
-        generation = json.loads(archive.read("generations.jsonl"))
-        assert generation["occurrences"] == dict(rejected=2, inconclusive=1)
-        assert generation["rewrite_metrics"]["comparisons"] == 2
-        assert manifest["by_reason"] == dict(numeric_disagreement=1, worker_interrupted=1)
-        assert len([p for p in archive.namelist() if p.startswith("guests/")]) == 1
-        events = list(map(json.loads, archive.read("occurrences.jsonl").splitlines()))
-        assert {e["generation"] for e in events} == {2}
-        assert len({e["audit_id"] for e in events}) == 3
-        assert {e["attempt"]["cursor"] for e in events if e["attempt"]} == {17, 18}
-    assert replay_failures(stream) == dict(cases=2, occurrences=3, diagnostic_only=1, reproduced=1, mismatches=[])
-    assert export_failures(state, 2, io.BytesIO())["cases"] == 0
-    with pytest.raises(ValueError, match="since-generation"):
-        export_failures(state, 3, io.BytesIO())
-    # A changed runtime must never be reported as a successful reproduction.
-    monkeypatch.setattr(_native, "compare_frozen", lambda *a: json.dumps(dict(disposition="agreement")))
-    report = replay_failures(stream)
-    assert report["reproduced"] == 0 and report["mismatches"][0]["index"] == "-3"
-
-
-def test_missing_history_or_guest_stops_export(failure_state, tmp_path):
-    state = failure_state
-    dest = tmp_path / "failure.zip"
-    earlier = (state / "history").rename(tmp_path / "earlier")
-    args = ("export-rewrite-failures", "--state", state, "--since-generation", 0, "--output", dest)
-    failed = command(*args, ok=False)
-    assert failed.returncode and "missing key" in failed.stderr and not dest.exists()
-    earlier.rename(state / "history")
-    report = json.loads(command(*args).stdout)
-    assert report["cases"] == 2 and report["occurrences"] == 4
-    before = dest.read_bytes()
-    with sqlite3.connect(state / "archive.sqlite") as db:
-        db.execute("UPDATE guests SET bytes=x'00'")
-    failed = command(*args, ok=False)
-    assert failed.returncode and "archived guest" in failed.stderr and dest.read_bytes() == before
-
-
-def test_archived_dual_exhaustion_preserves_limits(catalog, tmp_path):
-    root = catalog({"A000001": [(i, i) for i in range(25)]})
-    reader = _native.CatalogReader(str(root))
-    prompt = json.loads(reader.prompt("A000001"))
-    source = "(program (return (add $index (int 0))))"
-    package = json.loads(_native.frozen_package(source, []))
-    package["rules"]["fuel"] = 1
-    data = review(reader, prompt, source, [], package, _native.guest_bytes(), compare=True)
-    rewrite = data["rewrite"]
-    assert rewrite["comparison"].pop("stop_reason") == "dual_exhaustion"
-    rewrite.pop("guest_sha256")
-    rewrite["policy"] = "frozen-comparison/v1"
-    state = tmp_path / "legacy"
-    with Run(root, state, "cpu") as run:
-        run.archive.record_audit(data)
-    archive = io.BytesIO()
-    assert export_failures(state, 0, archive)["by_reason"] == {"dual_exhaustion": 1}
-    assert replay_failures(archive)["reproduced"] == 1
-
-
-def test_corrupt_guest_and_missing_event_are_detected(failure_state):
-    source = io.BytesIO()
-    export_failures(failure_state, 0, source)
-    broken = io.BytesIO()
-    with zipfile.ZipFile(source) as original, zipfile.ZipFile(broken, "w") as modified:
-        for name in original.namelist():
-            modified.writestr(name, b"bad guest" if name.startswith("guests/") else original.read(name))
-    with pytest.raises(ValueError, match="changed guest"):
-        replay_failures(broken)
-    with sqlite3.connect(failure_state / "archive.sqlite") as db:
-        db.execute("DELETE FROM clean_events WHERE generation=1")
-    with pytest.raises(ValueError, match="counts disagree"):
-        export_failures(failure_state, 0, io.BytesIO())
 
 
 def test_comparison_cursor_reuse_and_replay(catalog, tmp_path):
@@ -294,12 +73,16 @@ def test_comparison_cursor_reuse_and_replay(catalog, tmp_path):
         assert fresh["reused"] == 0 and fresh["positions"] == 71
         assert fresh["comparisons"][0]["key"] != left["key"]
         assert rewrite_failures.full_replay(left) is None
-        metrics = RewriteMetrics()
-        metrics.observe_full(left)
-        metrics.observe_full(cached["comparisons"][1])
-        summary = metrics.snapshot(1)
+        from oeis_learn import rewrite_metrics
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE rewrite_counts(channel,rule,metric,n,PRIMARY KEY(channel,rule,metric))")
+            rewrite_metrics.record(db, "training", [left, cached["comparisons"][1]])
+            report = rewrite_metrics.report(db)
+            assert not report["maintenance"]["comparisons"]
+            summary = report["training"]
+            assert summary["by_rule"]["add-zero"]["comparisons"] == 2
         assert summary["agreement"] == 2 and summary["fresh"] == summary["reused"] == 1
-        assert summary["published"] == 71 and summary["supplemental"] == 0
+        assert summary["published"] == 71 and summary.get("supplemental", 0) == 0
 
 
 @pytest.mark.parametrize("effect", ["numeric_disagreement", "invalid_change"])
@@ -473,11 +256,8 @@ def test_rejected_review_restarts_universally_under_the_original_binding(catalog
     root = catalog({entry: [*[(i, 1) for i in range(24)], (1226, 1)], sibling: [(i, 1) for i in range(24)]})
     executable = json.loads(_native.frozen_package(HISTORICAL, []))
     executable["rules"]["fuel"] = 10_000_000
-    reader = _native.CatalogReader(str(root))
-    prompt = json.loads(reader.prompt(entry))
     rules = list(_native.DEFAULT_REWRITE_RULES)
-    selected, history, _, _ = rewrite.select_bound(prompt, HISTORICAL, [], executable, _native.guest_bytes(),
-                                                    rules=rules)
+    selected, history = rewrite.select_bound(HISTORICAL, [], executable, _native.guest_bytes(), rules=rules)
     assert selected != history["original"]
     with FittedReplay(root, tmp_path / "state", rules=rules) as session:
         historical_candidate(session, entry, selected, history)
@@ -602,6 +382,12 @@ def test_default_rewrite_guard_records_recovered_fuel_without_awarding_staged_wo
     with zipfile.ZipFile(path) as archive:
         event = json.loads(archive.read("occurrences.jsonl"))
         assert event["channel"] == channel and event["positions"] == 25
+        broken = io.BytesIO()
+        with zipfile.ZipFile(broken, "w") as modified:
+            for name in archive.namelist():
+                modified.writestr(name, b"bad guest" if name.startswith("guests/") else archive.read(name))
+        with pytest.raises(ValueError, match="changed guest"):
+            replay_failures(broken)
 
 
 def test_late_wrong_value_in_a_mixed_review_still_quarantines_the_trace(catalog, tmp_path, monkeypatch):
