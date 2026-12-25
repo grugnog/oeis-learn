@@ -1177,9 +1177,9 @@ class CurrentArchive(FittedReplay):
     def previous(self, reason):
         """Reset from another complete pair under the same writer lock."""
         self.rejected.append((self.generation, reason))
-        record, self.saved, rejected = self.points.restore(
-            self.db, self.configuration, before=self.generation, projection=(self.index, self.snapshot))
-        self.rejected.extend(rejected)
+        record, self.saved, self.rejected = self.points.restore(
+            self.db, self.configuration, before=self.generation, projection=(self.index, self.snapshot),
+            rejected=self.rejected)
         self.generation = record["generation"]
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")

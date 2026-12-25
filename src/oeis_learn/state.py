@@ -434,8 +434,10 @@ class RecoveryPoints:
                                          (bundle.get("allocation") or {}).get("identity"),
                                          retry_seed=bundle.get("retry_seed"))
 
-    def _select(self, generation=None, *, require_learner=True, before=None, restoring=False):
-        reasons = []
+    def _select(self, generation=None, *, require_learner=True, before=None, restoring=False, rejected=()):
+        # Search state can reject a structurally sound pair after we return it.
+        # Keep those reasons even if there are no older markers to try.
+        reasons = list(rejected)
         markers = self._records()
         numbers = Counter(p.name[:16] for p in markers)
         for path in markers:
@@ -536,18 +538,11 @@ class RecoveryPoints:
                 summary.update(timed_summary(summary, summary["elapsed_seconds"]))
         return summary
 
-    def restore(self, db, expected, *, before=None, projection=None):
+    def restore(self, db, expected, *, before=None, projection=None, rejected=()):
         from .publication import Publisher
 
-        rejected = []
         while True:
-            try:
-                row, saved, reasons = self._select(before=before, restoring=True)
-            except ValueError as exc:
-                if rejected:
-                    raise ValueError(f"no complete recovery pair ({rejected})") from exc
-                raise
-            rejected.extend(reasons)
+            row, saved, rejected = self._select(before=before, restoring=True, rejected=rejected)
             if row["inputs"]["configuration"] != expected:
                 raise ValueError("checkpoint configuration or catalog changed")
             try:

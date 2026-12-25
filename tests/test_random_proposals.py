@@ -52,7 +52,7 @@ def test_same_count_substitution_blocks_restart(catalog, tmp_path):
         prompt, = run.page()
         run.novelty.record(prompt, 128, "(program (return $index))", (5., 1000, False), allocation=run.allocation)
         run.archive.db.execute("UPDATE templates SET digest=?", ("7"*64,))
-    with pytest.raises(ValueError, match="template"):
+    with pytest.raises(ValueError, match="checkpoint template membership differs"):
         with Run(root, source, "cpu"):
             pytest.fail("accepted changed proposal identity")
 
