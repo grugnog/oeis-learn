@@ -1023,3 +1023,56 @@ def test_audit_split_rolls_back_original_on_interrupted_transition(catalog, tmp_
         live.drain()
         assert live.stats()["original_successors"] == live.stats()["audits_finished"] == 1
         assert live.stats()["offered"] == 1
+
+
+def test_reply_releases_replacement_leases_once_after_commit(catalog, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    root = catalog({ENTRY: [(i, i) for i in range(110)]})
+    state = tmp_path / "state"
+    sent = []
+    pool = SimpleNamespace(slots=[], scheduler=SimpleNamespace(depth=lambda _: 0),
+                           dispatch_checks=lambda: None)
+
+    def submit(stage, job):
+        assert not live.db.in_transaction
+        lease = job["lease"]
+        assert reader.execute("SELECT epoch,state FROM work_items WHERE id=?",
+                              (lease.work_id,)).fetchone() == (lease.epoch, "leased")
+        sent.append(job)
+
+    pool.submit = submit
+    with FittedReplay(root, state, detailed=True, slice_limit=32) as live, closing(
+            sqlite3.connect(state / "current.sqlite")) as reader:
+        live.enqueue([proposal()])
+        lease = live.claim()
+        replies = [(live.job(lease), (live.execute(lease), 1, 1))]
+        claim = live.claim
+
+        def interrupted(*args):
+            claim(*args)
+            raise RuntimeError("claim failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(live, "claim", interrupted)
+            with pytest.raises(RuntimeError, match="claim failed"):
+                live.complete_batch(replies, refill=(pool, 1))
+        assert not sent and not live.stats()["slices"]
+        assert live.ledger.get(lease.work_id).state == "ready"
+        lease = live.claim()
+        live.complete_batch([(live.job(lease), (live.execute(lease), 1, 1))], refill=(pool, 1))
+        assert len(sent) == 1 and sent[0]["lease"].cursor == 1
+        assert live.stats()["sql_reply_batches"] == live.stats()["sql_refill_items"] == 1
+        assert not live.stats()["sql_claim_batches"]
+        # An unsent replacement must be interruptible without undoing
+        # the already visible response or leaking a lease.
+        def fail_submit(stage, job):
+            assert not live.db.in_transaction
+            raise OSError("send failed")
+
+        pool.submit = fail_submit
+        with pytest.raises(OSError, match="send failed"):
+            live.complete_batch([(sent[0], (live.execute(sent[0]["lease"]), 1, 1))], refill=(pool, 1))
+        assert live.stats()["slices"] == 2 and live.stats()["ready"] == 1
+        live.drain()
+        assert live.stats()["checked"] == live.stats()["offered"] == 1

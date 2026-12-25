@@ -391,7 +391,7 @@ REVIEWS = ("completed", "remaining", "unavailable", "stale", "reserved")
 WORK = set("""guest_calls fuel positions pairs checked retries reused slices arrivals failed_fits
 groups programs visible_recipients exclusions unresolved sparse spill_bytes pressure_events
 execution_full audits_deferred audits_finished resident_hits page_decodes page_write_bytes owner_probes reclaimed_bytes reclaim_passes live_spills
-comparison_guest_calls comparison_fuel work_added work_removed replaced_groups original_successors
+comparison_guest_calls comparison_fuel sql_refill_items work_added work_removed replaced_groups original_successors
 extension_calls extension_reused extension_failures comparison_positions visible_comparison_positions
 recipient_pages recipient_page_bytes recipient_opens
 maintenance_slices offered sampled used offered_entries sampled_entries used_entries

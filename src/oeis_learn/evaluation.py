@@ -915,38 +915,52 @@ class FittedReplay:
             raise
         return True
 
-    def dispatch_training(self, pool, seats):
-        # Fill only an idle worker's next native batch. Queueing another
-        # batch behind it would take custody from the cancelable ledger.
+    def _training_room(self, pool, seats, *, refill=False):
+        # Only claim the next native batch for an idle seat. Maintenance
+        # admission goes through the normal operator and budget checks.
         idle = seats - sum(s.lane == "check" and bool(s.active) for s in pool.slots)
-        if idle <= 0:
-            return
+        if idle <= 0 or self.storage_blocked:
+            return 0
         review = self.db.execute("SELECT 1 FROM work_items WHERE queue='maintenance' LIMIT 1").fetchone()
+        if review and refill:
+            return 0
         width = 1 if review else 8
-        free = idle * width - pool.scheduler.depth("evaluation")
-        self.dispatch(pool, pool.depth("evaluation") + max(0, free))
+        return max(0, idle * width - pool.scheduler.depth("evaluation"))
+
+    def dispatch_training(self, pool, seats):
+        room = self._training_room(pool, seats)
+        if room:
+            self.dispatch(pool, pool.depth("evaluation") + room)
+        else:
+            pool.dispatch_checks()
+
+    def _claim_into(self, leases, room):
+        for _ in range(room):
+            lease = self.claim("check")
+            if lease is None:
+                break
+            leases.append(lease)
 
     def dispatch(self, pool, capacity):
         free = capacity - pool.depth("evaluation")
+        leases = []
         if free > 0 and not self.storage_blocked:
-            leases = []
             with self._batch("claim", leases):
-                for _ in range(free):
-                    lease = self.claim("check")
-                    if lease is None:
-                        break
-                    leases.append(lease)
-            # Workers can query their pins immediately after submission.
-            # Publish the entire lease set before handing any of it off.
-            for number, lease in enumerate(leases):
-                try:
-                    pool.submit("evaluation", self.job(lease))
-                except BaseException:
-                    self._discard_staging(lease)
-                    with publication_transaction(self.db):
-                        for unissued in leases[number:]:
-                            self.ledger.interrupt(unissued)
-                    raise
+                self._claim_into(leases, free)
+        self._send_leases(pool, leases)
+
+    def _send_leases(self, pool, leases):
+        # Only send after the outer release. A worker can query its pins
+        # immediately, and an unsent lease must remain recoverable.
+        for number, lease in enumerate(leases):
+            try:
+                pool.submit("evaluation", self.job(lease))
+            except BaseException:
+                self._discard_staging(lease)
+                with publication_transaction(self.db):
+                    for unissued in leases[number:]:
+                        self.ledger.interrupt(unissued)
+                raise
         pool.dispatch_checks()
 
     def _discard_staging(self, lease):
@@ -954,12 +968,15 @@ class FittedReplay:
         path.unlink(missing_ok=True)
         path.with_suffix(".request").unlink(missing_ok=True)
 
-    def complete_batch(self, replies):
-        """Publish one contiguous run of successful replies in poll order."""
+    def complete_batch(self, replies, *, refill=None):
+        """Commit a contiguous run of replies and optionally the next leases."""
+        leases = []
         try:
             with self._batch("reply", replies):
                 for job, result in replies:
                     self.complete(job, result, None)
+                if refill:
+                    self._claim_into(leases, self._training_room(*refill, refill=True))
         except BaseException:
             # All savepoints inside this batch have rolled back. Invalidate
             # only the issued epochs, including unread spill files.
@@ -972,6 +989,10 @@ class FittedReplay:
                         self.ledger.interrupt(lease)
                     self._discard_staging(issued)
             raise
+        if leases:
+            if self.sql_profile is not None:
+                self.sql_profile["sql_refill_items"] += len(leases)
+            self._send_leases(refill[0], leases)
 
     def job(self, lease):
         path = self.spool / f"{lease.work_id}-{lease.epoch}"
@@ -1042,6 +1063,7 @@ class FittedReplay:
         data = Counter(dict(self.db.execute("SELECT key,n FROM evaluation_counts")), **self.ledger.stats())
         if self.sql_profile is not None:
             data.update(self.sql_profile)
+            data.setdefault("sql_refill_items", 0)
             data["work_added"], data["work_removed"] = self.db.execute("SELECT * FROM temp.flow").fetchone()
         for key in ("sparse", "pairs", "positions", "checked", "reused", "extension_calls",
                     "extension_reused", "extension_failures", "guest_calls", "retries", "fuel",

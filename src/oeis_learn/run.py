@@ -1021,7 +1021,15 @@ class Run:
             # Never submit downstream work under a tentative publication.
             for batch, rows in groupby(results, key=lambda row: "evaluation" in row[1] and row[3] is None):
                 if batch:
-                    self.archive.complete_batch([(job, result) for _, job, result, _ in rows])
+                    replies = [(job, result) for _, job, result, _ in rows]
+                    # Only an evaluation-only poll can safely refill before
+                    # handling fits, operator requests or shutdown.
+                    refill = None
+                    if (isinstance(results, list) and len(replies) == len(results) and not self.ready_fits
+                            and not self.draining and not getattr(self, "_finishing", False)
+                            and time.monotonic() < self.next_review):
+                        refill = self.workers, self.check_workers
+                    self.archive.complete_batch(replies, refill=refill)
                 else:
                     yield from rows
 
