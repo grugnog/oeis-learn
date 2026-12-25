@@ -10,9 +10,6 @@ from collections import Counter, OrderedDict
 from pathlib import Path
 
 
-LIVE_CACHE = "tested-v2.sqlite"
-
-
 def encode(obj):
     return json.dumps(obj, separators=(",", ":"), sort_keys=True, allow_nan=False).encode()
 

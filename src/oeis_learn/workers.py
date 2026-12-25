@@ -1,6 +1,5 @@
 """Reusable CPU processes. Only the coordinator can complete a search cursor."""
 
-import hashlib
 import json
 import os
 import signal
@@ -16,12 +15,9 @@ from uuid import uuid4
 
 from . import (DEFAULT_CHECK_WORKERS, DEFAULT_FAST_WORKERS, DEFAULT_SOLVER_FIT_SECONDS,
                DEFAULT_SOLVER_WORKERS, _native, validate_solver_fit_seconds)
-from .attribution import reference
 from .native_workers import Endpoint, completion_info
-from .timing import Substeps
-from . import qualification
 
-AUDIT_WALL_SECONDS = 300.0
+RECOVERY_WALL_SECONDS = 300.0
 TRANSPORT_SECONDS = 300.0  # Dispatch and reply watchdog, separate from native execution limits.
 
 
@@ -36,91 +32,7 @@ def fit_inputs(items):
 def native_stage(reader, stage, items):
     if stage in ("fast", "solver"):
         return json.loads(_native.fit_batch(fit_inputs(items), stage == "solver"))
-    if stage == "stateful":
-        return [archived_witness(job, None) for job in items]
-    if stage == "visible":
-        if items and "index_path" in items[0]:
-            return [json.loads(reader.indexed_visible(j["index_path"], j["prompt"]["entry"], j["fit"]["ground"],
-                               j["prompt"]["terms"], j["cursor"], j["probe_serial"])) for j in items]
-        return json.loads(
-            _native.visible_batch(
-                [(j["fit"]["ground"], j["prompt"]["terms"]) for j in items], perfect_only=True
-            )
-        )
-    if stage not in ("admit", "cross_admit"):
-        raise ValueError(f"unknown search stage {stage}")
-    return [audit_job(reader, job) for job in items]
-
-
-WITNESS_POLICY = "visible-loop/v2"
-
-
-def checked_witness(cache, structure, assignment, package, guest, indices):
-    def execute():
-        return _native.stateful_witness(structure, assignment, indices, guest=guest,
-                                        rules=json.dumps(package["rules"]))
-
-    if cache is None:
-        return execute()
-    key = [WITNESS_POLICY, structure, assignment, indices, hashlib.sha256(guest).hexdigest(), package]
-    record = cache.get("loop_witness", key)
-    if record is None:
-        record = cache.put("loop_witness", key, {"witness": execute()})
-    return record["witness"]
-
-
-def archived_witness(job, cache):
-    _native.validate_frozen(job["structure"], job["assignment"], job["wasm"], job["literals"])
-    package = dict(wasm=list(job["wasm"]), literals=job["literals"], rules=job["rules"])
-    return checked_witness(cache, job["structure"], job["assignment"], package, job["guest"], job["indices"])
-
-
-def audit_job(reader, job, report=None, selected=None, cache=None, detail=None):
-    from .rewrite import review
-    prompt, fit = job["prompt"], job["fit"]
-    if reader.revision != prompt["revision"]:
-        raise ValueError("incompatible catalog revision")
-    structure, assignment = fit["structure"], fit["assignment"]
-    executable = job["executable"]
-    package = json.dumps(executable)
-    try:
-        ground = _native.validate_assignment(structure, assignment, fit.get("ground"), package)
-    except ValueError:
-        return None, {"invalid_source": 1}
-    evidence = review(reader, prompt, structure, assignment, executable, _native.guest_bytes(),
-                      report=report, selected=selected, cache=cache, interrupted=job.get("rewrite_fallback"),
-                      validated_ground=ground, compare=job.get("compare_rewrites", False), detail=detail)
-    if detail:
-        detail.finish("evidence")
-    if evidence["qualification"]["eligible"] and "(loop " in evidence["structure"]:
-        indices = [index for index, _ in prompt["terms"]]
-        selected_package = evidence["executable"]
-        guest = _native.guest_bytes()
-        try:
-            evidence["loop_witness"] = checked_witness(cache, evidence["structure"], evidence["assignment"],
-                                                        selected_package, guest, indices)
-        except ValueError:
-            pass  # Leave interrupted diagnostics retryable.
-        else:
-            evidence["loop_witness_policy"] = WITNESS_POLICY
-        if detail:
-            detail.finish("witness")
-    failure = (evidence["qualification"]["first_failure"] or {}).get("error")
-    return evidence, {failure: 1} if failure else {}
-
-
-def interrupted_audit(job, stage, cause):
-    job = dict(job, **job.get("audit_selected", {}))
-    prompt, fit = job["prompt"], job["fit"]
-    indices = job.get("confirmed_indices", [])
-    q = qualification.interrupted(prompt["entry"], prompt["revision"], prompt["terms"], qualification.POLICY,
-                                  indices, job.get("audit_source", ""), job.get("projection_receipt"), cause)
-    rewrite = job.get("rewrite", job.get("rewrite_fallback"))
-    return dict(entry=prompt["entry"], revision=prompt["revision"], prompt=prompt["terms"],
-                structure=fit["structure"], assignment=fit["assignment"], executable=job["executable"],
-                target=json.loads(_native.tokens(fit["structure"])), origin=job.get("origin"),
-                attempt=dict(cursor=job["cursor"], stage=stage), qualification=q,
-                **({"rewrite": rewrite} if rewrite is not None else {}))
+    raise ValueError(f"unknown fitting stage {stage}")
 
 
 def worker(pipe, catalog, handler):
@@ -130,26 +42,16 @@ def worker(pipe, catalog, handler):
     native = handler is native_stage
     reader = None
     evaluator = None
-    cache = None
     previous = Counter()
     profile = os.environ.get("OEIS_PHASE_TIMING") in ("summary", "1")
-    detailed = (os.environ.get("OEIS_PHASE_TIMING") == "1" and os.environ.get("OEIS_HANDOFF_METRICS") == "1")
-    steps = Counter() if detailed else None
     if native:
         _native.clear_tested()
-        _native.clear_indexed()
 
     def metrics():
         if not native:
             return
         current = Counter({f"{stage}.{name}": n for stage, values in json.loads(_native.tested_stats()).items()
                            for name, n in values.items()})
-        if steps:
-            current.update(steps)
-        if cache is not None:
-            current.update(cache.stats)
-            if cache.observed is not None:
-                current.update({"profile.cache." + k: v for k, v in cache.observed.items()})
         if profile and evaluator is not None:
             # Evaluation owns a verifier-only reader and a separate TestedStore.
             # Translate versioned stage names to the portable metric families.
@@ -163,8 +65,6 @@ def worker(pipe, catalog, handler):
                 current["profile.cache." + family(key)] += n
             current.update({"profile.catalog." + k: v
                             for k, v in json.loads(evaluator.verifier.reader.profile_stats()).items()})
-        if reader is not None and profile:
-            current.update({"profile.catalog." + k: v for k, v in json.loads(reader.profile_stats()).items()})
         delta = current - previous
         if delta:
             pipe.send(("tested_metrics", dict(delta), None))
@@ -196,42 +96,21 @@ def worker(pipe, catalog, handler):
                 started_ns = time.monotonic_ns()
                 pipe.send(("started", job["cursor"], started_ns))
                 try:
-                    if stage != "stateful" and reader is None and catalog is not None:
+                    if not native and reader is None and catalog is not None:
                         reader = _native.CatalogReader(catalog)
-                    indexed = traced and stage == "visible" and native and "index_path" in job
-                    admission = traced and native and stage in ("admit", "cross_admit")
-                    if admission:
-                        before = _native.indexed_work()
-                    if indexed:
-                        evaluations_before = reader.visible_evaluations
-                    if cache is None and job.get("tested_path") and native:
-                        from .tested import TestedStore
-                        cache = TestedStore(job["tested_path"])
-                    if "evaluation" in job and native:
+                    if stage == "evaluation" and native:
                         from .evaluation import EvaluationWorker, worker_slice
                         if evaluator is None:
                             evaluator = EvaluationWorker(*job["evaluation"])
                         answer = worker_slice(evaluator, job)
-                    elif stage == "stateful" and native:
-                        answer = archived_witness(job, cache)
-                    elif stage in ("admit", "cross_admit") and native:
-                        def progress(source, receipt, indices):
-                            pipe.send(("audit_progress", (source, receipt, indices), None))
-                        detail = Substeps(steps, "profile." + stage) if detailed else None
-                        answer = audit_job(reader, job, progress, lambda chosen: pipe.send(("audit_selected", chosen, None)),
-                                           cache, detail)
                     else:
                         answer, = handler(reader, stage, [job])
                     finished = time.monotonic_ns()
-                    if admission:
-                        finished = (finished, tuple(n - old for n, old in zip(_native.indexed_work(), before)))
-                    if indexed:
-                        finished = (finished, reader.visible_evaluations - evaluations_before)
                     metrics()
                     pipe.send(("done", [answer], finished))
                 except Exception as exc:
                     detail = str(exc) or type(exc).__name__
-                    if "evaluation" in job:
+                    if stage == "evaluation":
                         import traceback
                         detail = traceback.format_exc()
                     pipe.send(("done", [None], (time.monotonic_ns(), detail)))
@@ -274,10 +153,6 @@ class Slot:
     active: Assignment | tuple = ()
     stage: str = ""
     running: bool = False
-    audit_source: str = ""
-    projection_receipt: str | None = None
-    audit_selected: dict | None = None
-    matched_indices: list = field(default_factory=list)
     incarnation: str = field(default_factory=lambda: uuid4().hex)
     batch: int = 0
     timeout: dict | None = None
@@ -312,40 +187,30 @@ def validate_worker_count(option, count):
 
 
 class Workers:
-    stages = ("fast", "solver", "evaluation", "visible", "admit", "cross_admit", "stateful")
+    stages = ("fast", "solver", "evaluation")
 
     def __init__(self, catalog, *, fast_workers=DEFAULT_FAST_WORKERS, solver_workers=DEFAULT_SOLVER_WORKERS,
-                 check_workers=DEFAULT_CHECK_WORKERS, handler=native_stage, on_verified=None, on_failures=None,
-                 index_path=None, solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, run_id=None, timing=None):
+                 check_workers=DEFAULT_CHECK_WORKERS, handler=native_stage,
+                 solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS, run_id=None, timing=None):
         validate_worker_count("--fast-workers", fast_workers)
         validate_worker_count("--solver-workers", solver_workers)
         validate_worker_count("--check-workers", check_workers)
         self.catalog = catalog
         self.handler = handler
-        self.on_verified = on_verified
-        self.on_failures = on_failures
         self.flow = Counter()
         self.tested_metrics = Counter()
-        self.tested_path = None
-        self.index_path = index_path
         self.timing = timing if timing is not None and timing.enabled else None
         if self.timing is not None:
             self.timing.counters.setdefault("empty_reply_queues", 0)
             self.timing.counters.setdefault("results_on_wakeup", 0)
-            if handler is native_stage and os.environ.get("OEIS_PHASE_TIMING") in ("1", "summary"):
+            if handler is native_stage and self.timing.details and os.environ.get("OEIS_PHASE_TIMING") == "1":
                 # Zero deltas do not travel over the wire. Mark enabled counters
                 # so an idle window remains distinguishable from a missing pass.
                 self.flow.update(dict.fromkeys((
-                    "indexed.local_hits", "indexed.shared_hits", "indexed.executions",
-                    "shared.reads", "shared.read_bytes", "shared.write_bytes",
-                    "catalog.group_hits", "catalog.group_reads",
+                    "wasm.compilations", "wasm.compile_ns", "wasm.module_hits", "wasm.prepared_hits",
+                    "wasm.executions", "wasm.execute_ns", "wasm.guest_instances", "wasm.program_instances",
+                    "wasm.instance_ns", "wasm.warm_memory_reuses", "cache.read_offcpu_ns", "cache.write_offcpu_ns",
                 ), 0))
-                if self.timing.details:
-                    self.flow.update(dict.fromkeys((
-                        "wasm.compilations", "wasm.compile_ns", "wasm.module_hits", "wasm.prepared_hits",
-                        "wasm.executions", "wasm.execute_ns", "wasm.guest_instances", "wasm.program_instances",
-                        "wasm.instance_ns", "wasm.warm_memory_reuses", "cache.read_offcpu_ns", "cache.write_offcpu_ns",
-                    ), 0))
         # Startup sizing uses handoff counts too. Keep per-message profiling
         # restricted to the requested profile, including on replacement workers.
         self.profile_transport = self.timing is not None and os.environ.get("OEIS_HANDOFF_METRICS") == "1"
@@ -355,8 +220,6 @@ class Workers:
         self.run_id = run_id
         self.solver_fit_seconds = validate_solver_fit_seconds(solver_fit_seconds)
         self.last_wake_reason = None
-        self.pending_audits = Counter()
-        self.reserved_recipients = set()
         self.scheduler = _native.Scheduler()
         self.jobs, self.handles = {}, count()
         self.session_start_ns = time.monotonic_ns()
@@ -364,15 +227,7 @@ class Workers:
         self.slots = []
         self._resources = ExitStack()
         self._vacant = set()
-        self.pages = None
         try:
-            if handler is native_stage:
-                # Share only among workers in this run, including replacements.
-                # Anonymous RAM pages disappear even if the owner is killed.
-                fd = os.memfd_create("oeis-indexed")
-                self._resources.callback(os.close, fd)
-                os.fchmod(fd, 0o600)
-                self.pages = f"/proc/{os.getpid()}/fd/{fd}"
             self.io = _native.Supervisor(measured=self.profile_transport)
             self._selector = self._resources.enter_context(DefaultSelector())
             self._selector.register(self.io, EVENT_READ)
@@ -383,17 +238,8 @@ class Workers:
             self.close()
             raise
 
-    @property
-    def ordinary_since_optional(self):
-        return self.scheduler.ordinary
-
-    @ordinary_since_optional.setter
-    def ordinary_since_optional(self, value):
-        self.scheduler.ordinary = value
-
     def _start(self, lane):
-        ep = Endpoint(self.io, worker, self.catalog, self.handler, pages=self.pages,
-                      probe=self.profile_transport)
+        ep = Endpoint(self.io, worker, self.catalog, self.handler, probe=self.profile_transport)
         try:
             self._selector.register(ep.sentinel, EVENT_READ, ep)
             index = self.scheduler.open(ep.id, lane)
@@ -417,27 +263,7 @@ class Workers:
             self._restore_slots()
         self.slots.append(self._start(lane))
 
-    @staticmethod
-    def audit_key(entry, fit):
-        return entry, fit["structure"], tuple(fit["assignment"])
-
-    def track_audit(self, stage, job, delta):
-        if stage in ("admit", "cross_admit") and "fit" in job:
-            key = self.audit_key(job["prompt"]["entry"], job["fit"])
-            self.pending_audits[key] += delta
-            if not self.pending_audits[key]:
-                del self.pending_audits[key]
-            if job.get("reserved"):
-                recipient = job["prompt"]["entry"]
-                if delta > 0:
-                    self.reserved_recipients.add(recipient)
-                else:
-                    self.reserved_recipients.remove(recipient)
-            if self.timing is not None and self.timing.enabled and stage == "cross_admit":
-                self.timing.qualifications.capacity(delta, len(self.reserved_recipients))
-
     def submit(self, stage, job):
-        self.track_audit(stage, job, 1)
         key = next(self.handles)
         self.scheduler.submit(stage, key)
         self.jobs[key] = job
@@ -516,10 +342,6 @@ class Workers:
             batch = [job.copy() for job in batch]
             for job in batch:
                 job.pop("origin", None)
-                if stage in ("admit", "cross_admit", "stateful") and self.tested_path:
-                    job["tested_path"] = self.tested_path
-        if stage == "visible" and self.index_path:
-            batch = [dict(job, index_path=self.index_path) if "probe_serial" in job else job for job in batch]
         if handoffs:
             handoffs.observe(stage, "prepare_ns", time.monotonic_ns()-slot.metric_dispatch)
         if slot.lane == "solver":
@@ -528,23 +350,7 @@ class Workers:
             slot.process.send(stage, batch, wall=TRANSPORT_SECONDS, fit=self.solver_fit_seconds,
                               identity=identity, measured=measured)
         else:
-            wall = AUDIT_WALL_SECONDS if stage in ("admit", "cross_admit") else TRANSPORT_SECONDS
-            slot.process.send(stage, batch, wall=wall, measured=measured)
-
-    def publish_audit(self, stage, job, evidence):
-        if self.timing is not None:
-            self.flow[stage + ".published"] += 1
-        if "origin" in job:
-            evidence["origin"] = dict(job["origin"], reference=reference(
-                evidence["entry"], evidence["structure"], evidence["assignment"]))
-        if stage == "cross_admit" and "origin" in evidence:
-            evidence["origin"]["audit_lane"] = "reserved" if job.get("reserved") else "general"
-        if "proposal_source" in job:
-            first = self.on_verified(evidence, source=job["proposal_source"])
-        else:
-            first = self.on_verified(evidence)
-        if self.timing is not None and self.timing.enabled:
-            self.timing.solver.published(job.get("cursor"), stage, evidence["qualification"]["eligible"], first)
+            slot.process.send(stage, batch, wall=TRANSPORT_SECONDS, measured=measured)
 
     def receive(self, slot, event, data, error):
         if event == "tested_metrics":
@@ -554,30 +360,12 @@ class Workers:
                 else:
                     self.tested_metrics[key] += value
             return []
-        if event in ("started", "done", "audit_selected", "audit_progress") and not slot.active:
+        if event in ("started", "done") and not slot.active:
             if self.timing is not None:
                 self.flow[slot.lane + ".trailing"] += 1
             return []
-        if event == "audit_selected":
-            # Recovery checkpoints contain the original job. An in-flight
-            # comparison or completed audit belongs only to this worker attempt.
-            slot.audit_selected = data
-            return []
-        if event == "audit_progress":
-            slot.audit_source, slot.projection_receipt, indices = data
-            slot.matched_indices.extend(indices)
-            return []
         handoffs = self.timing.handoffs if self.timing is not None else None
-        stamp, failure, evaluations = completion_info(error) if event == "done" else (error, None, None)
-        # The scaler may have finished while this measured batch was running.
-        if handoffs and evaluations is not None:
-            if slot.stage in ("admit", "cross_admit"):
-                hits, executions = evaluations
-                handoffs.counts[f"{slot.stage}.index_hits"] += hits
-                handoffs.counts[f"{slot.stage}.index_executions"] += executions
-            else:
-                handoffs.counts["indexed_probes_sampled"] += 1
-                handoffs.counts["indexed_evaluations_sampled"] += evaluations
+        stamp, failure = completion_info(error) if event == "done" else (error, None)
         if handoffs:
             handoffs.reply(slot, event, data, stamp)
             if failure:
@@ -589,10 +377,6 @@ class Workers:
             slot.serving_at = stamp
             if slot.stage in ("fast", "solver"):
                 self.tested_metrics["fit.started." + slot.stage] += 1
-            slot.audit_source = ""
-            slot.projection_receipt = None
-            slot.audit_selected = None
-            slot.matched_indices.clear()
             if data != slot.active[0]["cursor"]:
                 raise ValueError("worker cursor mismatch")
             return []
@@ -615,26 +399,9 @@ class Workers:
                     self.flow[group+".completed"] += 1
                     self.flow[group+".service_ns"] += duration
         slot.finish_service(stamp)
-        self.track_audit(slot.stage, job, -1)
-        if slot.stage in ("admit", "cross_admit"):
-            if answer is not None and self.handler is native_stage:
-                evidence, failures = answer
-                if failures and self.on_failures is not None:
-                    self.on_failures(failures)
-                if evidence is not None and self.on_verified is not None:
-                    self.publish_audit(slot.stage, job, evidence)
-                elif self.timing is not None and self.timing.enabled:
-                    self.timing.solver.pending.pop(job["cursor"], None)
-            elif answer is not None and self.on_verified is not None:
-                self.on_verified(answer)
-            answer = None
-            if failure:
-                job = dict(job, audit_selected=slot.audit_selected or {}, confirmed_indices=list(slot.matched_indices),
-                           audit_source=slot.audit_source, projection_receipt=slot.projection_receipt)
-        elif slot.stage == "solver" and self.timing is not None:
+        if slot.stage == "solver" and self.timing is not None:
             self.timing.solver_arrivals.pop(id(job), None)
         slot.active.popleft()
-        slot.audit_selected = None
         if not slot.active:
             if slot.assigned_at is not None:
                 slot.assigned_ns += time.monotonic_ns() - slot.assigned_at
@@ -695,7 +462,6 @@ class Workers:
                 self.flow[slot.stage + ".exited"] += 1
                 self.flow[slot.stage + (".timeout" if slot.timeout else ".lost")] += 1
                 self.flow["unresolved_cache_deltas"] += 1
-            self.track_audit(slot.stage, slot.active[0], -1)
             job = slot.active.popleft()
             if slot.stage == "solver" and self.timing and self.timing.enabled:
                 arrival = self.timing.solver_arrivals.pop(id(job), None)
@@ -713,9 +479,6 @@ class Workers:
                     self.flow["solver.timeout_ns"] += elapsed
                     if sample["cause"] == "solver_wall_timeout":
                         self.flow["solver.wall_timeouts"] += 1
-            if slot.running and slot.stage in ("admit", "cross_admit"):
-                job = dict(job, audit_selected=slot.audit_selected or {}, confirmed_indices=slot.matched_indices,
-                           audit_source=slot.audit_source, projection_receipt=slot.projection_receipt)
             results.append((slot.stage, job, None, slot.timeout or "worker_failure"))
         if slot.active and self.timing is not None:
             self.flow[slot.stage + ".requeued"] += len(slot.active)
@@ -839,11 +602,8 @@ class Workers:
         )
 
     def pending(self):
-        handles = self.scheduler.pending([s for s in self.stages if s != "stateful"])
+        handles = self.scheduler.pending(list(self.stages))
         return sorted(((s, self.jobs[k]) for s, k in handles), key=lambda pair: pair[1]["cursor"])
-
-    def pending_probes(self):
-        return {self.jobs[k]["audit_id"] for _, k in self.scheduler.pending(["stateful"])}
 
     def close(self):
         while self.slots:
@@ -852,21 +612,6 @@ class Workers:
                 self._stop(slot)
         self._resources.close()
         self.io = None
-
-
-def replay_evidence(reader, entry, revision, wasm, literals, rules, guest, qualification, prompt):
-    package = json.dumps(dict(wasm=list(wasm), literals=literals, rules=rules))
-    result = json.loads(reader.qualify(entry, revision, package, guest, policy=qualification["policy"], prompt=prompt))
-    if "possible_extension" in qualification and result["stop_reason"] == qualification["stop_reason"]:
-        from .qualification import probe_extension
-        result["possible_extension"] = probe_extension(reader, result, package, guest)
-    if result != qualification:
-        operational = {"source_unavailable", "source_conflict", "worker_interrupted", "worker_failure"}
-        if qualification["stop_reason"] in operational or result["stop_reason"] in operational:
-            return dict(result, kind=result["band"], outcome="pass" if result["eligible"] else result["stop_reason"],
-                        recorded=qualification, replay_changed=True)
-        raise ValueError("replayed qualification differs from archived evidence")
-    return dict(result, kind=result["band"], outcome="pass" if result["eligible"] else result["stop_reason"])
 
 
 def recovery_stage(reader, stage, jobs):
@@ -882,8 +627,6 @@ def recovery_stage(reader, stage, jobs):
         return [(prompts, None)]
     if stage == "recover_prompt":
         return [reader.prompt(job["cursor"])]
-    if stage == "replay_audit":
-        return [replay_evidence(reader, job["cursor"], **job["evidence"])]
     raise ValueError(f"unknown recovery stage {stage}")
 
 
@@ -892,7 +635,7 @@ class RecoveryInterrupted(ValueError):
 
 
 class RecoveryWorker:
-    """Isolate catalog reads and replay with a wall deadline."""
+    """Isolate catalog reads with a wall deadline."""
     def __init__(self, catalog, stopped, *, timing=None):
         self.catalog = catalog
         self.stopped = stopped
@@ -926,7 +669,7 @@ class RecoveryWorker:
 
     def call(self, stage, entry, *, wall_seconds=None, **payload):
         if wall_seconds is None:
-            wall_seconds = AUDIT_WALL_SECONDS
+            wall_seconds = RECOVERY_WALL_SECONDS
         if self.slot is None:
             self.slot = Endpoint(_native.Supervisor(), worker, self.catalog, recovery_stage)
         self.check_stop()
@@ -957,7 +700,7 @@ class RecoveryWorker:
             if event == "closed":
                 raise interrupted(f"interrupted recovery worker at {stage} for {entry}; restart to retry")
             if event == "done":
-                _, error, _ = completion_info(error)
+                _, error = completion_info(error)
                 if error is not None:
                     raise ValueError(f"{stage} for {entry}: {error}")
                 return answers[0]
