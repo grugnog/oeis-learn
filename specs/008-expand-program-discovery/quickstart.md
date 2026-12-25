@@ -87,6 +87,24 @@ appears in `retry_timing` after a noisy repeat. Missing or inconsistent
 CPU counters put the comparison in `unverified_timing`. Both retain
 correctness results. Resume requires an unchanged driver and inputs.
 
+For the public CPU controls, run the following commands in sequence.
+Both resume in place with identical inputs. The paired arrival study uses a
+synthetic schedule. Its independent control checks the same recipients
+without publishing evidence or training. The scheduling study isolates
+cross-wave reuse, forces staged worker replies and varies service slices.
+
+```bash
+controls=$(mktemp -d)
+python "$D/arrivals.py" "$controls/arrivals"
+python "$D/scheduling.py" "$controls/scheduling"
+```
+
+Inspect `summary.json` and each saved pair. In the paced panel, compare
+external arrivals waiting for admission, runnable work, suspended work and
+age separately. A drained queue can still contain recoverable obligations.
+The [local results](results.md#paired-arrivals-and-scheduling-controls) give
+the expected counts, order reversal and timing limitations.
+
 Use [the private panel instructions](comparisons.md) to create
 `PACK`. With the original exports in `EXPORT`, provide a fresh private
 directory `RANGES` for derived files. These two commands check correctness.
@@ -265,9 +283,13 @@ the ordinary writer environment. Maintenance and comparison are off.
 No live activation, migration, archive sweep, traces or extra passes
 are scheduled.
 
-Allow 75 seconds for warmup and at least the time needed for automatic
-sizing to settle, then 90 seconds for measurement. Image preparation,
-catalog checks, loading, exit save and verification add wall time.
+The two scheduled windows total 2 minutes 45 seconds. Count warmup
+from the first live training report. It lasts at least 75 seconds and
+continues until the worker split settles and both decoding and optimizer
+steps advance. Measurement runs for 90 seconds, rounded up to the next
+progress report. The image build, seed preparation, catalog checks,
+private restore, exit save and verification add wall time. The elapsed
+clock printed for the system pass excludes the initial image and seed.
 Use Ctrl-C to stop and the identical command to resume the same study.
 A completed pass is reusable. A partial pass gets a fresh copy. A changed
 model or build needs a new output directory. Keep the private seed and

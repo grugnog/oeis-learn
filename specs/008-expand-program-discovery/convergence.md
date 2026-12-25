@@ -121,3 +121,63 @@ HIP acceptance run remain outstanding.
 
 Whitespace checks and Rust formatting checks passed on all changed files.
 The workspace-wide formatting check still reports 19 untouched files.
+
+## Phases 13 and 14
+
+The [Phase 13 review](https://github.com/grugnog/oeis-learn/commit/fdbc5e24)
+and [Phase 14 patch](https://github.com/grugnog/oeis-learn/commit/a69d8eaf2bf608c728aedbdc994b00198af84df9)
+raised 35 findings against the same implementation. Each identified a
+gap in the product, tests or study. The following qualifications matter
+when interpreting their proposed fixes.
+
+* **T254 is a partial false positive.** Eight items can be one running
+  native batch. The previous [overlap experiment](results.md) left 101
+  groups outstanding at the last optimizer update with one item per
+  worker and 1–3 with eight. The counts survived interference checks
+  for correctness, while the wall times did not support ranking speed.
+  Keep a single batch for an idle training worker. Stop refilling behind
+  busy workers. Use one item per idle seat when maintenance needs
+  cancellation. Include evaluation in pressure, sampling and handoffs.
+* **T251 identifies real locking behavior.** The collision percentages
+  are estimates of a hash collision, with no measurement of how long a
+  worker actually waited. Short transactions and exact binding claims
+  remove collisions across unrelated programs while maintaining the
+  shared-call invariant. No measured speedup is attributed to this fix.
+* **T244 concerns reproducibility on the newer cache layout.** The
+  original receipt remains evidence at its [producing revision](results.md#scheduling-and-source-controls).
+  The old harness could no longer isolate the new reuse paths. The
+  [new controls](results.md#paired-arrivals-and-scheduling-controls)
+  check actual calls, verdict reuse and bytes sent through staging.
+* **T252 and T256 cover different readers.** Implicit selection must find
+  a usable training pair, even on a managed installation with retained
+  history under an earlier epoch. A benchmark with two named generations
+  needs just the authenticated status images. Historical model queries
+  can use a verified compact scoring copy after the optimizer has rotated.
+
+### Dispositions
+
+| Review | Change and local check |
+| --- | --- |
+| T222 | Choose active and related support using assignment, rules, visible policy and frozen binding. The independent Rust rebuild uses the same order. Changing another entry's last hidden value preserves the original refit, edits and RNG after a save. |
+| T223, T233 | Keep ordered requests and corrections charged through consumption. Merge newly settled origins and recipients behind a held lease. Deliver bounded batches with headroom for the first reply and for returning repairs. Check a held head, rejected intake, restart before and after consumption and empty queue bytes. |
+| T224 | Preserve the attempted entry independently of the recipient during review and migration. Compare the original target and applicable survivors before restricting publication. Check the last position of the longer origin, missing inputs, fallback and both decisions in a mixed rejection. |
+| T225 | Keep complete attestations with the allowance they used. For a changed input, retain the authenticated prefix only to the first retry outside the new lease. An append after a 256M success resumes at position 40 and needs explicit extra fuel again. A truncation retains the compatible 40 pairs. |
+| T226 | Split original bindings into separate obligations inside the existing reservation. Each can progress and park independently. The one-slot test repairs both originals after restart and verifies all four binding and recipient associations. |
+| T227 | Recheck source identity at lookup, fresh verification, reuse, cache write and publication. A vanished or replaced input yields a local unresolved result. Changing one source during the cache write preserves its 13-position cursor and its healthy sibling. |
+| T228, T239, T251 | Recompute a corrupt derived bucket without trusting any of its answers. Reuse a per-worker connection. Update the logical byte budget on every write, consult liveness outside the writer and reclaim dead links and unpinned pages in bounded transactions. Test concurrent owners, a warm reader with a writer, damaged-page trainer restart, all-live pressure, repair and release. |
+| T229 | Sync parent entries, immutable files and manifests before acknowledging a commit or unlinking predecessors. The range pointer can be rebuilt from the pinned projection. Inject failure around first save, range sync, compaction, retirement and commit. |
+| T230, T241 | Validate completed fits, policy, executable limits, pending cursor collisions, original lineage and retry inputs before accepting the pair. A malformed but correctly addressed queue falls back in both status and training. Versioned subset draws depend on search seed and cursor. Recorded older seeds still replay. |
+| T231 | Include mandatory repairs in activation preview and restore even with maintenance disabled. A full page of already completed repairs cannot hide a later one. Test actual activation, blocked enrollment and one eventual repair. |
+| T232 | Compare only newly settled windows after a layout retry. Accept compatible redelivery once and reject contradictory data. Check disjoint layouts through restart with exactly one original receipt per applicable source. |
+| T234, T237 | Bind once-only enrollment to its committed image, ancestry and watermark. A branch reusing rowids cannot inherit the request. Use indexed historical priority, entry rotation and saved waiting ages, including a capped entry at row 65 and a long residual on one seat. |
+| T235 | Share migration originals and link each attestation to its own provenance. Re-attestation contributes no new proposals. Two activations over 69 recipients preserve lineage and repeat counts without quadratic expansion. |
+| T236 | A drain with no runnable owner reports the blockage and saves the waiting fit. The CLI test fills both reserves, exits with two parked owners and one fit, then repairs and admits it exactly once. |
+| T238 | Seal recipient pages once, seek comparisons by proposal and offset and keep sparse repair cursors separate. Bound setup by bytes and shrink batches on pressure. With 7,000 bytes, 129 unavailable sources no longer hide a final healthy recipient. Check the page crossing in a 3,250-position comparison and suspension when one position cannot fit. |
+| T240, T244 | Run both [CPU controls](results.md#paired-arrivals-and-scheduling-controls) apart from other tests. Keep the private timing series and distinguish synthetic service pressure, unresolved layouts and device acceptance. |
+| T242, T243 | Use the committed repeat aggregate for all projections. Track active membership separately from fresh first discoveries and their clock. Test inherited-only saves, review catch-up, offline withdrawal and resumption. |
+| T245, T246 | Charge sparse observations and tier attempts at execution. Keep reused evidence visible without charging its history again. Supported counters start at zero. Test interrupted probes, quiet periods, the first nonempty window and reuse across profile boundaries. |
+| T247, T249 | Exercise the production parent and mutation path. A visible guard precedes corrections, including probes for missed recipients. Count overlapping full comparisons once. A visible veto transfers pending feedback to the original. A hidden-only veto leaves it alone. Edits on revoked parents reopen their originals. |
+| T248 | A worker interruption cannot become a sparse observation. Resume it at the unresolved cursor, reject malformed cached or incoming verdicts and verify a clean probe leaves existing support active without a conflict. |
+| T250 | Resolve active provenance and rebuild selection from surviving proposals. Preserve distinct audit and qualification lists. Check entry status and replay after one shared proposal loses support. |
+| T252, T253 | Share recovery selection across managed startup, profile capture and current readers. Handle an unreadable learner and compacted work. Store summary separately and reuse the learner on unchanged offline saves. Rotate superseded full models only after verifying the fallback and the scoring replacement. Keep pre-existing bundles when a compact digest is unavailable. |
+| T255, T256 | Capture opt-in save and restore phases and bytes, recursive history and page footprint, and execution storage in the portable report. Ignore symlinks. Check the archive round trip and prove named benchmark endpoints never open learner blobs. |

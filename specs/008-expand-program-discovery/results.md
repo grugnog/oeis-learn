@@ -350,7 +350,8 @@ python specs/008-expand-program-discovery/study/verification_comparison.py time 
 ### Scheduling and source controls
 
 Scheduling receipt `0b7580b4c83fd4015c9da00a9c1b453992c59987291d76f95a8ae2d0bd379e6c`
-covered two reversed orders on a 99-entry panel. Each of the six controls
+used the [driver and cache layout at a06bf2f9](https://github.com/grugnog/oeis-learn/tree/a06bf2f92c8880ffe6b160449fe05464372610b8/specs/008-expand-program-discovery/study).
+It covered two reversed orders on a 99-entry panel. Each of the six controls
 accepted 36 proposals in two waves, coalescing 18 into three executions
 per wave. Each produced exactly the 74 expected entries and zero pending.
 Cold work used 305 calls and 7,925 comparisons. Warm reuse reduced the
@@ -881,7 +882,7 @@ needed for the rule decision.
 
 ## Convergence review
 
-See [the dispositions for T165–T221](convergence.md) for the additional
+See [the dispositions for T165–T256](convergence.md) for the additional
 recovery tests, retry paths, storage and reporting measurements, and
 format boundaries. The [original-input checks](rewrites.md#convergence-check-of-actual-original-inputs-t175-and-t196)
 supersede use of the incremental simplifier result as evidence of direct
@@ -889,3 +890,92 @@ agreement. The [revised policy evidence](policy-evidence.md) separates
 targets with and without archived answers supplied to the search. Neither
 these CPU checks nor the [live retrieval measurements](related-evidence.md)
 support changing the default allocation or claiming device acceptance.
+
+## Paired arrivals and scheduling controls
+
+The [public CPU controls](quickstart.md#fixed-input-evaluation) at
+[65c3299a](https://github.com/grugnog/oeis-learn/commit/65c3299a)
+ran sequentially on the release extension with no other tests or builds
+scheduled alongside them. Each study also checked for host interference.
+These are sensitivity tests of fixed fits. Neither includes a learner,
+a device, nor a memory traffic counter.
+
+### Paced arrivals (T240)
+
+**The durable evaluator built a longer queue and took longer to drain it
+in every pair.** Both designs reached the same recipients, delivered the
+same result per input and agreed on every expected verdict. A single
+service slot could not keep up with even the lightest burst of arrivals
+in this panel. This result warrants checking whether real workers can
+keep up with the HIP producer. It does not establish sustainable capacity.
+
+Study `ac0cfa84663a9a3315618adaebaf0f98df921ae27bb8b68e9157a499dc23a9d5`
+used two orders (seeds 8 and 19), an intake limit of 12 and 36 arrivals.
+The same six inputs repeat, including duplicate bindings, an origin
+miss, a sparse source and a slow loop. The rates are synthetic. The
+591/s estimate is based on the overnight count. The burst releases 32
+at time zero and four at 54 ms. Compilation was warm and simplification
+off. Each warm arm first processed the panel outside the clock, retaining
+its own cache and six prior unresolved items.
+
+Each arm accepted 36 fits, completed 30, recorded 168 checks and drained
+all runnable work with no pending recipient checks. Six loops exhausted
+visible fuel on a distant layout. They remain unresolved. The owner
+verified that the parked count survived save and restore outside the
+timed interval. The independent evaluator uses an in-memory queue and
+complete-result cache, with no durable publication. The owner's time
+includes scheduling, ledger writes, publication and per-slice observations.
+The difference cannot be assigned to a particular component.
+
+The table gives ranges across the two clean observations per arm.
+Three more pairs recorded competing CPU activity and were repeated.
+Each saved series samples intake and service boundaries. Backlog at the
+last release uses the last preceding sample plus arrivals due by that
+release. Outside counts those still awaiting admission. Age is the peak
+age of the oldest waiting or active arrival. Drain runs from the last
+release until no runnable work remains. Pressure counts intake attempts
+that left work outside, so it depends on service granularity.
+
+| Release | Cache | Arm | Backlog | Outside | Age ms | Drain ms | Pressure | Total ms |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 295.5/s | cold | owner | 35 | 23 | 859–875 | 869–884 | 48 | 988–1003 |
+| 295.5/s | cold | independent | 27 | 15 | 201–205 | 197–202 | 20 | 316–320 |
+| 295.5/s | warm | owner | 34–35 | 22–23 | 721–786 | 733–801 | 46 | 851–919 |
+| 295.5/s | warm | independent | 21 | 9 | 140–151 | 136–148 | 14–15 | 255–266 |
+| 591/s | cold | owner | 36 | 26–28 | 945–981 | 961–997 | 48 | 1020–1056 |
+| 591/s | cold | independent | 33 | 21 | 260–274 | 259–273 | 21 | 318–332 |
+| 591/s | warm | owner | 35 | 29 | 838–843 | 848–857 | 47 | 908–917 |
+| 591/s | warm | independent | 27 | 15 | 185–193 | 183–191 | 20 | 243–251 |
+| 1,182/s | cold | owner | 36 | 35 | 858–900 | 875–915 | 49 | 905–944 |
+| 1,182/s | cold | independent | 34 | 22 | 281–287 | 280–286 | 23 | 310–316 |
+| 1,182/s | warm | owner | 36 | 35 | 774–776 | 787–789 | 47–48 | 817–819 |
+| 1,182/s | warm | independent | 33 | 32 | 207–215 | 207–214 | 20 | 236–244 |
+| 32 + 4 | cold | owner | 36 | 24 | 826–873 | 824–876 | 50 | 878–930 |
+| 32 + 4 | cold | independent | 33 | 21 | 266–308 | 249–300 | 24 | 303–354 |
+| 32 + 4 | warm | owner | 36 | 24–36 | 765–817 | 766–822 | 49 | 820–876 |
+| 32 + 4 | warm | independent | 27 | 15 | 200–205 | 185–194 | 24 | 239–248 |
+
+### Scheduling and sharing (T244)
+
+Study `37d723c3695bee240e5ded18c91cb389fd20dad7857e9811be704d34820b23c2`
+reversed six arms across two seeds. Both orders and their retries saw
+other CPU activity or throttling. Retain counts only. All six controls
+delivered the 36 proposals in two waves of 18 and recovered exactly the
+74 expected entries, the model seed and zero pending obligations.
+
+* Each wave checked 98 recipients. Cold execution compared 7,925 pairs
+  with 305 guest calls (299 with shorter distributed slices). Reuse
+  avoided all pairs and guest calls on the second wave. Isolating the
+  index, execution pages and published verdicts brought the second wave
+  back to 7,925 pairs and 305 calls with zero reuse.
+* Forced staging sent 120,512–120,553 bytes through the production file
+  path per run. Counts matched the bytes received. The other arms staged
+  nothing.
+* With three workers, switching the cold slice limit from 256 to 12
+  positions raised handoffs from 6 to 33 and peak age from 10–11 to
+  64–65 scheduler ticks. Across all arms the sampled peak outstanding
+  ledger size was 14,543–27,912 logical bytes, excluding storage overhead.
+
+Keep cross-wave reuse and the ordinary slice size pending the
+[workstation check](#workstation-decision). No wall-time ranking or
+device acceptance follows from this control.
