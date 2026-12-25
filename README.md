@@ -534,3 +534,11 @@ version for old reports, bit-ranking queries, preserved model digests and
 cold evidence. The current reader never resumes a format-6 run in place.
 See the [older revision guide](specs/004-harden-discovery/quickstart.md#historical-revisions)
 for earlier layouts.
+
+For a large archive, pass `--stage PATH` to both `migrate --preview` and
+`migrate --apply DIGEST` to reuse the reviewed rebuild. Choose a fresh
+private sibling of the destination on the same filesystem. Keep the stage
+through any retries. Without it, apply repeats preparation. Read the JSON
+report on stdout and watch phases, event counts and copy progress on stderr
+(`--no-progress` disables these). Use `--workers 1` to cap proof checks at
+one process. Review a fresh preview after changing builds or staging mode.

@@ -71,22 +71,32 @@ previous revision and inventory before reusing a verified prefix.
 Supply `OLD` as a stopped disposable format-6 save and `CATALOG` as its
 authenticated pinned catalog, including original files. A metrics export is
 insufficient. Keep a manifest of OLD before the exercise. Use a fresh
-destination. Inspect the preview before supplying its digest.
+destination. Inspect the preview before supplying its digest. The following
+example keeps the prepared work so apply can skip rebuilding the archive.
+Set `WORK` to a private directory with space for the stage, the working
+copy, publication, rollback assets and temporary files.
 
 ```bash
 : "${OLD:?set a stopped fixture path}" "${CATALOG:?set the matching catalog path}"
-sandbox=$(mktemp -d)
+sandbox=$(mktemp -d "${WORK:?set a writable migration parent}/migration.XXXXXXXX")
 new="$sandbox/current"
-oeis-learn migrate --state "$OLD" --catalog "$CATALOG" --destination "$new" --preview
+stage="$sandbox/prepared"
+oeis-learn migrate --state "$OLD" --catalog "$CATALOG" --destination "$new" \
+  --stage "$stage" --preview > "$sandbox/preview.json"
+cat "$sandbox/preview.json"
 ```
 
 Confirm historical totals, proven current proofs, pending coverage,
-unsupported inputs and changes to donor and training availability. Then set
-`PREVIEW` to the displayed digest and run the following on the fixture.
+unsupported inputs and changes to donor and training availability. Check
+`pending.blockers` and available space against `storage_estimate_bytes`.
+The estimate includes the stage. Allow additional space for WAL, temporary
+sorts and future training. Stop on any blocker and resolve it on the source
+before preparing a new preview. Set `PREVIEW` to the reviewed digest and
+run the following on the fixture with the same build, paths and policy.
 
 ```bash
 oeis-learn migrate --state "$OLD" --catalog "$CATALOG" --destination "$new" \
-  --apply "${PREVIEW:?use the reviewed preview digest}"
+  --stage "$stage" --apply "${PREVIEW:?use the reviewed preview digest}"
 oeis-learn status --state "$new"
 oeis-learn score-model --state "$new" --generation 1
 set -o pipefail
@@ -102,6 +112,41 @@ RNG continuity, a fresh save and no historical sweep. Exercise fixed counts
 and automatic sizing on separate copies. Verify the old manifest is unchanged.
 Use the producing revision to restore a separate copy of OLD and compare its
 checkpoint and replay. Never run that reader on NEW.
+
+#### Progress, retries and space
+
+The CLI prints one JSON report on stdout. Progress on stderr includes the
+phase, elapsed seconds, coordinator peak RSS, work database bytes and free
+space. During format-6 rebuild, `events` counts processed events in order.
+The transaction can still roll back. `phase_eta_s` appears only after several
+consistent samples with a known total. Later phases such as indexing,
+retention and restore take additional time. Worker timings in `seconds` add
+across processes and can overlap publication. Use `--no-progress` for quiet
+operation. The importer checks proofs with two processes from 4,096 format-6
+events onward, one otherwise. Override with `--workers N` for a positive
+integer N. Try `--workers 1` when memory or I/O is tight. Current epoch
+reactivation and SQLite publication remain serial.
+
+For a disposable preview omit `--stage` from both commands. Apply then
+repeats preparation. For a reusable preview, choose a nonexistent stage
+on the destination filesystem, outside OLD, both catalogs, NEW and its
+hidden installation directory. Avoid symlinks. For containers, mount OLD
+and both catalogs read-only, mount the common work parent read-write and
+preserve all in-container paths across invocations. Keep the staged files
+private and unmodified. The seal covers the input identities, policy,
+destination, staged files and expected restore results. An older ephemeral
+digest cannot authorize a stage. The new audit indexes can change the storage
+estimate and digest. Use the matching build for a previously reviewed
+preview or review a fresh one.
+
+An interrupted preview without a complete stage needs a new build in a
+fresh directory. A completed stage contains `preview.json`. If apply stops,
+keep that stage and any sibling `.current.migrating` directory and repeat
+the same apply command. A compatible partial installation is independently
+verified before activation. A changed source, catalog, stage, policy or
+destination requires investigation and a new preview. After verifying NEW,
+remove only the dedicated stage directory when retries are no longer needed.
+Keep OLD, its catalog and producing build for rollback.
 
 ### 3. Exercise finite and background review
 

@@ -58,6 +58,7 @@ and `worker_interrupt.py` so subprocesses can import them.
 * `test_checkpoint_timing.py` covers timed saves and shutdown.
 * `test_recovery.py` covers paired archive integrity, fallback and recovery.
 * `test_migration.py` imports a stopped format-6 publication built by `fixtures/format6.py`.
+* `test_migration_fast.py` compares serial and parallel imports, checks SQL ordering and rollback, and exercises sealed preview recovery.
 * `test_universal_evaluation.py` checks the shared evaluator against independent executions.
 * `test_obligations.py` exercises the production admission boundary and durable pins.
 * `test_evaluation_recovery.py` covers interruption, repeated fuel gaps, explicit repair and the transfer of active work to background checks.

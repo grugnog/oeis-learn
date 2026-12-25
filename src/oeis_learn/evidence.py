@@ -4,6 +4,9 @@ import json
 import math
 import pickle
 import re
+from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 
@@ -12,10 +15,47 @@ from .learning import targets
 from .state import RecoveryPoints
 
 
+_bindings = ContextVar("migration_bindings", default=None)
+
+
+@contextmanager
+def binding_cache():
+    """Reuse successful validations only within one immutable migration guest."""
+    guest = bytes(_native.guest_bytes())
+    entries = OrderedDict()
+    used = 0
+
+    def resolve(structure, assignment, executable):
+        nonlocal used
+        key = structure, tuple(assignment), executable
+        if key in entries:
+            entries.move_to_end(key)
+            return entries[key][0]
+        result = bytes(_native.binding_identity(structure, assignment, executable, guest))
+        cost = len(result) + 4 * (len(structure) + len(executable) + sum(map(len, assignment)))
+        if cost <= 8 << 20:
+            while len(entries) >= 128 or used + cost > 8 << 20:
+                used -= entries.popitem(last=False)[1][1]
+            entries[key] = result, cost
+            used += cost
+        return result
+
+    token = _bindings.set((guest, resolve))
+    try:
+        yield
+    finally:
+        _bindings.reset(token)
+
+
 def binding_identity(structure, assignment, executable, guest):
     """Return canonical binding bytes only after checking the supplied artifact."""
     if isinstance(executable, dict):
         executable = json.dumps(executable)
+    cache = _bindings.get()
+    if (cache and type(guest) is bytes and guest == cache[0] and type(structure) is str
+            and type(executable) is str and type(assignment) in (list, tuple)
+            and all(type(value) is str for value in assignment)):
+        return cache[1](structure, assignment, executable)
     return _native.binding_identity(structure, assignment, executable, guest)
 
 
