@@ -1030,3 +1030,170 @@ test had increased the allowance at restart and missed this case.
 
 **Hold acceptance.** Fix progress locally, preserve full coverage and
 repeat only the one short device interval to check actual overlap.
+
+## Restoring progress under storage pressure (T258–T265)
+
+### Storage, admission and restart
+
+The working database holds tentative work between publications.
+Recovery installs a digest-checked work image and its matching learner
+from a sealed generation. An unsealed tail cannot advance training after
+restart. Only this working WAL now uses SQLite NORMAL synchronization.
+The checkpoint files, publication records, directory barriers and review
+inbox retain their existing durability. A crash before sealing can lose
+work since the last generation, as before.
+
+The execution store writes through to shared pages. The 128 MiB setting
+now guides reclamation. Live bindings can exceed it. Sweeps remove
+unused owner links in groups of at most 256 and idle pages in transactions
+of at most 32. If the active working set alone exceeds the target, the
+next scan waits for another eighth of the target in net growth. This
+limits competing scans. Finished links may remain until the next sweep.
+While over target, defer new proposals once one waiting verification per
+seat can refill the pool. Existing admission bounds and scheduling still
+apply. Leave unfinished recipients and their exact execution keys intact.
+
+Each reader can retain 8 MiB of charged decoded data. This covers the
+backing bytes, payloads and an estimate for entry overhead. It excludes
+the current working pages, SQLite buffers and allocator overhead. The
+cache verifies identity, bucket, seal and exact stored bytes even on
+a hot hit. Independent workers still coordinate through the binding
+claim. A miss reads the shared answer before invoking the guest.
+Serialization and sealing happen outside the short writer transaction.
+
+Actual SQLite capacity exhaustion suspends a lease without repeatedly
+halving it. Intake stops and the coordinator attempts to save. Free space
+before using `--retry-verification`. A full filesystem can also prevent
+the exit save. The last sealed pair remains the recovery point. A large
+handoff still uses staging and the existing slice reduction path.
+
+### Local controls
+
+* With the identical 5,000-byte setting, the 300-position owner reached
+  19,022 logical bytes and completed. All eight following arrivals finished.
+  There were 460 calls, zero pressure events, zero pending groups and
+  4,492 logical bytes left. A separate interruption test saved while over
+  target, then restored without raising the allowance and admitted eight
+  distinct bindings before the first job completed.
+* In a separate syscall trace of just those eight short arrivals, syncs
+  on `current.sqlite-wal` fell from 24 to zero for the short-only control
+  and from 226 to zero behind the long job. The failed control included
+  retries. These counts exclude saves and shutdown. They measure neither
+  all writes nor physical device latency. SQLite can still sync during
+  automatic checkpoints.
+* A second reader observed every issued lease before dispatch and no
+  partial batch on a simulated publication exception. Queue failure
+  released all unissued leases. Recovery discarded the newer unsealed
+  tail. The training CLI stopped on a full-store suspension and completed
+  the same work on explicit repair. Source changes, corrupted hot bytes,
+  concurrent workers, different budgets and interrupted ownership retain
+  separate tests.
+
+### Execution and comparison costs
+
+Five interleaved runs per configuration on the local CPU with one
+foreground process and no competing test or compiler load. The baseline
+wheel at `42ff5e5b` has identical application and Rust sources to
+`25c1f2ab`. The middle column disables decoded retention on the new
+page reader. Values are median elapsed milliseconds with observed ranges.
+Each repetition used a new temporary catalog and database. Warm cases
+reused their own first pass. Exclude interpreter startup and fixture
+construction from these component times.
+
+| Work | Earlier reader | New reader, zero retention in memory | New reader, 8 MiB |
+| --- | ---: | ---: | ---: |
+| Write 11,500 new answers in pages of 100 | 816 (774–1,012) | 702 (678–833) | 759 (680–820) |
+| Read those pages eight times | 404 (390–481) | 376 (308–387) | 292 (233–332) |
+| First full comparison, 22,024 positions | 1,848 (1,633–2,276) | 1,771 (1,681–1,884) | 1,925 (1,711–2,007) |
+| Replay 250 settled comparison receipts | 601 (562–816) | 269 (250–276) | 306 (281–329) |
+| Independently qualify both recipients | 90 (60–98) | 91 (78–106) | 86 (73–90) |
+
+Keep bounded decoded reuse for repeated positions. All 920 repeated
+page reads were hits at a charge of 4,886,590 bytes with zero additional
+guest calls. The initial comparison median was 4.2% slower than the
+earlier reader and the ranges overlap. There is no demonstrated speedup
+for first comparisons or qualification. Avoid inferring a whole-run gain
+from these component results.
+
+Each comparison used the original addition of zero and its simplified
+identity over two sources of 11,012 terms. The 20 visible calls and
+22,004 additional comparison calls covered both programs exactly once
+per index. All 22,024 comparison positions were inspected. Receipt
+reuse still requires the fresh source, pair, policy, complete coverage,
+validated seal and recomputed disposition. Reuse avoids opening the pair
+twice and taking execution claims for an already completed comparison.
+Qualification used no further guest calls and independently returned a
+10,883-term prefix for the late mismatch and 11,012 for the exact answer.
+
+### Sustained arrivals and handoffs
+
+Repeat with six 12,061-term sources, one wrong value at zero-based
+ordinal 10,883, a 256-position slice and a 64 KiB target. Interrupt the
+same rewrite after 10,240 comparison positions, save and restore.
+Introduce twelve waves of eight distinct constant bindings, allowing
+twelve service turns per wave. Drain, repeat the long proposal under a
+fresh cursor, publish and reopen. Compare serial service to the native
+pool with three check workers. These checks deliberately force pressure.
+
+| Through the first drain | Serial | Worker pool |
+| --- | ---: | ---: |
+| Finished short jobs before the first long verdict | 96 | 96 |
+| Comparison positions / qualification pairs | 72,366 / 71,189 | 72,366 / 71,189 |
+| Guest calls / full recipients | 26,042 / 5 | 26,042 / 5 |
+| Group arrivals / completions / pending | 97 / 97 / 0 | 97 / 97 / 0 |
+| Storage suspensions / pressure retries | 0 / 0 | 0 / 0 |
+| Largest sampled logical page store, bytes | 1,550,195 | 1,543,319 |
+| Logical bytes reclaimed | 213,156 | 185,652 |
+
+Calls reconcile as two bindings times 12,061 plus 96 times 20.
+In each restored process, one opening group plus 96 admissions less
+97 retirements left zero. A repeat took the total to 98 groups without
+another guest call or comparison position. The pool issued 387 leases
+in 304 nonempty batches and published them in 337 batches. Outer reply
+releases consumed 84 ms. Servicing one long owner with process startup
+took 8.97 s in the pool and 3.80 s inline. This control checks progress
+and recovery. It cannot rank production worker counts.
+
+### What to read in the next system profile
+
+Use the single [workstation repeat](quickstart.md#single-workstation-check-before-selection).
+Reconcile the opening queue plus `work_added` less `work_removed` with
+the closing queue. These process-local counters follow actual inserts
+and deletes including replacements, cancellations and maintenance.
+Check `replaced_groups` and `original_successors` for fallback fan-out.
+Compare claim, intake and reply batch times with their outer release
+times. Only profiling enables these totals and the temporary flow
+counters. Page counters describe accepted worker slices. They exclude
+discarded attempts. Ownership is a count of binding links and can include
+finished links awaiting a sweep. Overage alone is not a failure.
+Distinguish continued useful completions and reclaim from an aging queue,
+pressure retries or an actual full-volume suspension. Preserve quiet or
+limited evidence and review it before making a device or adoption decision.
+
+### Local release checks (T266)
+
+The locked release Rust workspace passed 130 tests, including the real
+SQLite full-volume error in a private two-page database. Two clean wheel
+installations passed the standalone guest, training, replay and audit
+check. The first parallel run exposed three shutdown checks which
+exercise the historical writer in isolation. That writer owns no
+execution store. Only the current evaluator now checks for that
+condition. The rebuilt wheel at `b5dc2aab` passed all 1,037 parallel
+CPU and study tests. The separate serial group passed 27 tests, AMD
+offline compilation passed one and the CPU interpreter passed five.
+Those three groups used `5e114698` before the Python-only startup fix.
+Triton reported its default floating-point fusion setting. No hardware
+kernel run was requested locally. Component timings were collected
+separately from compilation and pytest.
+
+The final installed wheel completed a private CPU system rehearsal with
+a 2/2/1 split. The profile verified the stopped source, kept the catalog
+seal unchanged, advanced generation 1 to 2 and reused verified attempt 1
+on a second invocation. The bounded reader rebuilt both this 47,234-byte
+archive and the first HIP archive offline. The synthetic 10.06-second
+measurement was correctly marked limited. It opened with 94 obligations,
+added and retired 260 each and closed at 94. The closing lease count grew
+by three, consistent with 574 claims and 571 replies. The reader recovered
+487 reply batches, 261 ms in outer reply releases, 274 resident hits, four
+page decodes and no storage suspensions. These figures validate the report
+mechanics. They do not resolve the workstation decision in T267.
