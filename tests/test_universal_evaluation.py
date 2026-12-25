@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from fixtures.evaluation import evaluate
+from fixtures.evaluation import evaluate, shared_recipients
 from oeis_learn import _native, attribution, matching, qualification, rewrite
 from oeis_learn.evaluation import FittedReplay
 from oeis_learn.tested import RecipientResults, TestedStore as ResultsStore
@@ -579,10 +579,30 @@ def test_authenticated_slices_cannot_skip_or_publish_bad_frames(catalog, tmp_pat
         assert len(session.publisher.training().entry_ids) == 1
 
 
+def test_short_match_is_published_while_a_late_contradiction_is_pending(catalog, tmp_path):
+    from fixtures.admission import proposal
+
+    root = catalog(shared_recipients(1, late_at=11_362))
+    with FittedReplay(root, tmp_path / "run", slice_limit=256) as session:
+        session.enqueue([proposal()])
+        while not session.db.execute("SELECT 1 FROM recipient_verdicts").fetchone():
+            assert session.step()
+        assert session.publisher.training().entry_ids == ["A000002"]
+        assert session.ledger.pending()
+        session.drain()
+        late, = session.db.execute(
+            "SELECT result FROM recipient_verdicts WHERE entry='A000003'").fetchone()
+        outcome = json.loads(late)
+        assert outcome["matched"] == outcome["first_failure"]["ordinal"] == 11_361
+        assert not outcome["eligible"]
+        assert session.stats()["guest_calls"] == 11_362
+        assert not session.ledger.pending()
+        session.publisher.verify()
+
+
 @pytest.mark.parametrize("workers", [1, 3])
 def test_process_pool_publishes_every_earned_binding(catalog, tmp_path, workers):
-    root = catalog({f"A{i:06}": [(n, n if i != 1 else n + (n == 3)) for n in range(24)]
-                    for i in range(1, 1002)})
+    root = catalog(shared_recipients(1000))
     fits = list(replay_fits())
     fits.append(dict(fits[0], structure="(program (return (int 1)))", cursor=100))
     with FittedReplay(root, tmp_path / "run", slice_limit=7) as session:
