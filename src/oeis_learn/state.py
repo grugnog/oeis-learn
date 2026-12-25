@@ -480,7 +480,9 @@ class RecoveryPoints:
                 # A transient allocation failure must not rewind a valid run.
                 raise
             except self._damaged as exc:
-                reasons.append((path.name, str(exc)))
+                # The marker name is validated by _records. Use its generation
+                # even when the contents cannot be trusted or decoded.
+                reasons.append((int(path.name[:16]), str(exc)))
                 continue
             return row, saved, reasons
         raise ValueError(f"no valid recovery point: {reasons}")
