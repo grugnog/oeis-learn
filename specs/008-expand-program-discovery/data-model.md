@@ -114,3 +114,13 @@ entry and structure. Keep all distinct proofs discoverable.
 | Budget changed | Equivalent successful calls under proven compatible rules, otherwise replay | Lower-limit exhaustion, earlier incomplete status and budget-dependent comparisons |
 | New catalog or policy epoch during work | Unchanged source and binding proofs after explicit validation | Stale leases cannot publish over the new epoch |
 | Model or membership changed | Model-independent structural representation if unchanged | Learned caches on model change, postings, frequencies and current donors on membership change |
+
+### Disqualified training rewrites
+
+A comparing obligation can become a background audit exactly once. The
+transition retains the same frozen request, ordered membership pages,
+witnesses and sealed cursor. In that transaction each distinct original
+gets its own evaluation obligation. Only the latter can publish evidence
+for learning. Audit completion finalizes the selection record and can
+withdraw affected evidence. Audit backlog is separate from outstanding
+recipient verdicts. Both kinds of work are part of the recovery point.

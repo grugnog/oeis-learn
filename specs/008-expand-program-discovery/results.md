@@ -1197,3 +1197,49 @@ by three, consistent with 574 claims and 571 replies. The reader recovered
 487 reply batches, 261 ms in outer reply releases, 274 resident hits, four
 page decodes and no storage suspensions. These figures validate the report
 mechanics. They do not resolve the workstation decision in T267.
+
+## Second private system capture (T267)
+
+The portable reader verified the first attempt at `077135d5` (archive
+SHA-256 `89fa3cf25df1be0ebc1c820ce8eadebc4718d53d27004f2cf41de0b073e7d31c`).
+The same pinned catalog and full policy ran at different starting weights,
+arrivals and check counts. These are short startup observations.
+
+| Ordinary interval | 25c1f2ab | 077135d5 |
+| --- | ---: | ---: |
+| Active seconds | 91.82 | 91.13 |
+| Recipients checked | 344 | 2,896 |
+| Qualification pairs | 26,896 | 73,027 |
+| Checks outstanding | 70,388 → 73,908 | 69,040 → 66,144 |
+| Storage suspensions at close | 628 | 0 |
+| First / improved / alternative | 0 / 0 / 0 | 0 / 0 / 4 |
+| Submissions / optimizer steps / examples used | 1,733 / 27 / 861 | 0 / 1 / 32 |
+
+At entry the private archives had 8 and 13 solved entries. Twelve of
+the latter were cross-target. Four alternative proofs were offered during
+measurement. Their optimizer use cannot be recovered from these totals.
+There were no worker losses. The new run issued 41,135 leases and accepted
+41,139 replies. Opening 110 groups plus four original successors less six
+retirements leaves 108. Oldest age grew from 55,610 to 137,882 scheduler
+ticks. All 121 visible deliveries remained queued at the endpoints. There
+were 10,839 deferrals. The execution store exceeded the 128 MiB retention
+target throughout sampling. Waiting rows can share a leased binding, as
+reproduced on CPU. The receipt cannot identify every deferral reason.
+
+Of 2,110,707 guest calls, 2,110,255 were charged to comparisons. Some results
+also serve qualification. Of 7,353 completed comparisons, 5,993 were
+inconclusive, 1,355 agreed and five improved. Outer claim and reply
+transaction releases including checkpoints took 52.30 s combined. Storage
+progress recovered. Continued exploration and sustained yield remain open.
+
+### Matched CPU plan (T268)
+
+Compare the captured revision against the candidate on identical synthetic
+arrivals and authenticated source fixtures. Exercise long and repeated
+windows, a veto, new small jobs, successful updates and restart. Check
+identities and full receipts first. Observe time to original credit and
+use, work per completion, backlog, releases, drain and repeated executions.
+Run timing away from tests. Use local learning receipts as a measure of
+consumption only. The primary field outcome remains new verified entries
+per active hour and per 1,000 fits with improved and alternative proofs
+reported separately. No new device request or default selection here.

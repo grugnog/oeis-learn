@@ -309,8 +309,13 @@ zero-iteration loops and programs near resource limits.
   window on representative and independently reserved programs. Include published
   positions beyond the old cap. Supplemental test inputs cannot earn credit.
   Compare changed programs during training and re-simplification. Check whole
-  windows on visible hits and maintenance. Compare the visible demands of
-  misses and retain opt-in full testing of their origins. Distinguish unchecked,
+  windows on visible hits and maintenance. In training, once evidence rules
+  out selecting a rewrite, atomically schedule the original for independent
+  universal evaluation and finish outstanding comparisons in the background.
+  Retain the remaining work across saves. No pending comparison may authorize
+  a rewrite. A late counterexample still requires replay and quarantine.
+  Keep maintenance and rule tests synchronous. Compare the visible demands
+  of misses and retain opt-in full testing of their origins. Distinguish unchecked,
   fresh, unavailable and reused evidence. Always qualify the selected executable.
   Record replayable validation errors, newly exhausted inputs and recoveries by
   participating rule and work source. A reproduced changed integer or changed

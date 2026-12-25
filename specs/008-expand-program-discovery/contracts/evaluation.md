@@ -133,7 +133,17 @@ membership and optimizer updates.
 
 In ordinary operation qualify the selected program. For changed bindings with
 visible hits and both re-simplification operations, compare the full origin and
-recipient windows before selection. A pure training miss checks visible demands
+recipient windows before accepting the replacement. During training, an
+observed loss, disagreement, inconclusive witness or source without a
+verified end disqualifies the replacement. An unfinished slice alone does
+not. Commit the original successors and the remaining audit cursor together.
+The original re-enters universal matching, even if an earlier visible result
+was delivered. A hidden veto cannot change visible feedback. Continue the
+same comparison windows in background slices under the same ownership,
+retry and evidence rules. These slices can report and revoke but cannot
+select, qualify, generate feedback or issue another fallback. Rule tests
+and maintenance must finish their windows before returning.
+A pure training miss checks visible demands
 only unless full origin testing is requested. Include probes excluding other
 recipients even on a cached survivor set. Mark unchecked original pairs explicitly.
 During rule validation compare every changed pair at every

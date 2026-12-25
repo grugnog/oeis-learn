@@ -145,3 +145,13 @@ Plan for **zero dedicated HIP runs**. If a device-specific decision survives,
 use the [single combined replay protocol](contracts/validation.md#evidence-lifecycle-and-hip)
 and one compact upload. Observe long-run yield in regular training. No task
 list or trial is authorized by this plan.
+
+## Training after a rewrite veto
+
+Following the second system capture, use the existing ledger and check pool
+to finish remaining diagnostic work once the original is inevitable. Reserve
+service across classes. Reuse the original lease identity, membership pages
+and comparison cursor through save and restart. Only fresh universal execution
+of the selected binding can publish a verdict. Apply the same quarantine to
+late evidence. Track first optimizer consumption separately from repeated
+draws. Compare matched work on CPU before another workstation decision.

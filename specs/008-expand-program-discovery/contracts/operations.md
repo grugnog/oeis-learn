@@ -205,3 +205,14 @@ deliveries, logical execution storage and physical file footprint. Ages
 on the durable work and delivery queues use publisher ticks. The profiler
 also reports the count and compressed bytes of recipient pages read and
 the number of per-slice recipient opens, including continuations.
+
+### Learning during long comparisons
+
+Ordinary training services deferred comparison slices even when historical
+maintenance is off. Count unfinished audits separately from recipient checks.
+Report distinct supporting verdicts first consumed by a successful optimizer
+step separately from repeat consumption and first use of an entry. An offer
+or draw alone establishes no training effect. Preserve the time ordering
+of offers and uses across window boundaries. Retain older portable archives
+with these observations absent. Background audits and ordinary qualification
+share cancellation, recovery and actual storage-failure handling.
