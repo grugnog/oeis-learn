@@ -1,5 +1,8 @@
 # Visible index comparisons
 
+These are archived experiments. Reproduce each run at its recorded revision.
+The [driver inventory](retirement.md) identifies the final research checkout.
+
 These are local controls for [T029–T031](tasks.md). The question is which
 method resolves every **visible** match with the fewest additional executions
 and acceptable CPU, memory and build cost. Compare exact sorted recipient lists
@@ -32,7 +35,7 @@ in that directory.
 
 The [historical selection](measurements.md#cpu-probes-and-controls) reproduced
 all six original packed-file SHA-256 values, pinned in
-[probe_inputs.py](study/probe_inputs.py). The 128-query JSONL digest is
+[probe_inputs.py](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/study/probe_inputs.py). The 128-query JSONL digest is
 `a3f89d0a5020120b6b8e718c0509a515044249f0f591a01ca7efe952271e103e`.
 The 64 synthetic queries precede the 64 archived non-loop queries. Archive
 parents come from the previous exploration split. They supply regression
@@ -51,7 +54,7 @@ zero unresolved rows and the complete exclusion count.
 
 ## Methods
 
-1. [Packed Rust controls](study/indexes.rs) use identical input arrays.
+1. [Packed Rust controls](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/study/indexes.rs) use identical input arrays.
    Sort independent groups by layout and narrow value ranges in probe order.
    Compare signed ascending and descending, greedy uncovered support,
    historical endpoints and the production ordering. For compressed paths,
@@ -69,13 +72,13 @@ zero unresolved rows and the complete exclusion count.
    at 32 or 1,024 live rows. Adaptive order recomputes remaining support
    lazily and divides by one plus the position's magnitude in bits. That
    is a cost proxy. It uses no unrevealed answers.
-3. [DuckDB and Polars](study/joins.py) join the earliest historical endpoint
+3. [DuckDB and Polars](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/study/joins.py) join the earliest historical endpoint
    of every row against the query values. A single pivot suffices for
    generating a superset. Include absent keys. Copy candidate IDs out of
    the engine and independently verify the rows in Python. Both engines
    returned 1,784,811 candidate pairs per sweep at batch sizes 1 and 64.
    This prices a bulk filter with explicit transfers and exact completion.
-4. [The production path](study/ranges.py) reads the verified projection,
+4. [The production path](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/study/ranges.py) reads the verified projection,
    writes the immutable index, opens a sealed mapping and calls the actual
    native matcher. Its build includes archive validation and decompression.
    Its lookups include Python conversion of the full decimal maps, dictionary
@@ -85,7 +88,7 @@ zero unresolved rows and the complete exclusion count.
 
 ## Measurement protocol
 
-The [driver](study/index_comparison.py) rotates identical queries by seeds
+The [driver](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/study/index_comparison.py) rotates identical queries by seeds
 8, 19, 31 and 53 and alternates order within each group. Each arm starts a
 new child. The first sweep tests a newly built in-process index or a new
 submethod on the same index. OS page caches are uncontrolled. Subsequent
@@ -119,7 +122,7 @@ every query**, including the number of newly required positions.
 | Archived | 530 | 70 | 0 | 763 | 0 |
 
 All 633 exported layouts contain contiguous positions. The separate
-[65,539-row test](study/test_indexes.py) supplies sparse and disjoint
+[65,539-row test](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/study/test_indexes.py) supplies sparse and disjoint
 positions, a wide offset, duplicates, missing keys, a prefix terminal and
 rows on both sides of a high-16 boundary. It passed for all packed and
 database variants. The tables below describe the export, without assigning

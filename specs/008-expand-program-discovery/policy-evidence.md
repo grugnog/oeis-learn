@@ -1,5 +1,8 @@
 # Fitting and proposal allocation on CPU
 
+These are archived experiments. Reproduce each run at its recorded revision.
+The [driver inventory](retirement.md) identifies the final research checkout.
+
 **Preliminary development results. Keep the production controls.** On the
 mature panel, replaying related refits produced 21 more first admissions
 than control. **Seventeen of those 21 were on targets already given a
@@ -10,7 +13,7 @@ establish a discovery-rate benefit.
 
 ## What the counts measure
 
-[Fitting](study/fits.py) and [allocation](study/allocation.py) used a
+[Fitting](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/study/fits.py) and [allocation](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/study/allocation.py) used a
 deterministic sample of 24 entries in 13 family groups from the representative
 development panel. Each has a recorded successful structure, a frozen visible
 prompt and authenticated original bytes. The generation 29 writer
@@ -40,7 +43,7 @@ at every retained endpoint.
 Each unit pairs all its arms on one workload and seed. Order alternated over
 seeds **8, 19, 31, 53**. The manifests, unit hashes, schedule, expectations
 and selected work records agree with the two final logs. The [replay
-driver](study/replay.py) retried affected units once. Timing requires a clean
+driver](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/study/replay.py) retried affected units once. Timing requires a clean
 preflight and every arm clean, including the competing CPU and throttling
 checks. The sole observed warning was other CPU activity. The study recorded
 no quarantined units, unsafe arms or missing timing classifications.

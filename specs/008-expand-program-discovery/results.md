@@ -223,7 +223,7 @@ eligible. These are synthetic controls, not the five historical examples.
 
 ### Live guest and metrics isolation
 
-The [archived replay](study/fitted.py) executes the 64 non-loop controls
+The [archived replay](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/study/fitted.py) executes the 64 non-loop controls
 in slices of seven new calls each. It checks the exact recorded answer
 for each demanded index, every recipient against the row scan, and the
 origin's full score after a warm repeat. It releases the first execution

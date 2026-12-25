@@ -1,5 +1,8 @@
 # Transfer eligibility and correctness
 
+These are archived experiments. Reproduce each run at its recorded revision.
+The [driver inventory](retirement.md) identifies the final research checkout.
+
 ## Historical membership audit
 
 Run from this specification directory with the [pinned export and frozen

@@ -1,5 +1,8 @@
 # Simplification evidence
 
+These are archived experiments. Reproduce each run at its recorded revision.
+The [driver inventory](retirement.md) identifies the final research checkout.
+
 **Current decision.** Use the [guarded v6 selection](#follow-up-decision-before-convergence)
 for current training and maintenance. The following frozen result describes
 the earlier decision at `f6b0645a`.
@@ -19,7 +22,7 @@ implementation files, fallback conditions and adoption criteria. Its canonical
 JSON SHA-256 is
 `4c635d05672352c28ad31a42fa93a96343527fe11ea782af7a992c26fefe0533`.
 Registration preceded inspection of reserved trial outcomes. The
-[study](study/rewrites.py) refuses a different registration, including changes to
+[study](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/study/rewrites.py) refuses a different registration, including changes to
 the trial order, policy, implementation or rules. The full confirmed set uses
 the same pre-existing connected split as [the validation protocol](results.md).
 Do not combine representative and reserved denominators.
@@ -115,7 +118,7 @@ global literal threshold.
 
 The [aggregate receipt](rewrite-receipt.json) includes the exploration strata,
 writer costs, lowered sizes, visible fuel and all rule combinations. The
-[independent log check](study/rewrite_receipt.py) enumerates the frozen changes
+[independent log check](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/study/rewrite_receipt.py) enumerates the frozen changes
 again and checks the per-side counts, complete input coverage for available
 windows, presence of the original entry, recipient uniqueness and every
 trial denominator. Each rule and combination has its own denominator. A

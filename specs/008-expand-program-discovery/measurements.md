@@ -8,7 +8,7 @@ a sample-size requirement or an estimate of verified yield under v4.**
 
 ## Provenance and denominators
 
-Use the matched generation 29 export from [the collector](collect.py), run
+Use the matched generation 29 export from [the collector](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/collect.py), run
 `07e09abfbd8a4aa0ad6df4ef88d59a11`, model 13,852,446, source
 `18b930e41ef9556022f1a16e3e7dde026abc126b`, checkpoint
 `1800550ae85cb6a20e62dfe87d5754a67faa7b478ea3cc854583fc10d77cf84e`,

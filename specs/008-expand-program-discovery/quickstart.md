@@ -1,135 +1,16 @@
 # Validation quickstart
 
-The setup, evaluation and migration exercises run on this branch.
-Use the explicit current path for new checks. The historical comparison
-path remains available pending selection.
-Use temporary directories and stopped copies. Never enroll a live training
-installation in a study.
+Use disposable directories. Keep a stopped source, its catalog and its
+producing binary together until you have verified the migration and rollback.
 
-## Setup and baseline
+## CPU setup
 
-From the repository root, use Bash, Linux with `/proc`, `pidfd_open` and
+From the repository root use Linux with `/proc`, `pidfd_open` and
 `memfd_create`, Python 3.12, a C/C++ toolchain and Rust with the WASM target.
 Follow the [CPU installation](../004-harden-discovery/quickstart.md#install-on-cpu)
-in a fresh environment. With the environment and solver library path active,
-run the focused existing tests before changing the engine.
-
-```bash
-export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-python -m pytest -q -m 'not hip and not serial' \
-  tests/test_visible_index.py tests/test_qualification_reuse.py \
-  tests/test_tiered_qualification.py tests/test_shared_execution.py \
-  tests/test_archive_transfer.py tests/test_progress_monitor.py
-```
-
-These characterize the old learner. Retain scientific and recovery cases
-and replace assertions specific to capped or restricted checking at cutover.
-For full validation use [the test layout](../../tests/README.md), including
-offline AMD compilation and Triton interpreter checks in their own environment.
-
-```bash
-cargo test --locked --workspace
-python -m pytest -q -m 'not hip and not (serial or triton or triton_jit)' \
-  -n auto --maxprocesses=4 --dist=worksteal
-python -m pytest -q -m 'serial and not hip' -n 0
-```
-
-## Recover a synthetic CPU profile
-
-Use an installed development build. The fixture creates its own temporary
-catalog, trains on two verified entries with one worker per pool and checks
-two committed saves. It then removes that state and rebuilds an offline
-review solely from the compact archive.
-
-```bash
-D=specs/008-expand-program-discovery/study
-scratch=$(mktemp -d)
-python "$D/profile_smoke.py" "$scratch/profile"
-cat "$scratch/profile/summary/review.md"
-python -m pytest -n 0 -q tests/test_status.py tests/test_autoscale.py \
-  tests/test_decoder_variants.py -k 'current_writer or current_profile_preserves or documented_container_command'
-```
-
-Expect a net gain of two entries, four completed recipient checks, zero
-pending work, paired rewrite counts and separate worker and SQLite distributions. This short,
-instrumented exercise is unsuitable for rate comparisons. The tests also
-check automatic sizing after a fixed-worker save, a changed writer request
-and unchanged proposal streams. Both HIP wrappers accept
-`OEIS_WRITER_BACKEND=device` with `OEIS_WRITER_VARIANT` set to
-`compiled`, `rust-expanded-graph` or `triton-fused-graph`. CPU runs use the
-reference writer. Device throughput requires a separate HIP run.
-
-## Fixed-input evaluation
-
-Build the extension from this checkout. These tests run without private
-inputs. They compare the shared execution and verification path to a
-separate serial oracle. They also simulate worker loss on each side of
-a durable transfer and check the study's timing safeguards.
-
-```bash
-D=specs/008-expand-program-discovery/study
-python -m pytest -q -n 2 --dist=worksteal \
-  tests/test_universal_evaluation.py tests/test_admission_cases.py \
-  tests/test_visible_index.py tests/test_shared_execution.py \
-  tests/test_worker_transport.py tests/test_worker_recovery.py
-python -m pytest -q -n 2 --dist=worksteal "$D"
-```
-
-For the optional database challenger tests, install the versions in
-[comparisons.md](comparisons.md) in a study environment. Ordinary CPU
-validation does not depend on those engines. **Run measurements by
-themselves** after builds and tests have finished. Each paired run locks
-across all destinations for the same user on that machine. A lock cannot
-stop unrelated processes. Check the preflight, the measured cgroup
-deltas and the list of eligible timing pairs before comparing speed.
-Use only `timing_pairs` with correct answers. Observed interference
-appears in `retry_timing` after a noisy repeat. Missing or inconsistent
-CPU counters put the comparison in `unverified_timing`. Both retain
-correctness results. Resume requires an unchanged driver and inputs.
-
-For the public CPU controls, run the following commands in sequence.
-Both resume in place with identical inputs. The paired arrival study uses a
-synthetic schedule. Its independent control checks the same recipients
-without publishing evidence or training. The scheduling study isolates
-cross-wave reuse, forces staged worker replies and varies service slices.
-
-```bash
-controls=$(mktemp -d)
-python "$D/arrivals.py" "$controls/arrivals"
-python "$D/scheduling.py" "$controls/scheduling"
-```
-
-Inspect `summary.json` and each saved pair. In the paced panel, compare
-external arrivals waiting for admission, runnable work, suspended work and
-age separately. A drained queue can still contain recoverable obligations.
-The [local results](results.md#paired-arrivals-and-scheduling-controls) give
-the expected counts, order reversal and timing limitations.
-
-Use [the private panel instructions](comparisons.md) to create
-`PACK`. With the original exports in `EXPORT`, provide a fresh private
-directory `RANGES` for derived files. These two commands check correctness.
-They do not collect comparative times.
-
-```bash
-python "$D/ranges.py" "$EXPORT" "$RANGES" "$PACK/queries.jsonl"
-python "$D/fitted.py" "$EXPORT" "$RANGES" "$PACK/queries.jsonl"
-```
-
-The first checks all 128 lists with precomputed outputs. The second
-executes the 64 archived bindings through the actual guest and repeats
-them after releasing their local owners. Counts and digests should agree
-between independent invocations. The panel covers the exported prompts
-only. Neither command writes a training save or accesses verifier terms.
-
-Keep the verifier-only ZIPs separate. To check the generation 29
-supplement, set `SOURCES` to the directory with the three numbered ZIPs.
-
-```bash
-python "$D/verification.py" "$EXPORT" "$SOURCES"/07-sources-*.zip
-```
-
-Expect 756 verified originals and 55 main-only entries. This checks
-membership and prompt agreement without executing any held-back program.
+in a fresh environment. Then run the [test matrix](../../tests/README.md).
+This includes the locked Rust workspace, parallel and isolated Python tests,
+offline AMD compilation and separately interpreted kernels.
 
 ## End-to-end validation
 
@@ -144,6 +25,7 @@ cargo test --locked -p oeis-core --test qualification
 cargo test --locked -p oeis-core --test simplification
 python -m pytest -q tests/test_universal_evaluation.py \
   tests/test_extended_qualification.py tests/test_discovery_review.py \
+  tests/test_evaluation_recovery.py tests/test_obligations.py \
   tests/test_related.py tests/test_search.py tests/test_progress_monitor.py
 ```
 
@@ -173,7 +55,14 @@ oeis-learn run --device cpu --state "$OLD" --catalog "$OLD_CATALOG" --drain
 Check the final pending counts and repeat preview. If an input is unavailable,
 restore its authenticated bytes and repeat the drain with `--retry-verification`.
 For a fuel gap use `--extra-fuel-tiers 1` to authorize one additional fourfold
-tier. Values 1 through 3 also request a retry. Suspended work remains recorded.
+tier. Values 1 through 3 also request a retry. These options are also
+available on `scripts/run-hip.sh`. A request captures the set already
+parked. It returns work to the active pool in bounded waves. Resume after
+interruption without repeating the flag. A new request starts a new pass.
+A check that fails again waits for a future request. Ordinary training
+can continue beside these obligations. They still consume disk space.
+When the execution store is full, free physical space before retrying.
+Keep all unresolved proofs and their pins with the checkpoint.
 Resume or cancel paused optional reviews explicitly. For a catalog change
 pass `--previous-catalog "$OLD_CATALOG"` to **both** migration commands if
 the recorded predecessor path no longer works. The importer validates the
@@ -251,74 +140,37 @@ families and chronological controls before recommending any live policy.
 See [controlled transfer and the eligibility audit](related-evidence.md)
 for the runnable synthetic exercise and historical limitations.
 
-### 5. Reproduce decisions and retire experiments
+### 5. Exercise monitoring and detailed profiling
 
-Use the [measurement methods](measurements.md) and
-[validation contract](contracts/validation.md) to compare equal coverage,
-cost and yield. Test a deliberate overrun, missing optional metric, zero-gain
-sample, corrupt unit, clean stop and incompatible resume. Check that supported
-results survive. Re-run the complete CPU and offline kernel groups, historical
-rollback and CLI/configuration tests after removing prototypes. Confirm the
-README, monitor and profile review match the shipped interface.
+The monitor shows signed changes for five bands of distinct currently
+qualified IDs, from 20–99 to 100,000+. A historical 1,000–10,001 count
+cannot be compared with one of these bands. The monitor resets at a change
+of run, catalog, policy or counter epoch. Track admitted, retired and
+completed work separately from pending checks, parked owners and repairs.
+See [the operations contract](contracts/operations.md) for the identities.
 
-## Single workstation check before selection
-
-The [second capture](results.md#second-private-system-capture-t267) at
-`077135d5` completed this diagnostic. No additional workstation pass is
-scheduled. The procedure below documents the capture. Use a new output
-directory if another build is selected for a future comparison.
-
-Run from the repository root with the ordinary format-6 installation
-stopped. The command uses `OEIS_RUN` (default `$HOME/oeis-state`) and
-the managed catalog, or `OEIS_CATALOG` (default `$HOME/oeis-corpus-001`).
-Keep the checkout at the study revision until the command finishes.
+Stop training and use the installed wheel from a clean checkout. This
+example runs a short CPU system profile on a private copy of a disposable
+save. Use a new output directory for different inputs. Repeating the same
+command reuses completed passes.
 
 ```bash
-git switch 008-expand-program-discovery &&
-git pull --ff-only origin 008-expand-program-discovery &&
-python3 specs/008-expand-program-discovery/study/worker_profile.py --output "$HOME/oeis-worker-profile-15"
-```
-
-The wrapper validates the latest compact model against the completed
-publication in a pinned image. It opens the stopped source and catalog
-read-only, projects the catalog once and writes a private seed with
-the same weights, a fresh optimizer, empty training history and seed 8.
-It reuses that image for a single system pass of `profile-hip.py` on a
-copy of the seed. Automatic worker sizing overrides fixed counts for
-this question. The last used writer is requested unless overridden by
-the ordinary writer environment. Maintenance and optional rewrite
-diagnostics are off. Normal simplification checks still apply.
-No live activation, migration, archive sweep, traces or extra passes
-are scheduled.
-
-The two scheduled windows total 2 minutes 45 seconds. Count warmup
-from the first live training report. It lasts at least 75 seconds and
-continues until the worker split settles and both decoding and optimizer
-steps advance. Measurement runs for 90 active seconds, rounded up to the
-next progress report. The image build, seed preparation, catalog checks,
-private restore, exit save and verification add wall time. The elapsed
-clock printed for the system pass excludes the initial image and seed.
-Use Ctrl-C to stop and the identical command to resume the same study.
-A completed pass is reusable. A partial pass gets a fresh copy. A changed
-model or build needs a new output directory. Keep the private seed and
-logs on the workstation. Inspect the summary, then share only
-`$HOME/oeis-worker-profile-15/profile/review.zip`. Short windows are
-expected to say **limited**. The [decision record](results.md#workstation-decision)
-explains what to check before drawing conclusions.
-
-The [earlier system pass](results.md#first-hip-worker-profile-and-storage-failure-t142-t257)
-identified a storage stall. Keep both receipts for comparison. Inspect
-the pending audit count, first optimizer uses, completed programs, recipient
-checks, deferrals, pending age, parked reasons, execution page reuse and
-coordinator commit time alongside GPU activity. A rise in execution bytes
-above the retention target can be normal while live work progresses.
-A full volume requires freeing space before retrying verification.
-Do not start an extra arm to compensate for a short or quiet interval.
-
-For a local mechanics check use the stopped fixture and a fresh output.
-
-```bash
-python specs/008-expand-program-discovery/study/worker_profile.py \
-  --device cpu --state "$OLD" --catalog "$CATALOG" --output "$sandbox/overlap" \
+profiles=$(mktemp -d)
+python scripts/profile-hip.py --device cpu --mode system \
+  --state "$new" --catalog "$CATALOG" --output "$profiles/system" \
   --warmup-seconds 0 --system-seconds 8
+python scripts/profile-hip.py --review "$profiles/system/review.zip" \
+  --output "$profiles/offline"
 ```
+
+The short window checks collection and recovery only. The
+[profiling guide](../../README.md#profiling-a-stopped-run) covers
+detailed traces. All three HIP writers, CPU execution, automatic and
+fixed worker sizing share the same verification path.
+
+## Reproducing archived measurements
+
+See the [decisions and raw measurements](results.md), [retirement inventory](retirement.md)
+and [historical instructions](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/quickstart.md). Run a historical
+driver at its recorded revision, with the matching private inputs.
+The shipped learner and its test suites require no study packages or uploads.

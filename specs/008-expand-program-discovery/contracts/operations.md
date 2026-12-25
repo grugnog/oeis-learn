@@ -185,8 +185,7 @@ Current listings expose qualified coverage, main-only and short-source
 status and next-index observations. Use `--generation N` for saved models
 and historical queries. The bit-ranking flags `--rank`, `--min-savings`
 and `--min-ratio`, `score-model --checkpoint` and `restore-evidence`
-operate on format 6 only. Current commands reject these requests explicitly,
-even with a catalog. Keep paired current checkpoints and shared immutable
+belong to the format-6 producing revision. They are absent from the current CLI. Keep paired current checkpoints and shared immutable
 ranges together when copying or restoring a state.
 
 Verify the latest usable learner and work image together for training,

@@ -360,11 +360,11 @@ save. No checkout switch, package install, profiling or accelerator run is
 required. This temporary planning tool lives outside the application.
 
 ```bash
-git fetch origin 008-expand-program-discovery &&
+git fetch origin 245386b04a1d011b78bbe9e54faa7c2d012cf84d &&
 git show FETCH_HEAD:specs/008-expand-program-discovery/collect.py | python3 - --with-model
 ```
 
-The [collector](collect.py) uses `OEIS_RUN` or `~/oeis-state` and
+The [collector](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/collect.py) uses `OEIS_RUN` or `~/oeis-state` and
 `OEIS_CATALOG`, the managed catalog path or `~/oeis-corpus-001`. Options
 `--state`, `--catalog` and `--out` override these. Choose a new output directory
 outside both source trees. It reads the completed publication in a read-only
@@ -395,5 +395,4 @@ ordinary progress. The collection sizes limit sampling and transfer only.
 Use the manifest to describe coverage. The temporary exporter skips a scoring
 companion over 20 MiB and stops export for a single JSON record over 25 MiB.
 An export problem can be addressed from the same saved inputs. Missing samples
-narrow the relevant analysis without requiring a fresh training run. Remove
-the collector at closeout once its role is complete.
+narrow the relevant analysis without requiring a fresh training run. The collector is preserved at the revision above.

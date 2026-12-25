@@ -1,5 +1,8 @@
 # Conditional arithmetic exclusions
 
+These are archived experiments. Reproduce each run at its recorded revision.
+The [driver inventory](retirement.md) identifies the final research checkout.
+
 **Experimental, off in production.** The claim for one selected binding and
 one required visible pair (i, y) of another recipient is that **if** the
 pinned guest returns an integer at i, the integer differs from y. A witness
@@ -74,7 +77,7 @@ authorized for a live matcher or reusable verdict.
 
 Run from the repository root with the locked CPU environment. Use a private
 output directory. PACKED is the checked output of
-[probe_inputs.py](study/probe_inputs.py), EXPORT the generation 29 export.
+[probe_inputs.py](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/specs/008-expand-program-discovery/study/probe_inputs.py), EXPORT the generation 29 export.
 Capture the executable of the test target, including its native solver
 library path. Only run the comparison in an isolated slot.
 
