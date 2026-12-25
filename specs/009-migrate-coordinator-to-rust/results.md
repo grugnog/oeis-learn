@@ -409,3 +409,64 @@ a following review, canceled it and checked its committed status. Explicit
 `--drain --retry-verification` reached generation 5 with zero pending fits,
 checks and parked jobs, confirmed by the monitor and the saved report.
 The separate rollback rehearsal also passed with the cleaned release.
+
+### Interruption and load
+
+The serialized endurance regression reproduced the [previous
+receipts](../008-expand-program-discovery/results.md#cpu-endurance-and-recovery-t279).
+With 128 KiB of active budget it parked 8,193 owners, interleaved
+eight short constants and saved with the identity lease outstanding.
+A fresh owner drained the identity, reopened only the original suspended
+set with one extra tier and saved after 4,096 steps. The second reopen
+finished all 8,202 admissions and retirements, 16,388 checks, 16,384
+reuses and two offers. The active load agreed with a row scan at every
+sample. Zero remaining work, staged deliveries or pinned objects,
+SQLite integrity OK and identical feedback, evidence, membership and
+learning digests. The separate two-checker overload replay filled eight
+slots repeatedly with 48 mixed-duration inputs. It retried the refused
+intake and released every reservation with 48 eligible entries.
+
+The controlled periodic save and process-loss tests distinguish a
+published step from a changed tensor in memory. Killing the process
+immediately after AdamW and before its use commit selected exactly
+the prior generation and version 1, recovered the buffered pages,
+search state and next draw, then advanced to version 2. A live
+session with an uncertain update cannot save, submit or poll. Failure
+injection covers writer release, file sync, marker publication, range
+retirement, interrupted repair and cancellation of shared review work.
+Admission, parking, reactivation and retirement count separate events.
+The tests reconcile both pending and suspended balances including
+cancellation, and reject a damaged intermediate interval even when the
+endpoints agree.
+
+### CPU validation matrix
+
+- Locked Rust workspace including the guest and the deterministic
+  full-channel test, 131 passed. With the receiver blocked, the ninth
+  reply was still available for ordered synchronous processing. The first
+  eight drained in FIFO order.
+- The fresh installed distribution passed isolated guest, model, resume,
+  replay and license checks. All 26 focused checks passed. The installed
+  `run`, `status`, `review` and `--drain` commands, both script help pages
+  and shell syntax passed. A separate 174-case run included the five
+  profile copy scenarios and guards after uncertain optimization.
+- Offline compilation of both HIP kernels for gfx1151 passed. All five
+  Triton CPU interpreter cases passed. Reference, compiled, expanded Rust
+  and fused decoder configuration, replay and device failure emulation
+  passed. No physical device, live graph capture or stream synchronization
+  was measured.
+- 915 tests passed on four pytest workers. All three sibling cases passed
+  separately after replacing the temporary workload generator with a
+  shared regression fixture. They cover a short eligible match while the
+  first mismatch on another sequence remains pending until pair 11,362.
+- 34 of 35 serial tests initially passed, including the 248.55 s endurance
+  case and an ordinary CPU profile. The new pressure test assumed the active
+  ledger alone governed admission. An ordered visible delivery can still
+  be full after a later check retires. The application already handles
+  both refusals. Corrected the test to require a saturated queue and
+  unchanged admission count, retry the same input and show rejection at
+  distinct arrival positions. All 168 serial follow-up cases for pressure,
+  review, startup sizing, status and monitoring passed.
+  The corrected case passed six consecutive runs alone, each with fresh
+  state and real subprocesses. The fix changed only the test. No timed
+  comparison ran alongside the validation suite.

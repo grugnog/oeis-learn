@@ -946,15 +946,21 @@ def test_real_workers_drain_a_finite_backlog_through_repeated_saturation(catalog
                 for i in shifts]
     with (FittedReplay(root, tmp_path / "state", slice_limit=32, max_pending=8) as owner,
           closing(Workers(str(root), fast_workers=1, solver_workers=1, check_workers=2)) as pool):
-        at = full = 0
+        at, refused = 0, set()
         while at < len(arrivals) or owner.ledger.pending():
-            while at < len(arrivals) and not owner.ledger.draining():
-                assert owner.enqueue([arrivals[at]]) == 1
+            while at < len(arrivals):
+                try:
+                    accepted = owner.enqueue([arrivals[at]])
+                except WorkPressure:
+                    # A later check can finish before the oldest visible
+                    # delivery. Either queue can still hold all eight slots.
+                    pressure = owner.stats()
+                    assert 8 in (pressure["pending"], pressure["pending_visible"])
+                    assert pressure["work_added"] == at
+                    refused.add(at)
+                    break
+                assert accepted == 1
                 at += 1
-            if at < len(arrivals):
-                with pytest.raises(WorkPressure):
-                    owner.enqueue([arrivals[at]])
-                full += 1
             owner.dispatch_training(pool, 2)
             assert pool.pending()
             replies = pool.poll(.1)
@@ -967,7 +973,7 @@ def test_real_workers_drain_a_finite_backlog_through_repeated_saturation(catalog
             assert stats["pending"] == stats["work_added"] - stats["work_removed"]
             assert stats["work_added"] == at
             assert stats["pending"] <= 8 and not stats["parked"]
-        assert full > 1
+        assert len(refused) > 1
         assert stats["work_removed"] == len(arrivals)
         assert stats["bytes"] == stats["pending_checks"] == stats["pending_visible"] == 0
         assert owner.publisher.training().entry_ids == [f"A{i:06}" for i in shifts]
