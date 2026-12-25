@@ -34,6 +34,7 @@ coordinator under the inconclusive-result rule.
 | 6. US4 · P1 | T079–T094 | Bounded, fair service, repair and drain under pressure |
 | 7. US5 · P2 | T095–T113 | Matched evidence and a decision for each proposed move |
 | 8. Closure | T114–T123 | One selected production path and reproducible evidence |
+| 9. Optimization | T124–T134 | [Native profiles and repeated comparisons](phase-9.md) |
 
 **Working conventions** Paths are repository-relative. A new file path
 identifies its intended home. Extend existing modules and fixtures where they
@@ -309,6 +310,25 @@ leave the evidence reproducible for either decision (FR-022, SC-008).
 - [X] T122 Rerun the clean installed-wheel and complete local matrix in `specs/009-migrate-coordinator-to-rust/quickstart.md` on the final tree. Repeat endurance, rollback and profile parity. Repeat the isolated integrated comparison using the archived driver when selection or cleanup affects behavior or cost. Reopen T113 on any material reversal.
 - [X] T123 Reconcile each requirement and success criterion, unresolved measurements, tested revision, retained costs, cleanup and decision in `specs/009-migrate-coordinator-to-rust/results.md` and `specs/009-migrate-coordinator-to-rust/tasks.md`. Distinguish tested, deferred, rejected and hardware-unobserved outcomes. Leave no claim supported only by a removed trial default.
 
+## Phase 9 — Profile and optimize the Rust implementation
+
+**Goal** Locate the causes of the large difference between shared and
+single-recipient publication. Test the strongest safe changes together
+before reconsidering the decision at `85828af6`. Follow the existing
+[protocol](contracts/validation.md) and keep the workstation free.
+
+- [ ] T124 Pin the preserved candidate, control and replay driver. Verify the fixed inputs and installed builds. Predeclare repeated paired trials, order and host noise controls in `phase-9.md`.
+- [ ] T125 Sample native stacks in the real release build across wide, small and continuation workloads. Attribute publication, SQLite, serialization and hashing costs. Separate inclusive samples from exclusive samples and verify coverage.
+- [ ] T126 Count Python/native transitions and identify unnecessary Python representations in `publication.py`, `evaluation.py` and the Rust bindings. Add regression tests for ownership, exact bytes and ordering before changing the boundary.
+- [ ] T127 Measure allocations, short-lived copies and repeated validation. Optimize the hottest safe paths under `crates/oeis-core/src/discovery/`. Keep independent input validation, collision checks and rollback at every trust boundary.
+- [ ] T128 Measure and improve repeated bookkeeping and transactional writes in the ledger, evidence and publication paths. Verify batching, dependent claims, cancellation and late failure against the fixed oracle.
+- [ ] T129 Profile save and restore on a populated checkpoint. Remove demonstrably redundant work where safe. Retest damage, verified fallback, maintenance and restart. Never trust an unverified image.
+- [ ] T130 Compare release code generation, link-time optimization and an alternative allocator locally. Include build costs, portability and process-wide effects. Keep temporary flags and tools outside normal training.
+- [ ] T131 Check exact replay and run isolated component comparisons of the combined changes and controls. Repeat close measurements. Record limits, regressions, per-program and per-recipient costs.
+- [ ] T132 Repeat end-to-end comparisons including real checks, optimizer, ordinary pauses, drain, durable save and separate restore. Alternate order, calibrate on reference pairs, retain every attempt and reconcile equivalent work before evaluating changes.
+- [ ] T133 Select one path using SC-001 through SC-008. Preserve the optimized Rust revision, measurement recipe and sanitized results. Remove temporary diagnostics and rejected alternatives from the active tree. Document any hardware question for later.
+- [ ] T134 Complete Rust and installed-wheel CPU validation, all pytest partitions, compiler and interpreter checks, operator rehearsal, profile parity, replay, rollback and endurance. Reconcile results, review the diff and update the operator instructions and decision after cleanup.
+
 ## Dependencies and execution order
 
 ```text
@@ -320,6 +340,7 @@ Setup (T001–T006)
   → US4 · Live pressure, operations and endurance (T079–T094)
   → US5 · Integrated comparison and selection (T095–T113)
   → Cleanup and release validation (T114–T123)
+  → Native profiling, optimization and repeated trials (T124–T134)
 ```
 
 All P1 stories use the same writer. The order above keeps the ownership
