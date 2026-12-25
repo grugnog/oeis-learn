@@ -10,7 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -130,7 +130,8 @@ impl Drop for Observation<'_> {
 
 pub struct Catalog {
     pub(crate) profile: Option<RefCell<BTreeMap<&'static str, u64>>>,
-    verified_files: RefCell<VecDeque<(String, FileStamp)>>,
+    #[cfg(feature = "pyo3")]
+    verified_files: RefCell<std::collections::VecDeque<(String, FileStamp)>>,
     root: PathBuf,
     db: Connection,
     has_objects: bool,
@@ -386,6 +387,7 @@ impl Catalog {
                 Ok("1" | "summary")
             )
             .then(RefCell::default),
+            #[cfg(feature = "pyo3")]
             verified_files: RefCell::default(),
             root,
             db,
@@ -593,6 +595,7 @@ impl Catalog {
 
     /// A successful qualification authenticated the bytes under this stamp.
     /// A changed object, inventory row or domain never reuses the old result.
+    #[cfg(feature = "pyo3")]
     pub(crate) fn reuse_identity(&self, entry: &str, revision: &str) -> Option<String> {
         if revision != self.revision
             || entry.len() != 7
