@@ -96,6 +96,7 @@ def test_worker_recovery_and_continuation(catalog, tmp_path):
         assert not restored.workers.pending()
 
 
+@pytest.mark.serial  # Time-bounded cold compilation before and after replacing a worker.
 @pytest.mark.parametrize("mode", ["0", "summary", "1"])
 def test_execution_pages_survive_worker_replacement(catalog, tmp_path, monkeypatch, mode):
     from fixtures.admission import proposal

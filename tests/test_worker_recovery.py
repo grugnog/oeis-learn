@@ -254,6 +254,7 @@ def test_partial_solver_pool_startup_reaps_children(monkeypatch):
             os.waitpid(pid, os.WNOHANG)
 
 
+@pytest.mark.serial  # Progress of a second process is measured against a rescue timer.
 def test_blocked_transport_preserves_owner_and_pending_cursor(catalog, tmp_path):
     import os
     import signal
