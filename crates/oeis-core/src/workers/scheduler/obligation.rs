@@ -66,7 +66,6 @@ fn number(bytes: &[u8]) -> Result<u64, String> {
 }
 
 #[derive(Clone)]
-#[cfg_attr(feature = "pyo3", pyo3::pyclass(frozen))]
 pub struct Obligation {
     pub id: String,
     pub demand: String,

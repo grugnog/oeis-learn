@@ -22,6 +22,12 @@ python -m pytest -q -m 'not hip and not (serial or triton or triton_jit)' \
 python -m pytest -q -m 'serial and not hip' -n 0
 ```
 
+The serial group includes a long recovery test with 8,193 suspended jobs.
+It uses temporary state and checks an interrupted repair against saved
+receipts. Run endurance and performance comparisons on an otherwise idle
+machine. Give each attempt its own state, worker metrics and writable
+caches. Keep the offline compiler checks separate from interpreter mode.
+
 The parallel group uses up to four workers because individual tests also launch
 worker pools. Add ordinary tests without a marker. Use `serial` for tests that
 stress the host or reuse PyTorch's in-process compiler cache. Mark just the

@@ -476,48 +476,52 @@ def test_assignment_rejects_unknown_compressed_suffix_and_excess_expansion():
         native_workers.unpack_reply(raw, lease, max_bytes=5)
 
 
-@pytest.mark.parametrize("fault", ["version", "tag", "nonce", "length", "member", "end", "crossed"])
-def test_direct_evaluation_envelope_is_bounded_and_versioned(fault):
-    from oeis_learn import _native
+def marker_worker(pipe, catalog, handler):
+    from oeis_learn.native_workers import HEADER, encode
 
-    frames, receipt = _advance()
-    nonce = bytes(range(32))
-    body = _native.pack_evaluation(nonce, frames)
-    bad = bytearray(body)
-    expected = nonce
-    if fault == "version":
-        bad[2] = 0
-    elif fault == "tag":
-        bad[3] = 255
-    elif fault == "nonce":
-        expected = nonce[::-1]
-    elif fault == "length":
-        bad[40:44] = b"\xff" * 4
-    elif fault == "member":
-        bad[36:40] = b"\xff" * 4
-    elif fault == "end":
-        bad.extend(b"\0")
-    else:
-        bad = b"\x80\x05"
-    with pytest.raises(ValueError):
-        _native.unpack_evaluation(expected, _ADVANCE, bytes(bad), 256)
-    assert _native.unpack_evaluation(nonce, _ADVANCE, body, 256) == (b"abcdefghijklmnopqrstuvwxyz", receipt[2])
+    _, (job,), _ = pipe.recv()
+    pipe.send(("started", job["cursor"], time.monotonic_ns()))
+    stamp = time.monotonic_ns()
+    fault = job["fault"]
+    result = (stamp, "worker error") if fault == "error" else stamp + (fault == "stamp")
+    raw = encode(("done", [None], result))
+    if fault == "trailing":
+        raw += b"x"
+    if fault == "truncated":
+        raw = raw[:-1]
+    pipe.socket.sendall(HEADER.pack(1, 2, pipe.identity, stamp, len(raw)) + raw)
 
 
-def test_direct_evaluation_validates_same_frames_as_batched():
-    from oeis_learn import _native
-    from oeis_learn.native_workers import encode
+def next_event(ep):
+    from queue import Empty
 
-    for payload in (b"x", b"alt" * 400, bytes(1 << 20)):
-        frames = []
-        expected = _native.advance_frames(*_ADVANCE, payload, frames.append, max_bytes=1 << 20)
-        stamp = 123456789101112
-        data = encode(("done", [frames], stamp))
-        assert _native.unpack_current(_ADVANCE, data, stamp, len(payload)) == (payload, expected[2])
-        for invalid in (data + b"x", data[:-1], encode(("done", [frames[:-1]], stamp)),
-                        encode(("done", [frames], stamp + 1)), encode(("done", [frames, frames], stamp))):
-            with pytest.raises(ValueError):
-                _native.unpack_current(_ADVANCE, invalid, stamp, len(payload))
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
+        try:
+            return ep.get(.1)
+        except Empty:
+            continue
+    pytest.fail("worker did not deliver a completion")
+
+
+@pytest.mark.parametrize("fault", ["spill", "error", "trailing", "truncated", "stamp"])
+def test_direct_markers_require_a_complete_envelope(fault):
+    from types import SimpleNamespace
+    from oeis_learn import _native, native_workers
+
+    ep = native_workers.Endpoint(_native.Supervisor(), marker_worker, None, None)
+    lease = SimpleNamespace(queue="fresh", work_id="check", owner="worker", cursor=1, attempt=1, epoch=1)
+    try:
+        ep.send_checks([dict(lease=lease, cursor=1, fault=fault)], wall=30)
+        assert next_event(ep)[:2] == ("started", 1)
+        kind, data, stamp = next_event(ep)
+        if fault in ("spill", "error"):
+            assert kind == "done" and data == [None]
+            assert native_workers.completion_info(stamp)[1] == ("worker error" if fault == "error" else None)
+        else:
+            assert kind == "closed" and ep.invalid
+    finally:
+        ep.stop()
 
 
 def echo_assignment(reader, stage, jobs):
@@ -525,11 +529,10 @@ def echo_assignment(reader, stage, jobs):
 
     (job,) = jobs
     assert stage == "evaluation"
-    return [native_workers.frame_advance(job["lease"], bytes([job["cursor"]]) * 70_000)]
+    return [native_workers.frame_advance(job["lease"], bytes([job["cursor"]]) * job["size"])]
 
 
-@pytest.mark.parametrize("wire", [0, 1, 2])
-def test_direct_worker_checks_members_once_and_preserves_the_transport_prefix(wire):
+def test_direct_worker_checks_members_once_and_preserves_the_transport_prefix():
     from types import SimpleNamespace
     from oeis_learn import _native, native_workers
     from oeis_learn.workers import worker
@@ -538,30 +541,21 @@ def test_direct_worker_checks_members_once_and_preserves_the_transport_prefix(wi
     ep = native_workers.Endpoint(io, worker, None, echo_assignment)
     try:
         jobs = [dict(lease=SimpleNamespace(queue="fresh", work_id=f"check-{i}", owner="worker",
-                                          cursor=i, attempt=1, epoch=i + 1), cursor=i) for i in range(3)]
-        ep.send("evaluation", jobs, wall=30, wire=wire)
+                                          cursor=i, attempt=1, epoch=i + 1), cursor=i, size=size)
+                for i, size in enumerate((0, 1, 1200, 70_000, (1 << 20) + 3))]
+        ep.send_checks(jobs, wall=30)
         for job in jobs:
             # A high-level poll may group the entire prefix. The endpoint
             # retains each original member even if all are already buffered.
-            def event():
-                from queue import Empty
-                end = time.monotonic() + 10
-                while time.monotonic() < end:
-                    try:
-                        return ep.get(.1)
-                    except Empty:
-                        continue
-                pytest.fail("worker did not deliver a completion")
-            assert event()[:2] == ("started", job["cursor"])
-            done, (result,), _ = event()
+            assert next_event(ep)[:2] == ("started", job["cursor"])
+            done, (result,), _ = next_event(ep)
             assert done == "done"
-            assert isinstance(result, _native.PreparedAdvance if wire else list)
+            assert isinstance(result, _native.PreparedAdvance)
             captured = []
             native_workers.receive_advance(job["lease"], result, lambda data, digest: captured.append(data) or digest)
-            assert captured == [bytes([job["cursor"]]) * 70_000]
-            if wire:
-                with pytest.raises(ValueError, match="consumed"):
-                    native_workers.receive_advance(job["lease"], result, pytest.fail)
+            assert captured == [bytes([job["cursor"]]) * job["size"]]
+            with pytest.raises(ValueError, match="consumed"):
+                native_workers.receive_advance(job["lease"], result, pytest.fail)
         assert not ep.requests and not ep.invalid
     finally:
         ep.stop()

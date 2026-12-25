@@ -113,7 +113,6 @@ pub struct Submission {
     pub allowance: Option<u64>,
 }
 pub struct Progress {
-    pub adaptive_positions: Option<u64>,
     pub cursor: u64,
     pub queue: String,
     pub spans: Spans,
@@ -469,10 +468,16 @@ impl Ledger<'_> {
             .optional()?)
     }
 
+    fn active(&self) -> Result<(u64, u64, bool)> {
+        let (count, charge) = schedule::active(self.db)?;
+        // Reserve headroom for the successor of an admitted evaluation.
+        let draining = count >= self.limits.max_pending
+            || 4 * u128::from(charge) >= 3 * u128::from(self.limits.max_bytes);
+        Ok((count, charge, draining))
+    }
+
     pub fn draining(&self) -> Result<bool> {
-        let (count, used) = schedule::active(self.db)?;
-        Ok(count >= self.limits.max_pending
-            || 4 * u128::from(used) >= 3 * u128::from(self.limits.max_bytes))
+        Ok(self.active()?.2)
     }
 
     pub fn submit(&self, request: Submission) -> Result<bool> {
@@ -619,26 +624,7 @@ impl Ledger<'_> {
                 ..old.clone()
             };
             self.transition(&mut next, &progress.reason, None)?;
-            self.store(Some(&old), Some(&next), &values)?;
-            if let Some(positions) = progress.adaptive_positions {
-                if old.manifest.queue == "check"
-                    && next.manifest.queue == "check"
-                    && next.reason == "yielded"
-                {
-                    let limit = super::evaluation::continuation_limit(
-                        old.limit,
-                        positions,
-                        schedule::active(self.db)?.1,
-                        self.limits.max_bytes,
-                    );
-                    if limit != next.limit {
-                        self.db
-                            .prepare_cached("UPDATE work_items SET slice_limit=? WHERE id=?")?
-                            .execute(params![limit, next.manifest.id])?;
-                    }
-                }
-            }
-            Ok(())
+            self.store(Some(&old), Some(&next), &values)
         })
     }
 
@@ -983,11 +969,28 @@ mod binding {
             }))
         }
 
+        /// Pre-accounting ledgers need one reservation per manifest. The
+        /// migration runs inside schema installation, before flow triggers.
+        fn backfill(&self, py: Python<'_>, store: &Store) -> PyResult<()> {
+            self.run(py, store, |ledger| {
+                let mut missing = ledger.db.prepare(
+                    "SELECT id FROM work_items WHERE NOT EXISTS(
+                        SELECT 1 FROM work_load WHERE id=work_items.id)",
+                )?;
+                let mut rows = missing.query([])?;
+                while let Some(row) = rows.next()? {
+                    let id = row.get::<_, String>(0)?;
+                    let item = ledger.item(&id)?.ok_or("missing work reservation")?;
+                    ledger.resize(&item.manifest, item.size)?;
+                }
+                Ok(())
+            })
+        }
         fn get(&self, py: Python<'_>, store: &Store, id: &str) -> PyResult<Option<Snapshot>> {
             self.run(py, store, |ledger| Ok(ledger.get(id)?.map(snapshot)))
         }
-        fn active(&self, py: Python<'_>, store: &Store) -> PyResult<(u64, u64)> {
-            self.run(py, store, |l| Ok(schedule::active(l.db)?))
+        fn active(&self, py: Python<'_>, store: &Store) -> PyResult<(u64, u64, bool)> {
+            self.run(py, store, |l| l.active())
         }
         fn ready_training(&self, py: Python<'_>, store: &Store) -> PyResult<u64> {
             self.run(py, store, |l| Ok(schedule::ready_training(l.db)?))
@@ -1055,7 +1058,6 @@ mod binding {
             })
         }
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature=(store,lease,cursor,spans,results,queue,reason,adaptive_positions=None))]
         fn yield_work(
             &self,
             py: Python<'_>,
@@ -1066,13 +1068,11 @@ mod binding {
             results: Option<Vec<Vec<u8>>>,
             queue: String,
             reason: String,
-            adaptive_positions: Option<u64>,
         ) -> PyResult<()> {
             self.run(py, store, |l| {
                 l.yield_work(
                     &lease,
                     Progress {
-                        adaptive_positions,
                         cursor,
                         spans,
                         results,
@@ -1154,7 +1154,6 @@ mod binding {
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add("StaleLease", m.py().get_type::<StaleLease>())?;
         m.add("WorkPressure", m.py().get_type::<WorkPressure>())?;
-        schedule::register(m)?;
         m.add_class::<WorkLimits>()
     }
 }

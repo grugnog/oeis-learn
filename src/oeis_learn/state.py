@@ -15,7 +15,7 @@ from pathlib import Path
 import torch
 
 from . import _native, checkpoint_pages, qualification
-from .archive_reader import immutable_image, require_current
+from .archive_reader import require_current
 from .learning import compact_model, compact_weights_digest
 from .timing import CoordinatorTiming
 
@@ -44,7 +44,8 @@ def saved_status(state, entry=None):
     if not points._records():
         return {"save_generation": None}
     record, reasons = points.record()
-    with checkpoint_pages.readable(points.root / record["work"]) as path, closing(immutable_image(path)) as db:
+    with (checkpoint_pages.readable(points.root / record["work"]) as path,
+          closing(_native.Store(path, readonly=True, immutable=True)) as db):
         summary = points.reconcile_clock(record, json.loads(
             db.execute("SELECT summary FROM training_status").fetchone()[0]))
         summary.update(checkpoint_digest=record["work"], recovery_warnings=reasons)
@@ -255,7 +256,20 @@ class RecoveryPoints:
                 os.replace(path, dest)
         return key
 
+    @staticmethod
+    def _check_inputs(inputs):
+        # Even the earliest format-1 work images identify a snapshot and
+        # all three roots. Check structure before comparing caller settings.
+        config = inputs.get("configuration")
+        roots = inputs.get("roots")
+        if (not isinstance(config, dict) or not isinstance(config.get("snapshot"), str)
+                or not re.fullmatch("[0-9a-f]{64}", config["snapshot"]) or not isinstance(roots, dict)
+                or type(roots.get("generation")) is not int or roots["generation"] < 0
+                or not {"evidence", "membership", "learning"}.issubset(roots)):
+            raise ValueError("missing recovery configuration or membership roots")
+
     def save(self, db, manifest, bundle, *, summary=None, reuse_learner=False):
+        self._check_inputs(manifest)
         if db.in_transaction:
             raise RuntimeError("cannot checkpoint a partially published slice")
         ensure_durable_directory(self.root)
@@ -499,8 +513,7 @@ class RecoveryPoints:
         if (type(row["format"]) is not int or row["format"] != 1 or type(row["generation"]) is not int
                 or row["generation"] <= 0 or row["generation"] != int(path.stem[:16])):
             raise ValueError("invalid recovery point")
-        if not isinstance(row["inputs"]["configuration"], dict) or not isinstance(row["inputs"]["roots"], dict):
-            raise ValueError("missing recovery configuration or membership roots")
+        self._check_inputs(row["inputs"])
         for name in ("work", "learner"):
             if not re.fullmatch("[0-9a-f]{64}", row[name]):
                 raise ValueError(f"invalid {name} address")
@@ -531,8 +544,6 @@ class RecoveryPoints:
 
         db.verify_ledger()
         config = row["inputs"]["configuration"]
-        if not config and not row["inputs"]["roots"]:
-            return
         snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
         if snapshot != config["snapshot"] or Publisher(db, snapshot, epoch).verify() != row["inputs"]["roots"]:
             raise ValueError("changed membership at recovery")
@@ -544,16 +555,15 @@ class RecoveryPoints:
         if saved is not None and "summary" in saved:
             self._check_training(db, row, saved, projection)
 
-    def _select(self, generation=None, *, require_learner=True, before=None, destination=None,
-                expected=None, projection=None, rejected=()):
+    def _select(self, generation=None, *, require_learner=True, destination=None, expected=None, projection=None):
         from .allocation import PolicyChange
 
-        reasons = list(rejected)
+        reasons = []
         markers = self._records()
         numbers = Counter(int(p.name[:16]) for p in markers)
         for path in markers:
             n = int(path.name[:16])
-            if before is not None and n >= before or generation is not None and generation != n:
+            if generation is not None and generation != n:
                 continue
             if numbers[n] > 1:
                 if reasons[-1:] != [(n, "ambiguous recovery generation")]:
@@ -590,8 +600,8 @@ class RecoveryPoints:
                 return row, saved, reasons
         raise ValueError(f"no valid recovery point: {reasons}")
 
-    def record(self, generation=None, *, require_learner=True, before=None):
-        row, _, reasons = self._select(generation, require_learner=require_learner, before=before)
+    def record(self, generation=None, *, require_learner=True):
+        row, _, reasons = self._select(generation, require_learner=require_learner)
         return row, reasons
 
     def scoring_path(self, row):
@@ -651,9 +661,8 @@ class RecoveryPoints:
                 summary.update(timed_summary(summary, summary["elapsed_seconds"]))
         return summary
 
-    def restore(self, db, expected, *, before=None, projection=None, rejected=()):
-        row, saved, reasons = self._select(before=before, destination=db, expected=expected,
-                                            projection=projection, rejected=rejected)
+    def restore(self, db, expected, *, projection=None):
+        row, saved, reasons = self._select(destination=db, expected=expected, projection=projection)
         if "summary" in saved:
             self.reconcile_clock(row, saved["summary"])
         self.head = row

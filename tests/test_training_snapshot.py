@@ -1,5 +1,4 @@
 import json
-import sqlite3
 from contextlib import closing
 import pytest
 
@@ -41,7 +40,7 @@ def test_current_bindings_have_one_target_and_deterministic_fallback(catalog, tm
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
     first, better = [publication.prepare(*evaluate(i, assignment=["80", str(i)])) for i in (2, 1)]
-    with closing(sqlite3.connect(tmp_path / "current.sqlite")) as db:
+    with closing(_native.Store(tmp_path / "current.sqlite")) as db:
         publisher = publication.Publisher(db, snapshot)
         original = publisher.publish(first)
         replacement = publisher.publish(better)
@@ -64,7 +63,7 @@ def test_current_bindings_have_one_target_and_deterministic_fallback(catalog, tm
         assert publisher.publish(first) == original
         assert publisher.training().entry_ids == [LONG]
         seals = publisher.verify()
-    with closing(sqlite3.connect(tmp_path / "current.sqlite")) as db:
+    with closing(_native.Store(tmp_path / "current.sqlite")) as db:
         restored = publication.Publisher(db, snapshot)
         assert restored.verify() == seals
         assert restored.training().entry_ids == [LONG]
@@ -83,7 +82,7 @@ def test_incremental_training_view_tracks_only_changed_entries(catalog, tmp_path
     from oeis_learn import publication
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         current = publisher.training()
         group, checks = evaluate()
@@ -260,3 +259,24 @@ def test_sampling_and_history_preserve_exact_weight_bits_on_decimal_roundtrip(ca
         assert view.apply(ticket, 0, lambda: None)
         step = learning_step(run.db, 1)
         assert [s["weight"].hex() for s in step["supports"]] == [(15 / 95).hex()] * 2
+
+
+def test_archive_refresh_queries_changed_entries_once(catalog, tmp_path, monkeypatch):
+    from fixtures.admission import proposal
+    from oeis_learn.evaluation import CurrentArchive
+
+    root = catalog({"A000001": [(n, n) for n in range(30)]})
+    with CurrentArchive(root, tmp_path / "live") as archive:
+        archive.enqueue([proposal()])
+        archive.drain()
+        seen = []
+        changes = archive.publisher.changed_entries
+
+        def observed(generation):
+            seen.append(generation)
+            return changes(generation)
+
+        monkeypatch.setattr(archive.publisher, "changed_entries", observed)
+        assert archive.refresh() == (["A000001"], set())
+        assert archive.refresh() == ((), ())
+        assert seen == [0]

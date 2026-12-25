@@ -106,11 +106,7 @@ fn prepare(terms: &Terms) -> Result<Vec<Token>, String> {
         .collect()
 }
 pub fn prepare_row(terms: &Terms) -> Result<Row, String> {
-    let mut row = Row {
-        bytes: Vec::new(),
-        widths: Vec::new(),
-        scalars: Vec::new(),
-    };
+    let mut row = Row { bytes: Vec::new(), widths: Vec::new(), scalars: Vec::new() };
     for token in prepare(terms)? {
         for number in token.bytes {
             row.widths.push(number.len());
@@ -126,11 +122,7 @@ pub fn prepare_row(terms: &Terms) -> Result<Row, String> {
 /// Each occupied number enters one size bucket. Power-of-two widths use less
 /// than twice the occupied chunks, independent of widths in the other rows.
 pub fn batch(rows: &[&Row]) -> Result<Batch, String> {
-    let time = rows
-        .iter()
-        .map(|r| r.widths.len() / 3)
-        .max()
-        .filter(|&n| n > 0)
+    let time = rows.iter().map(|r| r.widths.len() / 3).max().filter(|&n| n > 0)
         .ok_or("empty feature batch")?;
     let mut batch = Batch {
         shape: (rows.len(), time),
@@ -180,20 +172,13 @@ mod tests {
     #[test]
     fn wide_signed_chunks_and_padding() {
         let v = -(IBig::ONE << 5000usize);
-        let a = prepare_row(&vec![
-            ("-7".into(), v.to_string()),
-            ("3".into(), "0".into()),
-        ])
-        .unwrap();
+        let a = prepare_row(&vec![("-7".into(), v.to_string()), ("3".into(), "0".into())]).unwrap();
         let b = prepare_row(&vec![("0".into(), "0".into())]).unwrap();
         let r = batch(&[&a, &b]).unwrap();
         let (_, wide) = r.groups.last_key_value().unwrap();
         assert_eq!(wide.indices[0], 1);
         assert_eq!(wide.bytes[625], 1);
-        assert_eq!(
-            f32::from_ne_bytes(r.scalars[8..12].try_into().unwrap()),
-            -1.
-        );
+        assert_eq!(f32::from_ne_bytes(r.scalars[8..12].try_into().unwrap()), -1.);
         assert_eq!(r.padding, [0, 0, 0, 1]);
         assert!(r.groups.values().all(|g| g.indices.iter().all(|&i| i < 9)));
     }

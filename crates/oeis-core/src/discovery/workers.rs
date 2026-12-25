@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 #[derive(Clone)]
 pub struct Issued {
     pub context: Context,
-    pub nonce: Vec<u8>,
     pub limit: usize,
 }
 
@@ -20,20 +19,8 @@ pub struct PreparedAdvance {
 
 impl Issued {
     pub fn prepare(self, bytes: &[u8], stamp: u64) -> Result<Option<PreparedAdvance>, String> {
-        let frames = if self.nonce.is_empty() {
-            let Some(frames) = transport::current_frames(bytes, stamp)? else {
-                return Ok(None);
-            };
-            frames
-        } else if bytes.starts_with(b"\x80\x05") {
-            // Storage markers and explicit worker failures retain the old
-            // envelope. A successful inline payload cannot cross versions.
-            if transport::current_frames(bytes, stamp)?.is_some() {
-                return Err("crossed evaluation wire versions".into());
-            }
+        let Some(frames) = transport::current_frames(bytes, stamp)? else {
             return Ok(None);
-        } else {
-            transport::evaluation_frames(&self.nonce, bytes)?
         };
         let checked = collect(&self.context, frames, self.limit)?;
         Ok(Some(PreparedAdvance {
@@ -65,9 +52,7 @@ impl Assignments {
             || !(1..=8).contains(&requests.len())
             || first == 0
             || first.checked_add(requests.len() as u64 - 1).is_none()
-            || requests
-                .iter()
-                .any(|r| !matches!(r.nonce.len(), 0 | 32) || r.limit == 0)
+            || requests.iter().any(|r| r.limit == 0)
         {
             return Err("invalid or occupied evaluation seat".into());
         }

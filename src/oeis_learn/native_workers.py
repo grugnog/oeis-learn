@@ -36,7 +36,8 @@ def budget_ns(seconds):
 
 
 def encode(value):
-    data = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+    # The native reader validates the exact protocol-5 completion envelope.
+    data = pickle.dumps(value, protocol=5)
     if len(data) > MAX:
         raise ValueError("oversized worker frame")
     return data
@@ -58,7 +59,6 @@ class Child:
         self.identity = -1
         self.probe = False
         self.measurements = {}
-        self.evaluation_nonce = None
 
     def close(self):
         self.socket.close()
@@ -85,12 +85,6 @@ class Child:
         raw = self.read(size)
         start = time.monotonic_ns() if self.probe else 0
         result = pickle.loads(raw)
-        self.evaluation_nonce = None
-        if self.identity and len(result) == 4:
-            if result[0] != "evaluation" or not isinstance(result[3], bytes) or len(result[3]) != 32:
-                raise ValueError("invalid evaluation assignment")
-            self.evaluation_nonce = result[3]
-            result = result[:3]
         if self.probe:
             self.measurements["request_decode_ns"] = time.monotonic_ns() - start
         return result
@@ -107,11 +101,7 @@ class Child:
             elif kind == 2 and hasattr(self, "service_cpu"):
                 self.measurements["worker_cpu_ns"] = time.thread_time_ns() - self.service_cpu
             msg = (*msg, self.measurements)
-        if (kind == 2 and self.evaluation_nonce is not None and not isinstance(msg[2], tuple)
-                and isinstance(msg[1][0], list)):
-            raw = _native.pack_evaluation(self.evaluation_nonce, msg[1][0])
-        else:
-            raw = encode(msg)
+        raw = encode(msg)
         packed = time.monotonic_ns() if self.probe else 0
         self.socket.sendall(HEADER.pack(1, kind, self.identity, stamp, len(raw)) + raw)
         if self.probe:
@@ -142,31 +132,33 @@ class Endpoint:
         self.expired = False
         self.peak_bytes = None
 
-    def send(self, stage, jobs, *, wall, fit=0, identity=None, measured=False, wire=0):
+    def send_checks(self, jobs, *, wall, measured=False):
+        # A diagnostic reply includes timestamps or extra counters. Only
+        # ordinary evaluations carry the native Advance envelope.
+        if self.probe or any("lease" not in job or job.get("sent_ns") is not None for job in jobs):
+            return self.send("evaluation", jobs, wall=wall, measured=measured)
+        contexts = []
+        for job in jobs:
+            lease = job["lease"]
+            contexts.append((advance_context(lease), _reply_limit(lease)))
+        self._send("evaluation", jobs, wall, 0, None, measured, contexts)
+
+    def send(self, stage, jobs, *, wall, fit=0, identity=None, measured=False):
+        self._send(stage, jobs, wall, fit, identity, measured, ())
+
+    def _send(self, stage, jobs, wall, fit, identity, measured, contexts):
         single = stage in ("solver", "evaluation")
         wall_ns, fit_ns = budget_ns(wall), budget_ns(fit)
         requests = {}
         batch = []
-        contexts = []
         if self.requests:
             raise BufferError("worker seat already occupied")
         if not 1 <= len(jobs) <= 8:
             raise ValueError("invalid worker batch size")
-        direct = (wire and stage == "evaluation" and not self.probe
-                  and all("lease" in job and job.get("sent_ns") is None for job in jobs))
         for member, group in enumerate(([j] for j in jobs) if single else [jobs]):
             token = self.token + member + 1
             start = time.monotonic_ns() if self.probe else 0
-            message = (stage, group, measured)
-            if direct:
-                # Bind a single-use member to this private socket and token.
-                # The binary comparison additionally echoes an opaque nonce.
-                lease = group[0]["lease"]
-                nonce = os.urandom(32) if wire == 2 else b""
-                contexts.append((advance_context(lease), nonce, _reply_limit(lease)))
-                if nonce:
-                    message += (nonce,)
-            raw = encode(message)
+            raw = encode((stage, group, measured))
             requests[token] = (
                 stage,
                 group,
@@ -412,7 +404,10 @@ def unpack_reply(payload, lease, *, max_bytes=None):
 
 
 def receive_advance(lease, frames, persist):
-    if isinstance(frames, (list, _native.PreparedAdvance)):
+    # A synchronous local evaluator can produce a list larger than an
+    # entire socket envelope. Give it the same bounded stream as a spill.
+    if (isinstance(frames, _native.PreparedAdvance) or
+            isinstance(frames, list) and sum(map(len, frames)) <= MAX):
         if isinstance(frames, list):
             data, checksum = _native.collect_advance(advance_context(lease), frames, _reply_limit(lease))
         else:

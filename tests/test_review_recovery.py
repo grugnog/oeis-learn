@@ -1129,3 +1129,28 @@ def test_native_review_cursor_counts_ineligible_links_in_each_direction(catalog,
         late, = db.execute("SELECT id FROM fitted_proposals ORDER BY rowid DESC LIMIT 1").fetchone()
         assert [s for s, _, _ in review.sources(db, "both", cut)] == [
             f"current/{v}/{late}" for v in verdicts]
+
+
+@pytest.mark.parametrize("failure", [PermissionError, OSError, review.RecoveryUnavailable])
+def test_review_scope_probe_can_retry_after_transient_failure(catalog, tmp_path, monkeypatch, failure):
+    root = catalog({FIRST: [(i, i) for i in range(30)]})
+    state = tmp_path / "state"
+    with CurrentArchive(root, state) as session:
+        add(session, "retry")
+        save(session)
+        job = review.command("start", state, catalog=root, operation="qualify")["id"]
+        service = review.Service(session)
+
+        def unavailable(*args, **kwargs):
+            raise failure("temporary input failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session.points, "record", unavailable)
+            with pytest.raises(failure, match="temporary input failure"):
+                service.tick()
+        assert not session.db.execute("SELECT 1 FROM review_scans WHERE id=?", (job,)).fetchone()
+        assert not session.ledger.pending()
+        assert service.tick() == 1
+        session.drain()
+        service.tick()
+        assert service.report(job)["completed"] == 1

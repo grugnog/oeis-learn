@@ -3,7 +3,6 @@
 import base64
 import json
 import zlib
-from collections import Counter
 from random import Random
 
 from . import _native
@@ -33,13 +32,8 @@ class CurrentTraining:
         self.revision = None
         self.examples, self.training_rows = {}, {}
         self.support, self.origins, self._receipts = {}, {}, {}
-        self._index = index
-        if isinstance(db, _native.Store):
-            if index is None:
-                self._index = _native.TrainingIndex(db, snapshot, epoch, generation)
-            rows = self._index.refresh(db, generation, entries)
-        else:
-            rows = self._closed_rows(db, entries)
+        self._index = _native.TrainingIndex(db, snapshot, epoch, generation) if index is None else index
+        rows = self._index.refresh(db, generation, entries)
         for entry, structure, verdict, origin, revision, prompt, target, weight in rows:
             if self.revision is not None and self.revision != revision:
                 raise ValueError("mixed revisions in current training generation")
@@ -52,17 +46,6 @@ class CurrentTraining:
             self._receipts[entry, id(row)] = verdict
         self.entry_ids = list(self.examples)
 
-    @staticmethod
-    def _closed_rows(db, entries):
-        # Isolated SQLite fixtures and historical images have no live owner.
-        where, args = ("", ()) if entries is None else (
-            " WHERE a.entry IN (SELECT value FROM json_each(?))", (json.dumps(entries),))
-        return db.execute("""
-                SELECT a.entry,a.structure,a.verdict,v.proposal,e.revision,s.prompt,e.target,json_extract(v.result,'$.weight')
-                FROM current_examples a JOIN recipient_verdicts v ON v.id=a.verdict AND v.entry=a.entry
-                JOIN fitted_evaluations e ON e.id=v.evaluation AND e.structure=a.structure
-                JOIN recipient_sources s ON s.entry=a.entry""" + where + " ORDER BY a.entry,a.structure", args)
-
     def refresh_donors(self, donors, entries=None):
         self._index.refresh_donors(donors, entries)
 
@@ -71,7 +54,7 @@ class CurrentTraining:
         return json.loads(binding), json.loads(proposal)
 
     def lineage_changes(self):
-        return self._index.lineage_changes(self._db) if self._index is not None else []
+        return self._index.lineage_changes(self._db)
 
     def refresh(self, entries, generation):
         # Read a complete delta before changing references held by the learner.
@@ -119,11 +102,12 @@ class CurrentTraining:
         try:
             rng.setstate(speculative.getstate())
             rows = []
-            for entry, structure, verdict, origin, rev, prompt, target, weight in selected:
+            # Prompt and target are immutable tuples from the verified projection.
+            # Reuse those objects after the owner rechecks the complete support.
+            for entry, structure, verdict, origin, revision, weight in selected:
                 row = self.examples[entry][structure]
-                if (rev != self.revision or self.receipt(entry, row) != verdict
-                        or self.origins[entry, structure] != origin
-                        or row != (tuple(map(tuple, json.loads(prompt))), tuple(json.loads(target)), weight)):
+                if (revision != self.revision or self.receipt(entry, row) != verdict
+                        or self.origins[entry, structure] != origin or row[2] != weight):
                     raise ValueError("changed training projection")
                 rows.append((entry, row))
             return ticket, rows
@@ -132,69 +116,21 @@ class CurrentTraining:
             raise
 
     def sample_examples(self, rng, limit):
-        from .compact import publication_transaction
-
         if not self.entry_ids or not limit:
             return iter(())
-        if self._index is not None:
-            return iter(self.sample_batch(rng, (limit,), None)[1])
-        entries = rng.sample(self.entry_ids, min(limit, len(self.entry_ids)))
-        draws = [(entry, rng.choice(self.training_rows[entry])) for entry in entries]
-        with publication_transaction(self._db):
-            self._db.executemany("""UPDATE learning_use SET sampled=sampled+1,sampled_generation=?
-                                    WHERE verdict=?""",
-                                 ((self.generation, self.receipt(*draw)) for draw in draws))
-            self._db.execute("UPDATE learning_state SET sampled=sampled+?", (len(draws),))
-            self._record_entries((self.receipt(*draw) for draw in draws), "sampled", "samples")
-        return iter(draws)
-
-    def _record_entries(self, proofs, flag, counter):
-        added = self._db.execute(f"""UPDATE learning_entries SET {flag}=1 WHERE {flag}=0 AND entry IN
-            (SELECT entry FROM recipient_verdicts WHERE id IN (SELECT value FROM json_each(?)))""",
-            (json.dumps(list(proofs)),)).rowcount
-        if added:
-            self._db.execute(f"UPDATE discovery_totals SET {counter}={counter}+?", (added,))
+        return iter(self.sample_batch(rng, (limit,), None)[1])
 
     def apply(self, sampled, version, optimizer_step):
         """The native permit excludes writes and saves until completion."""
-        if self._index is not None:
-            if not _native.authorize_update(self._db, sampled, version):
-                return False
-            try:
-                optimizer_step()
-                _native.finish_update(self._db, sampled, True)
-            except BaseException:
-                _native.uncertain_update(self._db)
-                raise
-            return True
-
-        # Legacy isolated SQLite fixture. Live work always has a native owner.
-        from .compact import publication_transaction
-
-        db = self._db
-        with publication_transaction(db):
-            # Take the write lock before checking epoch or active support.
-            step, previous = db.execute(
-                "UPDATE learning_state SET step=step RETURNING step,version").fetchone()
-            if previous is not None and previous != version:
-                raise ValueError("stale optimizer model version")
-            current = db.execute("SELECT snapshot,epoch,generation FROM discovery_epoch").fetchone()
-            counts = Counter(sampled)
-            if (current != (self._snapshot, self._epoch, self.generation)
-                    or any(not db.execute("""SELECT 1 FROM current_examples
-                        JOIN current_support USING(entry,structure,verdict)
-                        JOIN learning_use USING(verdict) WHERE verdict=?""", (v,)).fetchone()
-                           for v in counts)):
-                return False
+        if not _native.authorize_update(self._db, sampled, version):
+            return False
+        try:
             optimizer_step()
-            self._record_entries(counts, "used", "uses")
-            db.execute("UPDATE learning_state SET step=?,version=?,used=used+?",
-                       (step + 1, version + 1, sum(counts.values())))
-            db.executemany("""UPDATE learning_use SET used=used+?,applied_generation=?,
-                              first_step=CASE WHEN used=0 THEN ? ELSE first_step END,
-                              step=?,model_version=? WHERE verdict=?""",
-                           ((n, self.generation, step + 1, step + 1, version + 1, v) for v, n in counts.items()))
-            return True
+            _native.finish_update(self._db, sampled, True)
+        except BaseException:
+            _native.uncertain_update(self._db)
+            raise
+        return True
 
 
 def pending_draws(draws, available, due, first, batch_size):

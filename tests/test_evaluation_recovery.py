@@ -3,7 +3,6 @@
 from contextlib import closing
 import json
 import random
-import sqlite3
 
 import pytest
 
@@ -87,7 +86,7 @@ def test_blocked_reserve_and_bounded_failure_retry(catalog, tmp_path):
         assert session.retry() == 1
         session.drain()
         assert not session.ledger.pending() and session.publisher.generation == 1
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
         ledger = WorkLedger(db, max_pending=1, max_bytes=4096)
         for label in ("park", "fresh"):
             ledger.submit(label, b"v1", [(0, 1)], results=(b"x" * 3200 + label.encode(),))

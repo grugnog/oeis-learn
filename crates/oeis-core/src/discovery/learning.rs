@@ -89,9 +89,7 @@ impl Batch {
         if self.boundary != Boundary::read(db)? {
             return Ok(false);
         }
-        let entries: Vec<_> = self.ordered.iter().map(|s| s.entry.clone()).collect();
-        let current = Projection::read(db, Some(&entries))?;
-        Ok(self.ordered.iter().all(|s| current.contains(s)))
+        Projection::approved(db, &self.ordered)
     }
 
     fn charge(&self, db: &Connection, applied: bool) -> Result<()> {
@@ -239,6 +237,7 @@ mod bindings {
     }
 
     type Example = (String, String, String, String, String, String, String, f64);
+    type Selection = (String, String, String, String, String, f64);
     fn example(r: &Support) -> Example {
         (
             r.entry.clone(),
@@ -303,7 +302,7 @@ mod bindings {
             })
         }
 
-        fn lineage_changes(&self, py: Python<'_>, store: &Store) -> PyResult<Vec<String>> {
+        fn lineage_changes(&mut self, py: Python<'_>, store: &Store) -> PyResult<Vec<String>> {
             py.detach(|| store.with_db(|db| Ok(self.rows.lineage_changes(db)?)))
         }
 
@@ -381,7 +380,7 @@ mod bindings {
             rng: &Bound<'_, PyAny>,
             sizes: Vec<usize>,
             version: Option<i64>,
-        ) -> PyResult<(TrainingBatch, Vec<Example>)> {
+        ) -> PyResult<(TrainingBatch, Vec<Selection>)> {
             let py = rng.py();
             store.learning.ready()?;
             let count = self.rows.entries.len();
@@ -466,7 +465,20 @@ mod bindings {
                     Ok(batch)
                 })
             })?;
-            let rows = batch.ordered.iter().map(example).collect();
+            let rows = batch
+                .ordered
+                .iter()
+                .map(|s| {
+                    (
+                        s.entry.clone(),
+                        s.structure.clone(),
+                        s.verdict.clone(),
+                        s.proposal.clone(),
+                        s.revision.clone(),
+                        f64::from_bits(s.weight as u64),
+                    )
+                })
+                .collect();
             let ticket = TrainingBatch {
                 writer: self.writer.clone(),
                 batch: version.map(|_| batch),

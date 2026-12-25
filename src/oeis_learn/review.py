@@ -11,7 +11,7 @@ from . import _native, checkpoint_pages, matching, rewrite_failures
 from .compact import publication_transaction
 from .evaluation import CurrentArchive, address, group_payload, pack
 from .obligations import WorkPressure
-from .state import RecoveryPoints
+from .state import RecoveryPoints, RecoveryUnavailable
 from .tested import encode
 
 OPERATIONS = ("qualify", "simplify", "both")
@@ -130,17 +130,18 @@ def _scope_available(session, identity, generation, digest, through):
                 return work == pin["work"]
             if int(marker.name[:16]) != current:
                 continue
-            raw = marker.read_bytes()
-            if marker.is_symlink() or address(raw) != marker.stem[17:]:
-                return False
-            row = json.loads(raw)
-            if row["generation"] != current or row["work"] != work:
+            row = points._marker(marker)
+            if row["work"] != work:
                 return False
             parent, work = row["parent"]
             if not generation <= parent < current:
                 return False
             current = parent
-    except (ValueError, KeyError, TypeError, OSError):
+    except RecoveryUnavailable:
+        raise
+    except (ValueError, KeyError, TypeError, FileNotFoundError):
+        # Only a missing or inconsistent input can invalidate a review.
+        # A transient read error must roll back the tick and allow a retry.
         return False
     return False
 

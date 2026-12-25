@@ -442,3 +442,83 @@ def test_restore_waits_for_verified_pair_before_discarding_corrupt_tail(catalog,
     with CurrentArchive(root, directory) as restored:
         assert restored.generation == 1 and restored.saved["bundle"] == {"generation": 1}
         assert restored.db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+
+@pytest.mark.parametrize("layout", ["pre_load", "pre_pages", "pre_flow"])
+def test_older_ledger_rebuilds_only_on_private_copy(catalog, tmp_path, layout):
+    import sqlite3
+    from contextlib import closing
+    from oeis_learn.state import saved_status
+
+    root = catalog({ENTRY: [(n, n) for n in range(32)]})
+    path = tmp_path / layout
+    with CurrentArchive(root, path) as session:
+        session.enqueue([dict(run="legacy", cursor=1, entry=ENTRY, solver="fast", model_version=0,
+                              policy="fit", origin=attribution.origin("model"), rng_ref="r1",
+                              structure=IDENTITY, assignment=[])])
+        session.publish({}, {}, lambda: 0)
+        marker, = session.points._records()
+        charge = session.ledger.stats()["active_bytes"]
+        clock = session.db.execute("SELECT * FROM work_clock").fetchone()
+    row = json.loads(marker.read_bytes())
+    image = marker.parent / row["work"]
+    # Reproduce the successive ledger layouts while retaining every signed
+    # manifest, object, scheduling position and durable byte count.
+    with closing(sqlite3.connect(image)) as db, db:
+        db.executescript("""
+            DROP TRIGGER admit_work;
+            DROP TRIGGER retire_work;
+            DROP TRIGGER suspend_work;
+            DROP TRIGGER open_load;
+            DROP TRIGGER resize_load;
+            DROP TABLE work_flow;
+            DROP TABLE work_intake;
+            DROP TABLE work_repair;
+        """)
+        if layout != "pre_flow":
+            db.executescript("""
+                DROP TRIGGER forget_pages;
+                DROP TABLE work_pages;
+                DROP TABLE work_gaps;
+            """)
+            if layout == "pre_load":
+                db.executescript("DROP TRIGGER forget_load; DROP TABLE work_load;")
+            else:
+                db.execute("ALTER TABLE work_load DROP COLUMN extra")
+    row["work"] = hashlib.sha256(image.read_bytes()).hexdigest()
+    image = image.rename(image.parent / row["work"])
+    raw = json.dumps(row).encode()
+    marker.unlink()
+    (marker.parent / f"{1:016}-{hashlib.sha256(raw).hexdigest()}.commit").write_bytes(raw)
+
+    assert saved_status(path)["save_generation"] == 1
+    with CurrentArchive(root, path) as restored:
+        assert restored.generation == 1 and not restored.rejected
+        assert restored.db.execute("SELECT * FROM work_clock").fetchone() == clock
+        assert restored.ledger.stats()["active_bytes"] == charge > 0
+        restored.db.verify_ledger()
+        assert restored.claim() is not None
+    assert hashlib.sha256(image.read_bytes()).hexdigest() == row["work"]
+
+
+def test_empty_configuration_and_roots_cannot_bypass_recovery(catalog, tmp_path):
+    from oeis_learn.state import saved_status
+
+    root = catalog({ENTRY: [(n, n) for n in range(32)]})
+    path = tmp_path / "missing-roots"
+    with CurrentArchive(root, path) as session:
+        for n in (1, 2):
+            session.publish(dict(version=n), {}, lambda: 0)
+        marker = session.points._records()[0]
+        with pytest.raises(ValueError, match="configuration or membership roots"):
+            session.points.save(session.db, dict(configuration={}, roots={}), {})
+    row = json.loads(marker.read_bytes())
+    row["inputs"] = dict(configuration={}, roots={})
+    raw = json.dumps(row).encode()
+    marker.unlink()
+    (marker.parent / f"{2:016}-{hashlib.sha256(raw).hexdigest()}.commit").write_bytes(raw)
+    status = saved_status(path)
+    assert status["save_generation"] == 1
+    assert "configuration or membership roots" in status["recovery_warnings"][0][1]
+    with CurrentArchive(root, path) as restored:
+        assert restored.generation == 1 and restored.rejected == status["recovery_warnings"]

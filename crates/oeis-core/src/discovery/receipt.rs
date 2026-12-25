@@ -68,47 +68,8 @@ mod binding {
             .map_err(PyValueError::new_err)
     }
 
-    #[pyfunction]
-    fn pack_evaluation(
-        py: Python<'_>,
-        nonce: &[u8],
-        frames: Vec<Py<PyBytes>>,
-    ) -> PyResult<Vec<u8>> {
-        let slices: Vec<_> = frames.iter().map(|f| f.as_bytes(py)).collect();
-        py.detach(|| crate::workers::transport::pack_evaluation(nonce, &slices))
-            .map_err(PyValueError::new_err)
-    }
-
-    #[pyfunction]
-    fn unpack_evaluation(
-        nonce: &[u8],
-        context: Context,
-        data: &[u8],
-        limit: usize,
-    ) -> PyResult<(Vec<u8>, Vec<u8>)> {
-        let frames = crate::workers::transport::evaluation_frames(nonce, data)
-            .map_err(PyValueError::new_err)?;
-        collect(&context, frames, limit).map_err(PyValueError::new_err)
-    }
-
-    #[pyfunction]
-    fn unpack_current(
-        context: Context,
-        data: &[u8],
-        stamp: u64,
-        limit: usize,
-    ) -> PyResult<(Vec<u8>, Vec<u8>)> {
-        let frames = crate::workers::transport::current_frames(data, stamp)
-            .map_err(PyValueError::new_err)?
-            .ok_or_else(|| PyValueError::new_err("missing evaluation frames"))?;
-        collect(&context, frames, limit).map_err(PyValueError::new_err)
-    }
-
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<crate::discovery::workers::PreparedAdvance>()?;
-        m.add_function(wrap_pyfunction!(pack_evaluation, m)?)?;
-        m.add_function(wrap_pyfunction!(unpack_evaluation, m)?)?;
-        m.add_function(wrap_pyfunction!(unpack_current, m)?)?;
         m.add_function(wrap_pyfunction!(expand_reply, m)?)?;
         m.add_function(wrap_pyfunction!(collect_advance, m)?)
     }

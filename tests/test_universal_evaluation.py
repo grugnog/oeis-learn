@@ -907,3 +907,48 @@ def test_incarnation_fences_identical_saved_ticks_and_completed_timing(catalog, 
         s.drain()
         assert s.stats()["new_verdicts"] == s.stats()["new_eligible"] == 1
         assert s.stats()["service_" + stage] >= 1
+
+
+@pytest.mark.serial
+def test_real_workers_drain_a_finite_backlog_through_repeated_saturation(catalog, tmp_path):
+    from contextlib import closing
+
+    from fixtures.admission import proposal
+    from oeis_learn.obligations import WorkPressure
+    from oeis_learn.workers import Workers
+
+    # Supply new work faster than two checkers can accept it. Preserve a
+    # mixture of short results and long continuations in every intake round.
+    shifts = range(1, 49)
+    root = catalog({f"A{i:06}": [(n, n + i) for n in range(257 if i % 6 == 1 else 24)]
+                    for i in shifts})
+    arrivals = [proposal(i, "(program (return (add $index (param.get p0))))", [str(i)])
+                for i in shifts]
+    with (FittedReplay(root, tmp_path / "state", slice_limit=32, max_pending=8) as owner,
+          closing(Workers(str(root), fast_workers=1, solver_workers=1, check_workers=2)) as pool):
+        at = full = 0
+        while at < len(arrivals) or owner.ledger.pending():
+            while at < len(arrivals) and not owner.ledger.draining():
+                assert owner.enqueue([arrivals[at]]) == 1
+                at += 1
+            if at < len(arrivals):
+                with pytest.raises(WorkPressure):
+                    owner.enqueue([arrivals[at]])
+                full += 1
+            owner.dispatch_training(pool, 2)
+            assert pool.pending()
+            replies = pool.poll(.1)
+            if not replies:
+                continue
+            assert all(stage == "evaluation" and not error for stage, _, _, error in replies)
+            owner.complete_batch([(job, value) for _, job, value, _ in replies])
+            list(owner.deliveries())
+            stats = owner.stats()
+            assert stats["pending"] == stats["work_added"] - stats["work_removed"]
+            assert stats["work_added"] == at
+            assert stats["pending"] <= 8 and not stats["parked"]
+        assert full > 1
+        assert stats["work_removed"] == len(arrivals)
+        assert stats["bytes"] == stats["pending_checks"] == stats["pending_visible"] == 0
+        assert owner.publisher.training().entry_ids == [f"A{i:06}" for i in shifts]
+        owner.publisher.verify()

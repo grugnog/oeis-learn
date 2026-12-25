@@ -3,7 +3,6 @@
 import hashlib
 import json
 from collections import OrderedDict
-from itertools import chain
 from time import thread_time, monotonic_ns
 
 import torch
@@ -146,13 +145,7 @@ class Learner:
         started = thread_time()
         with self.timing.span("training_draw"):
             prompts, rows, weights = [], [], []
-            managed = isinstance(archive, CurrentTraining) and archive._index is not None
-            if managed:
-                sampled, draws = archive.sample_batch(rng, draw_sizes, self.writer.version)
-            else:
-                # In-memory model tests can supply a fixed, non-persistent batch.
-                draws = list(chain.from_iterable(archive.sample_examples(rng, size) for size in draw_sizes))
-                sampled = [archive.receipt(entry, row) for entry, row in draws]
+            sampled, draws = archive.sample_batch(rng, draw_sizes, self.writer.version)
             for entry, (prompt, target, weight) in draws:
                 weights.append(weight)
                 prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))
@@ -167,7 +160,7 @@ class Learner:
             if self.timing.details:
                 self.timing.counters["optimizer.permit_ns"] += monotonic_ns() - requested
                 self.timing.counters["optimizer.permits"] += 1
-            self._unsettled = managed
+            self._unsettled = True
             self.optimizer.step()
             if torch.device(self.device).type == "cuda":
                 with self.timing.span("optimizer_completion"):

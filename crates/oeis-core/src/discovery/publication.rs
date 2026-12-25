@@ -118,7 +118,9 @@ fn activate(
     Ok(())
 }
 
-type Receipts = (Vec<(String, String)>, Vec<String>, i64, i64);
+// An unchanged delivery carrying an extension still needs an extension check.
+// Only a new conflicting digest requires adjudication against earlier evidence.
+type Receipts = (Vec<(String, String)>, Vec<(String, Option<String>)>, i64, i64);
 
 impl Page {
     fn apply(&self, db: &Connection, proposal: &str, generation: i64) -> PyResult<Receipts> {
@@ -186,7 +188,7 @@ impl Page {
                     return Err(PyValueError::new_err("conflicting evidence digest"));
                 }
                 if digest != row.digest || row.observation.is_some() {
-                    existing.push(row.entry.clone());
+                    existing.push((row.entry.clone(), (digest != row.digest).then(|| row.digest.clone())));
                 }
                 continue;
             }

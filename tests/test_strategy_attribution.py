@@ -93,14 +93,13 @@ def test_first_event_survives_restart_and_requalification(catalog, tmp_path):
 
 
 def test_current_routes_one_first_and_indirect_credit(catalog, tmp_path):
-    import sqlite3
     from contextlib import closing
 
     from fixtures.publication import SHORT, LONG, evaluated
     from oeis_learn import attribution, publication
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         counters = attribution.CurrentDiscovery(db)
         group, checks = evaluate(1, origin=SHORT)

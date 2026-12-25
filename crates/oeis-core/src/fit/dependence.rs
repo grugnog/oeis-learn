@@ -12,12 +12,8 @@ fn expression(e: &Expr, locals: &Tainted) -> Result<bool, String> {
             let mut dependent = false;
             for (i, arg) in args.iter().enumerate() {
                 let from_slot = expression(arg, locals)?;
-                if from_slot
-                    && (matches!(
-                        op.as_str(),
-                        "eq" | "lt" | "le" | "to_control" | "control.lt"
-                    ) || (op == "select" && i == 0))
-                {
+                if from_slot && (matches!(op.as_str(), "eq" | "lt" | "le" | "to_control" | "control.lt")
+                    || (op == "select" && i == 0)) {
                     return Err("unsupported:parameter_control".into());
                 }
                 dependent |= from_slot;
@@ -29,11 +25,7 @@ fn expression(e: &Expr, locals: &Tainted) -> Result<bool, String> {
 }
 
 fn control(e: &Expr, locals: &Tainted) -> Result<(), String> {
-    if expression(e, locals)? {
-        Err("unsupported:parameter_control".into())
-    } else {
-        Ok(())
-    }
+    if expression(e, locals)? { Err("unsupported:parameter_control".into()) } else { Ok(()) }
 }
 
 fn statements(body: &[Statement], locals: &mut Tainted) -> Result<(), String> {
@@ -60,17 +52,13 @@ fn statements(body: &[Statement], locals: &mut Tainted) -> Result<(), String> {
             Statement::Loop(counter, bound, body) => {
                 control(bound, locals)?;
                 locals.remove(counter);
-                if matches!(bound, Expr::Control(0)) {
-                    continue;
-                }
+                if matches!(bound, Expr::Control(0)) { continue; }
                 loop {
                     let mut next = locals.clone();
                     statements(body, &mut next)?;
                     let old = locals.len();
                     locals.extend(next);
-                    if locals.len() == old {
-                        break;
-                    }
+                    if locals.len() == old { break; }
                 }
             }
         }

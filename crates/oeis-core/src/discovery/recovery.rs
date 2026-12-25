@@ -173,8 +173,25 @@ pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
     if check != "ok" {
         return Err(invalid("work image failed SQLite integrity check"));
     }
-    if !db.table_exists(None, "work_items").map_err(sqlite_error)? {
+    // The earliest ledgers had the clock, manifests and pins together.
+    // Charges, paged work and aggregate flow arrived in successive releases.
+    // Identify available projections without writing to an immutable image.
+    let has = |table: &str| db.table_exists(None, table).map_err(sqlite_error);
+    let load = has("work_load")?;
+    let flow = has("work_flow")?;
+    if !has("work_items")? {
+        if load || flow || has("work_clock")? || has("work_objects")? || has("replay_inputs")? {
+            return Err(invalid("missing work manifests"));
+        }
+        // A standalone publication without a replay ledger can be listed.
         return Ok(());
+    }
+    let extra = load
+        && db
+            .column_exists(None, "work_load", "extra")
+            .map_err(sqlite_error)?;
+    if has("work_pages")? != extra || has("work_gaps")? != extra || flow && !extra {
+        return Err(invalid("incomplete work accounting schema"));
     }
     let mut pins = HashMap::new();
     let mut stored = 0i64;
@@ -199,9 +216,6 @@ pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
         stored += charge;
         pins.insert(key, (count, charge));
     }
-    let extra = db
-        .column_exists(None, "work_load", "extra")
-        .map_err(sqlite_error)?;
     let mut active = 0i64;
     let mut reserved = 0i64;
     let query = if extra {
@@ -209,9 +223,11 @@ pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
             coalesce((SELECT sum(length(data)) FROM work_pages WHERE work=w.id),0)
             + coalesce((SELECT sum(length(cursor)) FROM work_gaps WHERE work=w.id),0)
          FROM work_items w LEFT JOIN work_load l USING(id)"
-    } else {
+    } else if load {
         "SELECT w.id,demand,queue,execution,manifest,state,l.bytes,0,0
          FROM work_items w LEFT JOIN work_load l USING(id)"
+    } else {
+        "SELECT id,demand,queue,execution,manifest,state,NULL,0,0 FROM work_items"
     };
     let mut items = db.prepare(query).map_err(sqlite_error)?;
     let mut rows = items.query([]).map_err(sqlite_error)?;
@@ -234,8 +250,12 @@ pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
             expected += *bytes;
         }
         let pages: i64 = row.get(8).map_err(sqlite_error)?;
-        if Some(expected) != row.get::<_, Option<i64>>(6).map_err(sqlite_error)?
-            || Some(pages) != row.get::<_, Option<i64>>(7).map_err(sqlite_error)?
+        // Older readers backfill absent derived charges on their private copy.
+        // Never excuse a wrong charge or a missing reservation under live flow.
+        let charge = row.get::<_, Option<i64>>(6).map_err(sqlite_error)?;
+        if (flow || pages != 0 || charge.is_some())
+            && (charge != Some(expected)
+                || row.get::<_, Option<i64>>(7).map_err(sqlite_error)? != Some(pages))
         {
             return Err(invalid("mismatched obligation reservation"));
         }
@@ -257,29 +277,47 @@ pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
     {
         return Err(invalid("mismatched durable work bytes"));
     }
-    if extra {
-        let flow: (i64, i64, bool) = db
+    if load {
+        let orphan: bool = db
             .query_row(
-                "SELECT active,charge,
-            NOT EXISTS(SELECT 1 FROM work_load l LEFT JOIN work_items w USING(id)
-                       WHERE w.id IS NULL OR l.recipients<0 OR l.unresolved<0)
-            AND NOT EXISTS(SELECT 1 FROM work_pages p LEFT JOIN work_items w ON w.id=p.work
-                           WHERE w.id IS NULL OR p.page<0)
-            AND NOT EXISTS(SELECT 1 FROM work_gaps g LEFT JOIN work_pages p USING(work,page)
-                           WHERE p.work IS NULL)
-            FROM work_flow WHERE singleton=1",
+                "SELECT EXISTS(SELECT 1 FROM work_load l LEFT JOIN work_items w USING(id)
+                    WHERE w.id IS NULL OR l.recipients<0 OR l.unresolved<0)",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| r.get(0),
             )
             .map_err(sqlite_error)?;
-        if flow != (active, reserved, true) {
-            return Err(invalid("mismatched active work charge or orphaned page"));
+        if orphan {
+            return Err(invalid("invalid work reservation"));
         }
     }
-    if db
-        .table_exists(None, "visible_load")
-        .map_err(sqlite_error)?
-    {
+    if extra {
+        let orphan: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_pages p LEFT JOIN work_items w ON w.id=p.work
+                               WHERE w.id IS NULL OR p.page<0)
+                OR EXISTS(SELECT 1 FROM work_gaps g LEFT JOIN work_pages p USING(work,page)
+                          WHERE p.work IS NULL)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_error)?;
+        if orphan {
+            return Err(invalid("orphaned work page or gap"));
+        }
+    }
+    if flow {
+        let reported: (i64, i64) = db
+            .query_row(
+                "SELECT active,charge FROM work_flow WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(sqlite_error)?;
+        if reported != (active, reserved) {
+            return Err(invalid("mismatched active work charge"));
+        }
+    }
+    if has("visible_load")? {
         let valid: bool = db.query_row("SELECT n=(SELECT count(*) FROM visible_order)
             AND bytes=(SELECT coalesce(sum(length(request)+coalesce(length(delta),0)),0) FROM visible_order)
             FROM visible_load WHERE id=1", [], |r| r.get(0)).map_err(sqlite_error)?;

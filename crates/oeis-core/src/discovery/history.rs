@@ -340,12 +340,13 @@ fn reconcile(db: &Connection, expected: Totals) -> Result<()> {
         SELECT v.entry,max(u.sampled>0) sampled,max(u.used>0) used
         FROM learning_use u JOIN recipient_verdicts v ON v.id=u.verdict GROUP BY v.entry)
         SELECT l.offered=(SELECT count(*) FROM learning_use)
-        AND l.used=(SELECT total(used) FROM learning_use)
-        AND l.sampled=(SELECT total(sampled) FROM learning_use)
-        AND NOT EXISTS(SELECT 1 FROM learning_use WHERE used<0 OR sampled<0)
+        AND l.used=(SELECT coalesce(sum(used),0) FROM learning_use)
+        AND l.sampled=(SELECT coalesce(sum(sampled),0) FROM learning_use)
+        AND NOT EXISTS(SELECT 1 FROM learning_use WHERE used<0 OR used>sampled
+                       OR typeof(used)!='integer' OR typeof(sampled)!='integer')
         AND d.offers=(SELECT count(*) FROM entries)
-        AND d.samples=(SELECT total(sampled) FROM entries)
-        AND d.uses=(SELECT total(used) FROM entries)
+        AND d.samples=(SELECT coalesce(sum(sampled),0) FROM entries)
+        AND d.uses=(SELECT coalesce(sum(used),0) FROM entries)
         AND NOT EXISTS(SELECT * FROM learning_entries EXCEPT SELECT * FROM entries)
         AND NOT EXISTS(SELECT * FROM entries EXCEPT SELECT * FROM learning_entries)
         FROM learning_state l CROSS JOIN discovery_totals d",

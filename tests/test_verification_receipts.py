@@ -37,7 +37,7 @@ def test_verify_coverage_before_credit_even_when_counts_match(catalog, tmp_path,
     group, checks = evaluate(escalating=escalating)
     result = checks[LONG]
     assert result["coverage"]["count"] == 40
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         source = result["coverage"]
         for forged in [
@@ -65,7 +65,7 @@ def test_shortened_prefix_with_unchanged_prompt_is_not_an_end(catalog, tmp_path)
         valid = verifier.start(group, escalating=True).advance(80)["checks"][LONG]
         bad = dict(valid, matched=40, executed=40, held_out=20, weight=.2,
                    coverage=dict(valid["coverage"], count=40))
-        with closing(sqlite3.connect(":memory:")) as db:
+        with closing(_native.Store(":memory:")) as db:
             publisher = publication.Publisher(db, manifest)
             with pytest.raises(ValueError, match="coverage"):
                 publisher.publish(publication.prepare(group, {LONG: bad}))
@@ -158,7 +158,7 @@ def test_sparse_hole_and_two_disproofs_survive_publication(catalog, tmp_path):
     root = catalog({LONG: CatalogEntry(rows, offset=0)})
     group, manifest = group_for(root, tmp_path, LONG)
     assert group.advance(20)["complete"]
-    with closing(Results(tmp_path / "cache")) as store, closing(sqlite3.connect(":memory:")) as db:
+    with closing(Results(tmp_path / "cache")) as store, closing(_native.Store(":memory:")) as db:
         verifier = qualification.OriginalVerifier(root, manifest, store)
         cursor = verifier.start(group, escalating=True, probes=[(LONG, 72)], exclusive=True)
         delta = cursor.advance(1)
@@ -329,7 +329,7 @@ def test_transient_sparse_outcome_cannot_settle_or_withdraw_a_discovery(catalog,
     root = catalog({LONG: [(i, i) for i in range(40)]})
     group, manifest = group_for(root, tmp_path, LONG)
     assert group.advance(20)["complete"]
-    with closing(Results(tmp_path / "cache")) as store, closing(sqlite3.connect(":memory:")) as db:
+    with closing(Results(tmp_path / "cache")) as store, closing(_native.Store(":memory:")) as db:
         verifier = qualification.OriginalVerifier(root, manifest, store)
         publisher = publication.Publisher(db, manifest)
         prior = verifier.start(group, escalating=True).advance(40)["checks"]
@@ -352,7 +352,7 @@ def test_transient_sparse_outcome_cannot_settle_or_withdraw_a_discovery(catalog,
         assert store.get("recipient", key) is None
         with pytest.raises(ValueError, match="sparse"):
             evidence._sparse(bad, 40)
-        with pytest.raises(ValueError, match="recipient evidence"):
+        with pytest.raises(ValueError, match="inconsistent ordered source coverage"):
             publisher.publish(publication.prepare(group, {LONG: bad}))
 
         # A pre-fix sealed cursor can contain a transient outcome. Reopen the
@@ -375,7 +375,7 @@ def test_more_allowance_and_probes_preserve_one_immutable_verdict(catalog, tmp_p
     root = catalog({LONG: [(i, i) for i in range(40)]})
     group, manifest = group_for(root, tmp_path, LONG)
     assert group.advance(20)["complete"]
-    with closing(Results(tmp_path / "cache")) as store, closing(sqlite3.connect(":memory:")) as db:
+    with closing(Results(tmp_path / "cache")) as store, closing(_native.Store(":memory:")) as db:
         verifier = qualification.OriginalVerifier(root, manifest, store)
         publisher = publication.Publisher(db, manifest)
 
@@ -622,9 +622,9 @@ def test_ordinary_check_cannot_claim_automatic_prefix_retry(catalog, tmp_path):
     retry = dict(start=20, end=21, attempts=[[fuel, "fuel_exhausted"], [4 * fuel, "value"]])
     altered = dict(checks[LONG], retries=[retry])
     qualification.attest(group, LONG, altered)
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
-        with pytest.raises(ValueError, match="retry tier"):
+        with pytest.raises(ValueError, match="inconsistent execution retry range"):
             publisher.publish(publication.prepare(group, {LONG: altered}))
         assert not publisher.training().examples
 
@@ -725,7 +725,8 @@ def test_source_moves_at_cache_write_keeps_last_safe_cursor_and_sibling(catalog,
         assert repaired["checks"][SHORT]["eligible"] and repaired["positions"] == 11
 
 
-@pytest.mark.parametrize("fault", ["length", "key", "origin", "weight", "transition", "gap", "aggregate", "marker"])
+@pytest.mark.parametrize("fault", ["length", "key", "origin", "weight", "transition", "gap", "aggregate",
+                                   "underdrawn", "rounded", "marker"])
 def test_step_history_binds_order_origin_and_usage_after_withdrawal(catalog, tmp_path, fault):
     from random import Random
     from oeis_learn import training_snapshot
@@ -749,7 +750,14 @@ def test_step_history_binds_order_origin_and_usage_after_withdrawal(catalog, tmp
         assert step["draws"] == [2, 2] and (step["consumed"], step["produced"]) == (2, 3)
         assert [support["verdict"] for support in step["supports"]] == [ids[entry] for entry, _ in rows]
         assert [support["weight"] for support in step["supports"]] == [row[-1] for _, row in rows]
+        if fault == "rounded":
+            # A floating-point sum rounds 2**53 + 1 to 2**53.
+            db.execute("UPDATE learning_state SET sampled=9007199254740992")
         db.execute({
+            "underdrawn": "UPDATE learning_use SET sampled=sampled+CASE WHEN verdict="
+                          "(SELECT min(verdict) FROM learning_use) THEN 1 ELSE -1 END",
+            "rounded": "UPDATE learning_use SET sampled=CASE WHEN verdict="
+                       "(SELECT min(verdict) FROM learning_use) THEN 9007199254740987 ELSE 6 END",
             "length": "UPDATE learning_steps SET draws=x'ff' WHERE step=2",
             "key": "UPDATE learning_steps SET refs=zeroblob(32) WHERE step=2",
             "origin": "UPDATE learning_supports SET proposal=(SELECT id FROM fitted_proposals ORDER BY rowid DESC LIMIT 1)",

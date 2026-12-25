@@ -856,7 +856,7 @@ class FittedReplay:
                         self._next_original(lease, original, base64.b64decode(identity))
                 else:
                     parked = reply["status"] == "parked"
-                    self.ledger.yield_work(lease, cursor=lease.cursor + 1, positions=reply["counts"].get("positions", 0),
+                    self.ledger.yield_work(lease, cursor=lease.cursor + 1,
                         results=(lease.results[0], pack(reply["progress"])),
                         queue="maintenance" if target else "rare" if parked else reply["stage"],
                         reason="paused" if parked else "yielded")
@@ -1195,13 +1195,9 @@ class CurrentArchive(FittedReplay):
             self.full = self.reserved = 0
             prior = set()
         else:
-            if self.view.generation == self.publisher.generation:
-                if lineage := self.view.lineage_changes():
-                    self.view.refresh(lineage, self.view.generation)
+            changed, prior = self.publisher.advance_training(self.view)
+            if not changed:
                 return (), ()
-            changed = self.publisher.changed_entries(self.view.generation)
-            prior = {e for e in changed if e in self.view.examples}
-            self.publisher.refresh_training(self.view)
         self.examples = self.view.examples
         self.training_rows = self.view.training_rows
         self.entry_ids = self.view.entry_ids

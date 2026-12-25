@@ -1,5 +1,5 @@
 use super::{
-    scheduler::{self, Obligation, Spans},
+    scheduler,
     supervisor,
     transport::{Advance, Receipt},
 };
@@ -160,13 +160,12 @@ struct Supervisor(
 #[pymethods]
 impl Supervisor {
     #[new]
-    #[pyo3(signature = (measured=false,overlap=false))]
-    fn new(measured: bool, overlap: bool) -> io::Result<Self> {
-        let helper = overlap.then(PreparationThread::start).transpose()?;
+    #[pyo3(signature = (measured=false))]
+    fn new(measured: bool) -> io::Result<Self> {
         Ok(Self(
             supervisor::Supervisor::new(measured)?,
             Assignments::default(),
-            helper,
+            None,
         ))
     }
     fn fileno(&self) -> i32 {
@@ -201,22 +200,23 @@ impl Supervisor {
         id: u64,
         first: u64,
         batch: Vec<(Vec<u8>, usize, u64, u64)>,
-        contexts: Vec<(Context, Vec<u8>, usize)>,
+        contexts: Vec<(Context, usize)>,
     ) -> PyResult<()> {
         if batch.len() != contexts.len() || batch.iter().any(|r| r.1 != 1) {
             return Err(PyValueError::new_err("invalid evaluation reservation"));
         }
+        // Fitting and recovery-only supervisors need no evaluation thread.
+        if self.2.is_none() {
+            self.2 = Some(PreparationThread::start()?);
+        }
+        let endpoint = self.2.as_ref().unwrap().endpoint();
         self.1
             .reserve(
                 id,
                 first,
                 contexts
                     .into_iter()
-                    .map(|(context, nonce, limit)| Issued {
-                        context,
-                        nonce,
-                        limit,
-                    })
+                    .map(|(context, limit)| Issued { context, limit })
                     .collect(),
             )
             .map_err(PyValueError::new_err)?;
@@ -225,11 +225,10 @@ impl Supervisor {
             .enumerate()
             .map(|(i, (bytes, replies, wall, fit))| {
                 let token = first + i as u64;
-                let prepare = self.2.as_ref().and_then(|thread| {
-                    self.1
-                        .lookup(id, token)
-                        .map(|issued| (token, issued, thread.endpoint()))
-                });
+                let prepare = self
+                    .1
+                    .lookup(id, token)
+                    .map(|issued| (token, issued, endpoint.clone()));
                 supervisor::Request {
                     bytes,
                     replies,
@@ -385,97 +384,9 @@ impl AdvanceReceiver {
     }
 }
 
-#[pymethods]
-impl Obligation {
-    #[new]
-    fn from_parts(
-        work_id: String,
-        versions: Vec<u8>,
-        queue: String,
-        cursor: u64,
-        spans: Spans,
-        refs: Vec<Vec<u8>>,
-    ) -> PyResult<Self> {
-        Self::new(work_id, versions, queue, cursor, spans, refs).map_err(PyValueError::new_err)
-    }
-    #[staticmethod]
-    fn restore(blob: &[u8]) -> PyResult<Self> {
-        Self::decode(blob).map_err(PyValueError::new_err)
-    }
-    fn to_bytes(&self) -> PyResult<Vec<u8>> {
-        self.encode().map_err(PyValueError::new_err)
-    }
-    #[getter]
-    fn work_id(&self) -> &str {
-        &self.id
-    }
-    #[getter]
-    fn demand(&self) -> &str {
-        &self.demand
-    }
-    #[getter]
-    fn versions(&self) -> &[u8] {
-        &self.versions
-    }
-    #[getter]
-    fn queue(&self) -> &str {
-        &self.queue
-    }
-    #[getter]
-    fn cursor(&self) -> u64 {
-        self.cursor
-    }
-    #[getter]
-    fn spans(&self) -> Spans {
-        self.spans.clone()
-    }
-    #[getter]
-    fn refs(&self) -> Vec<Vec<u8>> {
-        self.refs.clone()
-    }
-    fn continued(
-        &self,
-        cursor: u64,
-        limit: u64,
-        queue: String,
-        spans: Spans,
-        refs: Vec<Vec<u8>>,
-    ) -> PyResult<Self> {
-        self.successor(cursor, limit, queue, spans, refs)
-            .map_err(PyValueError::new_err)
-    }
-    fn partition(&self, child: String, count: u64) -> PyResult<(Self, Self)> {
-        self.split(child, count).map_err(PyValueError::new_err)
-    }
-    fn combine(&self, other: &Self) -> PyResult<Self> {
-        self.merge(other).map_err(PyValueError::new_err)
-    }
-    fn contains(&self, request: &Self) -> PyResult<bool> {
-        self.includes(request).map_err(PyValueError::new_err)
-    }
-}
-
-#[pyfunction]
-fn reserved_queue(turn: u64) -> Option<&'static str> {
-    scheduler::reserved_queue(turn)
-}
-
-#[pyfunction]
-fn work_transition(
-    previous: supervisor::LeaseState,
-    event: &str,
-    now: u64,
-    allowances: Vec<u64>,
-) -> PyResult<supervisor::LeaseState> {
-    supervisor::work_transition(previous, event, now, &allowances).map_err(PyValueError::new_err)
-}
-
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(advance_frames, m)?)?;
     m.add_class::<AdvanceReceiver>()?;
-    m.add_class::<Obligation>()?;
-    m.add_function(wrap_pyfunction!(reserved_queue, m)?)?;
-    m.add_function(wrap_pyfunction!(work_transition, m)?)?;
     m.add_class::<Scheduler>()?;
     m.add_class::<Supervisor>()
 }

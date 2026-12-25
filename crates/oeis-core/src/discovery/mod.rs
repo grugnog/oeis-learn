@@ -4,7 +4,6 @@ pub mod codec;
 pub mod comparison;
 #[cfg(feature = "pyo3")]
 mod delivery;
-pub mod evaluation;
 #[cfg(feature = "pyo3")]
 mod evidence;
 #[cfg(feature = "pyo3")]

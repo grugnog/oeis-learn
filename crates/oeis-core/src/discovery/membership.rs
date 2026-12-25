@@ -101,9 +101,13 @@ pub(super) struct Projection {
 }
 
 impl Projection {
-    pub fn lineage_changes(&self, db: &Connection) -> Result<Vec<String>> {
+    pub fn lineage_changes(&mut self, db: &Connection) -> Result<Vec<String>> {
         let cursor = revocation_cursor(db)?;
         if cursor == self.revoked {
+            return Ok(Vec::new());
+        }
+        if self.entries.is_empty() {
+            self.revoked = cursor;
             return Ok(Vec::new());
         }
         if cursor < self.revoked {
@@ -113,10 +117,30 @@ impl Projection {
             JOIN fitted_proposals p ON p.id=r.proposal JOIN recipient_verdicts v ON v.evaluation=p.evaluation
             JOIN current_examples c ON c.verdict=v.id WHERE r.rowid>? ORDER BY v.entry")?;
         let rows = stmt.query_map([self.revoked], |row| row.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let affected = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        if affected.is_empty() {
+            // No refresh will follow for this prefix. Otherwise replace()
+            // advances the cursor only after the delta has been read.
+            self.revoked = cursor;
+        }
+        Ok(affected)
     }
 
     pub fn read(db: &Connection, entries: Option<&[String]>) -> Result<Self> {
+        let keys = entries.map(|e| serde_json::to_string(e).expect("strings encode as JSON"));
+        Self::select(db, "c.entry", keys)
+    }
+
+    pub fn approved(db: &Connection, ordered: &[Support]) -> Result<bool> {
+        // Each verdict identifies one recipient and its exact representative.
+        // A large family of unrelated alternatives must not enlarge this check.
+        let ids: Vec<_> = ordered.iter().map(|s| s.verdict.as_str()).collect();
+        let keys = serde_json::to_string(&ids).expect("strings encode as JSON");
+        let current = Self::select(db, "c.verdict", Some(keys))?;
+        Ok(ordered.iter().all(|s| current.contains(s)))
+    }
+
+    fn select(db: &Connection, column: &'static str, keys: Option<String>) -> Result<Self> {
         let revoked = revocation_cursor(db)?;
         let allowed = if revoked > 0 {
             "AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)"
@@ -124,10 +148,10 @@ impl Projection {
             ""
         };
         let links = linked(db)?;
-        let subset = if entries.is_some() {
-            "WHERE c.entry IN (SELECT value FROM json_each(?1))"
+        let subset = if keys.is_some() {
+            format!("WHERE {column} IN (SELECT value FROM json_each(?1))")
         } else {
-            "WHERE ?1 IS NULL"
+            "WHERE ?1 IS NULL".into()
         };
         let sql = format!(
             "SELECT c.entry,c.structure,c.verdict,e.revision,s.prompt,e.target,
@@ -143,8 +167,7 @@ impl Projection {
              WHERE m.verdict=c.verdict AND m.kind='withdrawal') ORDER BY c.entry,c.structure"
         );
         let mut stmt = db.prepare_cached(&sql)?;
-        let subset = entries.map(|e| serde_json::to_string(e).expect("strings encode as JSON"));
-        let mut rows = stmt.query([subset])?;
+        let mut rows = stmt.query([keys])?;
         let mut result = Projection {
             revoked,
             ..Default::default()
@@ -212,7 +235,7 @@ impl Projection {
         Ok(())
     }
 
-    pub fn contains(&self, support: &Support) -> bool {
+    fn contains(&self, support: &Support) -> bool {
         self.by_entry
             .get(&support.entry)
             .is_some_and(|rows| rows.contains(support))
