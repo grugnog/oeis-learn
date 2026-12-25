@@ -363,10 +363,11 @@ if [ "$1" = build ]; then exit {build_status}; fi
         assert args.log_progress
         assert args.solver_fit_seconds == (42.5 if solver_workers else 5.0)
         assert args.compare_rewrites is (solver_workers is not None)
-        # Compare effective options, including CLI defaults and equivalent spellings.
+        # Only the fresh launcher selects donors. Profiling always resumes
+        # the stopped run and must inherit its archive-transfer setting.
         with patch.dict(os.environ, env, clear=True):
             assert cli.main(["run", *profile_cli.learner_options("/state", "/catalog", "hip")]) == 0
-            assert dispatch.call_args.args[0] == args
+            assert vars(dispatch.call_args.args[0]) == dict(vars(args), archive_transfer=None)
 
 
 def test_workstation_wrapper_reuses_only_a_matching_pinned_image(tmp_path):
@@ -461,6 +462,8 @@ esac
     foreground = launch("--rebuild")
     assert foreground.returncode == 0 and foreground.stdout.splitlines() == [v for v in args if v != "--detach"]
     assert (state / "launch.json").read_text() == json.dumps(managed)
+    assert launch("--extra-fuel-tiers", "4").returncode == 2
+    assert launch("--extra-fuel-tiers").returncode == 2
     assert "--rebuild" in launch().stderr
     marker.unlink()
     assert "Incomplete managed installation" in launch().stderr
