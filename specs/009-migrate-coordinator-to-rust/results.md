@@ -470,3 +470,136 @@ endpoints agree.
   The corrected case passed six consecutive runs alone, each with fresh
   state and real subprocesses. The fix changed only the test. No timed
   comparison ran alongside the validation suite.
+
+### Same-order overlap check
+
+The last archived driver (`b16194b3`) adds `overlap.py`. Start a new
+directory per wheel. Give it the directory, `serial` or `overlap`, and
+`0` or `1` for detail. The first case uses the experimental wheel,
+`serial 0`. Pass that run's `serial0` directory as the final argument to
+the other five cases. Use the experimental wheel for all four modes
+and the clean wheel for both overlapping modes. Run from the same
+checkout as the comparison, with `tests` on the module path.
+
+Warm one real checker first. A cold exploratory pass spent about three
+seconds waiting for the first assignment and had no observable shared
+service. For the steady check, dispatch the next eight inputs together
+and either collect before decoding or collect afterwards. Commit after
+the same decode in both cases. Only the instrumented payload can put
+worker service and the decode on a common clock. It uses the timestamped
+transport. Ordinary replies exercise the direct path.
+
+| Wheel | Collection | Detail | Decode ms | Collect ms | Worker ms inside decode |
+| --- | --- | --- | ---: | ---: | ---: |
+| `c5c421cd` | before | off | 49.58 | 16.11 | unavailable |
+| `c5c421cd` | after | on | 64.58 | 1.42 | 32.77 |
+| `c5c421cd` | before | on | 38.80 | 25.35 | 0 of 21.76 |
+| `c5c421cd` | after | off | 37.42 | 0.27 | unavailable |
+| `01e783ab` | after | off | 38.35 | 0.32 | unavailable |
+| `01e783ab` | after | on | 48.46 | 1.48 | 20.58 |
+
+In both instrumented overlapping runs all observed service fit inside
+decoding. These are individual observations of concurrency, unsuitable
+for a speedup estimate. Each of the six replays required the same work
+IDs in the same order, zero remaining obligations, identical 16 events
+including roots and next draws, 26 examples applied, one rejected and
+model version 3. Event digest
+`e894fc73b4daa3ee6857d895596ea2593696a339eaed5ca50cca6da4126c47a6`.
+
+## Clean comparison and decision
+
+The final confirmation used the archived driver at
+`b16194b3139a22e64af2e2d8f91ec440da4e59fa` and the installed
+`01e783ab` wheel. The later changes through `c1a8efa5` cover profile
+capture, tests and study archiving. They do not change the training
+code. See group `clean` in [the paired records](mixed.csv). All
+tests, builds and other timed trials were stopped for this comparison.
+
+The reference check gave a threshold of 4.39 log points, the larger
+of the absolute order medians and the typical absolute paired change.
+Require **both** order medians above it and the stratified 95% lower
+bound above zero. Use ten fresh alternating pairs for the cleaned
+candidate, extending once to fourteen if either order is within one
+point of the threshold. Report the extension together with the first
+ten, without removing slow or noisy runs. The first candidate served
+to choose components and stays separate.
+
+| Order | R s | B s | R CPU | B CPU | R child | B child | R restore | B restore | Throttled ms | Steal ticks |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RB | 12.486 | 11.005 | 3.938 | 3.132 | 12.518 | 10.980 | 0.359 | 0.424 | 0.0/0.0 | 246.0/200.0 |
+| BR | 12.209 | 11.172 | 3.605 | 3.224 | 12.476 | 11.249 | 0.334 | 0.507 | 0.0/0.0 | 260.0/186.0 |
+| RB | 12.683 | 12.415 | 3.867 | 3.388 | 12.547 | 13.323 | 0.455 | 0.569 | 0.0/0.0 | 265.0/386.0 |
+| BR | 12.434 | 11.382 | 3.826 | 3.433 | 12.175 | 11.401 | 0.369 | 0.436 | 17.2/6.2 | 260.0/286.0 |
+| RB | 11.779 | 11.420 | 3.564 | 3.043 | 11.819 | 11.546 | 0.375 | 0.412 | 0.0/0.0 | 247.0/215.0 |
+| BR | 12.675 | 12.180 | 3.891 | 3.591 | 12.360 | 12.170 | 0.362 | 0.452 | 0.0/6.2 | 336.0/306.0 |
+| RB | 12.266 | 11.946 | 3.856 | 3.393 | 11.754 | 12.075 | 0.384 | 0.428 | 0.0/0.0 | 322.0/303.0 |
+| BR | 13.332 | 12.144 | 4.118 | 3.857 | 12.760 | 11.984 | 0.357 | 0.407 | 7.0/0.0 | 322.0/345.0 |
+| RB | 12.234 | 11.677 | 3.901 | 3.713 | 11.828 | 11.190 | 0.347 | 0.453 | 6.2/0.0 | 250.0/255.0 |
+| BR | 11.861 | 11.444 | 3.584 | 3.346 | 11.926 | 11.585 | 0.340 | 0.463 | 0.0/0.0 | 207.0/266.0 |
+
+Log ratios × 100, median 4.33, orders 3.09 and 8.84, typical absolute 4.33, stratified 95% interval [3.34, 9.09].
+
+| Median per attempt | Reference | Clean candidate |
+| --- | ---: | ---: |
+| Startup, separate | 1.364 s | 1.325 s |
+| Scheduled arrival through final save | 12.350 s | 11.560 s |
+| Coordinator process including helper threads | 3.862 s | 3.391 s |
+| Coordinator CPU per 1,000 resolved | 3.517 s | 3.088 s |
+| Children including shutdown | 12.267 s | 11.566 s |
+| Whole tree CPU | 16.041 s | 14.917 s |
+| Drain | 9.137 s | 8.581 s |
+| Routine save | 73.0 ms | 75.4 ms |
+| Final save and close | 185.8 ms | 205.2 ms |
+| Restore | 360.6 ms | 443.9 ms |
+| State including caches | 48.69 MB | 41.18 MB |
+| Parent peak | 307,944 KiB | 313,900 KiB |
+
+All 52 attempts across the three groups agreed on scheduled inputs,
+99 admissions and retirements, 1,098 new verdicts with the pinned digest,
+2,004 reuses, 45,716 pairs, 33,061 executions, 823 eligible entries and
+offers, 24 sampled and applied examples and three updates. No failed
+workers or undelivered work. The clean groups had one membership root
+and all twenty live completion histories differed. Queue samples matched,
+peaking at 56. Host load was 1.08–1.31, steal 186–386 ticks per attempt
+and throttling 0–17.2 ms. These indicators cannot isolate shared memory
+bandwidth, processor frequency or all effects of neighboring VMs.
+
+Scaling the counts by the separate median wall times gives 320,072 vs
+341,931 resolved recipients, 239,908 vs 256,293 new eligible entries
+and offers, 6,996 vs 7,474 draws and uses and 875 vs 934 steps per
+hour. For the 23 first entry uses and one repeat observed in the plain
+diagnostic cohort, the corresponding illustration is 6,705 vs 7,162
+first uses and 292 vs 311 repeats per hour. The primary receipts count
+total uses only. These short synthetic rates cannot predict an hour of
+training or changes in learning quality.
+
+**Decision for SC-006**. Every clean pair favored the candidate. Median
+paired elapsed time fell 4.23% and parent CPU fell 10.43%. Comparing the
+two separate wall medians would give a different estimate. The wall
+interval excluded zero but reference-first improved by only 3.09 log
+points, below 4.39. Neither order met the [extension rule](#confirmation-plan).
+In the earlier build it was candidate-first that missed. Whole-tree CPU
+improved by 5.35 log points [3.06, 8.43] while restore cost rose by
+19.45 log points and the last save by 10.08. These measurements make
+the CPU saving credible. The preselected wall outcome remains
+**inconclusive** under the agreed order test.
+
+### Selection by responsibility
+
+| Responsibility | Decision for the branch | Evidence and cost |
+| --- | --- | --- |
+| Single live owner, admission, claims, validation, publication and retained state | Retain the existing Python owner and SQLite transaction, including the existing Rust primitives. Defer the bundled Rust writer and prepared publication. | Strong CPU reduction for a thousand recipients. The small cases and integrated time did not clear the same test. Do not keep two live SQLite providers. |
+| Scheduling and dispatch | Retain durable SQL queues and fixed 256 comparisons. Defer the memory projection and adaptive or wider slices. | Refresh, repair and rebuild absorb part of the claim saving. Wider slices delay short work and increase potential replay. |
+| Worker frames and overlap | Retain current Rust-managed worker processes and transport. Defer direct and binary exchanges and the preparation thread. | Direct and binary exchange helped in isolation. Concurrent service is real, but removals did not show a reliable net gain. |
+| Draws, sampling, support and optimizer | Retain existing selection, attribution, Python RNG and PyTorch ownership. Defer permits and new per-step storage. | Ordered replay agreed. Additional receipts incur verification, storage, and a device completion wait. Block compression made writes and queries slower. No retrospective attribution. |
+| Checkpoint and history | Retain the compatible paired publication, readers and existing restore path. Reject incomplete training bundles. | New validation and history raised restore and final save time. Missing search state must not silently restart a different trajectory. |
+| Operator, worker accounting and profile | Keep independent corrections and regression coverage. Keep optional clocks separate from ordinary progress. | Preserve review inputs on profile copies and identify fallback. Avoid double counting disconnected or vacant workers. No claimed speedup. |
+
+**No HIP run is needed for this decision.** A new optimizer event wait,
+shared bandwidth on Strix Halo and overlap during device work could
+change the candidate's absolute cost. They cannot establish the missing
+repeatability of the selected CPU comparison. The retained code introduces
+no such wait or device dependency. The workstation, long-run state growth
+and learning yield remain unmeasured. A future trial can start from
+`c1a8efa5` in this branch's history on separate copies with the
+[archived driver and rollback procedure](#reproduction-and-reversal).
