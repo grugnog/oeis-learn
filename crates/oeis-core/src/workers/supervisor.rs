@@ -249,7 +249,7 @@ impl Slot {
             }
         }
         // Try buffered bytes before applying a cutoff. Rotate after each
-        // chunk so a large audit cannot monopolize the other deadlines.
+        // chunk so a large reply cannot monopolize the other deadlines.
         let mut buf = [0; 65536];
         self.reads += 1;
         match self.child.socket.read(&mut buf) {
@@ -279,7 +279,6 @@ impl Slot {
                         4 if !self.received && self.start.is_none() && self.first => {
                             self.received = true
                         }
-                        5 | 6 if self.start.is_some() => (),
                         _ => return Err(io::ErrorKind::InvalidData.into()),
                     }
                     self.emit(kind, data, None, now(), batch.published(), stamp)?;

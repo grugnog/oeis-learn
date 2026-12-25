@@ -1,10 +1,10 @@
 //! A second implementation for checking published witnesses. No cycle search.
 //! Keep exact control values and arbitrary precision operands. Reduce bigint
 //! stores after each assignment. The producer instead reduces every operation.
+use super::producer::{Certificate, LoopWitness};
 use dashu_int::IBig;
 use oeis_core::{
     catalog::Prompt,
-    exclusion::{Certificate, LoopWitness},
     identity,
     language::{parse, Expr, Program, Statement, Type},
     lowering::Lowered,

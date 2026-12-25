@@ -1,6 +1,6 @@
 //! Conditional visible disagreement for review. No production caller.
 //! See specs/008-expand-program-discovery/proofs.md for the induction and limits.
-use crate::{
+use oeis_core::{
     catalog::Prompt,
     identity,
     language::{parse, Expr, Program, Statement, Type},

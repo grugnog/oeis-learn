@@ -418,7 +418,6 @@ pub(super) fn sink_once(program: &mut Program, pass: &mut Pass) {
 #[derive(Clone, Default)]
 struct Available {
     computed: Vec<Expr>,
-    values: Facts,
 }
 
 impl Available {
@@ -430,13 +429,10 @@ impl Available {
 
     fn write(&mut self, name: &str) {
         self.computed.retain(|expr| uses(expr, name) == 0);
-        self.values
-            .retain(|n, expr| n != name && uses(expr, name) == 0);
     }
 
     fn intersect(&mut self, other: &Self) {
         self.computed.retain(|expr| other.computed.contains(expr));
-        self.values.retain(|n, e| other.values.get(n) == Some(e));
     }
 }
 
@@ -467,22 +463,12 @@ fn remove_repeated(
         let mut after = exits.pop().unwrap();
         match stmt {
             Statement::Set(n, e) => {
-                if pass.enabled("dominated-store")
-                    && !after.contains(n)
-                    && facts.computed.contains(e)
-                {
+                if !after.contains(n) && facts.computed.contains(e) {
                     pass.record("dominated-store");
-                    return false;
-                }
-                if pass.enabled("invariant-store") && facts.values.get(n) == Some(e) {
-                    pass.record("invariant-store");
                     return false;
                 }
                 facts.observe(e);
                 facts.write(n);
-                if uses(e, n) == 0 {
-                    facts.values.insert(n.clone(), e.clone());
-                }
             }
             Statement::If(test, yes, no) => {
                 facts.observe(test);
@@ -494,14 +480,6 @@ fn remove_repeated(
             Statement::Loop(counter, bound, inner) => {
                 facts.observe(bound);
                 facts.write(counter);
-                if pass.enabled("invariant-store") {
-                    if let [Statement::Set(n, e)] = inner.as_slice() {
-                        if facts.values.get(n) == Some(e) {
-                            inner.clear();
-                            pass.record("invariant-store");
-                        }
-                    }
-                }
                 visit_writes(inner, &mut |n| facts.write(n));
                 loop_reads(inner, &mut after);
                 remove_repeated(inner, &after, &mut facts.clone(), pass);

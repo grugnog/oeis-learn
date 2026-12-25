@@ -135,12 +135,19 @@ impl Prefix {
             Reference::Loop => Control,
             Reference::Slot => unreachable!(),
         };
-        self.names.iter().filter(move |(n, t)| {
-            *t == kind && (matches!(r, Reference::Get(_)) || !self.counters.contains(n))
-        }).map(|(n, _)| n.as_str())
+        self.names
+            .iter()
+            .filter(move |(n, t)| {
+                *t == kind && (matches!(r, Reference::Get(_)) || !self.counters.contains(n))
+            })
+            .map(|(n, _)| n.as_str())
     }
     fn reference_count(&self, r: &Reference) -> usize {
-        if matches!(r, Reference::Slot) { self.slots } else { self.names_for(r).count() }
+        if matches!(r, Reference::Slot) {
+            self.slots
+        } else {
+            self.names_for(r).count()
+        }
     }
     fn choices(&self) -> Vec<&'static str> {
         match self.stack.last() {
@@ -213,16 +220,18 @@ impl Prefix {
             "if" | "loop" => 4,
             "set_big" | "set_ctrl" | "set_bool" | "select" => 3,
             "add" | "sub" | "mul" | "eq" | "lt" | "le" | "control.lt" => 2,
-            "big_local" | "ctrl_local" | "bool_local" | "next" | "slot" | "get"
-            | "to_control" | "to_bigint" | "increment" => 1,
+            "big_local" | "ctrl_local" | "bool_local" | "next" | "slot" | "get" | "to_control"
+            | "to_bigint" | "increment" => 1,
             _ => 0,
         }
     }
     pub fn allowed(&self) -> Vec<usize> {
         let minimum = self.min_tokens();
-        self.choices().into_iter()
+        self.choices()
+            .into_iter()
             .filter(|s| minimum + Self::extra(s) <= self.remaining)
-            .map(id).collect()
+            .map(id)
+            .collect()
     }
     pub fn consume(&mut self, token: usize) -> Result<(), String> {
         let s = *VOCAB.get(token).ok_or("illegal structure token")?;
@@ -294,8 +303,11 @@ impl Prefix {
                 if s == "next" {
                     self.stack.push(Ref(r, i + 1));
                 } else {
-                    let n = if matches!(r, Reference::Slot) { format!("p{i}") }
-                            else { self.names_for(&r).nth(i).unwrap().to_owned() };
+                    let n = if matches!(r, Reference::Slot) {
+                        format!("p{i}")
+                    } else {
+                        self.names_for(&r).nth(i).unwrap().to_owned()
+                    };
                     self.source += &n;
                     match r {
                         Reference::Get(_) | Reference::Slot => self.source += ") ",
@@ -566,9 +578,12 @@ pub fn accumulator_edit(p: &Program, seed: u64, budget: usize) -> Result<String,
     let mut edited = p.clone();
     let acc = local(&mut edited, Big);
     let counter = local(&mut edited, Control);
-    edited.body.push(Statement::Set(acc.clone(), p.result.clone()));
+    edited
+        .body
+        .push(Statement::Set(acc.clone(), p.result.clone()));
     let read = Expr::Get(acc.clone());
-    let sum = (1..rng.random_range(1..=4)).fold(read.clone(), |sum, _| binary("add", sum, read.clone()));
+    let sum =
+        (1..rng.random_range(1..=4)).fold(read.clone(), |sum, _| binary("add", sum, read.clone()));
     let addend = Expr::Param(p.parameters.len());
     let update = binary("add", sum, addend);
     let mut body = Vec::new();
@@ -576,50 +591,31 @@ pub fn accumulator_edit(p: &Program, seed: u64, budget: usize) -> Result<String,
         let other = local(&mut edited, Big);
         let next = local(&mut edited, Big);
         edited.body.push(Statement::Set(other.clone(), bigint("1")));
-        body.push(Statement::Set(next.clone(), binary("add", update, Expr::Get(other.clone()))));
+        body.push(Statement::Set(
+            next.clone(),
+            binary("add", update, Expr::Get(other.clone())),
+        ));
         body.push(Statement::Set(other, read.clone()));
         body.push(Statement::Set(acc, Expr::Get(next)));
     } else {
         body.push(Statement::Set(acc, update));
     }
-    let index = if rng.random_range(0..4) == 0 { binary("sub", Expr::Index, bigint("1")) } else { Expr::Index };
+    let index = if rng.random_range(0..4) == 0 {
+        binary("sub", Expr::Index, bigint("1"))
+    } else {
+        Expr::Index
+    };
     let negative = Expr::Call("lt".into(), vec![index.clone(), bigint("0")], Bool);
-    let absolute = Expr::Call("select".into(), vec![negative, binary("sub", bigint("0"), index.clone()), index], Big);
+    let absolute = Expr::Call(
+        "select".into(),
+        vec![negative, binary("sub", bigint("0"), index.clone()), index],
+        Big,
+    );
     let bound = Expr::Call("to_control".into(), vec![absolute], Control);
     edited.body.push(Statement::Loop(counter, bound, body));
     edited.result = read;
 
     checked_edit(&edited, budget)
-}
-
-/// Build a complete proposal before asking for any constants or visible scores.
-/// Inputs contain only typed syntax and independent per-step seeds. A failed
-/// final edit must never fall back to fitting an intermediate structure.
-pub fn edit_chain(parent: &Program, steps: &[(&str, u64)], budget: usize) -> Result<Vec<String>, String> {
-    if !(2..=3).contains(&steps.len()) || budget > 128 {
-        return Err("invalid coordinated edit depth or budget".into());
-    }
-    let mut program = parent.clone();
-    let mut path = Vec::with_capacity(steps.len());
-    for &(kind, seed) in steps {
-        let source = match kind {
-            "expression" => edit(&program, seed, 16)?,
-            "insert" => accumulator_edit(&program, seed, budget)?,
-            "refine" => refined_accumulator_edit(&program, seed, budget)?,
-            _ => return Err("unknown coordinated edit".into()),
-        };
-        if source == program.source {
-            return Err("unchanged edit".into());
-        }
-        if source == parent.source || path.contains(&source) {
-            return Err("duplicate edit".into());
-        }
-        program = parse(&source, true)?;
-        checked_edit(&program, budget)?;
-        path.push(source);
-    }
-    crate::fit::dependence::validate(&program)?;
-    Ok(path)
 }
 
 fn checked_edit(edited: &Program, budget: usize) -> Result<String, String> {
@@ -637,14 +633,21 @@ fn checked_edit(edited: &Program, budget: usize) -> Result<String, String> {
 
 fn reads(expr: &Expr, live: &mut BTreeSet<String>) {
     match expr {
-        Expr::Get(name) => { live.insert(name.clone()); }
+        Expr::Get(name) => {
+            live.insert(name.clone());
+        }
         Expr::Call(_, args, _) => args.iter().for_each(|e| reads(e, live)),
         _ => {}
     }
 }
 
-fn reaching_updates(body: &[Statement], live: &mut BTreeSet<String>, in_loop: bool,
-                    path: &mut Vec<usize>, updates: &mut BTreeSet<Vec<usize>>) {
+fn reaching_updates(
+    body: &[Statement],
+    live: &mut BTreeSet<String>,
+    in_loop: bool,
+    path: &mut Vec<usize>,
+    updates: &mut BTreeSet<Vec<usize>>,
+) {
     for (i, s) in body.iter().enumerate().rev() {
         path.push(i);
         match s {
@@ -694,13 +697,19 @@ fn output_updates(p: &Program) -> BTreeSet<Vec<usize>> {
 }
 
 // The path comes from reaching_updates. Return the enclosing loop counter too.
-fn assignment_at<'a>(body: &'a mut [Statement], path: &[usize], counter: &'a str)
-    -> (&'a str, &'a mut Expr, &'a str) {
+fn assignment_at<'a>(
+    body: &'a mut [Statement],
+    path: &[usize],
+    counter: &'a str,
+) -> (&'a str, &'a mut Expr, &'a str) {
     match &mut body[path[0]] {
         Statement::Set(name, expr) => (name, expr, counter),
         Statement::Loop(name, _, nested) => assignment_at(nested, &path[1..], name),
-        Statement::If(_, then, otherwise) =>
-            assignment_at(if path[1] == 0 { then } else { otherwise }, &path[2..], counter),
+        Statement::If(_, then, otherwise) => assignment_at(
+            if path[1] == 0 { then } else { otherwise },
+            &path[2..],
+            counter,
+        ),
     }
 }
 
@@ -717,11 +726,17 @@ pub fn refined_accumulator_edit(p: &Program, seed: u64, budget: usize) -> Result
 
 fn adapt_accumulator(p: &Program, rng: &mut StdRng) -> Option<Program> {
     let updates = output_updates(p);
-    if updates.is_empty() { return None; }
-    let path = updates.iter().nth(rng.random_range(0..updates.len().min(8)))?;
+    if updates.is_empty() {
+        return None;
+    }
+    let path = updates
+        .iter()
+        .nth(rng.random_range(0..updates.len().min(8)))?;
     let mut edited = p.clone();
     let (name, expr, counter) = assignment_at(&mut edited.body, path, "");
-    if p.locals[name] != Big { return None; }
+    if p.locals[name] != Big {
+        return None;
+    }
     let slot = Expr::Param(p.parameters.len());
     let add = |left, right| Expr::Call("add".into(), vec![left, right], Big);
     match rng.random_range(0..4) {
@@ -733,11 +748,22 @@ fn adapt_accumulator(p: &Program, rng: &mut StdRng) -> Option<Program> {
         1 => *expr = add(expr.clone(), slot),
         2 => {
             let index = Expr::Call("to_bigint".into(), vec![Expr::Get(counter.into())], Big);
-            *expr = add(expr.clone(), Expr::Call("mul".into(), vec![slot, index], Big));
+            *expr = add(
+                expr.clone(),
+                Expr::Call("mul".into(), vec![slot, index], Big),
+            );
         }
         _ => {
-            let first = Expr::Call("control.lt".into(), vec![Expr::Get(counter.into()), Expr::Control(1)], Bool);
-            let delta = Expr::Call("select".into(), vec![first, slot, Expr::Int("0".into())], Big);
+            let first = Expr::Call(
+                "control.lt".into(),
+                vec![Expr::Get(counter.into()), Expr::Control(1)],
+                Bool,
+            );
+            let delta = Expr::Call(
+                "select".into(),
+                vec![first, slot, Expr::Int("0".into())],
+                Big,
+            );
             *expr = add(expr.clone(), delta);
         }
     }
@@ -748,18 +774,29 @@ fn adapt_accumulator(p: &Program, rng: &mut StdRng) -> Option<Program> {
 
 /// Both executions use the same frozen binding, original visible indices and
 /// ordinary rules. An unreachable assignment or a trap supplies no witness.
-pub fn stateful_witness(p: &Program, indices: &[String], runtime: &mut crate::runtime::Runtime, rules: &crate::runtime::Rules)
-    -> Result<Option<(String, String, String)>, String> {
+pub fn stateful_witness(
+    p: &Program,
+    indices: &[String],
+    runtime: &mut crate::runtime::Runtime,
+    rules: &crate::runtime::Rules,
+) -> Result<Option<(String, String, String)>, String> {
     let updates = output_updates(p);
     if updates.is_empty() || indices.is_empty() {
         return Ok(None);
     }
-    let indices: Vec<_> = indices.iter().step_by(indices.len().div_ceil(5)).cloned().collect();
+    let indices: Vec<_> = indices
+        .iter()
+        .step_by(indices.len().div_ceil(5))
+        .cloned()
+        .collect();
     let mut execute = |program: &Program| {
         let mut exe = crate::lowering::lower(program)?;
         exe.rules = rules.clone();
         let answers = runtime.run(&exe, &indices)?;
-        if answers.iter().any(|answer| answer.outcome == "worker_failure") {
+        if answers
+            .iter()
+            .any(|answer| answer.outcome == "worker_failure")
+        {
             return Err("loop witness worker interrupted".to_owned());
         }
         Ok(answers)
@@ -787,13 +824,22 @@ mod mask_tests {
     #[test]
     fn masks_match_advancing_the_reference_stack() {
         fn compare(state: &Prefix) {
-            let expected: Vec<_> = state.choices().into_iter().filter(|s| {
-                let mut next = state.clone();
-                next.advance(s);
-                assert_eq!(next.min_tokens() + 1, state.min_tokens() + Prefix::extra(s), "{s}");
-                assert_eq!(next.min_tokens() == 0, *s == "eos", "{s}");
-                next.min_tokens() <= next.remaining
-            }).map(id).collect();
+            let expected: Vec<_> = state
+                .choices()
+                .into_iter()
+                .filter(|s| {
+                    let mut next = state.clone();
+                    next.advance(s);
+                    assert_eq!(
+                        next.min_tokens() + 1,
+                        state.min_tokens() + Prefix::extra(s),
+                        "{s}"
+                    );
+                    assert_eq!(next.min_tokens() == 0, *s == "eos", "{s}");
+                    next.min_tokens() <= next.remaining
+                })
+                .map(id)
+                .collect();
             assert_eq!(state.allowed(), expected);
         }
         for seed in 0..125 {
@@ -802,7 +848,9 @@ mod mask_tests {
             while !state.done() {
                 compare(&state);
                 let allowed = state.allowed();
-                state.consume(allowed[rng.random_range(0..allowed.len())]).unwrap();
+                state
+                    .consume(allowed[rng.random_range(0..allowed.len())])
+                    .unwrap();
             }
             compare(&state);
             assert!(state.finish().is_ok());
@@ -810,11 +858,13 @@ mod mask_tests {
         let p = parse("(program (local $b bigint) (local $c control) (loop $c (to_control $index) (set $b (add (param.get p0) (param.get p0)))) (return (get $b)))", true).unwrap();
         let tokens = encode(&p).unwrap();
         let mut state = Prefix::new(tokens.len());
-        for token in tokens { compare(&state); state.consume(token).unwrap(); }
+        for token in tokens {
+            compare(&state);
+            state.consume(token).unwrap();
+        }
         assert_eq!(state.finish().unwrap(), p.source);
     }
 }
-
 
 pub const COST_VERSION: &str = "oeis-writer-bits/v1";
 
@@ -832,7 +882,9 @@ pub fn encode_bits(source: &str, assignment: &[String]) -> Result<String, String
     for literal in assignment {
         let negative = literal.starts_with('-');
         let magnitude = literal.strip_prefix('-').unwrap_or(literal);
-        let n = magnitude.parse::<dashu_int::UBig>().map_err(|_| "invalid integer")?;
+        let n = magnitude
+            .parse::<dashu_int::UBig>()
+            .map_err(|_| "invalid integer")?;
         if n.to_string() != magnitude || (negative && magnitude == "0") {
             return Err("noncanonical integer".into());
         }
@@ -867,7 +919,11 @@ pub fn decode_bits(mut bits: &str) -> Result<(String, Vec<String>), String> {
         if negative && n == UBig::ZERO {
             return Err("negative zero".into());
         }
-        values.push(if negative { format!("-{n}") } else { n.to_string() });
+        values.push(if negative {
+            format!("-{n}")
+        } else {
+            n.to_string()
+        });
         bits = &bits[end..];
     }
     if !bits.is_empty() {

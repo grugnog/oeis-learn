@@ -10,7 +10,7 @@ use crate::{
 use pyo3::prelude::*;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -116,40 +116,6 @@ impl CatalogIndex {
 
     fn prompt(&self, entry: &str) -> PyResult<Option<Terms>> {
         self.0.prompt(entry).map_err(error)
-    }
-
-    // Synthetic and recorded outputs exercise the very same index without
-    // including WASM compilation or execution in index-only comparisons.
-    fn probe(
-        &self,
-        py: Python<'_>,
-        known: Vec<String>,
-        outputs: HashMap<String, Option<String>>,
-    ) -> PyResult<String> {
-        py.detach(|| {
-            let known: HashSet<_> = known.into_iter().collect();
-            let mut answers = HashMap::new();
-            let mut calls = 0;
-            let result = self
-                .0
-                .search(|i| {
-                    if let Some(&answer) = answers.get(i) {
-                        return Ok(answer);
-                    }
-                    let answer = outputs
-                        .get(i)
-                        .ok_or("missing probe result")?
-                        .as_ref()
-                        .map_or(Demand::Reject, |s| value(&self.0, s));
-                    answers.insert(i.to_owned(), answer);
-                    calls += usize::from(!known.contains(i));
-                    Ok(answer)
-                })
-                .map_err(error)?;
-            let mut report = json!(result);
-            report["calls"] = json!(calls);
-            Ok(report.to_string())
-        })
     }
 
     #[pyo3(signature = (structure, assignment, executable, origins, *, policy="ordinary/v1", probe=false))]

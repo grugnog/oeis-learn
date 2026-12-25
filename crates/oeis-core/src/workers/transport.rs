@@ -44,7 +44,7 @@ fn decode(data: &[u8], id: u64) -> io::Result<Option<(u8, u64, &[u8])>> {
     let len = u32::from_be_bytes(data[18..22].try_into().unwrap()) as usize;
     let stamp = u64::from_be_bytes(data[10..18].try_into().unwrap());
     if data[0] != 1
-        || !(1..=6).contains(&data[1])
+        || !(matches!(data[1], 1..=4 | PROGRESS))
         || data[2..10] != id.to_be_bytes()
         || !(1..=MAX).contains(&len)
         || ((data[1] <= 2) != (stamp > 0))

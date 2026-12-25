@@ -1,10 +1,12 @@
 //! The proof route is opt-in here. Production matching must not depend on it.
 #[path = "support/exclusion.rs"]
 mod checker;
+#[path = "support/producer.rs"]
+mod producer;
+use producer::{Certificate, Filter};
 
 use oeis_core::{
     catalog::Prompt,
-    exclusion::{Certificate, Filter},
     language::parse,
     lowering::{lower, Lowered},
     runtime::Runtime,

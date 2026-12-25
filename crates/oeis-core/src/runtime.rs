@@ -161,23 +161,6 @@ pub struct Prepared {
     rules: Rules,
 }
 
-// Private to a runtime (one exact guest, engine configuration and build).
-// Keep 32 programs with up to 4 MiB of charged execution data each.
-// Never retain oversized package keys or share mutable WASM stores.
-#[derive(Default)]
-struct Answers {
-    values: HashMap<String, Execution>,
-    bytes: usize,
-}
-
-// The owner can read totals even after individual packages have been evicted.
-#[derive(Default, Serialize)]
-pub(crate) struct Work {
-    local_hits: AtomicU64,
-    shared_hits: AtomicU64,
-    executions: AtomicU64,
-}
-
 // Only detailed worker diagnostics request clocks. A fresh store and both
 // instances still belong to one input. Only the allocator can reuse memory.
 #[derive(Default, Serialize)]
@@ -194,61 +177,8 @@ pub(crate) struct WasmProfile {
     warm_memory_reuses: AtomicU64,
 }
 
-pub struct Indexed {
-    prepared: Prepared,
-    work: Arc<Work>,
-    answers: Mutex<Answers>,
-    #[cfg(feature = "pyo3")]
-    shared: Option<crate::shared_execution::Program>,
-}
-
-impl Indexed {
-    pub fn execute(&self, index: &str) -> Execution {
-        self.resolve(index, || (self.prepared.execute(index), false))
-    }
-
-    /// Keep a page across consecutive positions, including a partial page
-    /// on an early return. Use the local cache before touching shared state.
-    pub(crate) fn stream(&self) -> impl FnMut(&str) -> Execution + '_ {
-        #[cfg(feature = "pyo3")]
-        let mut pages = self.shared.as_ref().map(|program| program.stream());
-        move |index| {
-            #[cfg(feature = "pyo3")]
-            if let Some(stream) = &mut pages {
-                return self.resolve(index, || stream.get(index, || self.prepared.execute(index)));
-            }
-            self.execute(index)
-        }
-    }
-
-    fn resolve(&self, index: &str, compute: impl FnOnce() -> (Execution, bool)) -> Execution {
-        let mut answers = self.answers.lock().unwrap();
-        if let Some(answer) = answers.values.get(index).cloned() {
-            self.work.local_hits.fetch_add(1, Relaxed);
-            return answer;
-        }
-        let (result, shared) = compute();
-        if shared {
-            self.work.shared_hits.fetch_add(1, Relaxed);
-        } else {
-            self.work.executions.fetch_add(1, Relaxed);
-        }
-        let cost = 256 + 2 * index.len() + result.value.as_ref().map_or(0, String::len);
-        if cost + answers.bytes <= 4 * 1024 * 1024
-            && matches!(
-                result.outcome.as_str(),
-                "value" | "invalid_operation" | "memory_exhausted" | "fuel_exhausted"
-            )
-        {
-            answers.values.insert(index.to_owned(), result.clone());
-            answers.bytes += cost;
-        }
-        result
-    }
-}
-
 /// A live evaluation retains this handle through every slice and verifier.
-/// Its answers are independent of the evictable compiled and indexed caches.
+/// Its answers are independent of the compiled module cache.
 pub struct ExecutionOwner {
     key: Arc<[u8]>,
     prepared: Prepared,
@@ -402,11 +332,7 @@ fn reusable(result: &Execution) -> bool {
 }
 
 pub struct Runtime {
-    #[cfg(feature = "pyo3")]
-    pub(crate) pages: Option<Arc<crate::shared_execution::Pages>>,
-    pub(crate) work: Arc<Work>,
     pub(crate) profile: Option<Arc<WasmProfile>>,
-    recent: VecDeque<(Lowered, Arc<Indexed>)>,
     guest_bytes: Cow<'static, [u8]>,
     owners: HashMap<Arc<[u8]>, Weak<ExecutionOwner>>,
     engine: Engine,
@@ -434,16 +360,12 @@ impl Runtime {
             guest: module,
             profile: None,
             modules: VecDeque::new(),
-            recent: VecDeque::new(),
             guest_bytes: if guest == crate::GUEST {
                 Cow::Borrowed(crate::GUEST)
             } else {
                 Cow::Owned(guest.to_vec())
             },
             owners: HashMap::new(),
-            #[cfg(feature = "pyo3")]
-            pages: None,
-            work: Arc::default(),
         })
     }
 
@@ -458,6 +380,9 @@ impl Runtime {
         let key = identity::binding(structure, assignment, exe, &self.guest_bytes)?;
         self.owners.retain(|_, owner| owner.strong_count() != 0);
         if let Some(owner) = self.owners.get(key.as_slice()).and_then(Weak::upgrade) {
+            if let Some(profile) = &self.profile {
+                profile.prepared_hits.fetch_add(1, Relaxed);
+            }
             return Ok(owner);
         }
         let owner = Arc::new(ExecutionOwner {
@@ -468,46 +393,6 @@ impl Runtime {
         self.owners
             .insert(owner.key.clone(), Arc::downgrade(&owner));
         Ok(owner)
-    }
-
-    pub fn indexed(&mut self, exe: &Lowered) -> Result<Arc<Indexed>, String> {
-        if let Some(i) = self.recent.iter().position(|(key, _)| key == exe) {
-            if let Some(profile) = &self.profile {
-                profile.prepared_hits.fetch_add(1, Relaxed);
-            }
-            let item = self.recent.remove(i).unwrap();
-            let handle = item.1.clone();
-            self.recent.push_front(item);
-            return Ok(handle);
-        }
-        let handle = Arc::new(Indexed {
-            prepared: self.prepare(exe)?,
-            work: self.work.clone(),
-            answers: Mutex::default(),
-            #[cfg(feature = "pyo3")]
-            shared: self
-                .pages
-                .as_ref()
-                .and_then(|p| crate::shared_execution::Program::new(p, exe)),
-        });
-        let bytes = exe.wasm.len() + exe.literals.iter().map(|s| 32 + s.len()).sum::<usize>();
-        if bytes <= 1024 * 1024 {
-            self.recent.push_front((exe.clone(), handle.clone()));
-            self.recent.truncate(32);
-        }
-        Ok(handle)
-    }
-
-    pub fn indexed_work(&self) -> (u64, u64) {
-        (
-            self.work.local_hits.load(Relaxed) + self.work.shared_hits.load(Relaxed),
-            self.work.executions.load(Relaxed),
-        )
-    }
-
-    pub fn clear_indexed(&mut self) {
-        self.recent.clear();
-        self.work = Arc::default();
     }
 
     pub fn prepare(&mut self, exe: &Lowered) -> Result<Prepared, String> {
@@ -766,6 +651,5 @@ mod pooling_tests {
         let compared =
             crate::comparison::frozen(&mut pooled, &module, &other, &indices[1..]).unwrap();
         assert_eq!((compared.executed, compared.stop_reason), (1, "difference"));
-        assert_eq!(pooled.indexed_work(), (0, 2));
     }
 }

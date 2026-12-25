@@ -291,7 +291,7 @@ impl Catalog {
             previous: context.clone(),
             ..Recorder::default()
         };
-        let file = self.scan_source(r, super::ReadMode::Complete, Some(&mut recorder))?;
+        let file = self.scan_source(r, Some(&mut recorder))?;
         if prompt.is_empty()
             || file.visible_count != prompt.len()
             || !file.terms.starts_with(prompt)

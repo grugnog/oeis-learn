@@ -41,7 +41,9 @@ fn single_interface_changes_are_rejected() {
             "constant" | "to_control" => "i32",
             _ => "i32 i32",
         };
-        wat.push_str(&format!("(import \"oeis.big.v1\" \"{op}\" (func ${op} (param {args}) (result i32)))\n"));
+        wat.push_str(&format!(
+            "(import \"oeis.big.v1\" \"{op}\" (func ${op} (param {args}) (result i32)))\n"
+        ));
     }
     wat += "(func (export \"compute\") (param $index i32) (result i32) local.get $index))";
     let valid = lower(&parse("(program (return $index))", false).unwrap()).unwrap();
@@ -49,7 +51,10 @@ fn single_interface_changes_are_rejected() {
     for (old, new) in [
         ("$from_i64 (param i64)", "$from_i64 (param i32)"),
         ("$add (param i32 i32)", "$add (param i32)"),
-        ("$constant (param i32) (result i32)", "$constant (param i32) (result i64)"),
+        (
+            "$constant (param i32) (result i32)",
+            "$constant (param i32) (result i64)",
+        ),
         ("$index i32)", "$index i32) (param i64)"),
         ("\"cmp\"", "\"other\""),
         ("(func (export", "(memory 1) (func (export"),
@@ -77,18 +82,31 @@ fn signed_wide_product_runs_at_the_original_index() {
 
 #[test]
 fn visible_resource_failures_keep_maximum_error_and_separate_counts() {
-    use oeis_core::{score::visible, runtime::Execution};
-    let outcomes = ["value", "invalid_operation", "fuel_exhausted", "memory_exhausted", "worker_failure"];
-    let answers: Vec<_> = outcomes.iter().enumerate().map(|(i, status)| Execution {
-        index: i.to_string(), outcome: status.to_string(), value: (*status == "value").then(|| "2".into()),
-    }).collect();
+    use oeis_core::{runtime::Execution, score::visible};
+    let outcomes = [
+        "value",
+        "invalid_operation",
+        "fuel_exhausted",
+        "memory_exhausted",
+        "worker_failure",
+    ];
+    let answers: Vec<_> = outcomes
+        .iter()
+        .enumerate()
+        .map(|(i, status)| Execution {
+            index: i.to_string(),
+            outcome: status.to_string(),
+            value: (*status == "value").then(|| "2".into()),
+        })
+        .collect();
     let terms = (0..5).map(|i| (i.to_string(), "1".into())).collect();
     let scores = visible(&answers, &terms);
     assert_eq!(scores.errors, [1.; 5]);
     assert_eq!(scores.failures.len(), 4);
-    for outcome in &outcomes[1..] { assert_eq!(scores.failures[*outcome], 1); }
+    for outcome in &outcomes[1..] {
+        assert_eq!(scores.failures[*outcome], 1);
+    }
 }
-
 
 #[test]
 fn prepared_calls_match_batch_and_reset_per_index() {
@@ -106,9 +124,11 @@ fn prepared_calls_match_batch_and_reset_per_index() {
 }
 
 #[test]
-fn indexed_execution_has_exact_keys_and_fresh_limits() {
+fn shared_execution_matches_fresh_guest_across_literal_and_budget_changes() {
     let mut rt = Runtime::new(GUEST).unwrap();
+    let source = "(program (return (add $index (param.get p0))))";
     let mut exe = lower(&parse("(program (return (add $index (int 3))))", false).unwrap()).unwrap();
+    let mut retained = Vec::new();
     for turn in 0..4 {
         match turn {
             1 => exe.literals[0] = "42".into(),
@@ -119,20 +139,21 @@ fn indexed_execution_has_exact_keys_and_fresh_limits() {
             }
             _ => (),
         }
-        check_indexed(&mut rt, &exe, ["-2", "0", "999"]);
+        let raw = rt.prepare(&exe).unwrap();
+        let owner = rt.owner(source, &exe.literals, &exe).unwrap();
+        for index in ["-2", "0", "999"] {
+            let expected = raw.execute(index);
+            assert_eq!(owner.execute(index), expected);
+            assert_eq!(
+                rt.owner(source, &exe.literals, &exe)
+                    .unwrap()
+                    .execute(index),
+                expected
+            );
+        }
+        assert_eq!((owner.stats().hits, owner.stats().calls), (3, 3));
+        retained.push(owner);
     }
-}
-
-fn check_indexed(rt: &mut Runtime, exe: &Lowered, inputs: [&str; 3]) {
-    let raw = rt.prepare(exe).unwrap();
-    let indexed = rt.indexed(exe).unwrap();
-    let (hits, executions) = rt.indexed_work();
-    for index in inputs {
-        let expected = raw.execute(index);
-        assert_eq!(indexed.execute(index), expected);
-        assert_eq!(rt.indexed(exe).unwrap().execute(index), expected);
-    }
-    assert_eq!(rt.indexed_work(), (hits + 3, executions + 3));
 }
 
 fn swapped_imports() -> Lowered {
@@ -169,53 +190,26 @@ fn import_positions_survive_eviction_and_signed_replay() {
 }
 
 #[test]
-fn bounded_reuse_tracks_exact_bindings_and_eviction() {
-    let mut rt = Runtime::new(GUEST).unwrap();
-    let mut exe = lower(&parse("(program (return (int 0)))", false).unwrap()).unwrap();
-    for n in 0..32 {
-        exe.literals[0] = n.to_string();
-        let answer = rt.indexed(&exe).unwrap().execute("-9");
-        assert_eq!(answer.value, Some(n.to_string()));
-    }
-    // A second, overlapping window refreshes zero, so one is evicted first.
-    exe.literals[0] = "0".into();
-    let first = rt.indexed(&exe).unwrap();
-    first.execute("-9");
-    first.execute("-8");
-    for n in [32, 0, 1] {
-        exe.literals[0] = n.to_string();
-        assert_eq!(
-            rt.indexed(&exe).unwrap().execute("-9").value,
-            Some(n.to_string())
-        );
-    }
-    assert_eq!(rt.indexed_work(), (2, 35));
-    rt.clear_indexed();
-    first.execute("-8");
-    assert_eq!(rt.indexed_work(), (0, 0));
-}
-
-#[test]
 fn resolved_imports_preserve_fresh_outcomes_and_never_reuse_transient_failure() {
     let mut runtime = Runtime::new(GUEST).unwrap();
     let mut exe = swapped_imports();
     for (fuel, memory_bytes) in [(100_000, 64 << 20), (0, 64 << 20), (0, 0)] {
         exe.rules.fuel = fuel;
         exe.rules.memory_bytes = memory_bytes;
-        check_indexed(
-            &mut runtime,
-            &exe,
-            ["-4", "18446744073709551617", "invalid"],
-        );
+        let indices = ["-4", "18446744073709551617", "invalid"].map(String::from);
+        let raw = runtime.prepare(&exe).unwrap();
+        let expected = runtime.run(&exe, &indices).unwrap();
+        for (i, value) in indices.iter().zip(expected) {
+            assert_eq!(raw.execute(i), value);
+        }
     }
     exe.rules = Rules::default();
     let mut different = Runtime::new(&wat::parse_str("(module)").unwrap()).unwrap();
     for _ in 0..2 {
-        let answer = different.indexed(&exe).unwrap().execute("-4");
+        let answer = different.prepare(&exe).unwrap().execute("-4");
         assert_eq!(answer.outcome, "worker_failure");
     }
-    assert_eq!(different.indexed_work(), (0, 2));
-    let answer = runtime.indexed(&exe).unwrap().execute("-4");
+    let answer = runtime.prepare(&exe).unwrap().execute("-4");
     assert_eq!(answer.value.as_deref(), Some("-1"));
 }
 
@@ -344,7 +338,7 @@ fn binding_identity_checks_artifacts_slots_limits_and_guest() {
 }
 
 #[test]
-fn execution_owner_coalesces_live_consumers_through_eviction() {
+fn execution_owner_coalesces_live_consumers_across_bindings() {
     use std::sync::{Arc, Barrier};
     let mut runtime = Runtime::new(GUEST).unwrap();
     let source = "(program (return (add $index (param.get p0))))";
@@ -368,12 +362,10 @@ fn execution_owner_coalesces_live_consumers_through_eviction() {
     assert!(owner.known("-16").is_none());
     for k in 100..140 {
         exe.literals[0] = k.to_string();
-        runtime.indexed(&exe).unwrap();
         let changed = runtime.owner(source, &exe.literals, &exe).unwrap();
         assert!(changed.known("-17").is_none());
         assert_ne!(changed.identity(), owner.identity());
     }
-    runtime.clear_indexed();
     assert_eq!(owner.execute("-17").value.as_deref(), Some("-14"));
     assert_eq!(owner.stats().calls, 1);
     owner.release("-17");
@@ -433,18 +425,27 @@ fn execution_owner_restores_one_exact_batch_or_nothing() {
     let wide = format!("-9{}", "0".repeat(512));
     let first = owner.execute(&wide);
     let other = owner.execute("22");
-    let fresh = Runtime::new(GUEST).unwrap().owner(source, &[], &exe).unwrap();
-    assert!(fresh.restore(b"wrong binding", std::slice::from_ref(&first)).is_err());
+    let fresh = Runtime::new(GUEST)
+        .unwrap()
+        .owner(source, &[], &exe)
+        .unwrap();
+    assert!(fresh
+        .restore(b"wrong binding", std::slice::from_ref(&first))
+        .is_err());
     assert_eq!(fresh.stats().pinned, 0);
     for _ in 0..2 {
-        fresh.restore(owner.identity(), std::slice::from_ref(&first)).unwrap();
+        fresh
+            .restore(owner.identity(), std::slice::from_ref(&first))
+            .unwrap();
     }
     assert_eq!(fresh.stats().restored, 1);
     assert_eq!(fresh.execute(&wide), first);
     assert_eq!(fresh.stats().calls, 0);
     let mut conflict = first.clone();
     conflict.value = Some("9".into());
-    assert!(fresh.restore(owner.identity(), &[other.clone(), conflict]).is_err());
+    assert!(fresh
+        .restore(owner.identity(), &[other.clone(), conflict])
+        .is_err());
     assert!(fresh.known("22").is_none());
     assert_eq!(fresh.known(&wide), Some(first));
     let mut alias = other.clone();
@@ -467,21 +468,41 @@ fn ordered_fuel_retries_share_only_a_compatible_attempt() {
     let mut exe = lower(&parse(source, false).unwrap()).unwrap();
     let mut rt = Runtime::new(GUEST).unwrap();
     let ordinary = rt.owner(source, &[], &exe).unwrap();
-    assert_eq!(ordinary.demand_verified("-8", 100_000).0.outcome, "invalid_operation");
+    assert_eq!(
+        ordinary.demand_verified("-8", 100_000).0.outcome,
+        "invalid_operation"
+    );
     let before = ordinary.stats().fuel_used;
-    assert_eq!(ordinary.demand_verified("8", 100_000).0.value.as_deref(), Some("8"));
+    assert_eq!(
+        ordinary.demand_verified("8", 100_000).0.value.as_deref(),
+        Some("8")
+    );
     assert_eq!(ordinary.stats().calls, 2);
     let used = ordinary.stats().fuel_used - before;
     assert!(used > 0);
     exe.rules.fuel = 1;
     let bounded = rt.owner(source, &[], &exe).unwrap();
-    for (prefix, calls) in [(0,1), (19,0), (20,1), (1_000,1), (100_000,1), (100_001,0)] {
+    for (prefix, calls) in [
+        (0, 1),
+        (19, 0),
+        (20, 1),
+        (1_000, 1),
+        (100_000, 1),
+        (100_001, 0),
+    ] {
         assert_eq!(bounded.demand_verified("8", prefix).1, calls);
     }
     assert_eq!(bounded.stats().calls, 4);
     assert_eq!(bounded.stats().retries, 3);
     assert_eq!(bounded.execute("8").outcome, "fuel_exhausted");
-    assert_eq!(bounded.attempts("8").iter().map(|(f, _)| *f).collect::<Vec<_>>(), [1, 4, 16, 64]);
+    assert_eq!(
+        bounded
+            .attempts("8")
+            .iter()
+            .map(|(f, _)| *f)
+            .collect::<Vec<_>>(),
+        [1, 4, 16, 64]
+    );
 
     // Derive an allowance from this guest instead of pinning a compiler cost.
     exe.rules.fuel = used.div_ceil(8);
@@ -492,7 +513,10 @@ fn ordered_fuel_retries_share_only_a_compatible_attempt() {
     assert_eq!(marginal.demand_verified("8", 100_000).1, 0);
     assert_eq!(marginal.execute("8").outcome, "fuel_exhausted");
     let bytes = marginal.snapshot().unwrap();
-    let fresh = Runtime::new(GUEST).unwrap().owner(source, &[], &exe).unwrap();
+    let fresh = Runtime::new(GUEST)
+        .unwrap()
+        .owner(source, &[], &exe)
+        .unwrap();
     assert!(bounded.import(&bytes).is_err());
     fresh.import(&bytes).unwrap();
     assert_eq!(fresh.demand_verified("8", 1000), (result, 0));

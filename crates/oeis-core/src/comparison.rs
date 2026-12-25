@@ -1,63 +1,13 @@
 //! Compare frozen behaviors on published indices plus explicitly supported domain inputs.
 use crate::{
-    catalog::{PublishedSource, SourceReceipt, QUALIFICATION_CAP},
+    catalog::{PublishedSource, SourceReceipt},
     identity,
     lowering::Lowered,
     runtime::{Execution, ExecutionOwner, Runtime},
 };
 use dashu_int::IBig;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
-
-#[derive(Serialize)]
-pub struct Inputs {
-    pub indices: Vec<String>,
-    pub published: usize,
-    pub supplemental: usize,
-    pub domain: String,
-    pub source_id: String,
-    pub source_context: String,
-    pub published_coverage: &'static str,
-    pub domain_exhausted: bool,
-    pub identity: String,
-}
-pub fn select_inputs(mut indices: Vec<String>, domain: &str) -> Result<Inputs, String> {
-    if !matches!(domain, "finite" | "infinite" | "unknown") {
-        return Err("unknown comparison domain".into());
-    }
-    indices.truncate(QUALIFICATION_CAP);
-    let published = indices.len();
-    let mut last = None;
-    for s in &indices {
-        let n: IBig = s.parse().map_err(|_| "invalid comparison index")?;
-        if last.as_ref().is_some_and(|p| p >= &n) || n.to_string() != *s {
-            return Err("invalid comparison order".into());
-        }
-        last = Some(n);
-    }
-    if domain == "infinite" {
-        if let Some(mut next) = last {
-            while indices.len() < QUALIFICATION_CAP {
-                next += IBig::ONE;
-                indices.push(next.to_string());
-            }
-        }
-    }
-    let bytes = serde_json::to_vec(&("ordered-inputs/v1", domain, published, &indices))
-        .map_err(|e| e.to_string())?;
-    Ok(Inputs {
-        supplemental: indices.len() - published,
-        published,
-        indices,
-        domain: domain.into(),
-        source_id: String::new(),
-        source_context: String::new(),
-        published_coverage: "unknown",
-        domain_exhausted: false,
-        identity: crate::catalog::hex_digest(&Sha256::digest(bytes)),
-    })
-}
 
 #[derive(Serialize)]
 pub struct Comparison {
@@ -81,9 +31,10 @@ pub fn frozen(
     if a.rules != b.rules {
         return Err("different comparison limits".into());
     }
-    let (a, b) = (rt.indexed(a)?, rt.indexed(b)?);
-    let (mut left, mut right) = (a.stream(), b.stream());
-    Ok(compare(indices, |i| (left(i), right(i))))
+    // Replay the recorded witness independently. Live comparisons share
+    // exact execution owners and stream every pair through FullWindow.
+    let (a, b) = (rt.prepare(a)?, rt.prepare(b)?);
+    Ok(compare(indices, |i| (a.execute(i), b.execute(i))))
 }
 
 enum Relation {

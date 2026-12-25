@@ -53,8 +53,11 @@ impl Scheduler {
     fn order(&self) -> Vec<(usize, u64)> {
         self.0.order()
     }
-    fn submit(&mut self, stage: &str, handle: u64) {
-        self.0.submit(stage, handle)
+    fn submit(&mut self, stage: &str, handle: u64) -> PyResult<()> {
+        self.0
+            .submit(stage, handle)
+            .then_some(())
+            .ok_or_else(|| PyValueError::new_err("unknown worker stage"))
     }
     fn snapshot(&self, stage: &str) -> Vec<u64> {
         self.0.snapshot(stage)
@@ -64,18 +67,6 @@ impl Scheduler {
     }
     fn next_stage(&self, lane: &str) -> Option<&'static str> {
         self.0.next_stage(lane)
-    }
-    #[getter]
-    fn ordinary(&self) -> usize {
-        self.0.ordinary
-    }
-    #[setter]
-    fn set_ordinary(&mut self, n: usize) -> PyResult<()> {
-        if n > 8 {
-            return Err(pyo3::exceptions::PyValueError::new_err("invalid fairness"));
-        }
-        self.0.ordinary = n;
-        Ok(())
     }
 }
 type Event = (
