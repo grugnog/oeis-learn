@@ -1,10 +1,10 @@
 # Validate the coordinator on CPU
 
-Use Linux with `/proc`, `pidfd_open`, `memfd_create`, a C linker, Git,
+Use Linux with `/proc`, `pidfd_open`, `memfd_create`, a C linker, zlib development files, Git,
 Rustup and CPython 3.12. Run from a clean checkout. Use a separate
 environment and private writable state for each revision. Never use a
-running study. These commands exercise existing interfaces. New assertions
-belong with the corresponding regression suites.
+running study. For the measured revisions, costs and decision, see
+[results](results.md).
 
 ## Install the revision under test
 
@@ -103,6 +103,40 @@ authorizes a larger execution allowance. For a real verified entry, use
 `oeis-learn replay --catalog "$case_root/catalog" --state "$case_root/state" --entry A000001`
 only if that entry has evidence.
 
+## Check ordinary operation
+
+Run these on the disposable smoke state. The follow request can do work
+as soon as it starts. Cancel it by its own ID and check the committed
+state before resuming training.
+
+```bash
+op=(--state "$case_root/state")
+python scripts/monitor-progress.py < "$case_root/drain.jsonl"
+oeis-learn review preview "${op[@]}" --catalog "$case_root/catalog" --operation both
+oeis-learn review start "${op[@]}" --catalog "$case_root/catalog" --operation both \
+  --scope follow > "$case_root/request.json"
+id=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$case_root/request.json")
+oeis-learn review cancel "${op[@]}" --id "$id"
+oeis-learn review status "${op[@]}" --id "$id"
+"${run[@]}" --drain --retry-verification
+oeis-learn status "${op[@]}"
+```
+
+Watch the verification balances and oldest age in ticks. A quiet
+interval alone cannot establish a drain. Check outstanding fits, active
+and parked work, deliveries, review and audit debt. Restore missing
+source material or storage before retrying. A retry covers the opening
+suspensions. New suspensions need another explicit decision. There is
+no extra fuel allowance in this example.
+
+For a real rollback, use the matching old wheel with an untouched
+pre-upgrade copy and catalog. Keep new generations separate. For
+historical results use explicit generations, including for scoring and
+replay. See [operating instructions](../../README.md#profiling-a-stopped-run)
+for profile input selection, offline review, regrouping and recovery.
+Older profiles can lack clocks, fallback reasons or completion times.
+Preserve those gaps when comparing runs.
+
 ## Exercise rejection, pressure and historical access
 
 ```bash
@@ -134,11 +168,11 @@ git show 245386b04a1d011b78bbe9e54faa7c2d012cf84d:specs/008-expand-program-disco
 PYTHONPATH="$PWD/tests" python "$driver/endurance.py" 8193
 ```
 
-For the candidate use the same inputs and interruption positions through
-the new owner in the serial recovery suite. Compare
+The serial recovery suite uses the same inputs and interruption positions. Compare
 [the expected counts and final receipts](../008-expand-program-discovery/results.md#cpu-endurance-and-recovery-t279).
-Require zero active charge, pins and pending work at close. Compare legacy
-roots separately from the added step history.
+Require zero active charge, pins and pending work at close. Compare
+the original evidence, membership and learning roots separately from
+any additional history.
 
 ## Complete local checks and compare
 

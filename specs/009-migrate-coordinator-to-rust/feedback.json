@@ -1,0 +1,2320 @@
+{
+  "adaptive0": {
+    "bytes": 41234122,
+    "checked": 3102,
+    "cpu": 3.5125105469999998,
+    "drain": 9.592933316976996,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.19490466901334003,
+    "guest_calls": 33061,
+    "pairs": 45716,
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.42459386598784477,
+    "reused": 2004,
+    "routine": 0.06344499401166104,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "startup": 1.4198295649839565,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 12.46327917202143,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "adaptive1": {
+    "bytes": 41262794,
+    "checked": 3102,
+    "cpu": 3.7814422499999996,
+    "drain": 9.186111760995118,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.2085202099988237,
+    "guest_calls": 33061,
+    "pairs": 45716,
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.5122459140256979,
+    "reused": 2004,
+    "routine": 0.08244633499998599,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "startup": 1.9716795940184966,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 12.649679188994924,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "detail0b": {
+    "boundary": [
+      {
+        "event": "enqueue",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 1,
+        "recipients": 0,
+        "work_added": 1,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 8,
+        "recipients": 0,
+        "work_added": 8,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 23,
+        "parked": 0,
+        "pending": 16,
+        "recipients": 0,
+        "work_added": 16,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 24,
+        "recipients": 0,
+        "work_added": 24,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 39,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 0,
+        "work_added": 32,
+        "work_removed": 0
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 32,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 0,
+        "work_added": 64,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 71,
+        "parked": 0,
+        "pending": 56,
+        "recipients": 0,
+        "work_added": 88,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 9,
+        "recipients": 0,
+        "work_added": 97,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 18,
+        "parked": 0,
+        "pending": 10,
+        "recipients": 0,
+        "work_added": 98,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 19,
+        "parked": 0,
+        "pending": 11,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 88
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 99
+      }
+    ],
+    "bytes": 41225846,
+    "checked": 3102,
+    "cohort": {
+      "cohort": "170028e062340b0d6a2c68a56029e089ff0d6e424b990135cc4dfa62f0cb608b",
+      "horizon_ns": 10000000000,
+      "mean_wait_ns": 7965899369.70875,
+      "offered": 823,
+      "oldest_wait_ns": 9951197083,
+      "prior_offers": 0,
+      "prior_used": 0,
+      "remaining": 800,
+      "repeated": 1,
+      "served": 23,
+      "served_fraction": 0.027946537059538274,
+      "time_to_half_ns": null,
+      "withdrawn": 0,
+      "youngest_wait_ns": 7055619939
+    },
+    "completion_to_commit_ns": {
+      "count": 450,
+      "median": 8355750.5,
+      "p95": 38225280
+    },
+    "cpu": 3.8153018980000004,
+    "drain": 8.124763045983855,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.2611145580012817,
+    "first_entry_uses": 23,
+    "guest_calls": 33061,
+    "measured": {
+      "audits_deferred": 0,
+      "audits_finished": 0,
+      "comparison_guest_calls": 11379,
+      "max_group": 16,
+      "new_eligible": 823,
+      "new_verdicts": 1098,
+      "offered_entries": 823,
+      "pairs": 45716,
+      "pending_audits": 0,
+      "polls": 338,
+      "publication_ns": 1027747864,
+      "replies": 450,
+      "reply_ns": 2506847837,
+      "reused": 2004,
+      "sampled_entries": 23,
+      "slices": 450,
+      "sql_claim_batches": 8,
+      "sql_claim_commit_ns": 429875,
+      "sql_claim_items": 37,
+      "sql_claim_ns": 7386479,
+      "sql_intake_batches": 10,
+      "sql_intake_commit_ns": 12144421,
+      "sql_intake_items": 99,
+      "sql_intake_ns": 108299947,
+      "sql_refill_items": 413,
+      "sql_reply_batches": 338,
+      "sql_reply_commit_ns": 174559283,
+      "sql_reply_items": 450,
+      "sql_reply_ns": 2499719468,
+      "used_entries": 23
+    },
+    "pairs": 45716,
+    "peaks": {
+      "oldest_age": 528,
+      "pending": 56,
+      "recipients": 2950
+    },
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.5814210159878712,
+    "reused": 2004,
+    "routine": 0.06258490798063576,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "service": {
+      "check": [
+        212,
+        1429206174
+      ],
+      "fresh": [
+        99,
+        348402230
+      ],
+      "group": [
+        139,
+        132910822
+      ]
+    },
+    "startup": 1.3847502620192245,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 11.101836073998129,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "detail0r": {
+    "boundary": [
+      {
+        "event": "enqueue",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 1,
+        "recipients": 0,
+        "work_added": 1,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 8,
+        "recipients": 0,
+        "work_added": 8,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 23,
+        "parked": 0,
+        "pending": 16,
+        "recipients": 0,
+        "work_added": 16,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 24,
+        "recipients": 0,
+        "work_added": 24,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 39,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 0,
+        "work_added": 32,
+        "work_removed": 0
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 32,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 0,
+        "work_added": 64,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 71,
+        "parked": 0,
+        "pending": 56,
+        "recipients": 0,
+        "work_added": 88,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 9,
+        "recipients": 0,
+        "work_added": 97,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 18,
+        "parked": 0,
+        "pending": 10,
+        "recipients": 0,
+        "work_added": 98,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 19,
+        "parked": 0,
+        "pending": 11,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 88
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 99
+      }
+    ],
+    "bytes": 48744871,
+    "checked": 3102,
+    "cohort": {
+      "cohort": "170028e062340b0d6a2c68a56029e089ff0d6e424b990135cc4dfa62f0cb608b",
+      "horizon_ns": 10000000000,
+      "mean_wait_ns": 7931988479.129951,
+      "offered": 823,
+      "oldest_wait_ns": 9835667813,
+      "prior_offers": 0,
+      "prior_used": 0,
+      "remaining": 808,
+      "repeated": 1,
+      "served": 15,
+      "served_fraction": 0.018226002430133656,
+      "time_to_half_ns": null,
+      "withdrawn": 0,
+      "youngest_wait_ns": 6836919443
+    },
+    "completion_to_commit_ns": {
+      "count": 450,
+      "median": 6093581.5,
+      "p95": 35238106
+    },
+    "cpu": 4.014350696,
+    "drain": 9.30897317599738,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.18078997600241564,
+    "first_entry_uses": 15,
+    "guest_calls": 33061,
+    "measured": {
+      "audits_deferred": 0,
+      "audits_finished": 0,
+      "comparison_guest_calls": 11379,
+      "max_group": 13,
+      "new_eligible": null,
+      "new_verdicts": null,
+      "offered_entries": 823,
+      "pairs": 45716,
+      "pending_audits": 0,
+      "polls": 381,
+      "publication_ns": 1354467469,
+      "replies": 450,
+      "reply_ns": 2867394917,
+      "reused": 2004,
+      "sampled_entries": 23,
+      "slices": 450,
+      "sql_claim_batches": 10,
+      "sql_claim_commit_ns": 477491,
+      "sql_claim_items": 46,
+      "sql_claim_ns": 11639800,
+      "sql_intake_batches": 10,
+      "sql_intake_commit_ns": 2481170,
+      "sql_intake_items": 99,
+      "sql_intake_ns": 65033709,
+      "sql_refill_items": 404,
+      "sql_reply_batches": 381,
+      "sql_reply_commit_ns": 152234291,
+      "sql_reply_items": 450,
+      "sql_reply_ns": 2861876457,
+      "used_entries": 23
+    },
+    "pairs": 45716,
+    "peaks": {
+      "oldest_age": 528,
+      "pending": 56,
+      "recipients": 2950
+    },
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.3594636409834493,
+    "reused": 2004,
+    "routine": 0.0608197649999056,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "service": {
+      "check": [
+        212,
+        1648188568
+      ],
+      "fresh": [
+        99,
+        315493218
+      ],
+      "group": [
+        139,
+        180032956
+      ]
+    },
+    "startup": 1.293534823023947,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 12.31400812798529,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "detail1b": {
+    "boundary": [
+      {
+        "event": "enqueue",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 1,
+        "recipients": 0,
+        "work_added": 1,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 8,
+        "recipients": 0,
+        "work_added": 8,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 23,
+        "parked": 0,
+        "pending": 16,
+        "recipients": 0,
+        "work_added": 16,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 24,
+        "recipients": 0,
+        "work_added": 24,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 39,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 0,
+        "work_added": 32,
+        "work_removed": 0
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 32,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 0,
+        "work_added": 64,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 71,
+        "parked": 0,
+        "pending": 56,
+        "recipients": 0,
+        "work_added": 88,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 9,
+        "recipients": 0,
+        "work_added": 97,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 18,
+        "parked": 0,
+        "pending": 10,
+        "recipients": 0,
+        "work_added": 98,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 19,
+        "parked": 0,
+        "pending": 11,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 88
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 99
+      }
+    ],
+    "bytes": 41245988,
+    "checked": 3102,
+    "cohort": {
+      "cohort": "170028e062340b0d6a2c68a56029e089ff0d6e424b990135cc4dfa62f0cb608b",
+      "horizon_ns": 10000000000,
+      "mean_wait_ns": 8092630471.3475,
+      "offered": 823,
+      "oldest_wait_ns": 9951427013,
+      "prior_offers": 0,
+      "prior_used": 0,
+      "remaining": 800,
+      "repeated": 1,
+      "served": 23,
+      "served_fraction": 0.027946537059538274,
+      "time_to_half_ns": null,
+      "withdrawn": 0,
+      "youngest_wait_ns": 7105653156
+    },
+    "completion_to_commit_ns": {
+      "count": 450,
+      "median": 7718821.0,
+      "p95": 34597523
+    },
+    "cpu": 3.4053835579999996,
+    "drain": 8.318670610024128,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.18910986598348245,
+    "first_entry_uses": 23,
+    "guest_calls": 33061,
+    "measured": {
+      "audits_deferred": 0,
+      "audits_finished": 0,
+      "comparison_guest_calls": 11379,
+      "max_group": 16,
+      "new_eligible": 823,
+      "new_verdicts": 1098,
+      "offered_entries": 823,
+      "pairs": 45716,
+      "pending_audits": 0,
+      "polls": 338,
+      "publication_ns": 951379127,
+      "replies": 450,
+      "reply_ns": 2281162578,
+      "reused": 2004,
+      "sampled_entries": 23,
+      "slices": 450,
+      "sql_claim_batches": 11,
+      "sql_claim_commit_ns": 1590715,
+      "sql_claim_items": 40,
+      "sql_claim_ns": 7316026,
+      "sql_intake_batches": 10,
+      "sql_intake_commit_ns": 5808730,
+      "sql_intake_items": 99,
+      "sql_intake_ns": 71878065,
+      "sql_refill_items": 410,
+      "sql_reply_batches": 338,
+      "sql_reply_commit_ns": 140168322,
+      "sql_reply_items": 450,
+      "sql_reply_ns": 2276370696,
+      "used_entries": 23
+    },
+    "pairs": 45716,
+    "peaks": {
+      "oldest_age": 528,
+      "pending": 56,
+      "recipients": 2949
+    },
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.4017132059962023,
+    "reused": 2004,
+    "routine": 0.05629339299048297,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "service": {
+      "check": [
+        212,
+        1512092938
+      ],
+      "fresh": [
+        99,
+        339093814
+      ],
+      "group": [
+        139,
+        209974167
+      ]
+    },
+    "startup": 1.4249152750126086,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 11.505216810008278,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "detail1r": {
+    "boundary": [
+      {
+        "event": "enqueue",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 1,
+        "recipients": 0,
+        "work_added": 1,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 8,
+        "recipients": 0,
+        "work_added": 8,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 23,
+        "parked": 0,
+        "pending": 16,
+        "recipients": 0,
+        "work_added": 16,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 24,
+        "recipients": 0,
+        "work_added": 24,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 40,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 1,
+        "work_added": 32,
+        "work_removed": 0
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 32,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 0,
+        "work_added": 64,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 71,
+        "parked": 0,
+        "pending": 56,
+        "recipients": 0,
+        "work_added": 88,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 9,
+        "recipients": 0,
+        "work_added": 97,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 18,
+        "parked": 0,
+        "pending": 10,
+        "recipients": 0,
+        "work_added": 98,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 19,
+        "parked": 0,
+        "pending": 11,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 88
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 99
+      }
+    ],
+    "bytes": 48732543,
+    "checked": 3102,
+    "cohort": {
+      "cohort": "170028e062340b0d6a2c68a56029e089ff0d6e424b990135cc4dfa62f0cb608b",
+      "horizon_ns": 10000000000,
+      "mean_wait_ns": 7737122166.007425,
+      "offered": 823,
+      "oldest_wait_ns": 9934421887,
+      "prior_offers": 0,
+      "prior_used": 0,
+      "remaining": 808,
+      "repeated": 1,
+      "served": 15,
+      "served_fraction": 0.018226002430133656,
+      "time_to_half_ns": null,
+      "withdrawn": 0,
+      "youngest_wait_ns": 6679702528
+    },
+    "completion_to_commit_ns": {
+      "count": 450,
+      "median": 8117105.0,
+      "p95": 57941354
+    },
+    "cpu": 4.425709261,
+    "drain": 9.165461888012942,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.22310623098746873,
+    "first_entry_uses": 15,
+    "guest_calls": 33061,
+    "measured": {
+      "audits_deferred": 0,
+      "audits_finished": 0,
+      "comparison_guest_calls": 11379,
+      "max_group": 16,
+      "new_eligible": null,
+      "new_verdicts": null,
+      "offered_entries": 823,
+      "pairs": 45716,
+      "pending_audits": 0,
+      "polls": 342,
+      "publication_ns": 1496230339,
+      "replies": 450,
+      "reply_ns": 3185316573,
+      "reused": 2004,
+      "sampled_entries": 23,
+      "slices": 450,
+      "sql_claim_batches": 10,
+      "sql_claim_commit_ns": 435553,
+      "sql_claim_items": 39,
+      "sql_claim_ns": 9522115,
+      "sql_intake_batches": 10,
+      "sql_intake_commit_ns": 2396847,
+      "sql_intake_items": 99,
+      "sql_intake_ns": 71423915,
+      "sql_refill_items": 411,
+      "sql_reply_batches": 342,
+      "sql_reply_commit_ns": 205955894,
+      "sql_reply_items": 450,
+      "sql_reply_ns": 3181145175,
+      "used_entries": 23
+    },
+    "pairs": 45716,
+    "peaks": {
+      "oldest_age": 528,
+      "pending": 56,
+      "recipients": 2949
+    },
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.3754357150173746,
+    "reused": 2004,
+    "routine": 0.05476382400956936,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "service": {
+      "check": [
+        212,
+        1391006921
+      ],
+      "fresh": [
+        99,
+        328960102
+      ],
+      "group": [
+        139,
+        181356093
+      ]
+    },
+    "startup": 1.3033891690138262,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 12.08562025698484,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "fixedb0": {
+    "bytes": 41201354,
+    "checked": 3102,
+    "cpu": 3.660669067,
+    "drain": 8.841996698000003,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.16670452101971023,
+    "guest_calls": 33061,
+    "pairs": 45716,
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.3958040300058201,
+    "reused": 2004,
+    "routine": 0.06895667899516411,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "startup": 1.4131599699903745,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 11.63057962799212,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "fixedb1": {
+    "bytes": 41172685,
+    "checked": 3102,
+    "cpu": 3.920187177,
+    "drain": 10.12198032901506,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.18744275599601679,
+    "guest_calls": 33061,
+    "pairs": 45716,
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.4190610480145551,
+    "reused": 2004,
+    "routine": 0.07680201198672876,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "startup": 1.5628172629803885,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 13.195413191016996,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "largeb0": {
+    "bytes": 41160398,
+    "checked": 3102,
+    "cpu": 2.9327277,
+    "drain": 7.772870176995639,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.17809367601876147,
+    "guest_calls": 33061,
+    "pairs": 45716,
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.38828686901251785,
+    "reused": 2004,
+    "routine": 0.056143459980376065,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "startup": 1.6502686029998586,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 10.537439167004777,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "largeb1": {
+    "bytes": 41184959,
+    "checked": 3102,
+    "cpu": 3.408588478,
+    "drain": 10.078495344991097,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.2476646929862909,
+    "guest_calls": 33061,
+    "pairs": 45716,
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.47510619499371387,
+    "reused": 2004,
+    "routine": 0.0640274340112228,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "startup": 1.3006007150106598,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 12.941328354005236,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "larger0": {
+    "bytes": 48756459,
+    "checked": 3102,
+    "cpu": 3.474391511,
+    "drain": 9.199437172006583,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.18341852401499636,
+    "guest_calls": 33061,
+    "pairs": 45716,
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.36438402999192476,
+    "reused": 2004,
+    "routine": 0.05554997400031425,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "startup": 1.455614855978638,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 11.93831832401338,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "larger1": {
+    "bytes": 48801686,
+    "checked": 3102,
+    "cpu": 3.201059618,
+    "drain": 9.623989443003666,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.1873388699896168,
+    "guest_calls": 33061,
+    "pairs": 45716,
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.3603263410041109,
+    "reused": 2004,
+    "routine": 0.07501804400817491,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "startup": 1.6112509820086416,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 13.384235206991434,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "live0b": {
+    "bytes": 132672845,
+    "checked": 8114,
+    "cpu": 10.45629029,
+    "drain": 35.46863970599952,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.37632461299654096,
+    "fits": {
+      "constant_refit": 3,
+      "expression_mutation": 7,
+      "fast.fitted": 21,
+      "fast.inconsistent": 17,
+      "fast.needs_solver": 5,
+      "independent": 10,
+      "model": 25,
+      "solver.inconsistent": 6,
+      "solver.unsupported": 2,
+      "stateful_mutation": 6
+    },
+    "guest_calls": 90059,
+    "pairs": 81102,
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 111,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 2100,
+    "restore": 0.5903594160045031,
+    "reused": 6014,
+    "routine": 0.0639879230002407,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "startup": 1.3609773060015868,
+    "usage": [
+      1574,
+      24,
+      24
+    ],
+    "verdicts": "4d8cced7f9cabf5addfc6cad2c6b25a1011e22751abed1c60e97ba67355a1592",
+    "version": 3,
+    "wall": 38.72750779101625,
+    "work_added": 111,
+    "work_removed": 111
+  },
+  "live0r": {
+    "bytes": 163748274,
+    "checked": 8114,
+    "cpu": 11.018589854000002,
+    "drain": 37.99315912599559,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.3600341189885512,
+    "fits": {
+      "constant_refit": 3,
+      "expression_mutation": 7,
+      "fast.fitted": 21,
+      "fast.inconsistent": 17,
+      "fast.needs_solver": 5,
+      "independent": 10,
+      "model": 25,
+      "solver.inconsistent": 6,
+      "solver.unsupported": 2,
+      "stateful_mutation": 6
+    },
+    "guest_calls": 90059,
+    "pairs": 81102,
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 111,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 2100,
+    "restore": 0.4972075239929836,
+    "reused": 6014,
+    "routine": 0.06348515598801896,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "startup": 1.4802115950151347,
+    "usage": [
+      1574,
+      24,
+      24
+    ],
+    "verdicts": "4d8cced7f9cabf5addfc6cad2c6b25a1011e22751abed1c60e97ba67355a1592",
+    "version": 3,
+    "wall": 41.08563295498607,
+    "work_added": 111,
+    "work_removed": 111
+  },
+  "plain0b": {
+    "boundary": [
+      {
+        "event": "enqueue",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 1,
+        "recipients": 0,
+        "work_added": 1,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 8,
+        "recipients": 0,
+        "work_added": 8,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 23,
+        "parked": 0,
+        "pending": 16,
+        "recipients": 0,
+        "work_added": 16,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 24,
+        "recipients": 0,
+        "work_added": 24,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 39,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 0,
+        "work_added": 32,
+        "work_removed": 0
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 32,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 0,
+        "work_added": 64,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 71,
+        "parked": 0,
+        "pending": 56,
+        "recipients": 0,
+        "work_added": 88,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 9,
+        "recipients": 0,
+        "work_added": 97,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 18,
+        "parked": 0,
+        "pending": 10,
+        "recipients": 0,
+        "work_added": 98,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 19,
+        "parked": 0,
+        "pending": 11,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 88
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 99
+      }
+    ],
+    "bytes": 41127629,
+    "checked": 3102,
+    "cohort": {
+      "cohort": "170028e062340b0d6a2c68a56029e089ff0d6e424b990135cc4dfa62f0cb608b",
+      "horizon_ns": 10000000000,
+      "mean_wait_ns": 8001932412.05,
+      "offered": 823,
+      "oldest_wait_ns": 9842334773,
+      "prior_offers": 0,
+      "prior_used": 0,
+      "remaining": 800,
+      "repeated": 1,
+      "served": 23,
+      "served_fraction": 0.027946537059538274,
+      "time_to_half_ns": null,
+      "withdrawn": 0,
+      "youngest_wait_ns": 7082039437
+    },
+    "cpu": 3.5169448290000003,
+    "drain": 7.872153812000761,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.19911211699945852,
+    "first_entry_uses": 23,
+    "guest_calls": 33061,
+    "measured": {
+      "audits_deferred": 0,
+      "audits_finished": 0,
+      "comparison_guest_calls": 11379,
+      "max_group": 16,
+      "new_eligible": 823,
+      "new_verdicts": 1098,
+      "offered_entries": 823,
+      "pairs": 45716,
+      "pending_audits": 0,
+      "polls": 361,
+      "publication_ns": 1073457160,
+      "replies": 450,
+      "reply_ns": 2467302399,
+      "reused": 2004,
+      "sampled_entries": 23,
+      "slices": 450,
+      "used_entries": 23
+    },
+    "pairs": 45716,
+    "peaks": {
+      "oldest_age": 528,
+      "pending": 56,
+      "recipients": 2949
+    },
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.43128818800323643,
+    "reused": 2004,
+    "routine": 0.06762252497719601,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "service": {
+      "check": [
+        212,
+        1308253331
+      ],
+      "fresh": [
+        99,
+        294549152
+      ],
+      "group": [
+        139,
+        135538232
+      ]
+    },
+    "startup": 1.459600803005742,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 10.71616841800278,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "plain0r": {
+    "boundary": [
+      {
+        "event": "enqueue",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 1,
+        "recipients": 0,
+        "work_added": 1,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 8,
+        "recipients": 0,
+        "work_added": 8,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 23,
+        "parked": 0,
+        "pending": 16,
+        "recipients": 0,
+        "work_added": 16,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 24,
+        "recipients": 0,
+        "work_added": 24,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 39,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 0,
+        "work_added": 32,
+        "work_removed": 0
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 32,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 0,
+        "work_added": 64,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 71,
+        "parked": 0,
+        "pending": 56,
+        "recipients": 0,
+        "work_added": 88,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 9,
+        "recipients": 0,
+        "work_added": 97,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 18,
+        "parked": 0,
+        "pending": 10,
+        "recipients": 0,
+        "work_added": 98,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 19,
+        "parked": 0,
+        "pending": 11,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 88
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 99
+      }
+    ],
+    "bytes": 48752322,
+    "checked": 3102,
+    "cohort": {
+      "cohort": "170028e062340b0d6a2c68a56029e089ff0d6e424b990135cc4dfa62f0cb608b",
+      "horizon_ns": 10000000000,
+      "mean_wait_ns": 7910492557.92375,
+      "offered": 823,
+      "oldest_wait_ns": 9957469318,
+      "prior_offers": 0,
+      "prior_used": 0,
+      "remaining": 800,
+      "repeated": 1,
+      "served": 23,
+      "served_fraction": 0.027946537059538274,
+      "time_to_half_ns": null,
+      "withdrawn": 0,
+      "youngest_wait_ns": 6907483773
+    },
+    "cpu": 3.752599082,
+    "drain": 8.178594936995069,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.18663981702411547,
+    "first_entry_uses": 23,
+    "guest_calls": 33061,
+    "measured": {
+      "audits_deferred": 0,
+      "audits_finished": 0,
+      "comparison_guest_calls": 11379,
+      "max_group": 16,
+      "new_eligible": null,
+      "new_verdicts": null,
+      "offered_entries": 823,
+      "pairs": 45716,
+      "pending_audits": 0,
+      "polls": 369,
+      "publication_ns": 1382370066,
+      "replies": 450,
+      "reply_ns": 2846960028,
+      "reused": 2004,
+      "sampled_entries": 23,
+      "slices": 450,
+      "used_entries": 23
+    },
+    "pairs": 45716,
+    "peaks": {
+      "oldest_age": 528,
+      "pending": 56,
+      "recipients": 3014
+    },
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.3663469369930681,
+    "reused": 2004,
+    "routine": 0.06597348500508815,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "service": {
+      "check": [
+        212,
+        1319422028
+      ],
+      "fresh": [
+        99,
+        352150677
+      ],
+      "group": [
+        139,
+        175963472
+      ]
+    },
+    "startup": 1.4774451359990053,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 11.394578336999984,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "plain1b": {
+    "boundary": [
+      {
+        "event": "enqueue",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 1,
+        "recipients": 0,
+        "work_added": 1,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 8,
+        "recipients": 0,
+        "work_added": 8,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 23,
+        "parked": 0,
+        "pending": 16,
+        "recipients": 0,
+        "work_added": 16,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 24,
+        "recipients": 0,
+        "work_added": 24,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 39,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 0,
+        "work_added": 32,
+        "work_removed": 0
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 32,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 0,
+        "work_added": 64,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 71,
+        "parked": 0,
+        "pending": 56,
+        "recipients": 0,
+        "work_added": 88,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 9,
+        "recipients": 0,
+        "work_added": 97,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 18,
+        "parked": 0,
+        "pending": 10,
+        "recipients": 0,
+        "work_added": 98,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 19,
+        "parked": 0,
+        "pending": 11,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 88
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 99
+      }
+    ],
+    "bytes": 41225929,
+    "checked": 3102,
+    "cohort": {
+      "cohort": "170028e062340b0d6a2c68a56029e089ff0d6e424b990135cc4dfa62f0cb608b",
+      "horizon_ns": 10000000000,
+      "mean_wait_ns": 8073680570.74125,
+      "offered": 823,
+      "oldest_wait_ns": 9969217097,
+      "prior_offers": 0,
+      "prior_used": 0,
+      "remaining": 800,
+      "repeated": 1,
+      "served": 23,
+      "served_fraction": 0.027946537059538274,
+      "time_to_half_ns": null,
+      "withdrawn": 0,
+      "youngest_wait_ns": 7028695881
+    },
+    "cpu": 3.3648367340000003,
+    "drain": 8.718906847992912,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.23650594800710678,
+    "first_entry_uses": 23,
+    "guest_calls": 33061,
+    "measured": {
+      "audits_deferred": 0,
+      "audits_finished": 0,
+      "comparison_guest_calls": 11379,
+      "max_group": 11,
+      "new_eligible": 823,
+      "new_verdicts": 1098,
+      "offered_entries": 823,
+      "pairs": 45716,
+      "pending_audits": 0,
+      "polls": 376,
+      "publication_ns": 978227572,
+      "replies": 450,
+      "reply_ns": 2278928321,
+      "reused": 2004,
+      "sampled_entries": 23,
+      "slices": 450,
+      "used_entries": 23
+    },
+    "pairs": 45716,
+    "peaks": {
+      "oldest_age": 528,
+      "pending": 56,
+      "recipients": 2950
+    },
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.4892900050035678,
+    "reused": 2004,
+    "routine": 0.06617766799172387,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "service": {
+      "check": [
+        212,
+        1542881755
+      ],
+      "fresh": [
+        99,
+        288129943
+      ],
+      "group": [
+        139,
+        149262501
+      ]
+    },
+    "startup": 1.4940515749913175,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 11.64886733100866,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "plain1r": {
+    "boundary": [
+      {
+        "event": "enqueue",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 1,
+        "recipients": 0,
+        "work_added": 1,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 8,
+        "recipients": 0,
+        "work_added": 8,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 23,
+        "parked": 0,
+        "pending": 16,
+        "recipients": 0,
+        "work_added": 16,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 24,
+        "recipients": 0,
+        "work_added": 24,
+        "work_removed": 0
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 39,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 0,
+        "work_added": 32,
+        "work_removed": 0
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 32,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 31,
+        "parked": 0,
+        "pending": 32,
+        "recipients": 0,
+        "work_added": 64,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 71,
+        "parked": 0,
+        "pending": 56,
+        "recipients": 0,
+        "work_added": 88,
+        "work_removed": 32
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 8,
+        "parked": 0,
+        "pending": 9,
+        "recipients": 0,
+        "work_added": 97,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 18,
+        "parked": 0,
+        "pending": 10,
+        "recipients": 0,
+        "work_added": 98,
+        "work_removed": 88
+      },
+      {
+        "event": "enqueue",
+        "oldest_age": 19,
+        "parked": 0,
+        "pending": 11,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 88
+      },
+      {
+        "event": "save",
+        "oldest_age": 0,
+        "parked": 0,
+        "pending": 0,
+        "recipients": 0,
+        "work_added": 99,
+        "work_removed": 99
+      }
+    ],
+    "bytes": 48690929,
+    "checked": 3102,
+    "cohort": {
+      "cohort": "170028e062340b0d6a2c68a56029e089ff0d6e424b990135cc4dfa62f0cb608b",
+      "horizon_ns": 10000000000,
+      "mean_wait_ns": 8012136753.8275,
+      "offered": 823,
+      "oldest_wait_ns": 9850431679,
+      "prior_offers": 0,
+      "prior_used": 0,
+      "remaining": 800,
+      "repeated": 1,
+      "served": 23,
+      "served_fraction": 0.027946537059538274,
+      "time_to_half_ns": null,
+      "withdrawn": 0,
+      "youngest_wait_ns": 6929384624
+    },
+    "cpu": 3.614277762,
+    "drain": 8.257763175992295,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.19649876398034394,
+    "first_entry_uses": 23,
+    "guest_calls": 33061,
+    "measured": {
+      "audits_deferred": 0,
+      "audits_finished": 0,
+      "comparison_guest_calls": 11379,
+      "max_group": 16,
+      "new_eligible": null,
+      "new_verdicts": null,
+      "offered_entries": 823,
+      "pairs": 45716,
+      "pending_audits": 0,
+      "polls": 361,
+      "publication_ns": 1363674972,
+      "replies": 450,
+      "reply_ns": 2758412676,
+      "reused": 2004,
+      "sampled_entries": 23,
+      "slices": 450,
+      "used_entries": 23
+    },
+    "pairs": 45716,
+    "peaks": {
+      "oldest_age": 528,
+      "pending": 56,
+      "recipients": 3014
+    },
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.33379507801146246,
+    "reused": 2004,
+    "routine": 0.04472120400168933,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "service": {
+      "check": [
+        212,
+        1359666715
+      ],
+      "fresh": [
+        99,
+        265181690
+      ],
+      "group": [
+        139,
+        171132804
+      ]
+    },
+    "startup": 1.5288424419995863,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 10.99132405599812,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "serial0b": {
+    "bytes": 41189065,
+    "checked": 3102,
+    "cpu": 3.384566338,
+    "drain": 7.922781706001842,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.1767155170091428,
+    "guest_calls": 33061,
+    "pairs": 45716,
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.4320639880024828,
+    "reused": 2004,
+    "routine": 0.0661281990178395,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "startup": 1.2804447980015539,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 11.020206073997542,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "serial1b": {
+    "bytes": 41152202,
+    "checked": 3102,
+    "cpu": 3.1259121179999996,
+    "drain": 7.688224065001123,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.19426827400457114,
+    "guest_calls": 33061,
+    "pairs": 45716,
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      29,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.42741764200036414,
+    "reused": 2004,
+    "routine": 0.05359019499155693,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "startup": 1.4899370789935347,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 10.422665121994214,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "wrapped0b": {
+    "bytes": 41172681,
+    "checked": 3102,
+    "cpu": 3.1110386290000003,
+    "drain": 8.629639377002604,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.15809524897485971,
+    "guest_calls": 33061,
+    "pairs": 45716,
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.42437223400338553,
+    "reused": 2004,
+    "routine": 0.0714875289995689,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "startup": 1.4785265150130726,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 11.547894440998789,
+    "work_added": 99,
+    "work_removed": 99
+  },
+  "wrapped1b": {
+    "bytes": 41148106,
+    "checked": 3102,
+    "cpu": 4.509916998,
+    "drain": 8.481387845997233,
+    "eligible": 823,
+    "failed": 0,
+    "final": 0.20479584601707757,
+    "guest_calls": 33061,
+    "pairs": 45716,
+    "pending": 0,
+    "pending_visible": 0,
+    "programs": 99,
+    "queue": [
+      8,
+      16,
+      24,
+      32,
+      32,
+      56,
+      9,
+      10,
+      11
+    ],
+    "resolved": 1098,
+    "restore": 0.5101936819846742,
+    "reused": 2004,
+    "routine": 0.07543916499707848,
+    "schedule": "47581328197cf89c0e87a9d02ecab3a6dcdda45e48d49fd15f4108f8fc4963a7",
+    "startup": 1.5093919830105733,
+    "usage": [
+      823,
+      24,
+      24
+    ],
+    "verdicts": "07717af34f37f899785d4cb96513cd2905bd59f92a80bc527aa9b56e6cc11573",
+    "version": 3,
+    "wall": 12.170104186981916,
+    "work_added": 99,
+    "work_removed": 99
+  }
+}

@@ -1,0 +1,242 @@
+{
+  "history0": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "draws": 2,
+    "entries": 64,
+    "group": 64,
+    "grouped": {
+      "append": {
+        "cpu_ns": 31034807,
+        "wall_ns": 31033808
+      },
+      "backup": {
+        "cpu_ns": 1439688,
+        "wall_ns": 4109323
+      },
+      "estimated_bytes_per_million_live_and_two_copies": 192000000,
+      "growth_bytes": 32768,
+      "lookup": {
+        "cpu_ns": 8613315,
+        "wall_ns": 8612490
+      },
+      "payload_bytes": 18451,
+      "restore_verify": {
+        "cpu_ns": 1707877,
+        "wall_ns": 2807037
+      },
+      "verify": {
+        "cpu_ns": 986849,
+        "wall_ns": 986709
+      },
+      "wal_bytes": 2204232
+    },
+    "lookups": 100,
+    "native": {
+      "backup": {
+        "cpu_ns": 5182711,
+        "wall_ns": 8659868
+      },
+      "estimated_bytes_per_million_live_and_two_copies": 936000000,
+      "growth_bytes": 159744,
+      "lookup": {
+        "cpu_ns": 146991032,
+        "wall_ns": 146991811
+      },
+      "restore_verify": {
+        "cpu_ns": 14460331,
+        "wall_ns": 16480570
+      },
+      "sample_authorize_record": {
+        "cpu_ns": 481687635,
+        "wall_ns": 509368902
+      },
+      "verify": {
+        "cpu_ns": 10276801,
+        "wall_ns": 10273587
+      }
+    },
+    "order": [
+      "packed",
+      "grouped"
+    ],
+    "packed": {
+      "append": {
+        "cpu_ns": 6092847,
+        "wall_ns": 6092197
+      },
+      "backup": {
+        "cpu_ns": 1763332,
+        "wall_ns": 5209539
+      },
+      "estimated_bytes_per_million_live_and_two_copies": 648000000,
+      "growth_bytes": 110592,
+      "lookup": {
+        "cpu_ns": 524699,
+        "wall_ns": 525116
+      },
+      "payload_bytes": 120832,
+      "restore_verify": {
+        "cpu_ns": 1725455,
+        "wall_ns": 3411028
+      },
+      "verify": {
+        "cpu_ns": 830893,
+        "wall_ns": 830743
+      },
+      "wal_bytes": 2336072
+    },
+    "rows": "5b86770715fbd7d44944b3d6ca8d495ed2d4615add60edf2987ad81dd64964c2",
+    "seed": 20261225,
+    "sqlite3": "3.53.1",
+    "total_steps": 512,
+    "zlib": "1.3.2"
+  },
+  "history1": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "draws": 2,
+    "entries": 64,
+    "group": 64,
+    "grouped": {
+      "append": {
+        "cpu_ns": 33559663,
+        "wall_ns": 33572620
+      },
+      "backup": {
+        "cpu_ns": 1988759,
+        "wall_ns": 4899642
+      },
+      "estimated_bytes_per_million_live_and_two_copies": 192000000,
+      "growth_bytes": 32768,
+      "lookup": {
+        "cpu_ns": 9367111,
+        "wall_ns": 9366097
+      },
+      "payload_bytes": 18451,
+      "restore_verify": {
+        "cpu_ns": 1767321,
+        "wall_ns": 3101109
+      },
+      "verify": {
+        "cpu_ns": 989418,
+        "wall_ns": 989296
+      },
+      "wal_bytes": 2204232
+    },
+    "lookups": 100,
+    "native": {
+      "backup": {
+        "cpu_ns": 3332623,
+        "wall_ns": 6757071
+      },
+      "estimated_bytes_per_million_live_and_two_copies": 936000000,
+      "growth_bytes": 159744,
+      "lookup": {
+        "cpu_ns": 144893440,
+        "wall_ns": 144896127
+      },
+      "restore_verify": {
+        "cpu_ns": 13406323,
+        "wall_ns": 14931122
+      },
+      "sample_authorize_record": {
+        "cpu_ns": 501969186,
+        "wall_ns": 513051823
+      },
+      "verify": {
+        "cpu_ns": 11101189,
+        "wall_ns": 11097903
+      }
+    },
+    "order": [
+      "grouped",
+      "packed"
+    ],
+    "packed": {
+      "append": {
+        "cpu_ns": 4957554,
+        "wall_ns": 4956738
+      },
+      "backup": {
+        "cpu_ns": 1238858,
+        "wall_ns": 4310589
+      },
+      "estimated_bytes_per_million_live_and_two_copies": 648000000,
+      "growth_bytes": 110592,
+      "lookup": {
+        "cpu_ns": 376754,
+        "wall_ns": 377139
+      },
+      "payload_bytes": 120832,
+      "restore_verify": {
+        "cpu_ns": 1621019,
+        "wall_ns": 2911028
+      },
+      "verify": {
+        "cpu_ns": 889641,
+        "wall_ns": 889444
+      },
+      "wal_bytes": 2336072
+    },
+    "rows": "5b86770715fbd7d44944b3d6ca8d495ed2d4615add60edf2987ad81dd64964c2",
+    "seed": 20261225,
+    "sqlite3": "3.53.1",
+    "total_steps": 512,
+    "zlib": "1.3.2"
+  },
+  "learna": {
+    "applied": 26,
+    "build": "8560932bcab895313e4ca36937fcb3b566aa7378",
+    "costs": {
+      "proposal.dispatch.calls": 2,
+      "proposal.dispatch.cpu_ns": 39081,
+      "proposal.dispatch.wall_ns": 39166,
+      "proposal.draws.calls": 2,
+      "proposal.draws.cpu_ns": 290043,
+      "proposal.draws.wall_ns": 290132,
+      "proposal.edits.calls": 2,
+      "proposal.edits.cpu_ns": 1940234,
+      "proposal.edits.wall_ns": 1938870,
+      "proposal.novelty.calls": 9,
+      "proposal.novelty.cpu_ns": 987286,
+      "proposal.novelty.wall_ns": 986576,
+      "proposal.submit.calls": 11,
+      "proposal.submit.cpu_ns": 251688,
+      "proposal.submit.wall_ns": 254141,
+      "release_cpu_ns": 3552575
+    },
+    "digest": "fb70b634c9902b87f25824bc85e7a40673ee5fdbc2fcba57cd82286dddc07178",
+    "events": 16,
+    "proposals": 27,
+    "unused": 1,
+    "verified_history": false,
+    "writer": 3
+  },
+  "learnb": {
+    "applied": 26,
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "costs": {
+      "proposal.dispatch.calls": 2,
+      "proposal.dispatch.cpu_ns": 21947,
+      "proposal.dispatch.wall_ns": 22019,
+      "proposal.draws.calls": 2,
+      "proposal.draws.cpu_ns": 264806,
+      "proposal.draws.wall_ns": 265377,
+      "proposal.edits.calls": 2,
+      "proposal.edits.cpu_ns": 1360939,
+      "proposal.edits.wall_ns": 1359316,
+      "proposal.novelty.calls": 9,
+      "proposal.novelty.cpu_ns": 1075276,
+      "proposal.novelty.wall_ns": 1074188,
+      "proposal.submit.calls": 11,
+      "proposal.submit.cpu_ns": 247438,
+      "proposal.submit.wall_ns": 250441,
+      "release_cpu_ns": 3022907
+    },
+    "digest": "fb70b634c9902b87f25824bc85e7a40673ee5fdbc2fcba57cd82286dddc07178",
+    "events": 16,
+    "proposals": 27,
+    "unused": 1,
+    "verified_history": true,
+    "writer": 3
+  }
+}

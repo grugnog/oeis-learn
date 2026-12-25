@@ -101,7 +101,7 @@ A prepared result is immutable, uncommitted and disposable. Only
   for held-out count `h`. A donor needs the same proof. Visible-only edit
   parents have a separate index and earn no verified credit.
 - `Representative.verdict` is one active support per entry and structure. Preserve
-  [the visible ordering](../../src/oeis_learn/compact.py#L68) by assignment,
+  [the visible ordering](https://github.com/grugnog/oeis-learn/blob/8560932bcab895313e4ca36937fcb3b566aa7378/src/oeis_learn/compact.py#L68) by assignment,
   rules, visible policy and binding. Set `Representative.origin` to the first
   surviving linked proposal under existing insertion order. Replacing it
   can change lineage even if the membership generation stays constant.

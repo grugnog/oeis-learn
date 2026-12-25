@@ -22,8 +22,8 @@ the final changes to admission, suspension and repair.
 | 781 obligations entered and 366 retired. Pending rose from 610 to 1,025, including 153 suspended at close. Unfinished recipients rose from 321,111 to 459,838. | Count both programs and the recipients they still owe. A single large program can dominate the backlog. |
 | 26 new entries, 24 from other targets. Of 161 new offers, 79 reached an update within the window. | Protect universal matching and track how long evidence takes to reach learning. Offers still unused at the end may be used later. |
 
-The [outer batch timer](../../src/oeis_learn/evaluation.py#L556) surrounds
-the whole operation. It overlaps [result handling](../../src/oeis_learn/run.py#L1069).
+The [outer batch timer](https://github.com/grugnog/oeis-learn/blob/8560932bcab895313e4ca36937fcb3b566aa7378/src/oeis_learn/evaluation.py#L556) surrounds
+the whole operation. It overlaps [result handling](https://github.com/grugnog/oeis-learn/blob/8560932bcab895313e4ca36937fcb3b566aa7378/src/oeis_learn/run.py#L1069).
 Adding these durations would double count time. Neither the 64 seconds nor
 the 79 seconds estimates the saving from moving code. There is no measured
 post-cutover workstation rate. Start with a matched local baseline.
@@ -38,9 +38,9 @@ for each reply and each recipient.
 
 | Scope | Direction to carry into planning |
 | --- | --- |
-| Worker results and scheduling | Move [reply handling](../../src/oeis_learn/evaluation.py#L783), [ordering](../../src/oeis_learn/run.py#L837), [assignment and continuation](../../src/oeis_learn/obligations.py#L460), backpressure, cancellation, suspension and explicit repair together. |
-| Evidence and persistence | Move [publication](../../src/oeis_learn/publication.py#L236), support changes, accounting, checkpoint coordination and recovery of work. Start with SQLite and one authoritative writer. Sharing responsibility across two independently committing writers would break the recovery boundary. |
-| Training and search | Move eligibility, retained discovery state, example selection, delivery and usage accounting. Keep the [membership and update guarantee](../../src/oeis_learn/training_snapshot.py#L100) across the boundary. Assess proposal scheduling and mutation separately against their measured cost and reproducibility. |
+| Worker results and scheduling | Move [reply handling](https://github.com/grugnog/oeis-learn/blob/8560932bcab895313e4ca36937fcb3b566aa7378/src/oeis_learn/evaluation.py#L783), [ordering](https://github.com/grugnog/oeis-learn/blob/8560932bcab895313e4ca36937fcb3b566aa7378/src/oeis_learn/run.py#L837), [assignment and continuation](https://github.com/grugnog/oeis-learn/blob/8560932bcab895313e4ca36937fcb3b566aa7378/src/oeis_learn/obligations.py#L460), backpressure, cancellation, suspension and explicit repair together. |
+| Evidence and persistence | Move [publication](https://github.com/grugnog/oeis-learn/blob/8560932bcab895313e4ca36937fcb3b566aa7378/src/oeis_learn/publication.py#L236), support changes, accounting, checkpoint coordination and recovery of work. Start with SQLite and one authoritative writer. Sharing responsibility across two independently committing writers would break the recovery boundary. |
+| Training and search | Move eligibility, retained discovery state, example selection, delivery and usage accounting. Keep the [membership and update guarantee](https://github.com/grugnog/oeis-learn/blob/8560932bcab895313e4ca36937fcb3b566aa7378/src/oeis_learn/training_snapshot.py#L100) across the boundary. Assess proposal scheduling and mutation separately against their measured cost and reproducibility. |
 | Model and operations | Retain Python for PyTorch inference, gradient and optimizer work, model serialization, command handling, monitoring and reporting. Keep CPU, HIP, all three device decoder choices and portability to separate device memory. |
 
 ## Alternatives worth comparing

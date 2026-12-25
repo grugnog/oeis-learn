@@ -236,7 +236,7 @@ check. Defer conflicting publications until a definitive outcome. Verify
 backend completion before acknowledging success. Keep exact ordered support
 references for each successful step from cutover onward.
 
-**Rationale** Today [application](../../src/oeis_learn/training_snapshot.py#L100)
+**Rationale** Today [application](https://github.com/grugnog/oeis-learn/blob/8560932bcab895313e4ca36937fcb3b566aa7378/src/oeis_learn/training_snapshot.py#L100)
 holds the writer across the optimizer. SQLite cannot undo changes to weights
 or optimizer buffers. A successful launch can also precede a device error.
 Serialize at the owner, release SQL locks before calling PyTorch, and discard
@@ -260,7 +260,7 @@ installing a copy. Keep previous generations, historical readers and explicit
 import. Start with a synchronous consistent save.
 
 **Rationale** [Selecting files](../../src/oeis_learn/state.py) and
-[reconstructing a trainable state](../../src/oeis_learn/run.py#L185)
+[reconstructing a trainable state](https://github.com/grugnog/oeis-learn/blob/8560932bcab895313e4ca36937fcb3b566aa7378/src/oeis_learn/run.py#L185)
 currently perform different checks. A valid digest does not prove that the
 next draw, pending assignments and model agree. Propagate rejected generation
 reasons through [profile capture](../../scripts/profile_capture.py).

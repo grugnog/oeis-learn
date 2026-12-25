@@ -1,0 +1,1326 @@
+{
+  "schedule0": {
+    "balances": {
+      "active_bytes": 733176,
+      "blocked": 205,
+      "blocked_bytes": 86204,
+      "bytes": 585344,
+      "draining": false,
+      "leased": 7,
+      "oldest_age": 3940,
+      "parked": 0,
+      "pending": 1972,
+      "pending_repairs": 0,
+      "ready": 1965,
+      "runnable": 1767,
+      "work_added": 2048,
+      "work_discarded_parked": 0,
+      "work_parked": 0,
+      "work_reactivated": 0,
+      "work_removed": 76
+    },
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "schedule",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "indexes": {
+      "refresh_batch_sizes": {
+        "1": 14,
+        "2": 974
+      }
+    },
+    "owners": 2048,
+    "peak_kib": 35800,
+    "results": {
+      "build_cpu_ns": 3442203,
+      "build_wall_ns": 3444577,
+      "claimed_check": 165,
+      "claimed_fresh": 200,
+      "claimed_group": 206,
+      "claimed_maintenance": 206,
+      "claimed_rare": 211,
+      "claims": 988,
+      "index_cpu_ns": 37750342,
+      "index_wall_ns": 37786462,
+      "rebuild_cpu_ns": 3143058,
+      "rebuild_wall_ns": 3141047,
+      "refresh_cpu_ns": 27635132,
+      "refresh_wall_ns": 27933114,
+      "reopen_cpu_ns": 5474714,
+      "reopen_wall_ns": 7842440,
+      "rollbacks": 36,
+      "sql_cpu_ns": 118573344,
+      "sql_wall_ns": 118856539
+    },
+    "sqlite_page_count": 324,
+    "sqlite_page_size": 4096,
+    "steps": 1024,
+    "trace": "51df65bad9cf20f6afde2e9952976eacfbc0f982e4cf12f3c00b87cba252647f",
+    "variant": 0
+  },
+  "schedule1": {
+    "balances": {
+      "active_bytes": 733176,
+      "blocked": 205,
+      "blocked_bytes": 86204,
+      "bytes": 585344,
+      "draining": false,
+      "leased": 7,
+      "oldest_age": 3940,
+      "parked": 0,
+      "pending": 1972,
+      "pending_repairs": 0,
+      "ready": 1965,
+      "runnable": 1767,
+      "work_added": 2048,
+      "work_discarded_parked": 0,
+      "work_parked": 0,
+      "work_reactivated": 0,
+      "work_removed": 76
+    },
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "schedule",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "indexes": {
+      "refresh_batch_sizes": {
+        "1": 14,
+        "2": 974
+      }
+    },
+    "owners": 2048,
+    "peak_kib": 35936,
+    "results": {
+      "build_cpu_ns": 3292090,
+      "build_wall_ns": 3293747,
+      "claimed_check": 165,
+      "claimed_fresh": 200,
+      "claimed_group": 206,
+      "claimed_maintenance": 206,
+      "claimed_rare": 211,
+      "claims": 988,
+      "index_cpu_ns": 41268689,
+      "index_wall_ns": 41263059,
+      "rebuild_cpu_ns": 4238172,
+      "rebuild_wall_ns": 4234830,
+      "refresh_cpu_ns": 32905317,
+      "refresh_wall_ns": 33340337,
+      "reopen_cpu_ns": 5837707,
+      "reopen_wall_ns": 8616932,
+      "rollbacks": 36,
+      "sql_cpu_ns": 130582204,
+      "sql_wall_ns": 136142816
+    },
+    "sqlite_page_count": 324,
+    "sqlite_page_size": 4096,
+    "steps": 1024,
+    "trace": "51df65bad9cf20f6afde2e9952976eacfbc0f982e4cf12f3c00b87cba252647f",
+    "variant": 1
+  },
+  "slice0-256": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": false,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18537,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 81,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "256",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "256": 81
+    },
+    "stages": {
+      "check": 73,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 2748813000,
+      "close_ns": 16293036,
+      "drain_ns": 2866388262,
+      "longest_gap_ns": 202121645,
+      "longest_reply_ns": 1494394026,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 254368920,
+      "replies": 81,
+      "setup_ns": 30418562,
+      "short_ns": 1551500963,
+      "short_reply": 3,
+      "worker_service_ns": 2507033050
+    }
+  },
+  "slice0-512": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": false,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18537,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 45,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "512",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "512": 45
+    },
+    "stages": {
+      "check": 37,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 2685178000,
+      "close_ns": 12920341,
+      "drain_ns": 2574683987,
+      "longest_gap_ns": 195967459,
+      "longest_reply_ns": 1515953981,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 168355241,
+      "replies": 45,
+      "setup_ns": 26513273,
+      "short_ns": 1579870394,
+      "short_reply": 3,
+      "worker_service_ns": 2339577631
+    }
+  },
+  "slice0-64": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": false,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18537,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 298,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "64",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "64": 298
+    },
+    "stages": {
+      "check": 290,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 3878166000,
+      "close_ns": 14432247,
+      "drain_ns": 4249332813,
+      "longest_gap_ns": 79707129,
+      "longest_reply_ns": 2072919813,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 585210540,
+      "replies": 298,
+      "setup_ns": 33011823,
+      "short_ns": 2124933946,
+      "short_reply": 3,
+      "worker_service_ns": 3464878059
+    }
+  },
+  "slice0-adaptive": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": false,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18537,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 52,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "adaptive",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "256": 16,
+      "512": 36
+    },
+    "stages": {
+      "check": 44,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 2912387000,
+      "close_ns": 14652060,
+      "drain_ns": 2892304038,
+      "longest_gap_ns": 190010641,
+      "longest_reply_ns": 1700721104,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 174603603,
+      "replies": 52,
+      "setup_ns": 29047377,
+      "short_ns": 1759453728,
+      "short_reply": 3,
+      "worker_service_ns": 2633934289
+    }
+  },
+  "slice1-256": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": false,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18537,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 81,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "256",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "256": 81
+    },
+    "stages": {
+      "check": 73,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 2923926000,
+      "close_ns": 24701593,
+      "drain_ns": 3145979728,
+      "longest_gap_ns": 313467524,
+      "longest_reply_ns": 1478728321,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 311239988,
+      "replies": 81,
+      "setup_ns": 31886854,
+      "short_ns": 1544889606,
+      "short_reply": 3,
+      "worker_service_ns": 2735275613
+    }
+  },
+  "slice1-512": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": false,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18537,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 45,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "512",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "512": 45
+    },
+    "stages": {
+      "check": 37,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 2877243000,
+      "close_ns": 16366188,
+      "drain_ns": 2862021626,
+      "longest_gap_ns": 217750299,
+      "longest_reply_ns": 1796669588,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 151959320,
+      "replies": 45,
+      "setup_ns": 33790756,
+      "short_ns": 1880487696,
+      "short_reply": 3,
+      "worker_service_ns": 2612735741
+    }
+  },
+  "slice1-64": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": false,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18537,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 298,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "64",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "64": 298
+    },
+    "stages": {
+      "check": 290,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 3228978000,
+      "close_ns": 13983101,
+      "drain_ns": 3647952857,
+      "longest_gap_ns": 86844551,
+      "longest_reply_ns": 1509214376,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 619103527,
+      "replies": 298,
+      "setup_ns": 33721906,
+      "short_ns": 1553023023,
+      "short_reply": 3,
+      "worker_service_ns": 2874155311
+    }
+  },
+  "slice1-adaptive": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": false,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18537,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 52,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "adaptive",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "256": 16,
+      "512": 36
+    },
+    "stages": {
+      "check": 44,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 2544481000,
+      "close_ns": 16746368,
+      "drain_ns": 2556878608,
+      "longest_gap_ns": 154542911,
+      "longest_reply_ns": 1469045999,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 156655982,
+      "replies": 52,
+      "setup_ns": 32540581,
+      "short_ns": 1521650750,
+      "short_reply": 3,
+      "worker_service_ns": 2283811573
+    }
+  },
+  "slice2-256": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": false,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18537,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 81,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "256",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "256": 81
+    },
+    "stages": {
+      "check": 73,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 3338060000,
+      "close_ns": 13791345,
+      "drain_ns": 3343825041,
+      "longest_gap_ns": 132473542,
+      "longest_reply_ns": 2025168441,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 229213645,
+      "replies": 81,
+      "setup_ns": 37755311,
+      "short_ns": 2085069468,
+      "short_reply": 3,
+      "worker_service_ns": 3007622835
+    }
+  },
+  "slice2-512": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": false,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18537,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 45,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "512",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "512": 45
+    },
+    "stages": {
+      "check": 37,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 2453254999,
+      "close_ns": 13797547,
+      "drain_ns": 2380351888,
+      "longest_gap_ns": 190719377,
+      "longest_reply_ns": 1384904135,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 135683361,
+      "replies": 45,
+      "setup_ns": 28957897,
+      "short_ns": 1447634776,
+      "short_reply": 3,
+      "worker_service_ns": 2159735463
+    }
+  },
+  "slice2-adaptive": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": false,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18537,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 52,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "adaptive",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "256": 16,
+      "512": 36
+    },
+    "stages": {
+      "check": 44,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 3016775999,
+      "close_ns": 13977385,
+      "drain_ns": 2910593713,
+      "longest_gap_ns": 197486744,
+      "longest_reply_ns": 1809455522,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 181611772,
+      "replies": 52,
+      "setup_ns": 45858287,
+      "short_ns": 1872298267,
+      "short_reply": 3,
+      "worker_service_ns": 2638052526
+    }
+  },
+  "slice3-256": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": false,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18537,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 81,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "256",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "256": 81
+    },
+    "stages": {
+      "check": 73,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 2770910000,
+      "close_ns": 23241607,
+      "drain_ns": 2762086486,
+      "longest_gap_ns": 127236631,
+      "longest_reply_ns": 1570596770,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 204700933,
+      "replies": 81,
+      "setup_ns": 29782409,
+      "short_ns": 1624801897,
+      "short_reply": 3,
+      "worker_service_ns": 2442974941
+    }
+  },
+  "slice3-512": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": false,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18537,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 45,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "512",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "512": 45
+    },
+    "stages": {
+      "check": 37,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 2973522999,
+      "close_ns": 23286766,
+      "drain_ns": 2982056298,
+      "longest_gap_ns": 203185892,
+      "longest_reply_ns": 1796242669,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 173826206,
+      "replies": 45,
+      "setup_ns": 27767139,
+      "short_ns": 1872602899,
+      "short_reply": 3,
+      "worker_service_ns": 2738537379
+    }
+  },
+  "slice3-adaptive": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": false,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18537,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 52,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "adaptive",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "256": 16,
+      "512": 36
+    },
+    "stages": {
+      "check": 44,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 3199377000,
+      "close_ns": 14780218,
+      "drain_ns": 3129061181,
+      "longest_gap_ns": 169960396,
+      "longest_reply_ns": 1958078584,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 216893251,
+      "replies": 52,
+      "setup_ns": 30426720,
+      "short_ns": 2019814944,
+      "short_reply": 3,
+      "worker_service_ns": 2731930797
+    }
+  },
+  "stop-256": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": true,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18281,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 81,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "256",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "128": 1,
+      "256": 81
+    },
+    "stages": {
+      "check": 74,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 4421195000,
+      "close_ns": 18042565,
+      "drain_ns": 4460788791,
+      "longest_gap_ns": 1867122133,
+      "longest_reply_ns": 1768313684,
+      "lost_dispatch_ns": 12185164,
+      "lost_limit": 256,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 233285197,
+      "replacement_ns": 10068878,
+      "replies": 82,
+      "setup_ns": 92112618,
+      "short_ns": 1519780934,
+      "short_reply": 3,
+      "worker_service_ns": 4045921669
+    }
+  },
+  "stop-adaptive": {
+    "inputs": "48aed5deb10bc48e5c4136ad64962e5bbda44733105ae15f2f8e14440204fc02",
+    "interrupted": true,
+    "matched": 11361,
+    "oracle_recipients": 9,
+    "outcome": {
+      "bytes": 0,
+      "checked": 9,
+      "guest_calls": 18025,
+      "pairs": 18554,
+      "pending": 0,
+      "slices": 53,
+      "work_added": 8,
+      "work_removed": 8
+    },
+    "policy": "adaptive",
+    "publication": "7ebb620b4ceac59602f41be1c6f797ebe30cf3464b3cb842c82bed162cf0ff2f",
+    "receipts": "746a638ad7b75a4a9fca7c427b720d928e983c799913e0036512413ef4d7bcaa",
+    "revision": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "selected": {
+      "256": 17,
+      "512": 37
+    },
+    "stages": {
+      "check": 46,
+      "fresh": 8
+    },
+    "stats": {
+      "children_cpu_ns": 4431965000,
+      "close_ns": 17404694,
+      "drain_ns": 4429372880,
+      "longest_gap_ns": 1776050701,
+      "longest_reply_ns": 1652472190,
+      "lost_dispatch_ns": 25044363,
+      "lost_limit": 512,
+      "most_intervening_claims": 7,
+      "owner_cpu_ns": 188916581,
+      "replacement_ns": 12246989,
+      "replies": 54,
+      "setup_ns": 32026789,
+      "short_ns": 1649791731,
+      "short_reply": 3,
+      "worker_service_ns": 4041258728
+    }
+  },
+  "wire0-0": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 0,
+    "peak_kib": 50968,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 253217,
+      "cancel_wall_ns": 2351058,
+      "interval_cpu_ns": 145108092,
+      "interval_wall_ns": 274539352,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528170,
+      "encode_send_cpu_ns": 48185232,
+      "encode_send_wall_ns": 48161944,
+      "peak_kib": 50988,
+      "prepare_cpu_ns": 106485404,
+      "prepare_wall_ns": 107342266,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534611
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 0
+  },
+  "wire0-1": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 1,
+    "peak_kib": 52760,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 234316,
+      "cancel_wall_ns": 2343852,
+      "interval_cpu_ns": 133049821,
+      "interval_wall_ns": 284895237,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528170,
+      "encode_send_cpu_ns": 43236115,
+      "encode_send_wall_ns": 43352594,
+      "peak_kib": 49560,
+      "prepare_cpu_ns": 126394057,
+      "prepare_wall_ns": 126428843,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534611
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 1
+  },
+  "wire0-2": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 2,
+    "peak_kib": 52228,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 217454,
+      "cancel_wall_ns": 2346326,
+      "interval_cpu_ns": 82903074,
+      "interval_wall_ns": 177047878,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528258,
+      "encode_send_cpu_ns": 49593171,
+      "encode_send_wall_ns": 49568873,
+      "peak_kib": 49644,
+      "prepare_cpu_ns": 65378902,
+      "prepare_wall_ns": 65376538,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534699
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 2
+  },
+  "wire1-0": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 0,
+    "peak_kib": 49868,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 278755,
+      "cancel_wall_ns": 2407278,
+      "interval_cpu_ns": 93328103,
+      "interval_wall_ns": 184507753,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528170,
+      "encode_send_cpu_ns": 46797404,
+      "encode_send_wall_ns": 46870281,
+      "peak_kib": 50892,
+      "prepare_cpu_ns": 68442197,
+      "prepare_wall_ns": 68473186,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534611
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 0
+  },
+  "wire1-1": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 1,
+    "peak_kib": 51160,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 271196,
+      "cancel_wall_ns": 2402512,
+      "interval_cpu_ns": 95468558,
+      "interval_wall_ns": 185528742,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528170,
+      "encode_send_cpu_ns": 41494428,
+      "encode_send_wall_ns": 41475223,
+      "peak_kib": 49572,
+      "prepare_cpu_ns": 67021851,
+      "prepare_wall_ns": 67019457,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534611
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 1
+  },
+  "wire1-2": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 2,
+    "peak_kib": 51924,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 245178,
+      "cancel_wall_ns": 2372795,
+      "interval_cpu_ns": 135519047,
+      "interval_wall_ns": 283457273,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528258,
+      "encode_send_cpu_ns": 44555958,
+      "encode_send_wall_ns": 44536186,
+      "peak_kib": 48552,
+      "prepare_cpu_ns": 121112580,
+      "prepare_wall_ns": 122376944,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534699
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 2
+  },
+  "wire2-0": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 0,
+    "peak_kib": 49756,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 1061645,
+      "cancel_wall_ns": 4293326,
+      "interval_cpu_ns": 115884208,
+      "interval_wall_ns": 186201940,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528170,
+      "encode_send_cpu_ns": 28397874,
+      "encode_send_wall_ns": 29550778,
+      "peak_kib": 49644,
+      "prepare_cpu_ns": 66318887,
+      "prepare_wall_ns": 66309865,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534611
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 0
+  },
+  "wire2-1": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 1,
+    "peak_kib": 51416,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 564382,
+      "cancel_wall_ns": 3807891,
+      "interval_cpu_ns": 270278077,
+      "interval_wall_ns": 559139789,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528170,
+      "encode_send_cpu_ns": 101406798,
+      "encode_send_wall_ns": 114008690,
+      "peak_kib": 50796,
+      "prepare_cpu_ns": 219220163,
+      "prepare_wall_ns": 221666880,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534611
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 1
+  },
+  "wire2-2": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 2,
+    "peak_kib": 52280,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 318668,
+      "cancel_wall_ns": 2477148,
+      "interval_cpu_ns": 114930652,
+      "interval_wall_ns": 199534241,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528258,
+      "encode_send_cpu_ns": 27796093,
+      "encode_send_wall_ns": 30669150,
+      "peak_kib": 50976,
+      "prepare_cpu_ns": 60799809,
+      "prepare_wall_ns": 60806028,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534699
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 2
+  },
+  "wire3-0": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 0,
+    "peak_kib": 52272,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 349677,
+      "cancel_wall_ns": 3551089,
+      "interval_cpu_ns": 207576446,
+      "interval_wall_ns": 296930264,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528170,
+      "encode_send_cpu_ns": 12002284,
+      "encode_send_wall_ns": 20300539,
+      "peak_kib": 50736,
+      "prepare_cpu_ns": 99309665,
+      "prepare_wall_ns": 100379159,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534611
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 0
+  },
+  "wire3-1": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 1,
+    "peak_kib": 51028,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 970424,
+      "cancel_wall_ns": 5307298,
+      "interval_cpu_ns": 205423239,
+      "interval_wall_ns": 484403942,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528170,
+      "encode_send_cpu_ns": 119697164,
+      "encode_send_wall_ns": 122958351,
+      "peak_kib": 50800,
+      "prepare_cpu_ns": 178388696,
+      "prepare_wall_ns": 178443567,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534611
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 1
+  },
+  "wire3-2": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 2,
+    "peak_kib": 53496,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 413870,
+      "cancel_wall_ns": 2528190,
+      "interval_cpu_ns": 365120921,
+      "interval_wall_ns": 610301806,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528258,
+      "encode_send_cpu_ns": 37684412,
+      "encode_send_wall_ns": 38659651,
+      "peak_kib": 49560,
+      "prepare_cpu_ns": 230657286,
+      "prepare_wall_ns": 230975102,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534699
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 2
+  },
+  "wire4-0": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 0,
+    "peak_kib": 51096,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 375553,
+      "cancel_wall_ns": 2499543,
+      "interval_cpu_ns": 203797219,
+      "interval_wall_ns": 333794022,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528170,
+      "encode_send_cpu_ns": 26693461,
+      "encode_send_wall_ns": 29388045,
+      "peak_kib": 48308,
+      "prepare_cpu_ns": 126913347,
+      "prepare_wall_ns": 127794358,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534611
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 0
+  },
+  "wire4-1": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 1,
+    "peak_kib": 51216,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 328876,
+      "cancel_wall_ns": 3540364,
+      "interval_cpu_ns": 85893356,
+      "interval_wall_ns": 145598331,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528170,
+      "encode_send_cpu_ns": 9613731,
+      "encode_send_wall_ns": 10633558,
+      "peak_kib": 49640,
+      "prepare_cpu_ns": 69882194,
+      "prepare_wall_ns": 69837687,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534611
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 1
+  },
+  "wire4-2": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 2,
+    "peak_kib": 51412,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 296867,
+      "cancel_wall_ns": 2438265,
+      "interval_cpu_ns": 97303506,
+      "interval_wall_ns": 168220529,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528258,
+      "encode_send_cpu_ns": 20311382,
+      "encode_send_wall_ns": 21663850,
+      "peak_kib": 49444,
+      "prepare_cpu_ns": 73925816,
+      "prepare_wall_ns": 73936451,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534699
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 2
+  },
+  "wire5-0": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 0,
+    "peak_kib": 49864,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 859843,
+      "cancel_wall_ns": 2990103,
+      "interval_cpu_ns": 169124420,
+      "interval_wall_ns": 305540589,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528170,
+      "encode_send_cpu_ns": 49940956,
+      "encode_send_wall_ns": 49907283,
+      "peak_kib": 49644,
+      "prepare_cpu_ns": 116820196,
+      "prepare_wall_ns": 116768596,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534611
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 0
+  },
+  "wire5-1": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 1,
+    "peak_kib": 51220,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 253909,
+      "cancel_wall_ns": 2389902,
+      "interval_cpu_ns": 76191480,
+      "interval_wall_ns": 178166707,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528170,
+      "encode_send_cpu_ns": 47943033,
+      "encode_send_wall_ns": 48468330,
+      "peak_kib": 50800,
+      "prepare_cpu_ns": 71434733,
+      "prepare_wall_ns": 71419354,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534611
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 1
+  },
+  "wire5-2": {
+    "build": "c5c421cde7b4bc224b83a09c61ed8d222497c3aa",
+    "case": "wire",
+    "driver": "00747af1705370b71dad02d600a660494d44f7a41e849a1444279e0c8b59a831",
+    "mode": 2,
+    "peak_kib": 51168,
+    "results": {
+      "blocked_dispatch": 1,
+      "cancel_cpu_ns": 240868,
+      "cancel_wall_ns": 2369304,
+      "interval_cpu_ns": 96014050,
+      "interval_wall_ns": 157566637,
+      "payload_bytes": 28301336,
+      "received": 113,
+      "spill_bytes": 17829356
+    },
+    "sender": {
+      "completion_bytes": 10528258,
+      "encode_send_cpu_ns": 16501529,
+      "encode_send_wall_ns": 19021513,
+      "peak_kib": 50976,
+      "prepare_cpu_ns": 62083711,
+      "prepare_wall_ns": 62060620,
+      "replies": 113,
+      "spilled": 1,
+      "total_wire_bytes": 10534699
+    },
+    "trace": "2c9d937d4c75404c11392c03a3b4aa71fb66913e3721beb01a6d433f2c9396d2",
+    "variant": 2
+  }
+}
