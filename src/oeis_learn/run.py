@@ -699,13 +699,17 @@ class Run:
         if self.active_start is not None:
             self.save_stalls += self.last_save - saving
 
+    @property
+    def execution_full(self):
+        return self.current and self.archive.storage_blocked
+
     def drain_step(self):
         """Finish saved proposals and review work, preserving a finite intake watermark."""
         self.poll_results(0.05)
         self.advance_evaluation([])
         if self.workers.depth():
             return False
-        if self.archive.storage_blocked:
+        if self.execution_full:
             return True
         started = self.service.tick(draining=True)
         self.archive.dispatch_training(self.workers, self.check_workers)
@@ -1197,7 +1201,7 @@ class Run:
                 for entry in additions:
                     self.donors.add(entry, self.archive.training_rows[entry][0][0])
             self.learn_due = True
-        if self.archive.storage_blocked:
+        if self.execution_full:
             return
         if self.ready_fits:
             n = len(self.ready_fits)
@@ -1824,7 +1828,7 @@ def dispatch_command(args, started=None):
                 next_report = 0.0
                 saved = False
                 while not stop and (args.run_seconds is None or run.clock() - run.started < args.run_seconds):
-                    if run.archive.storage_blocked:
+                    if run.execution_full:
                         break
                     if args.drain:
                         if run.drain_step():
@@ -1841,13 +1845,13 @@ def dispatch_command(args, started=None):
                         run.report(log=log)
                         reported = solved
                         next_report = run.clock() + 5
-                if run.archive.storage_blocked:
+                if run.execution_full:
                     print("Execution storage full. Stopping intake and attempting a checkpoint.", file=sys.stderr)
                 # An hourly save can also be the exit save when no newer
                 # terminal results have changed the recovery point.
                 if run.finish(saved=saved) or run.timing.enabled or log is not None:
                     run.report(saved_status(args.state), log=log)
-                if run.archive.storage_blocked:
+                if run.execution_full:
                     print("Verification suspended. Free disk space and resume with --retry-verification.",
                           file=sys.stderr)
                     return 1
