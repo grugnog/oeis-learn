@@ -82,7 +82,7 @@ class Novelty:
             "SELECT 1 FROM proposal_templates WHERE period=? AND digest=? AND generation<=?",
             (*key, self.archive.generation)
         ).fetchone() is None:
-            inserted = self.archive.staging.execute(
+            inserted = self.archive.db.execute(
                 "INSERT OR IGNORE INTO templates VALUES(?,?)", key)
             self.template_count += inserted.rowcount
             if inserted.rowcount:

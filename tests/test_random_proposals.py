@@ -119,6 +119,11 @@ def test_allocation_retains_incumbent_streams_through_maturity_and_restore():
     assert [i for i in range(20) if allocation.stateful()] == [2, 3, 10, 18]
     assert [i for i in range(20) if allocation.transfer(enabled=True, available=True)] == [0, 8, 15, 17, 18]
     saved = allocation.snapshot()
+    # Older v1 saves included four streams whose decisions never changed this policy.
+    from random import Random
+    unused = {k: Random(k).getstate() for k in ("independent", "chain", "seeds", "release")}
+    previous = dict(saved, rng={**saved["rng"], **unused})
+    assert Allocation.restore(previous).snapshot() == saved
     resumed = Allocation.restore(saved)
     for _ in range(128):
         assert allocation.stateful() == resumed.stateful()
