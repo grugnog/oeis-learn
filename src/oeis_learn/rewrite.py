@@ -65,7 +65,7 @@ class FullComparison:
 
         history = proposal["rewrite"]
         if (proposal not in group.proposals or history.get("selected") != group.binding
-                or history.get("guest_sha256") != hashlib.sha256(_native.guest_bytes()).hexdigest()
+                or history.get("guest_sha256") != _native.GUEST_SHA256
                 or not history.get("proposed")):
             raise ValueError("incompatible comparison lineage")
         policy = encode([FULL_COMPARISON, group.snapshot, group.policy,

@@ -29,15 +29,30 @@ pub fn encode(domain: &str, fields: &[&[u8]]) -> Result<Vec<u8>, String> {
         .ok_or("identity size overflow")?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(size).map_err(|e| e.to_string())?;
-    bytes.extend_from_slice(VERSION);
-    bytes.extend_from_slice(&(domain.len() as u64).to_be_bytes());
-    bytes.extend_from_slice(domain.as_bytes());
-    bytes.extend_from_slice(&(fields.len() as u64).to_be_bytes());
-    for field in fields {
-        bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
-        bytes.extend_from_slice(field);
-    }
+    frame(domain, fields, |part| bytes.extend_from_slice(part));
     Ok(bytes)
+}
+
+/// Hash and store precisely the same framing, including empty fields.
+fn frame(domain: &str, fields: &[&[u8]], mut append: impl FnMut(&[u8])) {
+    append(VERSION);
+    append(&(domain.len() as u64).to_be_bytes());
+    append(domain.as_bytes());
+    append(&(fields.len() as u64).to_be_bytes());
+    for field in fields {
+        append(&(field.len() as u64).to_be_bytes());
+        append(field);
+    }
+}
+
+/// Receipts never need the intermediate concatenated byte string.
+pub(crate) fn receipt(domain: &str, fields: &[&[u8]]) -> Result<String, String> {
+    if domain.is_empty() {
+        return Err("empty identity domain".into());
+    }
+    let mut hash = Sha256::new();
+    frame(domain, fields, |part| hash.update(part));
+    Ok(crate::catalog::hex_digest(&hash.finalize()))
 }
 
 /// Check lengths against actual remaining bytes before allocating or slicing.
@@ -103,8 +118,9 @@ pub fn prompt(entry: &str, split: &str, terms: &[(String, String)]) -> Result<Ve
     if entry.is_empty() || split.is_empty() || terms.is_empty() {
         return Err("incomplete visible prompt".into());
     }
-    let mut fields = vec![entry.as_bytes(), split.as_bytes()];
-    let mut indices = HashSet::new();
+    let mut fields = Vec::with_capacity(2 + 2 * terms.len());
+    fields.extend([entry.as_bytes(), split.as_bytes()]);
+    let mut indices = HashSet::with_capacity(terms.len());
     for (index, value) in terms {
         decimal(index)?;
         decimal(value)?;

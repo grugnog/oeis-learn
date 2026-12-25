@@ -136,8 +136,7 @@ pub struct Side {
 
 fn extend(previous: &str, input: &impl Serialize) -> Result<String, String> {
     let bytes = serde_json::to_vec(input).map_err(|e| e.to_string())?;
-    let record = identity::encode("pair-observation/v1", &[previous.as_bytes(), &bytes])?;
-    identity::digest(&record, None)
+    identity::receipt("pair-observation/v1", &[previous.as_bytes(), &bytes])
 }
 
 impl Side {

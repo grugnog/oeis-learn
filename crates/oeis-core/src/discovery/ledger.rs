@@ -10,7 +10,7 @@ use crate::{
         supervisor::work_transition,
     },
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Statement};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,15 +38,17 @@ impl From<&str> for Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 type Objects = BTreeMap<Vec<u8>, Vec<u8>>;
+type Keys<'a> = BTreeSet<&'a [u8]>;
+const PAYLOAD: &str = "SELECT payload FROM work_objects WHERE digest=?";
 pub type Page = (u64, Vec<u8>);
 pub type Gap = (String, u64, String, Option<Vec<u8>>);
 
 /// SAVEPOINT also works for standalone calls. SQLITE_FULL can roll back
 /// even the outer transaction, so keep the original failure in that case.
 fn atomic<T>(db: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    db.execute_batch("SAVEPOINT work_ledger")?;
+    db.prepare_cached("SAVEPOINT work_ledger")?.execute([])?;
     let result = f().and_then(|value| {
-        db.execute_batch("RELEASE work_ledger")?;
+        db.prepare_cached("RELEASE work_ledger")?.execute([])?;
         Ok(value)
     });
     if result.is_err() && !db.is_autocommit() {
@@ -80,6 +82,12 @@ struct Item {
     attempt: u64,
     allowance: u64,
     limit: u64,
+}
+
+impl Item {
+    fn keys(&self) -> Keys<'_> {
+        self.manifest.refs.iter().map(Vec::as_slice).collect()
+    }
 }
 
 /// Age is an observation at the caller, never part of lease equality.
@@ -166,12 +174,8 @@ impl Ledger<'_> {
         }))
     }
 
-    fn object(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let payload: Option<Vec<u8>> = self
-            .db
-            .prepare_cached("SELECT payload FROM work_objects WHERE digest=?")?
-            .query_row([key], |r| r.get(0))
-            .optional()?;
+    fn object(fetch: &mut Statement<'_>, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let payload: Option<Vec<u8>> = fetch.query_row([key], |r| r.get(0)).optional()?;
         if let Some(data) = &payload {
             if address(data)? != key {
                 return Err("corrupt obligation result".into());
@@ -182,13 +186,15 @@ impl Ledger<'_> {
 
     fn snapshot(&self, item: &Item) -> Result<Lease> {
         let m = &item.manifest;
-        let mut objects = Objects::new();
+        let mut fetch = self.db.prepare_cached(PAYLOAD)?;
+        let mut positions = BTreeMap::<_, usize>::new();
+        let mut objects: Vec<Vec<u8>> = Vec::with_capacity(m.refs.len());
         for key in &m.refs {
-            if !objects.contains_key(key) {
-                objects.insert(
-                    key.clone(),
-                    self.object(key)?.ok_or("missing obligation result")?,
-                );
+            if let Some(&index) = positions.get(key) {
+                objects.push(objects[index].clone());
+            } else {
+                positions.insert(key, objects.len());
+                objects.push(Self::object(&mut fetch, key)?.ok_or("missing obligation result")?);
             }
         }
         Ok(Lease {
@@ -197,12 +203,8 @@ impl Ledger<'_> {
             queue: m.queue.clone(),
             spans: m.spans.clone(),
             cursor: m.cursor,
-            results: m
-                .refs
-                .iter()
-                .skip(1)
-                .map(|key| objects[key].clone())
-                .collect(),
+            // Verify the execution key too, but expose only result references.
+            results: objects.into_iter().skip(1).collect(),
             owner: item.owner.clone(),
             state: item.state.clone(),
             reason: item.reason.clone(),
@@ -228,11 +230,7 @@ impl Ledger<'_> {
         )))
     }
 
-    fn with_age(&self, item: &Item) -> Result<(Lease, u64)> {
-        let now: u64 = self
-            .db
-            .prepare_cached("SELECT tick FROM work_clock")?
-            .query_row([], |r| r.get(0))?;
+    fn with_age(&self, item: &Item, now: u64) -> Result<(Lease, u64)> {
         Ok((
             self.snapshot(item)?,
             now.checked_sub(item.born)
@@ -241,7 +239,14 @@ impl Ledger<'_> {
     }
 
     pub fn get(&self, id: &str) -> Result<Option<(Lease, u64)>> {
-        self.item(id)?.map(|item| self.with_age(&item)).transpose()
+        let Some(item) = self.item(id)? else {
+            return Ok(None);
+        };
+        let now = self
+            .db
+            .prepare_cached("SELECT tick FROM work_clock")?
+            .query_row([], |r| r.get(0))?;
+        Ok(Some(self.with_age(&item, now)?))
     }
 
     fn payloads(
@@ -276,67 +281,76 @@ impl Ledger<'_> {
         Ok((refs, objects))
     }
 
-    fn pins(&self, old: Option<&Item>, new: Option<&Item>, values: &Objects) -> Result<i64> {
+    fn pins(&self, old: Option<&Item>, after: &Keys<'_>, values: &Objects) -> Result<i64> {
         let mut delta = 0_i64;
-        let before: BTreeSet<_> = old.into_iter().flat_map(|i| &i.manifest.refs).collect();
-        let after: BTreeSet<_> = new.into_iter().flat_map(|i| &i.manifest.refs).collect();
-        for key in before.difference(&after) {
-            let removed: Option<i64> = self
-                .db
-                .prepare_cached(
-                    "DELETE FROM work_objects WHERE digest=? AND pins=1 RETURNING length(payload)",
-                )?
-                .query_row([key], |r| r.get(0))
-                .optional()?;
-            if let Some(n) = removed {
-                delta -= 32 + n;
-            } else if self
-                .db
-                .prepare_cached("UPDATE work_objects SET pins=pins-1 WHERE digest=?")?
-                .execute([key])?
-                != 1
-            {
-                return Err("missing obligation result".into());
+        let before = old.map(Item::keys).unwrap_or_default();
+        if !before.is_empty() {
+            let mut remove = self.db.prepare_cached(
+                "DELETE FROM work_objects WHERE digest=? AND pins=1 RETURNING length(payload)",
+            )?;
+            for key in before.difference(after) {
+                let removed: Option<i64> = remove.query_row([key], |r| r.get(0)).optional()?;
+                if let Some(n) = removed {
+                    delta -= 32 + n;
+                } else if self
+                    .db
+                    .prepare_cached("UPDATE work_objects SET pins=pins-1 WHERE digest=?")?
+                    .execute([key])?
+                    != 1
+                {
+                    return Err("missing obligation result".into());
+                }
             }
         }
-        for key in after {
+        if after.is_empty() {
+            return Ok(delta);
+        }
+        // Insert fresh payloads in one step. A digest hit still requires
+        // validating the stored address and comparing the exact bytes.
+        let mut insert = self.db.prepare_cached(
+            "INSERT INTO work_objects VALUES(?,?,1) ON CONFLICT(digest) DO NOTHING",
+        )?;
+        let mut fetch = self.db.prepare_cached(PAYLOAD)?;
+        for &key in after {
             let pinned = before.contains(key);
             let supplied = values.get(key);
             if pinned && supplied.is_none() {
                 continue;
             }
-            if let Some(existing) = self.object(key)? {
-                if supplied.is_some_and(|data| data != &existing) {
-                    return Err("conflicting result bytes".into());
+            if let Some(payload) = supplied.filter(|_| !pinned) {
+                if insert.execute(params![key, payload])? == 1 {
+                    delta += 32 + payload.len() as i64;
+                    continue;
                 }
-                if !pinned {
-                    self.db
-                        .prepare_cached("UPDATE work_objects SET pins=pins+1 WHERE digest=?")?
-                        .execute([key])?;
-                }
-            } else {
-                let payload = supplied
-                    .filter(|_| !pinned)
-                    .ok_or("missing obligation result")?;
+            }
+            let existing = Self::object(&mut fetch, key)?.ok_or("missing obligation result")?;
+            if supplied.is_some_and(|data| data != &existing) {
+                return Err("conflicting result bytes".into());
+            }
+            if !pinned {
                 self.db
-                    .prepare_cached("INSERT INTO work_objects VALUES(?,?,1)")?
-                    .execute(params![key, payload])?;
-                delta += 32 + payload.len() as i64;
+                    .prepare_cached("UPDATE work_objects SET pins=pins+1 WHERE digest=?")?
+                    .execute([key])?;
             }
         }
         Ok(delta)
     }
 
-    fn resize(&self, m: &Obligation, size: i64) -> Result<()> {
+    fn resize(&self, id: &str, size: i64, keys: Keys<'_>, values: &Objects) -> Result<()> {
         let mut charge = size;
         let mut lengths = self
             .db
             .prepare_cached("SELECT length(payload) FROM work_objects WHERE digest=?")?;
-        for key in m.refs.iter().collect::<BTreeSet<_>>() {
-            let n: i64 = lengths
-                .query_row([key], |r| r.get(0))
-                .optional()?
-                .ok_or("missing obligation result")?;
+        for key in keys {
+            // Supplied bytes were just inserted or compared by pins(). Only
+            // inherited references and legacy backfill need a length lookup.
+            let n = match values.get(key) {
+                Some(data) => data.len() as i64,
+                None => lengths
+                    .query_row([key], |r| r.get(0))
+                    .optional()?
+                    .ok_or("missing obligation result")?,
+            };
             charge = charge
                 .checked_add(32 + n)
                 .ok_or("obligation charge overflow")?;
@@ -346,7 +360,7 @@ impl Ledger<'_> {
                 "INSERT INTO work_load(id,bytes) VALUES(?,?)
              ON CONFLICT(id) DO UPDATE SET bytes=excluded.bytes",
             )?
-            .execute(params![m.id, charge])?;
+            .execute(params![id, charge])?;
         Ok(())
     }
 
@@ -360,7 +374,8 @@ impl Ledger<'_> {
     }
 
     fn store(&self, old: Option<&Item>, new: Option<&Item>, values: &Objects) -> Result<()> {
-        let mut delta = self.pins(old, new, values)? - old.map_or(0, |i| i.size);
+        let keys = new.map(Item::keys).unwrap_or_default();
+        let mut delta = self.pins(old, &keys, values)? - old.map_or(0, |i| i.size);
         if let Some(item) = new {
             let m = &item.manifest;
             let raw = m.encode()?;
@@ -391,7 +406,7 @@ impl Ledger<'_> {
                 ])?;
             if old.is_none_or(|prev| prev.size != raw.len() as i64 || prev.manifest.refs != m.refs)
             {
-                self.resize(m, raw.len() as i64)?;
+                self.resize(&m.id, raw.len() as i64, keys, values)?;
             }
         } else if let Some(item) = old {
             self.db
@@ -506,9 +521,10 @@ impl Ledger<'_> {
                     return Err("incompatible execution key".into());
                 }
                 if prior.includes(&manifest)? {
-                    for key in prior.refs.iter().collect::<BTreeSet<_>>() {
+                    let mut fetch = self.db.prepare_cached(PAYLOAD)?;
+                    for key in old.keys() {
                         if let Some(value) = values.get(key) {
-                            if self.object(key)?.as_ref() != Some(value) {
+                            if Self::object(&mut fetch, key)?.as_ref() != Some(value) {
                                 return Err("conflicting result bytes".into());
                             }
                         }
@@ -591,7 +607,8 @@ impl Ledger<'_> {
             let mut item = self.item(&id)?.ok_or("missing ready obligation")?;
             self.transition(&mut item, "claim", Some(owner))?;
             self.change_state(&item, "ready")?;
-            Ok(Some(self.with_age(&item)?))
+            // The successful claim's epoch is the tick returned by transition.
+            Ok(Some(self.with_age(&item, item.epoch)?))
         })
     }
 
@@ -981,7 +998,7 @@ mod binding {
                 while let Some(row) = rows.next()? {
                     let id = row.get::<_, String>(0)?;
                     let item = ledger.item(&id)?.ok_or("missing work reservation")?;
-                    ledger.resize(&item.manifest, item.size)?;
+                    ledger.resize(&id, item.size, item.keys(), &Objects::new())?;
                 }
                 Ok(())
             })

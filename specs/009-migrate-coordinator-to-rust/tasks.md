@@ -317,12 +317,12 @@ single-recipient publication. Test the strongest safe changes together
 before reconsidering the decision at `85828af6`. Follow the existing
 [protocol](contracts/validation.md) and keep the workstation free.
 
-- [ ] T124 Pin the preserved candidate, control and replay driver. Verify the fixed inputs and installed builds. Predeclare repeated paired trials, order and host noise controls in `phase-9.md`.
-- [ ] T125 Sample native stacks in the real release build across wide, small and continuation workloads. Attribute publication, SQLite, serialization and hashing costs. Separate inclusive samples from exclusive samples and verify coverage.
-- [ ] T126 Count Python/native transitions and identify unnecessary Python representations in `publication.py`, `evaluation.py` and the Rust bindings. Add regression tests for ownership, exact bytes and ordering before changing the boundary.
-- [ ] T127 Measure allocations, short-lived copies and repeated validation. Optimize the hottest safe paths under `crates/oeis-core/src/discovery/`. Keep independent input validation, collision checks and rollback at every trust boundary.
-- [ ] T128 Measure and improve repeated bookkeeping and transactional writes in the ledger, evidence and publication paths. Verify batching, dependent claims, cancellation and late failure against the fixed oracle.
-- [ ] T129 Profile save and restore on a populated checkpoint. Remove demonstrably redundant work where safe. Retest damage, verified fallback, maintenance and restart. Never trust an unverified image.
+- [X] T124 Pin the preserved candidate, control and replay driver. Verify the fixed inputs and installed builds. Predeclare repeated paired trials, order and host noise controls in `phase-9.md`.
+- [X] T125 Sample native stacks in the real release build across wide, small and continuation workloads. Attribute publication, SQLite, serialization and hashing costs. Separate inclusive samples from exclusive samples and verify coverage.
+- [X] T126 Count Python/native transitions and identify unnecessary Python representations in `publication.py`, `evaluation.py` and the Rust bindings. Add regression tests for ownership, exact bytes and ordering before changing the boundary.
+- [X] T127 Measure allocations, short-lived copies and repeated validation. Optimize the hottest safe paths under `crates/oeis-core/src/discovery/`. Keep independent input validation, collision checks and rollback at every trust boundary.
+- [X] T128 Measure and improve repeated bookkeeping and transactional writes in the ledger, evidence and publication paths. Verify batching, dependent claims, cancellation and late failure against the fixed oracle.
+- [X] T129 Profile save and restore on a populated checkpoint. Remove demonstrably redundant work where safe. Retest damage, verified fallback, maintenance and restart. Never trust an unverified image.
 - [ ] T130 Compare release code generation, link-time optimization and an alternative allocator locally. Include build costs, portability and process-wide effects. Keep temporary flags and tools outside normal training.
 - [ ] T131 Check exact replay and run isolated component comparisons of the combined changes and controls. Repeat close measurements. Record limits, regressions, per-program and per-recipient costs.
 - [ ] T132 Repeat end-to-end comparisons including real checks, optimizer, ordinary pauses, drain, durable save and separate restore. Alternate order, calibrate on reference pairs, retain every attempt and reconcile equivalent work before evaluating changes.

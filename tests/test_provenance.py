@@ -151,6 +151,12 @@ def test_visible_and_evaluation_identity_bytes():
     expected = frame("prompt/v1", b"A000001", b"fixed", b"-4", wide.encode(), b"17", b"0")
     assert _native.prompt_identity("A000001", "fixed", terms) == expected
     assert _native.identity_bytes("test/π", [b"\x00\xff", b""]) == frame("test/π", b"\x00\xff", b"")
+    for fields in ([], [b""], [b"ab", b"c"], [b"a", b"bc"], [b"\x00\xff", b"", expected * 300]):
+        receipt = hashlib.sha256(frame("test/π", *fields)).hexdigest()
+        assert evidence.receipt_key("test/π", *fields) == receipt
+        assert _native.receipt_key("test/π", fields) == receipt
+    with pytest.raises(ValueError, match="empty identity domain"):
+        evidence.receipt_key("", b"input")
     assert evidence.identity_digest(expected, stored=expected) == hashlib.sha256(expected).hexdigest()
     with pytest.raises(ValueError, match="conflict"):
         evidence.identity_digest(expected, stored=_native.prompt_identity("A000002", "fixed", terms))

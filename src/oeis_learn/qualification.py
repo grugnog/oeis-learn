@@ -68,8 +68,7 @@ class OriginalVerifier:
     def stale(self, stamps):
         """Revalidate only this handoff's settled sources at publication."""
         self.validate()
-        return {entry for entry, stamp in stamps.items()
-                if not stamp or self.reader.reuse_identity(entry, self.reader.revision) != stamp}
+        return self.reader.stale_entries(stamps) if stamps else set()
 
     def start(self, group, *, checkpoint=None, escalating=False, exclusive=False, allowance=0, probes=(), committed=None):
         """Ordered by default. Explicit probes consume the same slice allowance."""

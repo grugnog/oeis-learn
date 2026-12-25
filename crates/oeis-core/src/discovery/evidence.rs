@@ -259,9 +259,6 @@ pub(super) struct Proof {
 }
 
 pub(super) type Input = (String, String, String, Option<String>);
-fn key(domain: &str, fields: &[&[u8]]) -> Result<String, String> {
-    identity::digest(&identity::encode(domain, fields)?, None)
-}
 
 pub(super) fn prepare(
     evaluation: &str,
@@ -273,6 +270,7 @@ pub(super) fn prepare(
 ) -> Result<Vec<Proof>, String> {
     let original: Value = serde_json::from_str(policy).map_err(|_| INVALID)?;
     let tiers = original[1] == "prefix-fuel/v1";
+    let fuel_text = fuel.to_string();
     let mut rows = Vec::<Proof>::with_capacity(inputs.len());
     for (entry, prompt, data, observation) in inputs {
         if rows.last().is_some_and(|r| r.entry >= entry) {
@@ -286,21 +284,21 @@ pub(super) fn prepare(
             serde_json::from_str(&data).map_err(|_| INVALID)?;
         ordered.remove("coverage_seal");
         let bytes = serde_json::to_vec(&ordered).map_err(|_| INVALID)?;
-        if key(
+        if identity::receipt(
             "verified-source/v1",
             &[
                 evaluation.as_bytes(),
                 policy.as_bytes(),
                 POLICY,
                 &visible,
-                fuel.to_string().as_bytes(),
+                fuel_text.as_bytes(),
                 &bytes,
             ],
         )? != check.coverage_seal
         {
             return Err("incompatible ordered coverage seal".into());
         }
-        let id = key(
+        let id = identity::receipt(
             "verdict/v1",
             &[
                 evaluation.as_bytes(),
@@ -310,7 +308,7 @@ pub(super) fn prepare(
                 POLICY,
             ],
         )?;
-        let digest = key("ordered-coverage/v1", &[id.as_bytes(), data.as_bytes()])?;
+        let digest = identity::receipt("ordered-coverage/v1", &[id.as_bytes(), data.as_bytes()])?;
         rows.push(Proof {
             entry,
             prompt,

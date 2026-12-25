@@ -197,6 +197,30 @@ def test_benchmark_pinned_endpoints_do_not_access_learners(catalog, tmp_path, mo
     assert benchmark(path, 1, 3)["proposals"] == 2
 
 
+def test_archived_readers_use_the_verified_image_once(catalog, tmp_path, monkeypatch):
+    from oeis_learn import checkpoint_pages, state
+
+    root = catalog({ENTRY: [(n, n) for n in range(30)]})
+    path = tmp_path / "state"
+    with CurrentArchive(root, path) as session:
+        session.publish({}, {}, lambda: 0)
+        points = session.points
+        work = points.root / points.head["work"]
+    assert checkpoint_pages.archive(work)
+    materialize = checkpoint_pages.materialize
+    reads = []
+
+    def observe(image, target=None):
+        reads.append(image)
+        return materialize(image, target)
+
+    monkeypatch.setattr(checkpoint_pages, "materialize", observe)
+    assert state.saved_status(path, ENTRY)["save_generation"] == 1
+    with points.publication(1) as (record, owner):
+        assert owner.generation == record["inputs"]["roots"]["generation"]
+    assert reads == [work, work]
+
+
 def test_repeated_reviews_share_learner_and_recover_current_summary(catalog, tmp_path):
     from oeis_learn import review
     import torch
@@ -379,6 +403,23 @@ def test_invalid_checkpoint_never_retires_its_predecessors(catalog, tmp_path, mo
         assert restored.generation == 2 and not restored.rejected
 
 
+def test_recovery_charges_a_repeated_pin_once_per_manifest(catalog, tmp_path):
+    root = catalog({ENTRY: [(n, n) for n in range(32)]})
+    path = tmp_path / "shared"
+    results = (b"shared", b"peer", b"shared")
+    with CurrentArchive(root, path) as run:
+        for name in ("first", "second"):
+            run.ledger.submit(name, b"versions", [(0, 1)], results=results)
+        run.publish({}, {}, lambda: 0)
+    with CurrentArchive(root, path) as resumed:
+        for name in ("first", "second"):
+            assert resumed.ledger.get(name).results == results
+        assert resumed.db.execute("SELECT pins FROM work_objects WHERE payload=?", (b"shared",)).fetchone() == (2,)
+        resumed.db.execute("UPDATE work_objects SET pins=1 WHERE payload=?", (b"shared",))
+        with pytest.raises(ValueError, match="pin count"):
+            resumed.publish({}, {}, lambda: 0)
+
+
 def test_recovery_rejects_hash_valid_pin_damage(catalog, tmp_path):
     import sqlite3
     from contextlib import closing
@@ -423,6 +464,22 @@ def test_recovery_pages_reject_trailing_bytes_and_overlong_output(tmp_path):
         chunk.write_bytes(block)
         with pytest.raises(ValueError, match="recovery range"):
             checkpoint_pages.materialize(image)
+
+
+def test_install_failure_never_rewinds_a_verified_pair(catalog, tmp_path):
+    root = catalog({ENTRY: [(n, n) for n in range(32)]})
+    with CurrentArchive(root, tmp_path / "state") as run:
+        for generation in (1, 2):
+            run.publish({"item": generation}, {}, lambda: 0)
+
+    class Destination:
+        def restore_from(self, source):
+            summary, = source.execute("SELECT summary FROM training_status").fetchone()
+            assert json.loads(summary)["save_generation"] == 2
+            raise ValueError("installation failed")
+
+    with pytest.raises(ValueError, match="^installation failed$"):
+        run.points.restore(Destination(), run.configuration)
 
 
 def test_restore_waits_for_verified_pair_before_discarding_corrupt_tail(catalog, tmp_path):

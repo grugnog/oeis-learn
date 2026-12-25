@@ -159,7 +159,13 @@ fn split(entry: String, revision: String, mut terms: Terms) -> Result<Prompt> {
 }
 
 pub(crate) fn hex_digest(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut text = String::with_capacity(2 * bytes.len());
+    for &byte in bytes {
+        text.push(HEX[(byte >> 4) as usize] as char);
+        text.push(HEX[(byte & 15) as usize] as char);
+    }
+    text
 }
 
 fn number(s: &str) -> Result<IBig> {
@@ -566,6 +572,14 @@ impl Catalog {
         Ok(page)
     }
 
+    fn entry_row(&self, id: &str) -> rusqlite::Result<Row> {
+        // Reuse only the compiled statement. Source stamps and original
+        // checks always read the current inventory row.
+        self.db
+            .prepare_cached(&format!("{SELECT} WHERE e.aid=?"))?
+            .query_row([id], row)
+    }
+
     #[cfg(feature = "pyo3")]
     pub(crate) fn with_visible_prompt<T>(
         &self,
@@ -579,8 +593,7 @@ impl Catalog {
             return result.as_ref().map(read).map_err(Clone::clone);
         }
         let r = self
-            .db
-            .query_row(&format!("{SELECT} WHERE e.aid=?"), [id], row)
+            .entry_row(id)
             .map_err(|e| format!("unavailable entry {id}: {e}"))?;
         let prompt = self.read(r).map_err(SourceError::message)?;
         let result = read(&prompt);
@@ -604,10 +617,7 @@ impl Catalog {
         {
             return None;
         }
-        let row = self
-            .db
-            .query_row(&format!("{SELECT} WHERE e.aid=?"), [entry], row)
-            .ok()?;
+        let row = self.entry_row(entry).ok()?;
         let p: Value = serde_json::from_str(row.processed.as_deref()?).ok()?;
         if let Some(error) = row.error.as_deref() {
             let single = match error {

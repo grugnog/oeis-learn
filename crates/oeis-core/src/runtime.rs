@@ -331,7 +331,18 @@ fn reusable(result: &Execution) -> bool {
     }
 }
 
+// The guest is immutable for the lifetime of its runtime. A paired audit
+// alternates two bindings across recipients. Keep their validated bytes,
+// never an owner, instance, execution result or source.
+struct ValidatedBinding {
+    structure: String,
+    assignment: Vec<String>,
+    exe: Lowered,
+    key: Arc<[u8]>,
+}
+
 pub struct Runtime {
+    bindings: VecDeque<ValidatedBinding>,
     pub(crate) profile: Option<Arc<WasmProfile>>,
     guest_bytes: Cow<'static, [u8]>,
     owners: HashMap<Arc<[u8]>, Weak<ExecutionOwner>>,
@@ -366,6 +377,7 @@ impl Runtime {
                 Cow::Owned(guest.to_vec())
             },
             owners: HashMap::new(),
+            bindings: VecDeque::new(),
         })
     }
 
@@ -377,16 +389,33 @@ impl Runtime {
         assignment: &[String],
         exe: &Lowered,
     ) -> Result<Arc<ExecutionOwner>, String> {
-        let key = identity::binding(structure, assignment, exe, &self.guest_bytes)?;
+        let key = if let Some(saved) = self
+            .bindings
+            .iter()
+            .find(|b| b.structure == structure && b.assignment == assignment && b.exe == *exe)
+        {
+            saved.key.clone()
+        } else {
+            let key: Arc<[u8]> =
+                identity::binding(structure, assignment, exe, &self.guest_bytes)?.into();
+            self.bindings.push_front(ValidatedBinding {
+                structure: structure.to_owned(),
+                assignment: assignment.to_vec(),
+                exe: exe.clone(),
+                key: key.clone(),
+            });
+            self.bindings.truncate(2);
+            key
+        };
         self.owners.retain(|_, owner| owner.strong_count() != 0);
-        if let Some(owner) = self.owners.get(key.as_slice()).and_then(Weak::upgrade) {
+        if let Some(owner) = self.owners.get(&key).and_then(Weak::upgrade) {
             if let Some(profile) = &self.profile {
                 profile.prepared_hits.fetch_add(1, Relaxed);
             }
             return Ok(owner);
         }
         let owner = Arc::new(ExecutionOwner {
-            key: key.into(),
+            key,
             prepared: self.prepare(exe)?,
             ledger: Mutex::default(),
         });
@@ -597,6 +626,35 @@ impl Prepared {
 mod pooling_tests {
     use super::*;
     use crate::{language::parse, lowering::lower, GUEST};
+
+    #[test]
+    fn reuse_requires_the_entire_input_and_never_owns_results() {
+        let mut rt = Runtime::new(GUEST).unwrap();
+        let source = "(program (return $index))";
+        let exe = lower(&parse(source, false).unwrap()).unwrap();
+        let owner = rt.owner(source, &[], &exe).unwrap();
+        let key = owner.identity().to_vec();
+        assert_eq!(owner.execute("7").value.as_deref(), Some("7"));
+        let other = "(program (return (int 0)))";
+        let second = lower(&parse(other, false).unwrap()).unwrap();
+        let _paired = rt.owner(other, &[], &second).unwrap();
+        assert!(Arc::ptr_eq(&owner, &rt.owner(source, &[], &exe).unwrap()));
+        assert!(rt.owner(other, &[], &exe).is_err());
+        assert!(rt.owner(source, &["9".into()], &exe).is_err());
+        let mut changed = exe.clone();
+        changed.wasm.push(0);
+        assert!(rt.owner(source, &[], &changed).is_err());
+        changed = exe.clone();
+        changed.literals.push("0".into());
+        assert!(rt.owner(source, &[], &changed).is_err());
+        changed = exe.clone();
+        changed.rules.fuel -= 1;
+        assert_ne!(rt.owner(source, &[], &changed).unwrap().identity(), key);
+        drop(owner);
+        let fresh = rt.owner(source, &[], &exe).unwrap();
+        assert_eq!(fresh.identity(), key);
+        assert_eq!(fresh.stats().calls, 0);
+    }
 
     #[test]
     fn pooled_stores_preserve_resource_failures_and_do_not_share_answers() {

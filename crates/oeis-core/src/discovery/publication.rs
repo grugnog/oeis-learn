@@ -43,14 +43,21 @@ fn activate(
     generation: i64,
     history: bool,
     reattest: bool,
-) -> PyResult<()> {
+    fresh_source: bool,
+) -> PyResult<(bool, bool)> {
     let entry = &row.entry;
-    let (mut historical,current,active,incumbent):(bool,bool,bool,bool)=cached(db,"
+    let (mut historical, current, active, incumbent): (bool, bool, bool, bool) = if fresh_source {
+        // Verdicts reference recipient_sources. No previous verdict or
+        // current membership can exist for a newly inserted source.
+        (false, false, false, false)
+    } else {
+        cached(db,"
         SELECT EXISTS(SELECT 1 FROM membership_events m JOIN recipient_verdicts v ON v.id=m.verdict WHERE v.entry=?1 AND m.kind='first_historical'),
                EXISTS(SELECT 1 FROM membership_events m JOIN recipient_verdicts v ON v.id=m.verdict WHERE v.entry=?1 AND m.kind='first_current'),
                EXISTS(SELECT 1 FROM current_examples WHERE entry=?1),
                EXISTS(SELECT 1 FROM current_examples WHERE entry=?1 AND structure=?2)")?
-        .query_row([entry.as_str(),structure],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(sqlite_error)?;
+        .query_row([entry.as_str(),structure],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(sqlite_error)?
+    };
     if !historical && history {
         historical = cached(
             db,
@@ -61,42 +68,37 @@ fn activate(
     }
     // Tie breaking uses only the assignment, policy and frozen binding.
     // A hidden source digest must never steer a refit or a future draw.
-    let winner: String = cached(
-        db,
-        "SELECT c.verdict FROM current_support c
+    let winner: String = if fresh_source {
+        row.id.clone()
+    } else {
+        cached(
+            db,
+            "SELECT c.verdict FROM current_support c
         JOIN recipient_verdicts v ON v.id=c.verdict
         JOIN fitted_evaluations e ON e.id=v.evaluation
         WHERE c.entry=? AND c.structure=?
         ORDER BY c.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding LIMIT 1",
-    )?
-    .query_row([entry.as_str(), structure], |r| r.get(0))
-    .map_err(sqlite_error)?;
+        )?
+        .query_row([entry.as_str(), structure], |r| r.get(0))
+        .map_err(sqlite_error)?
+    };
     cached(db,"INSERT INTO current_examples VALUES(?,?,?) ON CONFLICT(entry,structure) DO UPDATE SET verdict=excluded.verdict")?
         .execute([entry.as_str(),structure,&winner]).map_err(sqlite_error)?;
-    if cached(
+    let offered = cached(
         db,
         "INSERT OR IGNORE INTO learning_use(verdict,offered_generation) VALUES(?,?)",
     )?
     .execute(params![winner, generation])
     .map_err(sqlite_error)?
-        != 0
-    {
-        cached(db, "UPDATE learning_state SET offered=offered+1")?
-            .execute([])
-            .map_err(sqlite_error)?;
-        if cached(
+        != 0;
+    let first_offer = offered
+        && cached(
             db,
             "INSERT OR IGNORE INTO learning_entries(entry) VALUES(?)",
         )?
         .execute([entry])
         .map_err(sqlite_error)?
-            != 0
-        {
-            cached(db, "UPDATE discovery_totals SET offers=offers+1")?
-                .execute([])
-                .map_err(sqlite_error)?;
-        }
-    }
+            != 0;
     let mut event = cached(db, "INSERT INTO membership_events VALUES(?,?,?,?)")?;
     if !historical && !reattest {
         event
@@ -115,12 +117,17 @@ fn activate(
     event
         .execute(params![row.id, kind, proposal, generation])
         .map_err(sqlite_error)?;
-    Ok(())
+    Ok((offered, first_offer))
 }
 
 // An unchanged delivery carrying an extension still needs an extension check.
 // Only a new conflicting digest requires adjudication against earlier evidence.
-type Receipts = (Vec<(String, String)>, Vec<(String, Option<String>)>, i64, i64);
+type Receipts = (
+    Vec<(String, String)>,
+    Vec<(String, Option<String>)>,
+    i64,
+    i64,
+);
 
 impl Page {
     fn apply(&self, db: &Connection, proposal: &str, generation: i64) -> PyResult<Receipts> {
@@ -138,7 +145,8 @@ impl Page {
         )?
         .exists([])
         .map_err(sqlite_error)?;
-        let mut ids = vec![];
+        let mut ids = Vec::with_capacity(self.rows.len());
+        let (mut offers, mut first_offers) = (0i64, 0i64);
         let mut existing = vec![];
         let mut eligible = 0;
         let mut extension = false;
@@ -154,10 +162,11 @@ impl Page {
         let mut added = 0i64;
         for row in &self.rows {
             ids.push((row.entry.clone(), row.id.clone()));
-            if source
+            let fresh_source = source
                 .execute(params![row.entry, row.prompt, row.source])
                 .map_err(sqlite_error)?
-                == 0
+                != 0;
+            if !fresh_source
                 && !cached(
                     db,
                     "SELECT 1 FROM recipient_sources WHERE entry=? AND prompt=? AND source=?",
@@ -188,7 +197,10 @@ impl Page {
                     return Err(PyValueError::new_err("conflicting evidence digest"));
                 }
                 if digest != row.digest || row.observation.is_some() {
-                    existing.push((row.entry.clone(), (digest != row.digest).then(|| row.digest.clone())));
+                    existing.push((
+                        row.entry.clone(),
+                        (digest != row.digest).then(|| row.digest.clone()),
+                    ));
                 }
                 continue;
             }
@@ -204,7 +216,18 @@ impl Page {
                 .map_err(sqlite_error)?;
             added += 1;
             if row.eligible {
-                activate(db, row, &structure, proposal, generation, history, reattest)?;
+                let (offered, first) = activate(
+                    db,
+                    row,
+                    &structure,
+                    proposal,
+                    generation,
+                    history,
+                    reattest,
+                    fresh_source,
+                )?;
+                offers += i64::from(offered);
+                first_offers += i64::from(first);
                 eligible += 1;
             }
             if let Some(observed) = &row.observation {
@@ -217,6 +240,18 @@ impl Page {
                     .execute([&row.id, observed])
                     .map_err(sqlite_error)?;
             }
+        }
+        // These totals are consumed only after the atomic page. Leave the
+        // membership events and per-verdict offers in encounter order.
+        if offers != 0 {
+            cached(db, "UPDATE learning_state SET offered=offered+?")?
+                .execute([offers])
+                .map_err(sqlite_error)?;
+        }
+        if first_offers != 0 {
+            cached(db, "UPDATE discovery_totals SET offers=offers+?")?
+                .execute([first_offers])
+                .map_err(sqlite_error)?;
         }
         if added != 0 {
             let n:i64=cached(db,"UPDATE evaluation_sizes SET verdicts=verdicts+? WHERE evaluation=? RETURNING proposals")?

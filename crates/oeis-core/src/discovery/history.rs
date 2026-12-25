@@ -3,13 +3,13 @@
 //! reproducible even after all its representatives have been withdrawn.
 use super::{
     learning::{Batch, Boundary, Error, Result},
-    membership::{check_origin, exists, proof_weight},
+    membership::{exists, linked, proof_weight},
 };
-use rusqlite::{Connection, OptionalExtension, Row};
+use rusqlite::{CachedStatement, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
 const INVALID: Error = Error::Invalid("invalid learning step history");
 const SCHEMA: &str = "
@@ -285,16 +285,26 @@ struct Reference {
     withdrawn: Option<i64>,
 }
 
-fn reference(db: &Connection, id: i64, generation: i64) -> Result<Reference> {
-    let mut stmt = db.prepare_cached(
+// Resolve the schema once per verification or lookup. The selected origin
+// must still match this verdict and exist by the step's generation.
+fn prepare_references(db: &Connection) -> Result<CachedStatement<'_>> {
+    let links = linked(db)?;
+    let sql = format!(
         "SELECT s.verdict,s.proposal,s.weight,v.result,r.source,v.entry,e.revision,
         u.offered_generation,(SELECT min(m.generation) FROM membership_events m
         WHERE m.verdict=v.id AND m.kind='withdrawal')
         FROM learning_supports s JOIN recipient_verdicts v ON v.id=s.verdict
         JOIN recipient_sources r ON r.entry=v.entry JOIN fitted_evaluations e ON e.id=v.evaluation
-        JOIN learning_use u ON u.verdict=v.id WHERE s.id=?",
-    )?;
-    let mut rows = stmt.query([id])?;
+        JOIN learning_use u ON u.verdict=v.id
+        JOIN fitted_proposals p ON p.id=s.proposal AND p.evaluation=v.evaluation
+        JOIN origin_summary a ON a.proposal=p.id
+        WHERE s.id=? AND a.generation<=? AND {links}"
+    );
+    Ok(db.prepare_cached(&sql)?)
+}
+
+fn reference(stmt: &mut CachedStatement<'_>, id: i64, generation: i64) -> Result<Reference> {
+    let mut rows = stmt.query((id, generation))?;
     let r = rows.next()?.ok_or(INVALID)?;
     let reference = Reference {
         verdict: r.get(0)?,
@@ -313,7 +323,6 @@ fn reference(db: &Connection, id: i64, generation: i64) -> Result<Reference> {
                 &r.get::<_, String>(6)?,
             )
             .map_err(|_| INVALID)?
-        || !check_origin(db, &reference.verdict, &reference.proposal, generation)?
     {
         return Err(INVALID);
     }
@@ -378,6 +387,7 @@ pub(super) fn verify(db: &Connection, parent: Option<i64>) -> Result<Option<Stri
     let mut generation = 0;
     let mut known = BTreeMap::new();
     let mut prefix = None;
+    let mut references = prepare_references(db)?;
     let mut stmt = db.prepare(&format!("{STEPS} ORDER BY step"))?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
@@ -395,10 +405,10 @@ pub(super) fn verify(db: &Connection, parent: Option<i64>) -> Result<Option<Stri
             let mut drawn = BTreeSet::new();
             for _ in 0..*size {
                 let key = keys.next().ok_or(INVALID)?;
-                if let std::collections::btree_map::Entry::Vacant(e) = known.entry(key) {
-                    e.insert(reference(db, key, generation)?);
-                }
-                let s = &known[&key];
+                let s = match known.entry(key) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => e.insert(reference(&mut references, key, generation)?),
+                };
                 if s.offered > generation
                     || s.withdrawn.is_some_and(|n| n <= generation)
                     || !drawn.insert(s.entry.clone())
@@ -450,10 +460,11 @@ pub(super) fn lookup(db: &Connection, number: i64) -> Result<Option<String>> {
         return Ok(None);
     };
     let step = Step::read(row)?;
+    let mut references = prepare_references(db)?;
     let supports: Vec<Value> = step
         .keys()
         .map(|id| -> Result<_> {
-            let s = reference(db, id, step.generation)?;
+            let s = reference(&mut references, id, step.generation)?;
             Ok(
                 json!({"id":id,"entry":s.entry,"verdict":s.verdict,"proposal":s.proposal,
             "weight":f64::from_bits(s.weight as u64)}),

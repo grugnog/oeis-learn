@@ -1,7 +1,7 @@
 //! Training and donor rows are ordered by visible keys. A verdict ID does
 //! not identify its surviving origin, which can change without a new epoch.
 use super::learning::{Error, Result};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,20 +240,4 @@ impl Projection {
             .get(&support.entry)
             .is_some_and(|rows| rows.contains(support))
     }
-}
-
-pub(super) fn check_origin(
-    db: &Connection,
-    verdict: &str,
-    proposal: &str,
-    generation: i64,
-) -> Result<bool> {
-    let sql = format!("SELECT 1 FROM recipient_verdicts v
-             JOIN fitted_proposals p ON p.evaluation=v.evaluation JOIN origin_summary a ON a.proposal=p.id
-             WHERE v.id=? AND p.id=? AND a.generation<=? AND {}", linked(db)?);
-    Ok(db
-        .prepare_cached(&sql)?
-        .query_row((verdict, proposal, generation), |_| Ok(()))
-        .optional()?
-        .is_some())
 }

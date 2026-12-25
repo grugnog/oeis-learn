@@ -54,9 +54,11 @@ def _validate(batch, snapshot, epoch):
     if evidence.identity_digest(evaluation) != batch["evaluation"]:
         raise ValueError("incompatible selected binding")
     version = rewrite.rule_version(rules)
-    guest_id = evidence.identity_digest(guest)
+    guest_id = _native.GUEST_SHA256
     revision = batch["proposals"][0]["prompt"]["revision"]
-    originals = {}
+    # An unchanged rewrite has already passed the full frozen binding
+    # check. Match its canonical bytes, including the exact executable.
+    originals = {encode(binding): evidence.identity_digest(key)}
     for proposal in batch["proposals"]:
         attribution.validate(proposal["origin"])
         identity = evidence.receipt_key("proposal/v1", proposal["run"].encode(), str(proposal["cursor"]).encode())

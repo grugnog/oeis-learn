@@ -725,8 +725,8 @@ def test_source_moves_at_cache_write_keeps_last_safe_cursor_and_sibling(catalog,
         assert repaired["checks"][SHORT]["eligible"] and repaired["positions"] == 11
 
 
-@pytest.mark.parametrize("fault", ["length", "key", "origin", "weight", "transition", "gap", "aggregate",
-                                   "underdrawn", "rounded", "marker"])
+@pytest.mark.parametrize("fault", ["length", "key", "origin", "future_origin", "weight", "transition", "gap",
+                                   "aggregate", "underdrawn", "rounded", "marker"])
 def test_step_history_binds_order_origin_and_usage_after_withdrawal(catalog, tmp_path, fault):
     from random import Random
     from oeis_learn import training_snapshot
@@ -761,6 +761,7 @@ def test_step_history_binds_order_origin_and_usage_after_withdrawal(catalog, tmp
             "length": "UPDATE learning_steps SET draws=x'ff' WHERE step=2",
             "key": "UPDATE learning_steps SET refs=zeroblob(32) WHERE step=2",
             "origin": "UPDATE learning_supports SET proposal=(SELECT id FROM fitted_proposals ORDER BY rowid DESC LIMIT 1)",
+            "future_origin": "UPDATE origin_summary SET generation=(SELECT max(generation)+1 FROM learning_steps)",
             "weight": "UPDATE learning_supports SET weight=1",
             "transition": "UPDATE learning_steps SET consumed=5 WHERE step=2",
             "gap": "DELETE FROM learning_steps WHERE step=2",
@@ -769,3 +770,30 @@ def test_step_history_binds_order_origin_and_usage_after_withdrawal(catalog, tmp
         }[fault])
         with pytest.raises(ValueError, match="history"):
             training_snapshot.verify_steps(db, {"step_history": marker})
+
+
+def test_step_history_checks_reattestation_for_each_recipient(catalog, tmp_path):
+    from random import Random
+    from oeis_learn import migration, training_snapshot
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        ids = publisher.publish(publication.prepare(*evaluate()))
+        view = publisher.training()
+        sampled, _ = view.sample_batch(Random(0), (2, 2), 0)
+        assert view.apply(sampled, 0, lambda: None)
+        marker = training_snapshot.step_coverage(db)
+        step = training_snapshot.learning_step(db, 1)
+
+        # A shared proposal needs a separate link for each re-attested recipient.
+        migration.create_history(db)
+        db.execute("UPDATE origin_summary SET solver='reattest'")
+        db.execute("INSERT INTO attested_links(verdict,proposal) SELECT verdict,proposal FROM learning_supports")
+        assert training_snapshot.step_coverage(db) == marker
+        assert training_snapshot.learning_step(db, 1) == step
+        db.execute("DELETE FROM attested_links WHERE verdict=?", (ids[SHORT],))
+        with pytest.raises(ValueError, match="history"):
+            training_snapshot.step_coverage(db)
+        with pytest.raises(ValueError, match="history"):
+            training_snapshot.learning_step(db, 1)

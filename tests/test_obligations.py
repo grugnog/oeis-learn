@@ -270,6 +270,60 @@ def test_different_origins_share_one_owner_for_exact_execution(db):
     assert ledger.stats()["bytes"] == 0
 
 
+def test_pin_charges_and_lease_order_when_a_result_repeats_the_execution_key(db):
+    ledger = WorkLedger(db)
+    execution = _native.identity_bytes("work-execution/v1", [VERSIONS])
+    results = (RESULT, b"", execution, RESULT)
+    for name in ("first", "second"):
+        ledger.submit(name, VERSIONS, [(0, 4)], execution_key=VERSIONS, results=iter(results))
+    charge = sum(32 + len(value) for value in set(results))
+    manifests, = db.execute("SELECT sum(length(manifest)) FROM work_items").fetchone()
+    assert ledger.stats()["bytes"] == manifests + charge
+    assert ledger.stats()["active_bytes"] == manifests + 2 * charge
+    assert dict(db.execute("SELECT payload,pins FROM work_objects")) == dict.fromkeys(results, 2)
+    first = ledger.claim("one")
+    assert first.results == results
+    with pytest.raises(StaleLease):
+        ledger.finish(replace(first, results=results[::-1]))
+    ledger.yield_work(first, cursor=1, results=(b"next", RESULT, b"next"))
+    second = ledger.claim("two")
+    assert second.results == results
+    ledger.finish(second)
+    assert ledger.claim("next").results == (b"next", RESULT, b"next")
+    assert dict(db.execute("SELECT payload,pins FROM work_objects")) == dict.fromkeys((execution, RESULT, b"next"), 1)
+    db.verify_ledger()
+
+
+def test_dependent_claim_and_review_cancellation_roll_back_on_late_page_failure(db):
+    ledger = WorkLedger(db)
+    db.execute("CREATE TABLE review_runnable(id TEXT,work TEXT PRIMARY KEY)")
+    for name, queue in (("first", "fresh"), ("peer", "check"), ("review", "maintenance")):
+        ledger.submit(name, VERSIONS, [(0, 4)], queue=queue, execution_key=VERSIONS, results=(RESULT,))
+    first = ledger.claim("one", review=True)
+    assert first.work_id == "first" and ledger.claim("two", review=True) is None
+    before = ledger.stats()
+    assert before["runnable"] == 2 and before["blocked"] == 1
+    with pytest.raises(sqlite3.IntegrityError), publication_transaction(db):
+        db.execute("INSERT INTO review_runnable VALUES('job','review')")
+        assert ledger.stats()["runnable"] == 3
+        assert ledger.discard_ready("review")
+        ledger.finish(first)
+        peer = ledger.claim("two", review=True)
+        assert peer.work_id == "peer" and peer.age == ledger.get("peer").age
+        # A failed member rolls back to its own savepoint inside the group.
+        with pytest.raises(sqlite3.IntegrityError):
+            ledger.update_load("peer", [(0, b"p"), (0, b"duplicate")], [], [], 1, 0, "{}")
+        assert not list(db.execute("SELECT * FROM work_pages"))
+        assert ledger.get("peer") == peer and ledger.pending() == 1
+        ledger.update_load("peer", [(0, b"p")], [], [], 1, 0, "{}")
+        ledger.update_load("peer", [(1, b"q"), (0, b"duplicate")], [], [], 2, 0, "{}")
+    assert ledger.stats() == before and ledger.get("first") == first
+    assert ledger.get("peer").state == "ready" and ledger.get("review").state == "ready"
+    assert not list(db.execute("SELECT * FROM work_pages"))
+    assert not list(db.execute("SELECT * FROM review_runnable"))
+    db.verify_ledger()
+
+
 @pytest.mark.parametrize("damage", ["manifest", "payload", "lost"])
 def test_damaged_continuation_cannot_issue_a_lease(db, damage):
     ledger = WorkLedger(db)

@@ -1,20 +1,19 @@
 //! Select against the same connection as publication. A released lease or
 //! new sibling is visible to the next claim, even within one poll group.
 use crate::workers::scheduler::reserved_queue;
-use rusqlite::{params, Connection, OptionalExtension, Result};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Result};
 
 pub fn active(db: &Connection) -> Result<(u64, u64)> {
-    let (count, charge): (u64, u64) = db
-        .prepare_cached("SELECT active,charge FROM work_flow")?
-        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    // Paused reviews keep their durable reservation. The review tables
-    // do not exist in legacy ledgers.
-    let reviews: bool = db
+    // Paused reviews keep their durable reservation. Only look for the
+    // optional review schema if there is maintenance work to subtract.
+    let (count, charge, reviews): (u64, u64, bool) = db
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM work_items WHERE state='ready' AND queue='maintenance')
-         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE name='review_runnable')",
+            "SELECT active,charge,
+                CASE WHEN EXISTS(SELECT 1 FROM work_items WHERE state='ready' AND queue='maintenance')
+                     THEN EXISTS(SELECT 1 FROM sqlite_schema WHERE name='review_runnable')
+                     ELSE 0 END FROM work_flow",
         )?
-        .query_row([], |r| r.get(0))?;
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     if !reviews {
         return Ok((count, charge));
     }
@@ -87,39 +86,45 @@ pub fn next_ready(
     review: bool,
     only_review: Option<&str>,
 ) -> Result<Option<String>> {
-    let mut sql = String::from(
-        "SELECT id FROM work_items w WHERE state='ready'
-         AND NOT EXISTS(SELECT 1 FROM work_items other
-                    WHERE other.execution=w.execution AND other.state='leased')
-         AND (w.queue!='check' OR NOT EXISTS(
-               SELECT 1 FROM work_items o WHERE o.execution=w.execution
-                 AND o.queue='check' AND o.state='ready' AND o.born<w.born))",
-    );
-    let mut args = Vec::new();
-    if review {
-        if let Some(id) = only_review.filter(|s| !s.is_empty()) {
-            sql.push_str(" AND w.id IN (SELECT work FROM review_runnable WHERE id=?)");
-            args.push(id);
-        } else {
-            sql.push_str(
-                " AND (w.queue!='maintenance' OR w.id IN (SELECT work FROM review_runnable))",
-            );
-        }
+    // Build each pair of cache keys once, without formatting SQL per lease.
+    macro_rules! queries {
+        ($filter:literal) => {
+            (queries!($filter, " AND queue=?"), queries!($filter, ""))
+        };
+        ($filter:literal, $class:literal) => {
+            concat!(
+                "SELECT id FROM work_items w WHERE state='ready'
+                 AND NOT EXISTS(SELECT 1 FROM work_items other
+                            WHERE other.execution=w.execution AND other.state='leased')
+                 AND (w.queue!='check' OR NOT EXISTS(
+                       SELECT 1 FROM work_items o WHERE o.execution=w.execution
+                         AND o.queue='check' AND o.state='ready' AND o.born<w.born))",
+                $filter,
+                $class,
+                " ORDER BY waiting,id LIMIT 1"
+            )
+        };
     }
-    const ORDER: &str = " ORDER BY waiting,id LIMIT 1";
+    let only = only_review.filter(|id| review && !id.is_empty());
+    let (reservation, fallback) = match (review, only) {
+        (false, _) => queries!(""),
+        (true, Some(_)) => queries!(" AND w.id IN (SELECT work FROM review_runnable WHERE id=?)"),
+        (true, None) => {
+            queries!(" AND (w.queue!='maintenance' OR w.id IN (SELECT work FROM review_runnable))")
+        }
+    };
     if let Some(class) = reserved_queue(turn) {
-        args.push(class);
         let reserved = db
-            .prepare_cached(&format!("{sql} AND queue=?{ORDER}"))?
-            .query_row(rusqlite::params_from_iter(&args), |r| r.get(0))
+            .prepare_cached(reservation)?
+            .query_row(params_from_iter(only.into_iter().chain([class])), |r| {
+                r.get(0)
+            })
             .optional()?;
         if reserved.is_some() {
             return Ok(reserved);
         }
-        args.pop();
     }
-    sql.push_str(ORDER);
-    db.prepare_cached(&sql)?
-        .query_row(rusqlite::params_from_iter(args), |r| r.get(0))
+    db.prepare_cached(fallback)?
+        .query_row(params_from_iter(only), |r| r.get(0))
         .optional()
 }

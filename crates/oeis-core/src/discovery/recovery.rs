@@ -14,10 +14,9 @@ use rusqlite::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
-    io::Write as _,
+    collections::HashMap, fmt::Write, fs::OpenOptions, io::Write as _, os::unix::ffi::OsStrExt,
+    path::Path,
 };
-use std::{fmt::Write, fs::OpenOptions, os::unix::ffi::OsStrExt, path::Path};
 
 pub(super) fn open_reader(path: &Path, immutable: bool) -> PyResult<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -193,6 +192,11 @@ pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
     if has("work_pages")? != extra || has("work_gaps")? != extra || flow && !extra {
         return Err(invalid("incomplete work accounting schema"));
     }
+    struct Pin {
+        remaining: i64,
+        charge: i64,
+        last_manifest: u64,
+    }
     let mut pins = HashMap::new();
     let mut stored = 0i64;
     let mut objects = db
@@ -200,7 +204,11 @@ pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
         .map_err(sqlite_error)?;
     let mut rows = objects.query([]).map_err(sqlite_error)?;
     while let Some(row) = rows.next().map_err(sqlite_error)? {
-        let key: Vec<u8> = row.get(0).map_err(sqlite_error)?;
+        let key = row
+            .get_ref(0)
+            .map_err(sqlite_error)?
+            .as_blob()
+            .map_err(|_| invalid("damaged obligation pin"))?;
         let bytes = row
             .get_ref(1)
             .map_err(sqlite_error)?
@@ -209,12 +217,20 @@ pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
         let count: i64 = row.get(2).map_err(sqlite_error)?;
         let data =
             identity::encode("obligation-result/v1", &[bytes]).map_err(PyValueError::new_err)?;
-        if count < 1 || key != Sha256::digest(data).as_slice() {
+        let digest: [u8; 32] = Sha256::digest(data).into();
+        if count < 1 || key != digest.as_slice() {
             return Err(invalid("damaged obligation pin"));
         }
         let charge = 32 + bytes.len() as i64;
         stored += charge;
-        pins.insert(key, (count, charge));
+        pins.insert(
+            digest,
+            Pin {
+                remaining: count,
+                charge,
+                last_manifest: 0,
+            },
+        );
     }
     let mut active = 0i64;
     let mut reserved = 0i64;
@@ -231,9 +247,15 @@ pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
     };
     let mut items = db.prepare(query).map_err(sqlite_error)?;
     let mut rows = items.query([]).map_err(sqlite_error)?;
+    let mut ordinal = 0u64;
     while let Some(row) = rows.next().map_err(sqlite_error)? {
-        let manifest: Vec<u8> = row.get(4).map_err(sqlite_error)?;
-        let item = Obligation::decode(&manifest).map_err(PyValueError::new_err)?;
+        ordinal += 1;
+        let manifest = row
+            .get_ref(4)
+            .map_err(sqlite_error)?
+            .as_blob()
+            .map_err(|_| invalid("invalid obligation manifest"))?;
+        let item = Obligation::decode(manifest).map_err(PyValueError::new_err)?;
         if item.id != row.get::<_, String>(0).map_err(sqlite_error)?
             || item.demand != row.get::<_, String>(1).map_err(sqlite_error)?
             || item.queue != row.get::<_, String>(2).map_err(sqlite_error)?
@@ -242,12 +264,16 @@ pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
             return Err(invalid("mismatched obligation manifest"));
         }
         let mut expected = manifest.len() as i64;
-        for key in item.refs.iter().collect::<HashSet<_>>() {
-            let (count, bytes) = pins
-                .get_mut(key)
+        // Mark each pin in place instead of building a second set per row.
+        for key in &item.refs {
+            let pin = pins
+                .get_mut(key.as_slice())
                 .ok_or_else(|| invalid("missing obligation pin"))?;
-            *count -= 1;
-            expected += *bytes;
+            if pin.last_manifest != ordinal {
+                pin.last_manifest = ordinal;
+                pin.remaining -= 1;
+                expected += pin.charge;
+            }
         }
         let pages: i64 = row.get(8).map_err(sqlite_error)?;
         // Older readers backfill absent derived charges on their private copy.
@@ -265,7 +291,7 @@ pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
             reserved += expected + pages;
         }
     }
-    if pins.values().any(|(count, _)| *count != 0) {
+    if pins.values().any(|pin| pin.remaining != 0) {
         return Err(invalid("mismatched obligation pin count"));
     }
     if db

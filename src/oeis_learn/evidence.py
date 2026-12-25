@@ -74,7 +74,7 @@ ORIGINAL_POLICY = "oeis-original-pairs/v4"
 
 
 def receipt_key(domain, *fields):
-    return identity_digest(bytes(_native.identity_bytes(domain, fields)))
+    return _native.receipt_key(domain, fields)
 
 
 def coverage_seal(evaluation, policy, entry, prompt, result, fuel):

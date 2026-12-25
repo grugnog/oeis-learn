@@ -43,18 +43,12 @@ def saved_status(state, entry=None):
     points = RecoveryPoints(state)
     if not points._records():
         return {"save_generation": None}
-    record, reasons = points.record()
-    with (checkpoint_pages.readable(points.root / record["work"]) as path,
-          closing(_native.Store(path, readonly=True, immutable=True)) as db):
+    with points._select() as (record, publisher, reasons, _):
+        db = publisher.db
         summary = points.reconcile_clock(record, json.loads(
             db.execute("SELECT summary FROM training_status").fetchone()[0]))
         summary.update(checkpoint_digest=record["work"], recovery_warnings=reasons)
         if entry:
-            from .publication import Publisher
-            snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
-            publisher = Publisher(db, snapshot, epoch)
-            if publisher.verify() != record["inputs"]["roots"]:
-                raise ValueError("wrong publication roots")
             qualifications, audits, active = [], [], []
             for identity, membership in _entry_receipts(db, entry):
                 proof = publisher.verdict(identity)
@@ -550,7 +544,8 @@ class RecoveryPoints:
         db.verify_ledger()
         config = row["inputs"]["configuration"]
         snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
-        if snapshot != config["snapshot"] or Publisher(db, snapshot, epoch).verify() != row["inputs"]["roots"]:
+        publisher = Publisher(db, snapshot, epoch) if snapshot == config["snapshot"] else None
+        if publisher is None or publisher.verify() != row["inputs"]["roots"]:
             raise ValueError("changed membership at recovery")
         if db.execute("SELECT 1 FROM sqlite_schema WHERE name='replay_inputs'").fetchone():
             stored, = db.execute("SELECT config FROM replay_inputs").fetchone()
@@ -559,8 +554,11 @@ class RecoveryPoints:
         verify_steps(db, row, parent)
         if saved is not None and "summary" in saved:
             self._check_training(db, row, saved, projection)
+        return publisher
 
-    def _select(self, generation=None, *, require_learner=True, destination=None, expected=None, projection=None):
+    @contextmanager
+    def _select(self, generation=None, *, require_learner=True, restoring=False, expected=None, projection=None):
+        """Keep the verified immutable image open until its reader or installer finishes."""
         from .allocation import PolicyChange
 
         reasons = []
@@ -583,9 +581,9 @@ class RecoveryPoints:
                     image = stack.enter_context(checkpoint_pages.readable(self.root / row["work"]))
                     if self.digest(image) != row["work"]:
                         raise ValueError("corrupt work segment")
-                    saved = self._load_learner(row, restoring=destination is not None) if require_learner else None
+                    saved = self._load_learner(row, restoring=restoring) if require_learner else None
                     source = stack.enter_context(closing(_native.Store(image, readonly=True, immutable=True)))
-                    self._verify_image(source, row, saved, parent, projection)
+                    publisher = self._verify_image(source, row, saved, parent, projection)
                 except (torch.OutOfMemoryError, torch.AcceleratorError, RecoveryUnavailable, PolicyChange):
                     raise
                 except self._damaged as error:
@@ -598,16 +596,17 @@ class RecoveryPoints:
                         raise
                     reasons.append((n, str(error)))
                     continue
-                # Installation failure is never grounds for choosing older data.
-                # Copy from the same connection that passed cold verification.
-                if destination is not None:
-                    destination.restore_from(source)
-                return row, saved, reasons
+                # Drop mapped learner tensors before a long read. Caller errors
+                # (including installation) must never select an older generation.
+                if not restoring:
+                    saved = None
+                yield row, publisher, reasons, saved
+                return
         raise ValueError(f"no valid recovery point: {reasons}")
 
     def record(self, generation=None, *, require_learner=True):
-        row, _, reasons = self._select(generation, require_learner=require_learner)
-        return row, reasons
+        with self._select(generation, require_learner=require_learner) as (row, _, reasons, _):
+            return row, reasons
 
     def scoring_path(self, row):
         path = self.root / row["learner"]
@@ -646,16 +645,7 @@ class RecoveryPoints:
     @contextmanager
     def publication(self, generation=None):
         """Open a specific immutable generation, independent of live work."""
-        from .publication import Publisher
-
-        record, _ = self.record(generation, require_learner=generation is None)
-        with checkpoint_pages.readable(self.root / record["work"]) as path, closing(
-                _native.Store(path, readonly=True, immutable=True)) as db:
-            snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
-            owner = Publisher(db, snapshot, epoch)
-            if (record["inputs"]["configuration"]["snapshot"] != snapshot
-                    or owner.verify() != record["inputs"]["roots"]):
-                raise ValueError("wrong publication roots")
+        with self._select(generation, require_learner=generation is None) as (record, owner, _, _):
             yield record, owner
 
     @staticmethod
@@ -667,7 +657,8 @@ class RecoveryPoints:
         return summary
 
     def restore(self, db, expected, *, projection=None):
-        row, saved, reasons = self._select(destination=db, expected=expected, projection=projection)
+        with self._select(restoring=True, expected=expected, projection=projection) as (row, owner, reasons, saved):
+            db.restore_from(owner.db)
         if "summary" in saved:
             self.reconcile_clock(row, saved["summary"])
         self.head = row

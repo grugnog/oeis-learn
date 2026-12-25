@@ -163,10 +163,10 @@ fn sql(error: rusqlite::Error) -> String {
 }
 
 fn usage(db: &Connection) -> Result<i64> {
-    db.query_row("SELECT bytes FROM usage WHERE singleton=1", [], |r| {
-        r.get(0)
-    })
-    .map_err(sql)
+    db.prepare_cached("SELECT bytes FROM usage WHERE singleton=1")
+        .map_err(sql)?
+        .query_row([], |r| r.get(0))
+        .map_err(sql)
 }
 
 impl PageStore {
@@ -422,21 +422,26 @@ impl Scope {
 
 impl Pages {
     fn open(scope: &Scope, key: &[u8], binding: String) -> Result<Self> {
-        let registered: Option<Vec<u8>> = scope
+        let registered = scope
             .store
             .db
             .lock()
             .unwrap()
-            .query_row(
+            .prepare_cached(
                 "SELECT binding FROM programs JOIN owners USING(id) WHERE id=? AND work=?",
-                params![binding, scope.work],
-                |r| r.get(0),
             )
+            .map_err(sql)?
+            .query_row(params![binding, scope.work], |r| {
+                Ok(r.get_ref(0)?.as_blob()? == key)
+            })
             .optional()
             .map_err(sql)?;
-        if let Some(saved) = registered {
-            identity::digest(key, Some(&saved))?;
-        } else {
+        // The caller already hashed key. A matching address still needs
+        // exact bytes, even on a hit in the decoded page cache.
+        if registered == Some(false) {
+            return Err("conflicting bytes for identity digest".into());
+        }
+        if registered.is_none() {
             scope.write(|db| {
                 db.execute(
                     "INSERT OR IGNORE INTO programs VALUES(?,?)",
@@ -481,11 +486,11 @@ impl Pages {
     /// The next flush atomically replaces only the damaged bucket.
     fn read(&self, db: &Connection, key: &str) -> Result<Arc<Answers>> {
         let row = db
-            .query_row(
-                "SELECT data,seal FROM pages WHERE id=? AND bucket=?",
-                params![self.binding, key],
-                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?)),
-            )
+            .prepare_cached("SELECT data,seal FROM pages WHERE id=? AND bucket=?")
+            .map_err(sql)?
+            .query_row(params![self.binding, key], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+            })
             .optional();
         let (data, seal) = match row {
             Ok(None) | Err(rusqlite::Error::InvalidColumnType(..)) => return Ok(Arc::default()),
@@ -550,11 +555,12 @@ impl Pages {
         .map_err(|e| e.to_string())?;
         let seal = self.seal(key, &data)?;
         self.scope.write(|db| {
-            db.execute(
+            db.prepare_cached(
                 "INSERT INTO pages VALUES(?,?,?,?) ON CONFLICT(id,bucket)
                  DO UPDATE SET data=excluded.data,seal=excluded.seal",
-                params![self.binding, key, data, seal],
             )
+            .map_err(sql)?
+            .execute(params![self.binding, key, data, seal])
             .map_err(sql)?;
             Ok(())
         })?;

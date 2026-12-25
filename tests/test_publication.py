@@ -48,6 +48,45 @@ def test_atomic_publication_lineage_and_duplicate_routes(catalog, tmp_path):
         assert any(e["kind"] == "repeat" for e in publisher.events())
 
 
+def test_verified_page_owns_its_exact_rows_and_requires_an_ordered_set(catalog, tmp_path):
+    from oeis_learn import publication
+    from oeis_learn.tested import encode
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    group, checks = evaluate()
+    batch = publication.prepare(group, checks)
+    checks = batch["checks"]  # Unresolved recipients have no publishable verdict.
+    revision, rules, _ = publication._validate(batch, snapshot["snapshot"], 1)
+    inputs = [(e, encode(batch["prompts"][e]).decode(), encode(batch["checks"][e]).decode(), None)
+              for e in sorted(checks)]
+
+    def verify(rows):
+        return _native.verify_page(batch["evaluation"], encode(rules), batch["policy"],
+                                   revision, batch["binding"]["executable"]["rules"]["fuel"], rows)
+
+    for bad in (inputs[::-1], [inputs[0], *inputs]):
+        with pytest.raises(ValueError, match="unordered"):
+            verify(bad)
+    page = verify(inputs)
+    inputs.clear()
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        publisher.publish(publication.prepare(group, {}))
+        proposal = group.proposals[0]["id"]
+        baseline = publisher.verify()
+        db.execute("BEGIN")
+        ids, conflicts, n, eligible = page.publish(db, proposal, 1)
+        assert [entry for entry, _ in ids] == sorted(checks)
+        assert (conflicts, n, eligible) == ([], len(checks), 2)
+        assert db.execute("SELECT offered FROM learning_state").fetchone() == (2,)
+        assert db.execute("SELECT offers FROM discovery_totals").fetchone() == (2,)
+        db.rollback()
+        assert publisher.verify() == baseline
+        assert publisher.publish(batch) == dict(ids)
+        for entry, verdict in ids:
+            assert publisher.verdict(verdict)["check"] == checks[entry]
+
+
 def test_reject_stale_or_forged_inputs_and_quarantine_contradictions(catalog, tmp_path):
     from oeis_learn import publication
 

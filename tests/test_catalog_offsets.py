@@ -105,9 +105,12 @@ def test_warm_original_requires_git_blob(catalog, tmp_path):
 
     key = reader.reuse_identity(entry, reader.revision)
     assert key and key == _native.CatalogReader(str(root)).reuse_identity(entry, reader.revision)
+    stamps = {entry: key, "invalid": key, "missing": None}
+    assert reader.stale_entries(stamps) == {"invalid", "missing"}
     bfile = root / entry
     raw = bfile.read_bytes()
     bfile.write_bytes(raw + b"# changed")
+    assert reader.stale_entries(stamps) == set(stamps)
     assert reader.reuse_identity(entry, reader.revision) is None
     bfile.write_bytes(raw)
     assert check()["stop_reason"] == "mismatch"

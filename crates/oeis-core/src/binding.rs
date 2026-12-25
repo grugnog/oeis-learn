@@ -287,6 +287,25 @@ impl CatalogReader {
     fn reuse_identity(&self, entry: &str, revision: &str) -> Option<String> {
         self.catalog.lock().unwrap().reuse_identity(entry, revision)
     }
+    fn stale_entries(
+        &self,
+        py: Python<'_>,
+        stamps: std::collections::HashMap<String, Option<String>>,
+    ) -> std::collections::HashSet<String> {
+        py.detach(|| {
+            let c = self.catalog.lock().unwrap();
+            stamps
+                .into_iter()
+                .filter_map(|(entry, stamp)| {
+                    let fresh = stamp.is_some_and(|s| {
+                        !s.is_empty()
+                            && c.reuse_identity(&entry, &c.revision).as_deref() == Some(&s)
+                    });
+                    (!fresh).then_some(entry)
+                })
+                .collect()
+        })
+    }
     #[pyo3(signature = (entry, revision, prompt, original, replacement, policy, supplemental, checkpoint=None))]
     fn comparison_window(
         &self,
@@ -482,6 +501,12 @@ fn validate_frozen(
 fn identity_bytes(domain: &str, fields: Vec<Bytes<'_>>) -> PyResult<Vec<u8>> {
     let fields = fields.iter().map(|b| b.as_bytes()).collect::<Vec<_>>();
     identity::encode(domain, &fields).map_err(err)
+}
+
+#[pyfunction]
+fn receipt_key(domain: &str, fields: Vec<Bytes<'_>>) -> PyResult<String> {
+    let fields = fields.iter().map(|b| b.as_bytes()).collect::<Vec<_>>();
+    identity::receipt(domain, &fields).map_err(err)
 }
 
 #[pyfunction(signature = (content, stored=None))]
@@ -791,7 +816,9 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(validate_frozen, module)?)?;
     module.add_function(wrap_pyfunction!(identity_bytes, module)?)?;
+    module.add_function(wrap_pyfunction!(receipt_key, module)?)?;
     module.add_function(wrap_pyfunction!(identity_digest, module)?)?;
+    module.add("GUEST_SHA256", identity::digest(GUEST, None).map_err(err)?)?;
     module.add_function(wrap_pyfunction!(prompt_identity, module)?)?;
     module.add_function(wrap_pyfunction!(binding_identity, module)?)?;
     module.add_function(wrap_pyfunction!(evaluation_identity, module)?)?;

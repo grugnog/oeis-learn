@@ -1,8 +1,6 @@
 //! Full-source authorization precedes execution. Only byte ranges and one
 //! decoded chunk survive a scan. A seek never takes an offset from a caller.
-use super::{
-    file_stamp, hex_digest, number, row, Catalog, FileStamp, IBig, SourceError, Terms, SELECT,
-};
+use super::{file_stamp, hex_digest, number, Catalog, FileStamp, IBig, SourceError, Terms};
 use crate::identity;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -223,10 +221,7 @@ impl Catalog {
     }
 
     fn authenticate(&self, id: &str, prompt: &Terms) -> Result<PublishedSource, SourceError> {
-        let r = self
-            .db
-            .query_row(&format!("{SELECT} WHERE e.aid=?"), [id], row)
-            .map_err(SourceError::retry)?;
+        let r = self.entry_row(id).map_err(SourceError::retry)?;
         let processed = r
             .processed
             .as_deref()

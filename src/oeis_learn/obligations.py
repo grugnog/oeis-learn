@@ -226,6 +226,10 @@ class WorkLedger:
         if row and row[0] == "ready" and row[1] != "maintenance":
             self.handoffs.check_ready(work_id)
         else:
+            self._forget_wait(work_id)
+
+    def _forget_wait(self, work_id):
+        if self.handoffs is not None:
             self.handoffs.check_waiting.pop(work_id, None)
 
     def ready_training(self):
@@ -250,7 +254,7 @@ class WorkLedger:
                execution_key=None, successor=False, allowance=None):
         if execution_key is not None and not isinstance(execution_key, bytes):
             raise ValueError("expected opaque execution identity")
-        added = self._limits.submit(self.db, work_id, versions, list(spans), queue, cursor, list(results),
+        added = self._limits.submit(self.db, work_id, versions, tuple(spans), queue, cursor, tuple(results),
                                     execution_key, successor, allowance)
         if added and self.handoffs is not None and work_id not in self.handoffs.check_waiting:
             self._observe(work_id)
@@ -259,7 +263,7 @@ class WorkLedger:
     def discard_ready(self, work_id):
         dropped = self._limits.discard_ready(self.db, work_id)
         if dropped:
-            self._observe(work_id)
+            self._forget_wait(work_id)
         return dropped
 
     def claim(self, owner, *, review=False, only_review=None):
@@ -268,14 +272,14 @@ class WorkLedger:
         return _lease(self._limits.claim(self.db, owner, review, only_review))
 
     def yield_work(self, lease, *, cursor, spans=None, results=None, queue=None, reason="yielded"):
-        self._limits.yield_work(self.db, lease, cursor, lease.spans if spans is None else list(spans),
-                                None if results is None else list(results),
+        self._limits.yield_work(self.db, lease, cursor, lease.spans if spans is None else tuple(spans),
+                                None if results is None else tuple(results),
                                 lease.queue if queue is None else queue, reason)
         self._observe(lease.work_id)
 
     def finish(self, lease):
         self._limits.finish(self.db, lease)
-        self._observe(lease.work_id)
+        self._forget_wait(lease.work_id)
 
     def interrupt(self, lease):
         self._limits.interrupt(self.db, lease, None)
@@ -316,7 +320,7 @@ class WorkLedger:
 
     def merge(self, work_id, other_id):
         self._limits.merge(self.db, work_id, other_id)
-        self._observe(other_id)
+        self._forget_wait(other_id)
 
     def update_load(self, key, pages, resolved, gaps, recipients, unresolved, reasons):
         self._limits.update_load(self.db, key, pages, resolved, gaps, recipients, unresolved, reasons)
