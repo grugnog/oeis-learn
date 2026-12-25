@@ -1450,12 +1450,11 @@ finish that proposal and check that only the first entry is trainable.
 Authorize one extra tier. Save again after 4,096 service steps and
 complete the repair pass after reopening without a new request.
 
-
 The pre-cutover run at `245386b0` and the installed wheel at `f47a366f`
 produced identical counters at every observation and identical final
-digests. Both runs admitted and retired 8,202 owners, including exactly 8,193 parking
-and 8,193 reactivation events. There were 16,388 recipient checks,
-16,384 reuses and 2 offers. No active charge, pinned object,
+digests. Both runs admitted and retired 8,202 owners. Exactly 8,193 parked
+and all 8,193 resumed. There were 16,388 recipient checks,
+16,384 reuses and two offers. No active charge, pinned object,
 pending delivery or unfinished work remained. Both databases passed
 `integrity_check`. The two counter logs had the same SHA-256 digest,
 `b7c5d886acdda6143f92b4237f32ec96e41f4c67513dc5745a9293706d40bf56`.
@@ -1515,3 +1514,131 @@ despite the limited intervals. No device time was requested for this
 cutover. The third window predates the parked-work fix. There is no
 post-cutover device rate. Check the existing monitor during normal use
 before considering any additional device experiment.
+
+## Final CPU validation (T155–T159, T280)
+
+### Recovery and cleanup verification
+
+The locked workspace passed all 124 Rust tests in both the test and
+release profiles. Rustfmt checked the 42 changed Rust files. Cargo
+metadata and feature checks used the lockfile. The existing `rustix`
+dependency supplies file and mapping features. No new service or Python
+runtime dependency is needed. Build the wheel as in the
+[CPU workflow](../../.github/workflows/cpu.yml). The final release check
+used a separate target directory and a fresh virtual environment, with
+the previously installed Python dependencies available to that environment.
+The standalone test ran outside the repository with `python -I`, no
+library path override and the revision pinned to `1c382c9e`. License
+files, native exports, solver loading, guest execution, fresh training,
+restart, scoring and replay passed.
+
+The endurance and matched replay comparison used the installed `f47a366f`
+wheel. The native build ID and the installed Python modules were checked
+against Git. A preliminary source-tree run with an ambiguous import path
+was excluded. On all three fixtures, the retained scheduler reproduced
+the historical candidate's turn of first use, comparison counts, slices,
+guest calls and transaction counts. All twelve [previous observations](#matched-cpu-replay-t269t273)
+agreed on verdicts, evidence, ordered corrections, optimizer inputs and
+weight digests. Omitting refill on the retained evaluator still reused
+the main-only diagnostic and deferred the tail. The historical reference
+requires its own revision. These checks cover observable outputs with a
+fixed seed and inputs. They do not establish identical timing.
+
+The [rollback fixture](#stopped-state-migration-and-maintenance) matched
+its original file manifest and producer revision. Restoring a copy with
+`d3454acb` reproduced the same generation, model version, optimizer,
+pending draw, pending fit and training signature. Historical replay
+correctly reported the intentional constant-zero mismatch after one term
+alongside four passing bindings. The historical command exits nonzero
+for that negative control. On the new wheel, preview and activation
+agreed on the migration digest. All four retained bindings replayed,
+generation 1 scored successfully, two combined rankings matched exactly
+and a structural query by program succeeded. A separate finite review
+processed five items in ten slices and 144 guest calls. Repeating it
+processed zero items. The original save and catalog remained unchanged.
+
+### Failures examined during validation
+
+* When the last usable checkpoint failed a template commitment check,
+  fallback reported an empty rejection list. Preserve the actual causes
+  through older checkpoints, including a final failure.
+* The detailed profile retained the latency distributions but no longer
+  printed them after removal of the matcher setting. Render worker
+  latency from the handoff diagnostics. Rebuilding the affected archive
+  recovered the evaluation service row with 217 observations.
+* The solver cutoff test now uses the real evaluation stream, including
+  a warm-up fit whose recipient proofs arrive after measurement starts.
+  Correct the test imports, worker timestamp, canonical recurrence and
+  proposal receipts to use the retained interfaces.
+* Refit provenance includes a run-specific proposal identity. Hold that
+  identity fixed for the hidden-term comparison. The only difference in
+  the original two parent records was that ID. Keep the assertions on
+  the complete parent and next edit.
+* A failed execution at index 1,000,001 previously counted as a miss in
+  an old test. The deferred value is actually correct for the unmodified
+  source. Check the gap before repair, then verify a perfect or a partial
+  parent after repair against both the correct and a changed term.
+* The blocked transport and worker replacement checks exceeded their
+  test deadlines under shared load. They passed alone with unchanged
+  deadlines. Run those four cases in the serial group. Operational time
+  limits and worker defaults are unchanged.
+
+### Operator checks
+
+A separate CPU system pass ran on a private copy of the migrated
+fixture with one fast, one solver and one check worker. It verified
+the stopped inputs and advanced only the copy from generation 1 to 2.
+The requested eight seconds produced a 10.04-second complete interval.
+The second invocation reused attempt 1. Offline reconstruction of the
+35,489-byte review reproduced 151 checks, 27 offers and 388 example
+uses. Admissions less retirements were 594 − 485 = 109, consistent with
+pending work growing from 148 to 257. No item parked. This short
+collection checks the profiler and conservation equations. It cannot
+estimate steady-state capacity. All three earlier HIP reviews still
+rebuilt with 344, 2,896 and 135,025 checks. Phase 17 used zero HIP minutes.
+
+Three 60-second CPU training intervals used the installed release on
+separate copies of the same migrated generation 1 (model version 2).
+The automatic run settled at 2 fast, 2 solver and 1 check worker.
+The fixed run used one of each with full comparison on misses. A new
+process resumed it for the second interval. Maintenance was off. All
+three progress streams went through the monitor. In all 39 reports,
+admissions less retirements matched pending work, runnable and blocked
+counts summed to pending, and parking deltas reconciled.
+
+| Copy and action | Generation | Model version | Total added | Total retired | Pending |
+|---|---:|---:|---:|---:|---:|
+| Automatic | 2 | 1,424 | 2,721 | 2,206 | 515 |
+| Automatic drain | 3 | 1,424 | 2,723 | 2,723 | 0 |
+| Fixed | 2 | 1,485 | 2,846 | 2,303 | 543 |
+| Fixed after restart | 3 | 2,612 | 5,175 | 4,297 | 878 |
+| Fixed drain | 4 | 2,612 | 5,179 | 5,179 | 0 |
+
+Pending fits can still become verification obligations during a drain.
+Both drains finished with all three worker stages empty, no parked work
+and zero worker failures. The frozen source still matched its manifest.
+The two configurations exercise different settings on a tiny repeated
+catalog. Do not rank their speeds. Even here, incoming work outpaced
+retirement during training. Check the trend in runnable and parked work,
+storage use, drain time, verified discoveries and optimizer use together
+on ordinary runs. The hardware-specific steady-state rate remains unknown.
+
+### Final test matrix
+
+The clean installed-wheel rerun at `1c382c9e` passed all 842 tests
+available without hardware. The groups ran sequentially. Numerical
+libraries used one thread. The serial group did not overlap a build,
+endurance run, benchmark or another test group.
+
+| Group | Passed | Elapsed |
+|---|---:|---:|
+| CPU, four pytest workers with work stealing | 805 | 259.90 s |
+| Serial, distribution disabled | 31 | 151.87 s |
+| AMD compilation, interpreter disabled | 1 | 3.94 s |
+| Triton interpreter, separate processes | 5 | 70.81 s |
+
+Triton reported its default floating-point fusion setting. Neither of
+the two hardware-only tests was run. The profiling change was also
+verified by rebuilding the affected portable report. The
+[retirement inventory](retirement.md) identifies the retained interfaces,
+earlier drivers and reasons for preserving stored identities.
