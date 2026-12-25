@@ -940,3 +940,86 @@ def test_refill_one_fresh_page_while_independent_audits_continue(catalog, tmp_pa
         live.storage_blocked = True
         assert live.defer_intake(0, 1)
         live.storage_blocked = False
+
+
+def test_original_is_useful_before_background_audit_finishes(catalog, tmp_path):
+    from fixtures.catalog import CatalogEntry
+
+    short, long = "A000002", "A000003"
+    root = catalog({ENTRY: CatalogEntry([(i, i) for i in range(20)], source="main"),
+                    short: [(i, i) for i in range(25)],
+                    long: [(i, i + int(i == 20)) for i in range(1001)]})
+    state = tmp_path / "state"
+    opts = dict(rules=["add-zero"], slice_limit=32, max_pending=1)
+    with FittedReplay(root, state, **opts) as live:
+        live.enqueue([proposal(1, PADDED)])
+        while not live.publisher.training().entry_ids:
+            assert live.step()
+        stats = live.stats()
+        assert stats["pending_audits"] == stats["original_successors"] == 1
+        assert stats["comparison_positions"] < 1046
+        assert live.publisher.training().entry_ids == [short]
+        assert list(live.publisher.training().examples[short]) == [PADDED]
+        assert len(list(live.deliveries())) == 1
+        # Lose an in-flight reply with both membership and cursor already sealed.
+        lease = live.claim()
+        assert lease.queue == "rare"
+        live.execute(lease)
+        live.save({})
+    with FittedReplay(root, state, restore=True, **opts) as live:
+        assert live.stats()["pending_audits"] == 1
+        live.drain()
+        stats = live.stats()
+        assert stats["comparison_positions"] == 1046
+        assert stats["programs"] == stats["replaced_groups"] == stats["original_successors"] == 1
+        assert not stats["pending_audits"] and not stats["pending_checks"]
+        assert stats["checked"] == 3 and stats["offered"] == 1
+        assert not list(live.deliveries())
+        assert [x for x, in live.db.execute("SELECT disposition FROM rewrite_decisions")] == ["inconclusive"]
+        assert live.db.execute("SELECT count(*) FROM comparison_log").fetchone() == (3,)
+        live.enqueue([proposal(2, PADDED)])
+        live.drain()
+        # A fully compared main entry remains a veto even when its diagnostic
+        # can be reused. No repeated guest calls or fresh training example.
+        assert live.stats()["comparison_positions"] == 1046
+        assert live.stats()["offered"] == 1
+        assert live.stats()["rewrite.training.reused"] == 3
+        assert live.stats()["original_successors"] == 2
+
+
+def test_ordinary_partial_agreement_never_releases_original(catalog, tmp_path):
+    root = catalog({ENTRY: [(i, i) for i in range(70)]})
+    with FittedReplay(root, tmp_path / "state", slice_limit=21) as live:
+        live.enqueue([proposal(1, PADDED)])
+        while live.stats()["comparison_positions"] < 42:
+            assert live.step()
+            assert not live.stats()["original_successors"] and not live.stats()["offered"]
+        live.drain()
+        assert list(live.publisher.training().examples[ENTRY]) == [IDENTITY]
+        assert not live.stats()["original_successors"]
+
+
+def test_audit_split_rolls_back_original_on_interrupted_transition(catalog, tmp_path, monkeypatch):
+    from fixtures.catalog import CatalogEntry
+
+    root = catalog({ENTRY: CatalogEntry([(i, i) for i in range(20)], source="main"),
+                    "A000002": [(i, i) for i in range(100)]})
+    with FittedReplay(root, tmp_path / "state", slice_limit=32) as live:
+        live.enqueue([proposal(1, PADDED)])
+        put = live.ledger.yield_work
+
+        def fail(lease, **kw):
+            put(lease, **kw)
+            if kw["queue"] == "rare":
+                assert live.stats()["original_successors"] == 1
+                raise RuntimeError("lost split")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(live.ledger, "yield_work", fail)
+            with pytest.raises(RuntimeError, match="lost split"):
+                live.drain()
+        assert live.stats()["pending"] == 1 and not live.stats()["original_successors"]
+        assert not live.stats()["pending_audits"]
+        live.drain()
+        assert live.stats()["original_successors"] == live.stats()["audits_finished"] == 1
+        assert live.stats()["offered"] == 1

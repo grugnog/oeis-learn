@@ -496,7 +496,8 @@ def _compare_slice(reader, group, proposal, entry, saved, allowance, cache):
         if "worker_failure" in result.get("effects", {}):
             return result, "unavailable", advanced, None
         return result, "pending", advanced, pair.checkpoint()
-    if cache is not None and result["disposition"] != "inconclusive":
+    limited = not result["source"]["verified_end"] and not result["first_inconclusive"]
+    if cache is not None and (result["disposition"] != "inconclusive" or limited):
         cache.put(FULL_COMPARISON, key, pair.checkpoint())
     return result, "fresh", advanced, None
 
@@ -537,6 +538,10 @@ def advance_comparison(reader, group, delta, state, limit, *, cache=None):
                 result.setdefault(key, None)
         positions += count
         if continuation is not None:
+            # A partial agreement cannot select a rewrite. Only an actual
+            # witness or a limited source makes fallback irreversible.
+            if result["first_difference"] or result["first_inconclusive"] or not result["source"]["verified_end"]:
+                accepted = False
             checkpoint = dict(cursor=cursor, accepted=accepted, pending=continuation)
             break
         accepted &= result["complete"] and result["disposition"] in ("agreement", "improvement")

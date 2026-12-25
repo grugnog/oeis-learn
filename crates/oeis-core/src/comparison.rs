@@ -461,7 +461,11 @@ impl FullWindow {
     pub(crate) fn completed(&self, checkpoint: &str) -> Result<Option<PairEvidence>, String> {
         let mut saved = self.checked(checkpoint)?;
         saved.classify();
-        Ok((saved.complete && saved.disposition != "inconclusive").then_some(saved))
+        // A main-entry-only source has a fixed, authenticated window too.
+        // Reuse its diagnostic as a veto, never as evidence of a b-file end.
+        // Resource or worker uncertainty must still be retried.
+        let limited = !saved.source.verified_end && saved.first_inconclusive.is_none();
+        Ok((saved.complete && (saved.disposition != "inconclusive" || limited)).then_some(saved))
     }
 
     fn checked(&self, checkpoint: &str) -> Result<PairEvidence, String> {

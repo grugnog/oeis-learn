@@ -747,3 +747,41 @@ def test_lost_sibling_match_cannot_hide_behind_an_unchanged_recipient(catalog, t
         assert session.publisher.training().entry_ids == [entry, sibling]
         assert "add-zero" not in session.rules
         assert session.rewrite_report()["training"]["effects"]["numeric_disagreement"] >= 1
+
+
+def test_late_audit_counterexample_quarantines_without_a_second_fallback(catalog, tmp_path, monkeypatch):
+    from fixtures.catalog import CatalogEntry
+    from oeis_learn import attribution
+    from oeis_learn.evaluation import FittedReplay, unpack
+
+    origin, late = "A000001", "A000002"
+    root = catalog({origin: CatalogEntry([(i, 1) for i in range(20)], source="main"),
+                    late: [(i, 1) for i in range(130)]})
+    source = "(program (return (add (int 1) (int 0))))"
+    normalize = _native.normalize
+
+    def faulty(structure, rules, assignment):
+        result = json.loads(normalize(structure, rules, assignment))
+        if "add-zero" in rules and structure == source:
+            result["structure"] = "(program (return (select (lt $index (param.get p0)) (int 1) (int 0))))"
+            result["assignment"] = ["128"]
+        return json.dumps(result)
+
+    monkeypatch.setattr(_native, "normalize", faulty)
+    with FittedReplay(root, tmp_path / "state", rules=["add-zero"], slice_limit=24) as live:
+        live.enqueue([dict(run="late", cursor=1, entry=origin, origin=attribution.origin("model"),
+                           model_version=0, solver="fast", policy="sample", rng_ref="seed",
+                           structure=source, assignment=[])])
+        while not live.stats()["original_successors"]:
+            assert live.step()
+        assert live.stats()["pending_audits"] == 1 and live.rules == ("add-zero",)
+        live.drain()
+        assert not live.rules and live.compare_rewrites
+        assert live.stats()["original_successors"] == live.stats()["audits_finished"] == 1
+        assert list(live.publisher.training().examples[late]) == [source]
+        failure, = [unpack(row) for row, in live.db.execute("SELECT data FROM comparison_log")
+                    if unpack(row)["entry"] == late]
+        assert failure["evidence"]["published"] == 130
+        assert failure["evidence"]["effects"]["numeric_disagreement"]["count"] == 2
+        assert live.db.execute("SELECT disposition FROM rewrite_decisions").fetchone() == ("rejected",)
+        assert len(list(live.deliveries())) == 1

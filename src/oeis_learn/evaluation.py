@@ -276,6 +276,17 @@ class EvaluationWorker:
                     delta["recipient_page"] = number
                 number += 1
             state["pages"] = number
+        # Preserve this work ID and its membership pages for the audit. An
+        # original successor owns its own qualification, never this cursor.
+        detach = False
+        if (not review and "comparing" in state and "probes" not in state and not state.get("audit")
+                and (state.get("probe_failed") or not state.get("pair", {}).get("accepted", True))):
+            detach = state["audit"] = True
+            visible_veto = state.get("probe_failed", False)
+            # The originals re-evaluate unresolved layouts and verifier gaps.
+            # Only the differential cursor and its membership stay here.
+            state.pop("remaining", None)
+            unresolved = {}
         decisions = state.setdefault("decisions", {})
         for row in comparisons:
             evidence = row["evidence"]
@@ -304,14 +315,17 @@ class EvaluationWorker:
                         comparison_positions=comparison_positions, visible_comparison_positions=visible_positions,
                         comparison_guest_calls=calls, comparison_fuel=fuel, **self.executions.take_counters())
 
+        if state.get("audit") and published is not None:
+            return native_workers.frame_advance(lease, pack(dict(
+                audit_done=True, comparisons=comparisons, decisions=final,
+                counts=dict(audits_finished=1, **work_counts()))), staging=staging)
+        veto = dict(delivered=state.get("delivered", ()), first=delta["window"][0]) if visible_veto else None
         if fallback or (review and review.get("stage_only") and published is not None):
             # Hidden comparison can veto publication, never an origin correction.
-            counts = work_counts()
             return native_workers.frame_advance(lease, pack(dict(
                 fallback=fallback, comparisons=comparisons, decisions=final,
-                veto=dict(delivered=state.get("delivered", ()), first=published["window"][0]) if visible_veto else None,
-                correction=correction, counts=counts)), staging=staging)
-        stage = "group"
+                veto=veto, correction=correction, counts=work_counts())), staging=staging)
+        stage = "rare" if state.get("audit") else "group"
         if "visible" in state:
             if published is not None:
                 state["visible"] = dict(unresolved=published["unresolved"])
@@ -391,7 +405,7 @@ class EvaluationWorker:
         observations.update(observed)
         observations["programs"] = int(status == "finished")
         payload = pack(dict(publication=batch, stamps=stamps, comparisons=comparisons, decisions=final,
-                            correction=correction, status=status, stage=stage, pages=pages,
+                            correction=correction, status=status, stage=stage, pages=pages, detach=detach, veto=veto,
                             gaps=gaps, resolved=resolved if "after" in state else [],
                             progress=state if status != "finished" else None,
                             counts=dict(positions=positions, pairs=pairs, reused=reused, checked=len(checks),
@@ -606,7 +620,7 @@ class FittedReplay:
         self.db.executemany("""INSERT INTO evaluation_counts VALUES(?,?)
             ON CONFLICT(key) DO UPDATE SET n=n+excluded.n""", ((k, n) for k, n in values.items() if n))
 
-    def _restore_originals(self, lease, veto=None):
+    def _restore_originals(self, lease, veto=None, *, retain_audit=False):
         batch = matching.FittedBatch(self.index, self.snapshot, rules=(), policy=self.configuration["policy"])
         payload = unpack(lease.results[0])
         for proposal in payload["proposals"]:
@@ -633,8 +647,9 @@ class FittedReplay:
                         (lease.work_id, veto["first"])) for e in unpack(data)[0]}
                 skip = dict(skip_origins=sorted(set(veto["delivered"]) - set(pending.get("origins", ()))),
                             skip_hits=sorted(hits - set(pending.get("survivors", ()))))
-        self.ledger.finish(lease)
-        self.count(replaced_groups=1)
+        if not retain_audit:
+            self.ledger.finish(lease)
+        self.count(replaced_groups=1, audits_deferred=int(retain_audit))
         for group in batch.start(prepare=False):
             restored = dict(group_payload(group, group.proposals), epoch=self.publisher.epoch,
                             fallback=veto is None, probes=payload.get("probes", ()), **skip)
@@ -739,7 +754,7 @@ class FittedReplay:
 
     def _load(self, lease, reply):
         progress = reply["progress"]
-        delta = progress.get("visible", progress.get("comparing", {}))
+        delta = {} if progress.get("audit") else progress.get("visible", progress.get("comparing", {}))
         gaps = Counter(progress.get("blocked", {}).get("visible", {}).get("reasons", ()))
         key = lease.work_id
         # Pages and exceptional cursors belong to the work, not the
@@ -805,7 +820,7 @@ class FittedReplay:
                 channel = "maintenance" if target else "training"
                 for identity, decision in reply.get("decisions", {}).items():
                     verdict = decision["disposition"]
-                    if verdict == "accepted" and reply.get("fallback"):
+                    if verdict == "accepted" and (reply.get("fallback") or reply.get("audit_done")):
                         verdict = "group_fallback"
                     self.db.execute("INSERT OR REPLACE INTO rewrite_decisions VALUES(?,?,?)",
                                     (identity, verdict, json.dumps(decision["scopes"])))
@@ -825,6 +840,15 @@ class FittedReplay:
                     inserted.append(row)
                     rewrite_failures.revoke_on_difference(self, row)
                 rewrite_metrics.record(self.db, channel, inserted)
+                if reply.get("audit_done"):
+                    self.ledger.finish(lease)
+                    self.count(spill_bytes=spilled, **reply["counts"])
+                    return checksum
+                if reply.get("detach"):
+                    # Yield and fallback share the outer publication transaction.
+                    # A retry can never observe just one side of the split.
+                    self._restore_originals(lease, reply["veto"], retain_audit=True)
+                    self.db.execute("DELETE FROM work_gaps WHERE work=?", (lease.work_id,))
                 if target and target.get("stage_only") and "fallback" in reply:
                     proposals = unpack(lease.results[0])["proposals"]
                     original = reply["fallback"] or rewrite_failures.affected_selection(self.db, proposals)
@@ -1026,6 +1050,9 @@ class FittedReplay:
                     "page_decodes", "comparison_guest_calls", "comparison_fuel", "execution_full",
                     "replaced_groups", "original_successors", "pressure_events", "slices", "programs"):
             data.setdefault(key, 0)
+        data.setdefault("audits_deferred", 0)
+        data.setdefault("audits_finished", 0)
+        data["pending_audits"] = data["audits_deferred"] - data["audits_finished"]
         data["pending_visible"], data["visible_bytes"], data["visible_age"] = self._visible_usage()
         data["execution_bytes"], data["execution_owners"], data["idle_executions"] = self.worker.executions.occupancy()
         data["execution_target_bytes"] = self.execution_target

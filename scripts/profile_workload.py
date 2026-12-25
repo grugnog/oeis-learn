@@ -385,11 +385,12 @@ GAUGES = ("pending", "pending_checks", "pending_layouts", "ready", "leased", "pa
           "pending_unavailable", "pending_stale", "pending_fuel_exhausted", "pending_memory_exhausted",
           "pending_interrupted", "pending_worker_failure", "pending_storage_pressure",
           "pending_visible", "visible_bytes", "visible_age", "execution_bytes", "pending_execution_full",
+          "pending_audits",
           "execution_owners", "idle_executions", "execution_target_bytes", "execution_overage_bytes")
 REVIEWS = ("completed", "remaining", "unavailable", "stale", "reserved")
 WORK = set("""guest_calls fuel positions pairs checked retries reused slices arrivals failed_fits
 groups programs visible_recipients exclusions unresolved sparse spill_bytes pressure_events
-execution_full resident_hits page_decodes page_write_bytes owner_probes reclaimed_bytes reclaim_passes live_spills
+execution_full audits_deferred audits_finished resident_hits page_decodes page_write_bytes owner_probes reclaimed_bytes reclaim_passes live_spills
 comparison_guest_calls comparison_fuel work_added work_removed replaced_groups original_successors
 extension_calls extension_reused extension_failures comparison_positions visible_comparison_positions
 recipient_pages recipient_page_bytes recipient_opens
