@@ -236,6 +236,12 @@ class Samples:
                         sums[f"{role}.{rate}"] += (value - prior) / elapsed
         snapshot = thread_state(roles)
         if tick:
+            complete = len(processes) == len(roles) and processes.keys() == self.previous.keys()
+            if complete and all(v["role"] == self.previous[k]["role"] and v["cpu_s"] >= self.previous[k]["cpu_s"]
+                                for k, v in processes.items()):
+                sums["tree_cpu_ns"] = round(sum(v["cpu_s"] - self.previous[k]["cpu_s"]
+                                                for k, v in processes.items()) * 1e9)
+                sums["tree_elapsed_ns"] = now - self.clock
             for identity, row in snapshot.items():
                 previous = self.threads.get(identity)
                 interval = scheduler(previous, row, now-self.clock) if previous else None
@@ -245,8 +251,10 @@ class Samples:
                 for key, value in interval.items():
                     sums[row["role"]+"."+key] += value
                     # Report a subset of the process, preserving its original totals.
-                    if row["role"] == "coordinator" and row["name"] == "oeis-worker-io":
-                        sums["supervisor."+key] += value
+                    if row["role"] == "coordinator":
+                        lane = {"oeis-worker-io": "supervisor", "oeis-checks": "helper"}.get(row["name"])
+                        if lane:
+                            sums[lane+"."+key] += value
             sums["missing_threads"] = len(self.threads.keys() - snapshot.keys())
             sums["other_host_cores_estimate"] = max(0, (len(cpus)-1)*metrics["host_busy_pct"]/100 - sums["cores"])
         self.threads = snapshot
@@ -375,7 +383,7 @@ def training(rows, *, windows=None):
                                        phase_ns=phases(a["coordinator_timing"], b["coordinator_timing"], "phase_ns")
                                        if "coordinator_timing" in a and "coordinator_timing" in b else {},
                                        occupancy=occupancy_window(a, b)))
-    if "coordinator_timing" in last:
+    if all("coordinator_timing" in row for row in rows):
         a, b = first["coordinator_timing"], last["coordinator_timing"]
         for key in ("phase_ns", "input_gap_phase_ns"):
             result[key] = phases(a, b, key)
@@ -411,7 +419,7 @@ def training(rows, *, windows=None):
         result["timeouts"] = list({p["end_ns"]: p for row in rows
                                   for p in row["coordinator_timing"].get("timeouts", ())
                                   if first["monotonic_ns"] <= p["end_ns"] <= last["monotonic_ns"]}.values())
-    if "worker_handoffs" in last:
+    if all("worker_handoffs" in row for row in rows):
         a, b = first["worker_handoffs"], last["worker_handoffs"]
         # Pool snapshots include warmup. Difference cumulative worker-seconds for this split.
         pools = {}
@@ -428,7 +436,42 @@ def training(rows, *, windows=None):
         result["delays"] = delays(a, b) if "histograms" in a and "histograms" in b else {}
         result["handoffs"] = dict(counts=delta(a["counts"], b["counts"]), pools=pools,
                                   trailing_pools=b["pools"])
+    if len(rows) > 1 and "phase_ns" in result:
+        stamps = [row["coordinator_timing"] for row in rows]
+        if all("monotonic_ns" in row for row in stamps):
+            result["coordination"] = coordinator_interval(stamps, result)
     return result
+
+
+def coordinator_interval(stamps, result):
+    """Phase totals partition the owner. Process CPU already includes all its threads."""
+    observed = {}
+    for a, b in zip(stamps, stamps[1:]):
+        elapsed = b["monotonic_ns"] - a["monotonic_ns"]
+        if elapsed <= 0 or a.get("session_start_ns") != b.get("session_start_ns"):
+            raise ValueError("Stopped or changed coordinator clock")
+        partition = phases(a, b, "phase_ns")
+        if (not a["phase_ns"].keys() <= b["phase_ns"].keys()
+                or any(not all(map(workload.natural, row)) for row in partition.values())
+                or sum(row[0] for row in partition.values()) != elapsed):
+            raise ValueError("Exclusive phases do not reconcile with the coordinator clock")
+    for name in ("process_cpu_ns", "shifted_cpu_ns"):
+        if all(row.get(name) is not None for row in stamps):
+            if any(not workload.natural(row[name]) for row in stamps) or any(
+                    b[name] < a[name] for a, b in zip(stamps, stamps[1:])):
+                raise ValueError("Reset coordinator CPU clock")
+            observed[name] = stamps[-1][name] - stamps[0][name]
+    observed["owner_cpu_ns"] = sum(cpu for wall, cpu in result["phase_ns"].values())
+    bounds = stamps[0]["monotonic_ns"], stamps[-1]["monotonic_ns"]
+    observed["wall_ns"] = bounds[1] - bounds[0]
+    model = [(r["start_ns"], r["end_ns"]) for r in result["updates"] if "start_ns" in r]
+    service = [(r["start_ns"], r["finish_ns"]) for r in result.get("receipts", ())
+               if all(workload.natural(r.get(t)) for t in ("start_ns", "finish_ns", "collected_ns"))
+               and r["start_ns"] <= r["finish_ns"] <= r["collected_ns"]]
+    overlap = intersection_ns(model, service, bounds)
+    if overlap is not None:
+        observed.update(model_service_overlap_ns=overlap, observed_updates=len(model), observed_replies=len(service))
+    return observed
 
 
 def stacks(path, roles):
@@ -475,6 +518,14 @@ def clip(interval, bounds):
         raise ValueError("Negative interval")
     left, right = max(start, bounds[0]), min(end, bounds[1])
     return (left, right) if left < right else None
+
+
+def intersection_ns(left, right, bounds):
+    """Observed same-clock overlap. Merge nested spans before counting shared time."""
+    if not left or not right:
+        return None
+    a, b = ([piece for span in spans if (piece := clip(span, bounds))] for spans in (left, right))
+    return union_ns(a) + union_ns(b) - union_ns(a + b)
 
 
 def clock_fit(points):

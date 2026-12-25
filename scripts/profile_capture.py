@@ -235,6 +235,24 @@ def history(root, kind):
     return records
 
 
+RECOVERY_REASONS = ("ambiguous", "parent", "optimizer", "step history", "membership", "learner",
+                    "pin", "work segment", "recovery range", "catalog cursor", "summary", "digest")
+
+
+def selection(source):
+    """Preserve the selected generation and allowlisted rejection categories only."""
+    if "publication" not in source:
+        return None
+    selected = source["publication"]["generation"]
+    skipped = [dict(generation=row["generation"],
+                    reason=row["reason"] if row.get("reason") in RECOVERY_REASONS else "inconsistent checkpoint")
+               for row in source.get("recovery_warnings", ())]
+    if (type(selected) is not int or selected < 0 or any(
+            type(row["generation"]) is not int or row["generation"] <= selected for row in skipped)):
+        raise ValueError("Invalid generation decision")
+    return dict(selected=selected, skipped=skipped)
+
+
 def execute(root, profile, tools, run):
     """A pass never consumes another pass's mutated learner state."""
     manifest_path = root / "manifest.json"
@@ -248,6 +266,8 @@ def execute(root, profile, tools, run):
     results = {}
     summary = dict(profile_id=profile["id"], modes=kinds, passes={}, history={}, results=results,
                    errors={}, cancelled=False, source_verified=False)
+    if decision := selection(profile["inputs"].get("source", {})):
+        summary["generation_decision"] = decision
     for kind in kinds:
         split = results.get("system", {}).get("split")
         blocked = (kind != "system" and "system" in kinds and not split)
@@ -560,10 +580,8 @@ def committed_files(state, *, warnings=None):
     record, rejected = points.record()
     if warnings is not None:
         # Never export exception text, local paths or tensor contents.
-        reasons = ("ambiguous", "parent", "optimizer", "step history", "membership", "learner",
-                   "pin", "work segment", "recovery range", "catalog cursor", "summary", "digest")
         for generation, detail in rejected:
-            reason = next((s for s in reasons if s in detail.lower()), "inconsistent checkpoint")
+            reason = next((s for s in RECOVERY_REASONS if s in detail.lower()), "inconsistent checkpoint")
             warnings.append(dict(generation=generation, reason=reason))
     marker, = (p for p in points._records() if int(p.name[:16]) == record["generation"])
     files = [marker, directory / record["learner"]]

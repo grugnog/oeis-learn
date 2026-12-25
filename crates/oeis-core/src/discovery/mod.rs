@@ -7,9 +7,12 @@ mod delivery;
 pub mod evaluation;
 #[cfg(feature = "pyo3")]
 mod evidence;
+#[cfg(feature = "pyo3")]
 mod history;
+#[cfg(feature = "pyo3")]
 mod learning;
 pub mod ledger;
+#[cfg(feature = "pyo3")]
 mod membership;
 #[cfg(feature = "pyo3")]
 mod publication;

@@ -43,3 +43,12 @@ def evaluated(catalog, tmp_path):
         return group, ready["checks"]
 
     return snapshot, evaluate
+
+
+def saved_payload():
+    """Representative saved member. Keep integer, escape and float spelling stable."""
+    return {
+        "assignment": [-(1 << 280) - 9, 0, (1 << 180) + 7],
+        "origin": 'é/"\n\\\t\U0001f701',
+        "progress": [None, -0.0, 1e-7, 15 / 95],
+    }

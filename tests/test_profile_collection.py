@@ -346,7 +346,8 @@ def test_managed_current_profile_copies_verified_fallback_pages(profile_cli, cat
         assert archive.generation == 1
 
 
-@pytest.mark.parametrize("fault", ["roots", "parent", "version", "duplicate", "format", "io", "projection"])
+@pytest.mark.parametrize("fault", ["roots", "parent", "version", "steps", "ranges", "missing",
+                                    "duplicate", "format", "io", "projection"])
 def test_shared_current_selection_distinguishes_damage_from_unavailability(
         profile_cli, catalog, tmp_path, monkeypatch, fault):
     import hashlib
@@ -384,9 +385,24 @@ def test_shared_current_selection_distinguishes_damage_from_unavailability(
             with pytest.raises((ValueError, FileNotFoundError), match="projection|catalog|No such file"):
                 select(folder)
         return
+    if fault == "missing":
+        for path in run.points._records():
+            (marker.parent / json.loads(path.read_bytes())["learner"]).unlink(missing_ok=True)
+        for select in (state.saved_status, capture.current_inputs):
+            with pytest.raises(ValueError, match="no valid recovery point"):
+                select(folder)
+        return
     if fault != "duplicate":
         marker.unlink()
-    if fault == "roots":
+    if fault == "steps":
+        row["step_history"] = dict(last=1000)
+    elif fault == "ranges":
+        from oeis_learn import checkpoint_pages
+        work = marker.parent / row["work"]
+        checkpoint_pages.archive(work)
+        _, part, *_ = checkpoint_pages.segments(work)
+        part.write_bytes(b"damaged range")
+    elif fault == "roots":
         row["inputs"]["roots"]["membership"] = "0" * 64
     elif fault == "parent":
         row["parent"] = [1, "0" * 64]

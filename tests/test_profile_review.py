@@ -122,7 +122,8 @@ def test_profile_details_roundtrip(profile_cli, tmp_path):
     import profile_review as review
     m, t = synthetic(review, count=0)
     secret = "private"
-    window = dict(timeline=[dict(start_ns=0, end_ns=20, pending={}, queued={}, occupancy={}, phase_ns={},
+    window = dict(timeline=[dict(start_ns=0, end_ns=20, pending={}, queued={}, occupancy={},
+                                 phase_ns={"optimizer_completion": [7, 3], "private": [1, 1]},
                                  position=dict(usable=20, catalog_pass=1, entry=secret),
                                  flow={"admit.simplification.wall_ns": 10, "secret": 123})],
                   full_gc=dict(collections=1, wall_ns=10, cpu_ns=9, collected=8),
@@ -140,6 +141,7 @@ def test_profile_details_roundtrip(profile_cli, tmp_path):
     work, gc = saved["timeline"]
     assert work["position"] == {"catalog_pass":1,"usable":20}
     assert work["flow"] == {"admit.simplification.wall_ns":10}
+    assert work["phase_ns"] == {"optimizer_completion": [7, 3]}
     assert gc["owner"] is False and gc["phase"] == "sample" and gc["collected"] == 8
     timeout, = saved["diagnostics"]
     assert timeout["kind"] == "timeout" and timeout["worker_peak_bytes"] == 4096
@@ -383,3 +385,76 @@ def test_rebuild_verification_review_preserves_units_and_redacts_private_data(tm
     tables["windows"][0]["verification"]["changes"]["20-99"] += 1
     with pytest.raises(ValueError):
         review.validate(m, tables)
+
+
+def test_feedback_keeps_prior_unused_and_withdrawn_offers_in_distinct_groups(profile_cli):
+    import profile_workload as workload
+
+    offers = {"old": 1, "PRIVATE-a": 10, "b": 12, "c": 19, "d": 22, "later": 41}
+    def window(*events):
+        return workload.offer_cohort(offers, [("old", 12), *events], {"b": 20},
+                                     start_ns=10, end_ns=40)
+
+    sparse = window(("c", 21), ("c", 25), ("d", 43))
+    assert "PRIVATE" not in str(sparse)
+    assert sparse["offered"] == 4 and sparse["served"] == sparse["repeated"] == 1
+    assert sparse["served_fraction"] == .25
+    assert sparse["prior_offers"] == sparse["prior_used"] == 1
+    assert sparse["withdrawn"] == 1 and sparse["remaining"] == 3
+    assert sparse["oldest_wait_ns"] == 30
+    full = window(("PRIVATE-a", 13), ("d", 35), ("c", 23))
+    half = window(("c", 21), ("PRIVATE-a", 15))
+    assert workload.compare_feedback(half, full)["median_ns"] == [5, 4]
+    assert workload.compare_feedback(full, sparse)["median_ns"] is None
+    assert workload.compare_feedback(full, window())["median_ns"] is None
+    assert workload.compare_feedback(half, dict(full, horizon_ns=100))["comparable"] is False
+    other = workload.offer_cohort(dict(offers, e=15), [], {}, start_ns=10, end_ns=40)
+    assert not workload.compare_feedback(other, full)["comparable"]
+    with pytest.raises(ValueError):
+        window(("c", 17))
+    with pytest.raises(ValueError):
+        window(("unknown", 17))
+    empty = workload.offer_cohort({}, [], {}, start_ns=10, end_ns=40)
+    assert empty["served_fraction"] is None and empty["oldest_wait_ns"] is None
+    with pytest.raises(ValueError):
+        workload.offer_cohort({}, [], {}, start_ns=10, end_ns=10)
+
+
+def test_fresh_resolutions_survive_shared_arithmetic_and_counts_are_separate(profile_cli):
+    import profile_workload as workload
+    from fixtures.profile import published
+
+    opening, closing = published(), published(15, 2)
+    opening["verification"].update(new_verdicts=0, new_eligible=0, service_group=0, retries=0)
+    closing["verification"].update(new_verdicts=17, new_eligible=4, service_group=3, retries=5)
+    q = workload.verification([opening, closing])
+    r = workload.verification_summary(q, 5)["rates"]
+    assert r["resolved_per_active_hour"] == 17 * 720
+    assert r["pairs_per_resolved"] == 8 / 17
+    assert q["counters"]["reused"] == 1 and q["counters"]["retries"] == 5
+    assert q["counters"]["service_group"] == 3
+    assert workload.verification_summary(q, 0)["rates"]["resolved_per_active_hour"] is None
+    q["counters"]["new_verdicts"] = q["counters"]["new_eligible"] = 0
+    r = workload.verification_summary(q, 5)["rates"]
+    assert r["resolved_per_active_hour"] == 0 and r["pairs_per_resolved"] is None
+    legacy = workload.verification([published(), published(15, 2)])
+    assert workload.verification_summary(legacy, 5)["rates"]["resolved_per_active_hour"] is None
+
+
+def test_faster_median_cannot_mask_lost_service_order_reversal_or_growing_backlog(profile_cli):
+    import profile_workload as workload
+
+    def cohort(delay, n=4):
+        offers = {str(i): 0 for i in range(4)}
+        uses = [(str(i), delay) for i in range(n)]
+        return workload.offer_cohort(offers, uses, {}, start_ns=0, end_ns=100)
+    reference, candidate = cohort(10), cohort(6)
+    base = dict(order_changes=[.2, .1], service_rates=[100, 99], backlog_deltas=[0, 0],
+                rate_variation=2, served_variation=.02)
+    def reasons(current=candidate, **kwargs):
+        return workload.compare_feedback(reference, current, **(base | kwargs))["limitations"]
+    assert not reasons()
+    assert reasons(order_changes=[.1, -.1]) == ["order reversal"]
+    assert reasons(cohort(1, 2)) == ["lower served fraction"]
+    assert reasons(service_rates=[100, 90]) == ["lower recipient rate"]
+    assert reasons(backlog_deltas=[-2, 4]) == ["growing backlog"]

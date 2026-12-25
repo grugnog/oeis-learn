@@ -222,3 +222,29 @@ def test_verified_page_matches_independent_publication_and_rolls_back(catalog, t
         assert a.publish(contrary) == b.publish(contrary)
         assert a.verify() == b.verify()
         assert a.training().entry_ids == [SHORT]
+
+
+def test_pinned_bytes_and_typed_order_survive_backup(tmp_path):
+    from fixtures.publication import saved_payload
+    from oeis_learn import _native
+    from oeis_learn.evaluation import address, encode, pack, unpack
+
+    payload = saved_payload()
+    raw, packed = encode(payload), pack(payload)
+    # Regenerate these on the original installed writer with
+    # [address(f(saved_payload())) for f in (encode, pack)].
+    assert address(raw) == "c3429ca8c3fb45221e4357cdf8da033f1a3d3b341e2edc6259f93603d8e24b0e"
+    assert address(packed) == "d8396908e2a7c49a8dfe9a19bb0b09e81d0839d1b8ce9094dbea92bcb014d3f2"
+    assert encode(unpack(packed)) == raw
+    columns = "SELECT typeof(value),value FROM saved ORDER BY value"
+    expected = [("null", None), ("text", raw.decode()), ("blob", raw), ("blob", packed)]
+    expected[2:] = sorted(expected[2:])
+    path = tmp_path / "image"
+    with closing(_native.Store(tmp_path / "live")) as db:
+        db.execute("CREATE TABLE saved(value TEXT)")
+        for _, value in reversed(expected):
+            db.execute("INSERT INTO saved VALUES (?)", (value,))
+        assert db.execute(columns).fetchall() == expected
+        db.backup_to(path)
+    with closing(sqlite3.connect(path)) as image:
+        assert image.execute(columns).fetchall() == expected

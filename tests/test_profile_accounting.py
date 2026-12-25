@@ -356,3 +356,42 @@ def test_portable_verification_service_rates_and_balance(profile_cli):
     q["gauges"]["parked"][1] += 1
     with pytest.raises(ValueError, match="balance"):
         review.workload.validate_verification(q)
+
+
+def test_coordinator_histograms_allowlist_units_and_do_not_fill_gaps(profile_cli):
+    from fixtures.profile import published
+    import profile_workload as workload
+
+    rows = [published(10, 1), published(15, 2), published(20, 3)]
+    measures = ("transfer_ns preparation_ns mutable_ns bookkeeping_ns evidence_ns release_ns refill_ns "
+                "completion_to_commit_ns completion_to_observe_ns owner_cpu_ns preparation_cpu_ns "
+                "delivery_ns permit_ns").split()
+    for row in rows:
+        for field in [*measures, "private_sentinel"]:
+            row["evaluation_profile"]["fresh." + field] = row["evaluation_profile"]["check.worker_ns"]
+    q = workload.verification(rows)
+    for field in measures:
+        assert q["details"]["fresh." + field] == q["details"]["check.worker_ns"]
+    assert "fresh.private_sentinel" not in q["details"]
+    del rows[1]["evaluation_profile"]
+    assert workload.verification(rows)["details"] is None
+    rows[1]["verification"]["fuel"] = 0
+    with pytest.raises(ValueError, match="reset"):
+        workload.verification(rows)
+
+
+def test_intermediate_active_and_suspended_balances_are_checked(profile_cli):
+    from fixtures.profile import published
+    import profile_workload as workload
+
+    rows = [published(10, 1), published(15, 2), published(20, 3)]
+    for i, row in enumerate(rows):
+        row["verification"].update(work_added=i, work_removed=2*i, work_parked=2*i,
+                                   work_reactivated=i, work_discarded_parked=0, parked=i)
+    q = workload.verification(rows)
+    assert q["backlog"][1] == dict(offset_ns=5*10**9, pending=8, parked=1, oldest_age=2)
+    for key in ("pending", "parked"):
+        rows[1]["verification"][key] += 1
+        with pytest.raises(ValueError, match="balance"):
+            workload.verification(rows)
+        rows[1]["verification"][key] -= 1
