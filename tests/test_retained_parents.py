@@ -115,9 +115,9 @@ def test_checkpoint_preserves_visible_state_and_next_draws(catalog, tmp_path, si
         owner.save()
         receipt, = owner.timing.snapshot()["publications"]
         assert receipt["parent_entries"] == size
-        assert receipt["parent_block_bytes"] > 0 and receipt["training_row_block_bytes"] > 0
-        assert receipt["loop_records"] == receipt["loop_text_bytes"] == 0
-        assert receipt["bundle_bytes"] == (state / "generation-00000001.pt").stat().st_size
+        points = owner.archive.points
+        assert receipt["bundle_bytes"] == (points.root / points.head["learner"]).stat().st_size
+        assert receipt["parent_block_bytes"] == sum(map(len, owner.capture()["pending_search"]["parent_blocks"])) > 0
         expected = owner.edit_proposals([prompt], [0])
         owner.update_learner(1)
         weights = compact_weights_digest(owner.learner.capture())
@@ -134,7 +134,7 @@ def test_checkpoint_preserves_visible_state_and_next_draws(catalog, tmp_path, si
                 Run(root, state, "cpu")
     with closing(Run(root, state, "cpu")) as owner:
         recovery = owner.timing.snapshot()["counters"]
-        for field in ("parent_entries", "parent_block_bytes", "bundle_bytes", "loop_records", "loop_text_bytes"):
+        for field in ("parent_entries", "parent_block_bytes", "bundle_bytes"):
             assert recovery["recovery_" + field] == receipt[field]
         assert list(owner.parents) == ids
         pool = owner.parents[ids[0]]
@@ -175,20 +175,12 @@ def test_rollback_after_duplicate_spanning_blocks(catalog, tmp_path, monkeypatch
 
 
 def test_one_perfect_encoding_per_fit_and_visible_length(monkeypatch):
-    from collections import Counter
     from types import SimpleNamespace
+    from oeis_learn.attribution import origin
+    from oeis_learn.matching import visible_parents
 
-    from oeis_learn.attribution import Attribution
-    from oeis_learn.timing import CoordinatorTiming
-
-    run = Run.__new__(Run)
-    run.parents, run.probed_layouts, run.match_metrics = {}, {}, Counter()
-    run.cross_target_mode = "full"
-    run.counts, run.tags = _native.BestCounts(), Attribution({}, 0)
-    run.workers = SimpleNamespace(reserved_recipients=set(), depth=lambda _: 0,
-                                  pending_audits=set("abcde"), audit_key=lambda e, fit: e)
-    run.archive = SimpleNamespace(examples={})
-    run.timing = CoordinatorTiming()
+    index = SimpleNamespace(prompt=lambda e: range(20 if e in "abc" else 7))
+    pools = {}
     calls = []
     encode = retained._encode
 
@@ -198,12 +190,13 @@ def test_one_perfect_encoding_per_fit_and_visible_length(monkeypatch):
 
     monkeypatch.setattr(retained, "_encode", trace)
     for binding in ("1", "2", "2"):
-        job = {"cursor": 1, "fit": {"structure": "(program (return (param.get p0)))",
-                                    "assignment": [binding]}}
-        probe = {"layouts": [], "hits": [([0] * 20, ["a", "b", "c"]), ([0] * 7, ["d", "e"])]}
-        run.accept_hits(job, None, probe, [])
+        selected = dict(structure="(program (return (param.get p0)))", assignment=[binding])
+        proposal = dict(prompt=dict(entry="origin"), origin=origin("independent"), rewrite=dict(selected=selected))
+        delta = dict(origins={}, survivors=list("abcde"))
+        for entry, fit, score, tags, _, encoder in visible_parents(index, [proposal], delta):
+            retained.remember(pools, entry, fit, score, tags, encoder=encoder)
     assert calls == [("1", 20), ("1", 7), ("2", 20), ("2", 7)]
-    assert run.match_metrics["exact_hits"] == 15
-    for entry, p in run.parents.items():
+    assert set(pools) == set("abcde")
+    for entry, p in pools.items():
         assert p.visible == (20 if entry in "abc" else 7)
         assert [c["assignment"] for c in parent_choices(p)] == [["1"], ["2"]]

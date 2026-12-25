@@ -129,11 +129,11 @@ class Novelty:
             self.remember(key, fp)
         return repeated, canonical
 
-    def record(self, prompt, budget, original, fit_policy, *, allocation=None):
+    def record(self, prompt, budget, original, fit_policy, *, allocation):
         subset = list(range(len(prompt["terms"])))
-        context = [POLICY_VERSION, "observe", prompt, subset, budget, fit_policy]
-        if allocation is not None:
-            context.append(allocation.identity)
+        # v3 includes a frozen context tag. Keep its bytes so a resumed
+        # checkpoint still recognizes a draw made before policy selection.
+        context = [POLICY_VERSION, "observe", prompt, subset, budget, ("trial", *fit_policy), allocation.identity]
         _, canonical = self.observe(context, original)
         self.record_template(sha256(canonical.encode()).hexdigest())
 

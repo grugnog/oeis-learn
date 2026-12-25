@@ -32,9 +32,9 @@ def test_transfer_refits_frozen_donor_and_replays(catalog, tmp_path, monkeypatch
         run.submit(a, LINE, source="independent")
         run.submit(b, ZERO, source="model")
         run.drain(learn=False)
-        monkeypatch.setattr(run.rng, "randrange", lambda start, *rest: start if rest else 0)
+        monkeypatch.setattr(run.allocation, "transfer", lambda **_: True)
         target, (structure, subset), tags = run.edit_proposals([b], [0])[0]
-        assert target == b and structure == "(program (return (add (mul $index (param.get p0)) (param.get p1))))" and subset is None
+        assert target == b and structure == LINE and subset is None
         assert tags["parent"]["entry"] == a["entry"] and tags["parents"] == ["independent"]
         run.propose(b, structure, subset, source="archive_transfer", tags=tags)
     with Run(root, dest, "cpu") as run:
@@ -47,12 +47,12 @@ def test_transfer_refits_frozen_donor_and_replays(catalog, tmp_path, monkeypatch
     if bad_reserved:
         assert saved is None
     else:
-        assert saved["operation"] == "transfer_refit" and saved["parent"]["entry"] == a["entry"]
+        assert saved["origin"]["operation"] == "transfer_refit" and saved["origin"]["parent"]["entry"] == a["entry"]
     for p in ((a,) if bad_reserved else (a, b)):
         assert [row["outcome"] for row in replay(root, dest, p["entry"])] == ["pass"]
 
 
-def test_one_mutation_survives_disable_and_uses_original_recipient(catalog, tmp_path, monkeypatch):
+def test_one_mutation_survives_deferred_selection_and_uses_original_recipient(catalog, tmp_path, monkeypatch):
     root = catalog({"A000001": [(i, i) for i in range(100)],
                     "A000002": [(i, 2*i) for i in range(100)]})
     dest = tmp_path / "state"
@@ -61,16 +61,17 @@ def test_one_mutation_survives_disable_and_uses_original_recipient(catalog, tmp_
         run.submit(a, "(program (return $index))", source="model")
         run.submit(b, ZERO)
         run.drain(learn=False)
-        monkeypatch.setattr(run.rng, "randrange", lambda start, *rest: start if rest else 0)
+        monkeypatch.setattr(run.allocation, "transfer", lambda **_: True)
         _, change, tags = run.edit_proposals([b], [0])[0]
         run.propose(b, *change, tags=tags, source="archive_transfer")
         run.drain(learn=False)
         assert len(run.transfer_ready) == 1
     with Run(root, dest, "cpu") as run:
+        monkeypatch.setattr(run.allocation, "transfer", lambda **_: False)
         run.edit_proposals([a], [0])
         assert len(run.transfer_ready) == 1
     with Run(root, dest, "cpu", archive_transfer=True) as run:
-        monkeypatch.setattr(run.rng, "randrange", lambda start, *rest: start if rest else 0)
+        monkeypatch.setattr(run.allocation, "transfer", lambda **_: True)
         prompt, change, tags = run.edit_proposals([a], [0])[0]
         assert prompt == b and tags["operation"] == "transfer_mutation"
         assert tags["parent"]["entry"] == a["entry"] and not run.transfer_ready
@@ -92,7 +93,7 @@ def test_expression_change_in_a_borrowed_recurrence_solves_a_short_entry(catalog
         run.submit(a, loop, source="model")
         run.submit(b, ZERO)
         run.drain(learn=False)
-        monkeypatch.setattr(run.rng, "randrange", lambda n: 0)
+        monkeypatch.setattr(run.allocation, "transfer", lambda **_: True)
         monkeypatch.setattr(run.rng, "getrandbits", lambda n: 45 if n == 64 else 0)
         for op in ("transfer_refit", "transfer_mutation"):
             prompt, change, tags = run.edit_proposals([b], [0])[0]
@@ -100,7 +101,7 @@ def test_expression_change_in_a_borrowed_recurrence_solves_a_short_entry(catalog
             run.propose(prompt, *change, source="archive_transfer", tags=tags)
             run.drain(learn=False)
         assert run.archive.short == 2 and parent_choices(run.parents[b["entry"]])[0]["assignment"] == ["2"]
-        assert run.tags.rows["transfer_mutation"]["first_short"] == 1
+        assert run.progress()["current_discovery"]["by_strategy"]["transfer_mutation"] == 1
         assert run.transfer_metrics["selected_slots"] == 2 and not run.transfer_ready
         assert run.proposal_sources["archive_transfer"]["submitted"] == 2
 
@@ -168,7 +169,7 @@ def test_live_related_refit_pins_scores_and_rechecks_constants(catalog, tmp_path
 
     root = catalog({"A000001": [(i, 3*i+4) for i in range(30)],
                     "A000002": [(i, 5*i+2) for i in range(30)]})
-    with Run(root, tmp_path / "state", "cpu", current=True, archive_transfer=True,
+    with Run(root, tmp_path / "state", "cpu", archive_transfer=True,
              fast_workers=1, solver_workers=1, check_workers=1, seed=4) as run:
         first, second = (json.loads(run.reader.prompt(e)) for e in ("A000001", "A000002"))
         run.submit(first, LINE)

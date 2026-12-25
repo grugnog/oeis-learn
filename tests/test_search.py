@@ -5,7 +5,9 @@ import pytest
 from fixtures.learner import sample_tokens
 from fixtures.parents import parent_choices, position_parents
 from fixtures.queues import take_handles, waiting
+from fixtures.visible import visible_batch
 from oeis_learn import _native
+from oeis_learn.attribution import origin
 from oeis_learn.retained import Parents
 from oeis_learn.run import Run
 
@@ -15,7 +17,7 @@ def test_visible_error_and_rare_parent():
     data = [(str(i), str(x)) for i, x in enumerate([0, 0, 0, 1, 0, 0])]
 
     def score(source):
-        return json.loads(_native.visible_batch([(source, data)]))[0][1]
+        return json.loads(visible_batch([(source, data)]))[0][1]
 
     zero = score(a)
     rare = score("(program (return (int 1)))")
@@ -35,7 +37,7 @@ def test_visible_error_and_rare_parent():
     assert parent_choices(pool)[0]["structure"] == "closer"
     wide = str(10**250)
     rows = json.loads(
-        _native.visible_batch(
+        visible_batch(
             [
                 (
                     "(program (return (to_bigint (to_control $index))))",
@@ -89,7 +91,7 @@ def test_proposal_deferrals_count_only_ordinary_backlog_and_actual_time(catalog,
         cpu += 1
 
     with Run(root, dest, "cpu", clock=lambda: now) as run:
-        depths = {"cross_admit": 8, "solver": 96}
+        depths = {"solver": 96}
         with monkeypatch.context() as patch:
             patch.setattr(time, "thread_time", lambda: cpu)
             patch.setattr(run.workers, "poll", poll)
@@ -97,9 +99,9 @@ def test_proposal_deferrals_count_only_ordinary_backlog_and_actual_time(catalog,
             patch.setattr(run.workers, "depth", lambda *stages: sum(depths.get(s, 0) for s in stages))
             patch.setattr(run, "decode_pages", lambda: released.append(True))
             run.batch()
-            depths.update(fast=32, visible=32, admit=32)
+            depths.update(fast=32, evaluation=64)
             run.batch()  # Exactly 96 ordinary jobs still permits a proposal.
-            depths["admit"] += 1
+            depths["evaluation"] += 1
             run.batch()
         live = run.progress()
         assert released == [True, True] and live["proposal_deferrals"] == 1
@@ -119,14 +121,14 @@ def test_deferral_depths_sample_queued_and_assigned_jobs_before_poll(catalog, tm
 
     root, dest = catalog({"A000001": [(0, 0), (1, 1)]}), tmp_path / "depths"
     now = 0.0
-    queued = dict(fast=31, visible=30, admit=29, solver=120, cross_admit=8)
-    assigned = dict(fast=1, visible=2, admit=3, solver=8, cross_admit=2)
-    slots = [SimpleNamespace(stage=s, active=range(n)) for s, n in assigned.items()]
+    queued = dict(fast=31, evaluation=59, solver=120)
+    assigned = dict(fast=1, evaluation=5, solver=8)
+    slots = [SimpleNamespace(stage=s, active=range(n), lane="check" if s == "evaluation" else s) for s, n in assigned.items()]
 
     def poll(timeout=0):
         if timeout:  # Finishing a fast fit changes the mix after the deferral decision.
             queued["fast"] -= 1
-            queued["visible"] += 1
+            queued["evaluation"] += 1
         return []
 
     with Run(root, dest, "cpu", clock=lambda: now) as run:
@@ -138,10 +140,10 @@ def test_deferral_depths_sample_queued_and_assigned_jobs_before_poll(catalog, tm
             patch.setattr(run, "decode_pages", lambda: None)
             run.batch()
             assert run.progress()["proposal_deferral_depths"]["samples"] == 0  # Exactly 96 ordinary jobs.
-            queued["admit"] += 1
+            queued["evaluation"] += 1
             run.batch()
             first = run.progress()["proposal_deferral_depths"]
-            assert first["last"] == first["totals"] == dict(fast=32, visible=32, admit=33)
+            assert first["last"] == first["totals"] == dict(fast=32, evaluation=65)
             now = .999
             run.batch()
             assert run.progress()["proposal_deferral_depths"] == first
@@ -149,8 +151,8 @@ def test_deferral_depths_sample_queued_and_assigned_jobs_before_poll(catalog, tm
             run.batch()
             last = run.progress()["proposal_deferral_depths"]
             assert first["samples"] == 1 and last["samples"] == 2 and run.proposal_deferrals == 3
-            assert last["last"] == dict(fast=30, visible=34, admit=33)
-            assert last["totals"] == dict(fast=62, visible=66, admit=66)
+            assert last["last"] == dict(fast=30, evaluation=67)
+            assert last["totals"] == dict(fast=62, evaluation=132)
     assert saved_status(dest)["proposal_deferral_depths"] == last
     with Run(root, dest, "cpu", clock=lambda: now) as run:
         assert run.progress()["proposal_deferral_depths"] == last
@@ -229,6 +231,7 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
     from oeis_learn.writer import Writer
 
     entries = {f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 71)}
+    entries["A000070"] = [(n, n + 100) for n in range(24)]
     entries["A000065"] = [(0, 0)]  # An excluded row in the final partial page.
     root, dest = catalog(entries), tmp_path / "wide"
     identity, zero = "(program (return $index))", "(program (return (int 0)))"
@@ -241,17 +244,17 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
         labels = [targets[i % 2] for i in range(len(budgets))]
         return sample_tokens(sample.__get__(writer), memory, padding, [16] * len(budgets), labels)
 
-    def observe_proposal(run, prompt, structure, subset=None, *, source=None, **kwargs):
+    def observe_proposal(run, prompt, structure, subset=None, retry_position=None, *, source=None, **kwargs):
         if source == "model":
             submitted.append((prompt["entry"], structure, run.proposal_version))
-        propose(run, prompt, structure, subset, source=source, **kwargs)
+        propose(run, prompt, structure, subset, retry_position, source=source, **kwargs)
 
     monkeypatch.setattr(Writer, "sample", observe_sample)
     monkeypatch.setattr(Run, "propose", observe_proposal)
     monkeypatch.setattr(_native, "draws", lambda jobs: [identity] * len(jobs))
     with Run(root, dest, "cpu", seed=3) as run:
         known = json.loads(run.reader.prompt("A000070"))
-        run.submit(known, identity)
+        run.submit(known, "(program (return (add $index (param.get p0))))")
         run.drain()
         version = run.writer.version
         # Hold a real fast queue just below its watermark. Only the first
@@ -362,7 +365,7 @@ def test_refit_an_outlier_subset_scores_the_whole_visible_prompt():
         == "inconsistent"
     )
     f = json.loads(_native.fit_batch([(p, terms[:2])], True))[0]
-    score = json.loads(_native.visible_batch([(f["ground"], terms)]))[0][1]
+    score = json.loads(visible_batch([(f["ground"], terms)]))[0][1]
     assert score["exact"] == 6 and score["match_mask"] == [
         True,
         True,
@@ -383,7 +386,7 @@ def test_exact_ratio_orders_underflow_near_tie_and_genuine_tie():
         pool = Parents()
         for name, delta in [("worse", high), ("better", low), ("tied", low)]:
             source = f"(program (return (mul $index (int {y - delta}))))"
-            _, score = json.loads(_native.visible_batch([(source, terms)]))[0]
+            _, score = json.loads(visible_batch([(source, terms)]))[0]
             num, den = [int(x, 16) for x in score["error_ratio"]]
             assert Fraction(num, den) == Fraction(delta, 2*y)
             pool.add(dict(structure=name, assignment=[], score=score))
@@ -417,7 +420,8 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
     with Run(root, state, "cpu", seed=3) as run:
         prompt = run.page()[0]
         for cursor in range(1, 98):
-            run.workers.submit("solver", dict(cursor=cursor, structure=slow, subset=[0], prompt=prompt))
+            run.workers.submit("solver", dict(cursor=cursor, structure=slow, subset=[0], prompt=prompt,
+                                              origin=origin("model"), model_version=0))
         run.ordinal = 97
         import os
         import signal
@@ -432,11 +436,13 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
         monkeypatch.setattr(_native, "draws", lambda *args: [next(fast_sources)])
         for _ in range(3):
             run.batch()
-            while run.workers.depth("fast", "visible", "admit"):
+            while run.workers.depth("fast", "evaluation") or run.archive.feedback_ready() or run.ready_fits:
                 run.accept_results(run.workers.poll(0.1))
         assert run.ordinal >= 100 and run.archive.entry_ids == ["A000001"]
         assert set(run.archive.examples["A000001"]) == {identity}
-        assert affine in {p["structure"] for p in parent_choices(run.parents["A000001"])}
+        assert run.archive.db.execute(
+            "SELECT 1 FROM fitted_proposals WHERE json_extract(data,'$.rewrite.original.structure')=?",
+            (affine,)).fetchone()
         assert run.solver_capacity_skips >= 3
         assert run.solver_capacity_recoveries == 0
         assert run.workers.depth("solver") == 97
@@ -457,7 +463,6 @@ def test_fast_backlog_uses_spare_solver_capacity_and_resumes_once(catalog, tmp_p
     import os
     import signal
 
-    from oeis_learn.attribution import origin
     from oeis_learn.state import replay, saved_status
     from oeis_learn.workers import native_stage
 
@@ -540,9 +545,9 @@ def test_mixed_fast_batch_and_compact_visible_results(catalog, tmp_path):
         assert run.execution_failures == {"invalid_source": 1}
         assert pid == next(s.process.pid for s in run.workers.slots if s.lane == "fast")
         assert run.archive.entry_ids == ["A000001"]
-        from oeis_learn.workers import native_stage
-        rows = native_stage(None, "visible", [dict(prompt=prompt, fit={"ground": s}) for s in [identity, zero]])
-        assert rows[0][0]["wasm"] and rows[1][0] is None and rows[1][1]["exact"] == 1
+        parent = parent_choices(run.parents["A000001"])[0]
+        assert parent["structure"] == identity and parent["score"]["exact"] == len(prompt["terms"])
+        assert run.archive.db.execute("SELECT count(*) FROM fitted_proposals").fetchone() == (2,)
 
 
 def test_reserved_failure_is_counted_without_entering_search(catalog, tmp_path):
@@ -552,9 +557,11 @@ def test_reserved_failure_is_counted_without_entering_search(catalog, tmp_path):
         source = "(program (return (to_bigint (to_control (sub (int 1) $index)))))"
         run.submit(prompt, source)
         run.drain(learn=False)
-        assert run.progress()["execution_failures"] == {"invalid_operation": 1}
+        assert not run.progress()["execution_failures"]
+        assert run.archive.db.execute(
+            "SELECT json_extract(result,'$.stop_reason') FROM recipient_verdicts").fetchone() == ("invalid_operation",)
         parent = parent_choices(run.parents["A000001"])[0]
-        assert parent["score"]["exact"] == 2 and "failures" not in parent["score"]
+        assert parent["score"]["exact"] == 2 and not parent["score"].get("failures")
         assert not run.archive.examples
 
 
@@ -572,7 +579,7 @@ def test_one_batched_edit_keeps_deep_failures_local(catalog, tmp_path, monkeypat
         for prompt, parent in zip(prompts, parents):
             assignment = ["2"] if parent == slot else []
             ground = _native.validate_assignment(parent, assignment)
-            score = json.loads(_native.visible_batch([(ground, prompt["terms"])]))[0][1]
+            score = json.loads(visible_batch([(ground, prompt["terms"])]))[0][1]
             pool = Parents()
             pool.add(dict(structure=parent, assignment=assignment, score=score))
             run.parents[prompt["entry"]] = pool
@@ -580,9 +587,8 @@ def test_one_batched_edit_keeps_deep_failures_local(catalog, tmp_path, monkeypat
         def ordinary_edit_seed(bits):
             if bits == 64:
                 return 99
-            if bits == 3:
-                return 1  # Exercise the ordinary edit lane for this deep-tree fixture.
             return random_bits(bits)
+        monkeypatch.setattr(run.allocation, "stateful", lambda: False)
         monkeypatch.setattr(run.rng, "getrandbits", ordinary_edit_seed)
         monkeypatch.setattr(run.rng, "random", lambda: 0.25)
         monkeypatch.setattr(run.writer, "sample", lambda *args: [identity] * 8)
@@ -607,7 +613,7 @@ def test_one_batched_edit_keeps_deep_failures_local(catalog, tmp_path, monkeypat
         assert run.execution_failures["invalid_edit"] == 1 and len(run.archive.examples) == 8
         sources = run.progress()["proposal_sources"]
         assert [sources[key]["submitted"] for key in ("model", "independent", "edit")] == [8, 8, 7]
-        assert all(row["first_full_solves"] == 0 for row in sources.values())
+        assert not run.progress()["current_discovery"]["full_by_source"]
     with Run(root, dest, "cpu") as run:
         assert run.archive.generation == 1 and run.execution_failures["invalid_edit"] == 1
 
@@ -630,21 +636,20 @@ def test_invalid_visible_index_can_still_supply_a_slotted_edit_parent(catalog, t
         assert run.execution_failures["invalid_operation"] >= 2 and not run.archive.examples
 
 
-def test_index_work_limit_retries_one_subset_and_keeps_partial_parent(catalog, tmp_path, monkeypatch):
+def test_index_work_limit_retries_one_subset_and_keeps_partial_parent(catalog, tmp_path):
     source = "(program (local $c control) (local $x bigint) (loop $c (to_control $index) (set $x (add (get $x) (param.get p0)))) (return (get $x)))"
     indices = [0, 1, 2, 1_000_001, 1_000_002, 1_000_003, 1_000_004, 1_000_005]
     root = catalog({"A000001": [(i, 2*i) for i in indices]})
     with Run(root, tmp_path / "run", "cpu") as run:
-        monkeypatch.setattr(run.rng, "randrange", lambda low, high: high - 1)
-        monkeypatch.setattr(run.rng, "sample", lambda population, count: population[:count])
+        run.retry_seed = f"{4:064x}"  # Cursor one retries positions 0, 1, 2.
         run.propose(run.page()[0], source, source="model")
         run.drain()
         parent = parent_choices(run.parents["A000001"])[0]
         assert parent["assignment"] == ["2"]
         assert parent["score"]["match_mask"] == [True, True, True, False]
-        assert run.execution_failures["resource_exhausted"] == run.execution_failures["fuel_exhausted"] == 1
+        assert run.execution_failures["resource_exhausted"] == run.allocation.counts["subset_retries"] == 1
         assert not run.archive.examples and run.writer.version == 0
-        assert run.progress()["proposal_sources"]["model"] == {"submitted": 1, "first_full_solves": 0}
+        assert run.progress()["proposal_sources"]["model"] == {"submitted": 1}
 
 
 def test_optimizer_refills_only_fast_workers_before_training(catalog, tmp_path, monkeypatch):
@@ -683,36 +688,33 @@ def test_hidden_suffix_does_not_change_visible_search(catalog, tmp_path, monkeyp
 
 def test_policy_receipt_resumes_and_hidden_suffix_cannot_change_allocations(catalog, tmp_path):
     from contextlib import closing
-    from oeis_learn.allocation import Policy
 
-    policy = Policy(bootstrap=4, independent_floor=0.25, adaptive=True, transfer_share=1)
     streams = []
     for i in range(2):
         terms = [(j, j if j < 20 else j + 20 * i) for j in range(100)]
         path = tmp_path / f"policy-{i}"
         root = catalog({"A000001": terms}, name=f"policy-catalog-{i}")
-        with closing(Run(root, path, "cpu", seed=7, current=True, allocation_policy=policy)) as run:
+        with closing(Run(root, path, "cpu", seed=7)) as run:
             prompt, = run.page()
             assert all(x == y for x, y in prompt["terms"])
             for _ in range(50):
-                run.allocation.model(True)
+                run.allocation.stateful()
             saved = run.allocation.snapshot()
             run.save()
-            expected = [run.allocation.model(True) for _ in range(128)]
-        with closing(Run(root, path, "cpu", current=True)) as resumed:
+            expected = [run.allocation.stateful() for _ in range(128)]
+        with closing(Run(root, path, "cpu")) as resumed:
             assert resumed.allocation.snapshot() == saved
-            streams.append([resumed.allocation.model(True) for _ in range(128)])
+            streams.append([resumed.allocation.stateful() for _ in range(128)])
             assert streams[-1] == expected
     assert streams[0] == streams[1]
 
 
 def test_saved_allocation_and_transfer_cannot_change_implicitly(catalog, tmp_path):
     from contextlib import closing
-    from oeis_learn.allocation import Policy
 
     root = catalog({"A000001": [(n, n) for n in range(24)]})
     path = tmp_path / "alloc-state"
-    with closing(Run(root, path, "cpu", current=True, archive_transfer=True, seed=11)) as run:
+    with closing(Run(root, path, "cpu", archive_transfer=True, seed=11)) as run:
         prompt, = run.page()
         run.submit(prompt, "(program (return $index))", source="model")
         run.drain(learn=False)
@@ -721,9 +723,7 @@ def test_saved_allocation_and_transfer_cannot_change_implicitly(catalog, tmp_pat
         assert report["current_discovery"]["behaviors"] == 1
         assert report["allocation"]["counts"]["fit_attempts"] == 1
         run.save()
-    with closing(Run(root, path, "cpu", current=True)) as run:
+    with closing(Run(root, path, "cpu")) as run:
         assert run.archive_transfer and run.progress()["allocation"] == report["allocation"]
-    with pytest.raises(ValueError, match="migration"):
-        Run(root, path, "cpu", current=True, allocation_policy=Policy(independent_floor=0.25))
     with pytest.raises(ValueError, match="migrate"):
-        Run(root, path, "cpu", current=True, archive_transfer=False)
+        Run(root, path, "cpu", archive_transfer=False)

@@ -9,14 +9,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from oeis_learn import state
+from oeis_learn.attribution import origin
+from oeis_learn.evaluation import CurrentArchive
 from oeis_learn.run import Run
-from oeis_learn.state import saved_status
-
-
-def legacy_writer(*args, **kwargs):
-    # Exercise Archive.write_bundle watchdog and timeout paths in isolation.
-    return Run(*args, **dict(kwargs, current=False))
+from oeis_learn.state import RecoveryPoints, saved_status
 
 
 class Clock:
@@ -47,14 +43,14 @@ def test_hourly_save_pauses_stall_timer_and_reports_phases(catalog, tmp_path, st
     root = catalog({"A000001": [(i, i) for i in range(24)]})
     dest, clock = tmp_path / "state", Clock()
     with closing(Run(root, dest, "cpu", clock=clock)) as run, run.timing.watch_stalls():
-        capture = run.archive.capture_loops
+        capture = run.capture
 
-        def slow_capture(probes):
+        def slow_capture():
             assert stall_timer == [10, "cancel"]
             clock.advance(40)
-            return capture(probes)
+            return capture()
 
-        monkeypatch.setattr(run.archive, "capture_loops", slow_capture)
+        monkeypatch.setattr(run, "capture", slow_capture)
         clock.advance(3600)
         assert run.maybe_save()
         assert stall_timer == [10, "cancel", 10]
@@ -66,7 +62,7 @@ def test_hourly_save_pauses_stall_timer_and_reports_phases(catalog, tmp_path, st
     logs = capsys.readouterr()
     assert json.loads(logs.out)["save_generation"] == 1
     messages = [line for line in logs.err.splitlines() if line.startswith("checkpoint generation=1 ")]
-    for phase in ("capture_loops", "pack_parents", "serialize_bundle", "commit_generation", "complete"):
+    for phase in ("publish", "pack_parents", "serialize_bundle", "commit_generation", "complete"):
         assert any(f"phase={phase} " in line for line in messages)
     saved = saved_status(dest)
     assert saved["discovery_clock"]["save_stalls"] == 40
@@ -81,7 +77,7 @@ def test_failed_checkpoint_preserves_exception_and_stall_timer_scope(catalog, tm
             assert stall_timer == [10, "cancel"]
             raise OSError("failed bundle")
 
-        monkeypatch.setattr(run.archive, "write_bundle", fail)
+        monkeypatch.setattr(run.archive, "publish", fail)
         with pytest.raises(OSError, match="failed bundle"):
             run.save()
         assert stall_timer == [10, "cancel", 10]
@@ -98,7 +94,7 @@ def test_run_deadline_and_hourly_save_share_one_generation(catalog, tmp_path, mo
     dest = tmp_path / "timed"
     clock = Clock()
     monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
-    monkeypatch.setattr(run_module, "Run", partial(legacy_writer, clock=clock))
+    monkeypatch.setattr(run_module, "Run", partial(Run, clock=clock))
     monkeypatch.setattr(run_module.signal, "signal", lambda *_: None)
     completed = []
 
@@ -107,14 +103,14 @@ def test_run_deadline_and_hourly_save_share_one_generation(catalog, tmp_path, mo
         run.submit(run.page()[0], "(program (return $index))")
         clock.advance(3600 if len(completed) == 1 else 5)
 
-    publish = state.Archive.write_bundle
+    publish = CurrentArchive.publish
 
     def write(archive, *args):
         clock.advance(2)
         return publish(archive, *args)
 
     monkeypatch.setattr(Run, "batch", batch)
-    monkeypatch.setattr(state.Archive, "write_bundle", write)
+    monkeypatch.setattr(CurrentArchive, "publish", write)
     args = ["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu", "--run-seconds"]
     assert cli.main([*args, "3601", "--proposal-batch-size", "8"]) == 0
     first = saved_status(dest)
@@ -147,13 +143,13 @@ def test_clean_stop_persists_timeout_collected_after_hourly_save(catalog, tmp_pa
         prompt, = run.page()
         run.ordinal = 1
         run.workers.submit("solver", dict(
-            cursor=1, prompt=prompt, structure="(program (return (param.get p0)))",
+            cursor=1, prompt=prompt, origin=origin("model"), model_version=0, structure="(program (return (param.get p0)))",
             subset=[0], stop_at="before_query",
         ))
         active.append(run)
         clock.advance(3600)
 
-    write_bundle = state.Archive.write_bundle
+    write_bundle = CurrentArchive.publish
 
     def write(archive, *args):
         if archive.generation == 0:
@@ -169,9 +165,9 @@ def test_clean_stop_persists_timeout_collected_after_hourly_save(catalog, tmp_pa
     monkeypatch.setattr(Run, "batch", batch)
     # The in-process CLI must leave the test runner's interrupt handlers intact.
     monkeypatch.setattr(runner.signal, "signal", lambda *_: None)
-    monkeypatch.setattr(runner, "Run", partial(legacy_writer, clock=clock))
+    monkeypatch.setattr(runner, "Run", partial(Run, clock=clock))
     monkeypatch.setattr(runner, "Workers", partial(Workers, handler=solver_stall))
-    monkeypatch.setattr(state.Archive, "write_bundle", write)
+    monkeypatch.setattr(CurrentArchive, "publish", write)
     monkeypatch.setenv("OEIS_TEST_READY", str(tmp_path / "started"))
     assert cli.main(["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu",
                      "--run-seconds", "3601", "--solver-fit-seconds", "0.1",
@@ -201,13 +197,13 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(
     def batch(run):
         for cursor, prompt in enumerate(run.page(), 1):
             run.ordinal = cursor
-            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, subset=[0],
+            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, subset=[0], origin=origin("model"), model_version=0,
                 structure="(program (return (param.get p0)))",
                 stop_at="before_query" if cursor == 1 else None))
         active.append(run)
         clock.advance(1)
 
-    write_bundle = state.Archive.write_bundle
+    write_bundle = CurrentArchive.publish
 
     def write(archive, *args):
         # Neither publication nor the drain between them may rearm it.
@@ -223,12 +219,12 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(
 
     with monkeypatch.context() as patch:
         patch.setattr(runner, "Workers", partial(Workers, handler=solver_stall))
-        patch.setattr(state.Archive, "write_bundle", write)
+        patch.setattr(CurrentArchive, "publish", write)
         patch.setenv("OEIS_TEST_READY", str(tmp_path / "started"))
         if entrypoint == "cli":
             patch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
             patch.setattr(runner.signal, "signal", lambda *_: None)
-            patch.setattr(runner, "Run", partial(legacy_writer, clock=clock))
+            patch.setattr(runner, "Run", partial(Run, clock=clock))
             patch.setattr(Run, "batch", batch)
             assert cli.main(["run", "--catalog", str(root), "--state", str(dest), "--device", "cpu",
                              "--run-seconds", "1", "--solver-fit-seconds", "0.1",
@@ -345,20 +341,14 @@ def test_elapsed_includes_both_durable_writes_once(catalog, tmp_path, monkeypatc
     dest = tmp_path / "run"
     clock = Clock()
     with monkeypatch.context() as patch:
-        original_bundle = state.Archive.write_bundle
-        original_commit = state.Archive.commit_generation
+        install = RecoveryPoints._install
 
-        def bundle(self, *args):
-            result = original_bundle(self, *args)
-            clock.advance(7)
+        def delayed_install(self, path):
+            result = install(self, path)
+            clock.advance({"learner": 7, "work": 3}[path.name])
             return result
 
-        def commit(self, *args):
-            original_commit(self, *args)
-            clock.advance(3)
-
-        patch.setattr(state.Archive, "write_bundle", bundle)
-        patch.setattr(state.Archive, "commit_generation", commit)
+        patch.setattr(RecoveryPoints, "_install", delayed_install)
         with Run(root, dest, "cpu", clock=clock) as r:
             prompt = r.page()[0]
             r.submit(prompt, "(program (return $index))")
@@ -367,9 +357,9 @@ def test_elapsed_includes_both_durable_writes_once(catalog, tmp_path, monkeypatc
     for _ in range(2):
         clock.advance(9000)
         s = saved_status(dest)
-        assert s["elapsed_seconds"] == 60 and s["new_full_solves_per_hour"] == 60
+        assert s["discovery_clock"]["active_seconds"] == 60 and s["new_full_solves_per_hour"] == 60
         with Run(root, dest, "cpu", clock=clock) as r:
-            assert r.progress()["elapsed_seconds"] == 60
+            assert r.progress()["discovery_clock"]["active_seconds"] == 60
             assert r.progress()["new_full_solves_per_hour"] == 60
             assert r.writer.version == 1 and r.learner.optimizer.state
 
@@ -383,7 +373,7 @@ def test_periodic_current_save_restores_last_step_after_uncommitted_update(catal
     root = catalog({"A000001": [(i, i + (i == 9)) for i in range(24)],
                     "A000002": [(i, i) for i in range(30)]})
     state = tmp_path / "new"
-    options = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1, clock=clock,
+    options = dict(fast_workers=1, solver_workers=1, check_workers=1, clock=clock,
                    training_batch_size=8)
     run = Run(root, state, "cpu", seed=3, **options)
     try:

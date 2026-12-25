@@ -1,10 +1,20 @@
 import json
 import sqlite3
 
+import pytest
+
 from fixtures.learner import command, sample_tokens
 from fixtures.queues import take_job
-from oeis_learn import _native
+from fixtures.visible import visible_batch
+from oeis_learn import _native, matching, qualification
 from oeis_learn.run import Run
+
+
+def frozen_value(source, assignment, index):
+    executable = _native.frozen_package(source, assignment)
+    answer, = json.loads(_native.execute_frozen(executable, _native.guest_bytes(), [index]))
+    assert answer["outcome"] == "value"
+    return answer["value"]
 
 
 def test_edit_and_held_out_recurrence_control(catalog, tmp_path, discovery_yield, monkeypatch):
@@ -18,6 +28,7 @@ def test_edit_and_held_out_recurrence_control(catalog, tmp_path, discovery_yield
         run.drain(learn=False)
         assert witness["entry"] not in run.archive.examples
         with monkeypatch.context() as patch:
+            patch.setattr(run.allocation, "stateful", lambda: True)
             patch.setattr(run.rng, "getrandbits", lambda bits: 8 if bits == 64 else 0)
             _, (source, subset), tags = run.edit_proposals([witness], [0])[0]
         assert subset == list(range(20)) and tags["operation"] == "stateful_mutation"
@@ -25,8 +36,13 @@ def test_edit_and_held_out_recurrence_control(catalog, tmp_path, discovery_yield
         run.drain()
         assert run.archive.full == 1 and run.writer.version > 0
         fit, = json.loads(_native.fit_batch([(source, witness["terms"])], True))
-        index, actual, neutral = _native.stateful_witness(source, fit["assignment"], [i for i, _ in witness["terms"]])
-        assert actual == dict(witness["terms"])[index] and int(actual) != int(neutral)
+        # Keep the fitted initial state and loop bound, changing only the update.
+        update = "(add (add (add (get $b0) (get $b0)) (get $b0)) (param.get p0))"
+        assert update in source
+        neutral = source.replace(update, "(get $b0)")
+        actual = frozen_value(source, fit["assignment"], "4")
+        assert actual == dict(witness["terms"])["4"] == "40"
+        assert frozen_value(neutral, [], "4") == "0"
 
         # The G58 order-three reference chose these coefficients on the visible
         # recurrence only. The audit is the first use of its reserved continuation.
@@ -38,27 +54,32 @@ def test_edit_and_held_out_recurrence_control(catalog, tmp_path, discovery_yield
 
         binding = [y for _, y in control["terms"][:3]] + ["7", "-5"]
         ground = _native.validate_assignment(candidate, binding)
-        (_, score), = json.loads(_native.visible_batch([(ground, control["terms"])]))
+        (_, score), = json.loads(visible_batch([(ground, control["terms"])]))
         assert score["exact"] == 20
         run.ordinal += 1
-        run.workers.submit("visible", dict(cursor=run.ordinal, prompt=control, subset=list(range(20)),
-            structure=candidate, origin=origin("independent"),
-            fit=dict(structure=candidate, ground=ground, assignment=binding, outcome="fitted")))
+        run.archive.enqueue([dict(run=run.run_id, cursor=run.ordinal, entry=control["entry"], solver="fast",
+                                  model_version=run.writer.version, policy=run.allocation.identity,
+                                  origin=origin("independent"), rng_ref="reference",
+                                  structure=candidate, assignment=binding)])
         run.drain()
         assert run.archive.entry_ids == ["A003462"] and run.parents[control["entry"]].perfect
     passed, = json.loads(command("replay", "--catalog", root, "--state", state, "--entry", "A003462").stdout)
-    assert passed["outcome"] == "pass" and [int(x) for x in passed["checked_indices"]] == list(range(100))
+    assert passed["outcome"] == "pass" and passed["ordinals"] == [0, 100]
+    assert passed["recorded"]["matched"] == passed["executed"] == 100
     with Run(root, state, "cpu", solver_workers=1, check_workers=1) as resumed:
         assert resumed.archive.entry_ids == ["A003462"] and resumed.writer.version > 0
-        assert resumed.tags.rows["stateful_mutation"]["first_full"] == 1
+        assert resumed.progress()["current_discovery"]["by_strategy"]["stateful_mutation"] == 1
 
 
 def test_neutralizing_a_loop_update_keeps_the_remaining_bound_slot():
     source = ("(program (local $a bigint) (local $c control) (loop $c (control 1) (set $a (param.get p0))) "
               "(return (add (get $a) (param.get p1))))")
-    assert _native.stateful_witness(source, ["7", "13"], ["-4"]) == ("-4", "20", "13")
-    dead = source.replace("(return", "(set $a (int 0)) (return")
-    assert _native.stateful_witness(dead, ["7", "13"], ["-4"]) is None
+    neutral = source.replace("(set $a (param.get p0))", "(set $a (get $a))").replace("p1", "p0")
+    assert frozen_value(source, ["7", "13"], "-4") == "20"
+    assert frozen_value(neutral, ["13"], "-4") == "13"
+    for program, values in ((source, ["7", "13"]), (neutral, ["13"])):
+        dead = program.replace("(return", "(set $a (int 0)) (return")
+        assert frozen_value(dead, values, "-4") == "13"
 
 
 def test_discovery_and_replay(catalog, tmp_path, monkeypatch):
@@ -94,10 +115,11 @@ def test_discovery_and_replay(catalog, tmp_path, monkeypatch):
             ).stdout
         )
         verified = [row for row in rows if row["outcome"] == "pass"]
-        assert len(verified) >= 2
+        assert verified and len(verified) == len(rows)
         for row in verified:
-            assert row["outcome"] == "pass" and row["kind"] == kind
-            assert row["checked_indices"] == [str(i) for i, _ in terms[:count]]
+            assert qualification.current_band(row["recorded"]["matched"]) == kind
+            assert row["ordinals"] == [0, count]
+            assert row["executed"] == row["recorded"]["matched"] == count
     assert command(
         "replay", "--state", state, "--catalog", path, "--entry", "A000000", ok=False
     ).returncode
@@ -109,10 +131,7 @@ def test_discovery_and_replay(catalog, tmp_path, monkeypatch):
         "replay", "--catalog", path, "--state", state, "--entry", "A000001", ok=False
     )
     assert proc.returncode != 0
-    conflicts = json.loads(proc.stdout)
-    assert conflicts and all(row["outcome"] == "source_conflict" and row["replay_changed"] for row in conflicts)
-    assert all(row["executed"] == 0 and "projection digest" in row["detail"] for row in conflicts)
-    assert any(row["recorded"]["eligible"] and row["recorded"]["matched"] == 100 for row in conflicts)
+    assert "wrong original source snapshot" in proc.stderr
 
 
 def test_installed_cold_start(catalog, tmp_path):
@@ -178,32 +197,27 @@ def test_installed_cold_start(catalog, tmp_path):
             proc.wait()
 
 
-def check_live(reader, prompt, structure, executable):
-    from oeis_learn.workers import native_stage
-
-    job = dict(prompt=prompt, fit=dict(structure=structure, assignment=[]), executable=executable)
-    result, = native_stage(reader, "admit", [job])
-    return result
-
-
-def check_source(reader, entry, executable):
-    return json.loads(reader.qualify(entry, reader.revision, executable, _native.guest_bytes()))
-
-
-def test_checker_binds_the_writer_target_to_the_frozen_package(catalog):
-    pairs = [(i, i) for i in range(12)]
-    reader = _native.CatalogReader(str(catalog({"A000001": pairs})))
+def source_receipt(reader, entry, visible, checked):
+    """Validate the actual source and each supplied index against its authenticated range."""
     identity = "(program (return $index))"
-    exe, _ = json.loads(_native.visible_batch([(identity, [("0", "0")])]))[0]
-    prompt = json.loads(reader.prompt("A000001"))
-    rejected, failures = check_live(reader, prompt, "(program (return (int 0)))", exe)
-    accepted, healthy = check_live(reader, prompt, identity, exe)
-    assert rejected is None and failures == {"invalid_source": 1}
-    assert accepted["structure"] == identity and not healthy
+    binding = bytes(_native.binding_identity(identity, [], _native.frozen_package(identity, []), _native.guest_bytes()))
+    receipt, _, _ = json.loads(reader.source_prefix(entry, visible, "", 0, binding, "[]"))
+    _, count, _ = json.loads(reader.source_prefix(
+        entry, visible, receipt["source_id"], len(checked), binding, "[]", checked))
+    assert count == receipt["count"] == len(checked)
+    return receipt
+
+
+def test_checker_binds_the_writer_target_to_the_frozen_package():
+    identity = "(program (return $index))"
+    package = _native.frozen_package(identity, [])
+    guest = _native.guest_bytes()
+    with pytest.raises(ValueError):
+        _native.binding_identity("(program (return (int 0)))", [], package, guest)
+    assert _native.binding_identity(identity, [], package, guest)
 
 
 def test_old_width_exclusion_uses_the_pinned_main_entry(tmp_path):
-    import pytest
     from workstation_smoke import check_pinned_main
 
     check_pinned_main(tmp_path)
@@ -219,8 +233,6 @@ def test_raw_cardinality_identity_and_prefix(catalog):
     raw = b"-2 -2\n0 0\n3 3\n140 140\n"
     (root / "data").write_bytes(raw)
     digest = hashlib.sha256(raw).hexdigest()
-    identity = "(program (return $index))"
-    exe = json.dumps(json.loads(_native.visible_batch([(identity, [("0", "0")])]))[0][0])
     for count, oid, reasons, valid in [
         (100, digest, ["table"], False),
         (4, "0" * 64, ["table"], False),
@@ -236,41 +248,33 @@ def test_raw_cardinality_identity_and_prefix(catalog):
         page = json.loads(reader.page("", 1))[0]
         if valid:
             assert page["prompt"]["terms"] == [["0", "0"]]
-            assert check_source(reader, "A000001", exe)["checked_indices"] == ["0", "3", "140"]
+            receipt = source_receipt(reader, "A000001", page["prompt"]["terms"], ["-2", "0", "3", "140"])
+            assert receipt["prompt_start"] == 1 and receipt["verified_end"]
         else:
             assert page["error"]
-            assert check_source(reader, "A000001", exe)["stop_reason"] == "source_conflict"
+            with pytest.raises(ValueError):
+                source_receipt(reader, "A000001", [("0", "0")], [])
 
 
 def test_replacement_worker_uses_submitted_revision_and_rules(catalog, tmp_path):
-    import pytest
-    from oeis_learn.state import Archive
-    from oeis_learn.workers import native_stage
+    from contextlib import closing
+    from oeis_learn.tested import TestedStore
 
     root = catalog({"A000001": [(0, 0), (1, 1)]})
-    original = _native.CatalogReader(str(root))
-    prompt = json.loads(original.page("", 1))[0]["prompt"]
+    snapshot = matching.project_catalog(root, tmp_path / "prompts")
     identity = "(program (return $index))"
-    exe, _ = json.loads(_native.visible_batch([(identity, prompt["terms"])]))[0]
-    job = dict(prompt=prompt, fit=dict(structure=identity, assignment=[]), executable=exe)
+    package = json.loads(_native.frozen_package(identity, []))
+    guest = _native.guest_bytes()
+    first = _native.binding_identity(identity, [], json.dumps(package), guest)
+    package["rules"]["fuel"] -= 1
+    assert _native.binding_identity(identity, [], json.dumps(package), guest) != first
     (root / "snapshot.json").write_text('{"commit":"replacement"}')
-    replacement = _native.CatalogReader(str(root))
-    with pytest.raises(ValueError, match="revision"):
-        native_stage(replacement, "admit", [job])
-    discovery, _ = check_live(original, prompt, identity, exe)
-    archive = Archive(tmp_path / "foreign", replacement.revision)
-    try:
-        with pytest.raises(ValueError, match="revision"):
-            archive.accept(discovery)
-        assert archive.entry_ids == [] and not archive.pending
-    finally:
-        archive.close()
-    exe["rules"]["fuel"] += 1
-    assert check_live(original, prompt, identity, exe) == (None, {"invalid_source": 1})
+    with closing(TestedStore(tmp_path / "cache.sqlite")) as cache:
+        with pytest.raises(ValueError, match="snapshot"):
+            qualification.OriginalVerifier(root, snapshot, cache)
 
 
 def test_row_error_is_local_and_empty_pass_reports_source(catalog, tmp_path):
-    import pytest
 
     root = catalog({"A000001": [(0, 0), (1, 1)], "A000002": [(0, 0), (1, 1)]})
     with sqlite3.connect(root / "inventory.sqlite") as db:
@@ -320,8 +324,6 @@ def test_catalog_checks_authoritative_objects_on_both_read_paths(catalog):
     (root / "cached").write_bytes(raw)
     oid = hashlib.sha256(raw).hexdigest()
     main = "a" * 40
-    source = "(program (return $index))"
-    package = json.dumps(json.loads(_native.visible_batch([(source, [("0", "0")])]))[0][0])
     with sqlite3.connect(root / "inventory.sqlite") as db:
         db.execute("CREATE TABLE objects(path TEXT PRIMARY KEY, oid TEXT, bytes INTEGER, error TEXT, storage TEXT)")
         db.execute("UPDATE entries SET entry_oid=?", (main,))
@@ -339,12 +341,13 @@ def test_catalog_checks_authoritative_objects_on_both_read_paths(catalog):
                 reader = _native.CatalogReader(str(root))
                 bad, good = json.loads(reader.page("", 8))
                 assert bad["error"] and good["prompt"]
-                assert check_source(reader, "A000001", package)["stop_reason"] == "source_conflict"
+                with pytest.raises(ValueError):
+                    source_receipt(reader, "A000001", [("0", "0")], [])
             db.execute("UPDATE processed SET result=json_set(result,?,?) WHERE aid='A000001'", (field, original))
             db.commit()
     reader = _native.CatalogReader(str(root))
-    evidence = check_source(reader, "A000001", package)
-    assert evidence["checked_indices"] == ["0", "3", "140"] and evidence["stop_reason"] == "source_end"
+    evidence = source_receipt(reader, "A000001", [("0", "0")], ["0", "3", "140"])
+    assert evidence["verified_end"]
 
 
 def test_bad_keys_progress_across_pages_and_passes(catalog, tmp_path):
@@ -399,8 +402,6 @@ def test_complete_projection_bound_to_receipt_or_original(catalog):
     root = catalog({"A000001": raw, "A000002": healthy})
     original = "".join(f"{i} {v}\n" for i, v in raw).encode()
     (root / "pinned").write_bytes(original)
-    identity = "(program (return $index))"
-    exe = json.dumps(json.loads(_native.visible_batch([(identity, [("0", "0")])]))[0][0])
     with sqlite3.connect(root / "inventory.sqlite") as db:
         saved = json.loads(db.execute("SELECT result FROM processed WHERE aid='A000001'").fetchone()[0])
         saved.update(values=[str(v) for _, v in healthy], raw_path="pinned",
@@ -413,10 +414,10 @@ def test_complete_projection_bound_to_receipt_or_original(catalog):
             bad, good = json.loads(reader.page("", 8))
             assert bad["error"] and good["prompt"]
             assert json.loads(reader.page("", 8)) == [bad, good]
-            assert check_source(reader, bad["entry"], exe)["stop_reason"] == "source_conflict"
-            admitted, failures = check_live(reader, good["prompt"], identity, json.loads(exe))
-            assert admitted["kind"] == "100-999" and not failures
-            assert check_source(reader, good["entry"], exe)["eligible"]
+            indices = [str(i) for i, _ in healthy]
+            with pytest.raises(ValueError):
+                source_receipt(reader, bad["entry"], good["prompt"]["terms"], indices)
+            assert source_receipt(reader, good["entry"], good["prompt"]["terms"], indices)["verified_end"]
         saved["values"][-1] = "100"
         db.execute("UPDATE processed SET result=? WHERE aid='A000001'", (json.dumps(saved),))
     assert json.loads(_native.CatalogReader(str(root)).page("", 1))[0]["prompt"]
@@ -434,7 +435,7 @@ def test_refinement_uses_a_visible_miss_and_preserves_the_independent_control(ca
         run.drain(learn=False)
         assert not run.archive.entry_ids
         seed = next(i for i in range(64) if "(mul " in _native.edits([(parent, 20, i, False)], [0], [0])[0][0])
-        monkeypatch.setattr(run.rng, "getrandbits", lambda _: 0)
+        monkeypatch.setattr(run.allocation, "stateful", lambda: True)
         monkeypatch.setattr(run, "edit_input", lambda prompt, p: (p["structure"], 20, seed, False))
         for _, (prompt, (source, positions, retry), tags) in run.edit_proposals(prompts, range(2)).items():
             assert retry >= 2 and tags["operation"] == "stateful_mutation"

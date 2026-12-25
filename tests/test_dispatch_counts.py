@@ -16,21 +16,20 @@ def test_dispatch_counts_and_order(fast_only):
     timing = CoordinatorTiming(True)
     with closing(Workers(None, timing=timing, fast_workers=3, solver_workers=1, check_workers=2)) as pool:
         pool._send = lambda *_: None
-        pool.ordinary_since_optional = 8
         pool.dispatch(fast_only=fast_only)
         assert timing.counters["lane_count_slots"] == 0
         pool.submit("fast", {"cursor": -1})
         pool.dispatch()
         timing.counters.clear()
-        for stage, n in (("fast", 7), ("visible", 6), ("cross_admit", 3)):
+        for stage, n in (("fast", 7), ("evaluation", 6)):
             for i in range(n):
                 pool.submit(stage, {"cursor": i})
         pool.dispatch(fast_only=fast_only)
         assert [[j["cursor"] for j in s.active] for s in pool.slots] == [
             [-1], [0, 1, 2, 3], [4, 5, 6], [],
-            [] if fast_only else [0], [] if fast_only else list(range(6))]
+            [] if fast_only else [0, 1, 2], [] if fast_only else [3, 4, 5]]
         if not fast_only:
-            assert [pool.slots[i].stage for i in (4, 5)] == ["cross_admit", "visible"]
+            assert [pool.slots[i].stage for i in (4, 5)] == ["evaluation", "evaluation"]
         assert timing.counters["lane_count_slots"] == len(pool.slots) * (1 if fast_only else 2)
 
 
@@ -39,7 +38,7 @@ def test_worker_handoffs_report_latency_for_each_lane(monkeypatch):
     timing = CoordinatorTiming(True)
     with closing(Workers(None, fast_workers=1, solver_workers=1, check_workers=1,
                          handler=handle, timing=timing)) as pool:
-        stages = ("fast", "solver", "visible")
+        stages = ("fast", "solver", "evaluation")
         for i, stage in enumerate(stages):
             pool.submit(stage, dict(cursor=i, block=False))
         results = run_jobs(pool, timeout=30)
@@ -54,26 +53,20 @@ def test_worker_handoffs_report_latency_for_each_lane(monkeypatch):
                 assert sum(report["histograms"][stage + "." + metric].values()) == 1
 
 
-def test_mixed_check_opportunities_skip_busy_slot_and_preserve_direct_priority():
+def test_checks_skip_busy_slots_and_keep_order_across_batches():
     with closing(Workers(None, check_workers=2)) as pool:
         pool._send = lambda *_: None
-        pool.submit("admit", {"cursor": 99})
+        pool.submit("evaluation", {"cursor": 99})
         pool.dispatch()
-        pool.ordinary_since_optional = 6
-        for stage, n in (("admit", 4), ("visible", 8), ("cross_admit", 3)):
-            for i in range(n):
-                pool.submit(stage, {"cursor": i})
+        for i in range(11):
+            pool.submit("evaluation", {"cursor": i})
         slow, free = pool.slots[-2:]
-        observed = []
-        for _ in range(6):
+        for batch in (range(8), range(8, 11)):
             pool.dispatch()
             jobs = [free.active.popleft() for _ in range(len(free.active))]
-            observed.append((free.stage, [job["cursor"] for job in jobs]))
+            assert [job["cursor"] for job in jobs] == list(batch)
             assert list(slow.active) == [{"cursor": 99}]
-        assert observed == [
-            ("admit", [0, 1]), ("cross_admit", [0]), ("admit", [2, 3]),
-            ("visible", list(range(6))), ("cross_admit", [1]), ("visible", [6, 7])]
-        assert waiting(pool, "cross_admit") == [{"cursor": 2}]
+        assert not waiting(pool, "evaluation")
 
 
 def test_queue_service_and_busy_slot_clocks_are_distinct(monkeypatch):
@@ -83,10 +76,10 @@ def test_queue_service_and_busy_slot_clocks_are_distinct(monkeypatch):
     monkeypatch.setattr(handoffs, "monotonic_ns", lambda: now)
     metrics = handoffs.Handoffs()
     job = {"cursor": 7}
-    slot = SimpleNamespace(stage="visible", lane="check", incarnation=1, metric_batch=0,
+    slot = SimpleNamespace(stage="evaluation", lane="check", incarnation=1, metric_batch=0,
                            active=deque(), process=SimpleNamespace(pid=4))
     pool = SimpleNamespace(slots=[slot], queue_depths=dict, next_stage=lambda lane: None)
-    metrics.arrival("visible", job)
+    metrics.arrival("evaluation", job)
     now = 5
     slot.active.append(job)
     metrics.dispatched(slot, [job])
@@ -97,9 +90,9 @@ def test_queue_service_and_busy_slot_clocks_are_distinct(monkeypatch):
     metrics.reply(slot, "done", [None], 26)
     slot.active.clear()
     row = metrics.snapshot(pool)
-    assert row["counts"]["visible.busy_slot_ns"] == 29
+    assert row["counts"]["evaluation.busy_slot_ns"] == 29
     for name, duration in (("queue", 5), ("delivery", 4), ("native", 16), ("collection", 8)):
-        assert row["histograms"][f"visible.{name}_ns"] == {duration.bit_length(): 1}
+        assert row["histograms"][f"evaluation.{name}_ns"] == {duration.bit_length(): 1}
     assert row["recent"][0]["cursor"] == 7
     check = row["pools"]["check"]
     assert check["busy_worker_s"] == 16 / 1e9
@@ -107,7 +100,7 @@ def test_queue_service_and_busy_slot_clocks_are_distinct(monkeypatch):
     assert check["handler_delay_s"] == 8 / 1e9
     assert check["p95_queue_ms"] == 5 / 1e6
     assert check["p95_wait_ms"] >= 10 / 1e6
-    assert row["cap"] == 8 and row["split"] == [0, 0, 1]
+    assert row["split"] == [0, 0, 1]
     now = 60_000_000_000
     metrics.transition(pool)
     assert metrics.snapshot(pool)["windows"][-1]["seconds"] == 60
@@ -132,7 +125,7 @@ def test_recovery_accounts_for_timeout_loss_and_handler_fault_without_losing_pee
     timing = CoordinatorTiming(True)
     with closing(Workers(None, fast_workers=1, solver_workers=1, check_workers=1, handler=fault_handler,
                          timing=timing, solver_fit_seconds=.5)) as pool:
-        for i, (stage, fault) in enumerate([("solver", "timeout"), ("fast", "lost"), ("visible", "handler")]):
+        for i, (stage, fault) in enumerate([("solver", "timeout"), ("fast", "lost"), ("evaluation", "handler")]):
             pool.submit(stage, dict(cursor=i, fault=fault))
             pool.submit(stage, dict(cursor=i+3))
         results = run_jobs(pool, timeout=30)
@@ -140,18 +133,17 @@ def test_recovery_accounts_for_timeout_loss_and_handler_fault_without_losing_pee
         assert sorted(job["cursor"] for _, job, _, _ in results) == list(range(6))
         assert sorted(answer for _, _, answer, error in results if error is None) == [3, 4, 5]
         failed = [row for row in results if row[-1] is not None]
-        timing.solver.complete(2, 100, "fitted")
-        owner = SimpleNamespace(workers=pool, timing=timing, current=False, timeout_receipts=[], worker_failure_causes=Counter(),
+        owner = SimpleNamespace(workers=pool, timing=timing, timeout_receipts=[], worker_failure_causes=Counter(),
+                                allocation=SimpleNamespace(counts=Counter()), advance_evaluation=lambda _: None,
                                 worker_failures=0, execution_failures=Counter())
         Run.accept_results(owner, failed)
-        assert not timing.solver.pending
         assert pool.flow["solver.wall_timeouts"] == 1
         assert owner.worker_failure_causes == {"solver_wall_timeout": 1, "worker_loss": 1, "handler_error": 1}
         assert owner.worker_failures == 3 and pool.tested_metrics["fit.transient"] == 2
         assert owner.timeout_receipts[0]["attempt"]["cursor"] == 0
         report = timing.handoffs.snapshot(pool)
         assert report["counts"]["solver.assigned"] == report["counts"]["fast.assigned"] == 3
-        assert report["counts"]["visible.assigned"] == 2
+        assert report["counts"]["evaluation.assigned"] == 2
         assert report["counts"]["solver.busy_slot_ns"] >= 500_000_000
         assert report["pools"]["solver"]["failures"] == {"solver_wall_timeout": 1}
         assert report["pools"]["fast"]["failures"] == {"worker_loss": 1}
@@ -211,11 +203,11 @@ def test_deferral_and_queue_age_survive_snapshot(monkeypatch):
     timing = CoordinatorTiming(True)
     with closing(Workers(None, fast_workers=1, solver_workers=1, check_workers=1,
                          handler=handle, timing=timing)) as pool:
-        pool.submit("visible", dict(cursor=4, block=False))
+        pool.submit("evaluation", dict(cursor=4, block=False))
         before = pool.pending()
-        timing.handoffs.deferred(pool, ("fast", "visible"))
+        timing.handoffs.deferred(pool, ("fast", "evaluation"))
         report = timing.handoffs.snapshot(pool)
-        assert report["split"] == [1, 1, 1] and report["cap"] == 8
+        assert report["split"] == [1, 1, 1]
         assert report["pools"]["check"]["oldest_wait_ms"] > 0
         assert report["pools"]["check"]["deferrals"] == 1
         assert report["pools"]["fast"]["deferrals"] == 0
@@ -244,7 +236,6 @@ def test_worker_service_is_counted_once_across_boundary(monkeypatch, cause):
         pool.timing = CoordinatorTiming(True)
         pool.timing.handoffs = metrics
         pool.flow = Counter()
-        pool.track_audit = lambda *args: None
         now = 75 * 10**9
         result, = Workers.receive(pool, slot, "done", [None], (70 * 10**9, "broken"))
         assert result[-1] == "broken"
@@ -266,7 +257,7 @@ def test_worker_service_is_counted_once_across_boundary(monkeypatch, cause):
 # A real stopped subprocess and a two-second wall clock must not compete
 # with simultaneous worker startups in other xdist processes.
 @pytest.mark.serial
-@pytest.mark.parametrize("stage,stall", [("fast", "partial"), ("visible", "before"), ("solver", "before")])
+@pytest.mark.parametrize("stage,stall", [("fast", "partial"), ("evaluation", "before"), ("solver", "before")])
 def test_stalled_transport_replaced_once(monkeypatch, stage, stall):
     from oeis_learn import workers
     from worker_fixture import stalled_transport
@@ -319,36 +310,6 @@ def test_profile_transport_and_flow(monkeypatch):
             assert sum(got["histograms"]["fast."+key].values()) > 0
 
 
-def test_admission_split_in_worker_flow(tmp_path, monkeypatch, catalog):
-    import json
-    from oeis_learn import _native
-    root = catalog({"A000001": [(i,i) for i in range(30)]})
-    reader = _native.CatalogReader(str(root))
-    prompt = json.loads(reader.prompt("A000001"))
-    source = "(program (return (add $index (param.get p0))))"
-    package = json.loads(_native.frozen_package(source, ["0"]))
-    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
-    monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
-    with closing(Workers(str(root), fast_workers=1, solver_workers=1, check_workers=1,
-                         timing=CoordinatorTiming(True))) as pool:
-        pool.tested_path = str(tmp_path/"tested")
-        pool.submit("admit", dict(cursor=0, prompt=prompt, fit=dict(structure=source, assignment=["0"]),
-                                  executable=package))
-        assert run_jobs(pool)[0][3] is None
-        assert pool.flow["admit.comparison.skipped"] == 1
-        assert pool.flow["admit.comparison.calls"] == pool.flow["cache.comparison.write_bytes"] == 0
-        assert pool.flow["admit.qualification.calls"] == 1
-        for i, stage in enumerate(("admit", "cross_admit"), 1):
-            pool.submit(stage, dict(cursor=i, prompt=prompt, fit=dict(structure=source, assignment=["0"]),
-                                    executable=package, compare_rewrites=True))
-            assert run_jobs(pool)[0][3] is None
-            for name in ("simplification", "comparison", "qualification"):
-                assert pool.flow[stage+"."+name+".wall_ns"] > 0
-                assert pool.flow[stage+"."+name+".cpu_ns"] > 0
-        assert pool.flow["cache.comparison.write_bytes"] > 0
-        assert pool.flow["cross_admit.comparison.reused"] == 1
-
-
 @pytest.mark.parametrize("outcome", ["done", "retired"])
 def test_batch_replies_delivered_after_pause_belong_to_service_windows(monkeypatch, outcome):
     from oeis_learn import handoffs
@@ -360,7 +321,7 @@ def test_batch_replies_delivered_after_pause_belong_to_service_windows(monkeypat
     metrics = handoffs.Handoffs(window_s=5)
     scaler = StartupScaler(4)
     slot = Slot("check", SimpleNamespace(pid=4),
-                stage="cross_admit", active=deque([{"cursor": 3}, {"cursor": 4}]), running=True)
+                stage="evaluation", active=deque([{"cursor": 3}, {"cursor": 4}]), running=True)
     pool = SimpleNamespace(slots=[slot], queue_depths=dict, next_stage=lambda lane: None, add_worker=pytest.fail)
     monkeypatch.setattr(handoffs.WorkerResources, "sample", lambda *args, **kwargs: None)
     metrics.dispatched(slot, slot.active)

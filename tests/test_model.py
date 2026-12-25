@@ -15,11 +15,10 @@ def test_compact_model_reproduces_fixed_scores_in_a_clean_directory(catalog, tmp
     import shutil
     import subprocess
     import sys
-    from contextlib import closing
 
     from oeis_learn.learning import targets
     from oeis_learn.run import Run
-    from oeis_learn.state import open_reader, validate_model_publication
+    from oeis_learn.state import RecoveryPoints
 
     root = catalog({"A000001": [(i, i) for i in range(-2, 22)]})
     state, clean = tmp_path / "state", tmp_path / "clean"
@@ -32,12 +31,17 @@ def test_compact_model_reproduces_fixed_scores_in_a_clean_directory(catalog, tmp
             memory, padding = run.learner.encode([prompt])
             expected = run.writer(targets([row], "cpu")[0], memory, padding)
         run.save()
+        run.update_learner(1)
         run.save()
-    snapshot = state / "model-00000001.pt"
-    assert not (state / "generation-00000001.pt").exists()
+        run.update_learner(1)
+    points = RecoveryPoints(state)
+    record, _ = points.record(1, require_learner=False)
+    snapshot = points.scoring_path(record)
+    assert not (points.root / record["learner"]).exists()
     data = torch.load(snapshot, weights_only=True)
-    with closing(open_reader(state)) as db:
-        validate_model_publication(db, data)
+    model, digest, summary = points.scoring_model(record)
+    assert model.writer.version == summary["model_version"] == 1
+    assert digest == record["compact_weights_sha256"]
     assert set(data) == {"format", "publication", "compatibility", "encoder", "writer"}
     clean.mkdir()
     shutil.copyfile(snapshot, clean / "model.pt")
@@ -254,6 +258,9 @@ def test_resume_preserves_mixed_width_updates():
         revision = "fixture"
         examples = 32
 
+        def __init__(self):
+            self.labels = []
+
         def sample_examples(self, rng, size):
             for i in range(size):
                 n = rng.randrange(20)
@@ -265,7 +272,16 @@ def test_resume_preserves_mixed_width_updates():
                     )
                 )
                 terms = [(str(x - 3), str((-123456789) ** x)) for x in range(n + 1)]
-                yield str(n), (terms, target, i * 20)
+                yield str(n), (terms, target, i / (i + 4))
+
+        def receipt(self, entry, row):
+            self.labels.append(row[1])
+            return entry
+
+        def apply(self, sampled, version, step):
+            assert sampled
+            step()
+            return True
 
     with torch.random.fork_rng():
         torch.manual_seed(731)
@@ -281,9 +297,9 @@ def test_resume_preserves_mixed_width_updates():
             rng.setstate(draw)
             steps = []
             for sizes in ((8, 8), (8, 8, 8, 8)):
-                labels = []
-                model.update(Examples(), rng, sizes, observe=labels.append)
-                steps.append((labels, rng.getstate(), torch.random.get_rng_state()))
+                examples = Examples()
+                model.update(examples, rng, sizes)
+                steps.append((examples.labels, rng.getstate(), torch.random.get_rng_state()))
                 steps.append([t.grad.detach().clone() for t in model.parameters])
             return steps, model.capture()
 

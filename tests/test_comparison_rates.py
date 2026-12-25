@@ -1,71 +1,66 @@
 """Optional equivalence checks cover every change when enabled."""
 import hashlib
 import json
+from contextlib import closing
 
 import pytest
 
-from oeis_learn import _native
-from oeis_learn.rewrite import review
+from oeis_learn import _native, attribution, matching, qualification, rewrite
+from oeis_learn.tested import TestedStore
+
+
+def bound_program(root, directory, entry="A000001"):
+    snapshot = matching.project_catalog(root, directory)
+    receipt = matching.build_ranges(directory, snapshot)
+    with matching.open_ranges(directory, receipt) as path:
+        index = _native.CatalogIndex(path, receipt["digest"])
+
+    def fit(structure, assignment=(), *, rules=None, fuel=_native.DEFAULT_FUEL):
+        executable = json.loads(_native.frozen_package(structure, list(assignment)))
+        executable["rules"]["fuel"] = fuel
+        batch = matching.FittedBatch(index, snapshot, rules=rules)
+        batch.register(run="comparison", cursor=1, entry=entry, origin=attribution.origin("model"),
+                       model_version=0, solver="fast", policy="fixed", rng_ref="seed",
+                       structure=structure, assignment=list(assignment), executable=executable)
+        group, = batch.start()
+        return group
+
+    return fit, snapshot
 
 
 @pytest.mark.parametrize("compare", [False, True])
-def test_direct_and_recipient_qualification_follow_comparison_setting(catalog, tmp_path, compare):
+def test_direct_and_recipient_qualification_follow_comparison_setting(catalog, tmp_path, monkeypatch, compare):
     from oeis_learn.run import Run
 
     root = catalog({entry: [(i, i) for i in range(40)] for entry in ("A000001", "A000002")})
+    monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
     options = {"compare_rewrites": True} if compare else {}
-    with Run(root, tmp_path / "state", "cpu", cross_target_mode="full", **options) as run:
+    with Run(root, tmp_path / "state", "cpu", **options) as run:
         run.submit(json.loads(run.reader.prompt("A000001")), "(program (return (add $index (int 0))))")
         run.drain(learn=False)
-        metrics = run.progress()["pending_rewrite_metrics"]
+        flow = run.workers.flow
+        assert flow["evaluation.entered"] == flow["evaluation.exited"] > 0
+        assert run.timing.handoffs.snapshot(run.workers)["counts"]["evaluation.request_frames"] > 0
+        metrics = run.progress()["rewrite_checks"]["training"]
         assert metrics["comparisons"] == (2 if compare else 0)
-        assert metrics["unchecked"] == (0 if compare else 2)
+        assert metrics["published"] == (80 if compare else 0)
         assert set(run.archive.entry_ids) == {"A000001", "A000002"}
 
 
-def test_skipping_comparison_still_qualifies_the_simplified_program(catalog, monkeypatch):
-    from unittest.mock import Mock
-
-    reader = Mock(wraps=_native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(40)]}))))
-    prompt = json.loads(reader.prompt("A000001"))
+def test_unchecked_simplification_must_still_match_the_visible_terms(catalog, tmp_path, monkeypatch):
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    fit, _ = bound_program(root, tmp_path / "projection")
     source = "(program (return (add $index (int 0))))"
-    package = json.loads(_native.frozen_package(source, []))
     proposal = json.loads(_native.normalize(source, ["add-zero"], []))
     proposal["structure"] = "(program (return (int 0)))"
     monkeypatch.setattr(_native, "normalize", lambda *args: json.dumps(proposal))
-    monkeypatch.setattr(_native, "compare_frozen", lambda *args: pytest.fail("unexpected comparison"))
-    result = review(reader, prompt, source, [], package, _native.guest_bytes())
-    reader.comparison_inputs.assert_not_called()
-    assert result["structure"] == proposal["structure"]
-    assert result["rewrite"]["disposition"] == "unchecked"
-    assert result["rewrite"]["coverage"]["rate"] == 0
-    assert "comparison" not in result["rewrite"]
-    assert not result["qualification"]["eligible"]
-    assert result["qualification"]["stop_reason"] == "mismatch"
-
-
-@pytest.mark.parametrize("rules", [None, ["add-zero"], ["add-zero", "compact"]])
-def test_comparison_mode_checks_changed_binding_even_with_no_gain(catalog, rules):
-    reader = _native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(30)]})))
-    prompt = json.loads(reader.prompt("A000001"))
-    source = "(program (return (add $index (param.get p0))))"
-    calls = []
-
-    def compare(*args):
-        calls.append(args[-1])
-        return _native.compare_frozen(*args)
-
-    for x in ["0", "1", "0"]:
-        pkg = json.loads(_native.frozen_package(source, [x]))
-        result = review(reader, prompt, source, [x], pkg, _native.guest_bytes(),
-                        rules=rules, compare=True, compare_pair=compare)
-        if x == "0":
-            assert result["rewrite"]["comparison"]["executed"] == 30
-            assert result["qualification"]["eligible"]
-        else:
-            assert result["assignment"] == ["1"]
-            assert not result["qualification"]["eligible"]
-    assert calls == [[str(i) for i in range(30)]] * 2
+    group = fit(source, rules=["add-zero"])
+    assert group.binding["structure"] == proposal["structure"]
+    assert group.proposals[0]["rewrite"]["disposition"] == "unchecked"
+    visible = group.advance(64)
+    assert visible["complete"] and not visible["survivors"]
+    assert visible["origins"]["A000001"]["exact"] == 1
 
 
 def test_every_ordered_rule_has_an_audited_guard():
@@ -74,138 +69,104 @@ def test_every_ordered_rule_has_an_audited_guard():
     assert all(guards.values())
 
 
-def test_known_compaction_loss_keeps_original_on_a_gapped_window(catalog, monkeypatch):
+def test_known_compaction_loss_rejected_on_a_gapped_window(catalog, tmp_path, monkeypatch):
     from pathlib import Path
 
     fixture = Path(__file__).resolve().parents[1] / "crates/oeis-core/tests/g52-boundaries.jsonl"
     witness = next(r for r in map(json.loads, fixture.read_text().splitlines())
                    if r["entry"] == "A096053")
     indices = [*range(20), int(witness["index"])]
-    reader = _native.CatalogReader(str(catalog({"A096053": [(i, 0) for i in indices]})))
-    prompt = json.loads(reader.prompt("A096053"))
+    root = catalog({"A096053": [(i, 0) for i in indices]})
+    fit, _ = bound_program(root, tmp_path / "projection", "A096053")
     source = witness["original"]
-    pkg = json.loads(_native.frozen_package(source, []))
-    pkg["rules"]["fuel"] = 10_000_000  # Reproduce the historical boundary.
     guarded = json.loads(_native.normalize(source, ["compact"], []))
     assert guarded["structure"] == source and not guarded["trace"]
     # Reintroduce the archived unsafe proposal to exercise the independent backstop.
     old = dict(guarded, structure=witness["proposal"], trace=witness["trace"])
     monkeypatch.setattr(_native, "normalize", lambda *args: json.dumps(old))
-    result = review(reader, prompt, source, [], pkg, _native.guest_bytes(), rules=["compact"], compare=True)
-    assert result["structure"] == source
-    assert result["rewrite"]["disposition"] == "rejected"
-    assert result["rewrite"]["comparison"]["executed"] == len(indices)
-    assert result["qualification"]["stop_reason"] == "mismatch"
+    group = fit(source, rules=["compact"], fuel=10_000_000)
+    visible = group.advance(20)
+    result = rewrite.advance_comparison(_native.CatalogReader(str(root)), group, visible, None, 100)
+    assert result["complete"] and not result["accepted"]
+    row, = result["comparisons"]
+    assert row["evidence"]["disposition"] == "rejected"
+    assert row["evidence"]["published"] == len(indices)
+    witness_pair = row["evidence"]["first_difference"]
+    assert witness_pair["original"]["index"] == witness["index"]
+    assert [witness_pair[k]["outcome"] for k in ("original", "replacement")] == witness["outcomes"]
 
 
-def test_domain_receipts_supplement_only_documented_infinite_inputs(catalog):
-    import sqlite3
-
-    terms = [(-7, -7), (-1, -1), (5, 5)]
-    for i, (meta, domain) in enumerate([
-        ({}, "unknown"), ({"domain": "infinite"}, "infinite"),
-        ({"finite": True, "domain": "infinite"}, "finite"),
-        ({"keywords": ["full"]}, "finite"),
-    ]):
-        root = catalog({"A000001": terms}, name=f"domain{i}")
-        with sqlite3.connect(root / "inventory.sqlite") as db:
-            db.execute("UPDATE entries SET metadata=?", (json.dumps(dict(meta, offset=-7)),))
-        reader = _native.CatalogReader(str(root))
-        inputs = json.loads(reader.comparison_inputs("A000001", reader.revision))
-        assert inputs["domain"] == domain
-        assert inputs["source_id"].startswith("sha256:")
-        assert inputs["domain_exhausted"] == (domain == "finite")
-        assert inputs["indices"][:3] == ["-7", "-1", "5"]
-        assert inputs["published"] == 3
-        if domain == "infinite":
-            assert inputs["supplemental"] == 9998 and inputs["indices"][3] == "6"
-        else:
-            assert inputs["supplemental"] == 0
-
-
-def test_full_rate_keeps_dual_exhaustion_across_restart_but_retries_interruptions(catalog, tmp_path):
-    from contextlib import closing
-    from oeis_learn.tested import TestedStore
-
-    reader = _native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(24)]})))
-    prompt = json.loads(reader.prompt("A000001"))
-    source = "(program (return (add $index (int 0))))"
-    package = json.loads(_native.frozen_package(source, []))
-    package["rules"]["fuel"] = 1
-    calls = []
-
-    def pair(*args):
-        calls.append(args[-1])
-        if len(calls) == 1:
-            raise TimeoutError("worker interrupted")
-        return _native.compare_frozen(*args)
-
-    for mode, retry in [("fresh", True), ("fresh", False), ("reused", False)]:
+def test_inconclusive_comparisons_cannot_be_reused_as_agreement(catalog, tmp_path):
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    reader = _native.CatalogReader(str(root))
+    fit, _ = bound_program(root, tmp_path / "projection")
+    group = fit("(program (return (add $index (int 0))))", fuel=1)
+    visible = group.advance(24)
+    for _ in range(2):
         with closing(TestedStore(tmp_path / "cache")) as cache:
-            d = review(reader, prompt, source, [], package, _native.guest_bytes(),
-                       cache=cache, compare=True, compare_pair=pair)
-        attempt = d["rewrite"]
-        assert d["structure"] == source and attempt["disposition"] == "inconclusive"
-        assert attempt["coverage"]["mode"] == mode and attempt["retry"] is retry
-        if not retry:
-            assert attempt["comparison"]["stop_reason"] == "dual_exhaustion"
-            assert attempt["coverage"]["published"] == 1
-            assert attempt["coverage"]["supplemental"] == 0
-    assert len(calls) == 2
+            result = rewrite.advance_comparison(reader, group, visible, None, 24, cache=cache)
+        assert result["complete"] and not result["accepted"]
+        assert result["positions"] == 24 and not result["reused"]
+        row, = result["comparisons"]
+        assert row["evidence"]["disposition"] == "inconclusive"
+        assert row["evidence"]["effects"]["dual_fuel"]["count"] == 24
 
 
 @pytest.mark.parametrize("first_wrong", [None, 20])
-def test_supplemental_loss_never_affects_published_credit(catalog, monkeypatch, first_wrong):
-    import sqlite3
-
-    # An ineligible original can still expose a later regression in a rewrite.
+def test_supplemental_loss_never_affects_published_credit(catalog, tmp_path, monkeypatch, first_wrong):
     root = catalog({"A000001": [(i, i + int(i == first_wrong)) for i in range(25)]})
-    with sqlite3.connect(root / "inventory.sqlite") as db:
-        db.execute("""UPDATE entries SET metadata=json_set(metadata, '$.domain', 'infinite')""")
     reader = _native.CatalogReader(str(root))
-    prompt = json.loads(reader.prompt("A000001"))
+    fit, snapshot = bound_program(root, tmp_path / "projection")
     source = "(program (return $index))"
     norm = json.loads(_native.normalize(source, None, []))
     norm.update(structure="(program (return (select (eq $index (param.get p0)) (int 0) $index)))",
                 assignment=["27"])
-    monkeypatch.setattr(_native, "normalize", lambda *args: json.dumps(norm))
-    package = json.loads(_native.frozen_package(source, []))
-    result = review(reader, prompt, source, [], package, _native.guest_bytes(), compare=True)
-    attempt = result["rewrite"]
-    assert attempt["disposition"] == "rejected" and not attempt["retry"]
-    assert attempt["comparison"]["first_difference"][0]["index"] == "27"
-    assert (attempt["coverage"]["published"], attempt["coverage"]["supplemental"]) == (25, 3)
-    assert result["structure"] == source
-    q = result["qualification"]
-    expected = (25, "source_end", True) if first_wrong is None else (20, "mismatch", False)
-    assert (q["matched"], q["stop_reason"], q["eligible"]) == expected
+    with monkeypatch.context() as patch:
+        patch.setattr(_native, "normalize", lambda *args: json.dumps(norm))
+        group = fit(source)
+    proposal, = group.proposals
+    pair = rewrite.FullComparison(reader, group, proposal, "A000001", supplemental=["25", "26", "27"])
+    result = pair.advance(28)
+    assert result["disposition"] == "rejected"
+    difference = result["first_difference"]
+    assert difference["supplemental"] and difference["original"]["index"] == "27"
+    assert (result["published"], result["supplemental"]) == (25, 3)
+    assert result["original"]["matched"] == result["replacement"]["matched"] == (first_wrong or 25)
+    original = fit(source, rules=[])
+    assert original.advance(20)["complete"]
+    with closing(TestedStore(tmp_path / "cache")) as cache:
+        check = qualification.OriginalVerifier(root, snapshot, cache).start(original)
+        verified = check.advance(100)["checks"]["A000001"]
+    assert verified["matched"] == (first_wrong or 25)
+    assert verified["eligible"] == (first_wrong is None)
 
 
-def test_full_rate_selection_is_stable_across_order_and_restart(catalog, tmp_path):
-    from contextlib import closing
-    from oeis_learn.tested import TestedStore
-
+def test_comparisons_preserve_limits_and_survive_cache_collisions_and_reordering(catalog, tmp_path):
     root = catalog({"A000001": [(i, i) for i in range(24)]})
     reader = _native.CatalogReader(str(root))
-    prompt = json.loads(reader.prompt("A000001"))
+    fit, _ = bound_program(root, tmp_path / "projection")
     source = "(program (return (add $index (param.get p0))))"
-    runs = [("0", ["add-zero"]), ("1", ["add-zero"]), ("0", ["add-zero", "compact"])]
+    assert _native.DEFAULT_FUEL == 16_000_000
+    runs = [("0", ("add-zero",), 10_000_000), ("0", ("add-zero",), _native.DEFAULT_FUEL),
+            ("1", ("add-zero",), _native.DEFAULT_FUEL), ("0", ("add-zero", "compact"), _native.DEFAULT_FUEL)]
     decisions = []
-    for batch in [runs, reversed(runs)]:
+    for batch in (runs, reversed(runs)):
         selected = {}
         with closing(TestedStore(tmp_path / "cache", fingerprint=lambda _: b"collision")) as cache:
-            for value, rules in batch:
-                package = json.loads(_native.frozen_package(source, [value]))
-                result = review(reader, prompt, source, [value], package, _native.guest_bytes(),
-                                rules=rules, cache=cache, compare=True)
-                attempt = result["rewrite"]
+            for value, rules, fuel in batch:
+                group = fit(source, [value], rules=rules, fuel=fuel)
+                assert group.binding["executable"]["rules"]["fuel"] == fuel
+                visible = group.advance(24)
+                result = rewrite.advance_comparison(reader, group, visible, None, 24, cache=cache)
+                assert result["complete"] and result["accepted"]
                 if value == "0":
-                    assert attempt["coverage"]["mode"] == ("reused" if decisions else "fresh")
-                    assert "binding" in attempt["coverage"]["reasons"]
-                selected[value, tuple(rules)] = (
-                    result["structure"], result["assignment"], attempt["disposition"],
-                    attempt.get("comparison"), result["qualification"],
-                )
+                    row, = result["comparisons"]
+                    assert row["status"] == ("reused" if decisions else "fresh")
+                    assert row["evidence"]["published"] == 24
+                    assert result["positions"] == (0 if decisions else 24)
+                else:
+                    assert not result["comparisons"] and not visible["survivors"]
+                selected[value, rules, fuel] = group.binding, [r["evidence"] for r in result["comparisons"]]
         decisions.append(selected)
     assert decisions[0] == decisions[1]
 
@@ -233,28 +194,26 @@ def test_control_literal_has_a_loading_cost_even_on_a_single_call(value):
     ("(if (false) (then (set $b0 XX)) (else ))", 908870, "rejected"),
     ("(set $b0 (select (true) (get $b0) XX))", 100000, "improvement"),
 ])
-def test_literal_loading_in_lazy_statement_and_eager_select(catalog, body, index, disposition):
+def test_literal_loading_in_lazy_statement_and_eager_select(catalog, tmp_path, body, index, disposition):
     # Historical limits. Literals load before entering even a never-taken arm.
     # In an eager arm the saved per-iteration conversions can outweigh that cost.
     statement = body.replace("XX", "(to_bigint (control 1))")
     source = ("(program (local $b0 bigint) (local $c0 control) "
               f"(loop $c0 (to_control $index) {statement}) (return (get $b0)))")
     entries = [(i, 0) for i in [*range(20), index]]
-    reader = _native.CatalogReader(str(catalog({"A000001": entries})))
-    prompt = json.loads(reader.prompt("A000001"))
-    package = json.loads(_native.frozen_package(source, []))
-    package["rules"]["fuel"] = 10_000_000
-    result = review(reader, prompt, source, [], package, _native.guest_bytes(), rules=["control-literal"], compare=True)
-    assert result["rewrite"]["disposition"] == disposition
-    comparison = result["rewrite"]["comparison"]
-    assert comparison["executed"] == 21
+    root = catalog({"A000001": entries})
+    fit, _ = bound_program(root, tmp_path / "projection")
+    group = fit(source, rules=["control-literal"], fuel=10_000_000)
+    pair = rewrite.FullComparison(_native.CatalogReader(str(root)), group, group.proposals[0], "A000001")
+    result = pair.advance(100)
+    assert result["complete"] and result["disposition"] == disposition
+    assert result["published"] == 21
     if disposition == "rejected":
-        assert result["structure"] == source
-        assert comparison["first_difference"][1]["outcome"] == "fuel_exhausted"
+        assert result["original"]["matched"] == 21
+        assert result["first_difference"]["replacement"]["outcome"] == "fuel_exhausted"
     else:
-        assert result["structure"] != source
-        assert comparison["recoveries"] == [dict(index=str(index), value="0", outcome="value")]
-    assert result["qualification"]["eligible"] and result["qualification"]["matched"] == 21
+        assert result["replacement"]["matched"] == 21
+        assert result["first_recovery"]["replacement"] == dict(index=str(index), value="0", outcome="value")
 
 
 def test_experiments_require_explicit_selection_and_do_not_change_default_order():
@@ -295,29 +254,6 @@ def test_product_challenge_both_signs_positions_and_carried_reads():
             check(src, value)
 
 
-def test_live_policy_keeps_pending_limits_and_distinguishes_cache_keys(catalog, tmp_path):
-    from contextlib import closing
-    from oeis_learn.tested import TestedStore
-    from oeis_learn.workers import audit_job
-
-    reader = _native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(24)]})))
-    source = "(program (return (add $index (int 0))))"
-    package = json.loads(_native.frozen_package(source, []))
-    assert package["rules"]["fuel"] == _native.DEFAULT_FUEL == 16_000_000
-    job = dict(prompt=json.loads(reader.prompt("A000001")), fit=dict(structure=source, assignment=[]), compare_rewrites=True)
-    with closing(TestedStore(tmp_path / "cache")) as cache:
-        for fuel, mode in [(10_000_000, "fresh"), (16_000_000, "fresh"), (16_000_000, "reused")]:
-            package["rules"]["fuel"] = fuel
-            row, _ = audit_job(reader, dict(job, executable=package), cache=cache)
-            audit = row["rewrite"]
-            assert audit["rules"] == list(_native.REWRITE_RULES) and len(audit["rules"]) == 27
-            assert audit["coverage"]["rate"] == 100 and audit["coverage"]["mode"] == mode
-            assert audit["comparison"]["executed"] == 24
-            assert audit["proposed"]["executable"]["rules"]["fuel"] == fuel
-        package["rules"]["fuel"] += 1
-        assert audit_job(reader, dict(job, executable=package))[0] is None
-
-
 def test_bound_differential_on_disjoint_generated_structures():
     # Split by the canonical structure before fitting. Keep both fits in that split.
     sources = _native.draws([(48, seed) for seed in range(4052, 4148)])
@@ -348,8 +284,6 @@ def test_bound_differential_on_disjoint_generated_structures():
 
 
 def test_full_comparison_restarts_with_the_same_pair_and_verified_source(catalog, tmp_path):
-    from oeis_learn import attribution, matching, rewrite
-
     entry = "A000001"
     root = catalog({entry: [(i, 99 if i == 22 else i) for i in range(41)]})
     store = tmp_path / "projection"

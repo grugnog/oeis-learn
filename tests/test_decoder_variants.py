@@ -190,7 +190,15 @@ def test_current_writer_restored_cpu_draws_ignore_requested_device_variant(monke
 
         def sample_examples(self, rng, size):
             assert size == 1
-            yield prompt["entry"], (terms, json.loads(_native.tokens("(program (return $index))")), 20)
+            yield prompt["entry"], (terms, json.loads(_native.tokens("(program (return $index))")), 0.2)
+
+        def receipt(self, entry, row):
+            return entry
+
+        def apply(self, sampled, version, step):
+            assert sampled == [prompt["entry"]]
+            step()
+            return True
 
     monkeypatch.setattr("oeis_learn.writer.grammar_factory", lambda _: pytest.fail("device grammar on CPU"))
     with torch.random.fork_rng(devices=[]):

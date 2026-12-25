@@ -13,15 +13,20 @@ from oeis_learn.writer import Writer
 
 
 def test_read_model_rejects_a_valid_earlier_companion(catalog, tmp_path):
+    from oeis_learn.state import RecoveryPoints
+
     root = catalog({"A000001": [(n, n) for n in range(24)]})
     with Run(root, tmp_path, "cpu", seed=953) as run:
         run.save()
         earlier = run.archive.generation
-    old = tmp_path / f"model-{earlier:08d}.pt"
-    head = tmp_path / f"model-{earlier + 1:08d}.pt"
+        run.submit(run.page()[0], "(program (return $index))")
+        run.drain()
+    points = RecoveryPoints(tmp_path)
+    old = points.scoring_path(points.record(earlier)[0])
+    head = points.scoring_path(points.record(earlier + 1)[0])
     assert read_model(tmp_path)["publication"]["generation"] == earlier + 1
     shutil.copyfile(old, head)
-    with pytest.raises(ValueError, match="differs from its completed publication"):
+    with pytest.raises(ValueError, match="corrupt learner segment"):
         read_model(tmp_path)
 
 

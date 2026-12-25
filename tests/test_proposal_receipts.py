@@ -6,7 +6,6 @@ import random
 import pytest
 
 from oeis_learn import _native, attribution, matching
-from oeis_learn.allocation import Policy
 from oeis_learn.run import Run
 from oeis_learn.workers import fit_inputs
 
@@ -14,7 +13,7 @@ CAST = "(program (return (to_bigint (to_control (param.get p0)))))"
 SLOT = "(program (return (param.get p0)))"
 IDENTITY = "(program (return $index))"
 ZERO = "(program (return (int 0)))"
-CURRENT = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1, seed=17)
+CURRENT = dict(fast_workers=1, solver_workers=1, check_workers=1, seed=17)
 
 
 def test_original_traps_survive_retained_and_donor_refits(catalog, tmp_path, monkeypatch):
@@ -80,12 +79,13 @@ def test_saved_retry_replays_edit_and_constraints_in_reverse_order(catalog, tmp_
     # Four stored terms give two visible terms. Both proper subsets fit.
     root = catalog({"A000001": [(i, i) for i in range(4)], "A000002": [(i, i + 10) for i in range(4)]})
     state = tmp_path / "state"
-    with Run(root, state, "cpu", allocation_policy=Policy(stateful_share=0.), **CURRENT) as run:
+    with Run(root, state, "cpu", **CURRENT) as run:
         prompts = run.page()
         assert [len(p["terms"]) for p in prompts] == [2, 2]
         for prompt in prompts:
             run.submit(prompt, IDENTITY)
         run.drain(learn=False)
+        monkeypatch.setattr(run.allocation, "stateful", lambda: False)
         monkeypatch.setattr(run, "edit_input", lambda prompt, parent: (IDENTITY, len(prompt["terms"]), 5, False))
         edits = run.edit_proposals(prompts, range(len(prompts)))
         for prompt, change, tags in edits.values():
@@ -123,11 +123,10 @@ def test_saved_retry_replays_edit_and_constraints_in_reverse_order(catalog, tmp_
         assert [r["assignment"] for r in replayed] == [r["assignment"] for r in rows]
 
 
-def test_related_release_refreshes_stale_page_but_preserves_followups(catalog, tmp_path, monkeypatch):
+def test_related_refit_rejects_stale_page_and_preserves_followups(catalog, tmp_path, monkeypatch):
     root = catalog({f"A{i:06}": [(n, i*n) for n in range(24)] for i in range(1, 10)})
     state = tmp_path / "state"
-    policy = Policy(bootstrap=0, independent_floor=1e-12, transfer_share=0., release_to="related")
-    with Run(root, state, "cpu", allocation_policy=policy, archive_transfer=True, **CURRENT) as run:
+    with Run(root, state, "cpu", archive_transfer=True, **CURRENT) as run:
         first = json.loads(run.reader.prompt("A000001"))
         run.submit(first, IDENTITY)
         run.drain(learn=False)
@@ -147,28 +146,19 @@ def test_related_release_refreshes_stale_page_but_preserves_followups(catalog, t
         assert list(run.transfer_ready) == [queued]
         current = run.writer.version
         monkeypatch.setattr(run.writer, "sample", lambda memory, padding, budgets: [ZERO] * len(budgets))
-        jobs = []
-        with monkeypatch.context() as patch:
-            patch.setattr(run.workers, "submit", lambda stage, job: jobs.append(job))
-            run.release_page()
-        model, related = jobs
-        assert model["structure"] == ZERO and model["model_version"] == current
-        assert related["origin"]["operation"] == "transfer_refit"
-        retrieval = related["origin"]["retrieval"]
-        assert retrieval["target"] == related["prompt"]["entry"] == "A000009"
-        assert retrieval["version"] == related["model_version"] == current
-        assert retrieval["writer_proposals"] == [model["structure"]]
+        prompt, old_structure = run.decoded_pages[0][0]
         with pytest.raises(ValueError, match="stale"):
-            run.submit(related["prompt"], related["structure"],
-                       tags=dict(related["origin"], retrieval=dict(retrieval, version=old)))
-        assert related["origin"]["opportunity"] == model["origin"]["opportunity"] == 9
-        assert list(run.transfer_ready) == [queued] and run.transfer_metrics["mutations"] == 0
-        assert run.allocation.counts["released_related"] == 8 and run.allocation.counts["unused"] == 1
-        assert not run.allocation.counts["unused_after_release"]
-        # A donor disappearing after allocation never reassigns this opportunity.
-        monkeypatch.setattr(run, "related_edit", lambda *args: None)
-        assert not run.edit_proposals([first], [0], forced={0: "related"}, proposals=[IDENTITY])
-        assert run.allocation.counts["unused_after_release"] == 1 and list(run.transfer_ready) == [queued]
+            run.related_edit(prompt, [old_structure])
+        refreshed = run._sample_prompts([prompt])
+        assert refreshed == [(prompt, ZERO)] and run.proposal_version == current
+        child, tags = run.related_edit(prompt, [ZERO])
+        retrieval = tags["retrieval"]
+        assert retrieval["version"] == current and retrieval["target"] == "A000009"
+        assert retrieval["writer_proposals"] == [ZERO]
+        assert list(run.transfer_ready) == [queued]
+        run.update_learner(1)
+        with pytest.raises(ValueError, match="stale"):
+            run.submit(prompt, child, tags=tags, source="archive_transfer")
 
 
 def test_hidden_revision_cannot_select_refit_parent(catalog, tmp_path):

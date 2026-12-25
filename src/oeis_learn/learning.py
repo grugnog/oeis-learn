@@ -128,7 +128,7 @@ class Learner:
             self.timing.counters["encoder_cache_hits"] += int(key in self.memories)
         return self.cached(self.memories, key, lambda: self.encoder(self.inputs(prompts)))
 
-    def update(self, archive, rng, draw_sizes=(TRAINING_DRAW_SIZE,), *, observe=None):
+    def update(self, archive: CurrentTraining, rng, draw_sizes=(TRAINING_DRAW_SIZE,)):
         if not archive.examples:
             return 0
         if self.timing.enabled:
@@ -139,20 +139,12 @@ class Learner:
         started = thread_time()
         with self.timing.span("training_draw"):
             prompts, rows, weights = [], [], []
-            sampled = [] if isinstance(archive, CurrentTraining) else None
+            sampled = []
             draws = chain.from_iterable(archive.sample_examples(rng, size) for size in draw_sizes)
-            if self.timing.enabled:
-                draws = self.timing.qualifications.observe(draws)
             for entry, row in draws:
-                prompt, target, support = row
-                if sampled is not None:
-                    # Current snapshots expose only the verified multiplier.
-                    sampled.append(archive.receipt(entry, row))
-                    weights.append(support)
-                else:
-                    weights.append(evidence_weight(support))
-                if observe is not None:
-                    observe(target)
+                prompt, target, weight = row
+                sampled.append(archive.receipt(entry, row))
+                weights.append(weight)
                 prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))
                 rows.append(target)
         self.encoder.train()
@@ -179,9 +171,7 @@ class Learner:
             loss.backward()
         try:
             with self.timing.span("optimizer"):
-                if sampled is None:
-                    self.optimizer.step()
-                elif not archive.apply(sampled, self.writer.version, self.optimizer.step):
+                if not archive.apply(sampled, self.writer.version, self.optimizer.step):
                     return 0
                 self.timing.optimizer_returned()
         finally:
