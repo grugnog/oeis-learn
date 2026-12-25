@@ -100,6 +100,61 @@ mod bindings {
         })
     }
     #[pyfunction]
+    fn record_template(
+        py: Python<'_>,
+        store: &Store,
+        period: &str,
+        digest: &str,
+        generation: i64,
+    ) -> PyResult<bool> {
+        py.detach(|| {
+            store.with_db(|db| {
+                // Keep committed repeats read-only. The sole writer holds this
+                // connection for the check and the single atomic staging write.
+                let seen = db
+                    .prepare_cached(
+                        "SELECT 1 FROM proposal_templates
+                         WHERE period=? AND digest=? AND generation<=?",
+                    )
+                    .map_err(sqlite_error)?
+                    .exists(params![period, digest, generation])
+                    .map_err(sqlite_error)?;
+                if seen {
+                    return Ok(false);
+                }
+                let added = db
+                    .prepare_cached("INSERT OR IGNORE INTO templates(period,digest) VALUES(?,?)")
+                    .map_err(sqlite_error)?
+                    .execute(params![period, digest])
+                    .map_err(sqlite_error)?;
+                Ok(added != 0)
+            })
+        })
+    }
+
+    #[pyfunction]
+    fn promote_templates(py: Python<'_>, store: &Store, generation: i64) -> PyResult<()> {
+        py.detach(|| {
+            store.with_db(|db| {
+                if db.is_autocommit() {
+                    return Err(PyValueError::new_err(
+                        "template promotion requires writer transaction",
+                    ));
+                }
+                db.execute(
+                    "INSERT OR IGNORE INTO proposal_templates(period,digest,generation)
+                     SELECT period,digest,? FROM templates",
+                    [generation],
+                )
+                .map_err(sqlite_error)?;
+                db.execute("DELETE FROM templates", [])
+                    .map_err(sqlite_error)?;
+                Ok(())
+            })
+        })
+    }
+
+    #[pyfunction]
     fn fit_action(
         outcome: &str,
         constrained: bool,
@@ -115,6 +170,8 @@ mod bindings {
         }
     }
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(record_template, m)?)?;
+        m.add_function(wrap_pyfunction!(promote_templates, m)?)?;
         m.add_function(wrap_pyfunction!(fit_action, m)?)?;
         m.add_function(wrap_pyfunction!(admit_proposals, m)?)
     }

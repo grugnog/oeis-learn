@@ -1228,8 +1228,7 @@ class CurrentArchive(FittedReplay):
         records = self.points._records()
         n = int(records[0].name[:16]) + 1 if records else 1
         with publication_transaction(self.db):
-            self.db.execute("INSERT OR IGNORE INTO proposal_templates SELECT period,digest,? FROM templates", (n,))
-            self.db.execute("DELETE FROM templates")
+            _native.promote_templates(self.db, n)
         summary = dict(progress, save_generation=n, elapsed_seconds=elapsed(),
                        catalog_reference=str(self.catalog.resolve()))
         with publication_transaction(self.db):

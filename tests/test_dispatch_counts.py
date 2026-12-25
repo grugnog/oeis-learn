@@ -159,6 +159,7 @@ def test_ordinary_slot_time_includes_partial_batches_and_pool_growth(monkeypatch
     now = 10
     monkeypatch.setattr(workers.time, "monotonic_ns", lambda: now)
     pool = Workers.__new__(Workers)
+    pool._vacant = set()
     pool.timing = None
     pool.handler = handle
     pool.session_start_ns = 0

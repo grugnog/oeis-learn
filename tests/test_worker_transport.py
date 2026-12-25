@@ -288,9 +288,14 @@ def test_failed_replacement_preserves_prefix_and_indices(monkeypatch):
                 (0, 0, None), (1, None, "worker_failure")
             ]
             assert pool.slots[1] is peer
+            # The retired fast worker has no replacement yet. Its cumulative
+            # service, capacity and assignment clocks must remain frozen.
+            retired = dict(pool.retired_time["fast"])
+            assert pool.occupancy()["pools"]["fast"] == retired
             assert [j["cursor"] for _, j in pool.pending()] == [2, 3]
             with pytest.raises(OSError, match="replacement"):
                 pool.dispatch()
+            assert pool.occupancy()["pools"]["fast"] == retired
         pool.submit("solver", dict(cursor=4, block=False))
         assert sorted(r[2] for r in run_jobs(pool)) == [2, 3, 4]
         assert pool.slots[1] is peer

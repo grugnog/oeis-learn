@@ -473,6 +473,13 @@ class RecoveryPoints:
             if summary.get("catalog_revision", snapshot["revision"]) != snapshot["revision"]:
                 raise ValueError("inconsistent catalog revision")
             search = bundle.get("pending_search", {})
+            # A partially lost search must not be mistaken for an older
+            # scoring-only bundle, even when both RNG and cursor are absent.
+            training = (bool({"rng", "catalog_order_cursor", "best_visible"} & bundle.keys())
+                        or "jobs" in search or {"training_metrics", "sequences_solved"} <= summary.keys())
+            if training and not {"learner", "rng", "catalog_order_cursor", "pending_search",
+                                 "best_visible"} <= bundle.keys():
+                raise ValueError("incomplete search checkpoint")
             fits = search.get("ready_fits", [])
             if fits != []:
                 seen = {job["cursor"] for _, job in search["jobs"]}
@@ -481,13 +488,11 @@ class RecoveryPoints:
                                              (bundle.get("allocation") or {}).get("identity"),
                                              retry_seed=bundle.get("retry_seed"))
             if "learner" not in bundle:
-                if "rng" in bundle or "catalog_order_cursor" in bundle:
-                    raise ValueError("missing learner for saved search")
                 return
             model = bundle["learner"]
             with torch.random.fork_rng(devices=[]):
                 probe = SearchRestore(db, row["generation"], index, snapshot, entries)
-                if "rng" in bundle or "catalog_order_cursor" in bundle:
+                if training:
                     rng = bundle["rng"]
                     if "retry_seed" in bundle and not re.fullmatch("[0-9a-f]{64}", bundle["retry_seed"]):
                         raise ValueError("invalid subset retry seed")

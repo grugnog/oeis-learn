@@ -522,3 +522,33 @@ def test_empty_configuration_and_roots_cannot_bypass_recovery(catalog, tmp_path)
     assert "configuration or membership roots" in status["recovery_warnings"][0][1]
     with CurrentArchive(root, path) as restored:
         assert restored.generation == 1 and restored.rejected == status["recovery_warnings"]
+
+
+def test_missing_search_state_falls_back_but_pinned_scoring_survives(catalog, tmp_path):
+    from contextlib import closing
+    from fixtures.learner import admit_identity
+    from oeis_learn.evidence import score_model
+    from oeis_learn.run import Run
+    from oeis_learn.state import saved_status
+
+    root = catalog({ENTRY: [(n, n) for n in range(32)]})
+    path = tmp_path / "incomplete"
+    options = dict(fast_workers=1, solver_workers=1, check_workers=1)
+    with closing(Run(root, path, "cpu", seed=53, **options)) as run:
+        admit_identity(run, ENTRY)
+        run.update_learner(1)
+        run.save()
+        run.update_learner(1)
+        incomplete = run.capture()
+        del incomplete["rng"], incomplete["catalog_order_cursor"]
+        # The model, optimizer, summary and both content hashes still agree.
+        run.archive.publish(incomplete, run.progress(), run.elapsed)
+
+    status = saved_status(path)
+    assert status["save_generation"] == 1
+    assert "incomplete search" in status["recovery_warnings"][0][1]
+    score = score_model(path, 2)
+    assert score["generation"] == score["model_version"] == 2
+    with closing(Run(root, path, "cpu", **options)) as restored:
+        assert restored.archive.generation == restored.writer.version == 1
+        assert restored.archive.rejected == status["recovery_warnings"]

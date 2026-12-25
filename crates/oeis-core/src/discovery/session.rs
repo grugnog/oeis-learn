@@ -168,3 +168,59 @@ impl Prepare {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workers::transport::Advance;
+
+    #[test]
+    fn full_preparation_queue_returns_the_untouched_reply_to_the_collector() {
+        let (tx, rx) = mpsc::sync_channel::<Task>(8);
+        let endpoint = Prepare(tx);
+        let (release, gate) = mpsc::channel();
+        let helper = thread::spawn(move || {
+            // No task can leave the queue until the fallback has completed.
+            gate.recv().unwrap();
+            rx.into_iter()
+                .map(|task| (task.stamp, task.data))
+                .collect::<Vec<_>>()
+        });
+        let issued = Issued {
+            context: ("check".into(), "work".into(), "owner".into(), 9, 1, 0),
+            limit: 1024,
+        };
+        for stamp in 1..=8 {
+            let mut data = vec![stamp as u8];
+            assert!(endpoint.offer(issued.clone(), &mut data, stamp).is_some());
+            assert!(data.is_empty());
+        }
+
+        // The ninth reply must still validate synchronously, in poll order.
+        let mut stream = Advance::new("check", "work", "owner", 9, 1, 0, 1024).unwrap();
+        let mut raw = b"\x80\x05\x8c\x04done\x94]\x94]\x94(".to_vec();
+        for frame in [
+            stream.encode(b"progress").unwrap(),
+            stream.encode(b"").unwrap(),
+        ] {
+            raw.push(b'B');
+            raw.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&frame);
+            raw.push(0x94);
+        }
+        raw.extend_from_slice(b"eaK\x09\x87\x94.");
+        let expected = raw.clone();
+        assert!(endpoint.offer(issued.clone(), &mut raw, 9).is_none());
+        assert_eq!(raw, expected);
+        let mut ready = issued.clone().prepare(&raw, 9).unwrap().unwrap();
+        assert_eq!(
+            ready.consume(&issued.context).unwrap(),
+            (b"progress".to_vec(), stream.receipt().unwrap().2)
+        );
+        drop(endpoint);
+        release.send(()).unwrap();
+        let queued = helper.join().unwrap();
+        let expected: Vec<_> = (1_u64..=8).map(|i| (i, vec![i as u8])).collect();
+        assert_eq!(queued, expected);
+    }
+}

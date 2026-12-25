@@ -584,8 +584,11 @@ class Workers:
         """Cumulative slot time per invocation, including resized and replaced workers."""
         now = time.monotonic_ns()
         totals = {lane: counts.copy() for lane, counts in self.retired_time.items()}
-        for slot in self.slots:
-            slot.account(totals[slot.lane], now)
+        for index, slot in enumerate(self.slots):
+            # A failed replacement leaves the retired slot at this index.
+            # Its time was already folded into retired_time by retire().
+            if index not in self._vacant:
+                slot.account(totals[slot.lane], now)
         return dict(session_start_ns=self.session_start_ns, pools=totals)
 
     def activity(self):
