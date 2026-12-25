@@ -3,13 +3,15 @@ FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 ENV CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup PATH="/opt/cargo/bin:${PATH}"
+WORKDIR /build
+COPY rust-toolchain.toml ./
 RUN curl -fsSL https://sh.rustup.rs -o /tmp/rustup.sh \
-    && sh /tmp/rustup.sh -y --profile minimal --default-toolchain 1.100.1 --target wasm32-unknown-unknown \
+    && sh /tmp/rustup.sh -y --default-toolchain none \
+    && rustup toolchain install --no-self-update \
     && rm /tmp/rustup.sh
 RUN python3 -m pip install --no-cache-dir maturin==1.16.0 z3-solver==5.4.1.0 \
     && ln -s "$(python3 -c 'from pathlib import Path; import z3; print(Path(z3.__file__).parent / "lib")')" /opt/z3
 ENV Z3_LIBRARY_PATH_OVERRIDE=/opt/z3 LD_LIBRARY_PATH=/opt/z3 PYO3_PYTHON=/usr/local/bin/python3
-WORKDIR /build
 
 # Compile third-party dependencies using only the locked manifests. Remove the
 # stub crate's artifacts so Cargo always compiles the real sources copied below.

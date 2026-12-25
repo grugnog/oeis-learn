@@ -1,0 +1,94 @@
+{
+  "code": {
+    "crates/oeis-core/src/comparison.rs": "5c29eb4bc41d414a3efa0f5b4329145821a00ee14f837905987fdb7697e08a8c",
+    "crates/oeis-core/src/lowering.rs": "72b464079da1f37b099e4290664bad0cd8b92ba9b664d35c379d6e4457ef7e91",
+    "crates/oeis-core/src/runtime.rs": "7830037531177cf3f61cc8d9c392523247bc9623e342a0c9a9cf2a3fac679190",
+    "crates/oeis-core/src/simplify/arithmetic.rs": "6da0f73a3ac4df66fd7fb806621d2b8e99aa9e6b2d4fae59420e16beab969b44",
+    "crates/oeis-core/src/simplify/branches.rs": "d7c3cc480b3cc63c99c2f9fa3931db3380aaf93ec121ee4b10585f8cea4bfa39",
+    "crates/oeis-core/src/simplify/casts.rs": "8aaea9405a938239625be0362d60f79a8e83795c42e14dd5a399dd628c3ede78",
+    "crates/oeis-core/src/simplify/locals.rs": "6fac0ebbd2c15e06fd61e5bf289192a7a98126cdf8e5a94899e734b90b5a8706",
+    "crates/oeis-core/src/simplify/mod.rs": "2904351d12fa37931cb16d4d55bdbc25c1d0abd6809fb27daae7a42fbf4171e2",
+    "specs/008-expand-program-discovery/study/rewrites.py": "88b73030d74ef459fbd6527f841a006624eddbf453a8d16872cfe174eaa89a8a"
+  },
+  "criteria": {
+    "adoption": "each cohort must exercise the change with complete evidence and independently established donor benefit",
+    "failure": "retain original and recheck any implicated rule with pairing restored",
+    "probes": "no supplemental credit",
+    "resource": "equal limits and complete windows, record actual recoveries",
+    "safety": "zero changes of value, invalid operation or lost return"
+  },
+  "fallback": [
+    "inconclusive",
+    "rejected",
+    "missing",
+    "unresolved"
+  ],
+  "guest": "df862c3868eb725274ce93dbd1773649574559502b0c0f7aa509c1920bc10bf2",
+  "limits": {
+    "abi": "oeis.big.v1",
+    "fuel": 16000000,
+    "memory_bytes": 67108864
+  },
+  "pairing": "all published input indices",
+  "panel": "9f2da370543f5dad58e44f170592169b3c08b9dd592253b8bb19ce3f5be01250",
+  "policy": "study-comparison/v1",
+  "projection": "fe875be2043819502f38a61b2c5853d9f9133ac31a28ca6d8554858315b5a09a",
+  "recipients": "origin plus union of visible hits on both sides",
+  "representative": "first 128 entries by seed 8 and first bound row per entry",
+  "reserved": "entire connected reserve",
+  "seeds": [
+    8,
+    19,
+    31,
+    53
+  ],
+  "sources": "e27e7650e37fb7c2c7a685eb7ef22cefc7a4ae264ee338bbfcc9ce833c5a132c",
+  "start": "archived selected program and recorded assignment",
+  "trials": [
+    [
+      "dominated-store"
+    ],
+    [
+      "invariant-store"
+    ],
+    [
+      "bound-conversion"
+    ],
+    [
+      "same-arm"
+    ],
+    [
+      "repeated-term"
+    ],
+    [
+      "unused-local"
+    ],
+    [
+      "disjoint-literals"
+    ],
+    [
+      "dominated-store",
+      "invariant-store"
+    ],
+    [
+      "bound-conversion",
+      "same-arm",
+      "repeated-term"
+    ],
+    [
+      "control-literal",
+      "literal-neutral",
+      "disjoint-literals"
+    ],
+    [
+      "dominated-store",
+      "invariant-store",
+      "bound-conversion",
+      "same-arm",
+      "repeated-term",
+      "unused-local",
+      "disjoint-literals"
+    ]
+  ],
+  "version": "typed-rewrite/v6-trial"
+}

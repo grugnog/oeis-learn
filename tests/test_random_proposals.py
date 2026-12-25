@@ -25,7 +25,7 @@ def test_exact_distinct_count_survives_eviction_and_reopen(catalog, tmp_path, mo
     state = tmp_path / "state"
     def draw(run, prompt):
         for i in range(512):
-            run.novelty.record(prompt, 128, f"(program (return (int {i})))", None)
+            run.novelty.record(prompt, 128, f"(program (return (int {i})))", (5., 1000, False), allocation=run.allocation)
             if i == 31:
                 early_checkpoint = len(pickle.dumps(run.novelty.snapshot()))
                 early_keys = run.novelty.bytes
@@ -44,17 +44,15 @@ def test_exact_distinct_count_survives_eviction_and_reopen(catalog, tmp_path, mo
 
 
 def test_same_count_substitution_blocks_restart(catalog, tmp_path):
-    import sqlite3
     import pytest
     from oeis_learn.run import Run
     root = catalog({"A000001": [(n,n) for n in range(24)]})
     source = tmp_path/"source"
     with Run(root, source, "cpu") as run:
         prompt, = run.page()
-        run.novelty.record(prompt, 128, "(program (return $index))", None)
-    with sqlite3.connect(source/"archive.sqlite") as db:
-        db.execute("UPDATE proposal_templates SET digest=?", ("7"*64,))
-    with pytest.raises(ValueError, match="template"):
+        run.novelty.record(prompt, 128, "(program (return $index))", (5., 1000, False), allocation=run.allocation)
+        run.archive.db.execute("UPDATE templates SET digest=?", ("7"*64,))
+    with pytest.raises(ValueError, match="checkpoint template membership differs"):
         with Run(root, source, "cpu"):
             pytest.fail("accepted changed proposal identity")
 
@@ -101,3 +99,50 @@ def test_template_verification_reuses_prefix_and_preserves_encoding():
             with patch.object(novelty, "encode", wraps=novelty.encode) as encode:
                 assert novelty.verify_templates(saved, db, 1) == (len(keys), total)
                 assert [period, keys[0]] not in [c.args[0] for c in encode.call_args_list]
+
+
+def test_allocation_retains_incumbent_streams_through_maturity_and_restore():
+    from oeis_learn.allocation import Allocation
+
+    allocation = Allocation(468)
+    assert allocation.identity == (
+        "visible-allocation/v1/8c83469e57b0257bd6d06481777db4b901d8418bb05e7abcddd563acb958e9c9")
+    assert not allocation.transfer(enabled=False, available=True)
+    assert not allocation.transfer(enabled=True, available=False)
+    for i in range(1024):
+        allocation.model(i % 2 == 1)
+    assert allocation.counts["model_opportunities"] == allocation.counts["independent"] == 1024
+    assert allocation.counts["visible_parents"] == 512
+    assert allocation.counts["donor_unavailable"] == allocation.counts["transfer_disabled"] == 1
+    assert allocation.report()["rate"] == 1.0
+    # Pinned incumbent choices. The two streams must remain independent.
+    assert [i for i in range(20) if allocation.stateful()] == [2, 3, 10, 18]
+    assert [i for i in range(20) if allocation.transfer(enabled=True, available=True)] == [0, 8, 15, 17, 18]
+    saved = allocation.snapshot()
+    # Older v1 saves included four streams whose decisions never changed this policy.
+    from random import Random
+    unused = {k: Random(k).getstate() for k in ("independent", "chain", "seeds", "release")}
+    previous = dict(saved, rng={**saved["rng"], **unused})
+    assert Allocation.restore(previous).snapshot() == saved
+    resumed = Allocation.restore(saved)
+    for _ in range(128):
+        assert allocation.stateful() == resumed.stateful()
+        assert allocation.transfer(enabled=True, available=True) == resumed.transfer(enabled=True, available=True)
+    assert resumed.snapshot() == allocation.snapshot()
+
+
+def test_allocation_rejects_corrupt_or_experimental_saves():
+    import hashlib
+    import pytest
+    from oeis_learn.allocation import Allocation, PolicyChange
+    from oeis_learn.tested import encode
+
+    saved = Allocation(123).snapshot()
+    with pytest.raises(ValueError, match="checkpoint"):
+        Allocation.restore(dict(saved, counts={"model_opportunities": 2, "independent": 1}))
+    saved["policy"]["independent_floor"] = 0.25
+    with pytest.raises(ValueError, match="identity"):
+        Allocation.restore(saved)
+    saved["identity"] = "visible-allocation/v1/" + hashlib.sha256(encode(saved["policy"])).hexdigest()
+    with pytest.raises(PolicyChange, match="migrat"):
+        Allocation.restore(saved)

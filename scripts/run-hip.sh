@@ -10,12 +10,20 @@ if [[ $# == 1 && $1 == --monitor ]]; then
 fi
 rebuild=0
 detach=()
-for option in "$@"; do
-    case "$option" in
+run_options=()
+while (( $# )); do
+    case "$1" in
         --rebuild) rebuild=1 ;;
         --detach) detach=(--detach) ;;
-        *) echo "Usage: $0 [--rebuild] [--detach] | --monitor" >&2; exit 2 ;;
+        --drain|--retry-verification) run_options+=("$1") ;;
+        --extra-fuel-tiers)
+            [[ ${2:-} =~ ^[0-3]$ ]] || { echo "Expected --extra-fuel-tiers 0 through 3" >&2; exit 2; }
+            run_options+=("$1" "$2")
+            shift ;;
+        *) echo "Usage: $0 [--rebuild] [--detach] [--drain] [--retry-verification] [--extra-fuel-tiers N] | --monitor" >&2
+           exit 2 ;;
     esac
+    shift
 done
 
 automatic=1
@@ -34,28 +42,39 @@ case ${OEIS_AUTO_WORKERS:-$automatic} in
     *) echo "OEIS_AUTO_WORKERS must be 0 or 1" >&2; exit 2 ;;
 esac
 
-run_options=()
+case ${OEIS_WRITER_BACKEND:-reference} in
+    reference)
+        if [[ -n ${OEIS_WRITER_VARIANT:-} ]]; then
+            echo "OEIS_WRITER_VARIANT requires OEIS_WRITER_BACKEND=device" >&2
+            exit 2
+        fi ;;
+    device)
+        run_options+=(--writer-backend device)
+        case ${OEIS_WRITER_VARIANT:-} in
+            "") ;;
+            compiled|rust-expanded-graph|triton-fused-graph)
+                run_options+=(--writer-variant "$OEIS_WRITER_VARIANT") ;;
+            *) echo "Unsupported OEIS_WRITER_VARIANT" >&2; exit 2 ;;
+        esac ;;
+    *) echo "OEIS_WRITER_BACKEND must be reference or device" >&2; exit 2 ;;
+esac
 case ${OEIS_COMPARE_REWRITES:-0} in
     0) ;;
     1) run_options+=(--compare-rewrites) ;;
     *) echo "OEIS_COMPARE_REWRITES must be 0 or 1" >&2; exit 2 ;;
 esac
-case ${OEIS_CROSS_TARGET_MODE:-full} in
-    full) run_options+=(--cross-target-matching) ;;
-    visible-only) run_options+=(--cross-target-mode visible-only) ;;
-    disabled) ;;
-    *) echo "OEIS_CROSS_TARGET_MODE must be full, visible-only or disabled" >&2; exit 2 ;;
-esac
-
 state=$(realpath -m -- "${OEIS_RUN:-$HOME/oeis-state}")
 mkdir -p -- "$state"
+if [[ -e $state/archive.sqlite || -L $state/archive.sqlite ]]; then
+    echo "Historical archive. Use migrate --preview on a stopped format-6 save first." >&2
+    exit 1
+fi
 if [[ -e $state/switch.pending || -L $state/launch.json || -L $state/history ]]; then
     echo "Incomplete or redirected state directory" >&2
     exit 1
 fi
 
 # Always validate the managed mounts, even when building a different image.
-options=()
 pinned=
 if [[ -f $state/launch.json ]]; then
     exec 9>>"$state/launch.json.lock"
@@ -67,10 +86,14 @@ from pathlib import Path
 root = Path(sys.argv[1])
 config = json.loads((root / "launch.json").read_bytes())
 catalog = Path(config["catalog"])
+recovery = root / "recovery"
+current = (not recovery.is_symlink()
+           and any(re.fullmatch(r"[0-9]{16}-[0-9a-f]{64}\.commit", p.name)
+                   and not p.is_symlink() and p.is_file() for p in recovery.glob("*.commit")))
 if (config["state"] != str(root) or config["history"] != str(root / "history")
         or config.get("history_roots") or not catalog.is_absolute() or not catalog.is_dir()
         or any(ch in str(catalog) for ch in ",\r\n")
-        or not (root / "archive.sqlite").is_file() or not (root / "history/lineage.sqlite").is_file()):
+        or not current):
     raise SystemExit("Incomplete managed installation or invalid launch paths")
 if not re.fullmatch("sha256:[0-9a-f]{64}", config["image"]) or not re.fullmatch("[0-9a-f]{40}", config["revision"]):
     raise SystemExit("Expected immutable image and revision")
@@ -83,7 +106,6 @@ PYTHON
         pinned=${launch[1]}
         revision=${launch[2]}
     fi
-    options+=(-e OEIS_HISTORY_DIR=/state/history)
 elif [[ -e $state/records/switch.json ]]; then
     echo "Missing managed launch selection" >&2
     exit 1
@@ -124,6 +146,20 @@ if [[ $(podman image inspect --format '{{ index .Config.Labels "org.opencontaine
     exit 1
 fi
 
+# Current checkpoints carry their own versioned proposal policy.
+if [[ ! -d "$state/recovery" ]]; then
+    run_options+=(--archive-transfer)
+    : "${OEIS_MAINTENANCE:=off}"
+fi
+if [[ -n ${OEIS_MAINTENANCE:-} ]]; then
+    run_options+=(--maintenance "$OEIS_MAINTENANCE")
+fi
+if [[ -n ${OEIS_REVIEW_WORKERS:-} ]]; then
+    run_options+=(--review-workers "$OEIS_REVIEW_WORKERS")
+fi
+if [[ -n ${OEIS_REVIEW_BYTES:-} ]]; then
+    run_options+=(--review-bytes "$OEIS_REVIEW_BYTES")
+fi
 if [[ -n ${OEIS_SOLVER_FIT_SECONDS:-} ]]; then
     run_options+=(--solver-fit-seconds "$OEIS_SOLVER_FIT_SECONDS")
 fi
@@ -131,11 +167,10 @@ command=(podman --runtime=crun run "${detach[@]}" --rm --init --name "$container
     --userns=keep-id --group-add=keep-groups \
     --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" \
     --mount "type=bind,src=$catalog,dst=/catalog,readonly" --mount "type=bind,src=$state,dst=/state" \
-    "${options[@]}" \
     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=sha256:$image" \
     "$image" run --catalog /catalog --state /state --device hip --log-progress \
     "${workers[@]}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \
-    --training-batch-size "${OEIS_TRAINING_BATCH_SIZE:-32}" --archive-transfer \
+    --training-batch-size "${OEIS_TRAINING_BATCH_SIZE:-32}" \
     "${run_options[@]}")
 if [[ ${#detach[@]} == 0 && -t 1 ]]; then
     # Podman forwards Ctrl-C to the learner. Keep draining its output through the final save.

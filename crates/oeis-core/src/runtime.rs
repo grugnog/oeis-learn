@@ -1,10 +1,19 @@
 //! Final WASM execution. Compiled code is reusable, an arena belongs to one input.
-use crate::lowering::{validate_candidate, Lowered};
+mod budget;
+mod pages;
+use crate::{
+    identity,
+    lowering::{validate_candidate, Lowered},
+};
+pub(crate) use budget::tiers;
 use dashu_int::{IBig, UBig};
+#[cfg(feature = "pyo3")]
+pub(crate) use pages::{PageStore, PRESSURE};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use wasmtime::{Config, Engine, Instance, Module, ResourceLimiter, Store, Trap, TypedFunc};
 
@@ -152,23 +161,6 @@ pub struct Prepared {
     rules: Rules,
 }
 
-// Private to a runtime (one exact guest, engine configuration and build).
-// Keep 32 programs with up to 4 MiB of charged execution data each.
-// Never retain oversized package keys or share mutable WASM stores.
-#[derive(Default)]
-struct Answers {
-    values: HashMap<String, Execution>,
-    bytes: usize,
-}
-
-// The owner can read totals even after individual packages have been evicted.
-#[derive(Default, Serialize)]
-pub(crate) struct Work {
-    local_hits: AtomicU64,
-    shared_hits: AtomicU64,
-    executions: AtomicU64,
-}
-
 // Only detailed worker diagnostics request clocks. A fresh store and both
 // instances still belong to one input. Only the allocator can reuse memory.
 #[derive(Default, Serialize)]
@@ -185,65 +177,164 @@ pub(crate) struct WasmProfile {
     warm_memory_reuses: AtomicU64,
 }
 
-pub struct Indexed {
+/// A live evaluation retains this handle through every slice and verifier.
+/// Its answers are independent of the compiled module cache.
+pub struct ExecutionOwner {
+    key: Arc<[u8]>,
     prepared: Prepared,
-    work: Arc<Work>,
-    answers: Mutex<Answers>,
-    #[cfg(feature = "pyo3")]
-    shared: Option<crate::shared_execution::Program>,
+    ledger: Mutex<Ledger>,
 }
 
-impl Indexed {
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct OwnerStats {
+    pub calls: u64,
+    pub retries: u64,
+    pub comparison_calls: u64,
+    pub comparison_fuel: u64,
+    pub fuel_used: u64,
+    pub hits: u64,
+    pub restored: u64,
+    pub interrupted: u64,
+    pub pinned: usize,
+}
+
+#[derive(Default)]
+struct Ledger {
+    stats: OwnerStats,
+    scope: Option<pages::Scope>,
+    pages: Option<pages::Pages>,
+    page_error: Option<String>,
+    retries: HashMap<String, Vec<(u64, Execution)>>,
+    results: HashMap<String, Execution>,
+    // Only interruptions can precede a completed same-budget execution.
+    // Store their count, avoiding a growing list of identical errors.
+    interruptions: HashMap<String, usize>,
+}
+
+impl ExecutionOwner {
+    #[cfg(feature = "pyo3")]
+    pub(crate) fn same_limits(&self, rules: &Rules) -> bool {
+        self.prepared.rules == *rules
+    }
+
+    pub fn identity(&self) -> &[u8] {
+        &self.key
+    }
+
+    pub fn stats(&self) -> OwnerStats {
+        let ledger = self.ledger.lock().unwrap();
+        OwnerStats {
+            pinned: ledger.results.len(),
+            ..ledger.stats
+        }
+    }
+
+    pub fn known(&self, index: &str) -> Option<Execution> {
+        self.ledger.lock().unwrap().results.get(index).cloned()
+    }
+
+    pub fn history(&self, index: &str) -> Vec<Execution> {
+        let ledger = self.ledger.lock().unwrap();
+        let count = ledger.interruptions.get(index).copied().unwrap_or_default();
+        (0..count)
+            .map(|_| Execution {
+                index: index.to_owned(),
+                outcome: "worker_failure".into(),
+                value: None,
+            })
+            .chain(ledger.results.get(index).cloned())
+            .collect()
+    }
+
+    /// Hold the per-binding lock through the bounded guest call. A concurrent
+    /// consumer either sees its completed result or can retry an interruption.
     pub fn execute(&self, index: &str) -> Execution {
-        self.resolve(index, || (self.prepared.execute(index), false))
+        self.demand(index, true).unwrap().0
     }
 
-    /// Keep a page across consecutive positions, including a partial page
-    /// on an early return. Use the local cache before touching shared state.
-    pub(crate) fn stream(&self) -> impl FnMut(&str) -> Execution + '_ {
-        #[cfg(feature = "pyo3")]
-        let mut pages = self.shared.as_ref().map(|program| program.stream());
-        move |index| {
-            #[cfg(feature = "pyo3")]
-            if let Some(stream) = &mut pages {
-                return self.resolve(index, || stream.get(index, || self.prepared.execute(index)));
-            }
-            self.execute(index)
+    /// Check the slice allowance, charge the actual caller and insert the
+    /// answer under the same lock. Other consumers never spend that call.
+    pub(crate) fn demand(&self, index: &str, allowed: bool) -> Option<(Execution, bool)> {
+        let mut ledger = self.ledger.lock().unwrap();
+        if let Some(result) = ledger.results.get(index).cloned() {
+            ledger.stats.hits += 1;
+            return Some((result, false));
         }
-    }
-
-    fn resolve(&self, index: &str, compute: impl FnOnce() -> (Execution, bool)) -> Execution {
-        let mut answers = self.answers.lock().unwrap();
-        if let Some(answer) = answers.values.get(index).cloned() {
-            self.work.local_hits.fetch_add(1, Relaxed);
-            return answer;
+        if !allowed {
+            return None;
         }
-        let (result, shared) = compute();
-        if shared {
-            self.work.shared_hits.fetch_add(1, Relaxed);
+        if identity::decimal(index).is_err() {
+            return Some((
+                Execution {
+                    index: index.into(),
+                    outcome: "worker_failure".into(),
+                    value: None,
+                },
+                false,
+            ));
+        }
+        let (result, fuel, called) = self.invoke(&mut ledger, index, self.prepared.rules.fuel);
+        ledger.stats.calls += u64::from(called);
+        ledger.stats.fuel_used = ledger.stats.fuel_used.saturating_add(fuel);
+        if reusable(&result) {
+            ledger.results.insert(index.into(), result.clone());
         } else {
-            self.work.executions.fetch_add(1, Relaxed);
+            ledger.stats.interrupted += 1;
+            *ledger.interruptions.entry(index.into()).or_default() += 1;
         }
-        let cost = 256 + 2 * index.len() + result.value.as_ref().map_or(0, String::len);
-        if cost + answers.bytes <= 4 * 1024 * 1024
-            && matches!(
-                result.outcome.as_str(),
-                "value" | "invalid_operation" | "memory_exhausted" | "fuel_exhausted"
-            )
-        {
-            answers.values.insert(index.to_owned(), result.clone());
-            answers.bytes += cost;
+        Some((result, called))
+    }
+
+    /// Import one authenticated batch. Check every record and every conflict
+    /// before changing state, including duplicates inside this batch.
+    pub fn restore(&self, binding: &[u8], records: &[Execution]) -> Result<(), String> {
+        if binding != self.identity() {
+            return Err("incompatible execution binding".into());
         }
-        result
+        let mut ledger = self.ledger.lock().unwrap();
+        let mut pending = HashMap::new();
+        for record in records {
+            identity::decimal(&record.index)?;
+            if !reusable(record) {
+                return Err("invalid execution receipt".into());
+            }
+            let existing = ledger
+                .results
+                .get(&record.index)
+                .or_else(|| pending.insert(&record.index, record));
+            if existing.is_some_and(|old| old != record) {
+                return Err("conflicting execution receipt".into());
+            }
+        }
+        ledger.stats.restored += pending.len() as u64;
+        ledger
+            .results
+            .extend(pending.into_iter().map(|(i, r)| (i.clone(), r.clone())));
+        Ok(())
+    }
+
+    /// Only the coordinator knows when every consumer has advanced beyond
+    /// this position or a durable successor owns the evidence.
+    pub fn release(&self, index: &str) {
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger.results.remove(index);
+        ledger.retries.remove(index);
+        ledger.interruptions.remove(index);
+    }
+}
+
+fn reusable(result: &Execution) -> bool {
+    match (result.outcome.as_str(), result.value.as_deref()) {
+        ("value", Some(value)) => identity::decimal(value).is_ok(),
+        ("invalid_operation" | "fuel_exhausted" | "memory_exhausted", None) => true,
+        _ => false,
     }
 }
 
 pub struct Runtime {
-    #[cfg(feature = "pyo3")]
-    pub(crate) pages: Option<Arc<crate::shared_execution::Pages>>,
-    pub(crate) work: Arc<Work>,
     pub(crate) profile: Option<Arc<WasmProfile>>,
-    recent: VecDeque<(Lowered, Arc<Indexed>)>,
+    guest_bytes: Cow<'static, [u8]>,
+    owners: HashMap<Arc<[u8]>, Weak<ExecutionOwner>>,
     engine: Engine,
     guest: Module,
     modules: VecDeque<(Vec<u8>, Module)>,
@@ -263,57 +354,45 @@ impl Runtime {
         }
         config.consume_fuel(true);
         let engine = Engine::new(&config).map_err(trap)?;
-        let guest = Module::new(&engine, guest).map_err(|e| format!("guest module: {e}"))?;
+        let module = Module::new(&engine, guest).map_err(|e| format!("guest module: {e}"))?;
         Ok(Self {
             engine,
-            guest,
+            guest: module,
             profile: None,
             modules: VecDeque::new(),
-            recent: VecDeque::new(),
-            #[cfg(feature = "pyo3")]
-            pages: None,
-            work: Arc::default(),
+            guest_bytes: if guest == crate::GUEST {
+                Cow::Borrowed(crate::GUEST)
+            } else {
+                Cow::Owned(guest.to_vec())
+            },
+            owners: HashMap::new(),
         })
     }
 
-    pub fn indexed(&mut self, exe: &Lowered) -> Result<Arc<Indexed>, String> {
-        if let Some(i) = self.recent.iter().position(|(key, _)| key == exe) {
+    /// Join a live owner by exact canonical bytes. Dropping the last Arc
+    /// releases its results. Reclaim stale keys on the next registration.
+    pub fn owner(
+        &mut self,
+        structure: &str,
+        assignment: &[String],
+        exe: &Lowered,
+    ) -> Result<Arc<ExecutionOwner>, String> {
+        let key = identity::binding(structure, assignment, exe, &self.guest_bytes)?;
+        self.owners.retain(|_, owner| owner.strong_count() != 0);
+        if let Some(owner) = self.owners.get(key.as_slice()).and_then(Weak::upgrade) {
             if let Some(profile) = &self.profile {
                 profile.prepared_hits.fetch_add(1, Relaxed);
             }
-            let item = self.recent.remove(i).unwrap();
-            let handle = item.1.clone();
-            self.recent.push_front(item);
-            return Ok(handle);
+            return Ok(owner);
         }
-        let handle = Arc::new(Indexed {
+        let owner = Arc::new(ExecutionOwner {
+            key: key.into(),
             prepared: self.prepare(exe)?,
-            work: self.work.clone(),
-            answers: Mutex::default(),
-            #[cfg(feature = "pyo3")]
-            shared: self
-                .pages
-                .as_ref()
-                .and_then(|p| crate::shared_execution::Program::new(p, exe)),
+            ledger: Mutex::default(),
         });
-        let bytes = exe.wasm.len() + exe.literals.iter().map(|s| 32 + s.len()).sum::<usize>();
-        if bytes <= 1024 * 1024 {
-            self.recent.push_front((exe.clone(), handle.clone()));
-            self.recent.truncate(32);
-        }
-        Ok(handle)
-    }
-
-    pub fn indexed_work(&self) -> (u64, u64) {
-        (
-            self.work.local_hits.load(Relaxed) + self.work.shared_hits.load(Relaxed),
-            self.work.executions.load(Relaxed),
-        )
-    }
-
-    pub fn clear_indexed(&mut self) {
-        self.recent.clear();
-        self.work = Arc::default();
+        self.owners
+            .insert(owner.key.clone(), Arc::downgrade(&owner));
+        Ok(owner)
     }
 
     pub fn prepare(&mut self, exe: &Lowered) -> Result<Prepared, String> {
@@ -430,11 +509,15 @@ impl Prepared {
     }
 
     pub fn execute(&self, index: &str) -> Execution {
+        self.execute_budget(index, self.rules.fuel).0
+    }
+
+    fn execute_budget(&self, index: &str, fuel: u64) -> (Execution, u64) {
         let Some(profile) = &self.profile else {
-            return self.run_input(index);
+            return self.run_input(index, fuel);
         };
         let start = Instant::now();
-        let answer = self.run_input(index);
+        let answer = self.run_input(index, fuel);
         profile
             .execute_ns
             .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
@@ -442,7 +525,7 @@ impl Prepared {
         answer
     }
 
-    fn run_input(&self, index: &str) -> Execution {
+    fn run_input(&self, index: &str, fuel: u64) -> (Execution, u64) {
         let mut s = Store::new(
             &self.engine,
             Limits {
@@ -452,7 +535,7 @@ impl Prepared {
         );
         s.limiter(|l| l);
         let term = (|| {
-            s.set_fuel(self.rules.fuel).map_err(trap)?;
+            s.set_fuel(fuel).map_err(trap)?;
             let guest = self.instantiate(&mut s, &self.guest, &[])?;
             let init = guest
                 .get_typed_func::<(), i32>(&mut s, "host_init")
@@ -499,11 +582,14 @@ impl Prepared {
                 Err(e) => (None, e),
             }
         };
-        Execution {
-            index: index.to_owned(),
-            value,
-            outcome,
-        }
+        (
+            Execution {
+                index: index.to_owned(),
+                value,
+                outcome,
+            },
+            fuel.saturating_sub(s.get_fuel().unwrap_or(0)),
+        )
     }
 }
 
@@ -565,6 +651,5 @@ mod pooling_tests {
         let compared =
             crate::comparison::frozen(&mut pooled, &module, &other, &indices[1..]).unwrap();
         assert_eq!((compared.executed, compared.stop_reason), (1, "difference"));
-        assert_eq!(pooled.indexed_work(), (0, 2));
     }
 }

@@ -34,3 +34,26 @@ def live(t, n, generation=7):
                                      scope="active"),
                 discovery_events=dict(first_ids=0, first_by_band={}, first_by_route={}, first_by_source={}),
                 example_ids=["private-example"])
+
+
+def published(t=10, n=1):
+    """An ordinary interval can lose members while work counters increase."""
+    bands = dict(zip(("20-99", "100-999", "1000-9999", "10000-99999", "100000+"),
+                     (10 - 2*n, n, 0, 0, 0), strict=True))
+    return dict(live(t, n), qualification_policy="oeis-original-pairs/v4",
+                policy_epoch=7, membership_generation=n, catalog_snapshot="d"*64,
+                qualified_entries_by_band=bands, sequences_solved=sum(bands.values()),
+                verification=dict(guest_calls=3*n, checked=2*n, positions=4*n, pairs=8*n,
+                                  arrivals=2*n, exclusions=5*n, programs=n, fuel=13*n,
+                                  groups=n, stop_mismatch=n, tier_64000000=n, reused=n, pending=10-n,
+                                  oldest_age=n, withdrawal=n, losses=n, used=2*n, sampled=3*n,
+                                  secret_terms=1212121212, stop_private=9191919191),
+                current_discovery=dict(first_current=n, first_historical=n, by_route={"cross_target": n},
+                    by_strategy={"model": n}, by_band={"100000+": n}, indirect={}, earlier={},
+                    alternative=0, inherited=0, retried=0),
+                allocation=dict(counts=dict(fit_attempts=4*n)),
+                reviews=[{"entry": "PRIVATE-canary", "prompt": "PRIVATE-canary"}],
+                evaluation_profile={
+                    "check.worker_ns": dict(count=n, total=n*8, max=8, bins={"4": n}),
+                    "rare.reply_bytes": dict(count=n, total=n*4, max=4, bins={"3": n}),
+                    "private.raw": dict(secret="PRIVATE-canary")})

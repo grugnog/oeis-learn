@@ -10,9 +10,6 @@ from collections import Counter, OrderedDict
 from pathlib import Path
 
 
-LIVE_CACHE = "tested-v2.sqlite"
-
-
 def encode(obj):
     return json.dumps(obj, separators=(",", ":"), sort_keys=True, allow_nan=False).encode()
 
@@ -20,7 +17,10 @@ def encode(obj):
 class TestedStore:
     """Durable verdicts with a bounded worker-local cache."""
 
-    def __init__(self, path, *, entries=256, budget=8 << 20, fingerprint=None):
+    def __init__(self, path, *, entries=256, budget=8 << 20, fingerprint=None, durable_bytes=256 << 20):
+        if durable_bytes < 1:
+            raise ValueError("expected positive cache budget")
+        self.durable_bytes = durable_bytes
         # SQLite can return BUSY immediately when two first-openers both try to
         # switch the journal mode. Only initialization takes this separate lock.
         self.observed = Counter() if os.environ.get("OEIS_PHASE_TIMING") in ("1", "summary") else None
@@ -38,6 +38,18 @@ class TestedStore:
                 self.db.execute("""CREATE TABLE IF NOT EXISTS completed(
                     fingerprint BLOB NOT NULL, identity BLOB NOT NULL, value BLOB NOT NULL,
                     PRIMARY KEY(fingerprint,identity)) WITHOUT ROWID""")
+                # Charge exact logical bytes, including writes by other workers.
+                # Free pages remain reusable. No read-side touches on the hot path.
+                self.db.execute("CREATE TABLE IF NOT EXISTS cache_size(bytes INTEGER)")
+                if not self.db.execute("SELECT 1 FROM cache_size").fetchone():
+                    self.db.execute("""INSERT INTO cache_size SELECT coalesce(sum(length(identity)+
+                        length(fingerprint)+length(value)),0) FROM completed""")
+                for event, delta in (("INSERT", "length(new.identity)+length(new.fingerprint)+length(new.value)"),
+                                     ("DELETE", "-length(old.identity)-length(old.fingerprint)-length(old.value)"),
+                                     ("UPDATE", "length(new.value)-length(old.value)")):
+                    self.db.execute(f"""CREATE TRIGGER IF NOT EXISTS size_{event} AFTER {event} ON completed
+                                    BEGIN UPDATE cache_size SET bytes=bytes+{delta}; END""")
+                self._evict()
             except BaseException:
                 self.db.close()
                 raise
@@ -148,16 +160,31 @@ class TestedStore:
         self.db.execute("DELETE FROM completed WHERE fingerprint=? AND identity=? AND value=?",
                         (fp, key, observed))
 
+    def _evict(self):
+        while self.db.execute("SELECT bytes FROM cache_size").fetchone()[0] > self.durable_bytes:
+            # Keys are distributed by fingerprint. Evict a small page, keeping
+            # memory and transaction size independent of the warm population.
+            if not self.db.execute("""DELETE FROM completed WHERE (fingerprint,identity) IN
+                    (SELECT fingerprint,identity FROM completed ORDER BY fingerprint,identity LIMIT 64)""").rowcount:
+                break
+
     def put(self, stage, identity, value):
         key, data = encode(["tested/v2", stage, identity]), encode(value)
-        if len(key) + len(data) + 32 > self.budget:
+        if len(key) + len(data) + 32 > min(self.budget, self.durable_bytes):
             return json.loads(data)
         fp = self.fingerprint(key)
         packed = hashlib.sha256(key + data).digest() + data
         start = self._start()
+        # SQLite evaluates RETURNING before the AFTER trigger. Include this
+        # row in the pressure check without a second statement on every write.
+        # An empty-row repair can overestimate by its key. Eviction rechecks.
         cursor = self.db.execute("""INSERT INTO completed VALUES(?,?,?)
             ON CONFLICT(fingerprint,identity) DO UPDATE SET value=excluded.value
-            WHERE length(completed.value)=0""", (fp, key, packed))
+            WHERE length(completed.value)=0
+            RETURNING (SELECT bytes FROM cache_size)""", (fp, key, packed))
+        previous = cursor.fetchone()
+        if previous and previous[0] + len(fp) + len(key) + len(packed) > self.durable_bytes:
+            self._evict()
         self._elapsed("write_ns", start, stage, len(packed) if self.details and cursor.rowcount else 0)
         if not cursor.rowcount:
             prior = self.db.execute(
@@ -173,3 +200,107 @@ class TestedStore:
 
     def close(self):
         self.db.close()
+
+
+class RecipientResults:
+    """Resolve verifier results per current recipient, never by an origin's hit."""
+
+    def __init__(self, store, reader, revision, recipients, *, split, rules, policy, binding,
+                 validate, lookup=True, committed=None):
+        self.store = store
+        self.reader = reader
+        self.revision = revision
+        self.reused = {}
+        self._pending = {}
+        self._stamps = {}
+        self.changed = {}
+        self.validate = validate
+        context = [bytes(binding).hex(), revision, split, list(rules), policy, "oeis-original-pairs/v4"]
+        for entry in sorted(set(recipients)):
+            source = reader.reuse_identity(entry, revision)
+            key = [context, entry, source]
+            self._stamps[entry] = source
+            if lookup and source and committed and entry in committed:
+                stamp, saved = committed[entry]
+                if stamp == source:
+                    if self.authenticate(entry, saved):
+                        self.reused[entry] = saved
+                    continue
+            cached = store.get("recipient", key) if source and lookup else None
+            if cached is not None:
+                try:
+                    if not self._settled(cached):
+                        raise ValueError("incomplete recipient")
+                    if not self.authenticate(entry, cached):
+                        continue
+                except (ValueError, KeyError, TypeError, OverflowError, IndexError):
+                    store.reject("recipient", key, cached)
+                else:
+                    self.reused[entry] = cached
+                    continue
+            self._pending[entry] = key
+
+    @property
+    def missing(self):
+        return list(self._pending)
+
+    @staticmethod
+    def _settled(v):
+        try:
+            k, h, reason = v["matched"], v["held_out"], v["stop_reason"]
+            if (v["first_unresolved"] is not None or not v["source_id"]
+                    or any(sample["error"] == "worker_failure" for sample in v.get("sparse", ()))
+                    or type(k) is not int or type(h) is not int or not 0 <= h <= k):
+                return False
+            failure = v["first_failure"]
+            eligible = k >= 20 and h > 0 and reason == "source_end"
+            if (v["eligible"] is not eligible or v["source_end"] is not (reason == "source_end")
+                    or v["weight"] != (h / (h + 80) if eligible else 0)):
+                return False
+            if reason in ("source_end", "source_limited"):
+                return not failure and v["executed"] == k
+            return (reason in ("mismatch", "invalid_operation")
+                    and failure["ordinal"] == k and v["executed"] == k + 1)
+        except (KeyError, TypeError, OverflowError):
+            return False
+
+    def current(self, entry):
+        stamp = self.reader.reuse_identity(entry, self.revision)
+        if stamp != self._stamps[entry] or not stamp:
+            self.changed[entry] = "source_conflict" if stamp else "source_unavailable"
+            return False
+        return True
+
+    def authenticate(self, entry, check):
+        if not self.current(entry):
+            return False
+        try:
+            self.validate(entry, check)
+        except (ValueError, OSError):
+            # A pinned digest mismatch on an unchanged input remains an error.
+            if self.current(entry):
+                raise
+            return False
+        return True
+
+    def record(self, results):
+        if not results.keys() <= self._pending.keys():
+            raise ValueError("verdict outside pending recipients")
+        settled = [entry for entry, result in results.items()
+                   if self._stamps[entry] and self._settled(result)]
+        settled = [e for e in settled if self.authenticate(e, results[e])]
+        if not settled:
+            return
+        try:
+            with self.store.db:
+                self.store.db.execute("BEGIN IMMEDIATE")
+                for entry in settled:
+                    if self.current(entry):
+                        self.store.put("recipient", self._pending[entry], results[entry])
+        except BaseException:
+            # A rolled-back batch cannot leave provisional hits in memory.
+            for entry in results:
+                self.store._forget(encode(["tested/v2", "recipient", self._pending[entry]]))
+            raise
+        for entry in settled:
+            del self._pending[entry]

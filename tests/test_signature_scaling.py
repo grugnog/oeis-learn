@@ -1,11 +1,12 @@
 import json
+import sqlite3
 import time
 from contextlib import closing
 
 import pytest
 
-from oeis_learn import _native
-from oeis_learn.tested import TestedStore as Store
+from oeis_learn import _native, attribution, matching, publication, qualification
+from oeis_learn.tested import TestedStore as Store, encode
 
 
 @pytest.mark.parametrize("history", [10000, 100000])
@@ -29,60 +30,51 @@ def test_fixed_probe_stream(tmp_path, history, capsys, catalog):
             json.loads(_native.fit_batch([(key, t) for t in stream], False))
     fit = json.loads(_native.tested_stats())["fit"]
     assert (fit["completed_calls"], fit["avoided_calls"]) == (2, 8)
-    for _ in range(3):
-        _native.visible_batch([("(program (return (add $index (int 1))))", terms) for terms in stream])
-    visible = json.loads(_native.tested_stats())["visible"]
-    assert (visible["completed_calls"], visible["avoided_calls"]) == (4, 8)
-    root = catalog({"A000001": [(i, i) for i in range(30)]})
-    reader = _native.CatalogReader(str(root))
-    prompt = json.loads(reader.prompt("A000001"))
-    from oeis_learn.rewrite import review
-    from oeis_learn.run import Run
-    from oeis_learn.tested import encode
-    calls = []
-    probes = []
+    rows = [(i, i) for i in range(30)]
+    root = catalog({"A000001": rows, "A000002": rows[:-1] + [(29, 0)]})
+    directory = tmp_path / "projection"
+    snapshot = matching.project_catalog(root, directory)
+    receipt = matching.build_ranges(directory, snapshot)
+    with matching.open_ranges(directory, receipt) as mapping:
+        index = _native.CatalogIndex(mapping, receipt["digest"])
+    calls, rates = [], {}
+    with closing(sqlite3.connect(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
 
-    class Reader:
-        def __getattr__(self, name):
-            return getattr(reader, name)
+        def verify(cache, cursor):
+            batch = matching.FittedBatch(index, snapshot, rules=[])
+            batch.register(run="probes", cursor=cursor, entry="A000001", origin=attribution.origin("model"),
+                           model_version=0, solver="fast", policy="fixed", rng_ref="seed",
+                           structure="(program (return $index))", assignment=[])
+            group, = batch.start()
+            assert group.advance(100)["complete"]
+            verifier = qualification.OriginalVerifier(root, snapshot, cache)
+            result = verifier.start(group).advance(100)
+            assert not result["pending"]
+            calls.append(result["new_calls"])
+            assert set(result["reused"]) == (set() if cursor == 1 else {"A000001", "A000002"})
+            publisher.publish(publication.prepare(group, result["checks"]))
 
-        def qualify(self, *args, **kwargs):
-            result = reader.qualify(*args, **kwargs)
-            calls.append(json.loads(result)["executed"])
-            return result
-
-        def probe_extension(self, *args):
-            probes.append(args[0])
-            return reader.probe_extension(*args)
-
-    structures = ["(program (return $index))", "(program (return (int 0)))"]
-    wrapped = Reader()
-    def audit(cache, structure):
-        return review(wrapped, prompt, structure, [], json.loads(_native.frozen_package(structure, [])),
-                      _native.guest_bytes(), cache=cache)
-
-    rates = {}
-    with Run(root, tmp_path / "state", "cpu", check_workers=1, solver_workers=1) as run:
         with closing(Store(path)) as cache:
-            for s in structures:
-                run.verified(audit(cache, s))
-            keys = [json.loads(k)[2] for k in cache.hot if json.loads(k)[1] == "qualification"]
-        assert len(keys) == 2 and calls == [30, 2]
+            verify(cache, 1)
+            keys = [json.loads(k)[2] for k in cache.hot if json.loads(k)[1] == "recipient"]
+        assert len(keys) == 2 and calls == [15]
         keys.append(["absent"])
-        for label, hot_entries in (("reopened", 0), ("warm", 256)):
+        for cursor, (label, hot_entries) in enumerate((("reopened", 0), ("warm", 256)), 2):
             with closing(Store(path, entries=hot_entries)) as cache:
                 if hot_entries:
                     for k in keys:
-                        cache.get("qualification", k)
+                        cache.get("recipient", k)
                 start = time.monotonic()
                 for _ in range(200):
                     for i, k in enumerate(keys):
-                        assert (cache.get("qualification", k) is None) == (i == 2)
+                        assert (cache.get("recipient", k) is None) == (i == 2)
                 rates[label] = 600 / (time.monotonic() - start)
-                for s in structures:
-                    run.verified(audit(cache, s))
-        assert calls == [30, 2] and probes == ["A000001"]
-        duplicate_examples = len(run.archive.training_rows["A000001"]) - 1
+                verify(cache, cursor)
+        assert calls == [15, 0, 0]
+        training = publisher.training()
+        assert training.entry_ids == ["A000001"]
+        duplicate_examples = len(training.examples["A000001"]) - 1
         assert duplicate_examples == 0
     with closing(Store(path, entries=0)) as cache:
         observed = []
@@ -92,13 +84,12 @@ def test_fixed_probe_stream(tmp_path, history, capsys, catalog):
         unrelated = 0
         for k in keys:
             observed.clear()
-            cache.get("qualification", k)
-            expected = cache.fingerprint(encode(["tested/v2", "qualification", k]))
+            cache.get("recipient", k)
+            expected = cache.fingerprint(encode(["tested/v2", "recipient", k]))
             unrelated += sum(fp != expected for fp in observed)
-        assert cache.stats["qualification.rows_examined"] == 2 and unrelated == 0
+        assert cache.stats["recipient.rows_examined"] == 2 and unrelated == 0
     with capsys.disabled():
         print(f"history={history} reopened/s={rates['reopened']:.0f} warm/s={rates['warm']:.0f} "
               f"fit_calls={fit['completed_calls']} fits_avoided={fit['avoided_calls']} "
-              f"visible_calls={visible['completed_calls']} visible_calls_avoided={visible['avoided_calls']} "
               f"qualification_executions={sum(calls)} "
-              f"repeat_executions={sum(calls[2:])} duplicate_examples={duplicate_examples} unrelated_rows={unrelated}")
+              f"repeat_executions={sum(calls[1:])} duplicate_examples={duplicate_examples} unrelated_rows={unrelated}")

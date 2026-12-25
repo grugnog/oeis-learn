@@ -74,73 +74,76 @@ def test_single_offset_digest_failure_is_retryable(catalog):
 
 
 def test_single_offset_recovers_index_members_without_changing_existing_prompts(catalog, tmp_path):
+    from fixtures.admission import indexed
+
     root = catalog({"A000001": [(0, 4), (1, 5), (2, 6), (3, 7)]})
-    for arm, field in [("A", "1,x"), ("B", "1")]:
-        donor_row(root, "A059095", field)
-        builder = _native.VisibleIndexBuilder(str(root), str(tmp_path / (arm + ".sqlite")))
-        while not builder.step():
-            pass
-        del builder
-    def members(arm):
-        with sqlite3.connect(tmp_path / (arm + ".sqlite")) as db:
-            return dict(db.execute("SELECT entry,digest FROM members"))
-    before, after = members("A"), members("B")
-    assert after.keys() - before.keys() == {"A059095"}
-    assert after["A000001"] == before["A000001"]
+    donor_row(root, "A059095", "1,x")
+    before, _ = indexed(root, tmp_path / "before")
+    donor_row(root, "A059095", "1")
+    after, _ = indexed(root, tmp_path / "after")
+    assert before.prompt("A059095") is None
+    assert after.prompt("A059095") == [("1", "1"), ("2", "1")]
+    assert after.prompt("A000001") == before.prompt("A000001") == [("0", "4"), ("1", "5")]
 
 
-def test_warm_recovered_window_requires_original_git_blob(catalog):
+def test_warm_original_requires_git_blob(catalog, tmp_path):
+    from fixtures.admission import indexed, fitted, proposal
+
     root = catalog({})
-    values = [1, 1, -1, 1] + [1] * 36
-    donor_row(root, "A000002", "0", bfile="".join(
+    entry = "A000002"
+    values = [1] * 39 + [-1]
+    donor_row(root, entry, "0", terms="1,1,1,1", bfile="".join(
         f"{i} {value}\n" for i, value in enumerate(values)).encode())
     reader = _native.CatalogReader(str(root))
-    prompt = json.loads(reader.prompt("A000002"))
-    exe = _native.frozen_package("(program (return (int 1)))", [])
-    def qualify(r):
-        return json.loads(r.qualify("A000002", r.revision, exe, _native.guest_bytes(),
-                                    prompt=prompt["terms"]))
-    key = reader.reuse_identity("A000002", reader.revision)
-    assert key and key == _native.CatalogReader(str(root)).reuse_identity("A000002", reader.revision)
-    bfile = root / "A000002"
+    index, snapshot = indexed(root, tmp_path / "visible")
+    group = fitted(index, snapshot, proposal(structure="(program (return (int 1)))", entry=entry))
+    assert group.advance(20)["complete"]
+
+    def check():
+        cursor = group.work.check(str(root), reader.revision, [entry])
+        return json.loads(cursor.advance(40))["checks"][entry]
+
+    key = reader.reuse_identity(entry, reader.revision)
+    assert key and key == _native.CatalogReader(str(root)).reuse_identity(entry, reader.revision)
+    bfile = root / entry
     raw = bfile.read_bytes()
     bfile.write_bytes(raw + b"# changed")
-    assert reader.reuse_identity("A000002", reader.revision) is None
+    assert reader.reuse_identity(entry, reader.revision) is None
     bfile.write_bytes(raw)
-    assert qualify(reader)["stop_reason"] == "mismatch"
+    assert check()["stop_reason"] == "mismatch"
     git = root / "oeisdata.git"
     git.rename(root / "offline")
     try:
-        assert reader.reuse_identity("A000002", reader.revision) is None
-        assert qualify(reader)["stop_reason"] == qualify(_native.CatalogReader(str(root)))["stop_reason"] == "source_unavailable"
+        assert reader.reuse_identity(entry, reader.revision) is None
+        assert check()["stop_reason"] == "source_unavailable"
     finally:
         (root / "offline").rename(git)
-    assert qualify(reader)["stop_reason"] == "mismatch"
+    assert check()["stop_reason"] == "mismatch"
+
 
 @pytest.mark.parametrize("wide", [False, True])
 def test_recovered_originals_reuse_both_passes_and_mismatches(catalog, tmp_path, wide):
     from contextlib import closing
-    from oeis_learn.rewrite import review
+    from fixtures.admission import indexed, fitted, proposal
+    from oeis_learn.qualification import OriginalVerifier
     from oeis_learn.tested import TestedStore
 
     root = catalog({})
-    aid = "A000001"
+    entry = "A000001"
     value = str(2**180) if wide else "3"
-    raw = "".join(f"{i} {value}\n" for i in range(24)).encode()
-    donor_row(root, aid, "0,1" if wide else "0", bfile=raw, terms=",".join([value] * 4),
-              meta={"offset": 0}, reason="non-integer or oversized main-entry term" if wide else "malformed explicit offset")
     source = "(program (return (param.get p0)))"
-    for attempt in range(2):
-        reader = _native.CatalogReader(str(root))
-        prompt = json.loads(reader.prompt(aid))
-        with closing(TestedStore(tmp_path / "tested.sqlite")) as cache:
-            for binding, stop in (([value], "source_end"), (["5"], "mismatch")):
-                exe = json.loads(_native.frozen_package(source, binding))
-                result = review(reader, prompt, source, binding, exe, _native.guest_bytes(), cache=cache)
-                assert result["qualification"]["stop_reason"] == stop
-            if attempt:
-                assert cache.stats["qualification.avoided_calls"] == 25
-                assert not cache.stats["qualification.misses"]
+    for n, expected in enumerate((value, "5")):
+        raw = "".join(f"{i} {value if i < 23 else expected}\n" for i in range(24)).encode()
+        donor_row(root, entry, "0,1" if wide else "0", bfile=raw, terms=",".join([value] * 4),
+                  meta={"offset": 0}, reason="non-integer or oversized main-entry term" if wide else "malformed explicit offset")
+        index, snapshot = indexed(root, tmp_path / f"projection-{n}")
+        for attempt in range(2):
+            with closing(TestedStore(tmp_path / "tested.sqlite", entries=0)) as cache:
+                group = fitted(index, snapshot, proposal(1 + attempt, source, [value]))
+                assert group.advance(20)["survivors"] == [entry]
+                reply = OriginalVerifier(root, snapshot, cache).start(group).advance(24)
+                assert reply["checks"][entry]["stop_reason"] == ("source_end" if n == 0 else "mismatch")
+                assert reply["reused"] == ([entry] if attempt else [])
 
 
 def test_profile_catalog(catalog, monkeypatch):

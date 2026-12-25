@@ -4,10 +4,11 @@ import json
 
 import pytest
 
+from fixtures.queues import take_job
 from oeis_learn.run import Run
 
 
-@pytest.mark.parametrize("lane", ["solver", "admit", "cross_admit"])
+@pytest.mark.parametrize("lane", ["solver", "evaluation"])
 def test_cpu_workers_survive_cancellation(tmp_path, lane):
     from worker_fixture import exercise_blocked
 
@@ -28,9 +29,10 @@ def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp
     source = "(program (return (mul (param.get p0) (param.get p0))))"
     with Run(root, state, "cpu", solver_workers=1, check_workers=1, seed=2) as run:
         for cursor, prompt in enumerate(run.page(), 1):
-            run.ordinal = cursor
-            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, structure=source, subset=[0],
-                                               stop_at=stop_at if cursor == 1 else None))
+            run.submit(prompt, source, subset=[0])
+            job = take_job(run.workers, "fast")
+            job["stop_at"] = stop_at if cursor == 1 else None
+            run.workers.submit("solver", job)
     with monkeypatch.context() as patch:
         ready = tmp_path / "started"
         if stop_at in ("check", "extraction"):
@@ -65,7 +67,7 @@ def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp
         assert run.archive.entry_ids == ["A000010", "A000011", "A000012"]
         run.submit(json.loads(run.reader.prompt("A000009")), source)
         run.drain()
-        assert run.archive.entry_ids[-1] == "A000009"
+        assert sorted(run.archive.entry_ids) == [f"A{i:06}" for i in range(9, 13)]
     assert saved_status(state)["save_generation"] == 3
     assert "timeout_receipts" not in saved_status(state)
 
@@ -79,10 +81,9 @@ def test_worker_exception_without_a_message_is_a_failed_solver_attempt(catalog, 
     dest = tmp_path / "state"
     monkeypatch.setattr(workers, "worker", solver_empty_error_worker)
     with Run(root, dest, "cpu", solver_workers=1, check_workers=1) as run:
-        for cursor, prompt in enumerate(run.page(), 1):
-            run.ordinal = cursor
-            run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, subset=[0],
-                structure="(program (return (param.get p0)))"))
+        for prompt in run.page():
+            run.submit(prompt, "(program (return (param.get p0)))", subset=[0])
+            run.workers.submit("solver", take_job(run.workers, "fast"))
         run.drain()
         assert run.archive.entry_ids == ["A000016"]
 
@@ -214,7 +215,7 @@ def test_reply_arriving_after_its_queue_was_scanned_wakes_next_poll():
                 time.sleep(0.001)
             assert pool._selector.select(1)
 
-        finish("visible", 1, pool.slots[-1])
+        finish("evaluation", 1, pool.slots[-1])
         collect = pool.collect
 
         def collect_with_late_reply(slot):
@@ -228,7 +229,7 @@ def test_reply_arriving_after_its_queue_was_scanned_wakes_next_poll():
         assert pool._selector.select(0)
         second = pool.poll(10)
         assert [(s, j["cursor"], result, error) for s, j, result, error in first + second] == [
-            ("visible", 1, 1, None), ("fast", 2, 2, None)]
+            ("evaluation", 1, 1, None), ("fast", 2, 2, None)]
         assert not pool.depth()
 
 
@@ -253,6 +254,7 @@ def test_partial_solver_pool_startup_reaps_children(monkeypatch):
             os.waitpid(pid, os.WNOHANG)
 
 
+@pytest.mark.serial  # Progress of a second process is measured against a rescue timer.
 def test_blocked_transport_preserves_owner_and_pending_cursor(catalog, tmp_path):
     import os
     import signal
@@ -269,9 +271,8 @@ def test_blocked_transport_preserves_owner_and_pending_cursor(catalog, tmp_path)
         pid = slot.process.pid
         os.kill(pid, signal.SIGSTOP)
         os.waitpid(pid, os.WUNTRACED)
-        run.ordinal = 1
-        run.workers.submit("solver", dict(prompt=slow, cursor=1, subset=[0],
-                                          structure="(program (return (param.get p0)))"))
+        run.submit(slow, "(program (return (param.get p0)))", subset=[0])
+        run.workers.submit("solver", take_job(run.workers, "fast"))
         run.submit(healthy, identity)
         released = threading.Event()
         def rescue():
@@ -306,3 +307,127 @@ def test_worker_loss_replaces_only_the_interrupted_fast_cursor(catalog, tmp_path
 
     exercise(catalog({"A000001": [(i, i) for i in range(4)]}), tmp_path / "run",
              lambda pid: os.kill(pid, signal.SIGKILL))
+
+
+# A worker may send only one unconsumed frame. Its final confirmation is
+# separate from flow control, so death on either side of a commit is testable.
+_ADVANCE_CHILD = """
+import sys
+from multiprocessing.connection import Connection
+from oeis_learn import _native
+
+with Connection(int(sys.argv[1])) as pipe:
+    context, payload = pipe.recv()
+
+    def send(frame):
+        pipe.send_bytes(frame)
+        assert pipe.recv_bytes() == b"next"
+
+    receipt = _native.advance_frames(*context, payload, send, max_bytes=113)
+    assert pipe.recv_bytes() == receipt[2]
+    pipe.send_bytes(b"acknowledged")
+    assert pipe.recv_bytes() == b"close"
+"""
+
+
+@pytest.mark.parametrize(("loss", "workers"), [
+    ("staging", 1), ("before_commit", 3), ("before_ack", 1), ("after_ack", 3),
+])
+def test_advance_recovers_thousand_recipients_at_durable_boundary(tmp_path, loss, workers):
+    from contextlib import ExitStack, closing, contextmanager
+    from multiprocessing import Pipe
+    import sqlite3
+    import subprocess
+    import sys
+
+    from oeis_learn import _native
+
+    ids = [f"A{i:06d}" for i in range(1, 1001)]
+    path = tmp_path / "claims.sqlite"
+
+    @contextmanager
+    def launch(epoch, owner, entries):
+        context = ("check", entries[0], owner, epoch, epoch, 0)
+        parent, child = Pipe()
+        with parent, child, subprocess.Popen(
+            [sys.executable, "-c", _ADVANCE_CHILD, str(child.fileno())],
+            pass_fds=(child.fileno(),),
+        ) as process:
+            child.close()
+            try:
+                parent.send((context, json.dumps(entries).encode()))
+                yield process, parent, context, entries
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=15)
+
+    def consume(db, job, stop=None):
+        process, pipe, context, entries = job
+        receiver = _native.AdvanceReceiver(*context, max_bytes=113)
+        staged = bytearray()
+
+        def persist(count, size, digest):
+            assert count > 1 and size == len(staged)
+            assert json.loads(staged) == entries
+            with db:
+                if db.execute("SELECT epoch FROM leases").fetchone() != (context[3],):
+                    raise ValueError("stale lease")
+                db.executemany("INSERT INTO done VALUES(?)", [(entry,) for entry in entries])
+                db.execute("INSERT INTO receipts VALUES(?,?)", (context[1], digest))
+            return digest
+
+        while True:
+            assert pipe.poll(15), process.poll()
+            end = receiver.push(pipe.recv_bytes(), staged.extend)
+            assert not pipe.poll(), "worker sent through staging backpressure"
+            if stop == "staging":
+                process.kill()
+                with pytest.raises(ValueError, match="missing Advance end"):
+                    receiver.finish(persist)
+                return
+            pipe.send_bytes(b"next")
+            if end:
+                break
+        if stop == "before_commit":
+            process.kill()
+            with db:
+                db.execute("UPDATE leases SET epoch=2")
+            with pytest.raises(ValueError, match="stale lease"):
+                receiver.finish(persist)
+            return
+        ack = receiver.finish(persist)
+        if stop == "before_ack":
+            process.kill()
+            return
+        pipe.send_bytes(ack)
+        assert pipe.poll(15) and pipe.recv_bytes() == b"acknowledged"
+        if stop == "after_ack":
+            process.kill()
+            return
+        pipe.send_bytes(b"close")
+        assert process.wait(timeout=15) == 0
+
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            CREATE TABLE leases(epoch INTEGER);
+            INSERT INTO leases VALUES(1);
+            CREATE TABLE done(entry TEXT PRIMARY KEY);
+            CREATE TABLE receipts(work TEXT PRIMARY KEY, digest BLOB);
+        """)
+        with launch(1, "original", ids[:400]) as child:
+            consume(db, child, loss)
+
+    # Reopen the publisher and repartition only uncommitted recipients.
+    with closing(sqlite3.connect(path)) as db, ExitStack() as stack:
+        completed = [row[0] for row in db.execute("SELECT entry FROM done ORDER BY entry")]
+        assert completed == (ids[:400] if loss in {"before_ack", "after_ack"} else [])
+        with db:
+            db.execute("UPDATE leases SET epoch=2")
+        pending = ids[len(completed):]
+        jobs = [stack.enter_context(launch(2, f"restart-{i}", pending[i::workers]))
+                for i in range(workers)]
+        for job in jobs:
+            consume(db, job)
+        assert [row[0] for row in db.execute("SELECT entry FROM done ORDER BY entry")] == ids
+        assert db.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == workers + bool(completed)

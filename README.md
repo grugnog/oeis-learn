@@ -49,9 +49,9 @@ For each index, the module stores the index, constants and intermediate results 
 
 If the solver sets `b = 0` in `a * n + b`, the [simplifier](crates/oeis-core/src/simplify/mod.rs) can drop the addition. The writer can then learn `a * n`. With `b = 5`, the addition stays.
 
-By default the learner [simplifies the program](src/oeis_learn/rewrite.py) and independently checks the selected executable against the sequence. This applies to both direct and cross-target matches. The archive records a changed program as `unchecked` when it skipped the equivalence comparison. The program still has to pass qualification to earn training credit.
+The learner [simplifies each fitted program](src/oeis_learn/rewrite.py) and independently checks the selected executable against each matching sequence. New programs start with 16 million fuel per input and a 64 MiB memory limit. Replay and pending admissions retain the limits recorded for their executables.
 
-New programs use 16 million fuel per input and a 64 MiB memory limit. The default policy enables all 27 simplification rules. Replay and pending admissions retain the limits recorded for their executables.
+The current discovery path uses `typed-rewrite/v6`. It can remove a redundant assignment after the same calculation succeeded on every path, remove unused control and boolean locals in loops, and omit a round trip through a control value when both bounds are proven. It also skips a redundant literal pass. New runs use universal matching with background review off. Use the [migration procedure](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore) for a stopped older save.
 
 See [Track and replay simplifier failures](#track-and-replay-simplifier-failures) to inspect a comparison.
 
@@ -67,7 +67,7 @@ The [experiment records](specs/004-harden-discovery/experiments/simplifier/) inc
 
 ### Checking against the catalog
 
-Two versions can agree and still be wrong. An independent checker runs the selected program as WebAssembly against a fixed version of the OEIS catalog. To qualify for training, the program must match every term through the verified end of the published list or the 10,001-term limit. It needs at least 20 exact matches in total, including at least one term held back from the search.
+Two versions can agree and still be wrong. An independent checker runs the selected program as WebAssembly against a fixed version of the OEIS catalog. To qualify for training, the program must match every term through the verified end of the authenticated b-file. It needs at least 20 exact matches in total, including at least one term held back from the search.
 
 The [learner](src/oeis_learn/learning.py) updates the encoder and writer together during the run, giving more weight to examples that match more held-back terms. The updated model can suggest programs on the next pass through the catalog.
 
@@ -105,7 +105,7 @@ From the repository root, start a one-minute run.
 export OEIS_CATALOG="$HOME/data/oeis-corpus-001"
 export OEIS_RUN="$HOME/oeis-smoke"
 oeis-learn run --catalog "$OEIS_CATALOG" --state "$OEIS_RUN" --device cpu \
-  --archive-transfer --cross-target-matching --log-progress --run-seconds 60
+  --archive-transfer --log-progress --run-seconds 60
 ```
 
 Omit `--run-seconds 60` for continuous training. Pipe the JSON lines into
@@ -147,9 +147,13 @@ can pin an older image with different defaults.
 | Seconds per started solver fit | `--solver-fit-seconds 5` | `OEIS_SOLVER_FIT_SECONDS=5` |
 | Maximum programs sampled together | `--proposal-batch-size 64` | `OEIS_PROPOSAL_BATCH_SIZE=64` |
 | Maximum examples per update (8, 16 or 32) | `--training-batch-size 8` | `OEIS_TRAINING_BATCH_SIZE=32` |
-| [Matching other sequences](#matching-other-sequences) | `--cross-target-mode disabled` | `OEIS_CROSS_TARGET_MODE=full` |
-| Use verified donors for edits | `--archive-transfer` off by default | On |
-| [Compare original and simplified programs](#track-and-replay-simplifier-failures) | `--compare-rewrites` off by default | `OEIS_COMPARE_REWRITES=0`, set to `1` for testing |
+| [Matching other sequences](#matching-other-sequences) | Every fit against all visible prompts | Same |
+| Background review | `--maintenance off` for new runs, `follow` to opt in | `OEIS_MAINTENANCE`, saved choice on resume |
+| Review limits | `--review-workers 1`, `--review-bytes 67108864` on a new save | `OEIS_REVIEW_WORKERS`, `OEIS_REVIEW_BYTES` |
+| Finish queued work without new pages | `--drain` | `--drain` |
+| Retry suspended checks | `--retry-verification` or `--extra-fuel-tiers N` (1 to 3) | Same flags, per invocation |
+| Use verified donors for edits | `--archive-transfer` off by default | On for new runs. Both interfaces keep the saved choice on resume. |
+| [Compare original and simplified programs](#track-and-replay-simplifier-failures) | Current runs check rewritten matches and re-simplifications automatically. `--compare-rewrites` extends full checks to misses. | `OEIS_COMPARE_REWRITES=0`, set to `1` for testing |
 | [Program writer](specs/005-device-resident-grammar/quickstart.md#select-a-writer) | `--writer-backend reference` | Rust reference |
 | Save JSONL reports in `STATE/progress/` | `--log-progress` off by default | On |
 | Training duration | Continuous unless given `--run-seconds N` | Continuous until stopped |
@@ -175,24 +179,27 @@ or `triton-fused-graph`. CPU runs use the Rust reference.
 
 ### Matching other sequences
 
-Choose a mode with `--cross-target-mode` or `OEIS_CROSS_TARGET_MODE`.
-The CLI also accepts `--cross-target-matching` as shorthand for
-`--cross-target-mode full`.
+Each fitted program is screened against every visible sequence, even if it
+misses the original prompt. The checker shares calculations across matching
+sequences. Each recipient needs its own authenticated check before it can
+earn training credit. This includes matches outside the original prompt.
+With `h` verified held-out terms, an eligible program receives a factor
+of `h / (h + 80)`. An unverified gap earns no credit.
 
-| Mode | Behavior on new matches |
-|---|---|
-| `full` | Keep exact visible hits as edit parents and queue independent checks when capacity permits. |
-| `visible-only` | Keep those parents without requesting new cross-target checks. Visible matches alone cannot earn training credit. |
-| `disabled` | Skip the cross-target probe. |
+When a check runs out of fuel or needs a repaired input, the learner
+saves its exact position and releases the active slot. New programs can
+proceed. Suspended work still costs disk space. In the monitor compare
+**admitted** and **retired** work with completed programs, runnable
+work and parking. A retirement can hand off a continuation. Growth in
+parked checks alone does not indicate a stopped worker pool.
 
-A change takes effect at launch. Direct checks and pending work from the
-save continue. Progress reports include the mode. The counter
-`matching_metrics.policy_skips` records checks skipped by `visible-only`.
-Use full matching for bootstrapping.
+Use [drain and recovery](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore)
+to finish pending checks before migration, retry repaired inputs or raise
+the verification fuel budget.
 
 ### Profiling a stopped run
 
-Stop the learner and wait for a complete format-6 save. Use the same
+Stop the learner and wait for a complete current save. Use the same
 environment and catalog as the launcher. On the HIP host, use a clean
 checkout with Podman, crun, access to KFD and the selected render node,
 and room for a private state copy, new saves, WAL growth and raw traces.
@@ -203,7 +210,7 @@ python3 scripts/profile-hip.py --output "$HOME/oeis-profile"
 ```
 
 The profiler uses the [launcher settings](#configuration) for workers,
-batches, matching, rewrite comparisons and solver deadlines. It repeats the
+batches, rewrite comparisons and solver deadlines. It repeats the
 settled worker counts in the trace passes. On HIP it checks the image
 against the checkout revision even when the state has a pinned image.
 Use `--state`, `--catalog` and `--render-node` to supply paths directly.
@@ -214,6 +221,15 @@ each shorter deadline and which replies produced fits, full visible
 matches, eligible programs and first solutions. The last two counts
 separate direct and cross-target checks. `summary.json` includes the
 duration buckets and outcomes.
+
+For current verification, `offers_first_used` counts distinct proofs on
+their first successful optimizer step during the measured interval. This
+includes older offers. `new_offers_used` counts only proofs both offered
+and first used in the interval. `new_alternatives_offered` and
+`new_alternatives_used` show the same breakdown for alternatives to known
+solutions. A proof offered near the end has little time to be sampled.
+These measures describe training use. Check learning quality separately
+on held-back work.
 
 For a **short solver profile**, run just the system pass with two minutes
 of warm-up and ten minutes of measurement. The 30-second override lets
@@ -305,7 +321,7 @@ specific OEIS commit, set `revision` before building into a fresh directory.
 After the first save, open a second terminal while training continues. These
 examples use the running Podman container. For a local CPU installation omit
 `podman exec oeis-discovery` and replace `/state` and `/catalog` with the host paths.
-`oeis-learn list sequences` returns one row per OEIS ID. `oeis-learn list programs` returns one row per distinct saved program for each ID, with its fitted constants substituted into the code. Both read the latest completed save (archive format 6). Add `--generation N` to query the same save across commands.
+`oeis-learn list sequences` returns one row per OEIS ID. `oeis-learn list programs` returns one row per distinct saved program for each ID, with its fitted constants substituted into the code. Both read the latest completed save. Add `--generation N` to query the same save across commands.
 
 Show the first ten solved sequences.
 
@@ -317,7 +333,7 @@ List the IDs in the highest qualification tier.
 
 ```bash
 podman exec oeis-discovery oeis-learn list sequences --state /state \
-  --tier 1000-10001 --format ids
+  --tier 100000+ --format ids
 ```
 
 Show up to 25 programs that generated a term beyond the published listing, together with each recorded index, predicted value and audit ID.
@@ -344,60 +360,76 @@ podman exec -i oeis-discovery oeis-learn list programs --state /state \
 | Category | Which saved programs appear |
 |---|---|
 | `qualified` (default) | Programs that passed qualification against an authenticated source, with at least 20 published matches and held-out evidence. The sequence count corresponds to **Sequences solved**. |
-| `full-match` | Programs that matched every available published term up to 10,001. This includes short and main-listing-only sequences. |
-| `possible-extension` | Programs with a full match on fewer than 10,001 published terms and a saved integer prediction at the next unpublished index. |
+| `full-match` | Includes verified ends, short ends and main-only listings. Main-only rows carry `source_limited` and `full_match=false`. |
+| `possible-extension` | Programs with a verified end and a saved integer prediction at the next unpublished index. |
 
-For example, a program matching all 234 published terms earns a full match. If those indices are 1 through 234 and the program also produced a saved prediction at 235, it earns a possible extension. A match through 10,001 terms earns a full match. Older receipts can establish full coverage even when they contain no prediction.
+For example, a program matching all 234 published terms earns a full match. If those indices are 1 through 234 and the program also produced a saved prediction at 235, it earns a possible extension. A match through a short b-file can still lack sufficient held-out evidence for training.
 
 | Filter or output | Behavior |
 |---|---|
-| `--tier 20-99`, `100-999`, `1000-10001` | Include qualified programs in any requested tier. Repeat the flag for multiple tiers. Combining it with a category requires the same audit to satisfy both. |
+| `--tier 20-99`, `100-999`, `1000-9999`, `10000-99999`, `100000+` | Include qualified programs in any requested tier. Repeat the flag for multiple tiers. Combining it with a category requires the same audit to satisfy both. |
 | `--entry A000045`, `--ids-file FILE` | Search the union of repeated IDs and file entries. Use uppercase A and six digits, one ID per file line. Blank lines and duplicates are ignored. An empty file alone selects zero entries. |
 | `--limit N` | Return at most N complete output rows after filtering and deduplication. By default rows are ordered by OEIS ID, then by the archive’s bound-program ID. |
 | `--format table\|jsonl\|ids` | The default is a table. JSONL emits one object per row. Sequence listings also accept `ids`, one bare OEIS ID per line. |
 
 Sequence rows report the strongest qualifying tier, the maximum number of published terms matched, the count of distinct matching programs, and whether any matching receipt earned each coverage flag. An entry that qualifies only for full coverage or a prediction can have a null tier. To compare counts with the monitor, count sequence IDs at the same save. Live training can move ahead of that save.
 
-Program JSONL includes the selected ground code in `program`, the ordered fitted constants in `assignment`, the execution rule, the matched count, tier and stop reason, plus the supporting `audit_id` and `audit_generation`. `generation` identifies the save you queried. `possible_extension` is either null or an object containing `index` and `value` as exact decimal strings. Different bindings and their predictions remain visible. Repeated audits of one bound program yield a single row. Listings use the recorded evidence and run no new probes.
+Program JSONL includes the selected ground code in `program`, the ordered fitted constants in `assignment`, the execution rule, the matched count, tier and stop reason, plus the supporting `audit_id` and `source_id`. `generation` identifies the save you queried. `possible_extension` is either null or an object containing `index` and `value` as exact decimal strings. Different bindings and their predictions remain visible. Repeated audits of one bound program yield a single row. Listings use the recorded evidence and run no new probes.
 
-For a ranked listing, supply the catalog at the save's revision.
+Use `score-model --state PATH --generation N` to check the saved weights.
+Keyword filters require the matching catalog. Both listings accept repeated
+`--include-keyword` and `--exclude-keyword`. An entry must contain every
+included keyword and none of the excluded ones.
 
-```bash
-podman exec oeis-discovery oeis-learn list sequences --state /state --catalog /catalog \
-  --tier 1000-10001 --exclude-keyword easy --min-ratio 1 --rank ratio --limit 10 --format jsonl
-```
-
-Both listings accept repeated `--include-keyword` and `--exclude-keyword`. All included tokens must be present and all excluded tokens absent. Missing or conflicting metadata fails either keyword test. Coverage counts go to stderr. Scoring checks the saved source and ordered indices against authenticated published terms. The magnitude proxy M sums log₂(|value| + 2). B is the reversible program cost in bits under [oeis-writer-bits/v1](specs/004-harden-discovery/contracts/measurements.md#studies-10-and-12--score-and-keyword-coverage), assuming the shared grammar, integer semantics and index schedule. Use `--min-savings` for M − B or `--min-ratio` for M / B. Both minima are inclusive.
-
-`--rank savings` and `--rank ratio` sort highest first, then by entry, numeric program ID and audit ID. Sequence JSONL puts the supporting audit in `best_program`. Scores describe published matches and give no evidence of predictive accuracy.
+Use [related](specs/008-expand-program-discovery/quickstart.md#4-inspect-relatives-and-test-transfer)
+to find related entries or programs using structure, encoder and writer
+signals. Rankings explain possible starting points for edits. Every fitted
+child goes through the ordinary independent checks.
 
 ## Track and replay simplifier failures
 
-When testing simplifier changes, pass `--compare-rewrites` to
-`oeis-learn run` or set `OEIS_COMPARE_REWRITES=1` for `scripts/run-hip.sh`
-or `scripts/profile-hip.py`. This compares each changed executable with the
-original under the same limits. Answers and invalid operations must agree,
-but the rewrite may recover an answer where the original exhausted resources.
-Ordinary runs skip this extra comparison, so a simplification that loses
-a valid result will not automatically fall back to the original.
+Current CPU and HIP runs compare changed bindings with their originals
+under equal limits. A visible match triggers checks at every published
+position for the origin and matching sequences. A replacement needs a
+complete successful comparison before independent qualification. Once a
+comparison rules it out, training immediately queues the original for
+catalog-wide evaluation. The remaining checks continue in the background
+even with maintenance off. Saves preserve unfinished audits. The monitor
+shows their count separately from pending recipient checks.
 
-CPU and HIP training record rewrite outcomes automatically. On the Podman
-workstation, use `scripts/run-hip.sh --monitor` to see the saved and in-progress
-generations. For CPU runs the same monitor accepts the progress log on standard input.
-Numeric disagreements and resource exhaustion have separate alerts. A rejected
-proposal or an inconclusive comparison leaves the original program subject to
-its own qualification check.
+Both kinds of re-simplification wait for the comparisons to finish. A
+simplify-only job stages its choice without granting credit. A training miss normally compares only
+the visible inputs used in matching. Pass `--compare-rewrites` or set
+`OEIS_COMPARE_REWRITES=1` to check the full origin file even on a miss.
+This can add considerable work on long files.
 
-`oeis-learn status --state STATE` reports the latest save in `rewrite_metrics`.
-Live JSON reports also include `pending_rewrite_metrics` for the next save.
-Each newly recorded audit counts once, including attempts that earned no
-training example. For each generation, `comparisons` counts decisions backed by
-fresh or reused evidence. `attempts` also counts inconclusive attempts without
-a comparison result. Identical executables and unchecked proposals are separate.
-`by_reason` describes failures. Each rule in `by_rule` counts once per trace,
-even if repeated. A multi-rule trace alone cannot establish which rule caused a failure.
+A different integer or a change between an integer and an invalid operation
+raises an alert. The publisher reproduces the error, disables the rules in
+the suspect trace and withdraws dependent evidence. If a replacement runs
+out of fuel where the original returned, the original is retained for that
+case. Other uses of the rule stay enabled. An unresolved comparison also
+keeps its original. Recovering a value still requires independent qualification.
 
-To capture every recorded failure since the start of this run, choose a fresh
+Use `scripts/run-hip.sh --monitor` or pipe CPU progress to
+`scripts/monitor-progress.py`. Live JSON and `oeis-learn status --state STATE`
+include cumulative `rewrite_checks.training` and `rewrite_checks.maintenance`.
+
+* `comparisons` counts completed proposal and recipient windows. `fresh`,
+  `reused` and `unavailable` distinguish new checks, exact reuse and missing
+  evidence. `visible_events` counts additional visible comparisons with an effect.
+* `effects` counts affected positions and `windows` counts comparisons showing
+  each effect. `reused_effects` identifies the cached subset. See
+  `numeric_disagreement`, `invalid_change`, `fuel_triggered`, `fuel_resolved`
+  and `dual_fuel`. Memory limits and transitions involving invalid operations
+  are separate. These counts include outcomes in later rejected windows.
+* `by_rule` counts each rule once per trace. Several rules can participate in
+  one change. Inspect the reproducer before attributing the cause to a rule.
+
+Format-6 runs keep the previous opt-in comparison policy. They report
+`rewrite_metrics` for the latest save and `pending_rewrite_metrics` during
+training. A changed pair without a comparison is marked `unchecked`.
+
+To capture recorded failures and current-run recoveries, choose a fresh
 output filename and run the following while the container is running.
 
 ```bash
@@ -420,7 +452,7 @@ oeis-learn replay-rewrite-failures --input rewrite-failures.zip
 ```
 
 Replay rebuilds both programs with the saved bindings, checks their bytes,
-and runs them at the first differing index with the archived guest and limits.
+and runs them at the first recorded index for each effect with the archived guest and limits.
 It compares both exact outcomes, including error kinds. A mismatch returns
 a nonzero exit code. Interruptions without a deterministic result are counted
 as `diagnostic_only` and excluded from `reproduced`. Replay checks the recorded
@@ -431,23 +463,17 @@ The ZIP contains a manifest, guest binaries and three JSONL files.
 | File | Contents |
 |---|---|
 | `cases.jsonl` | One reproducer per distinct bound pair, runtime, policy and first difference in the requested window. Stable case IDs link recurrences across exports. |
-| `occurrences.jsonl` | Every matching audit ID, generation, entry, source context and rule trace, linked by case ID. |
-| `generations.jsonl` | Checkpoint and code revisions, failure totals and any saved comparison metrics. Older saves can lack metrics. |
+| `occurrences.jsonl` | Every matching audit and trace, linked by case ID. Current records include the channel, job, scope, effect and number of affected positions. |
+| `generations.jsonl` | Saved generation and publication identity. Format-6 records also include failure totals and any saved comparison metrics. |
 
 ## Workstation operations
 
-For the [selected HIP installation](specs/004-harden-discovery/quickstart.md#resume-the-selected-installation),
-start training with `~/oeis-state/operations/scripts/run-hip.sh --detach`
-and follow it with `~/oeis-state/operations/scripts/run-hip.sh --monitor`.
-The installed launcher uses the image and paths recorded in `launch.json`.
-
-To **build and run updated code on that same state**, stop any active writer,
-update the checkout, then run `bash scripts/run-hip.sh --rebuild` from the
-repository root. Add `--detach` for a background run. This also works if
-Podman no longer has the pinned image. The build uses cached layers and
-checks the image revision before starting. Training saves persist normally.
-The image choice applies to this invocation, so repeat `--rebuild` on later
-starts to keep using the checkout. The launcher leaves `launch.json` intact.
+For a new run or a migrated save, point `OEIS_RUN` at the destination and
+`OEIS_CATALOG` at its authenticated catalog. Run `scripts/run-hip.sh --detach`
+and follow it with `scripts/run-hip.sh --monitor`. A managed installation
+uses the image and paths in `launch.json`. Use `--rebuild` to build the
+checkout for one invocation. The launcher checks the image revision and
+leaves the pinned selection intact.
 
 The monitor needs no diagnostic flags. **Slots** shows workers with assigned
 work at the latest report. **Queued** jobs await dispatch. **In batch** includes
@@ -475,40 +501,36 @@ with two completed saves from one settings period. It reports proposal, token
 and optimizer step rates over active time. [Performance checks](specs/004-harden-discovery/quickstart.md#performance-checks)
 cover worker handoffs, phase timing and bounded ROCm traces.
 
-Startup validates the checkpoint and archive membership. It verifies an ordered
-training snapshot against SQLite or reconstructs the pool from the underlying
-evidence. Check `archive_recovery_path` for the path taken. A damaged latest
+Startup validates the paired work and learner images, active membership
+and saved policy. A damaged latest
 checkpoint can fall back to the complete predecessor. Keep the entire state
-directory and its matching catalog for recovery.
+directory and its matching catalog for recovery. The current format keeps
+the latest two usable training checkpoints. Older generations can share
+compressed database ranges and compact scoring weights. Offline maintenance
+can save new evidence without rewriting unchanged model and optimizer state.
+
+A suspended drain saves completed fits that could not enter the queue.
+Check the reported pending reasons, restore any missing inputs and run
+`--drain --retry-verification` to continue. The counts for active qualified
+entries include retained proofs. The rate of new full solves counts fresh
+discoveries in the current epoch, excluding migration and review catch-up.
 
 ### Workstation state layout
 
 The selected workstation uses `~/oeis-state/` as its backup root. Stop training
-cleanly before copying it. New runs create the live files below. The managed
-installation also contains the retained records from the [verified switch](specs/004-harden-discovery/workstation-results.md#t233--approved-selection).
-
-| Location | Contents |
-| --- | --- |
-| `archive.sqlite` and `generation-*.pt` | Programs, evidence, publications and full recovery checkpoints |
-| `model-*.pt` | Compact scoring weights for saved generations |
-| `history/lineage.sqlite` | Writable rewrite evidence, including original and replacement programs |
-| `history/tested-v2.sqlite` | Reusable checked results. Keep separate copies for independent runs |
-| `progress/` | Per-invocation JSONL logs when `--log-progress` is enabled |
-| `models/` and `models.json` | Preserved scoring weights indexed by checkpoint digest |
-| `cold/` | Compressed prior evidence and its checksum manifest |
-| `launch.json`, `operations/` and `records/` | Selected image and paths, installed tools and verification reports |
-| `records/retired-004/` | Retained logs, review archives and checksum inventories |
-
-Back up the real directories once. The workstation link `~/oeis-state.history`
-points into `history/`. The catalog at `~/oeis-corpus-001` and the immutable
-Podman image named in `launch.json` are separate dependencies.
-[Cleanup](specs/004-harden-discovery/workstation-results.md#hip-cleanup-return)
-retired the old training installations. Earlier scoring weights and evidence
-do not provide a full training rollback.
+cleanly before copying it. Current runs store the working database in
+`current.sqlite`, paired saves and shared historical ranges in `recovery/`,
+index inputs in `prompts/` and review controls in `requests.sqlite`.
+Preserve the whole stopped directory, including `recovery/pages/`.
+`cache.sqlite` and `executions.sqlite` are disposable. Progress logs go in
+`progress/` when enabled.
 
 ### Format boundary
 
-This checkout opens archive format 6. For older archives and retired commands,
-see the [revision guide](specs/004-harden-discovery/quickstart.md#historical-revisions).
-The last full tree before retirement was `535462c4`. Keep older databases
-intact and inspect a copy with the matching historical software.
+Use [preview and migration](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore)
+on a stopped format-6 source with its matching catalog. Keep the source,
+its history, model files and producing version for rollback. Use that
+version for old reports, bit-ranking queries, preserved model digests and
+cold evidence. The current reader never resumes a format-6 run in place.
+See the [older revision guide](specs/004-harden-discovery/quickstart.md#historical-revisions)
+for earlier layouts.

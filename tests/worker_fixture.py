@@ -154,19 +154,9 @@ def exercise_blocked(tmp_path, lane):
             while pool.depth() and time.monotonic() < deadline:
                 done.extend(pool.poll(0.05))
             assert done[-1][1]["cursor"] == 5
-            if lane in ("admit", "cross_admit"):
-                assert all(result[2] is None for result in done)
+            assert done[-1][2:] == (5, None)
         finally:
             pool.close()
-
-
-def blocked_witness(reader, stage, items):
-    if stage == "stateful":
-        ctypes.CDLL(os.environ["OEIS_TEST_COMPILER"]).blocked_candidate()
-        raise AssertionError("blocked witness compiler returned")
-    from oeis_learn.workers import native_stage
-
-    return native_stage(reader, stage, items)
 
 
 def stalled_transport(pipe, catalog, handler):

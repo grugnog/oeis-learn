@@ -75,9 +75,9 @@ def test_latency_resolution_and_coverage(profile_cli):
         return json.loads(json.dumps(handoffs.snapshot(pool)))
 
     for _ in range(20):
-        handoffs.observe("admit", "wait_ns", 100_000_000)
+        handoffs.observe("fast", "wait_ns", 100_000_000)
     left = snapshot()
-    for stage, ns in [("admit", 26_140_000), ("cross_admit", 26_860_000)]:
+    for stage, ns in [("fast", 26_140_000), ("evaluation", 26_860_000)]:
         handoffs.observe(stage, "wait_ns", ns)
         handoffs.observe(stage, "queue_ns", 1)
     handoffs.observe("solver", "replacement_ns", 0)
@@ -86,10 +86,10 @@ def test_latency_resolution_and_coverage(profile_cli):
     right = snapshot()
     assert right["counts"]["invalid_intervals"] == 1
     delays = profile_cli.report.delays(left, right)
-    assert delays["admit.wait_ns"]["n"] == 1
-    assert delays["admit.wait_ns"]["p95"][0] <= 26_140_000 <= delays["admit.wait_ns"]["p95"][1]
-    assert delays["admit.wait_ns"]["p95"][1] < delays["cross_admit.wait_ns"]["p95"][0]
-    assert delays["cross_admit.queue_ns"]["p50"] == [1, 1]
+    assert delays["fast.wait_ns"]["n"] == 1
+    assert delays["fast.wait_ns"]["p95"][0] <= 26_140_000 <= delays["fast.wait_ns"]["p95"][1]
+    assert delays["fast.wait_ns"]["p95"][1] < delays["evaluation.wait_ns"]["p95"][0]
+    assert delays["evaluation.queue_ns"]["p50"] == [1, 1]
     lo, hi = delays["solver.replacement_ns"]["p99"]
     assert lo <= 7_000_000_000 <= hi and hi / lo < 1.04
     with pytest.raises(ValueError):
@@ -118,3 +118,241 @@ def test_native_work_is_attributed_once(profile_cli):
     assert report["by_role_ns"]["coordinator"] == {
         k: v * 100 for k, v in Counter(symbols.values()).items()}
     assert report["sampled_ns"] == len(symbols) * 100
+
+
+def test_verification_window_signed_changes_gauges_and_unavailable_counters(profile_cli):
+    from fixtures.profile import published
+
+    a, b = published(), published(15, 3)
+    a["possible_extensions"], b["possible_extensions"] = 2, 1
+    a["verification"].update(extension_calls=1, extension_failures=0, extension_reused=0,
+                             pending_fuel_exhausted=2, used_entries=1)
+    b["verification"].update(extension_calls=4, extension_failures=1, extension_reused=3,
+                             pending_fuel_exhausted=0, used_entries=3)
+    for snapshot, pages in [(a, 2), (b, 5)]:
+        snapshot["verification"].update(recipient_pages=pages, recipient_page_bytes=pages * 100,
+                                        recipient_opens=pages * 5, pending_visible=pages, execution_bytes=pages * 60)
+        snapshot["verification"].update(sql_claim_batches=pages, sql_claim_items=pages * 2,
+                                        sql_claim_ns=pages * 3000, sql_claim_commit_ns=pages * 250,
+                                        execution_overage_bytes=pages * 10, execution_owners=pages * 2,
+                                        pending_execution_full=0, reclaim_passes=pages, live_spills=pages,
+                                        resident_hits=pages, page_decodes=pages, page_write_bytes=pages * 400,
+                                        comparison_guest_calls=pages, comparison_fuel=pages * 3)
+        snapshot["evaluation_profile"]["check.recipient_pages"] = snapshot["evaluation_profile"]["check.worker_ns"]
+    b["verification"]["rewrite.training.selection_inconclusive"] = 4
+    report = profile_cli.report
+    w = report.training([a, b])
+    q = w["verification"]
+    assert q["net"] == -2 and q["changes"]["20-99"] == -4
+    assert q["counters"]["guest_calls"] == 6 and q["counters"]["pairs"] == 16
+    assert q["counters"]["extension_calls"] == 3
+    assert q["counters"]["extension_failures"] == 1 and q["counters"]["extension_reused"] == 3
+    assert q["gauges"]["possible_extensions"] == [2, 1]
+    assert q["gauges"]["pending_fuel_exhausted"] == [2, 0]
+    assert q["counters"]["used_entries"] == 2
+    assert q["counters"]["rewrite.training.selection_inconclusive"] == 4
+    assert q["counters"]["tier_64000000"] == 2 and q["counters"]["stop_mismatch"] == 2
+    assert q["gauges"]["pending"] == [9, 7] and "pending" not in q["counters"]
+    assert q["details"]["check.worker_ns"]["total"] == 16
+    assert q["details"]["check.recipient_pages"]["total"] == 16
+    assert q["counters"]["recipient_page_bytes"] == 300 and q["counters"]["recipient_opens"] == 15
+    assert q["counters"]["sql_claim_commit_ns"] == 750 and q["counters"]["sql_claim_items"] == 6
+    assert q["counters"]["resident_hits"] == q["counters"]["comparison_guest_calls"] == 3
+    assert q["counters"]["live_spills"] == 3 and q["counters"]["page_write_bytes"] == 1200
+    assert q["gauges"]["execution_overage_bytes"] == [20, 50]
+    assert q["gauges"]["pending_execution_full"] == [0, 0]
+    assert q["gauges"]["pending_visible"] == [2, 5] and q["gauges"]["execution_bytes"] == [120, 300]
+    assert q["details"]["rare.reply_bytes"]["count"] == 2
+    assert "private.raw" not in q["details"]
+    assert "stop_private" not in q["counters"]
+    del b["evaluation_profile"]
+    missing = report.training([a, b])["verification"]
+    assert missing["details"] is None and "sparse" not in missing["counters"]
+
+
+def test_profile_detects_stale_epoch_resets_and_invalid_histograms(profile_cli):
+    from fixtures.profile import published
+
+    a, b = published(), published(15, 3)
+    r = profile_cli.report
+    for invalid in (dict(b, policy_epoch=9), dict(b, catalog_snapshot="b"*64),
+                    dict(b, membership_generation=0), dict(b, verification=dict(b["verification"], fuel=0))):
+        assert len(r.segment([a, invalid])) == 2
+    b["evaluation_profile"]["check.worker_ns"]["count"] += 1
+    with pytest.raises(ValueError, match="histogram"):
+        r.training([a, b])
+
+
+def test_portable_current_allocation_and_sparse_rates(profile_cli):
+    import json
+    from fixtures.profile import published
+
+    left, right = published(), published(15, 3)
+    counters = dict(fast_calls=10, solver_calls=4, fitted=5, fit_failures=1, timeouts=2, solver_deferrals=3,
+                    subset_retries=2, chain_unchanged=4, chain_duplicate=3, chain_invalid=2)
+    right["allocation"]["counts"].update(counters, private_settings=55)
+    right["verification"]["sparse"] = 3
+    left["verification"]["sparse"] = 1
+    right["tested_signatures"].update({"recipient.hot_hits": 8, "recipient.misses": 5})
+    right["profile_flow"].update({"evaluation.entered": 8, "evaluation.completed": 7})
+    left["pending_by_stage"]["evaluation"], right["pending_by_stage"]["evaluation"] = 0, 1
+    window = profile_cli.report.training([left, right])
+    import profile_review as review
+    portable = json.loads(json.dumps(review.window_record("current", window)))
+    verification = portable["verification"]
+    assert verification["discovery"]["counts"] == dict(counters, fit_attempts=8)
+    assert review.workload.verification_summary(verification, 5)["rates"]["sparse_per_check"] == 0.5
+    assert portable["tested_signatures"]["recipient.hot_hits"] == 8
+    assert portable["flow"]["evaluation.completed"] == 7
+
+
+def test_universal_solver_profile_tracks_direct_and_cross_publications(catalog, tmp_path):
+    from oeis_learn import attribution
+    from oeis_learn.evaluation import FittedReplay
+
+    root = catalog({f"A{n:06}": [(i, i) for i in range(24 if n == 1 else 135)] for n in (1, 2)})
+    with FittedReplay(root, tmp_path / "profile", slice_limit=7) as run:
+        profile = run.solver_profile = attribution.SolverProfile()
+        profile.complete(17, 1_000_000, "fitted")
+        assert dict(run.stats())["sparse"] == 0
+        run.enqueue([dict(run="p", cursor=17, entry="A000001", origin=attribution.origin("model"),
+                          model_version=0, solver="solver", policy="fit", rng_ref="p/17",
+                          structure="(program (return $index))", assignment=[])],
+                    probes=[("A000002", 123)])
+        while not run.stats()["checked"]:
+            assert run.step()
+        assert 17 in profile.pending
+        run.drain()
+        assert not profile.pending and run.stats()["sparse"] == 1
+        _, _, counts = profile.report()["rows"][0]
+        assert counts["full_visible"] == 1
+        for stage in ("admit", "cross_admit"):
+            assert counts[stage + ".published"] == counts[stage + ".eligible"] == counts[stage + ".first"] == 1
+        for cursor in range(100):
+            profile.complete(cursor, 1, "fitted")
+        assert len(profile.pending) == 100
+        profile.limit = 100
+        profile.complete(200, 1, "fitted")
+        assert len(profile.pending) == 100 and 0 not in profile.pending
+        assert profile.report()["rows"][0][2]["censored"] == 1
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_worker_evaluation_cache_is_profiled_only_on_request(catalog, tmp_path, monkeypatch, enabled):
+    from contextlib import closing
+    from oeis_learn import attribution
+    from oeis_learn.evaluation import CurrentArchive
+    from oeis_learn.timing import CoordinatorTiming
+    from oeis_learn.workers import Workers
+
+    if enabled:
+        monkeypatch.setenv("OEIS_PHASE_TIMING", "summary")
+    else:
+        monkeypatch.delenv("OEIS_PHASE_TIMING", raising=False)
+    root = catalog({"A000001": [(i, i) for i in range(25)]})
+    with CurrentArchive(root, tmp_path / "state") as run, closing(Workers(
+            str(root), fast_workers=1, solver_workers=1, check_workers=1,
+            timing=CoordinatorTiming("summary" if enabled else False))) as pool:
+        run.enqueue([dict(run="p", cursor=6, entry="A000001", origin=attribution.origin("model"),
+                          model_version=1, solver="fast", policy="fit", rng_ref="p/6",
+                          structure="(program (return $index))", assignment=[])])
+        while run.ledger.pending():
+            run.dispatch(pool, 1)
+            pool.dispatch_checks()
+            for stage, job, result, error in pool.poll(0.1):
+                assert stage == "evaluation" and not error
+                run.complete(job, result, error)
+        assert run.publisher.training().entry_ids == ["A000001"]
+        if enabled:
+            assert pool.tested_metrics["recipient.misses"] == 1
+            assert pool.flow["cache.read_ns"] > 0 and pool.flow["cache.write_ns"] > 0
+        else:
+            assert "recipient.misses" not in pool.tested_metrics
+            assert "cache.read_ns" not in pool.flow and "cache.write_ns" not in pool.flow
+
+
+def test_solver_tracking_retires_failed_worker_after_retry_across_reports(catalog, tmp_path):
+    from oeis_learn import attribution
+    from oeis_learn.evaluation import FittedReplay
+
+    root = catalog({"A000001": [(i, i) for i in range(33)]})
+    with FittedReplay(root, tmp_path / "profile", slice_limit=1) as run:
+        profile = run.solver_profile = attribution.SolverProfile()
+        profile.complete(8, 2, "fitted")
+        run.enqueue([dict(run="p", cursor=8, entry="A000001", origin=attribution.origin("model"),
+                          model_version=1, solver="solver", policy="fit", rng_ref="p/8",
+                          structure="(program (return $index))", assignment=[])])
+        run.complete(run.job(run.claim()), None, "worker_failure")
+        assert 8 in profile.pending and profile.report()["rows"][0][2]["fitted"] == 1
+        run.complete(run.job(run.claim()), None, {"cause": "transport_timeout"})
+        assert not profile.pending
+        report = profile.report()
+        assert report["report"] == 1 and report["rows"] == [[0, 0, {"censored": 1}]]
+
+
+def test_current_checkpoint_timing_and_recursive_storage(profile_cli, catalog, tmp_path):
+    from oeis_learn.evaluation import CurrentArchive
+    from oeis_learn.timing import CoordinatorTiming
+
+    root = catalog({"A000001": [(i, i) for i in range(22)]})
+    path = tmp_path / "state"
+    for enabled in (True, False):
+        timing = CoordinatorTiming(enabled)
+        with CurrentArchive(root, path, timing=timing) as archive:
+            with timing.checkpoint(archive.generation + 1):
+                archive.publish({}, {}, lambda: 1)
+        recovered = CoordinatorTiming(enabled)
+        with CurrentArchive(root, path, timing=recovered) as archive:
+            record = archive.points.record(require_learner=False)[0]
+            size = (archive.points.root / record["learner"]).stat().st_size
+        if enabled:
+            event, = timing.publications
+            assert event["bundle_bytes"] == size
+            for phase in ("serialize_bundle", "bundle_fsync", "bundle_hash"):
+                assert event["phases"][phase][0] > 0
+            assert recovered.counters["recovery_bundle_bytes"] == size
+            assert recovered.counters["calls.deserialize_bundle"] == 1
+            assert recovered.totals["deserialize_bundle"][0] > 0
+        else:
+            assert not timing.publications and not recovered.counters
+    path = tmp_path / "footprint"
+    (path / "recovery").mkdir(parents=True)
+    (path / "recovery/seed").write_bytes(b"1")
+    before = profile_cli.report.footprint(path)
+    pages = path / "recovery/pages"
+    pages.mkdir()
+    (pages / "block").write_bytes(b"123")
+    old = path / "history/epoch-0/history"
+    old.mkdir(parents=True)
+    (old / "lineage.sqlite").write_bytes(b"12345")
+    (old / "loop").symlink_to(path)
+    (pages / "indirect").symlink_to(old / "lineage.sqlite")
+    (path / "executions.sqlite").write_bytes(b"1234567")
+    after = profile_cli.report.footprint(path)
+    assert after["recovery_bytes"] - before["recovery_bytes"] == 3
+    assert after["state_bytes"] - before["state_bytes"] == 15
+    assert after["executions.sqlite_bytes"] == 7
+
+
+def test_portable_verification_service_rates_and_balance(profile_cli):
+    from fixtures.profile import published
+    import profile_review as review
+
+    left, right = published(), published(15, 3)
+    before = dict(work_added=10, work_removed=5, work_parked=2, work_reactivated=0, work_discarded_parked=0,
+                  pending=5, parked=2, active_bytes=123, pending_repairs=1, programs=2)
+    after = dict(work_added=16, work_removed=10, work_parked=5, work_reactivated=1, work_discarded_parked=1,
+                 pending=6, parked=3, active_bytes=64, pending_repairs=0, programs=5)
+    left["verification"].update(before)
+    right["verification"].update(after)
+    q = profile_cli.report.training([left, right])["verification"]
+    rates = review.workload.verification_summary(q, 5)["rates"]
+    assert rates["work_added_per_active_second"] == 1.2
+    assert rates["work_removed_per_active_second"] == 1
+    assert rates["work_parked_per_active_second"] == rates["programs_per_active_second"] == 0.6
+    assert rates["work_reactivated_per_active_second"] == 0.2
+    assert q["gauges"]["active_bytes"] == [123, 64]
+    assert q["gauges"]["pending_repairs"] == [1, 0]
+    q["gauges"]["parked"][1] += 1
+    with pytest.raises(ValueError, match="balance"):
+        review.workload.validate_verification(q)

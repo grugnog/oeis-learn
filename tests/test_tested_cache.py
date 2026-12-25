@@ -38,17 +38,6 @@ def test_collision_concurrency_eviction_and_restart(tmp_path):
         )
 
 
-def test_historical_pair_lookup_checks_policy_and_both_bindings(tmp_path):
-    with closing(Store(tmp_path / "cache", fingerprint=lambda key: b"collision", entries=0)) as cache:
-        key = ["frozen-comparison/v1", ["left", "0"], ["right", "1"], ["-2", "5"]]
-        cache.put("comparison", key, {"disposition": "rejected"})
-        for i, value in enumerate(["changed", ["left", "1"], ["right", "0"], ["5", "-2"]]):
-            other = key.copy()
-            other[i] = value
-            assert cache.get("comparison", other) is None
-        assert cache.get("comparison", key)["disposition"] == "rejected"
-
-
 def test_fit_key_covers_full_visible_context_and_chosen_positions():
     from oeis_learn import _native
     from oeis_learn.workers import native_stage
@@ -66,100 +55,87 @@ def test_late_rejection_never_deletes_concurrent_repair(tmp_path):
     opts = dict(fingerprint=lambda _: b"same", entries=1)
     path = tmp_path/"store"
     with closing(Store(path, **opts)) as a, closing(Store(path, **opts)) as b:
-        stale = a.put("qualification", "one", {"matched":-1})
-        b.reject("qualification", "one", stale)
-        b.put("qualification", "one", {"matched":4})
-        a.reject("qualification", "one", stale)
-        assert a.get("qualification", "one") == {"matched":4}
+        stale = a.put("recipient", "one", {"matched":-1})
+        b.reject("recipient", "one", stale)
+        b.put("recipient", "one", {"matched":4})
+        a.reject("recipient", "one", stale)
+        assert a.get("recipient", "one") == {"matched":4}
 
 
-def test_structural_verdict_separates_every_dependency(tmp_path):
+def test_full_comparison_separates_every_dependency(catalog, tmp_path):
     import copy
     import json
-    from oeis_learn import rewrite
 
-    class Reader:
-        def comparison_inputs(self, entry, revision):
-            return json.dumps(dict(indices=["0", "1"], source_id="a", domain="finite",
-                                   published=2, supplemental=0))
+    from fixtures.admission import fitted, indexed, proposal
+    from oeis_learn import _native, rewrite
 
-    side = dict(structure="x", assignment=["4"], executable=dict(wasm=[1], rules={"fuel": 40}))
-    pair = dict(version="typed-rewrite/v5", rules=["add-zero", "strict-cost"], original=side,
-                proposed=dict(side, structure="y"), guest_sha256="guest")
-    key, _ = rewrite.comparison_key(Reader(), "A000001", "r", pair)
+    root = catalog({"A000001": [(n, n) for n in range(40)]})
+    index, snapshot = indexed(root, tmp_path / "visible")
+    group = fitted(index, snapshot, proposal(structure="(program (return (add $index (int 0))))"))
+    delta = group.advance(20)
     path = tmp_path / "cache.sqlite"
-    def opened():
-        return closing(Store(path, fingerprint=lambda _: b"x"))
-    with opened() as cache:
-        cache.put("comparison", key, {"result": "rejected"})
-    with opened() as cache:
-        assert cache.get("comparison", key)["result"] == "rejected"
-        for path, replacement in [
-            ((0,), "other-policy"), ((1,), "typed-rewrite/v4"), ((2,), key[2][::-1]),
-            ((3, "assignment"), ["5"]), ((4, "assignment"), ["7"]),
-            ((3, "structure"), "z"), ((4, "structure"), "x"),
-            ((3, "executable", "rules", "fuel"), 100), ((5,), "another-guest"),
-            ((6, "source_id"), "b"), ((6, "domain"), "infinite"),
-            ((6, "published"), 1), ((7,), ["1", "0"]),
+    reader = _native.CatalogReader(str(root))
+    with closing(Store(path, fingerprint=lambda _: b"collision")) as store:
+        answer = rewrite.advance_comparison(reader, group, delta, None, 100, cache=store)
+        assert answer["complete"] and answer["accepted"]
+        raw, = store.hot
+        _, stage, key = json.loads(raw)
+        assert stage == rewrite.FULL_COMPARISON
+    with closing(Store(path, fingerprint=lambda _: b"collision")) as store:
+        assert store.get(stage, key) is not None
+        for route, replacement in [
+            ((0,), "other-pair"), ((1, "source_id"), "b"), ((1, "count"), 41),
+            ((2,), "other-snapshot"), ((3,), "other-policy"), ((4,), "other-version"),
+            ((5,), key[5][::-1]), ((6,), "another-guest"), ((9,), key[9][::-1]),
+            ((7, "assignment"), ["5"]), ((8, "assignment"), ["7"]),
+            ((7, "structure"), "z"), ((8, "structure"), "x"),
+            ((7, "executable", "rules", "fuel"), 100),
         ]:
             other = copy.deepcopy(key)
             item = other
-            for step in path[:-1]:
+            for step in route[:-1]:
                 item = item[step]
-            item[path[-1]] = replacement
-            assert cache.get("comparison", other) is None
+            item[route[-1]] = replacement
+            assert store.get(stage, other) is None
+
 
 def test_structural_cache_orders_fits_interruption_and_policy(catalog, tmp_path, structural_rules):
-    import json
+    from fixtures.admission import fitted, indexed, proposal
     from oeis_learn import _native, rewrite
 
-    reader = _native.CatalogReader(str(catalog({"A000001": [(i, i) for i in range(25)]})))
-    prompt = json.loads(reader.prompt("A000001"))
-    src = "(program (return (add (param.get p0) (sub $index (param.get p0)))))"
-    guest = _native.guest_bytes()
+    root = catalog({"A000001": [(i, i) for i in range(25)]})
+    index, snapshot = indexed(root, tmp_path / "visible")
+    reader = _native.CatalogReader(str(root))
+    source = "(program (return (add (param.get p0) (sub $index (param.get p0)))))"
     path = tmp_path / "combined"
     reduced = [name for name in structural_rules if name != "copy-leaf"]
     requests = [(value, rules) for value in ["-4", "2147483648"] for rules in [structural_rules, reduced]]
-    interrupted = []
 
-    def request(cache, value, rules, **kw):
-        pkg = json.loads(_native.frozen_package(src, [value]))
-        return rewrite.review(reader, prompt, src, [value], pkg, guest, rules=rules, cache=cache, compare=True, **kw)
+    def start(value, rules):
+        group = fitted(index, snapshot, proposal(1, source, [value]), rules=rules)
+        assert group.binding["structure"] == "(program (return $index))"
+        return group, group.advance(20)
 
-    def fail(*args):
-        raise TimeoutError("worker interrupted")
-
-    with closing(Store(path)) as cache:
-        first = request(cache, *requests[0], compare_pair=fail, selected=interrupted.append)
-        assert first["rewrite"]["retry"] and first["structure"] == src
+    with closing(Store(path)) as store:
+        group, delta = start(*requests[0])
+        partial = rewrite.advance_comparison(reader, group, delta, None, 12, cache=store)
+        assert not partial["complete"] and not partial["accepted"] and not store.hot
     prior = {}
     for mode, batch in [("fresh", requests), ("reused", reversed(requests))]:
-        with closing(Store(path)) as cache:
+        with closing(Store(path)) as store:
             for value, rules in batch:
-                result = request(cache, value, rules)
-                attempt = result["rewrite"]
-                assert attempt["coverage"]["mode"] == mode and attempt["coverage"]["rate"] == 100
-                assert attempt["comparison"]["numeric"] == 25
-                assert result["structure"] == "(program (return $index))" and result["assignment"] == []
+                group, delta = start(value, rules)
+                answer = rewrite.advance_comparison(reader, group, delta, None, 25, cache=store)
+                assert answer["accepted"] and answer["positions"] == (25 if mode == "fresh" else 0)
+                attempt, = answer["comparisons"]
+                assert attempt["status"] == mode and attempt["evidence"]["published"] == 25
                 key = value, tuple(rules)
-                check = attempt["comparison"], attempt["trace"], result["qualification"]
-                assert check == prior.setdefault(key, check)
-    with closing(Store(path)) as cache:
-        restored = request(cache, *requests[0], interrupted=interrupted[0]["rewrite"])
-        assert restored["rewrite"]["retry"] and restored["structure"] == src
-        assert request(cache, *requests[0])["rewrite"]["coverage"]["mode"] == "reused"
-
-
-def test_live_cache_in_state_history(catalog, tmp_path):
-    from pathlib import Path
-    from oeis_learn.run import Run
-
-    root = catalog({"A000001": [(i, i) for i in range(24)]})
-    source = tmp_path / "state"
-    with Run(root, source, "cpu") as run:
-        assert Path(run.workers.tested_path) == source / "history/tested-v2.sqlite"
-        with closing(Store(run.workers.tested_path)) as store:
-            store.put("example", [], 1)
+                assert attempt["evidence"] == prior.setdefault(key, attempt["evidence"])
+    with closing(Store(path)) as store:
+        group, delta = start(*requests[0])
+        answer = rewrite.advance_comparison(reader, group, delta, partial["checkpoint"], 13, cache=store)
+        assert answer["accepted"] and answer["positions"] == 13 and not answer["reused"]
+        assert answer["comparisons"][0]["evidence"] == prior[requests[0][0], tuple(requests[0][1])]
 
 
 def test_profile_store_costs(tmp_path, monkeypatch):
@@ -180,7 +156,7 @@ def test_namespace_costs_are_diagnostic_only(tmp_path, monkeypatch):
         monkeypatch.setenv("OEIS_HANDOFF_METRICS", detailed)
         path = tmp_path / detailed
         with closing(Store(path, entries=0)) as cache:
-            for stage in ("qualification", "comparison"):
+            for stage in ("recipient", "comparison"):
                 cache.put(stage, "private", [1])
                 assert cache.get(stage, "private") == [1]
                 for field in ("write_bytes", "read_bytes", "validation_cpu_ns", "write_wall_ns"):
@@ -193,23 +169,23 @@ def test_sql_timing_follows_profile_level(tmp_path, monkeypatch):
     monkeypatch.delenv("OEIS_HANDOFF_METRICS", raising=False)
     path = tmp_path / "store"
     with closing(Store(path)) as cache:
-        cache.put("qualification", "a", 1)
+        cache.put("recipient", "a", 1)
         assert cache.observed is None
 
     monkeypatch.setenv("OEIS_PHASE_TIMING", "summary")
     with closing(Store(path)) as cache:
-        assert cache.get("qualification", "a") == 1
+        assert cache.get("recipient", "a") == 1
         assert "read_ns" in cache.observed
-        assert "qualification.read_cpu_ns" not in cache.observed
+        assert "recipient.read_cpu_ns" not in cache.observed
 
     monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
     monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
     with closing(Store(path)) as cache:
-        cache.put("qualification", "b", 2)
-        assert cache.observed["qualification.write_calls"] == 1
-        assert cache.observed["qualification.write_bytes"] > 0
-        assert "qualification.write_cpu_ns" in cache.observed
+        cache.put("recipient", "b", 2)
+        assert cache.observed["recipient.write_calls"] == 1
+        assert cache.observed["recipient.write_bytes"] > 0
+        assert "recipient.write_cpu_ns" in cache.observed
         assert cache.observed["write_offcpu_ns"] == max(
-            0, cache.observed["write_ns"] - cache.observed["qualification.write_cpu_ns"]
+            0, cache.observed["write_ns"] - cache.observed["recipient.write_cpu_ns"]
         )
         assert "write_offcpu_ns" in cache.observed

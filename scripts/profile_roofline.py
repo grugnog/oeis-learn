@@ -433,3 +433,18 @@ if __name__ == "__main__":
     torch.cuda.synchronize()
     if api.roctxProfilerPause(ctypes.c_uint64(0)):
         raise RuntimeError("Cannot pause PMC collection")
+
+
+def verification_traffic(window, seconds):
+    """Payload bytes can overlap. Keep separate from DRAM and device counters."""
+    details = window["details"]
+    result = {}
+    for unit in ("request_bytes", "reply_bytes", "continuation_bytes"):
+        rows = [row for name, row in (details or {}).items() if name.endswith("." + unit)]
+        if rows:
+            result[unit] = sum(row["total"] for row in rows)
+    for unit in ("spill_bytes", "page_write_bytes", "reclaimed_bytes"):
+        if unit in window["counters"]:
+            result[unit] = window["counters"][unit]
+    return {key: dict(logical_bytes=n, bytes_per_active_second=n / seconds if seconds else None)
+            for key, n in result.items()}

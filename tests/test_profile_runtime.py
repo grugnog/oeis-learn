@@ -12,7 +12,7 @@ def stopped_profile(tmp_path, catalog):
     """An actual publication, including a buffered page and a qualified item."""
     root = catalog({f"A{i:06}": [(j, j) for j in range(100)] for i in range(1, 10)})
     state = tmp_path / "state"
-    with Run(root, state, "cpu", seed=11, archive_transfer=True, cross_target_mode="full") as run:
+    with Run(root, state, "cpu", seed=11, archive_transfer=True) as run:
         run.submit(run.page()[0], "(program (return $index))")
         run.drain()
         run.decode_pages()
@@ -80,7 +80,7 @@ def test_live_timing_covers_update_to_next_batch_without_persisting(catalog, tmp
         assert times["input_gaps"] > 0
         assert times["input_gap_phase_ns"]["catalog_read"][0] > 0
         assert times["phase_ns"]["prepare_input"][0] > 0
-        for phase in ("encode", "sample", "bundle_write", "bundle_hash", "compact_weights", "commit_generation"):
+        for phase in ("encode", "sample", "serialize_bundle", "bundle_hash", "compact_weights", "commit_generation"):
             assert times["phase_ns"][phase][0] > 0
         assert times["longest_input_gap"]["end_ns"] <= times["monotonic_ns"]
     assert "coordinator_timing" not in saved_status(tmp_path / "timed")
@@ -142,7 +142,7 @@ def test_profile_fixed_continuation(stopped_profile, tmp_path, monkeypatch):
         dest = shutil.copytree(state, tmp_path / mode)
         def open_run():
             return Run(root, dest, "cpu", fast_workers=1, solver_workers=1, check_workers=1,
-                       archive_transfer=True, cross_target_mode="full")
+                       archive_transfer=True)
         random.setstate(original)
         rows = []
         def record(prompt, structure, *args, source, **kw):
@@ -155,7 +155,7 @@ def test_profile_fixed_continuation(stopped_profile, tmp_path, monkeypatch):
             for component in ("draws", "edits", "novelty", "submit"):
                 assert (run.timing.counters["proposal." + component + ".wall_ns"] > 0) == (mode == "1")
             run.update_learner(1)
-            receipt = [run_state(run), list(run.decoded_pages), run.workers.pending(), run.events.summary()]
+            receipt = [run_state(run), list(run.decoded_pages), run.workers.pending(), run.current_discovery.report()]
             assert "coordinator_timing" not in run.progress()
             run.save()
         with closing(open_run()) as run:
@@ -165,7 +165,7 @@ def test_profile_fixed_continuation(stopped_profile, tmp_path, monkeypatch):
                     run.release_page()
                 run.decode_pages()
                 run.release_page()
-            receipts.append((receipt, rows, run_state(run), evidence_seals(run), run.events.summary()))
+            receipts.append((receipt, rows, run_state(run), evidence_seals(run), run.current_discovery.report()))
     assert receipts[0] == receipts[1] == receipts[2]
 
 

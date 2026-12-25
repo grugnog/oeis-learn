@@ -1,13 +1,12 @@
-"""Opt-in scheduler diagnostics. All state belongs to the supervising thread."""
+"""Durable handoffs and opt-in diagnostics for the supervising thread."""
 
 from collections import Counter, defaultdict, deque
 from math import ceil
 from time import monotonic_ns
 
-from . import OPTIONAL_AUDIT_CAPACITY
 from .timing import WorkerResources
 
-POOLS = {"fast": ("fast",), "solver": ("solver", "stateful"), "check": ("visible", "admit", "cross_admit")}
+POOLS = {"fast": ("fast",), "solver": ("solver",), "check": ("evaluation",)}
 LANES = {stage: lane for lane, stages in POOLS.items() for stage in stages}
 
 
@@ -23,6 +22,7 @@ class Handoffs:
         self.bins = {}
         self.samples = deque(maxlen=32)
         self.enqueued = {}
+        self.check_waiting = {}
         self.started = self.window_start = self.last = monotonic_ns()
         self.resources = WorkerResources()
         self.windows = deque(maxlen=90)
@@ -34,8 +34,6 @@ class Handoffs:
         self.ready = {}
         self.busy = {}
         self.eligible_since = {}
-        self.selected = set()
-        self.skipped = set()
 
     def latency(self, stage, name, ns):
         self.observe(stage, name, ns)
@@ -44,11 +42,9 @@ class Handoffs:
             key = LANES[stage], name
             self.latencies[key].append(ns)
             self.window_latencies[key].append(ns)
-            if stage == "admit" and name == "wait_ns":
-                self.latencies["direct", name].append(ns)
 
-    def deferred(self, pool, stages):
-        for lane in {LANES[s] for s in stages if pool.depth(s)}:
+    def deferred(self, pool, stages, *, waiting=()):
+        for lane in {LANES[s] for s in stages if pool.depth(s) or s in waiting}:
             self.counts[f"{lane}.deferrals"] += 1
 
     def retired(self, slot, cause):
@@ -84,10 +80,20 @@ class Handoffs:
         else:
             bins[min(ns.bit_length(), 63)] += 1
 
+    def check_ready(self, work_id):
+        if len(self.check_waiting) < 4096 or work_id in self.check_waiting:
+            self.check_waiting[work_id] = monotonic_ns()
+        else:
+            self.counts["queue_stamps_dropped"] += 1
+
     def arrival(self, stage, job):
         self.counts[f"{stage}.arrived"] += 1
+        # Fitted checks can wait for capacity before reaching the worker pool.
+        stamp = monotonic_ns()
+        if stage == "evaluation" and (lease := job.get("lease")) is not None:
+            stamp = self.check_waiting.pop(lease.work_id, stamp)
         if len(self.enqueued) < 4096:
-            self.enqueued[stage, id(job)] = monotonic_ns()
+            self.enqueued[stage, id(job)] = stamp
         else:
             self.counts["queue_stamps_dropped"] += 1
 
@@ -112,7 +118,7 @@ class Handoffs:
             counts = self.current(pool)
             split, pools = self.summarize(pool, counts - self.baseline, self.window_start, self.window_latencies)
             for lane, fields in pools.items():
-                self.windows.append(dict(window=self.window_index, pool=lane, split=split, cap=OPTIONAL_AUDIT_CAPACITY,
+                self.windows.append(dict(window=self.window_index, pool=lane, split=split,
                                          queue_start=self.queue_start[lane], **fields))
                 self.queue_start[lane] = fields["queue_end"]
             self.window_index += 1
@@ -170,7 +176,7 @@ class Handoffs:
                 if len(self.samples) == self.samples.maxlen:
                     self.counts["recent_receipts_overwritten"] += 1
                 self.samples.append(dict(stage=stage, pid=slot.process.pid, incarnation=slot.incarnation,
-                                         batch=slot.metric_batch, cursor=job["cursor"], reserved=job.get("reserved"),
+                                         batch=slot.metric_batch, cursor=job["cursor"],
                                          operation=origin.get("operation"), route=origin.get("route"), start_ns=slot.metric_start,
                                          finish_ns=stamp, collected_ns=now))
             slot.metric_start = None
@@ -222,12 +228,9 @@ class Handoffs:
             queued = sum(depths.get(stage, 0) for stage in stages)
             assigned = sum(len(s.active) for s in pool.slots if s.lane == lane)
             oldest = min((t for (s, _), t in self.enqueued.items() if s in stages), default=None)
-            # Optional witness probes are rebuilt from the archive on restore.
-            recoverable = sum(depths.get(stage, 0) for stage in stages if stage != "stateful")
-            recoverable += sum(len(s.active) for s in pool.slots if s.lane == lane and s.stage != "stateful")
             prefix = f"{lane}.failure."
             pools[lane] = dict(seconds=seconds, queue_end=queued, pending=assigned + queued,
-                recoverable_pending=recoverable,
+                recoverable_pending=assigned + queued,
                 arrivals=total("arrived"), completed=total("completed"), deferrals=counts[f"{lane}.deferrals"],
                 busy_worker_s=busy, busy=busy / (sizes[lane] * seconds) if sizes[lane] and seconds else None,
                 assigned_worker_s=total("busy_slot_ns") / 1e9, handler_delay_s=total("collection_ns") / 1e9,
@@ -242,9 +245,8 @@ class Handoffs:
         self.transition(pool)
         self.resources.sample(pool.slots, force=True)
         split, pools = self.summarize(pool, self.current(pool), self.started, self.latencies)
-        return dict(pools=pools, split=split, cap=OPTIONAL_AUDIT_CAPACITY, windows=list(self.windows),
+        return dict(pools=pools, split=split, windows=list(self.windows),
                     **({"latency_bits": self.latency_bits} if self.latency_bits else {}),
-                    resources=self.resources.snapshot(), direct_p95_ms=percentile(self.latencies["direct", "wait_ns"], .95),
+                    resources=self.resources.snapshot(),
                     counts=dict(self.counts), histograms={k: dict(v) for k, v in self.bins.items()},
-                    recent=list(self.samples), queued=pool.queue_depths(),
-                    distinct_recipients=dict(selected=len(self.selected), skipped=len(self.skipped)))
+                    recent=list(self.samples), queued=pool.queue_depths())

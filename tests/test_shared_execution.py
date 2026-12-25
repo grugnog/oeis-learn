@@ -1,137 +1,69 @@
-"""Private execution pages may save work, never settle an audit."""
+"""Shared guest results cannot establish eligibility or replace source verification."""
 
 import json
-import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
-import pytest
-
-from oeis_learn import _native as native
-from oeis_learn.workers import audit_job
+from fixtures.admission import indexed
+from oeis_learn import _native as native, matching
 
 IDENTITY = "(program (return $index))"
 
 
-@pytest.fixture
-def pages(tmp_path):
-    path = tmp_path / "pages"
-    path.touch(mode=0o600)
-    try:
-        yield str(path)
-    finally:
-        native.configure_indexed(None)
-
-
-def test_independent_workers_share_only_executed_values(catalog, pages):
-    root = catalog(
-        {
-            "A000001": [(i, i + int(i == 21)) for i in range(-7, 350)],
-            "A000002": [(i, i) for i in range(-5, 350)],
-        }
-    )
-    # Real independent interpreter. No tested store and no catalog answer
-    # can travel with this page of signed-index WASM values.
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            """
+def test_independent_workers_share_only_executed_values(catalog, tmp_path):
+    root = catalog({
+        "A000001": [(i, i + int(i == 21)) for i in range(-7, 350)],
+        "A000002": [(i, i) for i in range(-5, 350)],
+    })
+    snapshot = matching.project_catalog(root, tmp_path / "visible")
+    receipt = matching.build_ranges(tmp_path / "visible", snapshot)
+    pages = tmp_path / "pages"
+    with matching.open_ranges(tmp_path / "visible", receipt) as path:
+        # Independent interpreter, no verdict cache. Its first failure at
+        # index 21 is a value the second recipient must still compare.
+        subprocess.run([sys.executable, "-c", """
 import sys, json
 from oeis_learn import _native as n
-n.configure_indexed(sys.argv[1])
-r = n.CatalogReader(sys.argv[2])
-e = n.frozen_package(sys.argv[3], [])
-q = json.loads(r.qualify('A000001', r.revision, e, n.guest_bytes()))
-assert q['matched'] == 28 and q['stop_reason'] == 'mismatch'
-""",
-            pages,
-            str(root),
-            IDENTITY,
-        ],
-        check=True,
-    )
-    reader = native.CatalogReader(str(root))
-    job = dict(
-        prompt=json.loads(reader.prompt("A000002")),
-        fit=dict(structure=IDENTITY, assignment=[]),
-        executable=json.loads(native.frozen_package(IDENTITY, [])),
-    )
-
-    def run():
-        progress = []
-        answer, errors = audit_job(
-            native.CatalogReader(str(root)), job, lambda *args: progress.append(args)
-        )
-        assert not errors and answer["qualification"]["eligible"]
-        assert answer["qualification"]["matched"] == 355 and progress
-        return answer, progress
-
-    native.configure_indexed(None)
-    reference = run()
-    native.configure_indexed(pages)
-    assert run() == reference
-    assert native.indexed_work() == (27, 328)
-    assert json.loads(native.tested_stats())["shared"]["hits"] == 27
-    native.configure_indexed(pages)
-    assert run() == reference
-    assert native.indexed_work() == (355, 0)
+path, digest, pages, catalog, revision, source = sys.argv[1:]
+index = n.CatalogIndex(path, digest)
+work = index.start(source, [], n.frozen_package(source, []), ["A000001"])
+work.share(n.ExecutionPages(pages), "one")
+assert json.loads(work.advance(50))["complete"]
+checks = work.check(catalog, revision, ["A000001"])
+q = json.loads(checks.advance(500))["checks"]["A000001"]
+assert q["matched"] == 28 and q["stop_reason"] == "mismatch"
+""", path, receipt["digest"], str(pages), str(root), snapshot["revision"], IDENTITY], check=True)
+        index = native.CatalogIndex(path, receipt["digest"])
+    work = index.start(IDENTITY, [], native.frozen_package(IDENTITY, []), ["A000002"])
+    work.share(native.ExecutionPages(str(pages)), "two")
+    assert json.loads(work.advance(50))["new_calls"] == 0
+    check = work.check(str(root), snapshot["revision"], ["A000002"])
+    result = json.loads(check.advance(500))
+    assert result["calls"] == 328
+    assert result["checks"]["A000002"]["eligible"]
+    assert result["checks"]["A000002"]["matched"] == 355
 
 
-def test_pair_keeps_late_difference_and_corrupt_pages_miss(pages):
+def test_frozen_pairs_keep_late_differences_and_distinct_limits():
+    source = "(program (return (select (eq $index (param.get p0)) (int 0) $index)))"
     a = native.frozen_package(IDENTITY, [])
-    b = native.frozen_package(
-        "(program (return (select (eq $index (param.get p0)) (int 0) $index)))", ["213"]
-    )
-    c = b.replace('"213"', '"17"')
-    assert b != c
+    b = native.frozen_package(source, ["213"])
 
     def compare(right, stop, left=a):
-        return json.loads(
-            native.compare_frozen(left, right, native.guest_bytes(), list(map(str, range(stop))))
-        )
+        return json.loads(native.compare_frozen(left, right, native.guest_bytes(), list(map(str, range(stop)))))
 
-    native.configure_indexed(None)
-    reference = compare(b, 257)
-    native.configure_indexed(pages)
     assert compare(b, 200)["disposition"] == "agreement"
-    native.configure_indexed(pages)
-    assert compare(b, 257) == reference
-    assert native.indexed_work() == (400, 28)
-    native.configure_indexed(pages)
-    assert compare(c, 200)["executed"] == 18
-    assert native.indexed_work() == (18, 18)
-    native.configure_indexed(pages)
-    limited = json.loads(a)
-    limited["rules"]["fuel"] = 1
-    limited_b = json.loads(b)
-    limited_b["rules"]["fuel"] = 1
-    assert (
-        compare(json.dumps(limited_b), 50, json.dumps(limited))["stop_reason"] == "dual_exhaustion"
-    )
-    assert native.indexed_work() == (0, 2)
-    # Simulate a torn write with the original executable key and intact
-    # JSON. Even padding covered by the page checksum must invalidate it.
-    with open(pages, "r+b") as f:
-        offset = 0
-        while block := f.read(8192):
-            offset += len(block)
-            if any(block):
-                f.seek(offset - 1)
-                f.write(b"!")
-    native.configure_indexed(pages)
-    assert compare(b, 257) == reference
-    assert native.indexed_work() == (0, 428)
-    # Eviction and partial writes cannot grant credit.
-    with open(pages, "r+b") as f:
-        f.truncate(17)
-    native.configure_indexed(pages)
-    assert compare(b, 257) == reference
-    assert native.indexed_work() == (0, 428)
-    assert os.stat(pages).st_size <= 32 << 20
+    assert compare(b, 257)["executed"] == 214
+    assert compare(native.frozen_package(source, ["17"]), 200)["executed"] == 18
+    limited = [json.loads(exe) for exe in (a, b)]
+    for package in limited:
+        package["rules"]["fuel"] = 1
+    assert compare(json.dumps(limited[1]), 50, json.dumps(limited[0]))["stop_reason"] == "dual_exhaustion"
+    assert compare(b, 257)["executed"] == 214
 
 
-def test_pool_preserves_guest_boundary(pages):
+def test_pool_preserves_guest_boundary():
     left = native.frozen_package(IDENTITY, [])
     right = native.frozen_package("(program (return (add $index (int 0))))", [])
 
@@ -139,29 +71,58 @@ def test_pool_preserves_guest_boundary(pages):
         return json.loads(native.compare_frozen(left, right, guest, ["-1", "0", str(2**300)]))
 
     guest = native.guest_bytes()
-    native.configure_indexed(pages)
     expected = compare(guest)
     assert expected["disposition"] == "agreement"
-    # A valid module without the arithmetic ABI cannot reuse the first verdict.
     assert compare(b"\0asm\1\0\0\0")["stop_reason"] == "worker_failure"
     assert compare(guest) == expected
 
 
-def test_execution_profile_counts_distinct_reuse_layers(pages, monkeypatch):
+def test_execution_profile_counts_owner_and_module_reuse(catalog, tmp_path, monkeypatch):
     monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
     monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
-    native.configure_indexed(pages)
-    guest = native.guest_bytes()
-    a = native.frozen_package(IDENTITY, [])
-    b = native.frozen_package("(program (return (add $index (int 0))))", [])
-    c = json.loads(b)
-    c["literals"][0] = "1"
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    index, _ = indexed(root, tmp_path / "visible")
+    source = "(program (return (sub $index (param.get p0))))"
 
-    assert native.compare_frozen(a, b, guest, ["0"]) == native.compare_frozen(a, b, guest, ["0"])
-    native.compare_frozen(a, json.dumps(c), guest, ["0"])
-    stats = json.loads(native.tested_stats())
-    assert stats["profile.indexed"] == dict(local_hits=3, shared_hits=0, executions=3)
-    wasm = stats["profile.wasm"]
-    assert wasm["executions"] == 3 and wasm["compilations"] == 2
-    assert wasm["prepared_hits"] == 3 and wasm["module_hits"] == 1
-    assert native.indexed_work() == (3, 3)
+    def profile():
+        def start(slot):
+            return index.start(source, [slot], native.frozen_package(source, [slot]), [])
+
+        owner, joined, changed = start("-12"), start("-12"), start("12")
+        inputs = ["-200", "4", "8", "-200"]
+        a, b, c = (json.loads(item.predict(inputs)) for item in (owner, joined, changed))
+        assert [v["value"] for v, _ in a] == ["-188", "16", "20", "-188"]
+        assert [v for v, _ in b] == [v for v, _ in a]
+        assert c[0][0]["value"] == "-212"
+        assert [sum(called for _, called in row) for row in (a, b, c)] == [3, 0, 3]
+        return json.loads(native.tested_stats())["profile.wasm"]
+
+    # The runtime is thread-local and reads profiling flags on creation.
+    with ThreadPoolExecutor(1) as pool:
+        wasm = pool.submit(profile).result()
+    assert wasm["executions"] == 6 and wasm["compilations"] == 1
+    assert wasm["prepared_hits"] == wasm["module_hits"] == 1
+
+
+def test_execution_pages_separate_artifact_aliases_and_limits(catalog, tmp_path):
+    root = catalog({"A000001": [(i, 1) for i in range(40)]})
+    index, _ = indexed(root, tmp_path / "visible")
+    source = "(program (return (param.get p0)))"
+    literal = "(program (return (int 1)))"
+    guest = native.guest_bytes()
+    package = native.frozen_package(source, ["1"])
+    assert package == native.frozen_package(literal, [])
+    limited = json.loads(package)
+    limited["rules"]["fuel"] = 0
+    selected = index.start(source, ["1"], package, [])
+    alias = index.start(literal, [], package, [])
+    exhausted = index.start(source, ["1"], json.dumps(limited), [])
+    external = native.binding_identity(source, ["1"], package, guest + bytes([0, 2, 0, 1]))
+    assert len({bytes(item.identity) for item in (selected, alias, exhausted)} | {bytes(external)}) == 4
+    pages = native.ExecutionPages(str(tmp_path / "pages"))
+    for item in (selected, alias, exhausted):
+        item.share(pages, "work")
+        results = json.loads(item.predict(["-7"] * 4))
+        expected = "fuel_exhausted" if item is exhausted else "value"
+        assert all(result["outcome"] == expected for result, _ in results)
+        assert [called for _, called in results] == [True, False, False, False]

@@ -14,10 +14,9 @@ import pytest
 import torch
 
 from oeis_learn import _native
-from oeis_learn.archive_reader import latest, open_reader, publication
 from oeis_learn.device_grammar import DeviceGrammar, supported
-from oeis_learn.learning import Learner, compact_weights_digest
-from oeis_learn.state import check_model_receipt, saved_status
+from oeis_learn.learning import Learner, compact_model, compact_weights_digest
+from oeis_learn.state import RecoveryPoints, saved_status
 from oeis_learn.writer import VOCAB
 from oeis_learn.writer_variants import DEFAULT_VARIANT
 
@@ -68,13 +67,14 @@ def fixed_layout():
 
 
 def read_model(state):
-    """Load the compact model exported by the test's latest completed save."""
-    with closing(open_reader(state)) as db:
-        generation, _ = latest(db)
-        receipt, summary, _ = publication(db, generation)
-    model = torch.load(state / f"model-{generation:08d}.pt", map_location="cpu", weights_only=True)
-    check_model_receipt(model, receipt, summary["compact_weights_sha256"])
-    return model
+    """Use the latest committed image and the learner bound to that image."""
+    points = RecoveryPoints(state)
+    record, _ = points.record(require_learner=False)
+    learner, digest, summary = points.scoring_model(record)
+    assert learner is not None and digest == record["compact_weights_sha256"]
+    return compact_model(learner.capture(), dict(generation=record["generation"],
+                                                  catalog_revision=summary["catalog_revision"],
+                                                  model_version=summary["model_version"]))
 
 
 def prepare(state, catalog, device):
@@ -431,7 +431,7 @@ def record_decode(run):
 
 def evidence_seals(run):
     return [tuple(row) for row in run.archive.db.execute(
-        "SELECT entry, structure, digest FROM evidence_seals ORDER BY entry, structure")]
+        "SELECT entry, structure, verdict FROM current_examples ORDER BY entry, structure")]
 
 
 def check_page_releases(row):
@@ -473,8 +473,8 @@ def check_resume(catalog, work, device, *, entry, program, variant=DEFAULT_VARIA
     def release(run, *, first=False):
         proposals, pages = [], []
 
-        def record(prompt, structure, subset=None, *, source, **_):
-            proposals.append((source, prompt["entry"], prompt, structure, subset, run.proposal_version))
+        def record(prompt, structure, subset=None, retry_position=None, *, source, **_):
+            proposals.append((source, prompt["entry"], prompt, structure, subset, retry_position, run.proposal_version))
             if source == "model":
                 pages[-1].append(model_row(prompt, structure, run.proposal_version))
 
@@ -757,15 +757,16 @@ def check_run_faults(catalog, work, device, *, entry, program, variant=DEFAULT_V
     """Exercise retry and rollback through the coordinator on private sealed copies."""
     device = torch.device(device)
     base, seals = save_reference(catalog, work, device, entry, program)
-    opening = saved_status(base, immutable=True)
+    opening = saved_status(base)
     published = opening["save_generation"], opening["checkpoint_digest"]
+    record, _ = RecoveryPoints(base).record()
     credit = ("solved_full", "solved_short", "verified_structures")
-    discovery_credit = {key: opening[key] for key in credit} | {"first_ids": opening["discovery_events"]["first_ids"]}
+    discovery_credit = {key: opening[key] for key in credit} | {"first_ids": opening["current_discovery"]["first_current"]}
 
     def verify_prior(run):
         progress = run.progress()
         if (evidence_seals(run) != seals or any(progress[key] != opening[key] for key in credit)
-                or progress["discovery_events"]["first_ids"] != discovery_credit["first_ids"]):
+                or progress["current_discovery"]["first_current"] != discovery_credit["first_ids"]):
             raise ValueError("recovery changed sealed discoveries or counted discovery credit twice")
 
     def step(run, failure=None):
@@ -825,12 +826,12 @@ def check_run_faults(catalog, work, device, *, entry, program, variant=DEFAULT_V
     unsafe = clone("unsafe")
     with closing(open_replay_run(catalog, unsafe, device, "device", variant)) as run:
         stopped = step(run, "unsafe")
-    current = saved_status(unsafe, immutable=True)
-    with (unsafe / f"generation-{published[0]:08d}.pt").open("rb") as stream:
+    current = saved_status(unsafe)
+    with (unsafe / "recovery" / record["learner"]).open("rb") as stream:
         bundle_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     stopped.update(save_generation=current["save_generation"], checkpoint_digest=current["checkpoint_digest"],
                    bundle_sha256=bundle_sha256)
-    if (stopped["save_generation"], stopped["checkpoint_digest"], bundle_sha256) != (*published, published[1]):
+    if (stopped["save_generation"], stopped["checkpoint_digest"], bundle_sha256) != (*published, record["learner"]):
         raise ValueError("unsafe failure changed the last complete checkpoint")
     with closing(open_replay_run(catalog, unsafe, device, "reference")) as run:
         resumed = step(run)

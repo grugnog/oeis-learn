@@ -23,8 +23,6 @@ KINDS = (
     "done",
     "tested_metrics",
     "received",
-    "audit_selected",
-    "audit_progress",
 )
 MAX = 64 << 20
 
@@ -43,11 +41,13 @@ def encode(value):
 
 
 def completion_info(receipt):
-    """Decode the finish time, failure and optional diagnostic payload for either consumer."""
+    """Decode the worker's finish time and optional failure."""
     if isinstance(receipt, tuple):
-        stamp, detail = receipt
-        return (stamp, detail, None) if isinstance(detail, str) else (stamp, None, detail)
-    return receipt, None, None
+        stamp, error = receipt
+        if not isinstance(error, str) or not error:
+            raise ValueError("invalid worker error")
+        return stamp, error
+    return receipt, None
 
 
 class Child:
@@ -111,10 +111,10 @@ class Child:
 class Endpoint:
     """Each slot incarnation has one private stream and one owner."""
 
-    def __init__(self, io, entry, catalog, handler, *, pages=None, probe=False):
+    def __init__(self, io, entry, catalog, handler, *, probe=False):
         self.io = io
         self.probe = probe
-        intro = encode((sys.path, encode((entry, catalog, handler)), pages, probe))
+        intro = encode((sys.path, encode((entry, catalog, handler)), probe))
         self.id, self.pid = io.add(sys.executable, intro)
         try:
             self.sentinel = os.pidfd_open(self.pid)
@@ -124,15 +124,13 @@ class Endpoint:
         self.token = 0
         self.invalid = False
         self.started = None
-        self.selection = 0
-        self.progress = set()
         self.requests = {}
         self.buffer = deque()
         self.expired = False
         self.peak_bytes = None
 
     def send(self, stage, jobs, *, wall, fit=0, identity=None, measured=False):
-        single = stage in ("solver", "stateful", "admit", "cross_admit")
+        single = stage in ("solver", "evaluation")
         wall_ns, fit_ns = budget_ns(wall), budget_ns(fit)
         requests = {}
         batch = []
@@ -171,7 +169,7 @@ class Endpoint:
             self.invalid = True
             self.buffer.append(("closed", None, None))
 
-    def _validate(self, stage, group, msg, at):
+    def _validate(self, group, msg, at):
         event, data, stamp = msg[:3]
         if len(msg) != 3 + int(self.probe) or (self.probe and not isinstance(msg[3], dict)):
             raise ValueError("invalid reply envelope")
@@ -182,8 +180,6 @@ class Endpoint:
             if self.started is not None or data != group[0]["cursor"] or not 0 < stamp <= at:
                 raise ValueError("wrong start")
             self.started = stamp
-            self.selection = 0
-            self.progress.clear()
         elif self.started is None:
             raise ValueError("unassigned event")
         elif event == "done":
@@ -200,30 +196,8 @@ class Endpoint:
                 not isinstance(k, str) or type(v) is not int or v < 0 for k, v in data.items()
             ):
                 raise ValueError("invalid metrics")
-        elif stage not in ("admit", "cross_admit"):
-            raise ValueError("unexpected audit")
-        elif event == "audit_selected":
-            order = 3 if "completed_audit" in data else 1 if data.get("comparing") else 2
-            if order <= self.selection or (
-                order < 3 and not {"fit", "executable", "rewrite"} <= data.keys()
-            ):
-                raise ValueError("invalid selection")
-            self.selection = order
         else:
-            source, receipt, indices = data
-            if (
-                self.selection in (1, 3)
-                or not isinstance(indices, (list, tuple))
-                or len(indices) + len(self.progress) > 10001
-            ):
-                raise ValueError("invalid progress")
-            if self.progress and (source, receipt) != self.audit_identity:
-                raise ValueError("changed progress source")
-            self.audit_identity = source, receipt
-            expected = len(self.progress) + len(indices)
-            self.progress.update(indices)
-            if len(self.progress) != expected:
-                raise ValueError("repeated index")
+            raise ValueError("unexpected worker reply")
 
     def _decode(self, events):
         for token, kind, at, elapsed, started, raw, sent, size, peak, stats in events:
@@ -245,9 +219,9 @@ class Endpoint:
                 job = group[0]
                 cause = "transport_timeout"
                 attempt = dict(cursor=job["cursor"])
-                if stage in ("solver", "stateful"):
+                if stage == "solver":
                     if started:
-                        cause = stage + "_wall_timeout"
+                        cause = "solver_wall_timeout"
                     prompt = job.get("prompt", {})
                     attempt.update(
                         identity,
@@ -256,9 +230,7 @@ class Endpoint:
                         catalog_revision=prompt.get("revision"),
                         subset=job.get("subset"),
                     )
-                    stage = "solver_fit" if stage == "solver" else "stateful_witness"
-                elif stage in ("admit", "cross_admit"):
-                    cause = "audit_wall_timeout"
+                    stage = "solver_fit"
                 self.buffer.append(
                     (
                         "timeout",
@@ -281,7 +253,7 @@ class Endpoint:
                 msg[2] if kind == 1 else completion_info(msg[2])[0]
             ):
                 raise ValueError("inconsistent worker stamp")
-            self._validate(stage, group, msg, at)
+            self._validate(group, msg, at)
             if not group:
                 del self.requests[token]
             if self.probe:
@@ -341,8 +313,58 @@ class Endpoint:
 
 if __name__ == "__main__":
     child = Child(socket(fileno=0))
-    sys.path[:], config, pages, child.probe = child.recv()
+    sys.path[:], config, child.probe = child.recv()
     entry, catalog, handler = pickle.loads(config)
-    if pages is not None:
-        _native.configure_indexed(pages)
     entry(child, catalog, handler)
+
+
+def advance_context(lease):
+    return (lease.queue, lease.work_id, lease.owner, lease.epoch, lease.attempt, lease.cursor)
+
+
+def frame_advance(lease, payload, *, staging=None):
+    """Stream large messages to disk directly from the authenticated framer."""
+    if staging is not None and len(payload) >= MAX // 4:
+        with open(staging, "xb") as out:
+            def emit(frame):
+                out.write(len(frame).to_bytes(4, "big"))
+                out.write(frame)
+            _native.advance_frames(*advance_context(lease), payload, emit, max_bytes=1 << 20)
+        return None
+    frames = []
+    _native.advance_frames(*advance_context(lease), payload, frames.append, max_bytes=1 << 20)
+    return frames
+
+
+def receive_advance(lease, frames, persist):
+    receiver = _native.AdvanceReceiver(*advance_context(lease), max_bytes=1 << 20)
+    if isinstance(frames, list):
+        chunks = bytearray()
+        for frame in frames:
+            receiver.push(frame, chunks.extend)
+        return receiver.finish(lambda count, size, checksum: persist(chunks, bytes(checksum)))
+
+    import mmap
+    import tempfile
+    with tempfile.TemporaryFile() as data:
+        for frame in frames:
+            receiver.push(frame, data.write)
+        def commit(count, size, checksum):
+            data.flush()
+            if not size:
+                return persist(b"", bytes(checksum))
+            with mmap.mmap(data.fileno(), 0, access=mmap.ACCESS_READ) as mapping, memoryview(mapping) as view:
+                return persist(view, bytes(checksum))
+        return receiver.finish(commit)
+
+
+def read_frames(path):
+    with open(path, "rb") as f:
+        while header := f.read(4):
+            size = int.from_bytes(header, "big")
+            if len(header) != 4 or not 0 < size <= MAX:
+                raise ValueError("invalid staged frame")
+            chunk = f.read(size)
+            if len(chunk) != size:
+                raise ValueError("truncated staged frame")
+            yield chunk

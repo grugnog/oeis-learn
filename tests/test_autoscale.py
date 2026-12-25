@@ -199,13 +199,13 @@ def test_inflight_timestamp_and_failure_survive_end_of_measurement(monkeypatch):
         sent = []
         slot.process.send = lambda *args, **kw: sent.append(kw["measured"])
         for i in (1, 2):
-            pool.submit("visible", dict(cursor=i))
+            pool.submit("evaluation", dict(cursor=i))
         pool.dispatch()
         assert sent == [True]
         pool.timing.handoffs = None
         # No diagnostics consumer remains for previously dispatched reply envelopes.
-        [(stage, _, result, error)] = pool.receive(slot, "done", ["ok"], (1000, 7))
-        assert (stage, result, error) == ("visible", "ok", None)
+        [(stage, _, result, error)] = pool.receive(slot, "done", ["ok"], 1000)
+        assert (stage, result, error) == ("evaluation", "ok", None)
         assert pool.receive(slot, "done", [None], (1003, "failed"))[0][-1] == "failed"
         assert not slot.active
 
@@ -220,7 +220,7 @@ def test_new_worker_receives_work_and_uses_normal_replacement():
         pool.add_worker("check")
         original = pool.slots[-1]
         for i in range(16):
-            pool.submit("visible", dict(cursor=i, block=False))
+            pool.submit("evaluation", dict(cursor=i, block=False))
         pool.dispatch()
         assert len(original.active) == 8
         deadline = time.monotonic() + 20
@@ -252,3 +252,88 @@ def test_preserve_requested_diagnostics_after_settling(tmp_path, catalog, monkey
         assert run.worker_scaler.settled and run.worker_scaler.reason == "budget"
         assert run.timing.handoffs is metrics and metrics.window_ns == 60_000_000_000
         assert run.workers.timing is run.timing
+
+
+def test_current_writer_restores_policy_across_worker_modes(catalog, tmp_path, monkeypatch):
+    from contextlib import closing
+    from oeis_learn.run import Run
+    from oeis_learn.state import saved_status, restore_allocation
+    from oeis_learn.timing import WorkerResources
+
+    monkeypatch.setattr(WorkerResources, "cpu_capacity", staticmethod(lambda: 3))
+    root = catalog({"A000001": [(i, i + 100) for i in range(30)],
+                    "A000002": [(i, i) for i in range(35)]})
+    state = tmp_path / "state"
+    with closing(Run(root, state, "cpu", seed=1, fast_workers=1, solver_workers=1, check_workers=1)) as run:
+        first, other = run.page()
+        run.submit(first, "(program (return $index))")
+        run.drain(learn=False)
+        assert run.archive.entry_ids == [other["entry"]]
+        run.update_learner(1)
+        assert run.writer.version > 0
+        version = run.writer.version
+        allocation = run.allocation.snapshot()
+        assert run.worker_scaler is None
+        run.save()
+    saved = saved_status(state)
+    settings = saved["settings_history"][-1]["settings"]
+    assert settings["independent_draw_rate"] == 1.0
+    assert settings["discovery_policy"] == allocation["identity"]
+    assert "auto_workers" not in settings
+    assert [settings[f"{lane}_workers"] for lane in ("fast", "solver", "check")] == [1, 1, 1]
+    with pytest.raises(ValueError, match="archive transfer"):
+        restore_allocation({"allocation": allocation}, saved, None, archive_transfer=True)
+    with closing(Run(root, state, "cpu", auto_workers=True, writer_backend="device",
+                     writer_variant="compiled")) as run:
+        assert run.worker_scaler.split == (2, 1, 1)
+        assert run.writer.version == version and run.allocation.snapshot() == allocation
+        assert run.archive.entry_ids == [other["entry"]]
+        assert run.writer.sample(*run.encode([other]), [8])
+        writer = run.progress()["model_writer"]
+        assert (writer["requested"], writer["used"], writer["variant"]) == ("device", "reference", "compiled")
+        assert "HIP" in writer["last_fallback"]
+        run.save()
+    resumed = saved_status(state)
+    assert resumed["worker_scaling"]["split"] == [2, 1, 1]
+    assert resumed["settings_history"][-1]["settings"]["auto_workers"] is True
+    assert resumed["settings_history"][-1]["settings"]["discovery_policy"] == allocation["identity"]
+    assert resumed["model_writer"]["used"] == "reference" and resumed["model_writer"]["variant"] == "compiled"
+    assert "requested" not in resumed["model_writer"]
+
+
+def test_check_pressure_includes_time_staged_for_worker_capacity(monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from oeis_learn import handoffs
+    from oeis_learn.obligations import WorkLedger
+
+    now = 1_000_000
+    monkeypatch.setattr(handoffs, "monotonic_ns", lambda: now)
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+        queue = WorkLedger(db)
+        metrics = handoffs.Handoffs()
+        queue.observe_waits(metrics)
+        queue.submit("fresh-one", b"v", [(0, 3)])
+        now += 30_000_000
+        lease = queue.claim("owner")
+        job = {"lease": lease}
+        metrics.arrival("evaluation", job)
+        assert now - metrics.enqueued["evaluation", id(job)] == 30_000_000
+        now += 100_000_000
+        queue.interrupt(lease)
+        now += 2_000_000
+        replacement = {"lease": queue.claim("next")}
+        metrics.arrival("evaluation", replacement)
+        assert now - metrics.enqueued["evaluation", id(replacement)] == 2_000_000
+        queue.finish(replacement["lease"])
+        queue.submit("review", b"v", [(0, 2)], queue="maintenance")
+        now += 20_000_000
+        review = {"lease": queue.claim("maintenance")}
+        metrics.arrival("evaluation", review)
+        assert metrics.enqueued["evaluation", id(review)] == now
+        queue.finish(review["lease"])
+        queue.observe_waits(None)
+        queue.submit("restored", b"v", [(0, 2)])
+        now += 60_000_000
+        queue.observe_waits(metrics)
+        assert metrics.check_waiting == {"restored": now}

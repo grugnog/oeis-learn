@@ -1,7 +1,4 @@
-use oeis_core::{
-    comparison::{compare, select_inputs},
-    runtime::Execution,
-};
+use oeis_core::{comparison::compare, runtime::Execution};
 
 fn outcome(i: &str, kind: &str) -> Execution {
     Execution {
@@ -13,10 +10,12 @@ fn outcome(i: &str, kind: &str) -> Execution {
 
 #[test]
 fn compare_is_independent_of_catalog_predictions() {
-    let inputs = select_inputs(vec!["-2".into(), "0".into()], "infinite").unwrap();
-    assert_eq!(&inputs.indices[..4], &["-2", "0", "1", "2"]);
-    assert_eq!(inputs.indices.len(), 10001);
-    let r = compare(&inputs.indices, |i| {
+    let inputs = [-2]
+        .into_iter()
+        .chain(0..=512)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>();
+    let r = compare(&inputs, |i| {
         let a = outcome(i, "value");
         let mut b = a.clone();
         if i == "500" {
@@ -26,10 +25,6 @@ fn compare_is_independent_of_catalog_predictions() {
     });
     assert_eq!(r.disposition, "rejected");
     assert_eq!(r.first_difference.unwrap().0.index, "500");
-    for domain in ["finite", "unknown"] {
-        let short = select_inputs(vec!["-2".into(), "3".into()], domain).unwrap();
-        assert_eq!(short.supplemental, 0);
-    }
 }
 
 #[test]
@@ -37,6 +32,9 @@ fn resource_and_language_outcomes_are_distinct() {
     let indices = vec!["0".into()];
     for (a, b, decision, errors, improvements) in [
         ("invalid_operation", "invalid_operation", "agreement", 1, 0),
+        ("invalid_operation", "value", "rejected", 0, 0),
+        ("value", "invalid_operation", "rejected", 0, 0),
+        ("worker_failure", "invalid_operation", "inconclusive", 0, 0),
         ("fuel_exhausted", "memory_exhausted", "inconclusive", 0, 0),
         ("fuel_exhausted", "value", "improvement", 0, 1),
         ("value", "fuel_exhausted", "rejected", 0, 0),
@@ -51,10 +49,7 @@ fn resource_and_language_outcomes_are_distinct() {
 
 #[test]
 fn recovery_and_shared_errors_do_not_hide_a_later_failure() {
-    let inputs = select_inputs(
-        vec!["-7".into(), "0".into(), "94".into(), "200".into()],
-        "finite",
-    ).unwrap();
+    let inputs = ["-7", "0", "94", "200"].map(String::from);
     for (left, right, expected) in [
         ("value", "memory_exhausted", "rejected"),
         ("fuel_exhausted", "invalid_operation", "rejected"),
@@ -62,8 +57,11 @@ fn recovery_and_shared_errors_do_not_hide_a_later_failure() {
         ("fuel_exhausted", "fuel_exhausted", "inconclusive"),
         ("worker_failure", "value", "inconclusive"),
     ] {
-        let r = compare(&inputs.indices, |i| match i {
-            "-7" => (outcome(i, "invalid_operation"), outcome(i, "invalid_operation")),
+        let r = compare(&inputs, |i| match i {
+            "-7" => (
+                outcome(i, "invalid_operation"),
+                outcome(i, "invalid_operation"),
+            ),
             "0" => (outcome(i, "memory_exhausted"), outcome(i, "value")),
             "94" => (outcome(i, left), outcome(i, right)),
             _ => panic!("executed beyond the first decisive difference"),
@@ -75,7 +73,6 @@ fn recovery_and_shared_errors_do_not_hide_a_later_failure() {
         assert_eq!(r.disposition, expected);
         assert_eq!(r.first_difference.unwrap().0.index, "94");
     }
-    assert!(select_inputs(vec!["-7".into(), "-7".into()], "finite").is_err());
 }
 
 // Freeze both sides, so fixing a rewrite cannot silently change the regression.
@@ -113,9 +110,9 @@ fn ground_rewrites_must_preserve_resource_outcomes() {
 // Every shorter proposal must still pass the same ordered comparison contract.
 #[test]
 fn shorter_target_does_not_override_a_late_resource_loss() {
-    let window = select_inputs(vec!["-1".into(), "0".into(), "956".into()], "finite").unwrap();
+    let window = ["-1", "0", "956"].map(String::from);
     for error in ["fuel_exhausted", "memory_exhausted"] {
-        let r = compare(&window.indices, |i| {
+        let r = compare(&window, |i| {
             (
                 outcome(i, "value"),
                 outcome(i, if i == "956" { error } else { "value" }),
@@ -197,7 +194,7 @@ fn resource_regressions_keep_the_original_program() {
         assert_eq!([old.outcome, new.outcome], w.outcomes, "{label}");
         checked += 1;
     }
-    assert_eq!((checked, reproduced), (47, 32));
+    assert_eq!((checked, reproduced), (51, 32));
 }
 
 // Check all rules together and with each optional rule omitted in turn.
@@ -260,11 +257,15 @@ fn structural_rewrites_preserve_signed_executions() {
 
 #[test]
 fn a_late_resource_loss_stops_comparison_after_earlier_recoveries() {
-    let inputs = select_inputs(vec!["-37".into(), "-2".into()], "infinite").unwrap();
+    let inputs = [-37, -2]
+        .into_iter()
+        .chain(0..=12000)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>();
     for seed in 0..32 {
-        let stop = 2 + (seed * 617) % 9999;
+        let stop = 2 + (seed * 617) % 12000;
         let mut pos = 0;
-        let result = compare(&inputs.indices, |index| {
+        let result = compare(&inputs, |index| {
             let p = pos;
             pos += 1;
             let (a, b) = if p == stop {
@@ -277,9 +278,149 @@ fn a_late_resource_loss_stops_comparison_after_earlier_recoveries() {
             (outcome(index, a), outcome(index, b))
         });
         assert_eq!(pos, stop + 1);
-        assert_eq!(
-            result.first_difference.unwrap().1.index,
-            inputs.indices[stop]
-        );
+        assert_eq!(result.first_difference.unwrap().1.index, inputs[stop]);
     }
+}
+
+#[test]
+fn compare_all_original_pairs_beyond_qualification_and_the_old_cap() {
+    use oeis_core::{
+        catalog::Catalog,
+        comparison::{BoundProgram, FullWindow},
+        language::parse,
+        lowering::lower,
+        runtime::Runtime,
+        GUEST,
+    };
+    use rusqlite::Connection;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!("oeis-pair-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("snapshot.json"), r#"{"commit":"fixed"}"#).unwrap();
+    let db = Connection::open(root.join("inventory.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE entries(aid TEXT PRIMARY KEY,entry_oid,metadata,main_terms,error);
+         CREATE TABLE processed(aid TEXT PRIMARY KEY,result);
+         INSERT INTO entries VALUES ('A000001','blob','{\"offset\":0}','[]',NULL);",
+    )
+    .unwrap();
+    // Both programs already miss the expected value at 21. Only the two
+    // executables are being compared, including the pre-offset pair and gap.
+    let raw: String = [-9]
+        .into_iter()
+        .chain(0..10002)
+        .chain([11362, 11365])
+        .map(|i| format!("{i} {}\n", if i == 21 { 0 } else { i }))
+        .collect();
+    let digest: String = Sha256::digest(raw.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    fs::write(root.join("original"), raw).unwrap();
+    let values: Vec<_> = (0..20).map(|i| i.to_string()).collect();
+    let row = json!({"aid":"A000001","status":"PROCESSED","indices":values,"values":values,
+        "available_terms":10005,"reasons":["table"],"bfile":{"oid":digest},"raw_path":"original"});
+    db.execute(
+        "INSERT INTO processed VALUES('A000001',?)",
+        [row.to_string()],
+    )
+    .unwrap();
+    let catalog = Catalog::open(&root).unwrap();
+    let prompt = catalog.page("", 1).unwrap().pop().unwrap().prompt.unwrap();
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let branch = "(program (return (select (eq $index (param.get p0)) (param.get p1) $index)))";
+    let candidate = "(program (return $index))";
+    let build = |src: &str, assignment: Vec<String>| BoundProgram {
+        structure: src.to_owned(),
+        executable: lower(&parse(&bind(src, &assignment), false).unwrap()).unwrap(),
+        assignment,
+    };
+    let mut pair = |at: &str, extra: Vec<String>| {
+        let source = catalog
+            .published_source(&prompt.entry, &prompt.terms)
+            .unwrap();
+        FullWindow::new(
+            &mut rt,
+            source,
+            &build(branch, vec![at.into(), "-7".into()]),
+            &build(candidate, vec![]),
+            "test-rules",
+            extra,
+        )
+        .unwrap()
+    };
+    let mut work = pair("11362", vec!["11370".into()]);
+    assert!(work.advance(0).is_err());
+    let head = work.advance(10002).unwrap();
+    assert!(!head.complete && head.first_difference.is_none());
+    assert_eq!(head.original.matched, 22);
+    assert_eq!(head.replacement.matched, 22);
+    assert_eq!(head.disposition, "inconclusive");
+    let saved = work.checkpoint().unwrap();
+    assert!(saved.len() < 8192);
+    let expected = work.advance(100).unwrap().clone();
+    assert!(expected.complete);
+    assert_eq!(expected.disposition, "rejected");
+    assert_eq!((expected.published, expected.supplemental), (10005, 1));
+    let first = expected.first_difference.as_ref().unwrap();
+    assert_eq!(expected.effects["numeric_disagreement"].count, 1);
+    assert_eq!(expected.effects["numeric_disagreement"].first, *first);
+    assert_eq!(first.original.index, "11362");
+    assert_eq!(first.original.value.as_deref(), Some("-7"));
+    assert_eq!(first.replacement.value.as_deref(), Some("11362"));
+    assert!(!first.supplemental);
+    assert_ne!(expected.original.digest, expected.replacement.digest);
+    assert_eq!(work.advance(1).unwrap(), &expected);
+
+    let mut resumed = pair("11362", vec!["11370".into()]);
+    assert!(resumed
+        .restore(&saved.replace("\"published\":10002", "\"published\":10003"))
+        .is_err());
+    resumed.restore(&saved).unwrap();
+    assert_eq!(resumed.advance(4).unwrap(), &expected);
+    assert!(pair("11362", vec![]).restore(&saved).is_err());
+    let mut probe = pair("11370", vec!["11370".into()]);
+    assert!(probe.restore(&saved).is_err());
+    let published = probe.advance(10005).unwrap().clone();
+    assert!(!published.complete && published.first_difference.is_none());
+    let result = probe.advance(1).unwrap();
+    assert_eq!(result.published, published.published);
+    assert_eq!(result.original, published.original);
+    assert_eq!(result.replacement, published.replacement);
+    assert!(result.first_difference.as_ref().unwrap().supplemental);
+    assert_eq!(result.disposition, "rejected");
+    let sealed = work.checkpoint().unwrap();
+    for (policy, fuel, reusable) in [
+        ("test-rules", 0, true),
+        ("test-rules/changed-split", 0, false),
+        ("different-rules", 0, false),
+        ("test-rules", 1, false),
+    ] {
+        let source = catalog
+            .published_source(&prompt.entry, &prompt.terms)
+            .unwrap();
+        let mut a = build(branch, vec!["11362".into(), "-7".into()]);
+        let mut b = build(candidate, vec![]);
+        a.executable.rules.fuel += fuel;
+        b.executable.rules.fuel += fuel;
+        let mut attempt =
+            FullWindow::new(&mut rt, source, &a, &b, policy, vec!["11370".into()]).unwrap();
+        assert_eq!(attempt.restore(&sealed).is_ok(), reusable);
+        if reusable {
+            assert_eq!(attempt.advance(1).unwrap(), &expected);
+        }
+    }
+    let source = catalog
+        .published_source(&prompt.entry, &prompt.terms)
+        .unwrap();
+    let mut mismatch = build(candidate, vec![]);
+    mismatch.executable.rules.fuel += 1;
+    let original = build(candidate, vec![]);
+    assert!(FullWindow::new(&mut rt, source, &original, &mismatch, "same", vec![]).is_err());
+    fs::write(root.join("original"), b"0 1\n").unwrap();
+    assert!(work.advance(100).is_err());
+    fs::remove_dir_all(root).unwrap();
 }

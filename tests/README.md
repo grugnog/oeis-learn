@@ -10,6 +10,10 @@ Run these groups one after another on a single host. The [CPU workflow](../.gith
 uses separate runners so the groups can overlap. It builds one wheel for all
 Python jobs and reuses the native compiler fixture built by Cargo.
 
+Run `rustup toolchain install` from the repository root to use the same
+[compiler and WebAssembly target](../rust-toolchain.toml) as CI and the workstation
+image. Changes to the compiled guest can shift the fuel required by a program.
+
 ```bash
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 cargo test --locked --workspace
@@ -52,5 +56,9 @@ and `worker_interrupt.py` so subprocesses can import them.
 * `test_search.py` covers proposal selection and scheduling.
 * `test_worker_recovery.py` covers worker cancellation, transport and deadlines.
 * `test_checkpoint_timing.py` covers timed saves and shutdown.
-* `test_recovery.py` covers archive integrity, fallback and recovery.
+* `test_recovery.py` covers paired archive integrity, fallback and recovery.
+* `test_migration.py` imports a stopped format-6 publication built by `fixtures/format6.py`.
+* `test_universal_evaluation.py` checks the shared evaluator against independent executions.
+* `test_obligations.py` exercises the production admission boundary and durable pins.
+* `test_evaluation_recovery.py` covers interruption, repeated fuel gaps, explicit repair and the transfer of active work to background checks.
 * `test_profile_runtime.py` covers coordinator instrumentation and continuation.

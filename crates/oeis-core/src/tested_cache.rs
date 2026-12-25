@@ -11,7 +11,6 @@ pub struct Stats {
     pub evictions: u64,
     pub avoided_calls: u64,
     pub completed_calls: u64,
-    pub score_computations: u64,
 }
 pub struct Cache<V, S = std::collections::hash_map::RandomState> {
     map: HashMap<Arc<[u8]>, (V, usize, u64), S>,
@@ -43,7 +42,9 @@ impl<V: Clone, S: std::hash::BuildHasher + Default> Cache<V, S> {
         }
     }
     pub fn put_checked(&mut self, key: Vec<u8>, value: V, bytes: usize, calls: u64)
-    where V: PartialEq {
+    where
+        V: PartialEq,
+    {
         // Full bytes, including ordered fit inputs, decide identity even on hash collision.
         if let Some((prior, size, _)) = self.map.get(key.as_slice()) {
             if prior != &value {

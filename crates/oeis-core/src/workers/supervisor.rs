@@ -249,7 +249,7 @@ impl Slot {
             }
         }
         // Try buffered bytes before applying a cutoff. Rotate after each
-        // chunk so a large audit cannot monopolize the other deadlines.
+        // chunk so a large reply cannot monopolize the other deadlines.
         let mut buf = [0; 65536];
         self.reads += 1;
         match self.child.socket.read(&mut buf) {
@@ -279,7 +279,6 @@ impl Slot {
                         4 if !self.received && self.start.is_none() && self.first => {
                             self.received = true
                         }
-                        5 | 6 if self.start.is_some() => (),
                         _ => return Err(io::ErrorKind::InvalidData.into()),
                     }
                     self.emit(kind, data, None, now(), batch.published(), stamp)?;
@@ -467,6 +466,55 @@ impl Drop for Supervisor {
             let _ = handle.join();
         }
     }
+}
+
+/// Durable ownership is independent of a worker slot's process lifetime.
+/// The publisher supplies a monotonically increasing, persisted clock, even
+/// after all prior work rows have been reclaimed. A released epoch never
+/// matches an outstanding message from the prior worker.
+pub type LeaseState = (String, String, u64, u64, u64);
+
+pub fn work_transition(
+    previous: LeaseState,
+    event: &str,
+    now: u64,
+    allowances: &[u64],
+) -> Result<LeaseState, &'static str> {
+    let (state, reason, epoch, mut attempt, mut allowance) = previous;
+    if now <= epoch
+        || allowance == 0
+        || allowances.first().is_none_or(|&n| n == 0)
+        || allowances.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err("invalid lease epoch or allowances");
+    }
+    let higher = allowances.iter().copied().find(|&n| n > allowance);
+    let next = match (state.as_str(), event) {
+        ("ready", "claim") => {
+            attempt = attempt.checked_add(1).ok_or("work attempt overflow")?;
+            "leased"
+        }
+        ("leased", "interrupted" | "yielded") => "ready",
+        ("leased", "paused" | "missing_source") => "parked",
+        ("leased", "exhausted") => match higher {
+            Some(next) => {
+                allowance = next;
+                "ready"
+            }
+            None => "parked",
+        },
+        ("parked", "activate") => {
+            if reason == "exhausted" {
+                let Some(next) = higher else {
+                    return Ok((state, reason, epoch, attempt, allowance));
+                };
+                allowance = next;
+            }
+            "ready"
+        }
+        _ => return Err("invalid lease transition"),
+    };
+    Ok((next.to_owned(), event.to_owned(), now, attempt, allowance))
 }
 
 #[cfg(test)]

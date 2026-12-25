@@ -1,32 +1,50 @@
 use std::collections::{HashMap, VecDeque};
 
+mod obligation;
+pub use obligation::{Obligation, Spans};
+
+const QUEUES: [&str; 5] = ["fresh", "group", "check", "rare", "maintenance"];
+
+/// Reserve one turn per class and one for the oldest waiting head. The
+/// publisher falls back to that head whenever a reserved class is empty.
+/// Save the turn with the claim so restart cannot bias service to fresh work.
+pub fn reserved_queue(turn: u64) -> Option<&'static str> {
+    QUEUES
+        .get((turn % (QUEUES.len() as u64 + 1)) as usize)
+        .copied()
+}
+
 pub type Batch = (usize, String, Vec<u64>);
 
-fn stage_index(stage: &str) -> usize {
-    match stage {
-        "fast" => 0,
-        "solver" => 1,
-        "stateful" => 2,
-        "admit" => 3,
-        "cross_admit" => 4,
-        "visible" => 5,
-        _ => unreachable!("internal scheduler stage"),
+// Only the ledger selects which evaluation obligations run. The worker
+// queues distribute those leases and the two fitting stages across seats.
+const STAGES: [&str; 3] = ["fast", "solver", "evaluation"];
+
+fn lane_index(lane: &str) -> Option<usize> {
+    match lane {
+        "fast" => Some(0),
+        "solver" => Some(1),
+        "check" => Some(2),
+        _ => None,
     }
 }
 
 #[derive(Default)]
 pub struct Scheduler {
     queues: HashMap<String, VecDeque<u64>>,
-    pub ordinary: usize,
     slots: Vec<Option<Seat>>,
 }
 
 impl Scheduler {
-    pub fn submit(&mut self, stage: &str, item: u64) {
+    pub fn submit(&mut self, stage: &str, item: u64) -> bool {
+        if !STAGES.contains(&stage) {
+            return false;
+        }
         self.queues
             .entry(stage.to_owned())
             .or_default()
             .push_back(item);
+        true
     }
 
     fn requeue(&mut self, stage: String, items: VecDeque<u64>) {
@@ -52,64 +70,34 @@ impl Scheduler {
         self.queues.get(stage).map_or(0, VecDeque::len)
     }
 
-    fn priorities(lane: &str, ordinary: usize) -> &'static [&'static str] {
-        match lane {
-            "solver" => &["stateful", "solver"],
-            "check" if ordinary >= 8 => &["cross_admit", "admit", "visible"],
-            "check" => &["admit", "visible", "cross_admit"],
-            _ => &["fast"],
-        }
-    }
-
-    // The handoff profiler observes the same order as dispatch.
     pub fn next_stage(&self, lane: &str) -> Option<&'static str> {
-        Self::priorities(lane, self.ordinary)
-            .iter()
-            .copied()
-            .find(|stage| self.depth(stage) > 0)
+        let stage = STAGES[lane_index(lane)?];
+        (self.depth(stage) > 0).then_some(stage)
     }
 
     // Preview queue slices. Commit once per assignment so callbacks see
     // exactly the prefix that actually reached dispatch.
     pub fn select(&self, lane: Option<&str>) -> Vec<Batch> {
-        let mut ordinary = self.ordinary;
-        let mut used_counts = [0usize; 6];
-        let lane_index = |lane: &str| match lane {
-            "solver" => 1,
-            "check" => 2,
-            _ => 0,
-        };
+        let mut used_counts = [0usize; 3];
         let mut free = [0usize; 3];
         let idle = self.slots.iter().enumerate().filter_map(|(slot, seat)| {
             let seat = seat.as_ref()?;
             (seat.active.is_empty() && lane.is_none_or(|lane| seat.lane == lane))
-                .then_some((slot, seat.lane.as_str()))
+                .then_some((slot, lane_index(&seat.lane)?))
         });
         for (_, lane) in idle.clone() {
-            free[lane_index(lane)] += 1;
+            free[lane] += 1;
         }
         let mut assigned = Vec::new();
         for (slot, lane) in idle {
-            let depth = |s: &str| self.depth(s) - used_counts[stage_index(s)];
-            let order = Self::priorities(lane, ordinary);
-            let Some(&stage) = order.iter().find(|s| depth(s) > 0) else {
+            let stage = STAGES[lane];
+            let offset = &mut used_counts[lane];
+            let remaining = self.depth(stage) - *offset;
+            if remaining == 0 {
                 continue;
-            };
-            let shared = &mut free[lane_index(lane)];
-            let mut n = depth(stage).div_ceil(*shared).min(8);
-            *shared -= 1;
-            if stage == "cross_admit" {
-                if depth("visible") + depth("admit") > 0 {
-                    n = 1;
-                }
-                ordinary = 0;
-            } else if lane == "check" {
-                if depth("cross_admit") > 0 {
-                    n = n.min(8 - ordinary);
-                }
-                ordinary = (ordinary + n).min(8);
             }
-            let offset = &mut used_counts[stage_index(stage)];
+            let n = remaining.div_ceil(free[lane]).min(8);
+            free[lane] -= 1;
             let items = self.queues[stage]
                 .range(*offset..*offset + n)
                 .copied()
@@ -128,7 +116,6 @@ struct Seat {
     lane: String,
     stage: String,
     active: VecDeque<u64>,
-    previous: usize,
 }
 
 impl Scheduler {
@@ -138,7 +125,6 @@ impl Scheduler {
             lane,
             stage: String::new(),
             active: VecDeque::new(),
-            previous: 0,
         });
         let i = self
             .slots
@@ -157,7 +143,6 @@ impl Scheduler {
         if seat.incarnation != id || seat.active.is_empty() {
             return None;
         }
-        self.ordinary = seat.previous;
         let keys = std::mem::take(&mut seat.active);
         let stage = std::mem::take(&mut seat.stage);
         self.requeue(stage, keys);
@@ -167,19 +152,14 @@ impl Scheduler {
         let seat = self.slots.get_mut(i)?.as_mut()?;
         let queue = self.queues.get_mut(&stage)?;
         if seat.incarnation != id
+            || stage != STAGES[lane_index(&seat.lane)?]
             || !seat.active.is_empty()
             || keys.is_empty()
             || !queue.iter().take(keys.len()).eq(keys.iter())
         {
             return None;
         }
-        seat.previous = self.ordinary;
         seat.active = queue.drain(..keys.len()).collect();
-        if stage == "cross_admit" {
-            self.ordinary = 0
-        } else if seat.lane == "check" {
-            self.ordinary = (self.ordinary + keys.len()).min(8)
-        }
         seat.stage = stage;
         Some(())
     }

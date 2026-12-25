@@ -104,11 +104,9 @@ def test_learner_traceback_only_for_profile(profile_cli, tmp_path, monkeypatch, 
 @pytest.fixture
 def profile_inputs(tmp_path):
     state, catalog = tmp_path / "source", tmp_path / "catalog"
-    (state / "history").mkdir(parents=True)
+    (state / "recovery").mkdir(parents=True)
     catalog.mkdir()
-    for path in ("writer.lock", "archive.sqlite", "archive.sqlite-wal", "generation-00000002.pt",
-                 "model-00000002.pt", "visible-index.sqlite", "history/lineage.sqlite",
-                 "history/tested-v2.sqlite", "history/tested-v2.sqlite-shm"):
+    for path in ("publisher.lock", "cache.sqlite", "cache.sqlite-wal", "current.sqlite", "recovery/point"):
         (state / path).write_text(path)
     (catalog / "inventory.sqlite").write_bytes(b"fixed catalog")
     (state / "launch.json").write_text(json.dumps(dict(state=str(state), catalog=str(catalog),
@@ -120,11 +118,16 @@ def test_inventory_and_locking(profile_inputs, tmp_path, profile_cli):
     import profile_capture as c
     state, catalog = profile_inputs
     before = inventory(state, catalog)
+    committed = ({"generation": 1}, [state / "recovery/point"])
+
     def seal():
-        return c.source_identity(state, catalog, profile_cli.source_files(state)[1])
+        root, files = profile_cli.source_files(state, current=committed)
+        assert set(files) == {state / p for p in ("recovery/point", "cache.sqlite", "cache.sqlite-wal")}
+        return c.source_identity(state, root, files, current=committed)
+
     initial = seal()
     assert before == inventory(state, catalog)
-    (state / "archive.sqlite-wal").write_bytes(b"changed")
+    (state / "cache.sqlite-wal").write_bytes(b"changed")
     assert seal() != initial
     (catalog / "inventory.sqlite").write_bytes(b"changed")
     assert seal()["catalog"] != initial["catalog"]
@@ -132,10 +135,20 @@ def test_inventory_and_locking(profile_inputs, tmp_path, profile_cli):
         with pytest.raises(ValueError):
             with c.locked(state, catalog, invalid):
                 pytest.fail()
-    with c.locked(state, catalog, tmp_path/"out"):
-        with pytest.raises(ValueError):
-            with c.locked(state, catalog, tmp_path/"out"):
+    out = tmp_path / "out"
+    with c.locked(state, catalog, out):
+        pass  # cancelled during initial seals, before the first manifest
+    with c.locked(state, catalog, out):
+        with pytest.raises(ValueError, match="already running"):
+            with c.locked(state, catalog, out):
                 pytest.fail()
+    (state / "cache.sqlite-shm").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(ValueError, match="Indirect"):
+        profile_cli.source_files(state, current=committed)
+    (out / "unrelated").touch()
+    with pytest.raises(ValueError, match="Unrelated"):
+        with c.locked(state, catalog, out):
+            pytest.fail()
 
 
 def test_cli_rejects_unsafe_schedules(profile_cli, monkeypatch):
@@ -195,24 +208,6 @@ def test_native_failure_and_requested_interrupt(tmp_path, profile_cli, monkeypat
     assert "secret" not in str(m)
 
 
-def test_matching_mode_follows_launcher_and_binds_resume(profile_cli, monkeypatch):
-    import profile_capture
-    from oeis_learn import CROSS_TARGET_MODES
-
-    keys = set()
-    for mode in (*CROSS_TARGET_MODES, ""):
-        monkeypatch.setenv("OEIS_CROSS_TARGET_MODE", mode)
-        for split in (None, [2, 12, 14]):
-            options = profile_cli.learner_options("/state", "/catalog", "hip", split)
-            assert options[options.index("--cross-target-mode") + 1] == (mode or "full")
-            if not split:
-                keys.add(profile_capture.manifest(dict(options=options))["id"])
-    assert len(keys) == len(CROSS_TARGET_MODES)
-    monkeypatch.setenv("OEIS_CROSS_TARGET_MODE", "unrecognized")
-    with pytest.raises(ValueError, match="OEIS_CROSS_TARGET_MODE"):
-        profile_cli.learner_options("/state", "/catalog", "cpu")
-
-
 def test_solver_deadline_and_rewrite_checks_follow_launch_settings(profile_cli, monkeypatch):
     import profile_capture
 
@@ -252,3 +247,98 @@ def test_profile_requires_verified_terminal_publication(profile_cli):
             for g, n in [(1, 0), (2, 10), (2, 11)]]
     assert not profile_cli.continued(rows[:2])
     assert profile_cli.continued(rows)
+
+
+def test_profile_selects_committed_current_inputs_and_lock(catalog, tmp_path, profile_cli):
+    from contextlib import closing
+    import fcntl
+    import profile_capture as capture
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(x, x) for x in range(40)]})
+    state = tmp_path / "state"
+    with closing(Run(root, state, "cpu", seed=3, fast_workers=1,
+                     solver_workers=1, check_workers=1)) as run:
+        run.save()
+        assert "evaluation_profile" not in run.progress()
+    before = inventory(state, root)
+    _, files = profile_cli.source_files(state)
+    names = {p.relative_to(state).as_posix() for p in files}
+    assert "prompts/projection.json" in names and "prompts/ranges.json" in names
+    assert any(name.endswith(".commit") for name in names)
+    assert "current.sqlite" not in names and "cache.sqlite" in names
+    with (state / "publisher.lock").open("rb") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        with pytest.raises(ValueError, match="Stop training"):
+            with capture.locked(state, root, tmp_path / "profile"):
+                pytest.fail()
+    with capture.locked(state, root, tmp_path / "profile"):
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        profile_cli.prepare(state, files, clone)
+        identity = profile_cli.checkpoint(state)
+        assert profile_cli.checkpoint(clone) == identity and identity["generation"] == 1
+        assert identity["policy_epoch"] == 1
+        assert inventory(state, root) == before
+        receipt = next((clone / "recovery").glob("*.commit"))
+        receipt.write_text("{}")
+        with pytest.raises(ValueError):
+            profile_cli.checkpoint(clone)
+
+
+def test_managed_current_profile_copies_verified_fallback_pages(profile_cli, catalog, tmp_path, monkeypatch):
+    import hashlib
+    import profile_capture as capture
+    from oeis_learn import checkpoint_pages, state
+    from oeis_learn.evaluation import CurrentArchive
+
+    root = catalog({"A000001": [(i, i) for i in range(32)]})
+    path = tmp_path / "managed"
+    with CurrentArchive(root, path) as archive:
+        progress = dict(catalog_snapshot=archive.snapshot["snapshot"], catalog_revision=archive.snapshot["revision"],
+                        run_id="managed", model_version=0, membership_generation=0,
+                        policy_epoch=1, qualification_policy="current")
+        archive.publish({}, progress, lambda: 0)
+        first, _ = archive.points.record()
+        archive.publish({"changed": True}, progress, lambda: 1)
+        latest, _ = archive.points.record()
+        marker = archive.points._records()[0]
+        marker.unlink()
+        damaged = b"hash-valid but unreadable"
+        latest["learner"] = hashlib.sha256(damaged).hexdigest()
+        (marker.parent / latest["learner"]).write_bytes(damaged)
+        data = json.dumps(latest).encode()
+        (marker.parent / f"{2:016}-{hashlib.sha256(data).hexdigest()}.commit").write_bytes(data)
+        checkpoint_pages.archive(marker.parent / first["work"])
+    (path / "history/epoch-0/history").mkdir(parents=True)
+    (path / "launch.json").write_text(json.dumps(dict(state=str(path), catalog=str(root),
+                                                      history=str(path / "history"))))
+    selected, files = profile_cli.source_files(path)
+    assert selected == root
+    assert any(p.parent.name == "pages" for p in files)
+    assert (marker.parent / latest["learner"]) not in files
+    source = capture.source_identity(path, root, files)
+    assert source["publication"]["generation"] == 1
+    assert source["publication"]["work_bytes"] > 0
+    # On a stdlib-only HIP host, read the same validated inputs in the pinned
+    # image without a writable state mount or a device.
+    identity, required = capture.current_inputs(path)
+
+    def simulate_image(cmd):
+        assert "--network=none" in cmd and "--device" not in cmd
+        assert f"type=bind,src={path},dst=/state,readonly" in cmd
+        assert cmd[-3:-1] == ["test-image", "-c"]
+        return json.dumps([identity, [str(p.relative_to(path)) for p in required]]).encode()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(capture.subprocess, "check_output", simulate_image)
+        assert capture.current_inputs(path, "test-image") == (identity, required)
+    assert state.saved_status(path)["save_generation"] == 1
+    with state.RecoveryPoints(path).publication() as (record, owner):
+        assert record == first
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    profile_cli.prepare(path, files, clone)
+    assert profile_cli.checkpoint(clone) == source["publication"]
+    with CurrentArchive(root, clone) as archive:
+        assert archive.generation == 1

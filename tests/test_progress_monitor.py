@@ -276,3 +276,133 @@ def test_rewrite_alerts_distinguish_numeric_from_resource_failures():
     assert "G4 (in progress)" in lines and "ALERT  Numeric disagreement   1" in lines
     assert "Attempts without comparison evidence   1" in lines
     assert "57 skipped" in lines
+
+
+def test_current_rewrite_alerts_separate_rule_failures_and_fuel_effects():
+    frame = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["frame"]
+    row = sample(20, 1, 2, 3, 4)
+    counters = dict(comparisons=4, reused=1, unavailable=0, visible_events=0,
+                    effects=dict(fuel_triggered=2, fuel_resolved=3),
+                    by_rule={"unused-local": dict(effects=dict(fuel_triggered=2))})
+    row["rewrite_checks"] = {"training": counters}
+    lines = "\n".join(frame(row, row, row, 0, False))
+    assert "Rewrites (training)" in lines and "fuel_triggered=2" in lines and "fuel_resolved=3" in lines
+    assert "unused-local" in lines and "ALERT" not in lines
+    row["rewrite_checks"]["maintenance"] = dict(counters, effects={"invalid_change": 1})
+    lines = "\n".join(frame(row, row, row, 0, False))
+    assert "Rewrites (maintenance)" in lines and "ALERT" in lines and "invalid_change=1" in lines
+
+
+def test_original_bands_measure_complete_sources_across_all_boundaries():
+    from oeis_learn import qualification
+
+    points = [19, 20, 99, 100, 999, 1000, 9999, 10000, 10001, 99999, 100000, 1578727]
+    assert [qualification.current_band(n) for n in points] == [
+        None, "20-99", "20-99", "100-999", "100-999", "1000-9999", "1000-9999",
+        "10000-99999", "10000-99999", "10000-99999", "100000+", "100000+"]
+
+
+def test_track_actual_entry_transitions_once_even_with_alternatives():
+    import sqlite3
+    from contextlib import closing
+    from oeis_learn import qualification
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE current_support(entry TEXT, verdict TEXT);
+            CREATE TABLE recipient_verdicts(id TEXT, result TEXT);
+            CREATE TABLE qualification_changes(key TEXT PRIMARY KEY, n INTEGER NOT NULL CHECK(n>=0));
+            INSERT INTO current_support VALUES('A','a'), ('A','b'), ('B','c');
+            INSERT INTO recipient_verdicts VALUES('a','{"matched":10000}'),('b','{"matched":99}'),
+                                                  ('c','{"matched":100000}');
+        """)
+        with qualification.track_bands(db, ["A", "A", "B"]):
+            db.execute("DELETE FROM current_support WHERE verdict!='b'")
+        assert dict(db.execute("SELECT * FROM qualification_changes")) == dict(losses=1, reclassifications=1)
+        with qualification.track_bands(db, ["A"]):
+            db.execute("INSERT INTO current_support VALUES('A','b')")
+        assert dict(db.execute("SELECT * FROM qualification_changes")) == dict(losses=1, reclassifications=1)
+
+
+def original_sample(elapsed, books=(5, 4, 3, 2, 1), *, pairs=20, losses=1, moves=0):
+    bands = dict(zip(("20-99", "100-999", "1000-9999", "10000-99999", "100000+"), books, strict=True))
+    return dict(elapsed_seconds=elapsed, qualified_entries_by_band=bands, sequences_solved=sum(books),
+                qualification_policy="oeis-original-pairs/v4", run_id="one", policy_epoch=3, catalog_snapshot="abc",
+                membership_generation=7, verification=dict(pairs=pairs, positions=10, pending=4, parked=2,
+                    oldest_age=23, pending_checks=33, first_current=16, losses=losses, reclassifications=moves))
+
+
+def test_current_intervals_use_signed_counts_and_actual_pair_rates(monkeypatch):
+    from oeis_learn.discovery_windows import verification_window
+
+    old = original_sample(4)
+    newer = original_sample(79, (4, 4, 2, 3, 1), pairs=320, losses=2, moves=1)
+    old["possible_extensions"], newer["possible_extensions"] = 5, 4
+    newer["verification"].update(pending_audits=3, extension_calls=8, extension_reused=4, extension_failures=1)
+    delta = verification_window(old, newer)
+    assert delta["seconds"] == 75 and delta["pairs"] == 300 and delta["pairs_per_second"] == 4
+    assert delta["changes"] == {"20-99": -1, "100-999": 0, "1000-9999": -1, "10000-99999": 1, "100000+": 0}
+    assert delta["losses"] == 1 and delta["reclassifications"] == 1 and delta["first_current"] == 0
+    monitor = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["monitor"]
+    monkeypatch.setitem(monitor.__globals__, "read_stream", lambda *_: map(json.dumps, [old, newer]))
+    out = io.StringIO()
+    monitor(None, out)
+    _, start, end = out.getvalue().split("OEIS discovery")
+    assert "1,000–10,001" not in start and "Window 75s" in end
+
+    def row(label):
+        return next(line[len(label):].split() for line in end.splitlines() if line.startswith(label))
+
+    assert row("Qualified 100,000+ terms") == ["1", "+0", "0.0/h", "0.0/h"]
+    assert row("Qualified 10,000–99,999 terms") == ["3", "+1", "48.0/h", "48.0/h"]
+    assert row("Qualified 1,000–9,999 terms") == ["2", "-1", "-48.0/h", "-48.0/h"]
+    assert row("Sequences solved") == ["14", "-1", "-48.0/h", "-48.0/h"]
+    assert row("Possible extensions") == ["4", "-1", "-48.0/h", "-48.0/h"]
+    assert "Extension calls 8   ·   reused 4   ·   failed 1" in end
+    assert row("Pairs checked") == ["320", "+300", "4.0/s", "4.0/s"]
+    assert row("Reclassified IDs")[1] == "+1" and row("Lost IDs")[1] == "+1"
+    assert "Pending checks 33" in end and "parked 2" in end and "23 ticks" in end
+    assert "background audits 3" in end and "background audits" not in start
+
+
+def test_reporting_epochs_and_resets_cannot_mix_v4_and_capped_samples(monkeypatch):
+    import pytest
+    from oeis_learn.discovery_windows import verification_window
+
+    monitor = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["monitor"]
+    old = original_sample(10)
+    for end in (dict(original_sample(80), policy_epoch=4),
+                dict(original_sample(80), catalog_snapshot="def"),
+                dict(original_sample(80), membership_generation=6),
+                original_sample(80, pairs=2), original_sample(80, losses=0),
+                sample(80, 9, 8, 7, 6)):
+        with pytest.raises(ValueError):
+            verification_window(old, end)
+        monkeypatch.setitem(monitor.__globals__, "read_stream", lambda *_: map(json.dumps, [old, end]))
+        out = io.StringIO()
+        monitor(None, out)
+        _, first, second = out.getvalue().split("OEIS discovery")
+        assert "Window 0s" in second and "0.0/h" not in second
+        assert "100,000+ terms" in first and ("1,000–10,001" in second) == ("verification" not in end)
+    assert verification_window(old, old)["pairs_per_second"] is None
+
+
+def test_service_window_rates_omit_missing_periods_and_reject_reset():
+    import pytest
+    from oeis_learn.discovery_windows import verification_window
+
+    old, new = original_sample(2), original_sample(12)
+    fields = dict(work_added=10, work_removed=5, work_parked=3, work_reactivated=1, programs=4)
+    for row in (old, new):
+        row["verification"].update(active_bytes=128, bytes=512, runnable=2)
+    new["verification"].update(fields, pending_repairs=2)
+    assert "work_parked" not in verification_window(old, new)
+    old["verification"].update({k: 1 for k in fields}, pending_repairs=3)
+    window = verification_window(old, new)
+    assert window["work_parked"] == 2 and window["pending_repairs"] == -1
+    frame = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["frame"]
+    rendered = str(frame(old, old, new, False, False))
+    assert "parked 0.20/s" in rendered and "reactivated 0.00/s" in rendered
+    new["verification"]["work_reactivated"] = 0
+    with pytest.raises(ValueError, match="reset"):
+        verification_window(old, new)

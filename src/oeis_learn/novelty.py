@@ -82,7 +82,7 @@ class Novelty:
             "SELECT 1 FROM proposal_templates WHERE period=? AND digest=? AND generation<=?",
             (*key, self.archive.generation)
         ).fetchone() is None:
-            inserted = self.archive.staging.execute(
+            inserted = self.archive.db.execute(
                 "INSERT OR IGNORE INTO templates VALUES(?,?)", key)
             self.template_count += inserted.rowcount
             if inserted.rowcount:
@@ -129,9 +129,11 @@ class Novelty:
             self.remember(key, fp)
         return repeated, canonical
 
-    def record(self, prompt, budget, original, fit_policy):
+    def record(self, prompt, budget, original, fit_policy, *, allocation):
         subset = list(range(len(prompt["terms"])))
-        context = [POLICY_VERSION, "observe", prompt, subset, budget, fit_policy]
+        # v3 includes a frozen context tag. Keep its bytes so a resumed
+        # checkpoint still recognizes a draw made before policy selection.
+        context = [POLICY_VERSION, "observe", prompt, subset, budget, ("trial", *fit_policy), allocation.identity]
         _, canonical = self.observe(context, original)
         self.record_template(sha256(canonical.encode()).hexdigest())
 

@@ -49,8 +49,7 @@ pub fn fit_with_limit(
             Solution::Unique(v) => v,
             Solution::NonIntegral | Solution::Inconsistent => return Err("inconsistent".into()),
             Solution::RankDeficient if !allow_smt => return Err("needs_solver".into()),
-            Solution::RankDeficient => smt::search(&problem, work_limit)?
-                .ok_or("inconsistent")?,
+            Solution::RankDeficient => smt::search(&problem, work_limit)?.ok_or("inconsistent")?,
         };
         f.ground = Some(substitute::substitute(p, &values)?);
         f.assignment = values.iter().map(ToString::to_string).collect();
@@ -59,8 +58,11 @@ pub fn fit_with_limit(
     if let Err(e) = &result {
         f.outcome = match e.as_str() {
             "unsupported:parameter_control" => "unsupported",
-            "symbolic_node_limit" | "symbolic_integer_limit" | "symbolic_iteration_limit"
-            | "integer_limit" | "smt_work_limit" => "resource_exhausted",
+            "symbolic_node_limit"
+            | "symbolic_integer_limit"
+            | "symbolic_iteration_limit"
+            | "integer_limit"
+            | "smt_work_limit" => "resource_exhausted",
             "control_range" => "invalid_operation",
             "inconsistent" => "inconsistent",
             "needs_solver" => "needs_solver",

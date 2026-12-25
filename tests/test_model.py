@@ -8,16 +8,17 @@ from oeis_learn.encoder import Encoder, features, positions
 from oeis_learn.writer import BOS, Writer
 
 
+# A fresh PyTorch interpreter competes with each xdist worker's native pools.
+@pytest.mark.serial
 def test_compact_model_reproduces_fixed_scores_in_a_clean_directory(catalog, tmp_path):
     import json
     import shutil
     import subprocess
     import sys
-    from contextlib import closing
 
     from oeis_learn.learning import targets
     from oeis_learn.run import Run
-    from oeis_learn.state import open_reader, validate_model_publication
+    from oeis_learn.state import RecoveryPoints
 
     root = catalog({"A000001": [(i, i) for i in range(-2, 22)]})
     state, clean = tmp_path / "state", tmp_path / "clean"
@@ -30,12 +31,17 @@ def test_compact_model_reproduces_fixed_scores_in_a_clean_directory(catalog, tmp
             memory, padding = run.learner.encode([prompt])
             expected = run.writer(targets([row], "cpu")[0], memory, padding)
         run.save()
+        run.update_learner(1)
         run.save()
-    snapshot = state / "model-00000001.pt"
-    assert not (state / "generation-00000001.pt").exists()
+        run.update_learner(1)
+    points = RecoveryPoints(state)
+    record, _ = points.record(1, require_learner=False)
+    snapshot = points.scoring_path(record)
+    assert not (points.root / record["learner"]).exists()
     data = torch.load(snapshot, weights_only=True)
-    with closing(open_reader(state)) as db:
-        validate_model_publication(db, data)
+    model, digest, summary = points.scoring_model(record)
+    assert model.writer.version == summary["model_version"] == 1
+    assert digest == record["compact_weights_sha256"]
     assert set(data) == {"format", "publication", "compatibility", "encoder", "writer"}
     clean.mkdir()
     shutil.copyfile(snapshot, clean / "model.pt")
@@ -252,6 +258,9 @@ def test_resume_preserves_mixed_width_updates():
         revision = "fixture"
         examples = 32
 
+        def __init__(self):
+            self.labels = []
+
         def sample_examples(self, rng, size):
             for i in range(size):
                 n = rng.randrange(20)
@@ -263,7 +272,16 @@ def test_resume_preserves_mixed_width_updates():
                     )
                 )
                 terms = [(str(x - 3), str((-123456789) ** x)) for x in range(n + 1)]
-                yield str(n), (terms, target, i * 20)
+                yield str(n), (terms, target, i / (i + 4))
+
+        def receipt(self, entry, row):
+            self.labels.append(row[1])
+            return entry
+
+        def apply(self, sampled, version, step):
+            assert sampled
+            step()
+            return True
 
     with torch.random.fork_rng():
         torch.manual_seed(731)
@@ -279,9 +297,9 @@ def test_resume_preserves_mixed_width_updates():
             rng.setstate(draw)
             steps = []
             for sizes in ((8, 8), (8, 8, 8, 8)):
-                labels = []
-                model.update(Examples(), rng, sizes, observe=labels.append)
-                steps.append((labels, rng.getstate(), torch.random.get_rng_state()))
+                examples = Examples()
+                model.update(examples, rng, sizes)
+                steps.append((examples.labels, rng.getstate(), torch.random.get_rng_state()))
                 steps.append([t.grad.detach().clone() for t in model.parameters])
             return steps, model.capture()
 
@@ -293,3 +311,57 @@ def test_resume_preserves_mixed_width_updates():
         assert same_checkpoint_value(expected, actual)
         actual[0][-1][0].view(-1)[0] += 1
         assert not torch.equal(expected[0][-1][0], actual[0][-1][0])
+
+
+def test_related_raw_mean_includes_eos_excludes_bos_padding_and_rejects_illegal_tokens():
+    import json
+
+    from oeis_learn import _native
+    from oeis_learn.learning import Learner, related_log_probabilities, targets
+    from oeis_learn.writer import EOS, PAD
+
+    with torch.random.fork_rng():
+        torch.manual_seed(199)
+        learner = Learner("cpu")
+    prompt = dict(entry="A000001", revision="fixture", terms=[("0", "7"), ("1", "13")])
+    rows = [json.loads(_native.tokens(program)) for program in (
+        "(program (return $index))", "(program (return (add $index (param.get p0))))")]
+    with torch.no_grad():
+        memory, mask = learner.encode([prompt])
+        scores = related_log_probabilities(learner, prompt, rows)
+        expected = []
+        for row in rows:
+            inputs = targets([row], "cpu")[0]
+            assert inputs[0, 0] == BOS and row[-1] == EOS
+            logits = learner.writer(inputs, memory, mask)[0].log_softmax(-1)
+            expected.append(sum(logits[t, tok].item() for t, tok in enumerate(row)) / len(row))
+        assert scores == pytest.approx(expected, abs=2e-5)
+        for impossible in ([PAD], [BOS, EOS], rows[0][:-1], rows[0] + [EOS], [EOS]):
+            with pytest.raises(ValueError):
+                related_log_probabilities(learner, prompt, [impossible])
+
+
+def test_related_scores_pin_one_version_and_mask_prompt_padding():
+    from oeis_learn.learning import Learner
+    from oeis_learn.related import LearnedScores
+
+    with torch.random.fork_rng():
+        torch.manual_seed(196)
+        learner = Learner("cpu")
+    a = dict(entry="A000001", revision="fixture", terms=[("0", "-7")])
+    b = dict(entry="A000002", revision="fixture", terms=[("0", "3"), ("1", "9")])
+    current = LearnedScores(learner)
+    scores = current.cosine(a, [a, b])
+    assert scores[0] == pytest.approx(1, abs=1e-6)
+    x, y = [learner.encode([p])[0][0].mean(0) for p in (a, b)]
+    assert scores[1] == pytest.approx(torch.cosine_similarity(x, y, dim=0).item(), abs=2e-5)
+    with torch.no_grad():
+        learner.parameters[0].add_(0.01)
+    with pytest.raises(ValueError, match="stale"):
+        current.cosine(a, [b])
+    refreshed = LearnedScores(learner)
+    assert current.version < refreshed.version
+    assert refreshed.cosine(a, [a])[0] == pytest.approx(1, abs=1e-6)
+    learner.invalidate()
+    with pytest.raises(ValueError, match="stale"):
+        refreshed.writer(a, ["(program (return $index))"])

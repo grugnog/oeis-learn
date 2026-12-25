@@ -16,7 +16,8 @@ from pathlib import Path
 # The host monitor runs outside the training container without native dependencies.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src' / 'oeis_learn'))
 try:
-    from discovery_windows import failure_window, occupancy_window, window as discovery_window
+    from discovery_windows import (CURRENT_BANDS, failure_window, occupancy_window,
+                                   verification_window, window as discovery_window)
 finally:
     sys.path.pop(0)
 
@@ -39,9 +40,28 @@ METRICS = QUALIFIED + (
 )
 
 
+ORIGINAL = (
+    ("Qualified 100,000+ terms", "100000+", "/h"),
+    ("Qualified 10,000–99,999 terms", "10000-99999", "/h"),
+    ("Qualified 1,000–9,999 terms", "1000-9999", "/h"),
+    *QUALIFIED[1:],
+)
+CURRENT_METRICS = ORIGINAL + (
+    ("Possible extensions", "possible_extensions", "/h"),
+    ("First current IDs", "first_current", "/h"),
+    ("Restored IDs", "restoration", "/h"),
+    ("Lost IDs", "losses", "/h"),
+    ("Reclassified IDs", "reclassifications", "/h"),
+    ("Proof withdrawals", "withdrawal", "/h"),
+    ("Pairs checked", "pairs", "/s"),
+    ("Checks returned", "checked", "/s"),
+) + METRICS[len(QUALIFIED) + 2:]
+
+
 def counts(row):
     sources = row.get("proposal_sources") or {}
     return {
+        **row.get("verification", {}),
         **row["qualified_entries_by_band"],
         "full_matches": row.get("full_matches"),
         "possible_extensions": row.get("possible_extensions"),
@@ -54,8 +74,8 @@ def counts(row):
     }
 
 
-def rate(value, old, seconds, unit):
-    if seconds <= 0 or value is None or old is None or value < old:
+def rate(value, old, seconds, unit, *, signed=False):
+    if seconds <= 0 or value is None or old is None or (value < old and not signed):
         return "—"
     return f"{(value - old) / seconds * (3600 if unit == '/h' else 1):,.1f}{unit}"
 
@@ -65,7 +85,7 @@ def failure_counts(counts):
                     if count and cause != "from_generation") or "none"
 
 
-POOLS = {"fast": ("fast",), "solver": ("solver", "stateful"), "check": ("visible", "admit", "cross_admit")}
+POOLS = {"fast": ("fast",), "solver": ("solver", "stateful"), "check": ("evaluation", "visible", "admit", "cross_admit")}
 
 
 def queue_snapshot(row):
@@ -82,7 +102,9 @@ def queue_snapshot(row):
             continue
         jobs = sum(pending.get(s, 0) for s in stages)
         assigned = sum(slots[s] for s in stages)
-        waiting = sum(queued[s] for s in stages) if all(s in queued for s in stages) else None
+        # A log from an older producer has no evaluation stage at all.
+        observed = [s for s in stages if s in pending or s in queued or slots[s]]
+        waiting = sum(queued[s] for s in observed) if observed and all(s in queued for s in observed) else None
         sample[lane] = (assigned, count, waiting, jobs)
     return sample
 
@@ -123,7 +145,9 @@ def queue_lines(previous, current, samples, compact):
         yield columns(pool.capitalize(), f"{assigned}/{count}", queued if queued is not None else "—",
                       batch, total, percent(avg), percent(service), peak)
     p = current["pending_by_stage"]
-    if "visible" in p:
+    if "evaluation" in p and ("verification" in current or p["evaluation"]):
+        yield f"Pending  Universal evaluation {p['evaluation']}  ·  fit {p.get('fast', 0)}  ·  solver {p.get('solver', 0)}"
+    elif "visible" in p:
         yield (f"Pending  Score {p['visible']}  Direct {p.get('admit', 0)}  Cross {p.get('cross_admit', 0)}"
                + (f"  Loop {p['stateful']}" if p.get("stateful") else ""))
     elapsed = current["elapsed_seconds"] - previous["elapsed_seconds"]
@@ -183,6 +207,20 @@ def worker_lines(row, previous=None, compact=False):
 
 
 def rewrite_lines(row, ink):
+    for channel, counts in row.get("rewrite_checks", {}).items():
+        effects = counts["effects"]
+        if not (counts["comparisons"] or counts["unavailable"] or effects):
+            continue
+        yield (f"Rewrites ({channel})   {counts['comparisons']:,} windows   ·   {counts['reused']:,} reused"
+               f"   ·   {counts['unavailable']:,} unavailable   ·   {counts['visible_events']:,} visible events")
+        if effects:
+            changes = failure_counts(effects)
+            if effects.get("numeric_disagreement") or effects.get("invalid_change"):
+                yield ink(f"  ALERT  Changed behavior   {changes}", "1;31")
+            else:
+                yield f"  Resource outcomes   {changes}"
+            rules = sorted(rule for rule, detail in counts["by_rule"].items() if detail["effects"])
+            yield "  Rules in affected traces   " + ", ".join(rules)
     for key, phase in (("rewrite_metrics", "saved"), ("pending_rewrite_metrics", "in progress")):
         metrics = row.get(key)
         if not metrics:
@@ -209,6 +247,13 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
     def ink(text, code):
         return f"\033[{code}m{text}\033[0m" if color else text
 
+    original = "verification" in current
+    if original:
+        try:
+            verification_window(previous, current)
+            verification_window(first, current)
+        except ValueError:
+            first = previous = current
     window = current["elapsed_seconds"] - previous["elapsed_seconds"]
     watched = current["elapsed_seconds"] - first["elapsed_seconds"]
     total, before, start = (counts(row) for row in (current, previous, first))
@@ -221,19 +266,81 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
         # Share the first 36 columns so long band names and large proposal counts both fit.
         left = f"{label:<{35 - len(number)}} {number}"
         if compact:
+            if original:
+                label = label.removeprefix("Qualified ")
+                return f"{label:<18} {number:>8} {change:>6} {recent:>9}"
             return f"{left} {recent:>9}"
         return f"{left} {change:>10} {recent:>13} {average:>13}"
 
     header = columns("Metric", "Total", "Change", "Rate" if compact else "Window rate", "Watch avg")
     lines = [ink(title, "1;36"), f"Window {window:,.0f}s   ·   watched {watched / 60:,.1f} min", header]
-    for label, key, unit in METRICS:
-        value, old = total[key], before[key]
-        change = f"{value - old:+,}" if window > 0 and old is not None and value is not None and value >= old else "—"
+    if original:
+        lines.insert(1, f"Catalog {current['catalog_snapshot'][:12]}   ·   epoch {current['policy_epoch']}"
+                        f"   ·   membership {current['membership_generation']}   ·   v4")
+    for label, key, unit in (CURRENT_METRICS if original else METRICS):
+        value, old = total.get(key), before.get(key)
+        signed = original and key in (*CURRENT_BANDS, "sequences_solved", "verified_structures", "possible_extensions")
+        comparable = window > 0 and old is not None and value is not None and (signed or value >= old)
+        change = f"{value - old:+,}" if comparable else "—"
         number = f"{value:,}" if value is not None else "—"
-        recent = rate(value, old, window, unit)
-        average = rate(value, start[key], watched, unit)
+        recent = rate(value, old, window, unit, signed=signed)
+        average = rate(value, start.get(key), watched, unit, signed=signed)
         line = columns(label, number, change, recent, average)
-        lines.append(ink(line, "1;32") if key == "1000-10001" else line)
+        lines.append(ink(line, "1;32") if key in ("1000-10001", "100000+") else line)
+
+    if original:
+        verification = current["verification"]
+        lines.append(f"Pending checks {verification.get('pending_checks', '—')}"
+                     f"   ·   obligations {verification.get('pending', '—')}"
+                     f"   ·   parked {verification.get('parked', '—')}"
+                     f"   ·   oldest {verification.get('oldest_age', '—')} ticks")
+        if "pending_audits" in verification:
+            lines[-1] += f"   ·   background audits {verification['pending_audits']:,}"
+        delta = verification_window(previous, current)
+        rates = (("work_added", "admitted"), ("work_removed", "retired"), ("programs", "completed"),
+                 ("work_parked", "parked"), ("work_reactivated", "reactivated"))
+        if window > 0 and all(key in delta for key, _ in rates):
+            lines.append("Verification   " + "   ·   ".join(
+                f"{label} {delta[key] / window:.2f}/s" for key, label in rates))
+        if {"pending_repairs", "runnable", "active_bytes", "bytes"} <= verification.keys():
+            lines.append(f"Runnable {verification['runnable']:,}   ·   queued repairs {verification['pending_repairs']:,}"
+                         f"   ·   active {verification['active_bytes'] / 2**20:.1f} MiB"
+                         f"   ·   durable {verification['bytes'] / 2**20:.1f} MiB")
+        gaps = (("unavailable", "sources"), ("stale", "stale"), ("fuel_exhausted", "fuel"),
+                ("memory_exhausted", "memory"), ("worker_failure", "workers"),
+                ("interrupted", "interruptions"), ("storage_pressure", "storage"))
+        blocked = [f"{label} {verification['pending_' + key]:,}" for key, label in gaps
+                   if verification.get("pending_" + key)]
+        if blocked:
+            lines.append("Suspended   " + "   ·   ".join(blocked))
+        if verification.get("pending_execution_full"):
+            lines.append("Execution storage full. Free space and resume with --retry-verification.")
+        if "arrivals" in verification:
+            checks = verification.get("checked", 0)
+            calls = verification.get("guest_calls", 0)
+            ratio = f"{calls / checks:,.2f}" if checks else "—"
+            lines.append(f"Fitted {verification['arrivals']:,}   ·   groups {verification.get('groups', 0):,}"
+                         f"   ·   exclusions {verification.get('exclusions', 0):,}"
+                         f"   ·   reused {verification.get('reused', 0):,}   ·   calls/check {ratio}")
+            lines.append(f"Offered {verification.get('offered', 0):,} proofs"
+                         f"   ·   sampled {verification.get('sampled', 0):,} draws"
+                         f"   ·   used {verification.get('used', 0):,} draws"
+                         f"   ·   pressure events {verification.get('pressure_events', 0):,}")
+        if "extension_calls" in verification:
+            lines.append(f"Extension calls {verification['extension_calls']:,}"
+                         f"   ·   reused {verification.get('extension_reused', 0):,}"
+                         f"   ·   failed {verification.get('extension_failures', 0):,}")
+        if "maintenance" in current:
+            control = current["maintenance"]
+            remaining = sum(r.get("remaining", 0) for r in current.get("reviews", []))
+            lines.append(f"Maintenance {control['mode']}   ·   remaining {remaining:,}"
+                         f"   ·   slices {verification.get('maintenance_slices', 0):,}")
+        details = (("stale", "Stale"), ("missing_source", "Unavailable"), ("source_limited", "Limited"),
+                   ("exhausted", "Exhausted"), ("restoration", "Restored"))
+        line = "   ·   ".join(f"{label} {verification[key]:,}" for key, label in details
+                              if verification.get(key) is not None)
+        if line:
+            lines.append(line)
 
     if "discovery_clock" in current:
         try:
@@ -332,7 +439,15 @@ def monitor(stream, out, interval=60):
             display(worker_lines(row))
             continue
         bands = row.get("qualified_entries_by_band") if isinstance(row, dict) else None
-        if not isinstance(bands, dict) or not all(isinstance(bands.get(key), int) for _, key, _ in QUALIFIED):
+        if not isinstance(bands, dict):
+            continue
+        original = "verification" in row
+        expected = set(CURRENT_BANDS) if original else {k for _, k, _ in QUALIFIED}
+        if set(bands) != expected or any(type(n) is not int or n < 0 for n in bands.values()):
+            continue
+        if original and (not isinstance(row["verification"], dict)
+                         or not isinstance(row.get("catalog_snapshot"), str)
+                         or "policy_epoch" not in row or "membership_generation" not in row):
             continue
         elapsed = row.get("elapsed_seconds")
         if not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed):
@@ -342,7 +457,18 @@ def monitor(stream, out, interval=60):
                  or ("worker_occupancy" in current and "worker_occupancy" in row
                      and current["worker_occupancy"]["session_start_ns"] != row["worker_occupancy"]["session_start_ns"])
                  or elapsed < current["elapsed_seconds"]
-                 or any(bands[key] < current["qualified_entries_by_band"][key] for _, key, _ in QUALIFIED))
+                 or original != ("verification" in current)
+                 or row.get("qualification_policy") != current.get("qualification_policy"))
+        if not reset:
+            if original:
+                try:
+                    verification_window(current, row)
+                except (ValueError, TypeError):
+                    reset = True
+            else:
+                reset = any(bands[key] < current["qualified_entries_by_band"][key] for key in bands)
+        if reset and current is not previous and current is not None and "verification" in current:
+            draw_report()
         current, received = row, time.monotonic()
         if reset:
             first = previous = current

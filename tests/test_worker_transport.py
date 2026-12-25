@@ -14,7 +14,7 @@ def test_native_child_and_replacement():
         Workers(None, handler=handle, fast_workers=1, solver_workers=1, check_workers=1)
     ) as pool:
         for i in range(25):
-            pool.submit(("fast", "solver", "visible")[i % 3], dict(cursor=i, block=False))
+            pool.submit(("fast", "solver", "evaluation")[i % 3], dict(cursor=i, block=False))
         pool.add_worker("check")
         assert sorted(r[2] for r in run_jobs(pool)) == list(range(25))
         pid = pool.slots[0].process.pid
@@ -36,8 +36,7 @@ def stalled(reader, stage, jobs):
     return [j["cursor"] for j in jobs]
 
 
-@pytest.mark.parametrize("stage", ["solver", "stateful"])
-def test_watchdog_runs_through_owner_pause(stage):
+def test_watchdog_runs_through_owner_pause():
     from oeis_learn.timing import CoordinatorTiming
 
     # Two batches in flight. One worker times out after starting its second
@@ -51,7 +50,7 @@ def test_watchdog_runs_through_owner_pause(stage):
     ) as pool:
         children = [s.process for s in pool.slots if s.lane == "solver"]
         for i in range(6):
-            pool.submit(stage, dict(cursor=i, abrupt_exit=i == 4))
+            pool.submit("solver", dict(cursor=i, abrupt_exit=i == 4))
         pool.dispatch()
         import gc
 
@@ -67,86 +66,79 @@ def test_watchdog_runs_through_owner_pause(stage):
         assert [i for i in cursors if i >= 3] == [3, 4, 5]
         rows.sort(key=lambda r: r[1]["cursor"])
         assert [r[2] for r in rows] == [0, None, 2, 3, None, 5]
-        assert rows[1][3]["cause"] == stage + "_wall_timeout"
+        assert rows[1][3]["cause"] == "solver_wall_timeout"
         assert rows[4][3] == "worker_failure"
-        assert pool.flow[stage + ".lost"] == pool.flow[stage + ".timeout"] == 1
-        assert pool.flow[stage + ".completed"] == 4
-        assert pool.flow[stage + ".entered"] == pool.flow[stage + ".exited"] == 6
-        assert pool.flow[stage + ".requeued"] == 2
+        assert pool.flow["solver.lost"] == pool.flow["solver.timeout"] == 1
+        assert pool.flow["solver.completed"] == 4
+        assert pool.flow["solver.entered"] == pool.flow["solver.exited"] == 6
+        assert pool.flow["solver.requeued"] == 2
         assert all(s.process not in children for s in pool.slots)
         assert not timer.solver_arrivals
 
 
-def test_worker_recovery_and_continuation(stopped_publication):
+def test_worker_recovery_and_continuation(catalog, tmp_path):
     from oeis_learn.run import Run
     from oeis_learn.state import saved_status
 
-    src = stopped_publication
-    with Run(src.catalog, src.state, "cpu") as run:
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    state = tmp_path / "state"
+    with Run(root, state, "cpu", seed=5) as run:
+        run.submit(run.page()[0], "(program (return $index))")
+    with Run(root, state, "cpu") as run:
         assert run.workers.pending()
         run.drain()
         run.batch()
         run.drain()
         version = run.writer.version
-    assert saved_status(src.state)["save_generation"] == 3
-    with closing(Run(src.catalog, src.state, "cpu")) as restored:
+    assert saved_status(state)["save_generation"] == 2
+    with closing(Run(root, state, "cpu")) as restored:
         assert restored.writer.version == version
         assert not restored.workers.pending()
 
 
+@pytest.mark.serial  # Time-bounded cold compilation before and after replacing a worker.
 @pytest.mark.parametrize("mode", ["0", "summary", "1"])
-def test_one_private_execution_store_per_pool_across_replacements(catalog, monkeypatch, mode):
-    import json
-
-    from oeis_learn import _native
+def test_execution_pages_survive_worker_replacement(catalog, tmp_path, monkeypatch, mode):
+    from fixtures.admission import proposal
+    from oeis_learn.evaluation import FittedReplay
     from oeis_learn.timing import CoordinatorTiming
 
     monkeypatch.setenv("OEIS_PHASE_TIMING", mode)
     monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1" if mode == "1" else "0")
     timing = CoordinatorTiming(False if mode == "0" else mode)
-    root = str(catalog({"A000001": [(i, i) for i in range(128)]}))
-    identity = "(program (return $index))"
-    request = dict(
-        cursor=1,
-        prompt=json.loads(_native.CatalogReader(root).prompt("A000001")),
-        fit=dict(structure=identity, assignment=[]),
-        executable=json.loads(_native.frozen_package(identity, [])),
-    )
-    published = []
-    with closing(Workers(root, check_workers=1, on_verified=published.append, timing=timing)) as pool:
-        path = pool.pages
-        assert os.stat(path).st_mode & 0o777 == 0o600
-        pool.submit("admit", request)
-        assert run_jobs(pool)[0][3] is None
-        assert pool.tested_metrics["shared.writes"] > 0
-        hits = pool.tested_metrics["shared.hits"]
+    root = catalog({"A000001": [(i, i) for i in range(128)]})
+    with FittedReplay(root, tmp_path / "state", slice_limit=20) as session, closing(
+        Workers(str(root), check_workers=1, timing=timing)
+    ) as pool:
+        session.enqueue([proposal()])
+        session.dispatch(pool, 1)
+        (_, job, result, error), = run_jobs(pool)
+        session.complete(job, result, error)
+        assert 0 < session.stats()["guest_calls"] < 128
         pool.cancel(len(pool.slots) - 1)
-        pool.submit("admit", dict(request, cursor=2))
-        assert run_jobs(pool)[0][3] is None
-        assert pool.tested_metrics["shared.hits"] >= hits + 128
-        assert [p["qualification"]["matched"] for p in published] == [128, 128]
-        assert not any(k.startswith(("indexed.", "wasm.", "profile.")) for k in pool.tested_metrics)
-        if mode != "0":
-            assert pool.flow["indexed.executions"] == pool.flow["indexed.shared_hits"] == 128
-            assert "indexed.local_hits" in pool.flow and pool.flow["indexed.local_hits"] == 0
-            assert pool.flow["shared.reads"] == 2
-            assert pool.flow["shared.read_bytes"] == pool.flow["shared.write_bytes"] == 8192
-        else:
+        while True:
+            session.dispatch(pool, 1)
+            if not pool.depth():
+                break
+            for _, job, result, error in run_jobs(pool):
+                session.complete(job, result, error)
+        assert session.publisher.training().entry_ids == ["A000001"]
+        assert session.stats()["guest_calls"] == 128
+        assert not any(k.startswith(("wasm.", "profile.")) for k in pool.tested_metrics)
+        if mode == "0":
             assert not pool.flow
+        else:
+            assert pool.flow["evaluation.completed"] > 1
         if mode == "1":
-            # Each qualification also runs one unshared extension probe.
-            assert all(p["qualification"]["possible_extension"]["index"] == "128" for p in published)
-            assert pool.flow["wasm.executions"] == 130
-            assert pool.flow["wasm.guest_instances"] == pool.flow["wasm.program_instances"] == 130
+            executions = pool.flow["wasm.executions"]
+            assert executions == 128 + session.stats()["extension_calls"]
+            assert pool.flow["wasm.guest_instances"] == pool.flow["wasm.program_instances"] == executions
             assert pool.flow["wasm.execute_ns"] > pool.flow["wasm.instance_ns"] > 0
             assert pool.flow["wasm.compilations"] == 2
             assert pool.flow["wasm.compile_ns"] > 0
             assert pool.flow["wasm.warm_memory_reuses"] > 0
         else:
             assert "wasm.executions" not in pool.flow
-        with closing(Workers(root, check_workers=1)) as independent:
-            assert not os.path.samefile(path, independent.pages)
-    assert not os.path.exists(path)
 
 
 def test_backpressure_and_watchdog_do_not_share_a_deadline():
@@ -193,14 +185,13 @@ def test_stopped_large_intro_deadline_and_reaping():
     assert len(os.listdir("/proc/self/fd")) <= baseline
 
 
-@pytest.mark.parametrize("stage", ["solver", "stateful"])
-def test_extreme_finite_limits_keep_positive_fit_budget(stage):
+def test_extreme_finite_limits_keep_positive_fit_budget():
     for limit in [1e-12, 0.05, 1e300]:
         with closing(Workers(None, handler=stalled, solver_workers=1, solver_fit_seconds=limit)) as pool:
-            pool.submit(stage, dict(cursor=int(limit < 1)))
+            pool.submit("solver", dict(cursor=int(limit < 1)))
             (row,) = run_jobs(pool)
             if limit < 1:
-                assert row[3]["cause"] == stage + "_wall_timeout"
+                assert row[3]["cause"] == "solver_wall_timeout"
             else:
                 assert row[2:] == (0, None)
 
@@ -216,7 +207,7 @@ def corrupt(reader, stage, jobs):
             "start": (1, ("started", 1, time.monotonic_ns())),
             "double": (2, ("done", [1, 2], time.monotonic_ns())),
             "stale": (2, ("done", [1], time.monotonic_ns())),
-            "progress": (6, ("audit_progress", (None,), None)),
+            "unknown": (5, ("unknown", None, None)),
         }[event]
         raw = encode(body)
         s = socket(fileno=0)
@@ -226,7 +217,7 @@ def corrupt(reader, stage, jobs):
     return [job["cursor"]]
 
 
-@pytest.mark.parametrize("bad", ["start", "double", "stale", "progress"])
+@pytest.mark.parametrize("bad", ["start", "double", "stale", "unknown"])
 def test_malformed_member_keeps_prefix_and_siblings(bad):
     with closing(Workers(None, handler=corrupt, fast_workers=1)) as pool:
         for i in range(3):
@@ -304,3 +295,117 @@ def test_failed_replacement_preserves_prefix_and_indices(monkeypatch):
         assert sorted(r[2] for r in run_jobs(pool)) == [2, 3, 4]
         assert pool.slots[1] is peer
         assert pool.slots[0].process.is_alive()
+
+
+_ADVANCE = ("visible", "work-9", "worker-4", 11, 3, 26)
+
+
+def _advance(payload=b"abcdefghijklmnopqrstuvwxyz"):
+    from oeis_learn import _native
+
+    frames = []
+    receipt = _native.advance_frames(*_ADVANCE, payload, frames.append, max_bytes=7)
+    return frames, receipt
+
+
+@pytest.mark.parametrize("payload", [b"", b"one", bytes(range(256))])
+def test_advance_requires_end_and_durable_successor(payload):
+    from oeis_learn import _native
+
+    frames, receipt = _advance(payload)
+    receiver = _native.AdvanceReceiver(*_ADVANCE, max_bytes=7)
+    chunks, commits = [], []
+    for frame in frames[:-1]:
+        assert not receiver.push(frame, chunks.append)
+    assert b"".join(chunks) == payload
+    assert all(0 < len(chunk) <= 7 for chunk in chunks)
+    assert receiver.push(frames[-1], chunks.append)
+    assert tuple(receipt[:2]) == (len(chunks), len(payload))
+    assert len(receipt[2]) == 32
+    assert not commits
+
+    def persist(*end):
+        assert end == receipt
+        commits.append(end)
+        return b"durable successor"
+
+    assert receiver.finish(persist) == b"durable successor"
+    with pytest.raises(ValueError):
+        receiver.finish(persist)
+    assert commits == [receipt]
+
+
+@pytest.mark.parametrize("fault", ["short", "body", "reorder", "duplicate", "lost", "trailing",
+                                   "end", "wrong_end", "stale", "attempt", "cursor", "owner", "work"])
+def test_advance_rejects_corruption_and_stale_leases(fault):
+    from oeis_learn import _native
+
+    frames, _ = _advance()
+    context = list(_ADVANCE)
+    if fault == "short":
+        frames[0] = frames[0][:-1]
+    elif fault == "body":
+        frames[0] = frames[0][:-1] + bytes([frames[0][-1] ^ 1])
+    elif fault == "reorder":
+        frames[0], frames[1] = frames[1], frames[0]
+    elif fault == "duplicate":
+        frames.insert(1, frames[0])
+    elif fault == "lost":
+        del frames[1]
+    elif fault == "trailing":
+        frames[0] += b"x"
+    elif fault == "end":
+        frames.pop()
+    elif fault == "wrong_end":
+        frames[-1] = _advance(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ")[0][-1]
+    else:
+        slot = {"work": 1, "owner": 2, "stale": 3, "attempt": 4, "cursor": 5}[fault]
+        context[slot] += 1 if slot > 2 else "-old"
+    receiver = _native.AdvanceReceiver(*context, max_bytes=7)
+    commits = []
+    with pytest.raises(ValueError, match="work-9"):
+        for frame in frames:
+            receiver.push(frame, lambda chunk: None)
+        receiver.finish(lambda *args: commits.append(args))
+    with pytest.raises(ValueError):
+        receiver.finish(lambda *args: commits.append(args))
+    assert not commits
+
+
+@pytest.mark.parametrize("failure", ["send", "stage", "persist", "receipt"])
+def test_advance_propagates_callback_failure_and_backpressure(failure):
+    import errno
+
+    from oeis_learn import _native
+
+    received = []
+
+    def fail(*args):
+        received.append(args)
+        raise OSError(errno.ENOSPC, "no staging space")
+
+    if failure == "send":
+        with pytest.raises(OSError, match="no staging space") as exc:
+            _native.advance_frames(*_ADVANCE, b"must stop at first failure", fail, max_bytes=7)
+        assert len(received) == 1
+    else:
+        frames, _ = _advance()
+        receiver = _native.AdvanceReceiver(*_ADVANCE, max_bytes=7)
+        if failure == "stage":
+            with pytest.raises(OSError, match="no staging space") as exc:
+                receiver.push(frames[0], fail)
+        else:
+            for frame in frames:
+                receiver.push(frame, lambda chunk: None)
+            if failure == "persist":
+                with pytest.raises(OSError, match="no staging space") as exc:
+                    receiver.finish(fail)
+            else:
+                with pytest.raises(ValueError, match="receipt") as exc:
+                    receiver.finish(lambda *args: b"")
+        with pytest.raises(ValueError):
+            receiver.finish(fail)
+    if failure != "receipt":
+        assert len(received) == 1
+        notes = " ".join(exc.value.__notes__)
+        assert all(part in notes for part in ("visible", "work-9", "worker-4", "11", "3", "26"))

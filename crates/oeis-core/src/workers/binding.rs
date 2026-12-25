@@ -1,5 +1,9 @@
-use super::{scheduler, supervisor};
-use pyo3::prelude::*;
+use super::{
+    scheduler::{self, Obligation, Spans},
+    supervisor,
+    transport::{Advance, Receipt},
+};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 use std::{io, os::fd::AsRawFd};
 
 fn stale() -> PyErr {
@@ -49,8 +53,11 @@ impl Scheduler {
     fn order(&self) -> Vec<(usize, u64)> {
         self.0.order()
     }
-    fn submit(&mut self, stage: &str, handle: u64) {
-        self.0.submit(stage, handle)
+    fn submit(&mut self, stage: &str, handle: u64) -> PyResult<()> {
+        self.0
+            .submit(stage, handle)
+            .then_some(())
+            .ok_or_else(|| PyValueError::new_err("unknown worker stage"))
     }
     fn snapshot(&self, stage: &str) -> Vec<u64> {
         self.0.snapshot(stage)
@@ -60,18 +67,6 @@ impl Scheduler {
     }
     fn next_stage(&self, lane: &str) -> Option<&'static str> {
         self.0.next_stage(lane)
-    }
-    #[getter]
-    fn ordinary(&self) -> usize {
-        self.0.ordinary
-    }
-    #[setter]
-    fn set_ordinary(&mut self, n: usize) -> PyResult<()> {
-        if n > 8 {
-            return Err(pyo3::exceptions::PyValueError::new_err("invalid fairness"));
-        }
-        self.0.ordinary = n;
-        Ok(())
     }
 }
 type Event = (
@@ -159,7 +154,218 @@ impl Supervisor {
     }
 }
 
+fn advance_error(context: &str, detail: &str) -> PyErr {
+    PyValueError::new_err(format!("{context} {detail}"))
+}
+
+// Preserve the callback exception, its cause and traceback even when the
+// callback controls the exception type and rejects diagnostic annotations.
+fn annotate(py: Python<'_>, error: PyErr, context: &str) -> PyErr {
+    let _ = error.add_note(py, context);
+    error
+}
+
+/// Hand off one frame at a time. Backpressure or sender failure stops the
+/// stream immediately. This end receipt alone is not an acknowledgment.
+#[pyfunction(signature = (stage, work_id, owner, lease_epoch, attempt, cursor, payload, send, max_bytes=1048576))]
+#[allow(clippy::too_many_arguments)]
+fn advance_frames(
+    stage: &str,
+    work_id: &str,
+    owner: &str,
+    lease_epoch: u64,
+    attempt: u64,
+    cursor: u64,
+    payload: &[u8],
+    send: &Bound<'_, PyAny>,
+    max_bytes: usize,
+) -> PyResult<Receipt> {
+    let mut stream = Advance::new(
+        stage,
+        work_id,
+        owner,
+        lease_epoch,
+        attempt,
+        cursor,
+        max_bytes,
+    )
+    .map_err(PyValueError::new_err)?;
+    for chunk in payload.chunks(max_bytes).chain(std::iter::once(&[][..])) {
+        let frame = stream
+            .encode(chunk)
+            .map_err(|e| advance_error(&stream.context, &e))?;
+        send.call1((frame,))
+            .map_err(|e| annotate(send.py(), e, &stream.context))?;
+    }
+    stream.receipt().map_err(PyValueError::new_err)
+}
+
+#[pyclass]
+struct AdvanceReceiver {
+    context: String,
+    stream: Option<Advance>,
+}
+
+#[pymethods]
+impl AdvanceReceiver {
+    #[new]
+    #[pyo3(signature = (stage, work_id, owner, lease_epoch, attempt, cursor, max_bytes=1048576))]
+    fn new(
+        stage: &str,
+        work_id: &str,
+        owner: &str,
+        lease_epoch: u64,
+        attempt: u64,
+        cursor: u64,
+        max_bytes: usize,
+    ) -> PyResult<Self> {
+        let stream = Advance::new(
+            stage,
+            work_id,
+            owner,
+            lease_epoch,
+            attempt,
+            cursor,
+            max_bytes,
+        )
+        .map_err(PyValueError::new_err)?;
+        Ok(Self {
+            context: stream.context.clone(),
+            stream: Some(stream),
+        })
+    }
+
+    /// Only stage verified bytes. Any error consumes this incarnation.
+    fn push(&mut self, frame: &[u8], stage_chunk: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let stream = self
+            .stream
+            .take()
+            .ok_or_else(|| advance_error(&self.context, "closed Advance stream"))?;
+        let (stream, chunk) = stream
+            .receive(frame)
+            .map_err(|e| advance_error(&self.context, &e))?;
+        if !chunk.is_empty() {
+            stage_chunk
+                .call1((PyBytes::new(stage_chunk.py(), chunk),))
+                .map_err(|e| annotate(stage_chunk.py(), e, &self.context))?;
+        }
+        self.stream = Some(stream);
+        Ok(chunk.is_empty())
+    }
+
+    /// The publisher must recheck the lease, commit staged bytes and successor
+    /// atomically, and return the nonempty durable receipt to acknowledge.
+    fn finish(&mut self, persist: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+        let end = self
+            .stream
+            .take()
+            .ok_or_else(|| advance_error(&self.context, "closed Advance stream"))?
+            .receipt()
+            .map_err(|e| advance_error(&self.context, &e))?;
+        let ack = persist
+            .call1(end)
+            .map_err(|e| annotate(persist.py(), e, &self.context))?;
+        let bytes = ack
+            .cast::<PyBytes>()
+            .ok()
+            .map(|b| b.as_bytes())
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| advance_error(&self.context, "missing durable successor receipt"))?;
+        Ok(bytes.to_vec())
+    }
+}
+
+#[pymethods]
+impl Obligation {
+    #[new]
+    fn from_parts(
+        work_id: String,
+        versions: Vec<u8>,
+        queue: String,
+        cursor: u64,
+        spans: Spans,
+        refs: Vec<Vec<u8>>,
+    ) -> PyResult<Self> {
+        Self::new(work_id, versions, queue, cursor, spans, refs).map_err(PyValueError::new_err)
+    }
+    #[staticmethod]
+    fn restore(blob: &[u8]) -> PyResult<Self> {
+        Self::decode(blob).map_err(PyValueError::new_err)
+    }
+    fn to_bytes(&self) -> PyResult<Vec<u8>> {
+        self.encode().map_err(PyValueError::new_err)
+    }
+    #[getter]
+    fn work_id(&self) -> &str {
+        &self.id
+    }
+    #[getter]
+    fn demand(&self) -> &str {
+        &self.demand
+    }
+    #[getter]
+    fn versions(&self) -> &[u8] {
+        &self.versions
+    }
+    #[getter]
+    fn queue(&self) -> &str {
+        &self.queue
+    }
+    #[getter]
+    fn cursor(&self) -> u64 {
+        self.cursor
+    }
+    #[getter]
+    fn spans(&self) -> Spans {
+        self.spans.clone()
+    }
+    #[getter]
+    fn refs(&self) -> Vec<Vec<u8>> {
+        self.refs.clone()
+    }
+    fn continued(
+        &self,
+        cursor: u64,
+        limit: u64,
+        queue: String,
+        spans: Spans,
+        refs: Vec<Vec<u8>>,
+    ) -> PyResult<Self> {
+        self.successor(cursor, limit, queue, spans, refs)
+            .map_err(PyValueError::new_err)
+    }
+    fn partition(&self, child: String, count: u64) -> PyResult<(Self, Self)> {
+        self.split(child, count).map_err(PyValueError::new_err)
+    }
+    fn combine(&self, other: &Self) -> PyResult<Self> {
+        self.merge(other).map_err(PyValueError::new_err)
+    }
+    fn contains(&self, request: &Self) -> PyResult<bool> {
+        self.includes(request).map_err(PyValueError::new_err)
+    }
+}
+
+#[pyfunction]
+fn reserved_queue(turn: u64) -> Option<&'static str> {
+    scheduler::reserved_queue(turn)
+}
+
+#[pyfunction]
+fn work_transition(
+    previous: supervisor::LeaseState,
+    event: &str,
+    now: u64,
+    allowances: Vec<u64>,
+) -> PyResult<supervisor::LeaseState> {
+    supervisor::work_transition(previous, event, now, &allowances).map_err(PyValueError::new_err)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(advance_frames, m)?)?;
+    m.add_class::<AdvanceReceiver>()?;
+    m.add_class::<Obligation>()?;
+    m.add_function(wrap_pyfunction!(reserved_queue, m)?)?;
+    m.add_function(wrap_pyfunction!(work_transition, m)?)?;
     m.add_class::<Scheduler>()?;
     m.add_class::<Supervisor>()
 }

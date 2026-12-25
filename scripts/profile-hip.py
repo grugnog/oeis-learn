@@ -2,7 +2,7 @@
 """Benchmark ordinary training and collect separate Python and ROCm traces on disposable copies."""
 
 import argparse
-from contextlib import closing, suppress
+from contextlib import suppress
 import hashlib
 import json
 import os
@@ -168,18 +168,10 @@ def write(path, result):
     path.write_text(json.dumps(result, indent=2) + "\n")
 
 
-def checkpoint(state):
-    from oeis_learn.archive_reader import open_reader, publication
-
-    with closing(open_reader(state)) as db:
-        head = int(db.execute("SELECT value FROM info WHERE key='head'").fetchone()[0])
-        identity, _, name = publication(db, head)
-    if name != f"generation-{head:08d}.pt":
-        raise ValueError("Invalid checkpoint path")
-    with (state / name).open("rb") as file:
-        if hashlib.file_digest(file, "sha256").hexdigest() != identity["checkpoint_digest"]:
-            raise ValueError("Checkpoint digest mismatch")
-    return identity
+def checkpoint(state, verification=None):
+    from profile_capture import committed_files, current_identity
+    record, _ = committed_files(state)
+    return current_identity(state, record, verification=verification)
 
 
 def stop(process):
@@ -242,7 +234,6 @@ def capture(args, options):
                   initial_files=report.footprint(state), device="hip" if hip else "cpu")
     # Direct in-image traces can supply plain learner arguments and
     # inherit the learner's default. Scheduled passes always pin the mode.
-    matching = options[options.index("--cross-target-mode") + 1] if "--cross-target-mode" in options else None
     rows, observed = [], {}
     spy = terminal = last_row = None
     result["limitations"] = []
@@ -317,11 +308,6 @@ def capture(args, options):
                         result["last_live_to_final_phase_ns"] = report.phases(
                             rows[-1]["coordinator_timing"], row["coordinator_timing"], "phase_ns")
                     continue
-                if matching is None:
-                    matching = row["cross_target_mode"]
-                if row["cross_target_mode"] != matching:
-                    raise ValueError("Learner matching policy differs from the profile request")
-                result["cross_target_mode"] = matching
                 last_row = row
                 last_live = time.monotonic()
                 if stage == "recovery":
@@ -384,7 +370,9 @@ def capture(args, options):
             stop(spy)
             stop(proc)
             proc.stdout.close()
-    after = checkpoint(state)
+    if not gated:
+        result["training"] = report.training(rows)
+    after = checkpoint(state, result.get("training", {}).get("verification"))
     verify_exit(before, after, last_row, terminal)
     result["terminal"] = {k: terminal[k] for k in ("save_generation", "checkpoint_digest", "model_version")}
     if "coordinator_timing" in terminal:
@@ -416,10 +404,8 @@ def capture(args, options):
         result["gpu"] = report.kineto(out / "activity.json", receipt)
         if not result["gpu"]["busy_ns"] or receipt["lost"]:
             result["limitations"].append("missing device activity")
-    else:
-        result["training"] = report.training(rows)
-        if len(result["training"]["segments"]) > 1:
-            result["limitations"].append("split measurement")
+    elif len(result["training"]["segments"]) > 1:
+        result["limitations"].append("split measurement")
     if kind == "system":
         if not result["resources"].get("measure", {}).get("cores"):
             result["limitations"].append("CPU samples unavailable")
@@ -449,7 +435,10 @@ def capture(args, options):
 def verify_exit(before, after, live, saved):
     if (not saved or not live or after["generation"] <= before["generation"]
             or after["generation"] < live["save_generation"] or after["generation"] != saved.get("save_generation")
-            or any(before[k] != after[k] for k in ("run_id", "catalog_revision"))
+            or any(before.get(k) != after.get(k) for k in ("run_id", "catalog_revision",
+                                                           "catalog_snapshot", "policy_epoch", "qualification_policy"))
+            or any(k in after and (after[k] != saved.get(k) or after[k] != live.get(k))
+                   for k in ("catalog_snapshot", "policy_epoch", "qualification_policy"))
             or any(after[k] != saved.get(k) for k in ("run_id", "catalog_revision", "checkpoint_digest", "model_version"))):
         raise ValueError("Missing or inconsistent terminal publication")
 
@@ -460,50 +449,59 @@ def continued(rows):
                for r in rows)
 
 
-def source_files(state):
-    if any((state / name).is_symlink() for name in ("writer.lock", "launch.json", "history", "switch.pending")) \
+def source_catalog(state):
+    if any((state / name).is_symlink() for name in ("publisher.lock", "launch.json", "history", "switch.pending")) \
             or (state / "switch.pending").exists():
         raise ValueError("Redirected or incomplete state")
     config = state / "launch.json"
     if config.exists():
         selection = json.loads(config.read_text())
         if (selection["state"] != str(state) or selection["history"] != str(state / "history")
-                or selection.get("history_roots") or not (state / "history/lineage.sqlite").is_file()):
+                or selection.get("history_roots")
+                or not (state / "recovery").is_dir()):
             raise ValueError("Invalid managed history or state")
         catalog = Path(selection["catalog"])
     elif (state / "records/switch.json").exists():
         raise ValueError("Missing managed launch selection")
     else:
         catalog = Path(os.getenv("OEIS_CATALOG", Path.home() / "oeis-corpus-001"))
-    files = list(state.glob("generation-*.pt"))
-    if not files or not (state / "archive.sqlite").is_file():
-        raise ValueError("Expected a stopped archive with a completed checkpoint")
-    for path in list(files):
-        model = state / path.name.replace("generation-", "model-")
-        if model.exists():
-            files.append(model)
-    for db in ("archive.sqlite", "visible-index.sqlite", "history/lineage.sqlite", "history/tested-v2.sqlite"):
+    return catalog
+
+
+def source_files(state, *, current=None):
+    catalog = source_catalog(state)
+    from profile_capture import committed_files
+    if (state / "archive.sqlite").exists() or (state / "archive.sqlite").is_symlink():
+        raise ValueError("Profile a stopped, migrated publication")
+    _, selected = current or committed_files(state)
+    files = list(selected)
+    for name in ("cache.sqlite", "requests.sqlite", "executions.sqlite"):
         for suffix in ("", "-shm", "-wal", "-journal"):
-            path = state / (db + suffix)
-            if path.exists() or path.is_symlink():
+            path = state / (name + suffix)
+            if path.is_symlink() or path.exists() and not path.is_file():
+                raise ValueError("Indirect current cache or requests")
+            if path.is_file():
                 files.append(path)
-    if any(path.is_symlink() or not path.is_file() for path in files):
-        raise ValueError("Archive inputs must be regular files")
     return catalog, files
 
 
 def learner_options(state, catalog, device, settled=None):
-    from profile_review import MATCHING_MODES
-
-    matching = os.getenv("OEIS_CROSS_TARGET_MODE") or "full"
-    if matching not in MATCHING_MODES:
-        raise ValueError("OEIS_CROSS_TARGET_MODE must be full, visible-only or disabled")
     options = ["--state", str(state), "--catalog", str(catalog), "--device", device, "--log-progress",
-               "--archive-transfer", "--cross-target-mode", matching,
                "--proposal-batch-size", os.getenv("OEIS_PROPOSAL_BATCH_SIZE") or "64",
                "--training-batch-size", os.getenv("OEIS_TRAINING_BATCH_SIZE") or "32"]
-    if fit := os.getenv("OEIS_SOLVER_FIT_SECONDS"):
-        options += ["--solver-fit-seconds", fit]
+    backend = os.getenv("OEIS_WRITER_BACKEND") or "reference"
+    variant = os.getenv("OEIS_WRITER_VARIANT")
+    if backend not in ("device", "reference"):
+        raise ValueError("OEIS_WRITER_BACKEND must be reference or device")
+    if backend == "device":
+        options += ["--writer-backend", backend]
+    if variant:
+        if backend != "device" or variant not in ("compiled", "rust-expanded-graph", "triton-fused-graph"):
+            raise ValueError("OEIS_WRITER_VARIANT requires a supported device writer")
+        options += ["--writer-variant", variant]
+    for name in ("solver-fit-seconds", "review-workers", "review-bytes", "maintenance"):
+        if value := os.getenv("OEIS_" + name.upper().replace("-", "_")):
+            options += ["--" + name, value]
     compare = os.getenv("OEIS_COMPARE_REWRITES") or "0"
     if compare == "1":
         options.append("--compare-rewrites")
@@ -609,16 +607,19 @@ def invocation(args, kind, clone, catalog, revision, image, settled=None):
 
 def prepare(state, files, temp):
     start = time.monotonic()
-    with subprocess.Popen(["cp", "--reflink=auto", "--sparse=always", "--parents", "--",
-                           *(p.relative_to(state) for p in files), temp], cwd=state) as copying:
-        while copying.poll() is None:
-            try:
-                copying.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                size = report.footprint(Path(temp))
-                note(f"Copying, elapsed {time.monotonic()-start:.0f}s, free {size['free_bytes']/1024**3:.1f} GiB")
-        if copying.returncode:
-            raise ValueError("Could not copy the stopped state")
+    # A page-compacted save can exceed execve's argument limit.
+    for offset in range(0, len(files), 512):
+        batch = files[offset:offset+512]
+        with subprocess.Popen(["cp", "--reflink=auto", "--sparse=always", "--parents", "--",
+                               *(p.relative_to(state) for p in batch), temp], cwd=state) as copying:
+            while copying.poll() is None:
+                try:
+                    copying.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    size = report.footprint(Path(temp))
+                    note(f"Copying, elapsed {time.monotonic()-start:.0f}s, free {size['free_bytes']/1024**3:.1f} GiB")
+            if copying.returncode:
+                raise ValueError("Could not copy the stopped state")
     return time.monotonic() - start
 
 
@@ -628,18 +629,29 @@ def collect(args):
 
     start = time.monotonic()
     state, out = args.state.expanduser().absolute(), args.output
-    selected, files = source_files(state)
+    selected = source_catalog(state)
     catalog = (args.catalog or selected).expanduser().absolute()
     settings = learner_options(state, catalog, args.device)
     if (state / "launch.json").exists() and selected.resolve() != catalog.resolve():
         raise ValueError("Managed catalog differs from requested catalog")
     with host.locked(state, catalog, out):
         note("Checking stopped source and catalog")
-        identity = host.source_identity(state, catalog, files)
         revision = output("git", "-C", TOOLS.parent, "rev-parse", "HEAD")
         image = image_id(revision) if args.device == "hip" else None
+
+        def inspect_source():
+            current = host.current_inputs(state, image)
+            active, files = source_files(state, current=current)
+            if selected != active:
+                raise ValueError("Managed selection changed before profile lock")
+            return host.source_identity(state, catalog, files, current=current), files
+
+        identity, files = inspect_source()
         total = sum(f["size"] for f in identity["files"].values())
-        reserve = max((f["size"] for k, f in identity["files"].items() if k.endswith(".pt")), default=0)
+        # A new writer database, plus the next sealed work and learner pair.
+        publication = identity["publication"]
+        learner = identity["files"]["recovery/" + publication["learner_digest"]]
+        reserve = 2 * publication["work_bytes"] + learner["size"]
         kinds = host.schedule(args.mode, args.device)
         runtime = dict(kernel=platform.release(), machine=platform.machine(), cpu_count=os.cpu_count(),
                        affinity=sorted(os.sched_getaffinity(0)), python=platform.python_version(),
@@ -708,8 +720,8 @@ def collect(args):
             summary = host.execute(out, profile, tools, run)
         finally:
             try:
-                verified = host.source_identity(state, catalog, source_files(state)[1]) == identity
-            except (ValueError, OSError):
+                verified = inspect_source()[0] == identity
+            except (ValueError, OSError, subprocess.SubprocessError):
                 verified = False
         summary.update(source_verified=verified, revision=revision, image=image, runtime=runtime,
                        input_bytes=total, device=args.device, tool_availability=tools,

@@ -1,0 +1,310 @@
+"""Current proposal replay uses visible inputs and the actual supporting binding."""
+
+import json
+import random
+
+import pytest
+
+from oeis_learn import _native, attribution, matching
+from oeis_learn.run import Run
+from oeis_learn.workers import fit_inputs
+
+CAST = "(program (return (to_bigint (to_control (param.get p0)))))"
+SLOT = "(program (return (param.get p0)))"
+IDENTITY = "(program (return $index))"
+ZERO = "(program (return (int 0)))"
+CURRENT = dict(fast_workers=1, solver_workers=1, check_workers=1, seed=17)
+
+
+def test_original_traps_survive_retained_and_donor_refits(catalog, tmp_path, monkeypatch):
+    root = catalog({"A000001": [(i, 2) for i in range(40)], "A000002": [(i, -1) for i in range(40)],
+                    "A000003": [(i, 2**32) for i in range(40)]})
+    with Run(root, tmp_path / "state", "cpu", archive_transfer=True, **CURRENT) as run:
+        first, second, _ = run.page()
+        archive = run.archive
+        args = dict(run="import", cursor=1, entry=second["entry"], solver="fixed",
+                    model_version=0, policy="fixed", origin=attribution.origin("model"),
+                    rng_ref="fixture", structure=CAST, assignment=["2"])
+        # A cross-recipient donor is first supported by a higher-sorting run.
+        archive.enqueue([args])
+        run.drain(learn=False)
+        archive.enqueue([dict(args, run="earlier", entry=first["entry"], origin=attribution.origin("independent"))])
+        run.drain(learn=False)
+        donor = archive.donor_parent(first["entry"], SLOT)
+        assert donor["origin"]["route"] == attribution.CROSS
+        assert donor["origin"]["operation"] == "model"
+
+        # Exercise a retained selected candidate independently of live
+        # retention of unsimplified visible originals.
+        batch = matching.FittedBatch(archive.index, archive.snapshot)
+        batch.register(**args)
+        group, = batch.start()
+        assert group.binding["structure"] == SLOT
+        run.parents.clear()
+        for entry, fit, score, tags, proposal, encode in matching.visible_parents(
+                archive.index, group.proposals, group.advance(100)):
+            run.record_visible(entry, fit, score, tags, proposal["cursor"], encode)
+        monkeypatch.setattr(run.allocation, "transfer", lambda **kwargs: False)
+        monkeypatch.setattr(run.rng, "random", lambda: 0.)
+        _, parent, tags = run.edit_proposals([first], [0])[0]
+        child, borrowed = run.related_edit(second, [SLOT])
+        assert borrowed["parents"] == [attribution.CROSS, "model"]
+        monkeypatch.setattr(run.allocation, "transfer", lambda **kwargs: True)
+        _, direct, transferred = run.edit_proposals([second], [0])[0]
+        for structure, source in ((parent[0], tags), (child, borrowed), (direct[0], transferred)):
+            assert structure == CAST
+            refit = source["refit"]
+            assert refit["slot_map"] == [0] and refit["preconditions"]["assignment"] == ["2"]
+            assert "cast-round-trip" in refit["trace"]
+            for value in ("-1", str(2**32)):
+                new = matching.FittedBatch(archive.index, archive.snapshot)
+                request = dict(args, run="child", assignment=[value], origin=source, structure=structure)
+                with pytest.raises(ValueError, match="refit"):
+                    new.register(**dict(request, structure=SLOT))
+                new.register(**request)
+                actual, = new.start()
+                assert actual.binding["structure"] == CAST
+                assert actual.proposals[0]["rewrite"]["preconditions"]["assignment"] == [value]
+                selected = json.dumps(actual.binding["executable"])
+                out, = json.loads(_native.execute_frozen(selected, _native.guest_bytes(), ["0"]))
+                assert out["outcome"] == "invalid_operation"
+                assert not actual.advance(100)["survivors"]
+        # The same slot proposed independently is a genuine new program.
+        standalone = matching.FittedBatch(archive.index, archive.snapshot)
+        standalone.register(**dict(args, structure=SLOT, assignment=["-1"]))
+        assert next(standalone.start()).advance(100)["survivors"] == [second["entry"]]
+
+
+def test_saved_retry_replays_edit_and_constraints_in_reverse_order(catalog, tmp_path, monkeypatch):
+    # Four stored terms give two visible terms. Both proper subsets fit.
+    root = catalog({"A000001": [(i, i) for i in range(4)], "A000002": [(i, i + 10) for i in range(4)]})
+    state = tmp_path / "state"
+    with Run(root, state, "cpu", **CURRENT) as run:
+        prompts = run.page()
+        assert [len(p["terms"]) for p in prompts] == [2, 2]
+        for prompt in prompts:
+            run.submit(prompt, IDENTITY)
+        run.drain(learn=False)
+        monkeypatch.setattr(run.allocation, "stateful", lambda: False)
+        monkeypatch.setattr(run, "edit_input", lambda prompt, parent: (IDENTITY, len(prompt["terms"]), 5, False))
+        edits = run.edit_proposals(prompts, range(len(prompts)))
+        for prompt, change, tags in edits.values():
+            assert change[0] == SLOT
+            run.propose(prompt, *change, source="edit", tags=tags)
+        # Before retry records, a pending job held only this flag and the subset.
+        run.submit(prompts[0], SLOT, subset=[0], tags=dict(attribution.origin("model"), retry=True))
+        run.drain(learn=False)
+    with Run(root, state, "cpu", **CURRENT) as run:
+        legacy, = run.archive.db.execute("""
+            SELECT data FROM fitted_proposals WHERE json_extract(data,'$.origin.operation')='model'
+            AND json_extract(data,'$.origin.retry')""").fetchone()
+        restored = json.loads(legacy)["fit_inputs"]["retry"]
+        assert restored["legacy"] and restored["seed"] is None and restored["subset"] == [0]
+        rows = [json.loads(data) for data, in run.archive.db.execute("""
+            SELECT data FROM fitted_proposals WHERE json_extract(data,'$.origin.operation')='expression_mutation'
+            ORDER BY json_extract(data,'$.cursor') DESC""")]
+        assert len(rows) == 2
+        jobs = []
+        for row in rows:
+            inputs = row["fit_inputs"]
+            op = row["origin"]["operator"]
+            assert op["kind"] == "expression" and op["seed"] == 5
+            child, full = _native.edits([(op["structure"], len(row["prompt"]["terms"]), op["seed"], False)])[0]
+            assert full == inputs["initial_subset"] and child == inputs["structure"] == row["structure"]
+            assert inputs["solver_work_limit"] == run.solver_work_limit
+            assert inputs["solver_fit_seconds"] == run.solver_fit_seconds
+            assert inputs["retry"]["subset"] == inputs["subset"] and len(inputs["subset"]) == 1
+            assert inputs["retry"]["outcome"] == "inconsistent"
+            rng = random.Random(inputs["retry"]["seed"])
+            assert sorted(rng.sample(full, rng.randrange(1, len(full)))) == inputs["subset"]
+            assert row["rng_ref"].startswith("fit-inputs/v1/")
+            jobs.append(dict(prompt=row["prompt"], structure=child, subset=inputs["subset"]))
+        replayed = json.loads(_native.fit_batch(fit_inputs(jobs), False))
+        assert [r["assignment"] for r in replayed] == [r["assignment"] for r in rows]
+
+
+def test_related_refit_rejects_stale_page_and_preserves_followups(catalog, tmp_path, monkeypatch):
+    root = catalog({f"A{i:06}": [(n, i*n) for n in range(24)] for i in range(1, 10)})
+    state = tmp_path / "state"
+    with Run(root, state, "cpu", archive_transfer=True, **CURRENT) as run:
+        first = json.loads(run.reader.prompt("A000001"))
+        run.submit(first, IDENTITY)
+        run.drain(learn=False)
+        monkeypatch.setattr(run.writer, "sample", lambda memory, padding, budgets: [IDENTITY] * len(budgets))
+        run.decode_pages()
+        old = run.proposal_version
+        assert len(run.decoded_pages) == 2
+        monkeypatch.setattr(run, "propose", lambda *args, **kwargs: None)
+        run.release_page()
+        run.update_learner(1)
+        assert run.writer.version > old
+        queued = dict(prompt=first, structure=IDENTITY, origin=attribution.origin("transfer_refit"))
+        run.schedule_mutation(queued)
+
+    with Run(root, state, "cpu", **CURRENT) as run:
+        assert run.proposal_version == old < run.writer.version
+        assert list(run.transfer_ready) == [queued]
+        current = run.writer.version
+        monkeypatch.setattr(run.writer, "sample", lambda memory, padding, budgets: [ZERO] * len(budgets))
+        prompt, old_structure = run.decoded_pages[0][0]
+        with pytest.raises(ValueError, match="stale"):
+            run.related_edit(prompt, [old_structure])
+        refreshed = run._sample_prompts([prompt])
+        assert refreshed == [(prompt, ZERO)] and run.proposal_version == current
+        child, tags = run.related_edit(prompt, [ZERO])
+        retrieval = tags["retrieval"]
+        assert retrieval["version"] == current and retrieval["target"] == "A000009"
+        assert retrieval["writer_proposals"] == [ZERO]
+        assert list(run.transfer_ready) == [queued]
+        run.update_learner(1)
+        with pytest.raises(ValueError, match="stale"):
+            run.submit(prompt, child, tags=tags, source="archive_transfer")
+
+
+def test_hidden_revision_cannot_select_refit_parent(catalog, tmp_path):
+    from oeis_learn.evaluation import CurrentArchive
+    from oeis_learn.related import _archive_donors
+    from oeis_learn import retained
+
+    results = []
+    for i in range(2):
+        root = catalog({"A000001": [(n, 2) for n in range(40)],
+                        "A000002": [(n, -1 - (n == 39) * i) for n in range(40)]}, f"c{i}")
+        path = tmp_path / f"s{i}"
+        with CurrentArchive(root, path) as arc:
+            for j, structure in enumerate((CAST, SLOT)):
+                if j:
+                    arc.rules = ()
+                arc.enqueue([dict(run="a", cursor=j, entry="A000001", solver="fast",
+                                  model_version=0, policy="fixed", origin=attribution.origin("model"),
+                                  rng_ref=str(j), structure=structure, assignment=["2"])])
+                arc.drain()
+            assert arc.db.execute("SELECT count(*) FROM current_support").fetchone()[0] == 2
+            arc.publish({}, {}, lambda: 0)
+        with CurrentArchive(root, path) as arc:
+            donors, _, ids = _archive_donors(arc.db, arc.snapshot)
+            assert len(donors) == 1
+            assert ids[donors[0].id] == arc.view.support["A000001", SLOT]
+            parent = arc.donor_parent("A000001", SLOT)
+            structure = retained.refit_request(parent, SLOT, {})
+            rng = random.Random(5)
+            results.append((structure, _native.edits([(structure, 20, rng.getrandbits(64), False)]), rng.getstate()))
+    assert results[0] == results[1]
+
+
+def test_malformed_fit_queue_restores_predecessor(catalog, tmp_path):
+    from contextlib import closing
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    path = tmp_path / "state"
+    with closing(Run(root, path, "cpu", **CURRENT)) as run:
+        run.save()
+        bundle = run.capture()
+        bundle["pending_search"]["ready_fits"] = [{}]
+        run.archive.publish(bundle, run.progress(), run.elapsed)
+    from oeis_learn.state import saved_status
+    assert saved_status(path)["save_generation"] == 1
+    with closing(Run(root, path, "cpu", **CURRENT)) as run:
+        assert run.archive.generation == 1 and not run.ready_fits
+        assert run.archive.rejected[0][0] == 2
+
+
+def test_subset_retries_paired_across_runs_completion_order_and_restore(catalog, tmp_path, monkeypatch):
+    from contextlib import closing
+
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    results = []
+    for n in range(3):
+        path = tmp_path / str(min(n, 1))
+        with closing(Run(root, path, "cpu", **dict(CURRENT, seed=17 if n < 2 else 789))) as run:
+            if n == 1:
+                run.rng.random()
+                run.save()
+            prompt = json.loads(run.reader.prompt("A000001"))
+            jobs = [dict(prompt=prompt, cursor=i, subset=list(range(20)), origin=attribution.origin("model"),
+                         model_version=0, structure=SLOT) for i in range(1, 5)]
+            emitted = {}
+            order = reversed(jobs) if n else jobs
+            before = run.rng.getstate()
+            monkeypatch.setattr(run.workers, "submit", lambda stage, job: emitted.update(
+                {job["cursor"]: job["fit_retry"]}))
+            run.accept_results([("fast", j, dict(outcome="inconsistent"), None) for j in order])
+            assert run.rng.getstate() == before
+            results.append(emitted)
+            initial = list(range(20))
+            for seed in (emitted[1]["seed"], f"{run.run_id}/1/retry"):
+                rng = random.Random(seed)
+                chosen = sorted(rng.sample(initial, rng.randrange(1, len(initial))))
+                retry = dict(emitted[1], seed=seed, subset=chosen)
+                inputs = dict(structure=SLOT, initial_subset=initial, subset=chosen, retry=retry,
+                              solver_fit_seconds=run.solver_fit_seconds, solver_work_limit=run.solver_work_limit,
+                              fast_only=False, retry_position=None)
+                row = dict(run=run.run_id, cursor=1, entry=prompt["entry"], model_version=0,
+                           structure=SLOT, assignment=None, policy=run.allocation.identity, rng_ref=None,
+                           solver="fast", origin=dict(attribution.origin("model"), retry=True), fit_inputs=inputs)
+                def check():
+                    archive = run.archive
+                    matching.validate_ready_fits(archive.db, archive.index, archive.snapshot,
+                                                [row], run.run_id, 1, set(), 0,
+                                                run.allocation.identity, retry_seed=run.retry_seed)
+                check()
+                retry["subset"] = inputs["subset"] = initial
+                with pytest.raises(ValueError, match="retry subset"):
+                    check()
+    assert len(results[0]) == 4 and results[0] == results[1] == results[2]
+
+
+def test_completed_fit_constraints_and_duplicate_cursors(catalog, tmp_path):
+    from oeis_learn.evaluation import CurrentArchive
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    with CurrentArchive(root, tmp_path / "state") as arc:
+        exe = json.loads(_native.frozen_package(IDENTITY, []))
+        converted = dict(run="r", cursor=2, entry="A000001", solver="admit", model_version=3,
+                         policy="converted-fit/v1", origin=attribution.origin("model"),
+                         rng_ref="r/2", structure=IDENTITY, assignment=[], executable=exe)
+        def validate(rows, pending=()):
+            matching.validate_ready_fits(arc.db, arc.index, arc.snapshot, rows, "r", 2, set(pending), 3, "normal")
+        validate([converted])
+        with pytest.raises(ValueError):
+            validate([converted], [2])
+        with pytest.raises(ValueError):
+            validate([converted, converted])
+        for change in (dict(assignment=None), dict(run="other"), dict(policy="alien"), dict(model_version=4),
+                       dict(entry="A000007"), dict(executable=dict(exe, rules=dict(exe["rules"], fuel=0)))):
+            with pytest.raises((ValueError, KeyError)):
+                validate([dict(converted, **change)])
+
+
+def test_two_settled_origins_keep_both_mutations_and_revoked_edits_reopen_original(catalog, tmp_path, monkeypatch):
+    from contextlib import closing
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    with closing(Run(root, tmp_path / "state", "cpu", **CURRENT)) as run:
+        prompt = run.page()[0]
+        proposals = [dict(run="r", cursor=i, entry=prompt["entry"], solver="fast", model_version=0,
+                          policy="fixed", origin=attribution.origin("transfer_refit"),
+                          rng_ref=str(i), structure=CAST, assignment=["2"]) for i in (1, 2)]
+        run.archive.enqueue(proposals)
+        run.archive.drain()
+        recorded = []
+        original = run.record_visible
+
+        def record(*args):
+            recorded.append(args[4])
+            original(*args)
+        monkeypatch.setattr(run, "record_visible", record)
+        run.accept_results([])
+        assert recorded == [1, 2]
+        assert len(run.transfer_ready) == 2
+        run.transfer_ready.clear()
+        parent = run.parents[prompt["entry"]].choose(run.rng)
+        assert parent["structure"] == SLOT
+        run.archive.revoked.add((parent["refit"]["version"], "cast-round-trip"))
+        starts = []
+        def edit(_, parent):
+            starts.append(parent["structure"])
+            return parent["structure"], 20, 5, False
+        monkeypatch.setattr(run, "edit_input", edit)
+        monkeypatch.setattr(run.allocation, "transfer", lambda **kwargs: False)
+        for stateful in (False, True):
+            monkeypatch.setattr(run.allocation, "stateful", lambda: stateful)
+            run.edit_proposals([prompt], [0])
+        assert starts == [CAST, CAST]

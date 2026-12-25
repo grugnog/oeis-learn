@@ -193,33 +193,43 @@ def test_worker_and_storage_counters_are_portable(profile_cli, tmp_path):
         review.validate(manifest, saved)
 
 
-def test_solver_deadlines_follow_fits_across_reports(profile_cli, tmp_path):
+def test_solver_deadlines_follow_fits_across_reports(profile_cli, catalog, tmp_path):
+    from fixtures.admission import proposal
     from fixtures.profile import NS, live
     from oeis_learn.attribution import SolverProfile
+    from oeis_learn.evaluation import FittedReplay
     import profile_review as review
 
     profile = SolverProfile()
     rows = [live(10 + i, i + 1) for i in range(3)]
     for row in rows:
         row["settings_history"] = [dict(settings={"solver_fit_seconds": 30})]
-        row["pending_by_stage"].update(solver=0, admit=0, cross_admit=0)
-    profile.complete(101, NS, "fitted")
-    rows[0]["profile_solver"] = profile.report()
-    # A warm-up fit published after the boundary must not get credit.
-    profile.visible(101, True)
-    profile.published(101, "admit", True, True)
-    profile.complete(102, NS // 10, "fitted")
-    profile.visible(102, False)
-    profile.complete(103, NS // 10 + 1, "inconsistent")
-    profile.complete(104, 2 * NS, "fitted")
-    profile.recipient(104, 105)
-    profile.recipient(104, 106)
-    profile.visible(104, True)
-    rows[1]["profile_solver"] = profile.report()
-    profile.published(104, "admit", True, False)
-    profile.published(105, "cross_admit", True, True)
-    profile.published(106, "cross_admit", False, False)
-    rows[2]["profile_solver"] = profile.report()
+        row["pending_by_stage"].update(solver=0, evaluation=0)
+
+    # The warm-up program solves only the shorter origin. Its later
+    # publication must not count toward the measured solver interval.
+    root = catalog({"A000001": [(i, i) for i in range(24)],
+                    "A000002": [(i, i) for i in range(25)],
+                    "A000003": [(i, i + (i == 24)) for i in range(25)]})
+    with FittedReplay(root, tmp_path / "state", slice_limit=7) as run:
+        run.solver_profile = profile
+
+        def fit(cursor, elapsed, structure, assignment=()):
+            profile.complete(cursor, elapsed, "fitted")
+            run.enqueue([proposal(cursor, structure, assignment, solver="solver")])
+
+        fit(101, NS, "(program (return (select (lt $index (param.get p0)) $index (int 0))))", ["24"])
+        rows[0]["profile_solver"] = profile.report()
+        run.drain()
+        fit(102, NS // 10, "(program (return (int 0)))")
+        run.drain()
+        profile.complete(103, NS // 10 + 1, "inconsistent")
+        fit(104, 2 * NS, "(program (return $index))")
+        while 104 not in profile.matched:
+            assert run.step()
+        rows[1]["profile_solver"] = profile.report()
+        run.drain()
+        rows[2]["profile_solver"] = profile.report()
     assert not profile.pending
     for row in rows[1:]:
         row["profile_flow"].update({"solver.entered": 5, "solver.exited": 5,
@@ -289,7 +299,7 @@ def test_settled_evidence_roundtrip(profile_cli, tmp_path):
     data = dict(training=work, recovered_samples=[
         dict(kind="sample", start_ns=i*NS, stage=stage,
              values={"private_bytes": i*100, "shared_execution_allocated_bytes": i*10,
-                     "supervisor.running_ns": 13}) for i, stage in
+                     "executions.sqlite_bytes": i*20, "supervisor.running_ns": 13}) for i, stage in
         [(1,"recovery"), (3,"recovery"), (6,"measure"), (7,"measure")]])
     m, t = synthetic(review, count=0)
     t["windows"].clear()
@@ -313,6 +323,8 @@ def test_settled_evidence_roundtrip(profile_cli, tmp_path):
     startup, save = w["checkpoints"]
     assert startup["mb_per_second"] == 30 and startup["parent_entries"] == 61
     assert startup["memory"]["private_bytes"]["change"] == 200
+    assert startup["memory"]["executions.sqlite_bytes"]["change"] == 40
+    assert save["memory"]["executions.sqlite_bytes"]["peak"] == 140
     assert save["mb_per_second"] == 20 and save["loop_text_bytes"] == 190
     assert save["memory"]["shared_execution_allocated_bytes"]["peak"] == 70
     assert w["supervisor"]["running_ns"] == 26
@@ -327,3 +339,47 @@ def test_settled_evidence_roundtrip(profile_cli, tmp_path):
         review.validate(m, t)
     rows[1]["profile_draws"]["report"] += 1
     assert "draws" not in profile_cli.report.training(rows)
+
+
+def test_rebuild_verification_review_preserves_units_and_redacts_private_data(tmp_path, profile_cli):
+    from fixtures.profile import published
+    import profile_review as review
+
+    m, tables = synthetic(review, 0)
+    end = published(15, 3)
+    end["verification"].update(dict(sql_claim_batches=2, sql_claim_items=6, sql_claim_ns=4000000,
+                                    sql_claim_commit_ns=1000000, resident_hits=7, page_decodes=3,
+                                    page_write_bytes=100, live_spills=1, sql_PRIVATE=9191919191))
+    end["verification"].update({"rewrite.training.effects.fuel_triggered": 2,
+                                "rewrite.maintenance.windows.invalid_change": 1,
+                                "rewrite.training.effects.PRIVATE-canary": 99})
+    w = profile_cli.report.training([published(), end])
+    tables["windows"] = [review.window_record("system", w)]
+    tables["opportunities"] = review.findings(tables["windows"])
+    review.pack(tmp_path, m, tables)
+    path = tmp_path / "review.zip"
+    with ZipFile(path) as archive:
+        for name in archive.namelist():
+            raw = archive.read(name)
+            for secret in (b"PRIVATE-canary", b"private.raw", b"secret_terms", b"9191919191"):
+                assert secret not in raw
+    summary = review.rebuild(path, tmp_path / "portable")
+    report = summary["windows"]["system"]["verification"]
+    assert report["net"] == -2 and report["rates"]["calls_per_check"] == 1.5
+    assert report["rates"]["sql_claim_commit_ms_per_batch"] == .5
+    assert report["rates"]["sql_claim_items_per_batch"] == 3
+    assert report["rates"]["resident_hit_share"] == .7
+    assert report["traffic"]["page_write_bytes"]["bytes_per_active_second"] == 20
+    assert report["counters"]["rewrite.training.effects.fuel_triggered"] == 2
+    assert report["counters"]["rewrite.maintenance.windows.invalid_change"] == 1
+    assert summary["windows"]["system"]["first_ids"] == 2
+    assert report["rates"]["first_current_per_1000_fits"] == 250
+    assert report["rates"]["pairs_per_active_second"] == 16 / 5
+    assert report["rates"]["sparse_per_check"] is None
+    assert report["details"]["rare.reply_bytes"]["total"] == 8
+    text = (tmp_path / "portable" / "review.md").read_text()
+    assert "Original-source verification" in text and "scheduler ticks" in text
+    m, tables = review.read(path)
+    tables["windows"][0]["verification"]["changes"]["20-99"] += 1
+    with pytest.raises(ValueError):
+        review.validate(m, tables)

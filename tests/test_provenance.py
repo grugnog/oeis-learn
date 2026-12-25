@@ -32,3 +32,140 @@ def test_incremental_build_after_packed_branch_advances(tmp_path):
     assert call(*build) == call("git", "rev-parse", "HEAD")
     call(*commit, "next", "--allow-empty")
     assert call(*build) == call("git", "rev-parse", "HEAD")
+
+
+def test_snapshot_is_visible_only_and_published_as_a_unit(catalog, tmp_path):
+    import hashlib
+    import torch
+    from oeis_learn import _native
+    from oeis_learn.learning import Learner
+    import pytest
+    from oeis_learn.matching import project_catalog, read_projection
+
+    def build(name, sentinel, tail):
+        return catalog({
+            "A000001": [(i, i * 3) for i in range(20)] + [(i, sentinel) for i in range(20, tail)],
+            "A000002": [(0, 2)],
+        }, name=name)
+
+    path = tmp_path / "snapshots"
+    old = build("old", 8754321, 40)
+    new = build("new", 9876543, 46)
+    a = project_catalog(old, path)
+    assert a["coverage"] == {"available": 1, "unavailable": {"A000002": "insufficient terms"}}
+    assert a["split"] and a["parser"]
+    visible = path / a["visible"]
+    raw = visible.read_bytes()
+    assert b"8754321" not in raw and b"available_terms" not in raw
+    assert hashlib.sha256(raw).hexdigest() == a["visible"]
+    assert read_projection(path) == a
+    with pytest.raises(InterruptedError):
+        project_catalog(new, path, stopped=lambda: True)
+    assert read_projection(path) == a
+    b = project_catalog(new, path)
+    assert read_projection(path, expected=b["snapshot"]) == b and a["inventory"] != b["inventory"]
+    with pytest.raises(ValueError, match="snapshot"):
+        read_projection(path, expected=a["snapshot"])
+    assert a["visible"] == b["visible"] and raw == visible.read_bytes()
+
+    # Same model, donor order and RNG. An earlier verifier completion or cache
+    # hit cannot expose a hidden value to the input used by the next proposal.
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(83)
+        learner = Learner(torch.device("cpu"))
+        donors = _native.DonorIndex()
+        donors.add("A000003", [("0", "0"), ("1", "1")])
+        state = torch.get_rng_state()
+
+        def proposals(snapshot):
+            [(entry, layout, values)] = [json.loads(line)
+                                         for line in (path / snapshot["visible"]).read_bytes().splitlines()]
+            terms = list(zip(layout, values, strict=True))
+            prompt = dict(entry=entry, revision=snapshot["revision"], terms=terms)
+            torch.set_rng_state(state)
+            memory, padding = learner.encode([prompt])
+            programs = learner.writer.sample(memory, padding, [18])
+            return programs, donors.choose(entry, terms, 17), torch.get_rng_state().tolist()
+
+        cold = proposals(a)
+        assert cold == proposals(b)
+        learner.prepared.clear()
+        learner.memories.clear()
+        assert cold == proposals(b)
+    visible.write_bytes(raw[:-1])
+    with pytest.raises(ValueError, match="digest"):
+        read_projection(path)
+    with pytest.raises(ValueError, match="conflict"):
+        project_catalog(new, path)
+
+
+def test_snapshot_rejects_unverified_inventory(catalog, tmp_path):
+    import pytest
+    from oeis_learn.matching import project_catalog
+    root = catalog({"A000001": [(0, 1), (1, 2)]})
+    (root / "result.json").write_text(json.dumps({
+        "snapshot": {"commit": "pinned-fixture"}, "status": "COMPLETE",
+        "objects_verified": True, "inventory": {"sha256": "sha256:" + "e" * 64},
+    }))
+    with pytest.raises(ValueError, match="inventory"):
+        project_catalog(root, tmp_path / "snapshots")
+
+
+def test_changing_catalog_aborts_before_projection_commit(catalog, tmp_path):
+    import pytest
+    from oeis_learn.matching import project_catalog, read_projection
+    root = catalog({"A000001": [(0, 1), (1, 2)]})
+    target = tmp_path / "output"
+    first = project_catalog(root, target)
+
+    def change_revision():
+        (root / "snapshot.json").write_text('{"commit": "other-revision"}')
+        return False
+
+    with pytest.raises(ValueError, match="changed catalog"):
+        project_catalog(root, target, stopped=change_revision)
+    assert read_projection(target) == first
+    manifest = target / "projection.json"
+    forged = json.loads(manifest.read_bytes())
+    forged["coverage"]["available"] += 1
+    manifest.write_text(json.dumps(forged))
+    with pytest.raises(ValueError, match="snapshot"):
+        read_projection(target)
+
+
+def test_visible_and_evaluation_identity_bytes():
+    import hashlib
+
+    import pytest
+
+    from oeis_learn import _native, evidence
+
+    def frame(domain, *fields):
+        # Spell the wire format independently of Rust, including UTF-8 byte lengths.
+        tag = domain.encode()
+        return (b"oeis-id\x01" + len(tag).to_bytes(8) + tag + len(fields).to_bytes(8)
+                + b"".join(len(field).to_bytes(8) + field for field in fields))
+
+    wide = str(-(1 << 800) + 7)
+    terms = [("-4", wide), ("17", "0")]
+    expected = frame("prompt/v1", b"A000001", b"fixed", b"-4", wide.encode(), b"17", b"0")
+    assert _native.prompt_identity("A000001", "fixed", terms) == expected
+    assert _native.identity_bytes("test/π", [b"\x00\xff", b""]) == frame("test/π", b"\x00\xff", b"")
+    assert evidence.identity_digest(expected, stored=expected) == hashlib.sha256(expected).hexdigest()
+    with pytest.raises(ValueError, match="conflict"):
+        evidence.identity_digest(expected, stored=_native.prompt_identity("A000002", "fixed", terms))
+    with pytest.raises(ValueError):
+        _native.prompt_identity("A000001", "fixed", [("-0", "1")])
+
+    source = "(program (return (param.get p0)))"
+    package = _native.frozen_package(source, [wide])
+    guest = _native.guest_bytes()
+    selected = evidence.binding_identity(source, [wide], json.loads(package), guest)
+    assert selected == _native.binding_identity(source, [wide], package, guest)
+    assert selected == evidence.binding_identity(source, [wide], package, guest)
+    assert evidence.evaluation_identity(selected, "snapshot", "policy") == frame(
+        "evaluation/v1", selected, b"snapshot", b"policy")
+    with pytest.raises(ValueError):
+        evidence.binding_identity(source, ["+1"], _native.frozen_package(source, ["1"]), guest)
+    with pytest.raises(ValueError):
+        evidence.binding_identity(source, ["2"], package, guest)

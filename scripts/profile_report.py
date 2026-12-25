@@ -9,8 +9,14 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import statistics
 import time
+
+if __package__:
+    from . import profile_workload as workload
+else:
+    import profile_workload as workload
 
 
 def distribution(values):
@@ -33,17 +39,23 @@ def summarize(samples):
 
 def footprint(state):
     sizes = Counter()
-    for folder in (state, state / "history"):
-        if folder.is_dir():
-            for path in folder.iterdir():
-                with suppress(FileNotFoundError):
-                    if path.is_file():
-                        size = path.stat().st_size
-                        sizes["state_bytes"] += size
-                        if path.name.endswith("-wal"):
-                            sizes["wal_bytes"] += size
-                        elif path.name.endswith(".sqlite"):
-                            sizes[path.name + "_bytes"] += size
+    for base, dirs, files in os.walk(state, followlinks=False):
+        relative = Path(base).relative_to(state)
+        if not relative.parts:
+            dirs[:] = [name for name in dirs if name in ("history", "recovery", "prompts")]
+        for name in files:
+            with suppress(FileNotFoundError):
+                info = (Path(base) / name).lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                size = info.st_size
+                sizes["state_bytes"] += size
+                if relative.parts and relative.parts[0] in ("recovery", "prompts"):
+                    sizes[relative.parts[0] + "_bytes"] += size
+                if name.endswith("-wal"):
+                    sizes["wal_bytes"] += size
+                elif name.endswith(".sqlite"):
+                    sizes[name + "_bytes"] += size
     fs = os.statvfs(state)
     return dict(sizes, free_bytes=fs.f_bavail * fs.f_frsize)
 
@@ -306,6 +318,8 @@ def training(rows, *, windows=None):
     rows = max(groups, key=lambda g: g[-1]["monotonic_ns"]-g[0]["monotonic_ns"])
     first, last = rows[0], rows[-1]
     result = benchmark_window(first, last)
+    if "verification" in last:
+        result["verification"] = workload.verification(rows, result.get("current"))
     result["segments"] = [dict(start_ns=g[0]["monotonic_ns"], end_ns=g[-1]["monotonic_ns"],
                                reports=len(g), selected=g is rows) for g in groups]
     result["writer"] = last.get("model_writer", {})
@@ -322,7 +336,7 @@ def training(rows, *, windows=None):
     result["worker_failure_causes"] = {k: v for k, v in failure_window(first, last).items() if v}
     result["occupancy"] = occupancy_window(first, last)
     result["training_metrics"] = delta(first["training_metrics"], last["training_metrics"])
-    draws = installed_draws(rows, result["training_metrics"].get("examples", 0))
+    draws = None if "verification" in result else installed_draws(rows, result["training_metrics"].get("examples", 0))
     if draws is not None:
         result["draws"] = draws
     buckets = solver_buckets(rows)
@@ -413,7 +427,7 @@ def training(rows, *, windows=None):
                               if r["collected_ns"] >= first["monotonic_ns"]]
         result["delays"] = delays(a, b) if "histograms" in a and "histograms" in b else {}
         result["handoffs"] = dict(counts=delta(a["counts"], b["counts"]), pools=pools,
-                                  trailing_pools=b["pools"], trailing_direct_p95_ms=b["direct_p95_ms"])
+                                  trailing_pools=b["pools"])
     return result
 
 
@@ -514,6 +528,7 @@ def segment(rows, benchmark_window=None):
         if groups:
             try:
                 benchmark_window(groups[-1][-1], row)
+                workload.verification_period(groups[-1][-1], row)
                 groups[-1].append(row)
                 continue
             except ValueError:
@@ -545,12 +560,19 @@ def work_balance(a, b):
 
 
 def endpoint(row):
+    if "current_discovery" in row:
+        d = row["current_discovery"]
+        events = dict(first_ids=d["first_current"], first_by_route=d["by_route"],
+                      first_by_source=d["by_strategy"], first_by_band=d["by_band"],
+                      retries=d["retried"])
+    else:
+        events = row["discovery_events"]
     return dict(active_seconds=row["discovery_clock"]["active_seconds"],
                 save_stalls=row["discovery_clock"]["save_stalls"],
                 generation=row["save_generation"], decoded_tokens=row["decoded_tokens"],
                 optimizer_steps=row["training_metrics"]["optimizer_steps"],
                 submitted={s: v["submitted"] for s, v in row["proposal_sources"].items()},
-                events=row["discovery_events"])
+                events=events)
 
 
 def delays(a, b):

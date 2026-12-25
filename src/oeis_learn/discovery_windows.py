@@ -1,8 +1,52 @@
 """Counter differences for a single uninterrupted settings period (stdlib only)."""
 
+CURRENT_BANDS = ("20-99", "100-999", "1000-9999", "10000-99999", "100000+")
+VERIFICATION_COUNTERS = ("pairs", "positions", "checked", "sparse", "reused", "retries", "guest_calls",
+                         "recipient_pages", "recipient_page_bytes", "recipient_opens", "first_historical", "first_current",
+                         "restoration", "withdrawal", "improvement", "alternative", "repeat",
+                         "losses", "reclassifications", "extension_calls", "extension_reused",
+                         "extension_failures", "programs", "work_added", "work_removed",
+                         "work_parked", "work_reactivated", "work_discarded_parked")
+
 SETTINGS = ("run_id", "catalog_revision", "source_revision", "fast_workers", "solver_workers",
             "check_workers", "proposal_batch_size", "training_batch_size", "solver_fit_seconds",
-            "discovery_policy", "independent_draw_rate", "settings_history", "qualification_policy")
+            "discovery_policy", "independent_draw_rate", "settings_history", "qualification_policy",
+            "catalog_snapshot", "policy_epoch")
+
+
+def verification_window(start, end):
+    """Signed current membership changes and monotone verification work.
+
+    A loss or migration can reduce a band total. A falling cumulative work
+    counter instead invalidates the interval, even if another counter grew.
+    """
+    for row in (start, end):
+        if (set(row.get("qualified_entries_by_band", ())) != set(CURRENT_BANDS)
+                or not isinstance(row.get("verification"), dict)):
+            raise ValueError("different qualification schema")
+    if any(start.get(key) != end.get(key) for key in (
+            "run_id", "catalog_revision", "catalog_snapshot", "policy_epoch", "qualification_policy",
+            "settings_history")):
+        raise ValueError("different qualification period")
+    seconds = end["elapsed_seconds"] - start["elapsed_seconds"]
+    if seconds < 0 or end.get("membership_generation", 0) < start.get("membership_generation", 0):
+        raise ValueError("qualification counter reset")
+    before, after = start["verification"], end["verification"]
+    result = {}
+    for key in VERIFICATION_COUNTERS:
+        if before.get(key) is None or after.get(key) is None:
+            continue
+        result[key] = after[key] - before[key]
+        if result[key] < 0:
+            raise ValueError(f"counter reset for {key}")
+    # Outstanding work is a gauge. Completion and cancellation decrease it.
+    for key in set(before) | set(after):
+        if key.startswith("pending_") or key in ("pending", "ready", "blocked", "parked", "leased", "runnable"):
+            result[key] = after.get(key, 0) - before.get(key, 0)
+    a, b = start["qualified_entries_by_band"], end["qualified_entries_by_band"]
+    changes = {band: b[band] - a[band] for band in CURRENT_BANDS}
+    return dict(result, seconds=seconds, changes=changes, net=sum(changes.values()),
+                pairs_per_second=result["pairs"] / seconds if "pairs" in result and seconds else None)
 
 
 def window(start, end):
@@ -34,9 +78,15 @@ def window(start, end):
         active = delta(a["active_seconds"], b["active_seconds"])
         stalls = delta(a["save_stalls"], b["save_stalls"])
         scope = b["scope"]
-        left, right = start["discovery_events"], end["discovery_events"]
-        events = {k: difference(left[k], v) if isinstance(v, dict) else delta(left[k], v)
-                  for k, v in right.items()}
+        if "current_discovery" in start or "current_discovery" in end:
+            pair = allocation_window(start, end)["events"]
+            events = dict(first_ids=pair["first_current"], first_by_route=pair["by_route"],
+                          first_by_source=pair["by_strategy"], first_by_band=pair["by_band"],
+                          alternatives=pair["alternative"], retries=pair["retried"])
+        else:
+            left, right = start["discovery_events"], end["discovery_events"]
+            events = {k: difference(left[k], v) if isinstance(v, dict) else delta(left[k], v)
+                      for k, v in right.items()}
         first = events["first_ids"]
         short = events["first_by_band"].get("20-99", 0)
     else:
@@ -100,19 +150,58 @@ def benchmark_window(before, after):
                 raise ValueError(f"counter reset for {field}")
         seconds = result["active_seconds"]
         result["tokens_per_second"] = result["decoded_tokens"] / seconds if seconds else None
+        if "current_discovery" in before or "current_discovery" in after:
+            result["current"] = allocation_window(before, after)
         return result
     except (KeyError, TypeError) as exc:
         raise ValueError("incomplete benchmark counters") from exc
 
 
 def benchmark(state, start, end):
-    """Compare completed checkpoints from a single read transaction."""
+    """Compare two immutable recovery points in the same run."""
+    import json
     from contextlib import closing
-    from .archive_reader import open_reader, publication
+    from .archive_reader import immutable_image
+    from .checkpoint_pages import readable
+    from .state import RecoveryPoints
 
     if start >= end:
         raise ValueError("expected a start generation earlier than the end")
-    with closing(open_reader(state)) as db:
-        db.execute("BEGIN")
-        before, after = (publication(db, n)[1] for n in (start, end))
+    points = RecoveryPoints(state)
+
+    def summary(generation):
+        record, _ = points.record(generation, require_learner=False)
+        with readable(points.root / record["work"]) as path, closing(immutable_image(path)) as db:
+            row, = db.execute("SELECT summary FROM training_status").fetchone()
+            return points.reconcile_clock(record, json.loads(row))
+
+    before, after = summary(start), summary(end)
     return benchmark_window(before, after)
+
+
+def allocation_window(start, end):
+    """Pair actual active time, including routine stalls, with terminal fit attempts."""
+    if any(start.get(k) != end.get(k) for k in SETTINGS):
+        raise ValueError("different proposal period")
+
+    def change(a, b):
+        if isinstance(b, dict):
+            return {key: change(a.get(key, 0), b.get(key, 0)) for key in sorted(a.keys() | b.keys())}
+        if b < a:
+            raise ValueError("discovery counter reset")
+        return b - a
+
+    before, after = start["discovery_clock"], end["discovery_clock"]
+    if any(before[key] != after[key] for key in ("from_generation", "scope")):
+        raise ValueError("different active clock period")
+    active = change(before["active_seconds"], after["active_seconds"])
+    stalls = change(before["save_stalls"], after["save_stalls"])
+    events = change(start["current_discovery"], end["current_discovery"])
+    counts = change(start["allocation"]["counts"], end["allocation"]["counts"])
+    first = events["first_current"]
+    if any(sum(events[k].values()) != first for k in ("by_route", "by_strategy")):
+        raise ValueError("unreconciled first current entries")
+    attempts = counts.get("fit_attempts", 0)
+    return dict(events=events, counts=counts, active_seconds=active, save_stalls=stalls,
+                per_active_hour=first * 3600 / active if active else None,
+                per_1000_fits=first * 1000 / attempts if attempts else None)
