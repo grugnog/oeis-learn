@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from contextlib import nullcontext
 
 from . import _native, attribution, compact, evidence, matching, qualification, rewrite, training_snapshot
 from .compact import publication_transaction
@@ -183,7 +184,7 @@ class Publisher:
             WHERE p.evaluation=? AND a.solver!='reattest' ORDER BY p.rowid LIMIT 1""", (evaluation,)).fetchone()
         return rules, first
 
-    def _record(self, batch, entry, rules, proposal, generation):
+    def _record(self, batch, entry, rules, proposal, generation, *, append=False):
         db = self.db
         evaluation = batch["evaluation"]
         prompt = batch["prompts"][entry]
@@ -205,7 +206,8 @@ class Publisher:
             if n > 1:
                 db.execute("UPDATE discovery_totals SET repeats=repeats+?", (n - 1,))
             if result["eligible"]:
-                compact.activate(db, entry, batch["binding"]["structure"], verdict, proposal, generation)
+                activate = compact.append_reattestation if append else compact.activate
+                activate(db, entry, batch["binding"]["structure"], verdict, proposal, generation)
             return verdict, result["eligible"]
         if prior[:2] != (evaluation, entry):
             raise ValueError("conflicting verdict identity")
@@ -235,13 +237,17 @@ class Publisher:
 
     def publish(self, batch=None, *, withdraw=()):
         """Return stable semantic receipts. Redelivery cannot undo withdrawal."""
+        return self._publish(batch, withdraw)
+
+    def _publish(self, batch, withdraw, *, append=False):
         with publication_transaction(self.db):
             withdrawals = sorted(set(withdraw))
             entries = set(batch["checks"]) if batch is not None else set()
             if withdrawals:
                 entries.update(entry for entry, in self.db.execute("""SELECT entry FROM recipient_verdicts
                     WHERE id IN (SELECT value FROM json_each(?))""", (json.dumps(withdrawals),)))
-            with qualification.track_bands(self.db, entries):
+            # Only the additive import path checks the previous length up front.
+            with nullcontext() if append else qualification.track_bands(self.db, entries):
                 generation, changed = self.generation + 1, False
                 receipts = {}
                 for verdict in withdrawals:
@@ -249,7 +255,7 @@ class Publisher:
                 if batch is not None:
                     rules, proposal = self._link(batch, generation - 1)
                     for entry in sorted(batch["checks"]):
-                        receipts[entry], change = self._record(batch, entry, rules, proposal, generation)
+                        receipts[entry], change = self._record(batch, entry, rules, proposal, generation, append=append)
                         qualification.publish_extension(self.db, receipts[entry], batch["checks"][entry])
                         changed |= change
                 if changed:

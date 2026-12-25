@@ -239,7 +239,7 @@ class FittedBatch:
 
     def register(self, *, run, cursor, entry, origin, model_version, solver, policy,
                  rng_ref, structure, assignment, executable=None, fit_inputs=None):
-        from . import attribution, retained, rewrite
+        from . import attribution, evidence, retained, rewrite
         from .tested import encode
 
         if self._sealed:
@@ -263,7 +263,7 @@ class FittedBatch:
         else:
             original = json.loads(encode(executable)) if executable is not None else json.loads(
                 _native.frozen_package(structure, assignment))
-            original_id = bytes(_native.binding_identity(
+            original_id = bytes(evidence.binding_identity(
                 structure, assignment, json.dumps(original), self._guest))
             if original_id not in self._selections:
                 binding, trace = rewrite.select_bound(
@@ -271,7 +271,7 @@ class FittedBatch:
                 trace.update(selected=binding, preconditions=dict(
                     assignment=list(assignment), rules=original["rules"],
                     original=_native.identity_digest(original_id)))
-                key = bytes(_native.binding_identity(binding["structure"], binding["assignment"],
+                key = bytes(evidence.binding_identity(binding["structure"], binding["assignment"],
                                                       json.dumps(binding["executable"]), self._guest))
                 self._selections[original_id] = key, trace
             key, trace = self._selections[original_id]

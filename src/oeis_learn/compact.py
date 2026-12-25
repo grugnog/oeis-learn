@@ -76,14 +76,40 @@ def refresh_example(db, entry, structure, generation):
     if winner is None:
         db.execute("DELETE FROM current_examples WHERE entry=? AND structure=?", key)
         return None
+    return _offer(db, key, winner[0], generation)
+
+
+def _offer(db, key, verdict, generation):
+    entry, _ = key
     db.execute("""INSERT INTO current_examples VALUES(?,?,?)
-        ON CONFLICT(entry,structure) DO UPDATE SET verdict=excluded.verdict""", (*key, *winner))
+        ON CONFLICT(entry,structure) DO UPDATE SET verdict=excluded.verdict""", (*key, verdict))
     if db.execute("INSERT OR IGNORE INTO learning_use(verdict,offered_generation) VALUES(?,?)",
-                  (*winner, generation)).rowcount:
+                  (verdict, generation)).rowcount:
         db.execute("UPDATE learning_state SET offered=offered+1")
         if db.execute("INSERT OR IGNORE INTO learning_entries(entry) VALUES(?)", (entry,)).rowcount:
             db.execute("UPDATE discovery_totals SET offers=offers+1")
-    return winner[0]
+    return verdict
+
+
+def append_reattestation(db, entry, structure, verdict, proposal, generation):
+    """An append-only import has no withdrawals. Preserve every prefix winner."""
+    key = entry, structure
+    current = db.execute("SELECT verdict FROM current_examples WHERE entry=? AND structure=?", key).fetchone()
+    if current:
+        # The incumbent already beat all other candidates. Use the exact
+        # visible SQL ordering from refresh_example, including JSON types.
+        winner, = db.execute("""SELECT v.id FROM recipient_verdicts v
+            JOIN fitted_evaluations e ON e.id=v.evaluation WHERE v.id IN (?,?)
+            ORDER BY e.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding LIMIT 1""",
+            (current[0], verdict)).fetchone()
+        kind = "improvement" if winner == verdict else "alternative"
+    else:
+        winner = verdict
+        active = db.execute("SELECT 1 FROM current_examples WHERE entry=? LIMIT 1", (entry,)).fetchone()
+        kind = "alternative" if active else "first_current"
+    if winner == verdict:
+        _offer(db, key, verdict, generation)
+    db.execute("INSERT INTO membership_events VALUES(?,?,?,?)", (verdict, kind, proposal, generation))
 
 
 def activate(db, entry, structure, verdict, proposal, generation):
@@ -96,13 +122,14 @@ def activate(db, entry, structure, verdict, proposal, generation):
     incumbent = db.execute("SELECT verdict FROM current_examples WHERE entry=? AND structure=?",
                            (entry, structure)).fetchone()
     winner = refresh_example(db, entry, structure, generation)
-    historical = "first_historical" in seen
+    # Re-attestations are historical even before migration writes the audit.
+    # Looking up a representative here can scan the entire growing archive.
+    solver, = db.execute("SELECT solver FROM origin_summary WHERE proposal=?", (proposal,)).fetchone()
+    historical = solver == "reattest" or "first_historical" in seen
     if not historical and db.execute("SELECT 1 FROM sqlite_schema WHERE name='historical_audits'").fetchone():
         historical = bool(db.execute("SELECT 1 FROM historical_audits WHERE entry=? AND representative LIMIT 1",
                                      (entry,)).fetchone())
-    # Migration publishes a re-attestation before inserting its history row.
-    solver, = db.execute("SELECT solver FROM origin_summary WHERE proposal=?", (proposal,)).fetchone()
-    kinds = admission_events(historical=historical or solver == "reattest", admitted="first_current" in seen,
+    kinds = admission_events(historical=historical, admitted="first_current" in seen,
                              active=bool(active), improved=bool(incumbent) and winner == verdict)
     db.executemany("INSERT INTO membership_events VALUES(?,?,?,?)",
                    ((verdict, kind, proposal, generation) for kind in kinds))

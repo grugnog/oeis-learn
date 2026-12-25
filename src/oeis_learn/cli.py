@@ -118,6 +118,12 @@ def main(argv=None):
     migrate.add_argument("--catalog", required=True)
     migrate.add_argument("--previous-catalog", help="authenticate the previous source when changing snapshots")
     migrate.add_argument("--destination", required=True)
+    migrate.add_argument("--stage", metavar="PATH",
+                         help="seal a reusable preview in a fresh directory, or reuse it with --apply")
+    migrate.add_argument("--workers", type=positive_integer, metavar="N",
+                         help="format-6 proof workers (default two for 4096+ events, one otherwise)")
+    migrate.add_argument("--progress", action=argparse.BooleanOptionalAction, default=True,
+                         help="emit migration phases and progress to stderr (default on)")
     migrate.add_argument("--archive-transfer", action=argparse.BooleanOptionalAction,
                          help="explicitly change donor availability for the new epoch")
     mode = migrate.add_mutually_exclusive_group(required=True)

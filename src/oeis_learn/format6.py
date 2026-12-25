@@ -156,16 +156,22 @@ def full_match(q):
     return q["matched"] > 0 and q["stop_reason"] in FULL_MATCH_STOPS
 
 
-def validate(qualification, entry, revision, prompt, *, indices_validated=False):
+class _CheckedIndices(tuple):
+    """Immutable internal proof of ordering. JSON input can only supply a list."""
+
+    __slots__ = ()
+
+
+def validate(qualification, entry, revision, prompt):
     q = qualification
     n, executed, held = q["matched"], q["executed"], q["held_out"]
     indices = q["checked_indices"]
     if (q["policy"] != POLICY or q["entry"] != entry or q["revision"] != revision
             or any(type(v) is not int for v in (n, executed, held))
             or not 0 <= n <= executed <= TERM_CAP or executed - n > 1
-            or len(indices) != executed or q["band"] != band_for(n)
+            or type(indices) not in (list, _CheckedIndices) or len(indices) != executed or q["band"] != band_for(n)
             or held != max(0, n - len(prompt))
-            or indices[:min(executed, len(prompt))] != [i for i, _ in prompt[:executed]]):
+            or list(indices[:min(executed, len(prompt))]) != [i for i, _ in prompt[:executed]]):
         raise ValueError("incompatible qualification evidence")
     stop = q["stop_reason"]
     eligible = bool(q["band"] and held and stop in ("source_end", "cap"))
@@ -177,7 +183,7 @@ def validate(qualification, entry, revision, prompt, *, indices_validated=False)
             or (stop == "cap" and n != TERM_CAP)):
         raise ValueError("incompatible qualification eligibility")
     failure = q["first_failure"]
-    if not indices_validated and not increasing_indices(indices):
+    if type(indices) is not _CheckedIndices and not increasing_indices(indices):
         raise ValueError("incompatible qualification failure position")
     if (stop not in EXECUTION_STOPS | SOURCE_STOPS | {"worker_interrupted"}
             or (stop in EXECUTION_STOPS) != (executed == n + 1)
@@ -270,8 +276,8 @@ class DirectReader:
     def prefetch(self, rows):
         # Bound retained payload, even for workloads with no sharing. At most
         # 7 * 128 parameters fit within SQLite's original 999-variable limit.
-        # Integer verdict/prompt pairs can survive payload eviction in this
-        # snapshot. Bound them separately and repeat the walk after eviction.
+        # An evicted payload loses its checked tuple. Bound the prompt
+        # associations separately and revalidate each newly decoded payload.
         if len(self.validated) >= self.MAX_VERDICTS:
             self.validated.clear()
         if self.size > 16 << 20 or len(self.raw) > 8192:
@@ -329,9 +335,12 @@ class DirectReader:
         # still match the indices and the visible failure value of this verdict.
         prompt_id = fields[-2]
         previous = self.validated.get(verdict)
-        if previous != prompt_id:
-            validate(q, entry, self.revision, payload["prompt"],
-                     indices_validated=previous is not None)
+        if previous != prompt_id or type(q["checked_indices"]) is not _CheckedIndices:
+            validate(q, entry, self.revision, payload["prompt"])
+            # Keep only the checked immutable positions across reassessment.
+            # Entry, prompt, revision, source bytes and all other fields are
+            # checked again. A decoded payload after eviction starts untrusted.
+            q["checked_indices"] = _CheckedIndices(q["checked_indices"])
             self.validated[verdict] = prompt_id
         if entry != q["entry"] or row[13:17] != (entry, q["band"], q["held_out"], q["stop_reason"]):
             raise ValueError("incompatible indexed qualification")

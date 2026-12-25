@@ -9,6 +9,32 @@ import pytest
 from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
 
 
+@pytest.mark.parametrize("solver", ["reattest", "fast", "review"])
+def test_only_new_discoveries_need_a_representative_lookup(catalog, tmp_path, solver):
+    from oeis_learn import migration, publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    group, checks = evaluate()
+    group.proposals[0]["solver"] = solver
+    with closing(sqlite3.connect(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        migration.create_history(db)
+        db.executemany("INSERT INTO historical_audits(id,entry,representative) VALUES(?,?,?)",
+                       [("old", LONG, 1), ("attempt", SHORT, 0)])
+        statements = []
+        db.set_trace_callback(statements.append)
+        publisher.publish(publication.prepare(group, checks))
+        db.set_trace_callback(None)
+        lookups = [s for s in statements if "FROM historical_audits WHERE entry" in s]
+        assert len(lookups) == (0 if solver == "reattest" else 2)
+        events = {(e["entry"], e["kind"]) for e in publisher.events()}
+        expected = {(LONG, "first_current"), (SHORT, "first_current")}
+        if solver != "reattest":
+            expected.add((SHORT, "first_historical"))
+        assert events == expected
+        publisher.verify()
+
+
 def test_atomic_publication_lineage_and_duplicate_routes(catalog, tmp_path):
     from oeis_learn import publication
 
