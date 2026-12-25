@@ -393,7 +393,8 @@ CREATE TABLE learning_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     sampled INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE learning_use(verdict TEXT PRIMARY KEY REFERENCES recipient_verdicts,
     offered_generation INTEGER NOT NULL, sampled INTEGER NOT NULL DEFAULT 0, sampled_generation INTEGER,
-    used INTEGER NOT NULL DEFAULT 0, applied_generation INTEGER, step INTEGER, model_version INTEGER);
+    used INTEGER NOT NULL DEFAULT 0, applied_generation INTEGER, step INTEGER, model_version INTEGER,
+    first_step INTEGER);
 """
 
 

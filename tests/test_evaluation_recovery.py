@@ -1076,3 +1076,75 @@ def test_reply_releases_replacement_leases_once_after_commit(catalog, tmp_path, 
         assert live.stats()["slices"] == 2 and live.stats()["ready"] == 1
         live.drain()
         assert live.stats()["checked"] == live.stats()["offered"] == 1
+
+
+def test_first_optimizer_use_matches_the_offer_window_across_resume(catalog, tmp_path, profile_cli):
+    from oeis_learn import qualification, training_snapshot
+    import profile_workload
+
+    def snapshot():
+        return qualification.current_progress(live.db, live.stats())
+
+    root = catalog({ENTRY: [(i, i) for i in range(32)]})
+    state = tmp_path / "state"
+    with FittedReplay(root, state, rules=[]) as live:
+        live.enqueue([proposal()])
+        live.drain()
+        opening = snapshot()
+        old = live.publisher.training().support[ENTRY, IDENTITY]
+        live.enqueue([proposal(2, PADDED)])
+        live.drain()
+        view = live.publisher.training()
+        new = view.support[ENTRY, PADDED]
+        with pytest.raises(RuntimeError):
+            view.apply([new], 0, lambda: (_ for _ in ()).throw(RuntimeError("no update")))
+        assert view.apply([old, old], 0, lambda: None)
+        before = snapshot()
+        assert view.apply([old, new, new], 1, lambda: None)
+        closing = snapshot()
+        live.save({})
+    with FittedReplay(root, state, rules=[], restore=True) as live:
+        view = live.publisher.training()
+        assert view.apply([new], 2, lambda: None)
+        live.publisher.publish(withdraw=[new])
+        assert not view.apply([new], 3, lambda: None)
+        end = snapshot()
+
+        def measure(a, b):
+            work = profile_workload.verification([a, b])
+            work["counters"].update(training_snapshot.offer_usage(live.db, work))
+            profile_workload.validate_verification(work)
+            return work["counters"]
+
+        first = measure(opening, before)
+        assert first["offers_first_used"] == 1 and first["new_offers_used"] == 0
+        assert first["new_alternatives_offered"] == 1 and first["new_alternatives_used"] == 0
+        second = measure(before, closing)
+        assert second["offers_first_used"] == 1 and second["new_offers_used"] == 0
+        both = measure(opening, closing)
+        assert both["offers_first_used"] == 2 and both["new_offers_used"] == 1
+        assert both["new_alternatives_used"] == both["new_alternatives_offered"] == 1
+        assert both["used"] == 5
+        corrupt = profile_workload.verification([opening, closing])
+        corrupt["counters"] = dict(both, new_alternatives_used=2)
+        with pytest.raises(ValueError, match="first optimizer use"):
+            profile_workload.validate_verification(corrupt)
+        assert measure(closing, end)["offers_first_used"] == 0
+        assert live.publisher.learning()["by_verdict"][new]["first_step"] == 2
+
+
+def test_legacy_learning_use_keeps_unknown_first_step_after_new_draw(catalog, tmp_path):
+    root = catalog({ENTRY: [(i, i) for i in range(30)]})
+    state = tmp_path / "state"
+    with FittedReplay(root, state) as live:
+        live.enqueue([proposal()])
+        live.drain()
+        view = live.publisher.training()
+        support = view.support[ENTRY, IDENTITY]
+        assert view.apply([support], 0, lambda: None)
+        live.db.execute("ALTER TABLE learning_use DROP COLUMN first_step")
+        live.save({})
+    with FittedReplay(root, state, restore=True) as live:
+        assert live.publisher.training().apply([support], 1, lambda: None)
+        used = live.publisher.learning()["by_verdict"][support]
+        assert used["used"] == used["step"] == 2 and used["first_step"] is None

@@ -232,8 +232,9 @@ class CurrentTraining:
             db.execute("UPDATE learning_state SET step=?,version=?,used=used+?",
                        (step + 1, version + 1, sum(counts.values())))
             db.executemany("""UPDATE learning_use SET used=used+?,applied_generation=?,
+                              first_step=CASE WHEN used=0 THEN ? ELSE first_step END,
                               step=?,model_version=? WHERE verdict=?""",
-                           ((n, self.generation, step + 1, version + 1, v) for v, n in counts.items()))
+                           ((n, self.generation, step + 1, step + 1, version + 1, v) for v, n in counts.items()))
             return True
 
 
@@ -246,12 +247,13 @@ def learning_summary(db):
     for row in db.execute("""SELECT v.entry,p.data,json_extract(v.result,'$.weight'),u.*
             FROM learning_use u JOIN recipient_verdicts v ON v.id=u.verdict
             JOIN fitted_proposals p ON p.id=v.proposal ORDER BY v.entry,v.id"""):
-        entry, proposal, weight, verdict, first, draws, last_draw, count, applied, last, model = row
+        entry, proposal, weight, verdict, first, draws, last_draw, count, applied, last, model, *start = row
         p = json.loads(proposal)
         records[verdict] = dict(entry=entry, weight=weight, source=p["origin"]["operation"],
                                 route=recipient_route(p, entry), offered_generation=first,
                                 sampled=draws, sampled_generation=last_draw, used=count,
-                                applied_generation=applied, step=last, model_version=model)
+                                applied_generation=applied, step=last, model_version=model,
+                                first_step=start[0] if start else None)
         offered.add(entry)
         if draws:
             sampled.add(entry)
@@ -259,3 +261,34 @@ def learning_summary(db):
             used.add(entry)
     return dict(step=step, model_version=version, by_verdict=records,
                 offered=sorted(offered), sampled=sorted(sampled), used=sorted(used))
+
+
+def offer_usage(db, window):
+    """Join a measured interval to its sealed verdicts once, after capture.
+
+    Offer generations and optimizer steps advance independently. Both
+    intervals exclude the opening boundary and include the closing one.
+    A later draw, withdrawal or exit update cannot move a first use.
+    """
+    start, end = window["generations"]
+    before, after = window["gauges"]["learning_step"]
+    snapshot, epoch, generation, step = db.execute(
+        "SELECT snapshot,epoch,generation,step FROM discovery_epoch CROSS JOIN learning_state").fetchone()
+    if ((snapshot, epoch) != (window["snapshot"], window["epoch"])
+            or not 0 <= start <= end <= generation or not 0 <= before <= after <= step):
+        raise ValueError("incompatible learning observation")
+    first, recent, alternatives, applied = db.execute("""
+        WITH evidence AS (
+            SELECT offered_generation > :start AND offered_generation <= :end AS fresh,
+                   first_step > :before AND first_step <= :after AS consumed,
+                   EXISTS (SELECT 1 FROM membership_events m
+                           WHERE m.verdict=u.verdict AND m.kind='alternative') AS alternative
+            FROM learning_use u
+            WHERE (offered_generation > :start AND offered_generation <= :end)
+               OR (first_step > :before AND first_step <= :after))
+        SELECT count(*) FILTER (WHERE consumed), count(*) FILTER (WHERE consumed AND fresh),
+               count(*) FILTER (WHERE fresh AND alternative),
+               count(*) FILTER (WHERE consumed AND fresh AND alternative) FROM evidence""",
+        dict(start=start, end=end, before=before, after=after)).fetchone()
+    return dict(offers_first_used=first, new_offers_used=recent,
+                new_alternatives_offered=alternatives, new_alternatives_used=applied)

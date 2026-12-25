@@ -527,6 +527,10 @@ class FittedReplay:
             if epoch is None:
                 epoch = prior[0] if prior else 1
             self.publisher = Publisher(db, self.snapshot, epoch=epoch)
+            # Upgrade only the verified working copy. A previously consumed
+            # verdict has no recoverable first step, even if drawn again.
+            if "first_step" not in {r[1] for r in db.execute("PRAGMA table_info(learning_use)")}:
+                db.execute("ALTER TABLE learning_use ADD COLUMN first_step INTEGER")
             rewrite_failures.restore_revocations(self)
             self.ledger = WorkLedger(db, **limits)
             # RecoveryPoints verified this exact image before installing it.
@@ -1079,8 +1083,8 @@ class FittedReplay:
         data["execution_bytes"], data["execution_owners"], data["idle_executions"] = self.worker.executions.occupancy()
         data["execution_target_bytes"] = self.execution_target
         data["execution_overage_bytes"] = max(0, data["execution_bytes"] - data["execution_target_bytes"])
-        data["offered"], data["sampled"], data["used"] = self.db.execute(
-            "SELECT offered,sampled,used FROM learning_state").fetchone()
+        data["offered"], data["sampled"], data["used"], data["learning_step"] = self.db.execute(
+            "SELECT offered,sampled,used,step FROM learning_state").fetchone()
         data["offered_entries"], data["sampled_entries"], data["used_entries"] = self.db.execute(
             "SELECT offers,samples,uses FROM discovery_totals").fetchone()
         data["pending_checks"], data["pending_layouts"] = self.db.execute(

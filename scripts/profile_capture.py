@@ -578,7 +578,7 @@ def committed_files(state):
     return record, [*files, projection, ranges]
 
 
-def current_identity(state, record):
+def current_identity(state, record, *, verification=None):
     """Work and learner digests are both bound by the verified commit marker."""
     from oeis_learn import checkpoint_pages, archive_reader
 
@@ -591,6 +591,9 @@ def current_identity(state, record):
         if not status:
             raise ValueError("No completed training summary")
         summary = json.loads(status[0])
+        if verification and "learning_step" in verification["gauges"]:
+            from oeis_learn.training_snapshot import offer_usage
+            verification["counters"].update(offer_usage(db, verification))
     if (record["inputs"]["configuration"]["snapshot"] != snapshot
             or summary["save_generation"] != record["generation"]
             or summary["catalog_snapshot"] != snapshot or summary["policy_epoch"] != epoch

@@ -168,11 +168,11 @@ def write(path, result):
     path.write_text(json.dumps(result, indent=2) + "\n")
 
 
-def checkpoint(state):
+def checkpoint(state, verification=None):
     if (state / "recovery").is_dir():
         from profile_capture import committed_files, current_identity
         record, _ = committed_files(state)
-        return current_identity(state, record)
+        return current_identity(state, record, verification=verification)
     from oeis_learn.archive_reader import open_reader, publication
 
     with closing(open_reader(state)) as db:
@@ -388,7 +388,9 @@ def capture(args, options):
             stop(spy)
             stop(proc)
             proc.stdout.close()
-    after = checkpoint(state)
+    if not gated:
+        result["training"] = report.training(rows)
+    after = checkpoint(state, result.get("training", {}).get("verification"))
     verify_exit(before, after, last_row, terminal)
     result["terminal"] = {k: terminal[k] for k in ("save_generation", "checkpoint_digest", "model_version")}
     if "coordinator_timing" in terminal:
@@ -420,10 +422,8 @@ def capture(args, options):
         result["gpu"] = report.kineto(out / "activity.json", receipt)
         if not result["gpu"]["busy_ns"] or receipt["lost"]:
             result["limitations"].append("missing device activity")
-    else:
-        result["training"] = report.training(rows)
-        if len(result["training"]["segments"]) > 1:
-            result["limitations"].append("split measurement")
+    elif len(result["training"]["segments"]) > 1:
+        result["limitations"].append("split measurement")
     if kind == "system":
         if not result["resources"].get("measure", {}).get("cores"):
             result["limitations"].append("CPU samples unavailable")
