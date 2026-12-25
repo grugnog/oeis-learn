@@ -171,3 +171,20 @@ recipient available to training. Use a stable sampler snapshot and revalidate
 it before applying an update. Record actual consumption only on successful
 optimizer commit. Include the membership epoch and RNG in recovery. No
 retroactive model edits.
+
+### Active reservations and repair
+
+Reserve each active owner's full charge, including shared references and
+exceptional positions. Count durable objects once in total storage.
+A parked check keeps its original identity, pins and evidence in the
+same database. Release its working reservation atomically at suspension.
+An inactive maintenance request cannot consume a training seat. Preserve
+the explicit full-volume stop.
+
+After an operator requests repair, remember the publisher tick and
+the authorized tier. Re-admit at most one waiting owner per claim under
+the same active budget. A new failure gets a later tick. Resume the saved
+pass after interruption without automatically revisiting any such failure.
+A full queue can still serve earlier claims. During saturation, offset
+the most recent intake by retiring work or allow fresh work after a
+round of claims proportional to the active queue. Keep class reservations.

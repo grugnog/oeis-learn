@@ -604,6 +604,8 @@ class FittedReplay:
                     self._reserve_visible(key, request)
                     count += 1
                     admitted += len(new)
+            if count:
+                self.ledger.record_intake(count)
             self.count(arrivals=admitted, failed_fits=failures, groups=count)
         if self.detailed:
             record_sample(self.profile, "fresh", enqueue_ns=time.monotonic_ns() - start)
@@ -681,7 +683,8 @@ class FittedReplay:
         # lane one page at a time. Its reserved turns can make progress
         # even when every ordinary check seat has a long continuation.
         if backlog or waiting >= seats and self.worker.executions.bytes() > self.execution_target:
-            return bool(fitting) or self.ledger.fresh_pending()
+            return (bool(fitting) or self.ledger.fresh_pending()
+                    or backlog and waiting >= seats and self.ledger.awaiting_service())
         return False
 
     def claim(self, owner="local", *, only_review=None):

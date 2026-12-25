@@ -127,6 +127,9 @@ _ACCOUNTING = (
        WHEN EXISTS(SELECT 1 FROM work_items WHERE id=new.id AND state!='parked') BEGIN
          UPDATE work_flow SET charge=charge+new.bytes+new.extra-old.bytes-old.extra;
        END""",
+    """CREATE INDEX IF NOT EXISTS live_queues ON work_items(queue,execution) WHERE state!='parked'""",
+    """CREATE TABLE IF NOT EXISTS work_intake(
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), prior INTEGER NOT NULL, next_turn INTEGER NOT NULL) STRICT""",
     """CREATE INDEX IF NOT EXISTS repair_order ON work_items(waiting,id) WHERE state='parked'""",
     """CREATE TABLE IF NOT EXISTS work_repair(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), through INTEGER NOT NULL,
@@ -223,10 +226,22 @@ class WorkLedger:
                 SELECT 1 FROM work_items l WHERE l.execution=w.execution AND l.state='leased')""").fetchone()[0]
 
     def fresh_pending(self):
-        return self.db.execute("""SELECT 1 FROM work_items w WHERE queue='fresh'
+        return self.db.execute("""SELECT 1 FROM work_items w WHERE state!='parked' AND queue='fresh'
             AND (state='leased' OR (state='ready' AND NOT EXISTS(
                 SELECT 1 FROM work_items l WHERE l.execution=w.execution AND l.state='leased')))
             LIMIT 1""").fetchone() is not None
+
+    def record_intake(self, admitted):
+        # One slow check must not prevent new fits forever. When saturated,
+        # allow another batch once this intake has been offset by retirements
+        # or the pool has issued one round of claims for the active owners.
+        count, _ = self._active()
+        self.db.execute("INSERT OR REPLACE INTO work_intake VALUES(1,?,?)",
+                        (count - admitted, self._clock()[1] + count))
+
+    def awaiting_service(self):
+        prior = self.db.execute("SELECT prior,next_turn FROM work_intake").fetchone()
+        return bool(prior and self._clock()[1] < prior[1] and self._active()[0] > prior[0])
 
     def pending(self):
         return self.db.execute("SELECT count(*) FROM work_items").fetchone()[0]

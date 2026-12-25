@@ -1201,3 +1201,22 @@ def test_repair_is_transactional_and_ignores_new_parked_work(catalog, tmp_path):
         assert arc.stats()["work_reactivated"] == 2
         assert not arc.claim() and arc.stats()["pending_repairs"] == 0
         assert arc.stats()["parked"] == 2
+
+
+def test_busy_intake_waits_for_replacement_or_another_service_round(catalog, tmp_path):
+    root = catalog({ENTRY: [(i, i) for i in range(2000)]})
+    with FittedReplay(root, tmp_path / "state", slice_limit=32) as arc:
+        for cursor in range(1, 6):
+            arc.enqueue([proposal(cursor)])
+            while arc.ledger.fresh_pending():
+                assert arc.step()
+        # No fresh fits remain but all five long bindings still need work.
+        assert arc.defer_intake(1, 1, backlog=True)
+        for _ in range(4):
+            assert arc.step()
+        assert not arc.defer_intake(1, 1, backlog=True)
+        assert arc.stats()["pending"] == 5
+        arc.enqueue([proposal(6, "(program (return (int 1)))")])
+        while arc.stats()["pending"] > 5:
+            assert arc.step()
+        assert not arc.defer_intake(1, 1, backlog=True)
