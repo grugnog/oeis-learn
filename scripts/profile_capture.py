@@ -214,8 +214,7 @@ def source_identity(state, catalog, files, *, current=None):
     identity, required = current or current_inputs(state)
     if not set(required).issubset(files):
         raise ValueError("Current generation changed before profile lock")
-    # A clone contains only the accepted pair. Record the reason for
-    # skipping newer generations separately from this pair's identity.
+    # Record skipped generations separately from the accepted pair's identity.
     if "recovery_warnings" in identity:
         identity = dict(identity)
         source["recovery_warnings"] = identity.pop("recovery_warnings")
@@ -568,8 +567,58 @@ print(json.dumps([identity, [str(p.relative_to(state)) for p in files]]))
     return identity, files
 
 
+def _review_pins(points, head):
+    """Find older work images that a pending operator request must authenticate on restart."""
+    import sqlite3
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from oeis_learn import archive_reader, checkpoint_pages, review
+
+    state = points.root.parent
+    config = head["inputs"]["configuration"]
+    # Read a private mailbox copy so SQLite can replay a journal or rebuild
+    # shared memory without writing anything in the stopped source.
+    with TemporaryDirectory() as scratch:
+        for suffix in ("", "-wal", "-journal"):
+            source = state / ("requests.sqlite" + suffix)
+            if source.is_symlink() or source.exists() and not source.is_file():
+                raise ValueError("Indirect review mailbox")
+            if source.is_file():
+                shutil.copyfile(source, Path(scratch) / source.name)
+            elif not suffix:
+                return set()
+        with closing(sqlite3.connect(Path(scratch) / "requests.sqlite")) as inbox:
+            if not review.exists(inbox, "request_scope"):
+                return set()
+            pending = inbox.execute("""SELECT id,operation,scope,generation,digest,through
+                FROM requests JOIN request_scope USING(id)
+                WHERE requested='running' AND snapshot=? AND generation < ?""",
+                (config["snapshot"], head["generation"])).fetchall()
+    if not pending:
+        return set()
+
+    points.head = head
+    session = SimpleNamespace(points=points, generation=head["generation"])
+    pins = set()
+    with (checkpoint_pages.readable(points.root / head["work"]) as image,
+          closing(archive_reader.immutable_image(image)) as db):
+        epoch, = db.execute("SELECT epoch FROM discovery_epoch").fetchone()
+        jobs, scans = review.exists(db, "review_jobs"), review.exists(db, "review_scans")
+        for job, operation, scope, generation, digest, through in pending:
+            if jobs and db.execute("SELECT 1 FROM review_jobs WHERE id=? AND state='complete'", (job,)).fetchone():
+                continue
+            scan = scans and db.execute("SELECT generation,digest,through FROM review_scans WHERE id=?",
+                                        (job,)).fetchone()
+            if scan and (scope != "once" or scan != (generation, digest, through)):
+                continue
+            identity = review.review_identity(config, epoch, operation)
+            if review._scope_available(session, identity, generation, digest, json.loads(through)):
+                pins.add(generation)
+    return pins
+
+
 def committed_files(state, *, warnings=None):
-    """Copy just the selected pair, including any shared immutable ranges."""
+    """Copy the selected pair and the work and ancestry needed by pending reviews."""
     from oeis_learn import checkpoint_pages
     from oeis_learn.state import RecoveryPoints
 
@@ -583,13 +632,26 @@ def committed_files(state, *, warnings=None):
         for generation, detail in rejected:
             reason = next((s for s in RECOVERY_REASONS if s in detail.lower()), "inconsistent checkpoint")
             warnings.append(dict(generation=generation, reason=reason))
-    marker, = (p for p in points._records() if int(p.name[:16]) == record["generation"])
-    files = [marker, directory / record["learner"]]
-    work = directory / record["work"]
-    if work.is_file():
-        files.append(work)
-    else:
-        files.extend(dict.fromkeys(checkpoint_pages.segments(work)))
+    markers = {}
+    for marker in points._records():
+        markers.setdefault(int(marker.name[:16]), []).append(marker)
+    pins = _review_pins(points, record)
+    files = [directory / record["learner"]]
+    row = record
+    while True:
+        generation = row["generation"]
+        marker, = markers[generation]
+        files.append(marker)
+        if row is record or generation in pins:
+            work = directory / row["work"]
+            files.extend([work] if work.is_file() else checkpoint_pages.segments(work))
+            pins.discard(generation)
+        if not pins:
+            break
+        parent = row.get("parent")
+        row = points._parent(row, markers.get(parent[0], ())) if parent else None
+        if row is None:
+            raise ValueError("Changed review ancestry")
     configuration = record["inputs"]["configuration"]
     for folder, key in ((prompts, configuration["visible"]["projection"]),
                         (prompts, configuration["visible"]["digest"])):
@@ -610,7 +672,7 @@ def committed_files(state, *, warnings=None):
             or manifest["visible"] != configuration["visible"]["projection"]
             or json.loads(ranges.read_bytes()) != configuration["visible"]):
         raise ValueError("Incomplete or incompatible visible projection")
-    return record, [*files, projection, ranges]
+    return record, list(dict.fromkeys([*files, projection, ranges]))
 
 
 def current_identity(state, record, *, verification=None):

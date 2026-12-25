@@ -286,6 +286,63 @@ def test_profile_selects_committed_current_inputs_and_lock(catalog, tmp_path, pr
             profile_cli.checkpoint(clone)
 
 
+@pytest.mark.parametrize("request_state", ["running", "submitted", "complete", "missing", "mismatch"])
+def test_profile_clone_preserves_only_required_review_ancestry(profile_cli, catalog, tmp_path, request_state):
+    from oeis_learn import checkpoint_pages, review
+    from oeis_learn.compact import publication_transaction
+    from oeis_learn.evaluation import CurrentArchive
+
+    root = catalog({"A000001": [(i, i) for i in range(32)]})
+    state, clone = tmp_path / "state", tmp_path / "clone"
+    with CurrentArchive(root, state) as archive:
+        progress = dict(catalog_snapshot=archive.snapshot["snapshot"], catalog_revision=archive.snapshot["revision"],
+                        run_id="review", model_version=0, membership_generation=0,
+                        policy_epoch=1, qualification_policy="current")
+        archive.publish({"stamp": 1}, progress, lambda: 1)
+        first = archive.points.head
+        scope = "follow" if request_state == "submitted" else "once"
+        job = review.command("start", state, catalog=root, operation="qualify", scope=scope)["id"]
+        service = review.Service(archive)
+        if request_state not in ("submitted", "mismatch"):
+            row = service.inbox.execute("SELECT * FROM requests WHERE id=?", (job,)).fetchone()
+            with publication_transaction(archive.db):
+                service.enroll(row)
+        if request_state == "complete":
+            service.tick()
+            assert service.report(job)["state"] == "complete"
+        archive.publish({"stamp": 2}, progress, lambda: 2)
+        middle = archive.points.head
+        archive.publish({"stamp": 3}, progress, lambda: 3)
+        if request_state == "mismatch":
+            service.inbox.execute("UPDATE request_scope SET digest='invalid' WHERE id=?", (job,))
+        latest_marker, middle_marker, first_marker = archive.points._records()
+
+    directory = state / "recovery"
+    ranges = set(checkpoint_pages.segments(directory / first["work"]))
+    if request_state == "missing":
+        (directory / "pages" / (first["work"] + ".json")).unlink()
+    before = inventory(state)
+    _, files = profile_cli.source_files(state)
+    active = request_state in ("running", "submitted")
+    assert {f for f in files if f.suffix == ".commit"} == (
+        {latest_marker, middle_marker, first_marker} if active else {latest_marker})
+    assert {f for f in files if f.parent.name == "pages"} == (ranges if active else set())
+    assert not {directory / row["learner"] for row in (first, middle)}.intersection(files)
+    assert directory / middle["work"] not in files
+    assert len(set(files)) == len(files)
+    clone.mkdir()
+    profile_cli.prepare(state, files, clone)
+    assert inventory(state) == before
+    with CurrentArchive(root, clone) as resumed:
+        assert resumed.generation == 3
+        service = review.Service(resumed)
+        service.tick()
+        report = service.report(job)
+        assert report["state"] == {"missing": "unavailable", "mismatch": "unavailable",
+                                   "submitted": "following"}.get(request_state, "complete")
+        assert report["input_generation"] == 1
+
+
 def test_managed_current_profile_copies_verified_fallback_pages(profile_cli, catalog, tmp_path, monkeypatch):
     import hashlib
     import profile_capture as capture
