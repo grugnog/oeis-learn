@@ -337,6 +337,9 @@ def test_rebuild_verification_review_preserves_units_and_redacts_private_data(tm
 
     m, tables = synthetic(review, 0)
     end = published(15, 3)
+    end["verification"].update(dict(sql_claim_batches=2, sql_claim_items=6, sql_claim_ns=4000000,
+                                    sql_claim_commit_ns=1000000, resident_hits=7, page_decodes=3,
+                                    page_write_bytes=100, live_spills=1, sql_PRIVATE=9191919191))
     end["verification"].update({"rewrite.training.effects.fuel_triggered": 2,
                                 "rewrite.maintenance.windows.invalid_change": 1,
                                 "rewrite.training.effects.PRIVATE-canary": 99})
@@ -353,6 +356,10 @@ def test_rebuild_verification_review_preserves_units_and_redacts_private_data(tm
     summary = review.rebuild(path, tmp_path / "portable")
     report = summary["windows"]["system"]["verification"]
     assert report["net"] == -2 and report["rates"]["calls_per_check"] == 1.5
+    assert report["rates"]["sql_claim_commit_ms_per_batch"] == .5
+    assert report["rates"]["sql_claim_items_per_batch"] == 3
+    assert report["rates"]["resident_hit_share"] == .7
+    assert report["traffic"]["page_write_bytes"]["bytes_per_active_second"] == 20
     assert report["counters"]["rewrite.training.effects.fuel_triggered"] == 2
     assert report["counters"]["rewrite.maintenance.windows.invalid_change"] == 1
     assert summary["windows"]["system"]["first_ids"] == 2

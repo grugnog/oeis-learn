@@ -2,7 +2,7 @@
 
 import base64
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import fcntl
 import tempfile
 import time
@@ -111,6 +111,8 @@ class EvaluationWorker:
                 if (check := json.loads(data)).get("allowance", 0) == allowance}
 
     def advance(self, lease, *, staging=None):
+        # A rejected frame must not donate its counters to another lease.
+        self.executions.take_counters()
         try:
             return self._advance(lease, staging=staging)
         except BufferError as exc:
@@ -294,13 +296,17 @@ class EvaluationWorker:
             for proposal in group.proposals:
                 if rewrite.changed(proposal):
                     final.setdefault(proposal["id"], dict(scopes={}, disposition="unchecked"))
+        def work_counts():
+            stats = json.loads(group.work.stats())
+            calls, fuel = stats.get("comparison_calls", 0), stats.get("comparison_fuel", 0)
+            return dict(slices=1, maintenance_slices=int(bool(review)),
+                        guest_calls=stats["calls"] + calls, fuel=stats["fuel_used"] + fuel, retries=stats["retries"],
+                        comparison_positions=comparison_positions, visible_comparison_positions=visible_positions,
+                        comparison_guest_calls=calls, comparison_fuel=fuel, **self.executions.take_counters())
+
         if fallback or (review and review.get("stage_only") and published is not None):
             # Hidden comparison can veto publication, never an origin correction.
-            stats = json.loads(group.work.stats())
-            counts = dict(slices=1, maintenance_slices=int(bool(review)),
-                          guest_calls=stats["calls"] + stats.get("comparison_calls", 0),
-                          fuel=stats["fuel_used"] + stats.get("comparison_fuel", 0), retries=stats["retries"],
-                          comparison_positions=comparison_positions, visible_comparison_positions=visible_positions)
+            counts = work_counts()
             return native_workers.frame_advance(lease, pack(dict(
                 fallback=fallback, comparisons=comparisons, decisions=final,
                 veto=dict(delivered=state.get("delivered", ()), first=published["window"][0]) if visible_veto else None,
@@ -367,7 +373,6 @@ class EvaluationWorker:
                 state["remaining"] -= len(resolved)
             more = state.get("repair") or pending or state.get("next", (0,))[0] < state["pages"]
             stage = "check" if more else "finished"
-        stats = json.loads(group.work.stats())
         status = "ready"
         if stage == "finished":
             status = "parked" if unresolved or state.get("remaining") else "finished"
@@ -384,17 +389,13 @@ class EvaluationWorker:
         for check in checks.values():
             observations["stop_" + check["stop_reason"]] += 1
         observations.update(observed)
-        observations.update(maintenance_slices=int(bool(review)), comparison_positions=comparison_positions,
-                            visible_comparison_positions=visible_positions)
         observations["programs"] = int(status == "finished")
         payload = pack(dict(publication=batch, stamps=stamps, comparisons=comparisons, decisions=final,
                             correction=correction, status=status, stage=stage, pages=pages,
                             gaps=gaps, resolved=resolved if "after" in state else [],
                             progress=state if status != "finished" else None,
-                            counts=dict(guest_calls=stats["calls"] + stats.get("comparison_calls", 0),
-                                        fuel=stats["fuel_used"] + stats.get("comparison_fuel", 0),
-                                        retries=stats["retries"], positions=positions, pairs=pairs,
-                                        reused=reused, checked=len(checks), slices=1, **observations)))
+                            counts=dict(positions=positions, pairs=pairs, reused=reused, checked=len(checks),
+                                        **work_counts(), **observations)))
         return native_workers.frame_advance(lease, payload, staging=staging)
 
 
@@ -408,6 +409,11 @@ class FittedReplay:
         from .state import RecoveryPoints, ensure_durable_directory
 
         self.profile = {}
+        self.sql_profile = None
+        if detailed or timing is not None and timing.enabled:
+            self.sql_profile = Counter({f"sql_{kind}_{key}": 0
+                                        for kind in ("intake", "claim", "reply")
+                                        for key in ("batches", "items", "ns", "commit_ns")})
         self.detailed = detailed
         index_start = time.monotonic_ns() if detailed else None
         self.root = Path(root)
@@ -415,6 +421,7 @@ class FittedReplay:
         ensure_durable_directory(self.root)
         self.rules = tuple(_native.DISCOVERY_REWRITE_RULES if rules is None else rules)
         self.compare_rewrites = compare_rewrites
+        self.execution_target = execution_bytes
         self.saved = None
         self.generation = 0
         self.rejected = []
@@ -459,7 +466,11 @@ class FittedReplay:
                 record, self.saved, self.rejected = self.points.restore(
                     db, self.configuration, projection=(self.index, self.snapshot))
                 self.generation = record["generation"]
+            # Only this staging image is reconstructible. Recovery installs
+            # the sealed work + learner pair and discards any newer WAL tail.
+            # Leave checkpoint, operator inbox and manifest syncs unchanged.
             db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS replay_inputs(id INTEGER PRIMARY KEY CHECK(id=1), config BLOB);
                 CREATE TABLE IF NOT EXISTS proposals_seen(id TEXT PRIMARY KEY, digest TEXT, failed BLOB);
@@ -506,6 +517,20 @@ class FittedReplay:
             self.ledger = WorkLedger(db, **limits)
             # RecoveryPoints verified this exact image before installing it.
             self.ledger.recover()
+            if self.sql_profile is not None:
+                # TEMP triggers see rollback, fan-out, cancellations and
+                # maintenance too. The counters never enter a sealed save.
+                db.executescript("""
+                    CREATE TEMP TABLE flow(added INTEGER, removed INTEGER);
+                    INSERT INTO flow VALUES(0,0);
+                    CREATE TEMP TRIGGER added AFTER INSERT ON main.work_items BEGIN
+                        UPDATE flow SET added=added+1;
+                    END;
+                    CREATE TEMP TRIGGER removed AFTER DELETE ON main.work_items BEGIN
+                        UPDATE flow SET removed=removed+1;
+                    END;
+                """)
+            self.storage_blocked = self._volume_full()
             self.spool = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=self.root)))
             self._resources = stack.pop_all()
 
@@ -518,12 +543,33 @@ class FittedReplay:
     def __exit__(self, *args):
         self.close()
 
+    def _volume_full(self):
+        return bool(self.db.execute(
+            "SELECT 1 FROM work_items WHERE state='parked' AND reason='execution_full' LIMIT 1").fetchone())
+
+    @contextmanager
+    def _batch(self, kind, items):
+        """Measure outer SQLite releases separately from the work inside them."""
+        profile = self.sql_profile if not self.db.in_transaction else None
+        start = time.monotonic_ns() if profile is not None else None
+        with publication_transaction(self.db):
+            yield
+            if profile is not None:
+                release = time.monotonic_ns()
+        if profile is not None and items:
+            end = time.monotonic_ns()
+            profile[f"sql_{kind}_batches"] += 1
+            profile[f"sql_{kind}_items"] += items if isinstance(items, int) else len(items)
+            profile[f"sql_{kind}_ns"] += end - start
+            profile[f"sql_{kind}_commit_ns"] += end - release
+
     def enqueue(self, proposals, *, probes=()):
         """Idempotent by the producing run and cursor. A retry cannot change a fit."""
         start = time.monotonic_ns() if self.detailed else None
         batch = matching.FittedBatch(self.index, self.snapshot, rules=self.rules,
                                     policy=self.configuration["policy"])
-        for proposal in proposals:
+        offers = 0
+        for offers, proposal in enumerate(proposals, 1):
             batch.register(**proposal)
         def unseen(p, failed=False):
             raw = pack(p)
@@ -537,7 +583,7 @@ class FittedReplay:
             return True
 
         count = failures = admitted = 0
-        with publication_transaction(self.db):
+        with self._batch("intake", offers):
             for failure in batch.failed:
                 failures += unseen(failure, True)
             for group in batch.start(prepare=False):
@@ -588,6 +634,7 @@ class FittedReplay:
                 skip = dict(skip_origins=sorted(set(veto["delivered"]) - set(pending.get("origins", ()))),
                             skip_hits=sorted(hits - set(pending.get("survivors", ()))))
         self.ledger.finish(lease)
+        self.count(replaced_groups=1)
         for group in batch.start(prepare=False):
             restored = dict(group_payload(group, group.proposals), epoch=self.publisher.epoch,
                             fallback=veto is None, probes=payload.get("probes", ()), **skip)
@@ -606,6 +653,7 @@ class FittedReplay:
         self.ledger.submit(key, key.encode(), lease.spans, queue="maintenance" if target else "fresh",
                            results=(data,), execution_key=identity, successor=True,
                            allowance=lease.allowance)
+        self.count(original_successors=1)
         if seat:
             self._reserve_visible(key, data, seat)
         if target:
@@ -616,9 +664,19 @@ class FittedReplay:
         self.worker.verifier.validate()
         with publication_transaction(self.db):
             ids = self.db.execute("SELECT id FROM work_items WHERE state='parked' ORDER BY born").fetchall()
-            return sum(self.ledger.activate(key, extra_tiers=extra_tiers) for key, in ids)
+            activated = sum(self.ledger.activate(key, extra_tiers=extra_tiers) for key, in ids)
+        self.storage_blocked = self._volume_full()
+        return activated
+
+    def defer_intake(self, waiting, seats):
+        # Keep accepting contenders while a long job runs alone. During
+        # spill, one waiting job per seat can refill the entire pool.
+        return (self.storage_blocked or self.ledger.draining()
+                or waiting >= seats and self.worker.executions.bytes() > self.execution_target)
 
     def claim(self, owner="local", *, only_review=None):
+        if self.storage_blocked:
+            return None
         if hasattr(self, "service"):
             self.service.before_claim(only_review)
         return self.ledger.claim(owner, review=hasattr(self, "service"), only_review=only_review)
@@ -714,7 +772,13 @@ class FittedReplay:
         def commit(payload, checksum):
             reply = unpack(payload)
             if reply.get("pressure"):
-                raise WorkPressure("execution page storage pressure")
+                # Reducing positions cannot free the execution volume.
+                with publication_transaction(self.db):
+                    self._failed(lease, "execution_full")
+                    self.count(pressure_events=1, execution_full=1)
+                self.storage_blocked = True
+                self._profile_solver(lease)
+                return checksum
             self.worker.verifier.validate()
             sql_start = time.monotonic_ns() if self.detailed else None
             with publication_transaction(self.db):
@@ -835,17 +899,51 @@ class FittedReplay:
         self.dispatch(pool, pool.depth("evaluation") + max(0, free))
 
     def dispatch(self, pool, capacity):
-        while pool.depth("evaluation") < capacity:
-            lease = self.claim("check")
-            if lease is None:
-                break
-            try:
-                job = self.job(lease)
-                pool.submit("evaluation", job)
-            except BaseException:
-                self.ledger.interrupt(lease)
-                raise
+        free = capacity - pool.depth("evaluation")
+        if free > 0 and not self.storage_blocked:
+            leases = []
+            with self._batch("claim", leases):
+                for _ in range(free):
+                    lease = self.claim("check")
+                    if lease is None:
+                        break
+                    leases.append(lease)
+            # Workers can query their pins immediately after submission.
+            # Publish the entire lease set before handing any of it off.
+            for number, lease in enumerate(leases):
+                try:
+                    pool.submit("evaluation", self.job(lease))
+                except BaseException:
+                    self._discard_staging(lease)
+                    with publication_transaction(self.db):
+                        for unissued in leases[number:]:
+                            self.ledger.interrupt(unissued)
+                    raise
         pool.dispatch_checks()
+
+    def _discard_staging(self, lease):
+        path = self.spool / f"{lease.work_id}-{lease.epoch}"
+        path.unlink(missing_ok=True)
+        path.with_suffix(".request").unlink(missing_ok=True)
+
+    def complete_batch(self, replies):
+        """Publish one contiguous run of successful replies in poll order."""
+        try:
+            with self._batch("reply", replies):
+                for job, result in replies:
+                    self.complete(job, result, None)
+        except BaseException:
+            # All savepoints inside this batch have rolled back. Invalidate
+            # only the issued epochs, including unread spill files.
+            self.storage_blocked = self._volume_full()
+            with publication_transaction(self.db):
+                for job, _ in replies:
+                    issued = job["lease"]
+                    lease = self.ledger.get(issued.work_id)
+                    if lease and lease.state == "leased" and lease.epoch == issued.epoch:
+                        self.ledger.interrupt(lease)
+                    self._discard_staging(issued)
+            raise
 
     def job(self, lease):
         path = self.spool / f"{lease.work_id}-{lease.epoch}"
@@ -885,8 +983,7 @@ class FittedReplay:
             self.ledger.interrupt(lease)
             raise
         finally:
-            path.unlink(missing_ok=True)
-            path.with_suffix(".request").unlink(missing_ok=True)
+            self._discard_staging(issued)
 
     def drain(self, *, workers=0):
         if not workers:
@@ -915,12 +1012,20 @@ class FittedReplay:
 
     def stats(self):
         data = Counter(dict(self.db.execute("SELECT key,n FROM evaluation_counts")), **self.ledger.stats())
+        if self.sql_profile is not None:
+            data.update(self.sql_profile)
+            data["work_added"], data["work_removed"] = self.db.execute("SELECT * FROM temp.flow").fetchone()
         for key in ("sparse", "pairs", "positions", "checked", "reused", "extension_calls",
                     "extension_reused", "extension_failures", "guest_calls", "retries", "fuel",
-                    "recipient_pages", "recipient_page_bytes", "recipient_opens"):
+                    "recipient_pages", "recipient_page_bytes", "recipient_opens", "resident_hits",
+                    "reclaimed_bytes", "reclaim_passes", "live_spills", "owner_probes", "page_write_bytes",
+                    "page_decodes", "comparison_guest_calls", "comparison_fuel", "execution_full",
+                    "replaced_groups", "original_successors", "pressure_events", "slices", "programs"):
             data.setdefault(key, 0)
         data["pending_visible"], data["visible_bytes"], data["visible_age"] = self._visible_usage()
-        data["execution_bytes"] = self.worker.executions.bytes()
+        data["execution_bytes"], data["execution_owners"], data["idle_executions"] = self.worker.executions.occupancy()
+        data["execution_target_bytes"] = self.execution_target
+        data["execution_overage_bytes"] = max(0, data["execution_bytes"] - data["execution_target_bytes"])
         data["offered"], data["sampled"], data["used"] = self.db.execute(
             "SELECT offered,sampled,used FROM learning_state").fetchone()
         data["offered_entries"], data["sampled_entries"], data["used_entries"] = self.db.execute(
@@ -942,6 +1047,8 @@ class FittedReplay:
         for reason, n in self.db.execute("""SELECT reason,count(*) FROM work_items WHERE state='parked'
                                            AND reason!='paused' GROUP BY reason"""):
             data["pending_" + reason] += n
+        data.setdefault("pending_execution_full", 0)
+        data["pending_storage_pressure"] += data["pending_execution_full"]
         # Emit a zero when the last suspended recipient clears so a portable
         # interval can distinguish repair from a missing observation.
         for reason in ("fuel_exhausted", "memory_exhausted", "worker_failure", "interrupted", "storage_pressure"):
@@ -1029,6 +1136,8 @@ class CurrentArchive(FittedReplay):
         self.rejected.extend(rejected)
         self.generation = record["generation"]
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.storage_blocked = self._volume_full()
         self.rules = tuple(self.configuration["rules"])
         rewrite_failures.restore_revocations(self)
         self.ledger.recover()

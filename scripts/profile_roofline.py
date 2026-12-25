@@ -443,7 +443,8 @@ def verification_traffic(window, seconds):
         rows = [row for name, row in (details or {}).items() if name.endswith("." + unit)]
         if rows:
             result[unit] = sum(row["total"] for row in rows)
-    if "spill_bytes" in window["counters"]:
-        result["spill_bytes"] = window["counters"]["spill_bytes"]
+    for unit in ("spill_bytes", "page_write_bytes", "reclaimed_bytes"):
+        if unit in window["counters"]:
+            result[unit] = window["counters"][unit]
     return {key: dict(logical_bytes=n, bytes_per_active_second=n / seconds if seconds else None)
             for key, n in result.items()}

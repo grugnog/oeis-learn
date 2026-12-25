@@ -336,7 +336,7 @@ def command(action, state, *, catalog=None, operation="both", scope="once", iden
                             session.complete(job, result, error)
                         pool.dispatch_checks()
                 steps += 1
-                finished = lease is None and not started and identity not in service.scanning
+                finished = session.storage_blocked or (lease is None and not started and identity not in service.scanning)
                 if finished or steps >= CHECKPOINT_SLICES or time.monotonic() >= deadline:
                     checkpoint(session)
                     if finished:

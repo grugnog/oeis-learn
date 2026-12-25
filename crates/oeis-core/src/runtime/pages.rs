@@ -1,12 +1,14 @@
 //! Exact cross-slice executions. The durable evidence, cursors and active
 //! visible answers live with the publisher. These derived pages let a
 //! different worker consume a comparison, probe or sibling's earlier call.
-//! Only the current signed-index page is decoded during an ordered scan.
+//! The resident decoded set is bounded independently of shared storage.
+//! The retention target controls reclaimable pages, never the right of an
+//! admitted owner to finish. SQLite backs every page before releasing its claim.
 use super::{reusable, Execution, ExecutionOwner, Ledger};
 use crate::identity;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::{File, OpenOptions},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -24,6 +26,74 @@ pub(crate) struct PageStore {
     path: PathBuf,
     db: Mutex<Connection>,
     limit: i64,
+    resident: Mutex<Resident>,
+}
+
+struct Cached {
+    binding: String,
+    bucket: String,
+    data: Vec<u8>,
+    answers: Arc<Answers>,
+    charge: usize,
+}
+
+#[derive(Default)]
+struct Resident {
+    budget: usize,
+    bytes: usize,
+    by_seal: HashMap<String, Cached>,
+    fifo: VecDeque<String>,
+    counters: BTreeMap<&'static str, u64>,
+}
+
+impl Resident {
+    fn count(&mut self, name: &'static str, n: u64) {
+        *self.counters.entry(name).or_default() += n;
+    }
+
+    fn insert(
+        &mut self,
+        binding: &str,
+        bucket: &str,
+        data: Vec<u8>,
+        seal: String,
+        answers: &Arc<Answers>,
+    ) {
+        // Charge decoded strings, the serialized witness, map entries and
+        // allocation overhead. Do not retain an oversized page in memory.
+        let charge = 512
+            + binding.len()
+            + bucket.len()
+            + data.capacity()
+            + answers
+                .iter()
+                .map(|((index, _), a)| {
+                    320 + index.capacity()
+                        + a.index.capacity()
+                        + a.outcome.capacity()
+                        + a.value.as_ref().map_or(0, String::capacity)
+                })
+                .sum::<usize>();
+        if charge > self.budget || self.by_seal.contains_key(&seal) {
+            return;
+        }
+        while self.bytes + charge > self.budget {
+            let old = self.fifo.pop_front().unwrap();
+            self.bytes -= self.by_seal.remove(&old).unwrap().charge;
+        }
+        self.fifo.push_back(seal.clone());
+        self.by_seal.insert(
+            seal,
+            Cached {
+                binding: binding.to_owned(),
+                bucket: bucket.to_owned(),
+                data,
+                answers: Arc::clone(answers),
+                charge,
+            },
+        );
+        self.bytes += charge;
+    }
 }
 
 #[derive(Clone)]
@@ -37,8 +107,8 @@ pub(super) struct Pages {
     scope: Scope,
     binding: String,
     bucket: Option<String>,
-    answers: Answers,
-    dirty: BTreeSet<(String, u64)>,
+    answers: Arc<Answers>,
+    dirty: bool,
 }
 
 // Canonical decimal strings partition signed indices into pages of 100.
@@ -52,7 +122,10 @@ fn lock(path: &Path) -> Result<File> {
         .create(true)
         .append(true)
         .open(path)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => PRESSURE.into(),
+            _ => e.to_string(),
+        })?;
     file.lock().map_err(|e| e.to_string())?;
     Ok(file)
 }
@@ -83,6 +156,9 @@ impl Drop for BindingClaim {
 }
 
 fn sql(error: rusqlite::Error) -> String {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+        return PRESSURE.into();
+    }
     format!("execution page store: {error}")
 }
 
@@ -95,7 +171,7 @@ fn usage(db: &Connection) -> Result<i64> {
 
 impl PageStore {
     #[cfg(feature = "pyo3")]
-    pub(crate) fn open(path: &str, limit: i64) -> Result<Arc<Self>> {
+    pub(crate) fn open(path: &str, limit: i64, resident_bytes: usize) -> Result<Arc<Self>> {
         if path.is_empty() || limit <= 0 {
             return Err("expected an execution store and a positive budget".into());
         }
@@ -106,7 +182,7 @@ impl PageStore {
         if db
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .map_err(sql)?
-            < 2
+            < 3
         {
             let _init = lock(&path.with_extension("init.lock"))?;
             db.execute_batch("
@@ -154,7 +230,9 @@ impl PageStore {
                 CREATE TRIGGER IF NOT EXISTS new_consumer AFTER INSERT ON owners BEGIN
                     DELETE FROM idle WHERE id=new.id;
                 END;
-                PRAGMA user_version=2;
+                CREATE TABLE IF NOT EXISTS cleanup(singleton INTEGER PRIMARY KEY, next INTEGER);
+                INSERT OR IGNORE INTO cleanup VALUES(1,0);
+                PRAGMA user_version=3;
                 COMMIT;").map_err(sql)?;
         }
         db.execute_batch(
@@ -165,12 +243,38 @@ impl PageStore {
             path,
             db: Mutex::new(db),
             limit,
+            resident: Mutex::new(Resident {
+                budget: resident_bytes,
+                ..Resident::default()
+            }),
         }))
     }
 
     #[cfg(feature = "pyo3")]
     pub(crate) fn bytes(&self) -> Result<i64> {
         usage(&self.db.lock().unwrap())
+    }
+
+    #[cfg(feature = "pyo3")]
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.resident.lock().unwrap().bytes
+    }
+
+    #[cfg(feature = "pyo3")]
+    pub(crate) fn take_counters(&self) -> BTreeMap<&'static str, u64> {
+        std::mem::take(&mut self.resident.lock().unwrap().counters)
+    }
+
+    #[cfg(feature = "pyo3")]
+    pub(crate) fn occupancy(&self) -> Result<(i64, i64, i64)> {
+        let db = self.db.lock().unwrap();
+        db.query_row(
+            "SELECT bytes, (SELECT count(*) FROM owners), (SELECT count(*) FROM idle)
+                      FROM usage WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(sql)
     }
 
     /// An unreferenced program may contain millions of answers. Bound the
@@ -188,6 +292,7 @@ impl PageStore {
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql)?;
+            let before = usage(&tx)?;
             // Another worker can have registered the program since the read.
             tx.execute(
                 "DELETE FROM pages WHERE id=?1 AND EXISTS(SELECT 1 FROM idle WHERE id=?1)
@@ -201,7 +306,12 @@ impl PageStore {
                 [&id],
             )
             .map_err(sql)?;
+            let released = before - usage(&tx)?;
             tx.commit().map_err(sql)?;
+            self.resident
+                .lock()
+                .unwrap()
+                .count("reclaimed_bytes", released as u64);
         }
         Ok(true)
     }
@@ -227,6 +337,11 @@ impl Scope {
                 return Ok(false);
             };
             cursor = last.clone();
+            self.store
+                .resident
+                .lock()
+                .unwrap()
+                .count("owner_probes", links.len() as u64);
             let live: BTreeSet<_> = lookup(links.iter().map(|(work, _)| work.clone()).collect())?
                 .into_iter()
                 .collect();
@@ -239,6 +354,7 @@ impl Scope {
                 let tx = db
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(sql)?;
+                let before = usage(&tx)?;
                 let mut delete = tx
                     .prepare("DELETE FROM owners WHERE work=? AND id=?")
                     .map_err(sql)?;
@@ -246,7 +362,13 @@ impl Scope {
                     delete.execute(params![work, id]).map_err(sql)?;
                 }
                 drop(delete);
+                let released = before - usage(&tx)?;
                 tx.commit().map_err(sql)?;
+                self.store
+                    .resident
+                    .lock()
+                    .unwrap()
+                    .count("reclaimed_bytes", released as u64);
             }
             // A dead link need not release its program. Continue looking for
             // more until the actual allocation fits, including the new page.
@@ -256,28 +378,45 @@ impl Scope {
         }
     }
 
-    /// Charge every change, including growth of a previously opened page.
-    /// Roll back before asking about consumers. Recheck the budget in the
-    /// same transaction as the eventual write, even after competing flushes.
-    fn write(&self, edit: impl Fn(&Connection) -> Result<()>) -> Result<()> {
-        loop {
-            let target = {
-                let mut db = self.store.db.lock().unwrap();
-                let tx = db
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
+    /// Spill live pages instead of rejecting or replaying a guest call.
+    /// Coordinate sweeps across connections so an all-live working set
+    /// cannot cause a scan on every flush. Ask about liveness only after
+    /// committing, outside the connection and SQLite writer locks.
+    fn write(&self, edit: impl FnOnce(&Connection) -> Result<()>) -> Result<()> {
+        let limit = self.store.limit;
+        let sweep = {
+            let mut db = self.store.db.lock().unwrap();
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql)?;
+            edit(&tx)?;
+            let size = usage(&tx)?;
+            let due = size > limit
+                && tx
+                    .execute(
+                        "UPDATE cleanup SET next=? WHERE singleton=1 AND next<=?",
+                        params![size.saturating_add((limit / 8).max(1)), size],
+                    )
+                    .map_err(sql)?
+                    != 0;
+            tx.commit().map_err(sql)?;
+            due
+        };
+        if sweep {
+            let met = self.reclaim(limit)?;
+            if met {
+                self.store
+                    .db
+                    .lock()
+                    .unwrap()
+                    .execute("UPDATE cleanup SET next=0 WHERE singleton=1", [])
                     .map_err(sql)?;
-                let before = usage(&tx)?;
-                edit(&tx)?;
-                let after = usage(&tx)?;
-                if after <= self.store.limit {
-                    return tx.commit().map_err(sql);
-                }
-                self.store.limit - (after - before)
-            };
-            if target < 0 || !self.reclaim(target)? {
-                return Err(PRESSURE.into());
             }
+            let mut resident = self.store.resident.lock().unwrap();
+            resident.count("reclaim_passes", 1);
+            resident.count("live_spills", u64::from(!met));
         }
+        Ok(())
     }
 }
 
@@ -322,8 +461,8 @@ impl Pages {
             scope: scope.clone(),
             binding,
             bucket: None,
-            answers: BTreeMap::new(),
-            dirty: BTreeSet::new(),
+            answers: Arc::default(),
+            dirty: false,
         })
     }
 
@@ -340,7 +479,7 @@ impl Pages {
     /// An unsealed bucket has no authority, even if part of it parses. Leave
     /// the durable owner and source cursor untouched and recompute on demand.
     /// The next flush atomically replaces only the damaged bucket.
-    fn read(&self, db: &Connection, key: &str) -> Result<Answers> {
+    fn read(&self, db: &Connection, key: &str) -> Result<Arc<Answers>> {
         let row = db
             .query_row(
                 "SELECT data,seal FROM pages WHERE id=? AND bucket=?",
@@ -349,12 +488,25 @@ impl Pages {
             )
             .optional();
         let (data, seal) = match row {
-            Ok(None) | Err(rusqlite::Error::InvalidColumnType(..)) => return Ok(Answers::new()),
+            Ok(None) | Err(rusqlite::Error::InvalidColumnType(..)) => return Ok(Arc::default()),
             Err(error) => return Err(sql(error)),
             Ok(Some(row)) => row,
         };
+        {
+            // A seal alone cannot detect a damaged blob with the old seal.
+            // Recheck the exact bytes and identity even for same-process hits.
+            let mut resident = self.scope.store.resident.lock().unwrap();
+            if let Some(page) = resident.by_seal.get(&seal) {
+                if page.binding == self.binding && page.bucket == key && page.data == data {
+                    let answers = Arc::clone(&page.answers);
+                    resident.count("resident_hits", 1);
+                    return Ok(answers);
+                }
+            }
+            resident.count("page_decodes", 1);
+        }
         if self.seal(key, &data)? != seal {
-            return Ok(Answers::new());
+            return Ok(Arc::default());
         }
         let rows: Vec<(u64, Execution)> =
             serde_json::from_slice(&data).map_err(|e| e.to_string())?;
@@ -370,41 +522,46 @@ impl Pages {
                 return Err("conflicting execution page".into());
             }
         }
+        let answers = Arc::new(answers);
+        self.scope
+            .store
+            .resident
+            .lock()
+            .unwrap()
+            .insert(&self.binding, key, data, seal, &answers);
         Ok(answers)
     }
 
     fn flush(&mut self) -> Result<()> {
-        if self.dirty.is_empty() {
+        if !self.dirty {
             return Ok(());
         }
+        // BindingClaim spans load, execution and flush. No other writer
+        // can add answers to this binding in between. Serialize and seal
+        // outside the short writer transaction.
         let key = self.bucket.as_deref().expect("dirty page has a key");
+        let data = serde_json::to_vec(
+            &self
+                .answers
+                .iter()
+                .map(|((_, fuel), answer)| (fuel, answer))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| e.to_string())?;
+        let seal = self.seal(key, &data)?;
         self.scope.write(|db| {
-            let mut merged = self.read(db, key)?;
-            for k in &self.dirty {
-                let answer = &self.answers[k];
-                if merged
-                    .insert(k.clone(), answer.clone())
-                    .is_some_and(|saved| &saved != answer)
-                {
-                    return Err("conflicting execution page".into());
-                }
-            }
-            let data = serde_json::to_vec(
-                &merged
-                    .iter()
-                    .map(|((_, fuel), answer)| (fuel, answer))
-                    .collect::<Vec<_>>(),
-            )
-            .map_err(|e| e.to_string())?;
-            let seal = self.seal(key, &data)?;
             db.execute(
-                "INSERT OR REPLACE INTO pages VALUES(?,?,?,?)",
+                "INSERT INTO pages VALUES(?,?,?,?) ON CONFLICT(id,bucket)
+                 DO UPDATE SET data=excluded.data,seal=excluded.seal",
                 params![self.binding, key, data, seal],
             )
             .map_err(sql)?;
             Ok(())
         })?;
-        self.dirty.clear();
+        let mut resident = self.scope.store.resident.lock().unwrap();
+        resident.count("page_write_bytes", data.len() as u64);
+        resident.insert(&self.binding, key, data, seal, &self.answers);
+        self.dirty = false;
         Ok(())
     }
 
@@ -519,8 +676,8 @@ impl ExecutionOwner {
         }
         let (answer, used) = self.prepared.execute_budget(index, fuel);
         if reusable(&answer) {
-            pages.dirty.insert(key.clone());
-            pages.answers.insert(key, answer.clone());
+            pages.dirty = true;
+            Arc::make_mut(&mut pages.answers).insert(key, answer.clone());
         }
         (answer, used, true)
     }
@@ -553,4 +710,20 @@ impl ExecutionOwner {
         let (answer, _, called) = self.auxiliary(index);
         (answer, called)
     }
+}
+
+#[test]
+fn only_a_real_sqlite_capacity_error_suspends_execution() {
+    // Exercise SQLITE_FULL without touching the host volume or other workers.
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA page_size=4096; PRAGMA max_page_count=2; CREATE TABLE sample(data BLOB);",
+    )
+    .unwrap();
+    let full = db
+        .execute("INSERT INTO sample VALUES(zeroblob(8192))", [])
+        .unwrap_err();
+    assert_eq!(sql(full), PRESSURE);
+    let missing = db.execute("DELETE FROM absent", []).unwrap_err();
+    assert_ne!(sql(missing), PRESSURE);
 }

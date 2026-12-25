@@ -510,7 +510,7 @@ def test_concurrent_execution_pages_share_guest_calls_and_warm_reads_need_no_wri
             assert not any(called for _, called in answers)
 
 
-def test_all_live_page_growth_parks_then_recovers_without_dropping_visible_pins(catalog, tmp_path):
+def test_live_pages_spill_and_survive_the_same_budget_restart(catalog, tmp_path):
     from oeis_learn.evaluation import FittedReplay, unpack
 
     root = catalog({LONG: [(i, i) for i in range(300)]})
@@ -518,24 +518,51 @@ def test_all_live_page_growth_parks_then_recovers_without_dropping_visible_pins(
     proposal = dict(run="pressure", cursor=1, entry=LONG, solver="fast", model_version=1,
                     policy="fit", origin=attribution.origin("model"), rng_ref="seed",
                     structure=IDENTITY, assignment=[])
-    with FittedReplay(root, state, rules=[], slice_limit=25, execution_bytes=5000) as run:
+    options = dict(rules=[], slice_limit=25, execution_bytes=5000)
+    with FittedReplay(root, state, **options) as run:
         run.enqueue([proposal])
-        run.drain()
-        assert run.stats()["pending_storage_pressure"] == 1
-        assert 0 < run.stats()["execution_bytes"] == run.worker.executions.bytes() <= 5000
-        work, = run.db.execute("SELECT id FROM work_items WHERE state='parked'").fetchone()
+        while run.stats()["execution_bytes"] <= options["execution_bytes"]:
+            assert run.step()
+        work, = run.db.execute("SELECT id FROM work_items").fetchone()
         saved = run.ledger.get(work)
         assert saved.cursor > 1 and unpack(saved.results[1])["remaining"] == 1
-        page, = run.db.execute("SELECT data FROM work_pages WHERE work=?", (work,)).fetchone()
-        assert unpack(page)[0] == [LONG]
+        assert not run.defer_intake(1, 2) and run.defer_intake(2, 2)
         assert not run.publisher.training().entry_ids
         run.save({})
-    with FittedReplay(root, state, rules=[], slice_limit=25, restore=True) as run:
+    with FittedReplay(root, state, restore=True, **options) as run:
         assert run.ledger.get(work).results == saved.results
-        assert run.retry() == 1
+        run.enqueue([dict(proposal, cursor=n, structure="(program (return (param.get p0)))",
+                          assignment=[str(n)]) for n in range(2, 10)])
         run.drain()
-        assert run.stats()["guest_calls"] == 300
-        assert not run.stats()["pending"] and run.publisher.training().entry_ids == [LONG]
+        counts = run.stats()
+        assert counts["programs"] == 9 and not counts["pending"]
+        assert not counts["pressure_events"] and counts["reclaimed_bytes"] > 0
+        assert counts["guest_calls"] == 300 + 8 * 20
+        assert run.publisher.training().entry_ids == [LONG]
+
+
+def test_worker_cache_authenticates_hot_entries_and_bounds_residence(catalog, tmp_path):
+    root = catalog({LONG: [(i, i) for i in range(40)]})
+    group, _ = group_for(root, tmp_path, LONG)
+    store = _native.ExecutionPages(str(tmp_path / "shared.sqlite"), 5000, resident_bytes=24000)
+    group.work.share(store, "active")
+    indices = list(map(str, range(20)))
+    def predict():
+        return json.loads(group.work.predict(indices))
+    assert all(call for _, call in predict())
+    assert not any(call for _, call in predict())
+    assert store.take_counters()["resident_hits"] > 0
+    # Keep the second SQLite implementation out of the worker process.
+    import subprocess
+    import sys
+    subprocess.run([sys.executable, "-c",
+        "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); db.execute(\"UPDATE pages SET data=x'0102'\"); db.commit()",
+        str(tmp_path / "shared.sqlite")], check=True, timeout=10)
+    assert all(call for _, call in predict())
+    for i in range(1, 10):
+        indices = list(map(str, range(100*i, 100*i + 20)))
+        predict()
+    assert 0 < store.resident_bytes() <= 24000
 
 
 def test_trainer_resume_rebuilds_damaged_execution_bucket_and_keeps_neighbor(catalog, tmp_path):

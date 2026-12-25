@@ -280,6 +280,10 @@ impl ComparisonWindow {
     fn checkpoint(&self) -> PyResult<String> {
         self.0.lock().unwrap().checkpoint().map_err(err)
     }
+
+    fn completed(&self, py: Python<'_>, checkpoint: &str) -> PyResult<String> {
+        py.detach(|| json(&self.0.lock().unwrap().completed(checkpoint)?)).map_err(err)
+    }
 }
 
 #[pyclass]

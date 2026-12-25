@@ -16,6 +16,7 @@ use std::{
 };
 
 const CACHE_BYTES: i64 = 128 << 20;
+const RESIDENT_BYTES: usize = 8 << 20;
 
 #[pyclass(frozen)]
 pub(crate) struct ExecutionPages(Arc<PageStore>);
@@ -23,11 +24,23 @@ pub(crate) struct ExecutionPages(Arc<PageStore>);
 #[pymethods]
 impl ExecutionPages {
     #[new]
-    #[pyo3(signature = (path, max_bytes=CACHE_BYTES))]
-    fn new(py: Python<'_>, path: &str, max_bytes: i64) -> PyResult<Self> {
-        py.detach(|| PageStore::open(path, max_bytes))
+    #[pyo3(signature = (path, max_bytes=CACHE_BYTES, resident_bytes=RESIDENT_BYTES))]
+    fn new(py: Python<'_>, path: &str, max_bytes: i64, resident_bytes: usize) -> PyResult<Self> {
+        py.detach(|| PageStore::open(path, max_bytes, resident_bytes))
             .map(Self)
             .map_err(error)
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.0.resident_bytes()
+    }
+
+    fn take_counters(&self) -> BTreeMap<&'static str, u64> {
+        self.0.take_counters()
+    }
+
+    fn occupancy(&self, py: Python<'_>) -> PyResult<(i64, i64, i64)> {
+        py.detach(|| self.0.occupancy()).map_err(error)
     }
 
     fn bytes(&self, py: Python<'_>) -> PyResult<i64> {
@@ -250,7 +263,13 @@ impl Evaluation {
         let store = if let Ok(pages) = path.extract::<PyRef<'_, ExecutionPages>>() {
             pages.0.clone()
         } else {
-            ExecutionPages::new(path.py(), &path.extract::<String>()?, CACHE_BYTES)?.0
+            ExecutionPages::new(
+                path.py(),
+                &path.extract::<String>()?,
+                CACHE_BYTES,
+                RESIDENT_BYTES,
+            )?
+            .0
         };
         let lookup = live.map(|callback| {
             Arc::new(move |candidates: Vec<String>| {

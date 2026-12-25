@@ -376,17 +376,30 @@ def test_full_comparison_restarts_with_the_same_pair_and_verified_source(catalog
     assert final["published"] == 41 and final["supplemental"] == 1
     assert "eligible" not in final["replacement"]
     assert proposal["rewrite"]["disposition"] == "unchecked"
+    # The warm path must validate against the same fresh pair without
+    # opening either execution owner or installing rejected progress.
+    fresh = rewrite.FullComparison(reader, group, proposal, entry, supplemental=["42"])
+    assert fresh.completed(saved) is None
+    assert fresh.completed(pair.checkpoint()) == final
+    damaged = json.loads(pair.checkpoint())
+    damaged[1]["original"]["matched"] += 1
+    with pytest.raises(ValueError, match="checkpoint"):
+        fresh.completed(json.dumps(damaged))
+    assert fresh.advance(23) == head
     again = rewrite.FullComparison(reader, group, proposal, entry, supplemental=["42"], checkpoint=saved)
     assert again.advance(19) == final
     with pytest.raises(ValueError, match="checkpoint"):
         rewrite.FullComparison(reader, group, proposal, entry, checkpoint=saved)
     with pytest.raises(ValueError, match="supplemental"):
         rewrite.FullComparison(reader, group, proposal, entry, supplemental=["39"])
+    stale_hit = rewrite.FullComparison(reader, group, proposal, entry, supplemental=["42"])
     stale = rewrite.FullComparison(reader, group, proposal, entry)
     stale.advance(1)
     next((root / "git-bfiles").iterdir()).write_bytes(b"0 0\n")
     with pytest.raises(ValueError, match="changed"):
         stale.advance(41)
+    with pytest.raises(ValueError, match="changed"):
+        stale_hit.completed(pair.checkpoint())
 
 
 def test_current_discovery_rates_include_pauses_separate_losses_and_reject_resets():

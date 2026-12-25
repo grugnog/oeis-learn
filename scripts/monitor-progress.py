@@ -301,6 +301,8 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
                    if verification.get("pending_" + key)]
         if blocked:
             lines.append("Suspended   " + "   ·   ".join(blocked))
+        if verification.get("pending_execution_full"):
+            lines.append("Execution storage full. Free space and resume with --retry-verification.")
         if "arrivals" in verification:
             checks = verification.get("checked", 0)
             calls = verification.get("guest_calls", 0)

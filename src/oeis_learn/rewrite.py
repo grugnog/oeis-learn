@@ -318,6 +318,9 @@ class FullComparison:
     def checkpoint(self):
         return self._window.checkpoint()
 
+    def completed(self, checkpoint):
+        return json.loads(self._window.completed(checkpoint))
+
 
 FULL_COMPARISON = "full-comparison/v2"
 
@@ -470,7 +473,9 @@ def _comparison_seal(group, delta, state):
 def _compare_slice(reader, group, proposal, entry, saved, allowance, cache):
     """Only reuse fully settled records under the freshly authenticated context."""
     pair = FullComparison(reader, group, proposal, entry, checkpoint=saved)
-    prior = json.loads(pair.checkpoint())[1]
+    # Construction authenticated a supplied cursor. Reuse it without
+    # serializing and sealing the same progress again for every slice.
+    prior = json.loads(saved if saved is not None else pair.checkpoint())[1]
     history = proposal["rewrite"]
     key = [prior["identity"], prior["source"], group.snapshot, group.policy,
            history["version"], history["rules"], history["guest_sha256"],
@@ -479,9 +484,8 @@ def _compare_slice(reader, group, proposal, entry, saved, allowance, cache):
         hit = cache.get(FULL_COMPARISON, key)
         if hit is not None:
             try:
-                restored = FullComparison(reader, group, proposal, entry, checkpoint=hit)
-                record = restored.advance(1) if json.loads(hit)[1]["complete"] else None
-                if record and record["complete"] and record["disposition"] != "inconclusive":
+                record = pair.completed(hit)
+                if record is not None:
                     return record, "reused", 0, None
             except (ValueError, KeyError, IndexError, TypeError):
                 pass

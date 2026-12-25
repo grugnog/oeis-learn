@@ -979,3 +979,54 @@ delivered the 36 proposals in two waves of 18 and recovered exactly the
 Keep cross-wave reuse and the ordinary slice size pending the
 [workstation check](#workstation-decision). No wall-time ranking or
 device acceptance follows from this control.
+
+## First HIP worker profile and storage failure (T142, T257)
+
+The bounded reader and offline rebuild verified the single system pass
+at [25c1f2ab](https://github.com/grugnog/oeis-learn/commit/25c1f2abe4ada1a568afb8a47b8ab3143ec95a64).
+The ZIP SHA-256 was
+`a99376adaab68bcda6b1c04646ff7a9a073d31175f7277669daaa391b3641019`.
+Profile `f09cfa111e055f7c836ce23f70e235471d1a250bb7424bfae8a514d46b5389e7`
+used gfx1151, the reference writer without fallback, full matching
+and automatic 2/12/12 workers. Attempt 1 verified the source and saved
+private generation 2 from generation 1 with zero worker failures.
+Requested 2.75 minutes. Warmup took 78.12 s and measurement 91.82 s
+(2.83 minutes together). The recorded attempt took 2.98 minutes through
+sealing, excluding setup. The single 19-report interval supports a
+capacity decision. It supplies neither a paired speed comparison nor
+a mature archive yield estimate.
+
+| Observation | Result |
+| --- | ---: |
+| Submissions / optimizer updates | 1,733 / 27 |
+| Fitted arrivals / new groups / finished programs | 1,074 / 629 / 5 |
+| Check worker service, first 25.63 s / last 61.04 s | 50.0% / 2.9% |
+| Pending / runnable at endpoints | 113 → 738 / 98 → 95 |
+| Parked / parked for storage at endpoints | 15 → 643 / 0 → 628 |
+| Logical execution bytes | 127,005,023 → 134,217,727 |
+| Oldest age in ticks / pending recipient checks | 20,002 → 44,625 / 70,388 → 73,908 |
+| Check worker replies / accepted slices / pressure events | 12,007 / 5,794 / 6,213 |
+| Coordinator result handling, wall / thread CPU | 88.14 s / 12.06 s |
+| Full comparison positions / qualification pairs | 1,454,462 / 26,896 |
+
+The queue change of 625 equals 628 more parked and three fewer runnable.
+The first report already contained eight entries, with no new firsts
+during measurement. The input and terminal group counters leave a
+one-group difference from the queue change. A replacement can split
+into multiple originals. The old archive lacks that transition count.
+Mean sampled GPU busy was 0.62%. At least 113 GiB RAM and 318 GiB disk
+remained free. The 128 MiB execution limit stranded even short work.
+The cgroup recorded 29.93 s of full I/O pressure across the sampled
+90.88 s. This overlaps other clocks. It cannot attribute coordinator
+wait time to specific SQLite calls.
+
+On the same implementation, a local 300-position identity with a
+5,000-byte execution limit held 4,949 bytes. Eight unrelated simple
+programs completed alone, but none completed behind that owner. A retry
+on the same save and budget left all nine parked. Allowing more space
+and retrying completed all nine. Tracing just the eight arrivals gave
+24 versus 226 syncs on the working database WAL. The earlier pressure
+test had increased the allowance at restart and missed this case.
+
+**Hold acceptance.** Fix progress locally, preserve full coverage and
+repeat only the one short device interval to check actual overlap.

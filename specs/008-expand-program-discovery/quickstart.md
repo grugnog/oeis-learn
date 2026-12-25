@@ -269,7 +269,9 @@ the managed catalog, or `OEIS_CATALOG` (default `$HOME/oeis-corpus-001`).
 Keep the checkout at the study revision until the command finishes.
 
 ```bash
-python3 specs/008-expand-program-discovery/study/worker_profile.py
+git switch 008-expand-program-discovery &&
+git pull --ff-only origin 008-expand-program-discovery &&
+python3 specs/008-expand-program-discovery/study/worker_profile.py --output "$HOME/oeis-worker-profile-15"
 ```
 
 The wrapper validates the latest compact model against the completed
@@ -295,9 +297,18 @@ Use Ctrl-C to stop and the identical command to resume the same study.
 A completed pass is reusable. A partial pass gets a fresh copy. A changed
 model or build needs a new output directory. Keep the private seed and
 logs on the workstation. Inspect the summary, then share only
-`$HOME/oeis-worker-profile/profile/review.zip`. Short windows are
+`$HOME/oeis-worker-profile-15/profile/review.zip`. Short windows are
 expected to say **limited**. The [decision record](results.md#workstation-decision)
 explains what to check before drawing conclusions.
+
+The [earlier system pass](results.md#first-hip-worker-profile-and-storage-failure-t142-t257)
+identified a storage stall. Use a fresh directory for the repeat. Keep
+the first receipt for comparison. Inspect completed programs, recipient
+checks, deferrals, pending age, parked reasons, execution page reuse and
+coordinator commit time alongside GPU activity. A rise in execution bytes
+above the retention target can be normal while live work progresses.
+A full volume requires freeing space before retrying verification.
+Do not start an extra arm to compensate for a short or quiet interval.
 
 For a local mechanics check use the stopped fixture and a fresh output.
 

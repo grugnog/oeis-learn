@@ -778,3 +778,117 @@ def test_long_rewrite_seeks_by_page_across_checkpoint(catalog, tmp_path):
         assert arc.stats()["recipient_pages"] > 3 and arc.stats()["recipient_opens"] >= 130
         assert arc.publisher.training().entry_ids == entries
         assert arc.db.execute("SELECT count(*) FROM work_pages").fetchone() == (0,)
+
+
+def test_execution_full_parks_once_without_shrinking_the_slice(catalog, tmp_path, monkeypatch):
+    root = catalog({ENTRY: [(i, i) for i in range(300)]})
+    path = tmp_path / "state"
+    with FittedReplay(root, path, slice_limit=25) as live:
+        live.enqueue([proposal()])
+        assert live.step()
+        original = live.worker._advance
+
+        def full(*args, **kwargs):
+            raise BufferError("execution page storage pressure")
+
+        monkeypatch.setattr(live.worker, "_advance", full)
+        live.drain()
+        assert live.stats()["pressure_events"] == 1
+        assert live.stats()["pending_storage_pressure"] == 1
+        item, = live.db.execute("SELECT id FROM work_items").fetchone()
+        assert live.ledger.get(item).limit == 25 and live.defer_intake(0, 2)
+        assert live.storage_blocked
+        assert not live.publisher.training().entry_ids
+        monkeypatch.setattr(live.worker, "_advance", original)
+        live.save({})
+    with FittedReplay(root, path, restore=True, slice_limit=25) as resumed:
+        assert resumed.storage_blocked
+        assert resumed.retry() == 1
+        assert not resumed.storage_blocked
+        resumed.drain()
+        assert resumed.stats()["programs"] == 1
+        assert resumed.publisher.training().entry_ids == [ENTRY]
+
+
+def test_claim_and_reply_batches_do_not_expose_uncommitted_work(catalog, tmp_path, monkeypatch):
+    root = catalog({ENTRY: [(i, i) for i in range(30)]})
+    state = tmp_path / "run"
+    jobs = []
+
+    class Pool:
+        def depth(self, stage):
+            return len(jobs)
+
+        def submit(self, stage, job):
+            assert not live.db.in_transaction
+            assert reader.execute("SELECT count(*) FROM work_items WHERE state='leased'").fetchone() == (3,)
+            if len(jobs) == 1:
+                raise OSError("broken queue")
+            jobs.append(job)
+
+        def dispatch_checks(self):
+            assert not live.db.in_transaction
+
+    incoming = [dict(proposal(i, "(program (return (param.get p0)))"), assignment=[str(i)]) for i in (1, 2, 3)]
+    with FittedReplay(root, state, detailed=True) as live, closing(sqlite3.connect(state / "current.sqlite")) as reader:
+        assert live.enqueue(incoming) == 3
+        live.save({})
+        with pytest.raises(OSError, match="broken queue"):
+            live.dispatch(Pool(), 3)
+        assert live.stats()["leased"] == 1 and live.stats()["ready"] == 2
+        monkeypatch.setattr(Pool, "submit", lambda _, stage, job: jobs.append(job))
+        live.dispatch(Pool(), 3)
+        answers = [(job, (live.execute(job["lease"]), 1, 1)) for job in jobs]
+        complete = live.complete
+
+        def fail_second(job, *args):
+            assert reader.execute("SELECT count(*) FROM work_items WHERE state='leased'").fetchone() == (3,)
+            if job is jobs[1]:
+                raise RuntimeError("interrupt commit")
+            complete(job, *args)
+
+        monkeypatch.setattr(live, "complete", fail_second)
+        with pytest.raises(RuntimeError, match="interrupt commit"):
+            live.complete_batch(answers)
+        assert live.stats()["ready"] == 3 and not live.stats()["slices"]
+        assert live.stats()["work_added"] == 3 and not live.stats()["work_removed"]
+        assert not live.feedback_ready()
+        assert live.stats()["sql_claim_batches"] == 2
+        assert live.db.execute("PRAGMA synchronous").fetchone() == (1,)
+    with FittedReplay(root, state, restore=True, detailed=True) as live:
+        jobs.clear()
+        live.dispatch(Pool(), 3)
+        live.complete_batch([(job, (live.execute(job["lease"]), 1, 1)) for job in jobs])
+        assert live.stats()["sql_reply_batches"] == 1
+        assert live.stats()["sql_reply_items"] == live.stats()["slices"] == 3
+        assert 0 < live.stats()["sql_reply_commit_ns"] <= live.stats()["sql_reply_ns"]
+        live.drain()
+        assert live.stats()["programs"] == 3 and not live.ledger.pending()
+        assert live.stats()["work_removed"] == 3 and not live.stats()["work_added"]
+    with FittedReplay(root, state, restore=True) as live:
+        assert "sql_reply_batches" not in live.stats()
+        assert live.stats()["ready"] == 3  # Ignore an unsealed working tail.
+
+
+def test_volume_full_stops_training_until_explicit_repair(catalog, tmp_path, monkeypatch, capsys):
+    import signal
+    from oeis_learn import cli
+    from oeis_learn.run import Run
+
+    root = catalog({ENTRY: [(i, i) for i in range(30)]})
+    path = tmp_path / "train"
+    options = dict(current=True, fast_workers=1, solver_workers=1, check_workers=1)
+    with closing(Run(root, path, "cpu", **options)) as run:
+        run.archive.enqueue([proposal()])
+        run.archive._failed(run.archive.claim(), "execution_full")
+        run.save()
+    monkeypatch.setattr(signal, "signal", lambda *args: None)
+    args = ["run", "--catalog", str(root), "--state", str(path), "--device", "cpu",
+            "--fast-workers", "1", "--solver-workers", "1", "--check-workers", "1"]
+    with monkeypatch.context() as guard:
+        guard.setattr(Run, "batch", lambda *_: pytest.fail("intake while out of space"))
+        assert cli.main(args) == 1
+        assert "--retry-verification" in capsys.readouterr().err
+    assert cli.main([*args, "--drain", "--retry-verification"]) == 0
+    with CurrentArchive(root, path) as restored:
+        assert not restored.ledger.pending() and restored.entry_ids == [ENTRY]

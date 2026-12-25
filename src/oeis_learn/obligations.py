@@ -431,10 +431,13 @@ class WorkLedger:
             self._store(item, self._transition(item, "interrupted"))
 
     def failed(self, lease, reason):
-        """Discard only tentative work. Halve the slice until a single unit fails on retry."""
+        """Shrink a failed handoff. A full store needs repair at the same cursor."""
         with publication_transaction(self.db):
             item = self._owned(lease)
             retry = self._transition(item, "interrupted")
+            if reason == "execution_full":
+                self._store(item, replace(retry, state="parked", reason=reason))
+                return
             if item.limit == 1 and item.attempt > 1:
                 retry = replace(retry, state="parked")
             self._store(item, replace(retry, reason=reason, limit=max(1, item.limit // 2)))

@@ -384,16 +384,21 @@ GAUGES = ("pending", "pending_checks", "pending_layouts", "ready", "leased", "pa
           "blocked", "blocked_bytes", "runnable", "oldest_age", "possible_extensions",
           "pending_unavailable", "pending_stale", "pending_fuel_exhausted", "pending_memory_exhausted",
           "pending_interrupted", "pending_worker_failure", "pending_storage_pressure",
-          "pending_visible", "visible_bytes", "visible_age", "execution_bytes")
+          "pending_visible", "visible_bytes", "visible_age", "execution_bytes", "pending_execution_full",
+          "execution_owners", "idle_executions", "execution_target_bytes", "execution_overage_bytes")
 REVIEWS = ("completed", "remaining", "unavailable", "stale", "reserved")
 WORK = set("""guest_calls fuel positions pairs checked retries reused slices arrivals failed_fits
 groups programs visible_recipients exclusions unresolved sparse spill_bytes pressure_events
+execution_full resident_hits page_decodes page_write_bytes owner_probes reclaimed_bytes reclaim_passes live_spills
+comparison_guest_calls comparison_fuel work_added work_removed replaced_groups original_successors
 extension_calls extension_reused extension_failures comparison_positions visible_comparison_positions
 recipient_pages recipient_page_bytes recipient_opens
 maintenance_slices offered sampled used offered_entries sampled_entries used_entries
 first_historical first_current restoration withdrawal
 improvement alternative repeat losses reclassifications exhausted source_limited
 catch_up coordinated""".split())
+SQL_PHASES = ("intake", "claim", "reply")
+WORK.update(f"sql_{phase}_{unit}" for phase in SQL_PHASES for unit in ("batches", "items", "ns", "commit_ns"))
 STOPS = {"stop_" + key for key in """source_end source_limited invalid_operation mismatch
 source_conflict source_unavailable memory_exhausted fuel_exhausted worker_interrupted worker_failure""".split()}
 QUEUES = {"fresh", "group", "visible", "check", "rare", "maintenance", "catalog", "review", "compare"}
@@ -612,6 +617,17 @@ def verification_summary(q, seconds):
         exclusions_per_group=per("exclusions", c.get("groups")),
         programs_per_active_second=per("programs", seconds),
         maintenance_share=per("maintenance_slices", c.get("slices")))
+    for phase in SQL_PHASES:
+        prefix = f"sql_{phase}_"
+        batches = c.get(prefix + "batches")
+        if batches is not None:
+            rates[prefix + "items_per_batch"] = per(prefix + "items", batches)
+            rates[prefix + "commit_ms_per_batch"] = per(prefix + "commit_ns", batches, 1e-6)
+            rates[prefix + "commit_seconds"] = per(prefix + "commit_ns", 1e9)
+    if "resident_hits" in c and "page_decodes" in c:
+        rates["resident_hit_share"] = per("resident_hits", c["resident_hits"] + c["page_decodes"])
+    if "comparison_positions" in c:
+        rates["comparison_positions_per_active_second"] = per("comparison_positions", seconds)
     if "discovery" in q:
         d = q["discovery"]
         rates.update(first_current_per_active_hour=ratio(3600 * d["events"]["first_current"], seconds),
@@ -629,6 +645,13 @@ def verification_lines(q):
              "Band changes  " + ", ".join(f"{key} {q['changes'][key]:+d}" for key in BANDS),
              "", "Rates use active time including routine saves. A dash marks unavailable data or a zero denominator.",
              "Queue age uses scheduler ticks. Traffic counts logical bytes and can overlap across categories."]
+    if "sql_claim_batches" in q["counters"]:
+        lines.extend(["", "SQL times cover coordinator batches. Commit time measures the outer SQLite release, "
+                      "including any automatic checkpoint. It is part of the batch time.",
+                      "Work added and removed include original replacements and maintenance. "
+                      "Execution owners count binding links at the last observation, including links awaiting cleanup.",
+                      "Overage is shared storage above the retention target. Execution full means a storage failure. "
+                      "Page traffic counts writes accepted with a slice, excluding SQLite overhead and discarded work."])
     for name, values in (("Work", q["counters"]), ("Rates", q["rates"])):
         lines += ["", f"| {name} | Value |", "| --- | ---: |"]
         lines.extend(f"| {key} | {value(v)} |" for key, v in sorted(values.items()))

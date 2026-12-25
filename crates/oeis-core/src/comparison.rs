@@ -301,6 +301,25 @@ pub struct PairEvidence {
 }
 
 impl PairEvidence {
+    fn classify(&mut self) {
+        self.disposition = if self.effects.contains_key("worker_failure") {
+            "inconclusive"
+        } else if self.first_difference.is_some() {
+            "rejected"
+        } else if !self.complete || !self.source.verified_end || self.first_inconclusive.is_some() {
+            "inconclusive"
+        } else if self
+            .first_recovery
+            .as_ref()
+            .is_some_and(|r| !r.supplemental)
+        {
+            "improvement"
+        } else {
+            "agreement"
+        }
+        .into();
+    }
+
     fn observe(
         &mut self,
         expected: Option<&str>,
@@ -432,6 +451,20 @@ impl FullWindow {
     }
 
     pub fn restore(&mut self, checkpoint: &str) -> Result<(), String> {
+        self.state = self.checked(checkpoint)?;
+        Ok(())
+    }
+
+    /// A completed cache hit needs the same source and pair checks as a
+    /// resumed slice. It needs no new guest ownership or writable pages.
+    #[cfg(feature = "pyo3")]
+    pub(crate) fn completed(&self, checkpoint: &str) -> Result<Option<PairEvidence>, String> {
+        let mut saved = self.checked(checkpoint)?;
+        saved.classify();
+        Ok((saved.complete && saved.disposition != "inconclusive").then_some(saved))
+    }
+
+    fn checked(&self, checkpoint: &str) -> Result<PairEvidence, String> {
         let (seal, saved): (String, PairEvidence) =
             serde_json::from_str(checkpoint).map_err(|e| e.to_string())?;
         self.source.verify_current().map_err(diagnostic)?;
@@ -450,8 +483,7 @@ impl FullWindow {
         {
             return Err("incompatible comparison checkpoint".into());
         }
-        self.state = saved;
-        Ok(())
+        Ok(saved)
     }
 
     /// A shared wrong prediction stops neither side of a differential check.
@@ -491,22 +523,7 @@ impl FullWindow {
         self.source.verify_current().map_err(diagnostic)?;
         next.complete =
             next.published == next.source.count && next.supplemental == self.supplemental.len();
-        next.disposition = if next.effects.contains_key("worker_failure") {
-            "inconclusive"
-        } else if next.first_difference.is_some() {
-            "rejected"
-        } else if !next.complete || !next.source.verified_end || next.first_inconclusive.is_some() {
-            "inconclusive"
-        } else if next
-            .first_recovery
-            .as_ref()
-            .is_some_and(|r| !r.supplemental)
-        {
-            "improvement"
-        } else {
-            "agreement"
-        }
-        .into();
+        next.classify();
         self.state = next;
         Ok(&self.state)
     }

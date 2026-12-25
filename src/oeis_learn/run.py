@@ -12,7 +12,7 @@ import sys
 import time
 from collections import Counter, deque
 from contextlib import closing, nullcontext, suppress
-from itertools import islice
+from itertools import groupby, islice
 from pathlib import Path
 from uuid import uuid4
 
@@ -705,6 +705,8 @@ class Run:
         self.advance_evaluation([])
         if self.workers.depth():
             return False
+        if self.archive.storage_blocked:
+            return True
         started = self.service.tick(draining=True)
         self.archive.dispatch_training(self.workers, self.check_workers)
         if self.workers.depth() or started or self.service.scanning or self.archive.feedback_ready():
@@ -1010,12 +1012,19 @@ class Run:
         self.workers.submit("fast", job)
 
     def accept_results(self, results):
+        def after_publication():
+            # A failure, proposal or solver result is an ordering boundary.
+            # Never submit downstream work under a tentative publication.
+            for batch, rows in groupby(results, key=lambda row: "evaluation" in row[1] and row[3] is None):
+                if batch:
+                    self.archive.complete_batch([(job, result) for _, job, result, _ in rows])
+                else:
+                    yield from rows
+
         visible_counts = []
-        for stage, job, result, error in results:
+        for stage, job, result, error in after_publication():
             if "evaluation" in job:
                 self.archive.complete(job, result, error)
-                if error is None:
-                    continue
             if error is not None:
                 if isinstance(error, dict):
                     cause = error["cause"]
@@ -1188,6 +1197,8 @@ class Run:
                 for entry in additions:
                     self.donors.add(entry, self.archive.training_rows[entry][0][0])
             self.learn_due = True
+        if self.archive.storage_blocked:
+            return
         if self.ready_fits:
             n = len(self.ready_fits)
             while n:
@@ -1473,7 +1484,7 @@ class Run:
         waiting = self.archive.ledger.ready_training() if self.current else 0
         depth += waiting
         if (depth > FIT_BACKLOG_LIMIT or self.ready_fits
-                or self.current and self.archive.ledger.draining()):
+                or self.current and self.archive.defer_intake(waiting, self.check_workers)):
             if self.timing.handoffs:
                 self.timing.handoffs.deferred(self.workers, self.ordinary_stages,
                                               waiting=("evaluation",) if waiting else ())
@@ -1813,6 +1824,8 @@ def dispatch_command(args, started=None):
                 next_report = 0.0
                 saved = False
                 while not stop and (args.run_seconds is None or run.clock() - run.started < args.run_seconds):
+                    if run.archive.storage_blocked:
+                        break
                     if args.drain:
                         if run.drain_step():
                             # The final poll can settle work after a periodic save.
@@ -1828,10 +1841,16 @@ def dispatch_command(args, started=None):
                         run.report(log=log)
                         reported = solved
                         next_report = run.clock() + 5
+                if run.archive.storage_blocked:
+                    print("Execution storage full. Stopping intake and attempting a checkpoint.", file=sys.stderr)
                 # An hourly save can also be the exit save when no newer
                 # terminal results have changed the recovery point.
                 if run.finish(saved=saved) or run.timing.enabled or log is not None:
                     run.report(saved_status(args.state), log=log)
+                if run.archive.storage_blocked:
+                    print("Verification suspended. Free disk space and resume with --retry-verification.",
+                          file=sys.stderr)
+                    return 1
         return 0
     except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
         if os.environ.get("OEIS_PROFILE_TRACEBACK") == "1":

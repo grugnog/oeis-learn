@@ -132,6 +132,12 @@ def test_verification_window_signed_changes_gauges_and_unavailable_counters(prof
     for snapshot, pages in [(a, 2), (b, 5)]:
         snapshot["verification"].update(recipient_pages=pages, recipient_page_bytes=pages * 100,
                                         recipient_opens=pages * 5, pending_visible=pages, execution_bytes=pages * 60)
+        snapshot["verification"].update(sql_claim_batches=pages, sql_claim_items=pages * 2,
+                                        sql_claim_ns=pages * 3000, sql_claim_commit_ns=pages * 250,
+                                        execution_overage_bytes=pages * 10, execution_owners=pages * 2,
+                                        pending_execution_full=0, reclaim_passes=pages, live_spills=pages,
+                                        resident_hits=pages, page_decodes=pages, page_write_bytes=pages * 400,
+                                        comparison_guest_calls=pages, comparison_fuel=pages * 3)
         snapshot["evaluation_profile"]["check.recipient_pages"] = snapshot["evaluation_profile"]["check.worker_ns"]
     b["verification"]["rewrite.training.selection_inconclusive"] = 4
     report = profile_cli.report
@@ -150,6 +156,11 @@ def test_verification_window_signed_changes_gauges_and_unavailable_counters(prof
     assert q["details"]["check.worker_ns"]["total"] == 16
     assert q["details"]["check.recipient_pages"]["total"] == 16
     assert q["counters"]["recipient_page_bytes"] == 300 and q["counters"]["recipient_opens"] == 15
+    assert q["counters"]["sql_claim_commit_ns"] == 750 and q["counters"]["sql_claim_items"] == 6
+    assert q["counters"]["resident_hits"] == q["counters"]["comparison_guest_calls"] == 3
+    assert q["counters"]["live_spills"] == 3 and q["counters"]["page_write_bytes"] == 1200
+    assert q["gauges"]["execution_overage_bytes"] == [20, 50]
+    assert q["gauges"]["pending_execution_full"] == [0, 0]
     assert q["gauges"]["pending_visible"] == [2, 5] and q["gauges"]["execution_bytes"] == [120, 300]
     assert q["details"]["rare.reply_bytes"]["count"] == 2
     assert "private.raw" not in q["details"]
