@@ -55,6 +55,25 @@ def test_exact_ranking_aliases_and_tied_rotation():
     assert draws.getstate() == control.getstate()
 
 
+def test_parent_without_preconditions_reopens_only_the_recorded_original():
+    from oeis_learn import attribution
+
+    selected = dict(structure="(program (return (param.get p0)))", assignment=["2"])
+    original = dict(structure="(program (return (add (int 0) (param.get p0))))", assignment=["2"])
+    proposal = dict(id="earlier", rewrite=dict(original=original))
+    parent = retained.with_lineage(selected, proposal)
+    assert parent["refit"] == dict(proposal="earlier", structure=original["structure"],
+                                  selected=selected, preconditions=dict(assignment=["2"]),
+                                  slot_map=None, trace=[], version=None)
+    assert proposal["rewrite"] == dict(original=original)
+    tags = attribution.origin("constant_refit")
+    tags["parent"] = attribution.reference("A000001", selected["structure"], selected["assignment"])
+    requested = retained.refit_request(parent, selected["structure"], tags)
+    retained.validate_refit(tags, requested)
+    with pytest.raises(ValueError, match="refit"):
+        retained.validate_refit(tags, selected["structure"])
+
+
 def test_restore_keeps_weak_witness_and_aliases():
     winner, weak = candidate(1, range(20)), candidate(2, [0])
     p = Parents.from_checkpoint(20, [winner, weak], [(0, 1), *[(i, 0) for i in range(1, 20)]], [0])

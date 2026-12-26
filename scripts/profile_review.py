@@ -58,7 +58,7 @@ FAMILIES = re.compile(
     r"publication|recovery|loss|slow|deferral|results|proposals|optimizer|proposal|examples|result)"
     r"[a-z0-9_.]{0,96}")
 RESOURCE = re.compile(
-    r"supervisor\.(?:running|runnable|blocked_estimate|unclassified)_ns|"
+    r"tree_(?:cpu|elapsed)_ns|(?:supervisor|helper)\.(?:running|runnable|blocked_estimate|unclassified)_ns|"
     r"(?:(?:fast|solver|check|coordinator)\.)?(?:cpu|memory|io|host|cgroup|other_host|gpu|mem|"
     r"power|temp|freq|fan|wal|state|pss|rss|shared|private|free|minor|major|main|read|write|rchar|"
     r"wchar|missing|unclassified|blocked|running|runnable|cores|MemTotal|MemAvailable|SwapFree|Dirty|"
@@ -78,13 +78,15 @@ bundle_hash lineage_flush capture_training_snapshot bundle_write compact_weights
 seal_training_snapshot publication rotate export_model export_serialize export_fsync catalog_read donor_parent
 stateful_input encode sample decode release_page worker_poll handle_results worker_select worker_drain
 worker_dispatch training_draw prepare_input upload_input forward_loss targets prediction loss clear_gradients
-backward optimizer chunk_encoding sequence_encoding grammar_mask grammar_step decode_step prefill update_to_input
+backward optimizer optimizer_completion chunk_encoding sequence_encoding grammar_mask grammar_step decode_step prefill update_to_input
 sample_choice compact_rows deferred wait sampling apply_choice worker_wake worker_results
-related_refresh related_query review verification evaluation evaluation_enqueue evaluation_publish
+review verification evaluation evaluation_enqueue evaluation_publish
 sqlite_write sqlite_backup checkpoint_owner""".split())
 SOURCES = set("""archive_transfer independent edit model unattributed unknown transfer_refit cross original
-direct cross_target expression_mutation stateful_mutation constant_refit transfer_mutation requalification
-20-99 100-999 1000-10001 1000-9999 10000-99999 100000+""".split())
+direct cross_target expression_mutation stateful_mutation constant_refit transfer_mutation requalification""".split()) | set(workload.BANDS)
+# Older archives can still contain live query spans and a capped final band.
+PHASES.update(("related_refresh", "related_query"))
+SOURCES.add("1000-10001")
 WINDOW_FIELDS = (*RATES.values(), "active_seconds", "first_ids", "save_stalls", "wait_pct", "worker_failures",
                  "decoder_steps", "residual_ns", "input_gaps", "proposal_deferral_seconds")
 
@@ -131,6 +133,8 @@ def sample_records(rows):
 
 def window_record(name, w):
     record = dict(id=name, **numbers(w, WINDOW_FIELDS))
+    if "coordination" in w:
+        record["coordination"] = numbers(w["coordination"], workload.COORDINATION)
     if "verification" in w:
         workload.validate_verification(w["verification"])
         record["verification"] = w["verification"]
@@ -325,6 +329,8 @@ def portable(summary, root=None):
     tables = {k: [] for k in TABLES}
     manifest = dict(schema=1, passes={}, device=summary["device"], source_verified=summary["source_verified"],
                     revision=summary["revision"], profile_id=summary.get("profile_id"), clock="monotonic_ns")
+    if "generation_decision" in summary:
+        manifest["generation_decision"] = summary["generation_decision"]
     for kind in summary["modes"]:
         entry = summary["passes"][kind]
         data = summary["results"].get(kind, {})
@@ -410,6 +416,8 @@ def summarize(manifest, tables, overrides=None):
                                                                     Path(__file__).with_name("profile_roofline.py").read_bytes()),
                   diagnostics=tables["diagnostics"], capacity=capacities(tables["capacity"]),
                   device=manifest["device"], ranking=[], findings={}, coverage={})
+    if "generation_decision" in manifest:
+        result["generation_decision"] = manifest["generation_decision"]
     for window in tables["windows"]:
         row = window.copy()
         seconds = row["active_seconds"]
@@ -432,6 +440,9 @@ def render(summary):
              "Review before sharing. Hardware, software, revision, timing and workload fingerprints remain.",
              "Keep raw traces and local logs private.", "",
              f"Capture `{summary['revision']}` · analysis `{summary['analysis_revision'][:16]}`"]
+    if decision := summary.get("generation_decision"):
+        lines += ["", f"Selected generation {decision['selected']}."]
+        lines.extend(f"Skipped generation {row['generation']} ({row['reason']})." for row in decision["skipped"])
     if summary.get("manifest_sha256"):
         lines += ["", f"Manifest SHA-256 `{summary['manifest_sha256']}`"]
     if not summary["source_verified"]:
@@ -843,6 +854,13 @@ def validate(manifest, tables):
     for field in ("profile_id", "image"):
         if manifest.get(field) is not None:
             check(re.fullmatch("[0-9a-f]{64}", manifest[field]))
+    if "generation_decision" in manifest:
+        import profile_capture
+        decision = manifest["generation_decision"]
+        check(decision == profile_capture.selection(dict(
+            publication={"generation": decision["selected"]}, recovery_warnings=decision["skipped"])))
+        check(all(row.get("opening", decision["selected"]) == decision["selected"]
+                  for row in manifest["passes"].values()))
     policies = [p["cross_target_mode"] for p in manifest["passes"].values() if "cross_target_mode" in p]
     check(all(p in MATCHING_MODES and p == policies[0] for p in policies))
     for name, entry in manifest["passes"].items():

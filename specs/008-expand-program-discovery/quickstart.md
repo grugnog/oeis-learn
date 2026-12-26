@@ -31,9 +31,13 @@ python -m pytest -q tests/test_universal_evaluation.py \
 
 Expect the [complete comparison panel](contracts/validation.md) to agree
 across independent and joint checks. Include the thousand-recipient replay
-with a forced worker loss, exact execution-call counts, all five regressions
-at 11,362, a long valid program, a gapped source and an original score with
+with a forced worker loss, exact execution-call counts, a signed binding
+that fails at 11,362 after restart, a long valid program, a gapped source
+and an original score with
 hits after failure. Confirm frozen visible results under altered hidden terms.
+The serial long-source replay generates both files locally and runs with
+`python -m pytest -q -n 0 tests/test_extended_qualification.py -k replay_largest`.
+For the private program panel, see [the historical run](results.md#historical-long-source-replay).
 Check a rewritten hit, a visible miss and the same miss with
 `--compare-rewrites`. Replay a changed pair differing only after the old
 cap and see the original retained. Check `rewrite_checks.training` and

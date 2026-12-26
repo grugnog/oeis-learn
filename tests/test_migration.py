@@ -100,7 +100,7 @@ def test_migration_resume_rebuild_and_activate(stopped_publication, tmp_path, mo
     before = _unchanged_files(publication.state)
     destination = tmp_path / "new"
     with closing(archive_reader.immutable_image(publication.state / "archive.sqlite")) as db:
-        receipt, _, filename = format6.publication(db)
+        receipt, prior, filename = format6.publication(db)
     old = format6.load_checkpoint(publication.state / filename, receipt["checkpoint_digest"])
     assert _migrate(publication, destination, "--preview") == 0
     preview = json.loads(capsys.readouterr().out)
@@ -135,6 +135,8 @@ def test_migration_resume_rebuild_and_activate(stopped_publication, tmp_path, mo
         assert "rewrite_metrics" in summary["historical"]
         assert summary["historical"]["cross_target_mode"] == "disabled"
         assert "cross_target_mode" not in summary
+        assert summary["historical"]["trial_allocations"] == prior["trial_allocations"]
+        assert "trial_allocations" not in summary
         assert summary["historical"]["qualified_entries_by_band"]["1000-10001"] == 0
         assert "1000-10001" not in summary["qualified_entries_by_band"]
         check_predictions(current.db)
@@ -246,3 +248,31 @@ def test_migration_requires_drained_loop_probes_before_retiring_the_queue():
     assert pending["blockers"] == {"drain_loop_probes": 2}
     assert search["parent_blocks"] == []
     assert set(search).isdisjoint({"parents", "coverage", "ordinary_since_optional", "probed_layouts"})
+
+
+def test_stopped_predecessor_can_be_relocated_and_opened_after_activation(
+        stopped_publication, tmp_path, monkeypatch):
+    from oeis_learn import archive_reader, state
+
+    src = stopped_publication
+    before = _unchanged_files(src.state)
+    original_connect = sqlite3.connect
+
+    def forbid_live_python_connection(path, *args, **kwargs):
+        assert "current.sqlite" not in str(path)
+        return original_connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", forbid_live_python_connection)
+    destination = tmp_path / "new"
+    preview = migration.migrate(src.state, src.catalog, destination)
+    migration.migrate(src.state, src.catalog, destination, digest=preview["digest"])
+    old = src.state.rename(tmp_path / "relocated")
+    with closing(archive_reader.immutable_image(old / "archive.sqlite")) as db:
+        publication, summary, filename = format6.publication(db)
+        bundle = format6.load_checkpoint(old / filename, publication["checkpoint_digest"])
+        assert bundle["learner"]["version"] == summary["model_version"]
+        assert summary["qualification_policy"] == format6.POLICY
+    assert _unchanged_files(old) == before
+    selected, rejected = state.RecoveryPoints(destination).record()
+    assert not rejected and selected["generation"] == 1
+    assert state.saved_status(destination)["model_version"] == summary["model_version"]

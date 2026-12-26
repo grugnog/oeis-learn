@@ -345,6 +345,11 @@ optimizer failure and restored a committed generation.
   Both reached authenticated ends with no term ceiling. These are observed
   sizes on identity controls and impose no serialized size limit.
 
+#### Historical long-source replay
+
+Use the [producing checkout](https://github.com/grugnog/oeis-learn/tree/245386b04a1d011b78bbe9e54faa7c2d012cf84d) for the commands in this block.
+The [current quickstart](quickstart.md) uses generated sources.
+
 ```bash
 OEIS_LONG_SCALE=1 python -m pytest -n0 -q -k replay_largest tests/test_extended_qualification.py
 OEIS_LONG_REWRITES="$WITNESSES" OEIS_LONG_EXPORT="$ORIGINALS" python -m pytest -n0 -q -k five_pinned tests/test_extended_qualification.py

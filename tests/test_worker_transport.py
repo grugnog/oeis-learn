@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from fixtures.drivers import drain_run, next_page
 from oeis_learn.workers import Workers
 from worker_fixture import handle, run_jobs
 
@@ -83,12 +84,12 @@ def test_worker_recovery_and_continuation(catalog, tmp_path):
     root = catalog({"A000001": [(i, i) for i in range(40)]})
     state = tmp_path / "state"
     with Run(root, state, "cpu", seed=5) as run:
-        run.submit(run.page()[0], "(program (return $index))")
+        run.submit(next_page(run)[0], "(program (return $index))")
     with Run(root, state, "cpu") as run:
         assert run.workers.pending()
-        run.drain()
+        drain_run(run)
         run.batch()
-        run.drain()
+        drain_run(run)
         version = run.writer.version
     assert saved_status(state)["save_generation"] == 2
     with closing(Run(root, state, "cpu")) as restored:
@@ -100,7 +101,7 @@ def test_worker_recovery_and_continuation(catalog, tmp_path):
 @pytest.mark.parametrize("mode", ["0", "summary", "1"])
 def test_execution_pages_survive_worker_replacement(catalog, tmp_path, monkeypatch, mode):
     from fixtures.admission import proposal
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
     from oeis_learn.timing import CoordinatorTiming
 
     monkeypatch.setenv("OEIS_PHASE_TIMING", mode)
@@ -288,9 +289,14 @@ def test_failed_replacement_preserves_prefix_and_indices(monkeypatch):
                 (0, 0, None), (1, None, "worker_failure")
             ]
             assert pool.slots[1] is peer
+            # The retired fast worker has no replacement yet. Its cumulative
+            # service, capacity and assignment clocks must remain frozen.
+            retired = dict(pool.retired_time["fast"])
+            assert pool.occupancy()["pools"]["fast"] == retired
             assert [j["cursor"] for _, j in pool.pending()] == [2, 3]
             with pytest.raises(OSError, match="replacement"):
                 pool.dispatch()
+            assert pool.occupancy()["pools"]["fast"] == retired
         pool.submit("solver", dict(cursor=4, block=False))
         assert sorted(r[2] for r in run_jobs(pool)) == [2, 3, 4]
         assert pool.slots[1] is peer
@@ -409,3 +415,166 @@ def test_advance_propagates_callback_failure_and_backpressure(failure):
         assert len(received) == 1
         notes = " ".join(exc.value.__notes__)
         assert all(part in notes for part in ("visible", "work-9", "worker-4", "11", "3", "26"))
+
+
+@pytest.mark.parametrize("fault", ["size", "count", "end", "reorder", "duplicate", "tag", "trailing", "stale"])
+def test_native_advance_rejection_does_not_consume_the_following_member(fault):
+    from oeis_learn import _native
+
+    frames, receipt = _advance()
+    context, limit = _ADVANCE, receipt[1]
+    bad = frames.copy()
+    if fault == "size":
+        limit -= 1
+    elif fault == "count":
+        # An impossible count must be rejected before allocating any storage.
+        bad[0] = bad[0][:-55] + bytes([255]) * 8 + bad[0][-47:]
+    elif fault == "end":
+        bad.pop()
+    elif fault == "reorder":
+        bad[0], bad[1] = bad[1], bad[0]
+    elif fault == "duplicate":
+        bad.append(bad[-1])
+    elif fault == "tag":
+        bad[0] = bad[0][:1] + bytes([5]) + bad[0][2:]
+    elif fault == "trailing":
+        bad[-1] += b"\x00"
+    else:
+        context = (*context[:2], "old-worker", *context[3:])
+    with pytest.raises(ValueError):
+        _native.collect_advance(context, bad, limit)
+    assert _native.collect_advance(_ADVANCE, frames, receipt[1]) == (b"abcdefghijklmnopqrstuvwxyz", receipt[2])
+
+
+def test_reject_spill_link_truncation_and_trailing_file_data(tmp_path):
+    from oeis_learn import native_workers
+
+    path = tmp_path / "issued"
+    other = tmp_path / "other"
+    frames, _ = _advance()
+    raw = b"".join(len(frame).to_bytes(4, "big") + frame for frame in frames)
+    other.write_bytes(raw)
+    path.symlink_to(other)
+    with pytest.raises((OSError, ValueError)):
+        list(native_workers.read_frames(path))
+    assert other.read_bytes() == raw
+    path.unlink()
+    for fault in (raw[:-1], raw + b"\0", b"\xff" * 4):
+        path.write_bytes(fault)
+        with pytest.raises(ValueError):
+            list(native_workers.read_frames(path))
+    path.write_bytes(raw)
+    assert list(native_workers.read_frames(path)) == frames
+
+
+def test_assignment_rejects_unknown_compressed_suffix_and_excess_expansion():
+    import zlib
+    from types import SimpleNamespace
+    from oeis_learn import native_workers
+
+    lease = SimpleNamespace(limit=1, results=(b"issued",))
+    raw = zlib.compress(b'{"pressure":true}')
+    assert native_workers.unpack_reply(raw, lease) == {"pressure": True}
+    for fault in (raw[:-1], raw + raw, raw + b"\0"):
+        with pytest.raises(ValueError):
+            native_workers.unpack_reply(fault, lease)
+    with pytest.raises(ValueError):
+        native_workers.unpack_reply(raw, lease, max_bytes=5)
+
+
+def marker_worker(pipe, catalog, handler):
+    from oeis_learn.native_workers import HEADER, encode
+
+    _, (job,), _ = pipe.recv()
+    pipe.send(("started", job["cursor"], time.monotonic_ns()))
+    stamp = time.monotonic_ns()
+    fault = job["fault"]
+    result = (stamp, "worker error") if fault == "error" else stamp + (fault == "stamp")
+    raw = encode(("done", [None], result))
+    if fault == "trailing":
+        raw += b"x"
+    if fault == "truncated":
+        raw = raw[:-1]
+    pipe.socket.sendall(HEADER.pack(1, 2, pipe.identity, stamp, len(raw)) + raw)
+
+
+def next_event(ep):
+    from queue import Empty
+
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
+        try:
+            return ep.get(.1)
+        except Empty:
+            continue
+    pytest.fail("worker did not deliver a completion")
+
+
+@pytest.mark.parametrize("fault", ["spill", "error", "trailing", "truncated", "stamp"])
+def test_direct_markers_require_a_complete_envelope(fault):
+    from types import SimpleNamespace
+    from oeis_learn import _native, native_workers
+
+    ep = native_workers.Endpoint(_native.Supervisor(), marker_worker, None, None)
+    lease = SimpleNamespace(queue="fresh", work_id="check", owner="worker", cursor=1, attempt=1, epoch=1)
+    try:
+        ep.send_checks([dict(lease=lease, cursor=1, fault=fault)], wall=30)
+        assert next_event(ep)[:2] == ("started", 1)
+        kind, data, stamp = next_event(ep)
+        if fault in ("spill", "error"):
+            assert kind == "done" and data == [None]
+            assert native_workers.completion_info(stamp)[1] == ("worker error" if fault == "error" else None)
+        else:
+            assert kind == "closed" and ep.invalid
+    finally:
+        ep.stop()
+
+
+def echo_assignment(reader, stage, jobs):
+    from oeis_learn import native_workers
+
+    (job,) = jobs
+    assert stage == "evaluation"
+    return [native_workers.frame_advance(job["lease"], bytes([job["cursor"]]) * job["size"])]
+
+
+def test_direct_worker_checks_members_once_and_preserves_the_transport_prefix():
+    from types import SimpleNamespace
+    from oeis_learn import _native, native_workers
+    from oeis_learn.workers import worker
+
+    io = _native.Supervisor()
+    ep = native_workers.Endpoint(io, worker, None, echo_assignment)
+    try:
+        jobs = [dict(lease=SimpleNamespace(queue="fresh", work_id=f"check-{i}", owner="worker",
+                                          cursor=i, attempt=1, epoch=i + 1), cursor=i, size=size)
+                for i, size in enumerate((0, 1, 1200, 70_000, (1 << 20) + 3))]
+        ep.send_checks(jobs, wall=30)
+        for job in jobs:
+            # A high-level poll may group the entire prefix. The endpoint
+            # retains each original member even if all are already buffered.
+            assert next_event(ep)[:2] == ("started", job["cursor"])
+            done, (result,), _ = next_event(ep)
+            assert done == "done"
+            assert isinstance(result, _native.PreparedAdvance)
+            captured = []
+            native_workers.receive_advance(job["lease"], result, lambda data, digest: captured.append(data) or digest)
+            assert captured == [bytes([job["cursor"]]) * job["size"]]
+            with pytest.raises(ValueError, match="consumed"):
+                native_workers.receive_advance(job["lease"], result, pytest.fail)
+        assert not ep.requests and not ep.invalid
+    finally:
+        ep.stop()
+
+
+def test_reject_oversized_advance_before_spill(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from oeis_learn import native_workers
+
+    lease = SimpleNamespace(queue="fresh", work_id="job", owner="worker", cursor=1, attempt=1, epoch=1)
+    path = tmp_path / "staged"
+    monkeypatch.setattr(native_workers, "MAX", 16)
+    monkeypatch.setattr(native_workers, "_reply_limit", lambda lease: 6)
+    with pytest.raises(ValueError, match="oversized Advance result"):
+        native_workers.frame_advance(lease, bytes(7), staging=path)
+    assert not path.exists()

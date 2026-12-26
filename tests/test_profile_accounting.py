@@ -1,5 +1,7 @@
 import pytest
 
+from fixtures.drivers import advance_check, drain_checks
+
 
 def test_window_and_metrics(profile_cli):
     r = profile_cli.report
@@ -208,7 +210,7 @@ def test_portable_current_allocation_and_sparse_rates(profile_cli):
 
 def test_universal_solver_profile_tracks_direct_and_cross_publications(catalog, tmp_path):
     from oeis_learn import attribution
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
 
     root = catalog({f"A{n:06}": [(i, i) for i in range(24 if n == 1 else 135)] for n in (1, 2)})
     with FittedReplay(root, tmp_path / "profile", slice_limit=7) as run:
@@ -220,9 +222,9 @@ def test_universal_solver_profile_tracks_direct_and_cross_publications(catalog, 
                           structure="(program (return $index))", assignment=[])],
                     probes=[("A000002", 123)])
         while not run.stats()["checked"]:
-            assert run.step()
+            assert advance_check(run)
         assert 17 in profile.pending
-        run.drain()
+        drain_checks(run)
         assert not profile.pending and run.stats()["sparse"] == 1
         _, _, counts = profile.report()["rows"][0]
         assert counts["full_visible"] == 1
@@ -273,7 +275,7 @@ def test_worker_evaluation_cache_is_profiled_only_on_request(catalog, tmp_path, 
 
 def test_solver_tracking_retires_failed_worker_after_retry_across_reports(catalog, tmp_path):
     from oeis_learn import attribution
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
 
     root = catalog({"A000001": [(i, i) for i in range(33)]})
     with FittedReplay(root, tmp_path / "profile", slice_limit=1) as run:
@@ -356,3 +358,42 @@ def test_portable_verification_service_rates_and_balance(profile_cli):
     q["gauges"]["parked"][1] += 1
     with pytest.raises(ValueError, match="balance"):
         review.workload.validate_verification(q)
+
+
+def test_coordinator_histograms_allowlist_units_and_do_not_fill_gaps(profile_cli):
+    from fixtures.profile import published
+    import profile_workload as workload
+
+    rows = [published(10, 1), published(15, 2), published(20, 3)]
+    measures = ("transfer_ns preparation_ns mutable_ns bookkeeping_ns evidence_ns release_ns refill_ns "
+                "completion_to_commit_ns completion_to_observe_ns owner_cpu_ns preparation_cpu_ns "
+                "delivery_ns permit_ns").split()
+    for row in rows:
+        for field in [*measures, "private_sentinel"]:
+            row["evaluation_profile"]["fresh." + field] = row["evaluation_profile"]["check.worker_ns"]
+    q = workload.verification(rows)
+    for field in measures:
+        assert q["details"]["fresh." + field] == q["details"]["check.worker_ns"]
+    assert "fresh.private_sentinel" not in q["details"]
+    del rows[1]["evaluation_profile"]
+    assert workload.verification(rows)["details"] is None
+    rows[1]["verification"]["fuel"] = 0
+    with pytest.raises(ValueError, match="reset"):
+        workload.verification(rows)
+
+
+def test_intermediate_active_and_suspended_balances_are_checked(profile_cli):
+    from fixtures.profile import published
+    import profile_workload as workload
+
+    rows = [published(10, 1), published(15, 2), published(20, 3)]
+    for i, row in enumerate(rows):
+        row["verification"].update(work_added=i, work_removed=2*i, work_parked=2*i,
+                                   work_reactivated=i, work_discarded_parked=0, parked=i)
+    q = workload.verification(rows)
+    assert q["backlog"][1] == dict(offset_ns=5*10**9, pending=8, parked=1, oldest_age=2)
+    for key in ("pending", "parked"):
+        rows[1]["verification"][key] += 1
+        with pytest.raises(ValueError, match="balance"):
+            workload.verification(rows)
+        rows[1]["verification"][key] -= 1

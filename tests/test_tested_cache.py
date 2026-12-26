@@ -99,7 +99,7 @@ def test_full_comparison_separates_every_dependency(catalog, tmp_path):
             assert store.get(stage, other) is None
 
 
-def test_structural_cache_orders_fits_interruption_and_policy(catalog, tmp_path, structural_rules):
+def test_structural_cache_orders_fits_interruption_and_policy(catalog, tmp_path):
     from fixtures.admission import fitted, indexed, proposal
     from oeis_learn import _native, rewrite
 
@@ -108,6 +108,10 @@ def test_structural_cache_orders_fits_interruption_and_policy(catalog, tmp_path,
     reader = _native.CatalogReader(str(root))
     source = "(program (return (add (param.get p0) (sub $index (param.get p0)))))"
     path = tmp_path / "combined"
+    # Replay the guarded v5 inventory before and after one revocation.
+    structural_rules = [name for name in _native.DISCOVERY_REWRITE_RULES
+                        if name not in ("control-literal", "strict-cost")
+                        and rewrite.rule_version([name]) != "typed-rewrite/v6"]
     reduced = [name for name in structural_rules if name != "copy-leaf"]
     requests = [(value, rules) for value in ["-4", "2147483648"] for rules in [structural_rules, reduced]]
 

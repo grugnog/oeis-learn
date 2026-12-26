@@ -46,6 +46,8 @@ class StartupScaler:
 
     def advance(self, pool, metrics):
         """Use only complete, consecutive observations. Never charge recovery."""
+        if self.settled:
+            return
         if self.resources is None:
             self.resources = WorkerResources()
         if metrics.window_index == self.seen:

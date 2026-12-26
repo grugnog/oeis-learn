@@ -7,9 +7,12 @@ from pathlib import Path
 
 import pytest
 
+from fixtures.drivers import drain_checks
 from oeis_learn import attribution, cli, matching, rewrite
 from oeis_learn.evaluation import CurrentArchive
 
+
+from fixtures.seals import current_roots
 
 ENTRY = "A000001"
 IDENTITY = "(program (return $index))"
@@ -27,7 +30,7 @@ def test_shared_selection_reports_and_replays_only_surviving_origins(catalog, tm
         branch = "(program (return (select (lt $index (param.get p0)) $index (param.get p1))))"
         session.enqueue([fit(1, PADDED, []), fit(2, IDENTITY, [], "independent"),
                          fit(3, branch, ["50", "0"]), fit(4, branch, ["60", "0"])])
-        session.drain()
+        drain_checks(session)
         session.refresh()
         verdict = session.view.support[ENTRY, IDENTITY]
         original = session.publisher.verdict(verdict)["supporting_proposal"]
@@ -197,6 +200,32 @@ def test_benchmark_pinned_endpoints_do_not_access_learners(catalog, tmp_path, mo
     assert benchmark(path, 1, 3)["proposals"] == 2
 
 
+def test_archived_readers_use_the_verified_image_once(catalog, tmp_path, monkeypatch):
+    from oeis_learn import checkpoint_pages, state
+
+    root = catalog({ENTRY: [(n, n) for n in range(30)]})
+    path = tmp_path / "state"
+    with CurrentArchive(root, path) as session:
+        session.publish({}, {}, lambda: 0)
+        points = session.points
+        work = points.root / points.head["work"]
+    assert checkpoint_pages.archive(work)
+    materialize = checkpoint_pages.materialize
+    reads = []
+
+    def observe(image, target=None):
+        reads.append(image)
+        return materialize(image, target)
+
+    monkeypatch.setattr(checkpoint_pages, "materialize", observe)
+    assert state.saved_status(path, ENTRY)["save_generation"] == 1
+    with points.publication(1) as (record, owner):
+        assert owner.generation == record["inputs"]["roots"]["generation"]
+    assert cli.main(["related", "--state", str(path), "--catalog", str(root), "--generation", "1",
+                     "--entry", ENTRY, "--mode", "structure"]) == 0
+    assert reads == [work, work, work]
+
+
 def test_repeated_reviews_share_learner_and_recover_current_summary(catalog, tmp_path):
     from oeis_learn import review
     import torch
@@ -217,6 +246,32 @@ def test_repeated_reviews_share_learner_and_recover_current_summary(catalog, tmp
     with CurrentArchive(root, path) as session:
         assert session.saved["summary"]["save_generation"] == 3
         assert session.saved["bundle"]["pending_search"]["pending_training_examples"] == 0
+
+
+def test_first_review_detaches_embedded_summary_without_editing_the_source(catalog, tmp_path):
+    from oeis_learn import review
+    import torch
+
+    root = catalog({ENTRY: [(n, n) for n in range(30)]})
+    path = tmp_path / "embedded"
+    with CurrentArchive(root, path) as session:
+        summary = dict(save_generation=1, elapsed_seconds=15)
+        bundle = dict(pending_search={"pending_training_examples": 0})
+        session.db.execute("INSERT INTO training_status VALUES(?)", (json.dumps(summary),))
+        first = session.save(dict(bundle=bundle, summary=summary))
+        assert "summary" not in first
+        original = session.points.root / first["learner"]
+        data = original.read_bytes()
+    with CurrentArchive(root, path) as session:
+        assert session.saved == dict(bundle=bundle, summary=summary)
+        review.checkpoint(session)
+        second = session.points.record()[0]
+        assert second["summary"]["save_generation"] == 2 and second["learner"] != first["learner"]
+        assert torch.load(session.points.root / second["learner"], weights_only=True) == dict(bundle=bundle)
+        review.checkpoint(session)
+        assert session.points.record()[0]["learner"] == second["learner"]
+        assert session.points.record(1)[0] == first
+    assert original.read_bytes() == data
 
 
 def test_rotation_preserves_exact_historical_models(catalog, tmp_path, monkeypatch, capsys):
@@ -289,3 +344,336 @@ def test_range_pointer_is_durable_before_use_and_repairable(catalog, tmp_path, m
     pointer.write_bytes(b"{")
     with CurrentArchive(root, target) as resumed:
         assert resumed.generation == 1 and pointer.read_bytes() == prior
+
+
+def test_fresh_work_schema_joins_transaction_and_needs_no_upgrade():
+    from contextlib import closing
+    from oeis_learn import _native, publication
+    from oeis_learn.obligations import WorkLedger
+
+    with closing(_native.Store(":memory:")) as db:
+        db.trace(True)
+        db.execute("BEGIN")
+        WorkLedger(db)
+        publication.Publisher(db, "a" * 64)
+        statements = db.trace(False)
+        assert not any("ALTER TABLE" in sql.upper() for sql in statements)
+        assert db.in_transaction
+        for name, fields in (("visible_order", {"slot", "born"}),
+                             ("learning_use", {"first_step"}), ("work_load", {"extra"})):
+            assert fields <= {row[1] for row in db.execute(f"PRAGMA table_info({name})")}
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='visible_delivery'").fetchone()
+        db.execute("ROLLBACK")
+        assert not db.execute("SELECT name FROM sqlite_schema").fetchall()
+
+
+def test_live_database_uses_one_sqlite_build(catalog, tmp_path, monkeypatch):
+    """Exercise both the writer and the in-process worker at a real WAL boundary."""
+    import sqlite3
+    from contextlib import closing
+    from oeis_learn import _native
+
+    root = catalog({ENTRY: [(n, n) for n in range(30)]})
+    directory = tmp_path / "native"
+    connect = sqlite3.connect
+
+    def separate_files_only(path, *args, **kwargs):
+        assert "current.sqlite" not in str(path)
+        return connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", separate_files_only)
+    with CurrentArchive(root, directory) as run:
+        db, reader = run.db, run.worker._reader()
+        assert isinstance(db, _native.Store) and isinstance(reader, _native.Store)
+        for name, expected in (("journal_mode", "wal"), ("synchronous", 1),
+                               ("foreign_keys", 1), ("recursive_triggers", 1)):
+            assert db.execute("PRAGMA " + name).fetchone() == (expected,)
+        db.execute("SAVEPOINT group_effects")
+        db.execute("INSERT INTO visible_order(work,request) VALUES('first',x'0001')")
+        assert db.execute("SELECT n,bytes FROM visible_load").fetchone() == (1, 2)
+        assert reader.execute("SELECT n,bytes FROM visible_load").fetchone() == (0, 0)
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("INSERT INTO visible_order(work,request) VALUES('first',x'02')")
+        with pytest.raises(RuntimeError, match="transaction"):
+            db.backup_to(directory / "invalid")
+        db.execute("ROLLBACK TO group_effects")
+        db.execute("RELEASE group_effects")
+        assert db.execute("SELECT n,bytes FROM visible_load").fetchone() == (0, 0)
+        with pytest.raises(sqlite3.OperationalError):
+            reader.execute("DELETE FROM visible_order")
+        run.publish({}, {}, lambda: 0)
+        marker, _ = run.points.record()
+        with closing(connect(run.points.root / marker["work"])) as cold:
+            assert cold.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+            assert current_roots(cold) == marker["inputs"]["roots"] == run.publisher.verify()
+    with CurrentArchive(root, directory) as restored:
+        assert restored.generation == 1 and not restored.rejected
+
+
+def test_native_cursor_preserves_types_and_nested_writes(tmp_path):
+    from contextlib import closing
+    from oeis_learn import _native
+
+    with closing(_native.Store(tmp_path / "typed.sqlite")) as db:
+        db.execute("CREATE TABLE typed(i PRIMARY KEY, t TEXT, b TEXT, r, n)")
+        rows = [(i, f"Snow ❄ {i}", b"\x00" * 8192, i / 10., None) for i in range(256)]
+        assert db.executemany("INSERT INTO typed VALUES (?,?,?,?,?)", iter(rows)).rowcount == len(rows)
+        assert db.execute("SELECT :x, :x, :y", dict(y=2, x=1, unused=3)).fetchone() == (1, 1, 2)
+        result = db.execute("SELECT * FROM typed ORDER BY i")
+        assert result.fetchone() == rows[0]
+        db.execute("DELETE FROM typed")
+        assert result.fetchmany(12) == rows[1:13]
+        assert list(result) == rows[13:]
+        assert result.fetchone() is None
+
+
+def test_invalid_checkpoint_never_retires_its_predecessors(catalog, tmp_path, monkeypatch):
+    """Changing the work image during serialization invalidates the freeze."""
+    import torch
+
+    root = catalog({ENTRY: [(n, n) for n in range(32)]})
+    path = tmp_path / "split"
+    with CurrentArchive(root, path) as run:
+        for generation in (1, 2):
+            run.publish({"item": generation}, {}, lambda: 0)
+        records = [run.points.record(g)[0] for g in (1, 2)]
+        save = torch.save
+
+        def publish_while_serializing(*args, **kwargs):
+            run.db.execute("UPDATE evaluation_counts SET n=n+1")
+            run.db.execute("INSERT OR REPLACE INTO evaluation_counts VALUES('late',1)")
+            save(*args, **kwargs)
+
+        monkeypatch.setattr(torch, "save", publish_while_serializing)
+        with pytest.raises(RuntimeError, match="frozen"):
+            run.publish({"item": 3}, {}, lambda: 0)
+        assert len(run.points._records()) == 2
+        for row in records:
+            assert all(run.points.digest(run.points.root / row[key]) == row[key] for key in ("work", "learner"))
+    with CurrentArchive(root, path) as restored:
+        assert restored.generation == 2 and not restored.rejected
+
+
+def test_recovery_charges_a_repeated_pin_once_per_manifest(catalog, tmp_path):
+    root = catalog({ENTRY: [(n, n) for n in range(32)]})
+    path = tmp_path / "shared"
+    results = (b"shared", b"peer", b"shared")
+    with CurrentArchive(root, path) as run:
+        for name in ("first", "second"):
+            run.ledger.submit(name, b"versions", [(0, 1)], results=results)
+        run.publish({}, {}, lambda: 0)
+    with CurrentArchive(root, path) as resumed:
+        for name in ("first", "second"):
+            assert resumed.ledger.get(name).results == results
+        assert resumed.db.execute("SELECT pins FROM work_objects WHERE payload=?", (b"shared",)).fetchone() == (2,)
+        resumed.db.execute("UPDATE work_objects SET pins=1 WHERE payload=?", (b"shared",))
+        with pytest.raises(ValueError, match="pin count"):
+            resumed.publish({}, {}, lambda: 0)
+
+
+def test_recovery_rejects_hash_valid_pin_damage(catalog, tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from oeis_learn.state import saved_status
+
+    root = catalog({ENTRY: [(n, n) for n in range(32)]})
+    path = tmp_path / "pins"
+    with CurrentArchive(root, path) as run:
+        run.publish({}, {}, lambda: 0)
+        run.enqueue([dict(run="pin", cursor=1, entry=ENTRY, solver="fast", model_version=0,
+                          policy="fit", origin=attribution.origin("model"), rng_ref="r1",
+                          structure=IDENTITY, assignment=[])])
+        run.publish({}, {}, lambda: 0)
+        marker = run.points._records()[0]
+    row = json.loads(marker.read_bytes())
+    image = marker.parent / row["work"]
+    with closing(sqlite3.connect(image)) as db, db:
+        assert db.execute("UPDATE work_objects SET pins=pins+1").rowcount > 0
+    row["work"] = hashlib.sha256(image.read_bytes()).hexdigest()
+    image.rename(image.parent / row["work"])
+    data = json.dumps(row).encode()
+    marker.unlink()
+    (marker.parent / f"{2:016}-{hashlib.sha256(data).hexdigest()}.commit").write_bytes(data)
+    status = saved_status(path)
+    assert status["save_generation"] == 1
+    assert "pin" in status["recovery_warnings"][0][1]
+    with CurrentArchive(root, path) as restored:
+        assert restored.generation == 1 and not restored.ledger.pending()
+        assert restored.rejected == status["recovery_warnings"]
+
+
+def test_recovery_pages_reject_trailing_bytes_and_overlong_output(tmp_path):
+    import zlib
+    from oeis_learn import checkpoint_pages
+
+    original = b"page" * 16384
+    image = tmp_path / hashlib.sha256(original).hexdigest()
+    image.write_bytes(original)
+    checkpoint_pages.archive(image)
+    _, chunk = checkpoint_pages.segments(image)
+    for block in (zlib.compress(original) + b"trailing", zlib.compress(original * 2)):
+        chunk.write_bytes(block)
+        with pytest.raises(ValueError, match="recovery range"):
+            checkpoint_pages.materialize(image)
+
+
+def test_install_failure_never_rewinds_a_verified_pair(catalog, tmp_path):
+    root = catalog({ENTRY: [(n, n) for n in range(32)]})
+    with CurrentArchive(root, tmp_path / "state") as run:
+        for generation in (1, 2):
+            run.publish({"item": generation}, {}, lambda: 0)
+
+    class Destination:
+        def restore_from(self, source):
+            summary, = source.execute("SELECT summary FROM training_status").fetchone()
+            assert json.loads(summary)["save_generation"] == 2
+            raise ValueError("installation failed")
+
+    with pytest.raises(ValueError, match="^installation failed$"):
+        run.points.restore(Destination(), run.configuration)
+
+
+def test_restore_waits_for_verified_pair_before_discarding_corrupt_tail(catalog, tmp_path):
+    root = catalog({ENTRY: [(n, n) for n in range(32)]})
+    directory = tmp_path / "remnants"
+    with CurrentArchive(root, directory) as run:
+        run.publish({"generation": 1}, {}, lambda: 0)
+        row, _ = run.points.record()
+    tail, work = directory / "current.sqlite", directory / "recovery" / row["work"]
+    tail.write_bytes(b"interrupted staging image" * 50)
+    original = work.read_bytes()
+    work.write_bytes(b"corrupt durable image")
+    with pytest.raises(ValueError, match="no valid recovery point"):
+        CurrentArchive(root, directory)
+    assert tail.read_bytes() == b"interrupted staging image" * 50
+    work.write_bytes(original)
+    with CurrentArchive(root, directory) as restored:
+        assert restored.generation == 1 and restored.saved["bundle"] == {"generation": 1}
+        assert restored.db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+
+@pytest.mark.parametrize("layout", ["pre_load", "pre_pages", "pre_flow"])
+def test_older_ledger_rebuilds_only_on_private_copy(catalog, tmp_path, layout):
+    import sqlite3
+    from contextlib import closing
+    from oeis_learn.state import saved_status
+
+    root = catalog({ENTRY: [(n, n) for n in range(32)]})
+    path = tmp_path / layout
+    with CurrentArchive(root, path) as session:
+        session.enqueue([dict(run="legacy", cursor=1, entry=ENTRY, solver="fast", model_version=0,
+                              policy="fit", origin=attribution.origin("model"), rng_ref="r1",
+                              structure=IDENTITY, assignment=[])])
+        session.publish({}, {}, lambda: 0)
+        marker, = session.points._records()
+        charge = session.ledger.stats()["active_bytes"]
+        clock = session.db.execute("SELECT * FROM work_clock").fetchone()
+    row = json.loads(marker.read_bytes())
+    image = marker.parent / row["work"]
+    # Reproduce the successive ledger layouts while retaining every signed
+    # manifest, object, scheduling position and durable byte count.
+    with closing(sqlite3.connect(image)) as db, db:
+        db.executescript("""
+            DROP TRIGGER admit_work;
+            DROP TRIGGER retire_work;
+            DROP TRIGGER suspend_work;
+            DROP TRIGGER open_load;
+            DROP TRIGGER resize_load;
+            DROP TABLE work_flow;
+            DROP TABLE work_intake;
+            DROP TABLE work_repair;
+        """)
+        if layout != "pre_flow":
+            db.executescript("""
+                DROP TRIGGER forget_pages;
+                DROP TABLE work_pages;
+                DROP TABLE work_gaps;
+                DROP INDEX delivery_fifo;
+                DROP INDEX delivery_age;
+                DROP TRIGGER reserve_delivery;
+                DROP TRIGGER update_delivery;
+                DROP TRIGGER release_delivery;
+                DROP TABLE visible_load;
+                ALTER TABLE visible_order DROP COLUMN born;
+                ALTER TABLE visible_order DROP COLUMN slot;
+            """)
+            if layout == "pre_load":
+                db.executescript("DROP TRIGGER forget_load; DROP TABLE work_load;")
+            else:
+                db.execute("ALTER TABLE work_load DROP COLUMN extra")
+    row["work"] = hashlib.sha256(image.read_bytes()).hexdigest()
+    image = image.rename(image.parent / row["work"])
+    raw = json.dumps(row).encode()
+    marker.unlink()
+    (marker.parent / f"{1:016}-{hashlib.sha256(raw).hexdigest()}.commit").write_bytes(raw)
+
+    assert saved_status(path)["save_generation"] == 1
+    with CurrentArchive(root, path) as restored:
+        assert restored.generation == 1 and not restored.rejected
+        assert restored.db.execute("SELECT * FROM work_clock").fetchone() == clock
+        assert restored.ledger.stats()["active_bytes"] == charge > 0
+        assert restored.db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert restored.db.execute("PRAGMA foreign_keys").fetchone() == (1,)
+        assert {name for name, in restored.db.execute(
+            "SELECT name FROM sqlite_schema WHERE tbl_name='visible_order'")} >= {
+                "delivery_fifo", "delivery_age", "reserve_delivery", "update_delivery", "release_delivery"}
+        assert restored.db.execute("SELECT slot,born FROM visible_order").fetchone() == (
+            None, clock[1] if layout == "pre_flow" else 0)
+        assert restored.db.execute("SELECT n,bytes FROM visible_load").fetchone() == (
+            1, restored.db.execute("SELECT length(request) FROM visible_order").fetchone()[0])
+        restored.db.verify_ledger()
+        assert restored.claim() is not None
+    assert hashlib.sha256(image.read_bytes()).hexdigest() == row["work"]
+
+
+def test_empty_configuration_and_roots_cannot_bypass_recovery(catalog, tmp_path):
+    from oeis_learn.state import saved_status
+
+    root = catalog({ENTRY: [(n, n) for n in range(32)]})
+    path = tmp_path / "missing-roots"
+    with CurrentArchive(root, path) as session:
+        for n in (1, 2):
+            session.publish(dict(version=n), {}, lambda: 0)
+        marker = session.points._records()[0]
+        with pytest.raises(ValueError, match="configuration or membership roots"):
+            session.points.save(session.db, dict(configuration={}, roots={}), {})
+    row = json.loads(marker.read_bytes())
+    row["inputs"] = dict(configuration={}, roots={})
+    raw = json.dumps(row).encode()
+    marker.unlink()
+    (marker.parent / f"{2:016}-{hashlib.sha256(raw).hexdigest()}.commit").write_bytes(raw)
+    status = saved_status(path)
+    assert status["save_generation"] == 1
+    assert "configuration or membership roots" in status["recovery_warnings"][0][1]
+    with CurrentArchive(root, path) as restored:
+        assert restored.generation == 1 and restored.rejected == status["recovery_warnings"]
+
+
+def test_missing_search_state_falls_back_but_pinned_scoring_survives(catalog, tmp_path):
+    from contextlib import closing
+    from fixtures.learner import admit_identity
+    from oeis_learn.evidence import score_model
+    from oeis_learn.run import Run
+    from oeis_learn.state import saved_status
+
+    root = catalog({ENTRY: [(n, n) for n in range(32)]})
+    path = tmp_path / "incomplete"
+    options = dict(fast_workers=1, solver_workers=1, check_workers=1)
+    with closing(Run(root, path, "cpu", seed=53, **options)) as run:
+        admit_identity(run, ENTRY)
+        run.update_learner(1)
+        run.save()
+        run.update_learner(1)
+        incomplete = run.capture()
+        del incomplete["rng"], incomplete["catalog_order_cursor"]
+        # The model, optimizer, summary and both content hashes still agree.
+        run.archive.publish(incomplete, run.progress(), run.elapsed)
+
+    status = saved_status(path)
+    assert status["save_generation"] == 1
+    assert "incomplete search" in status["recovery_warnings"][0][1]
+    score = score_model(path, 2)
+    assert score["generation"] == score["model_version"] == 2
+    with closing(Run(root, path, "cpu", **options)) as restored:
+        assert restored.archive.generation == restored.writer.version == 1
+        assert restored.archive.rejected == status["recovery_warnings"]

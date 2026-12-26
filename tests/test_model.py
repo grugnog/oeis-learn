@@ -3,6 +3,7 @@ import math
 import pytest
 import torch
 
+from fixtures.drivers import drain_run, next_page
 from fixtures.learner import sample_tokens
 from oeis_learn.encoder import Encoder, features, positions
 from oeis_learn.writer import BOS, Writer
@@ -23,10 +24,10 @@ def test_compact_model_reproduces_fixed_scores_in_a_clean_directory(catalog, tmp
     root = catalog({"A000001": [(i, i) for i in range(-2, 22)]})
     state, clean = tmp_path / "state", tmp_path / "clean"
     with Run(root, state, "cpu", seed=3, solver_workers=1, check_workers=1) as run:
-        prompt, = run.page()
+        prompt, = next_page(run)
         run.submit(prompt, "(program (return $index))")
-        run.drain()
-        row = run.archive.training_rows[prompt["entry"]][0][1]
+        drain_run(run)
+        row = next(iter(run.archive.examples[prompt["entry"]].values()))[1]
         with torch.no_grad():
             memory, padding = run.learner.encode([prompt])
             expected = run.writer(targets([row], "cpu")[0], memory, padding)
@@ -135,7 +136,6 @@ def test_mixed_width_chunk_work_and_gradients():
     torch.testing.assert_close(memory[-1], single[0], atol=3e-5, rtol=3e-5)
     memory[-1, -1, 0].backward()
     assert encoder.chunks.bytes.weight.grad.abs().sum() > 0
-
 
 
 def test_sampled_writer_reuses_kv_storage_and_matches_mixed_prefixes(monkeypatch):
@@ -274,9 +274,10 @@ def test_resume_preserves_mixed_width_updates():
                 terms = [(str(x - 3), str((-123456789) ** x)) for x in range(n + 1)]
                 yield str(n), (terms, target, i / (i + 4))
 
-        def receipt(self, entry, row):
-            self.labels.append(row[1])
-            return entry
+        def sample_batch(self, rng, sizes, version):
+            draws = [draw for size in sizes for draw in self.sample_examples(rng, size)]
+            self.labels.extend(row[1] for _, row in draws)
+            return [entry for entry, _ in draws], draws
 
         def apply(self, sampled, version, step):
             assert sampled

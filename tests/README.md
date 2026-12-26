@@ -22,6 +22,16 @@ python -m pytest -q -m 'not hip and not (serial or triton or triton_jit)' \
 python -m pytest -q -m 'serial and not hip' -n 0
 ```
 
+The serial group includes a long recovery test with 8,193 suspended jobs.
+It checks fixed work counts and feedback, then compares the recovered
+evidence, membership and learning hashes with an uninterrupted run using
+the same wheel and catalog. The hashes depend on the exact WebAssembly
+guest and SQLite inventory bytes.
+
+Run endurance and performance comparisons on an otherwise idle
+machine. Give each attempt its own state, worker metrics and writable
+caches. Keep the offline compiler checks separate from interpreter mode.
+
 The parallel group uses up to four workers because individual tests also launch
 worker pools. Add ordinary tests without a marker. Use `serial` for tests that
 stress the host or reuse PyTorch's in-process compiler cache. Mark just the
@@ -52,6 +62,11 @@ Keep fixtures local to their test file unless several modules need them.
 Shared pytest fixtures live in `conftest.py`. Import reusable builders and
 assertions from `fixtures/`. Worker entry points live in `worker_fixture.py`
 and `worker_interrupt.py` so subprocesses can import them.
+Use [the test drivers](fixtures/drivers.py) to run a single page, deliver
+a worker reply or drain a fixture synchronously. They use the installed
+archive, worker and learner. [Receipt queries](fixtures/receipts.py) and
+[seal oracles](fixtures/seals.py) inspect the resulting evidence separately.
+The standalone guest check runs outside the checkout without those helpers.
 
 * `test_search.py` covers proposal selection and scheduling.
 * `test_worker_recovery.py` covers worker cancellation, transport and deadlines.
@@ -62,4 +77,7 @@ and `worker_interrupt.py` so subprocesses can import them.
 * `test_universal_evaluation.py` checks the shared evaluator against independent executions.
 * `test_obligations.py` exercises the production admission boundary and durable pins.
 * `test_evaluation_recovery.py` covers interruption, repeated fuel gaps, explicit repair and the transfer of active work to background checks.
+* `test_training_seal.py` compares current and format-6 hashes with independent encodings.
+* `test_extended_qualification.py` covers the late mismatch and the isolated long-source replay. Both use generated inputs.
 * `test_profile_runtime.py` covers coordinator instrumentation and continuation.
+* `test_progress_monitor.py` checks ordinary and detailed reports, including historical counters.

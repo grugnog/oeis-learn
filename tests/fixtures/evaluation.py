@@ -229,3 +229,13 @@ def evaluate(root, executable, origins=(), *, guest=None):
     for aid, (source, prompt) in sources.items():
         result["checks"][aid] = _check(source, prompt, execute)
     return result
+
+
+def shared_recipients(count, *, late_at=None):
+    """An origin miss with short matches and an optional late contradiction."""
+    rows = {"A000001": [(k, k + (k == 3)) for k in range(24)]}
+    for entry in range(2, count + 2):
+        rows[f"A{entry:06}"] = [(i, i) for i in range(24)]
+    if late_at is not None:
+        rows[f"A{count+2:06}"] = [(i, i + (i + 1 == late_at)) for i in range(late_at)]
+    return rows

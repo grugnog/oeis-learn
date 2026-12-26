@@ -8,6 +8,7 @@ from contextlib import closing
 
 import pytest
 
+from fixtures.drivers import drain_checks
 from oeis_learn import qualification
 from oeis_learn.cli import main
 
@@ -29,7 +30,8 @@ def test_current_listing_uses_sealed_support_and_counts_entries_once(catalog, tm
     snapshot, evaluate = evaluated(catalog, tmp_path)
     state = tmp_path / "current"
     points = RecoveryPoints(state)
-    with closing(sqlite3.connect(":memory:")) as db:
+    from oeis_learn import _native
+    with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         ids = publisher.publish(publication.prepare(*evaluate()))
         more = publisher.publish(publication.prepare(*evaluate(2, assignment=["80", "1"])))
@@ -85,7 +87,7 @@ def saved(catalog, tmp_path):
             archive.enqueue([dict(run="fixture", cursor=i, entry="A000001", solver="fast", model_version=1,
                                   policy="fixed", origin=attribution.origin("model"), rng_ref=str(i),
                                   structure=BRANCH, assignment=["0", value])])
-            archive.drain()
+            drain_checks(archive)
             archive.refresh()
             archive.publish({}, {}, lambda: 0)
     return state, root

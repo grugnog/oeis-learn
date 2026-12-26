@@ -286,6 +286,63 @@ def test_profile_selects_committed_current_inputs_and_lock(catalog, tmp_path, pr
             profile_cli.checkpoint(clone)
 
 
+@pytest.mark.parametrize("request_state", ["running", "submitted", "complete", "missing", "mismatch"])
+def test_profile_clone_preserves_only_required_review_ancestry(profile_cli, catalog, tmp_path, request_state):
+    from oeis_learn import checkpoint_pages, review
+    from oeis_learn.compact import publication_transaction
+    from oeis_learn.evaluation import CurrentArchive
+
+    root = catalog({"A000001": [(i, i) for i in range(32)]})
+    state, clone = tmp_path / "state", tmp_path / "clone"
+    with CurrentArchive(root, state) as archive:
+        progress = dict(catalog_snapshot=archive.snapshot["snapshot"], catalog_revision=archive.snapshot["revision"],
+                        run_id="review", model_version=0, membership_generation=0,
+                        policy_epoch=1, qualification_policy="current")
+        archive.publish({"stamp": 1}, progress, lambda: 1)
+        first = archive.points.head
+        scope = "follow" if request_state == "submitted" else "once"
+        job = review.command("start", state, catalog=root, operation="qualify", scope=scope)["id"]
+        service = review.Service(archive)
+        if request_state not in ("submitted", "mismatch"):
+            row = service.inbox.execute("SELECT * FROM requests WHERE id=?", (job,)).fetchone()
+            with publication_transaction(archive.db):
+                service.enroll(row)
+        if request_state == "complete":
+            service.tick()
+            assert service.report(job)["state"] == "complete"
+        archive.publish({"stamp": 2}, progress, lambda: 2)
+        middle = archive.points.head
+        archive.publish({"stamp": 3}, progress, lambda: 3)
+        if request_state == "mismatch":
+            service.inbox.execute("UPDATE request_scope SET digest='invalid' WHERE id=?", (job,))
+        latest_marker, middle_marker, first_marker = archive.points._records()
+
+    directory = state / "recovery"
+    ranges = set(checkpoint_pages.segments(directory / first["work"]))
+    if request_state == "missing":
+        (directory / "pages" / (first["work"] + ".json")).unlink()
+    before = inventory(state)
+    _, files = profile_cli.source_files(state)
+    active = request_state in ("running", "submitted")
+    assert {f for f in files if f.suffix == ".commit"} == (
+        {latest_marker, middle_marker, first_marker} if active else {latest_marker})
+    assert {f for f in files if f.parent.name == "pages"} == (ranges if active else set())
+    assert not {directory / row["learner"] for row in (first, middle)}.intersection(files)
+    assert directory / middle["work"] not in files
+    assert len(set(files)) == len(files)
+    clone.mkdir()
+    profile_cli.prepare(state, files, clone)
+    assert inventory(state) == before
+    with CurrentArchive(root, clone) as resumed:
+        assert resumed.generation == 3
+        service = review.Service(resumed)
+        service.tick()
+        report = service.report(job)
+        assert report["state"] == {"missing": "unavailable", "mismatch": "unavailable",
+                                   "submitted": "following"}.get(request_state, "complete")
+        assert report["input_generation"] == 1
+
+
 def test_managed_current_profile_copies_verified_fallback_pages(profile_cli, catalog, tmp_path, monkeypatch):
     import hashlib
     import profile_capture as capture
@@ -320,6 +377,8 @@ def test_managed_current_profile_copies_verified_fallback_pages(profile_cli, cat
     source = capture.source_identity(path, root, files)
     assert source["publication"]["generation"] == 1
     assert source["publication"]["work_bytes"] > 0
+    assert source["recovery_warnings"][0]["generation"] == 2
+    assert str(path) not in json.dumps(source["recovery_warnings"])
     # On a stdlib-only HIP host, read the same validated inputs in the pinned
     # image without a writable state mount or a device.
     identity, required = capture.current_inputs(path)
@@ -342,3 +401,128 @@ def test_managed_current_profile_copies_verified_fallback_pages(profile_cli, cat
     assert profile_cli.checkpoint(clone) == source["publication"]
     with CurrentArchive(root, clone) as archive:
         assert archive.generation == 1
+
+
+@pytest.mark.parametrize("fault", ["roots", "parent", "version", "steps", "ranges", "missing",
+                                    "duplicate", "format", "io", "projection"])
+def test_shared_current_selection_distinguishes_damage_from_unavailability(
+        profile_cli, catalog, tmp_path, monkeypatch, fault):
+    import hashlib
+    import profile_capture as capture
+    from oeis_learn import state
+    from oeis_learn.evaluation import CurrentArchive
+
+    root = catalog({"A000001": [(n, n) for n in range(32)]})
+    folder = tmp_path / "paired"
+    with CurrentArchive(root, folder) as run:
+        summary = dict(catalog_snapshot=run.snapshot["snapshot"], catalog_revision=run.snapshot["revision"],
+                       run_id="selector", model_version=0, membership_generation=0,
+                       policy_epoch=1, qualification_policy="current")
+        for generation in (1, 2):
+            run.publish({"version": generation}, summary, lambda: generation)
+        marker = run.points._records()[0]
+
+    row = json.loads(marker.read_bytes())
+    if fault == "io":
+        digest = state.RecoveryPoints.digest
+
+        def transient(path):
+            if path.name == row["work"]:
+                raise PermissionError("temporary denial")
+            return digest(path)
+
+        monkeypatch.setattr(state.RecoveryPoints, "digest", staticmethod(transient))
+        for select in (state.saved_status, capture.current_inputs):
+            with pytest.raises(PermissionError, match="temporary denial"):
+                select(folder)
+        return
+    if fault == "projection":
+        (folder / "prompts" / row["inputs"]["configuration"]["visible"]["digest"]).unlink()
+        for select in (state.saved_status, capture.current_inputs):
+            with pytest.raises((ValueError, FileNotFoundError), match="projection|catalog|No such file"):
+                select(folder)
+        return
+    if fault == "missing":
+        for path in run.points._records():
+            (marker.parent / json.loads(path.read_bytes())["learner"]).unlink(missing_ok=True)
+        for select in (state.saved_status, capture.current_inputs):
+            with pytest.raises(ValueError, match="no valid recovery point"):
+                select(folder)
+        return
+    if fault != "duplicate":
+        marker.unlink()
+    if fault == "steps":
+        row["step_history"] = dict(last=1000)
+    elif fault == "ranges":
+        from oeis_learn import checkpoint_pages
+        work = marker.parent / row["work"]
+        checkpoint_pages.archive(work)
+        _, part, *_ = checkpoint_pages.segments(work)
+        part.write_bytes(b"damaged range")
+    elif fault == "roots":
+        row["inputs"]["roots"]["membership"] = "0" * 64
+    elif fault == "parent":
+        row["parent"] = [1, "0" * 64]
+    elif fault == "version":
+        row["summary"]["model_version"] += 1
+    elif fault == "format":
+        row["format"] = 2
+    data = json.dumps(row, indent=1).encode()
+    (marker.parent / f"{2:016}-{hashlib.sha256(data).hexdigest()}.commit").write_bytes(data)
+    if fault == "format":
+        for select in (state.saved_status, capture.current_inputs):
+            with pytest.raises(ValueError, match="unsupported recovery format"):
+                select(folder)
+        return
+    status = state.saved_status(folder)
+    profile, _ = capture.current_inputs(folder)
+    with CurrentArchive(root, folder) as restored:
+        assert status["save_generation"] == profile["generation"] == restored.generation == 1
+        assert restored.rejected == status["recovery_warnings"]
+        assert restored.rejected and len(restored.rejected) == 1
+    with pytest.raises(ValueError, match="no valid recovery point"):
+        state.RecoveryPoints(folder).record(2)
+
+
+def test_profile_restore_and_status_share_semantic_learner_probe(profile_cli, catalog, tmp_path):
+    """The newest files all hash correctly but the optimizer cannot resume."""
+    import hashlib
+    import random
+    import torch
+    from contextlib import closing
+    import profile_capture as capture
+    from fixtures.learner import admit_identity
+    from oeis_learn import state
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(n, n) for n in range(24)]})
+    folder = tmp_path / "semantic"
+    options = dict(fast_workers=1, solver_workers=1, check_workers=1)
+    with closing(Run(root, folder, "cpu", seed=9, **options)) as run:
+        admit_identity(run, "A000001")
+        run.update_learner(1)
+        run.save()
+        run.update_learner(1)
+        run.save()
+        marker = run.archive.points._records()[0]
+    row = json.loads(marker.read_bytes())
+    saved = torch.load(marker.parent / row["learner"], map_location="cpu", weights_only=True)
+    saved["bundle"]["learner"]["optimizer"]["state"].clear()
+    bad = marker.parent / "broken"
+    torch.save(saved, bad)
+    row["learner"] = hashlib.sha256(bad.read_bytes()).hexdigest()
+    bad.rename(marker.parent / row["learner"])
+    marker.unlink()
+    data = json.dumps(row, indent=1).encode()
+    (marker.parent / f"{2:016}-{hashlib.sha256(data).hexdigest()}.commit").write_bytes(data)
+    cpu, rng = torch.get_rng_state(), random.getstate()
+    status = state.saved_status(folder)
+    identity, files = capture.current_inputs(folder)
+    assert identity["generation"] == status["save_generation"] == 1
+    assert all(p.name != row["learner"] for p in files)
+    assert status["recovery_warnings"] and "optimizer" in status["recovery_warnings"][0][1]
+    assert identity["recovery_warnings"] == [dict(generation=2, reason="optimizer")]
+    assert torch.equal(cpu, torch.get_rng_state()) and random.getstate() == rng
+    with closing(Run(root, folder, "cpu", **options)) as restored:
+        assert restored.archive.generation == 1
+        assert restored.archive.rejected == status["recovery_warnings"]

@@ -168,31 +168,59 @@ fn local_recurrence_corrections_fit_visible_terms_and_execute_later_indices() {
 }
 
 #[test]
-fn reversible_writer_cost() {
-    use oeis_core::grammar::{decode_bits, encode_bits};
+fn writer_tokens_require_one_complete_canonical_program() {
+    use oeis_core::grammar::VOCAB;
+
+    let program = parse(
+        "(program (return (add (param.get p33) (param.get p33))))",
+        true,
+    )
+    .unwrap();
+    let tokens = encode(&program).unwrap();
+    assert_eq!(
+        tokens.iter().map(|&id| VOCAB[id]).collect::<Vec<_>>(),
+        ["body", "return", "add", "new_slot", "slot", "use", "eos"]
+    );
+    let mut state = Prefix::new(tokens.len());
+    for &token in &tokens {
+        assert!(state.finish().is_err());
+        assert!(state.consume(VOCAB.len()).is_err());
+        assert!(state.consume(0).is_err());
+        state.consume(token).unwrap();
+    }
+    assert_eq!(state.finish().unwrap(), program.source);
+    assert!(state.consume(2).is_err());
+    let mut short = Prefix::new(tokens.len() - 1);
+    assert!(tokens
+        .into_iter()
+        .any(|token| short.consume(token).is_err()));
+}
+
+#[test]
+fn binding_checks_canonical_signed_assignments_and_shared_slots() {
+    use oeis_core::{identity, lowering::lower, GUEST};
+
     let source = parse(CONTROL, true).unwrap().source;
-    let tokens = encode(&parse(&source, true).unwrap()).unwrap();
-    assert_eq!(tokens.last(), Some(&2));
     for value in [
         "0".to_string(),
         "-1".to_string(),
         format!("-{}", "9".repeat(500)),
     ] {
-        let args = vec![value.clone()];
-        let bits = encode_bits(&source, &args).unwrap();
-        assert_eq!(decode_bits(&bits).unwrap(), (source.clone(), args));
-        if value == "0" {
-            assert_eq!(bits.len(), tokens.len() * 6 + 2);
-            let prefix = &bits[..bits.len() - 2];
-            assert!(prefix.ends_with("000010"));
-            for bad in ["11", "0", "010", "000", "xx"] {
-                assert!(decode_bits(&format!("{prefix}{bad}")).is_err());
-            }
+        let ground = source.replace("(param.get p0)", &format!("(int {value})"));
+        let exe = lower(&parse(&ground, false).unwrap()).unwrap();
+        let binding =
+            identity::binding(&source, std::slice::from_ref(&value), &exe, GUEST).unwrap();
+        let fields = identity::decode("binding/v1", &binding).unwrap();
+        assert_eq!(fields[1], source.as_bytes());
+        assert_eq!(fields[3], ground.as_bytes());
+        assert_eq!(
+            identity::decode("parameters/v1", fields[2]).unwrap(),
+            [b"bigint".as_slice(), value.as_bytes()]
+        );
+        assert!(identity::binding(&source, &[], &exe, GUEST).is_err());
+        assert!(identity::binding(&source, &[value.clone(), value], &exe, GUEST).is_err());
+        for invalid in ["-0", "00", "+1", "", "invalid", "7"] {
+            assert!(identity::binding(&source, &[invalid.into()], &exe, GUEST).is_err());
         }
-        assert!(decode_bits(&format!("{bits}0")).is_err());
     }
-    assert!(encode_bits(&source, &["-0".into()]).is_err());
-    assert!(decode_bits("111111").is_err());
-    assert!(decode_bits("000000").is_err());
-    assert!(decode_bits("").is_err());
 }

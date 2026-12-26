@@ -4,6 +4,7 @@ import shutil
 import pytest
 import torch
 
+from fixtures.drivers import drain_run, next_page
 from fixtures.decoder import (
     ReplayDifference, check_device_shape, check_draws, compare_draws, observed_case, prepare, read_model,
     replay_difference, sample_case,
@@ -19,8 +20,8 @@ def test_read_model_rejects_a_valid_earlier_companion(catalog, tmp_path):
     with Run(root, tmp_path, "cpu", seed=953) as run:
         run.save()
         earlier = run.archive.generation
-        run.submit(run.page()[0], "(program (return $index))")
-        run.drain()
+        run.submit(next_page(run)[0], "(program (return $index))")
+        drain_run(run)
     points = RecoveryPoints(tmp_path)
     old = points.scoring_path(points.record(earlier)[0])
     head = points.scoring_path(points.record(earlier + 1)[0])
@@ -225,8 +226,8 @@ def test_pinned_model_replays_same_draws_without_recompilation(catalog, tmp_path
     root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 257)})
     path = tmp_path / "state"
     with Run(root, path, "cpu", seed=953) as run:
-        run.submit(run.page()[0], "(program (return $index))")
-        run.drain()
+        run.submit(next_page(run)[0], "(program (return $index))")
+        drain_run(run)
     learner, cases = prepare(path, root, torch.device("cpu"))
     monkeypatch.setattr(learner.writer, "unsupported_device_batch", check_device_shape)
     assert learner.writer.version > 0
@@ -241,3 +242,61 @@ def test_pinned_model_replays_same_draws_without_recompilation(catalog, tmp_path
     assert device["programs"] == baseline["programs"]
     assert device["tokens"] == baseline["tokens"]
     assert device["waits"] < baseline["waits"]
+
+
+def test_native_pending_draws_preserve_first_update_and_group_boundaries():
+    from oeis_learn.training_snapshot import pending_draws
+
+    assert pending_draws([], 4, True, True, 32) == ([4], [[4]])
+    assert pending_draws([1, 3], 8, True, False, 32) == ([1, 3, 8], [])
+    assert pending_draws([1, 3, 8], 4, True, False, 32) == ([1, 3, 4, 4], [[1, 3, 4, 4]])
+    assert pending_draws([1, 3, 8], 4, False, False, 16) == ([1, 3, 4], [[1, 3]])
+    assert pending_draws([1, 3, 8], 0, True, False, 8) == ([], [])
+
+
+@pytest.mark.serial
+def test_buffered_page_and_grouped_singleton_replay(catalog, tmp_path, monkeypatch):
+    from contextlib import closing
+    from random import Random
+
+    from fixtures.learner import same_checkpoint_value
+    from oeis_learn import training_snapshot
+
+    root = catalog({f"A{i:06}": [(n, n + i - 1) for n in range(40)] for i in range(1, 10)})
+    state = tmp_path / "buffered"
+    with closing(Run(root, state, "cpu", training_batch_size=16, seed=457)) as run:
+        run.submit(json.loads(run.reader.prompt("A000001")), "(program (return $index))")
+        drain_run(run)
+        probabilities = []
+        run.writer.sample_observer = lambda a, i, s, m, p, c, cache: probabilities.append(
+            (tuple(a), i, p.tolist(), c.tolist(), cache.version))
+        run.decode_pages()
+        assert probabilities and all(p[-1] == run.writer.version for p in probabilities)
+        monkeypatch.setattr(run, "propose", lambda *args, **kwargs: None)
+        run.release_page()
+        assert len(run.decoded_pages) == 1 and run.archive.entry_ids == ["A000001"]
+        run.save()
+
+        def release(run):
+            before = run.writer.version
+            rng = Random(0)
+            rng.setstate(run.learning_rng.getstate())
+            for _ in range(2):
+                for i in rng.sample(run.archive.entry_ids, 1):
+                    rng.choice(list(run.archive.examples[i].values()))
+            run.update_learner(1, 1)
+            assert run.learning_rng.getstate() == rng.getstate()
+            assert run.writer.version == before + 1
+            step = training_snapshot.learning_step(run.archive.db, run.writer.version)
+            assert step["draws"] == [1, 1] and step["supports"][0] == step["supports"][1]
+            released = []
+            monkeypatch.setattr(run, "propose", lambda p, s, **kw: released.append(
+                (p["entry"], s, kw["source"], run.proposal_version)))
+            run.release_page()
+            assert [r[2] for r in released[:2]] == ["model", "independent"]
+            assert all(r[3] == before for r in released)
+            return step, released, run.learner.capture(), run.rng.getstate(), run.learning_rng.getstate()
+
+        expected = release(run)
+    with closing(Run(root, state, "cpu", training_batch_size=16)) as resumed:
+        assert same_checkpoint_value(expected, release(resumed))

@@ -1,6 +1,8 @@
 """Reduce the portable learner observations without loading the training package."""
 
 from collections import Counter
+import hashlib
+import json
 from math import isfinite
 
 AUDITS = ("admit", "cross_admit")
@@ -32,16 +34,51 @@ def resources(meta, samples):
     recovery = memory([s["values"] for s in samples if s["stage"] == "recovery"])
     if recovery:
         meta["recovery_memory"] = recovery
-    observed = [s["values"] for s in samples if s["stage"] == "measure"
-                and "supervisor.running_ns" in s["values"]]
-    if observed:
-        times = {field: sum(s["supervisor." + field] for s in observed)
-                 for field in ("running_ns", "runnable_ns", "blocked_estimate_ns", "unclassified_ns")
-                 if all("supervisor." + field in s for s in observed)}
-        meta["supervisor"] = dict(samples=len(observed), **times)
+    observed = [s["values"] for s in samples if s["stage"] == "measure"]
+    for lane in ("supervisor", "helper"):
+        registered = [row for row in observed if lane + ".running_ns" in row]
+        if registered:
+            times = {field: sum(s[lane + "." + field] for s in registered)
+                     for field in ("running_ns", "runnable_ns", "blocked_estimate_ns", "unclassified_ns")
+                     if all(lane + "." + field in s for s in registered)}
+            meta[lane] = dict(samples=len(registered), intervals=max(0, len(observed)-1), **times)
+    complete = [s for s in observed if {"tree_cpu_ns", "tree_elapsed_ns"} <= s.keys()]
+    if complete:
+        meta["process_tree"] = dict(samples=len(complete), intervals=max(0, len(observed)-1),
+                                    cpu_ns=sum(s["tree_cpu_ns"] for s in complete),
+                                    wall_ns=sum(s["tree_elapsed_ns"] for s in complete))
+
+
+COORDINATION = {"owner_cpu_ns", "process_cpu_ns", "shifted_cpu_ns", "wall_ns",
+                "model_service_overlap_ns", "observed_updates", "observed_replies"}
+
+
+def coordination(window):
+    """Use one inclusive process clock. Worker CPU moved outside it needs a separate measurement."""
+    c = dict(window.get("coordination", {}))
+    q = window.get("verification", {})
+    counts = q.get("counters", {})
+    process, shifted = c.get("process_cpu_ns"), c.get("shifted_cpu_ns")
+    charged = process + shifted if process is not None and shifted is not None else None
+    c.update(charged_cpu_ns=charged, cpu_seconds_per_1000_resolved=(
+        ratio(charged / 1e6, counts.get("new_verdicts")) if charged is not None else None))
+    observed = q.get("details")
+    queues = [name for name in QUEUES if "service_" + name in counts]
+    c["missing_completion_stamps"] = None
+    if queues and observed is not None:
+        c["missing_completion_stamps"] = sum(max(
+            0, counts["service_" + name] - observed.get(name + ".completion_to_commit_ns", {}).get("count", 0))
+            for name in queues)
+    return c
 
 
 def validate(window):
+    if "coordination" in window:
+        c = window["coordination"]
+        if (not {"owner_cpu_ns", "wall_ns"} <= c.keys() <= COORDINATION
+                or not all(map(natural, c.values())) or not c["wall_ns"]
+                or c.get("model_service_overlap_ns", 0) > c["wall_ns"]):
+            raise ValueError("Invalid coordinator timing")
     if "verification" in window:
         validate_verification(window["verification"])
     if "solver_buckets" in window:
@@ -125,6 +162,72 @@ def ratio(n, d):
     return n / d if d else None
 
 
+def offer_cohort(offers, uses, withdrawals, *, start_ns, end_ns):
+    """Reduce same-clock first offers and successful optimizer uses on a fixed window.
+
+    Include prior offers and their known uses in the input. A later withdrawal
+    leaves the original offer in the denominator until the common cutoff.
+    Return only aggregate counts and a digest of the fresh identities.
+    """
+    if not natural(start_ns) or not natural(end_ns) or end_ns <= start_ns:
+        raise ValueError("Invalid observation interval")
+    if any(not isinstance(k, str) or not natural(t) for k, t in offers.items()):
+        raise ValueError("Invalid committed offer")
+    for key, when in withdrawals.items():
+        if key not in offers or not natural(when) or when < offers[key]:
+            raise ValueError("Unmatched withdrawal")
+    fresh = {k: t for k, t in offers.items() if start_ns <= t <= end_ns}
+    prior = {k for k, t in offers.items() if t < start_ns and withdrawals.get(k, end_ns) >= start_ns}
+    first = {}
+    count = 0
+    for key, when in uses:
+        if key not in offers or not natural(when) or when < offers[key]:
+            raise ValueError("Unmatched optimizer use")
+        if when <= end_ns:
+            first[key] = min(first.get(key, when), when)
+            count += when >= start_ns
+    used = sorted(first[k] - t for k, t in fresh.items() if k in first)
+    waits = [end_ns - t for k, t in fresh.items() if k not in first]
+    prior_used = sum(first.get(k, -1) >= start_ns for k in prior)
+    n, served = len(fresh), len(used)
+    digest = hashlib.sha256(json.dumps(sorted(fresh), separators=(",", ":")).encode()).hexdigest()
+    return dict(cohort=digest, horizon_ns=end_ns-start_ns, offered=n, served=served,
+                served_fraction=ratio(served, n), remaining=len(waits),
+                withdrawn=sum(withdrawals.get(k, end_ns+1) <= end_ns for k in fresh),
+                prior_offers=len(prior), prior_used=prior_used,
+                repeated=count-sum(t >= start_ns for t in first.values()),
+                oldest_wait_ns=max(waits, default=None), youngest_wait_ns=min(waits, default=None),
+                mean_wait_ns=ratio(sum(waits), len(waits)),
+                time_to_half_ns=used[(n-1)//2] if n and served * 2 >= n else None)
+
+
+def compare_feedback(left, right, *, order_changes=None, service_rates=None, backlog_deltas=None,
+                     rate_variation=0, served_variation=0):
+    """Only publish a paired median when both arms reach half the same cohort.
+
+    Order changes are log ratios with improvements positive. The two
+    variation bounds are absolute differences in the corresponding units.
+    """
+    same = all(left[k] == right[k] for k in ("cohort", "horizon_ns", "offered"))
+    pair = [left["time_to_half_ns"], right["time_to_half_ns"]]
+    fractions = [left["served_fraction"], right["served_fraction"]]
+    limits = []
+    if not same:
+        limits.append("different cohort or horizon")
+    elif None in pair:
+        limits.append("censored median")
+    elif fractions[0] - fractions[1] > served_variation:
+        limits.append("lower served fraction")
+    if service_rates is not None and service_rates[0] - service_rates[1] > rate_variation:
+        limits.append("lower recipient rate")
+    if order_changes is not None and min(order_changes) <= 0 < max(order_changes):
+        limits.append("order reversal")
+    if backlog_deltas is not None and backlog_deltas[1] > max(0, backlog_deltas[0]):
+        limits.append("growing backlog")
+    return dict(comparable=same, median_ns=pair if same and None not in pair else None,
+                fractions=fractions, limitations=limits)
+
+
 def qualification(w):
     c = w["counters"]
     seconds = w["active_seconds"]
@@ -167,8 +270,10 @@ def describe(w, meta, tables):
         w["solver_cutoffs"] = solver_cutoffs(w)
     if "verification" not in w and "recipient.capacity_sample_ns" in w["counters"]:
         w["qualification"] = qualification(w)
-    if "supervisor" in meta:
-        w["supervisor"] = meta["supervisor"]
+    for name in ("supervisor", "helper", "process_tree"):
+        if name in meta:
+            w[name] = meta[name]
+    w["coordination"] = coordination(w)
     diagnostics = [r for r in tables["diagnostics"] if r["pass"] == w["id"]]
     saves = [r for r in diagnostics if r["kind"] == "startup" and "recovery_bundle_bytes" in r]
     saves.extend(r for r in tables["timeline"] if r["pass"] == w["id"] and
@@ -334,6 +439,26 @@ def latency_lines(detail):
 
 def render(w):
     lines = verification_lines(w["verification"]) if "verification" in w else []
+    cpu = w["coordination"]
+    lines += ["", "### Coordinator cost", "",
+              "Process CPU includes native I/O, preparation helpers and model work. "
+              "Exclusive owner phases partition one thread. Nested calls and sampled threads overlap.",
+              f"Owner CPU {value(cpu.get('owner_cpu_ns'), 0)} ns · process CPU {value(cpu.get('process_cpu_ns'), 0)} ns "
+              f"· shifted worker CPU {value(cpu.get('shifted_cpu_ns'), 0)} ns.",
+              f"Observed model and worker overlap {value(cpu.get('model_service_overlap_ns'), 0)} ns "
+              f"· missing completion stamps {value(cpu.get('missing_completion_stamps'), 0)}."]
+    if cpu["charged_cpu_ns"] is None:
+        lines.append("CPU charge unavailable without both process and shifted worker measurements.")
+    else:
+        lines.append(f"Charged CPU {cpu['charged_cpu_ns']/1e9:.3f} s · "
+                     f"{value(cpu['cpu_seconds_per_1000_resolved'])} s per 1,000 resolved recipients.")
+    if "helper" in w:
+        h = w["helper"]
+        lines.append(f"Preparation helpers ran for {h['running_ns']/1e6:.2f} ms in {h['samples']} sampled intervals.")
+    if "process_tree" in w:
+        tree = w["process_tree"]
+        lines.append(f"Registered process tree CPU {tree['cpu_ns']/1e9:.3f} s over {tree['wall_ns']/1e9:.3f} s "
+                     f"in {tree['samples']} of {tree['intervals']} resource intervals.")
     if "comparison_rate" in w["settings"]:
         rate = w["settings"]["comparison_rate"]
         if "rewrite_guard" in w["settings"]:
@@ -398,15 +523,18 @@ maintenance_slices offered sampled used offered_entries sampled_entries used_ent
 offers_first_used new_offers_used new_alternatives_offered new_alternatives_used
 first_historical first_current restoration withdrawal
 improvement alternative repeat losses reclassifications exhausted source_limited
-catch_up coordinated""".split())
+catch_up coordinated new_verdicts new_eligible""".split())
 SQL_PHASES = ("intake", "claim", "reply")
 WORK.update(f"sql_{phase}_{unit}" for phase in SQL_PHASES for unit in ("batches", "items", "ns", "commit_ns"))
 STOPS = {"stop_" + key for key in """source_end source_limited invalid_operation mismatch
 source_conflict source_unavailable memory_exhausted fuel_exhausted worker_interrupted worker_failure""".split()}
 QUEUES = {"fresh", "group", "visible", "check", "rare", "maintenance", "catalog", "review", "compare"}
+WORK.update("service_" + queue for queue in QUEUES)
 MEASURES = set("""worker_ns publish_ns enqueue_ns queue_ns index_ns request_bytes reply_bytes
 continuation_bytes guest_calls pairs positions fuel retries refresh_ns sqlite_ns save_ns
-recipient_pages recipient_page_bytes recipient_opens""".split())
+recipient_pages recipient_page_bytes recipient_opens transfer_ns preparation_ns mutable_ns
+bookkeeping_ns evidence_ns release_ns refill_ns completion_to_commit_ns completion_to_observe_ns
+owner_cpu_ns preparation_cpu_ns delivery_ns permit_ns""".split())
 STRATEGY = set("""original model independent expression_mutation constant_refit transfer_refit
 transfer_mutation unknown stateful_mutation cross_target requalification coordinated""".split())
 ALLOCATION = set("""model_opportunities visible_parents independent released released_stateful
@@ -507,6 +635,16 @@ def profile_delta(before, after):
     return result
 
 
+def check_balances(c, gauges):
+    if "work_parked" in c:
+        needed = {"work_added", "work_removed", "work_reactivated", "work_discarded_parked"}
+        if (not needed.issubset(c) or not {"pending", "parked"}.issubset(gauges)
+                or gauges["pending"][0] + c["work_added"] - c["work_removed"] != gauges["pending"][1]
+                or gauges["parked"][0] + c["work_parked"] - c["work_reactivated"]
+                - c["work_discarded_parked"] != gauges["parked"][1]):
+            raise ValueError("Inconsistent verification queue balance")
+
+
 def verification_period(a, b):
     if "verification" not in a and "verification" not in b:
         return
@@ -520,6 +658,11 @@ def verification_period(a, b):
 
 def verification(rows, current=None):
     """Signed membership counts are gauges. Work counters never decrease."""
+    for start, end in zip(rows, rows[1:]):
+        verification_period(start, end)
+        before, after = start["verification"], end["verification"]
+        check_balances(counters_between(before, after), {
+            k: [before[k], after[k]] for k in ("pending", "parked") if k in before and k in after})
     a, b = rows[0], rows[-1]
     bounds = [row["qualified_entries_by_band"] for row in (a, b)]
     changes = band_delta(*bounds)
@@ -544,6 +687,10 @@ def verification(rows, current=None):
                   counters=counters_between(a["verification"], b["verification"]),
                   bands=bounds, changes=changes, net=sum(changes.values()), gauges=gauges,
                   details=details, reviews=reviews)
+    if all("monotonic_ns" in row for row in rows):
+        result["backlog"] = [dict(offset_ns=row["monotonic_ns"] - a["monotonic_ns"],
+                                  **{key: row["verification"][key] for key in ("pending", "parked", "oldest_age")
+                                     if key in row["verification"]}) for row in rows]
     if current:
         events = current["events"]
         result["discovery"] = dict(
@@ -559,7 +706,7 @@ def verification(rows, current=None):
 def validate_verification(q):
     fields = {"policy", "epoch", "snapshot", "generations", "counters", "bands", "changes",
               "net", "gauges", "details", "reviews"}
-    if (set(q) - {"discovery"} != fields or q["policy"] != "oeis-original-pairs/v4"
+    if (set(q) - {"discovery", "backlog"} != fields or q["policy"] != "oeis-original-pairs/v4"
             or not natural(q["epoch"]) or q["epoch"] < 1 or len(q["snapshot"]) != 64
             or set(q["snapshot"]) - set("0123456789abcdef")
             or len(q["generations"]) != 2 or not all(map(natural, q["generations"]))
@@ -581,14 +728,16 @@ def validate_verification(q):
         if any(key not in keys or len(pair) != 2 or not all(map(natural, pair))
                for key, pair in q[name].items()):
             raise ValueError("Invalid verification gauge")
-    if "work_parked" in c:
-        gauges = q["gauges"]
-        needed = {"work_added", "work_removed", "work_reactivated", "work_discarded_parked"}
-        if (not needed.issubset(c) or not {"pending", "parked"}.issubset(gauges)
-                or gauges["pending"][0] + c["work_added"] - c["work_removed"] != gauges["pending"][1]
-                or gauges["parked"][0] + c["work_parked"] - c["work_reactivated"]
-                - c["work_discarded_parked"] != gauges["parked"][1]):
-            raise ValueError("Inconsistent verification queue balance")
+    check_balances(c, q["gauges"])
+    if "backlog" in q:
+        previous = -1
+        for row in q["backlog"]:
+            if (set(row) - {"offset_ns", "pending", "parked", "oldest_age"}
+                    or not all(map(natural, row.values())) or row["offset_ns"] <= previous):
+                raise ValueError("Invalid backlog observation")
+            previous = row["offset_ns"]
+        if not q["backlog"] or q["backlog"][0]["offset_ns"] != 0:
+            raise ValueError("Missing opening backlog")
     if q["details"] is not None:
         for key, row in q["details"].items():
             if not detail_key(key):
@@ -634,6 +783,11 @@ def verification_summary(q, seconds):
         exclusions_per_group=per("exclusions", c.get("groups")),
         programs_per_active_second=per("programs", seconds),
         maintenance_share=per("maintenance_slices", c.get("slices")))
+    rates.update(resolved_per_active_hour=per("new_verdicts", seconds, 3600),
+                 pairs_per_resolved=per("pairs", c.get("new_verdicts")),
+                 calls_per_resolved=per("guest_calls", c.get("new_verdicts")))
+    for key in ("offered", "sampled", "used", "used_entries", "first_historical", "new_eligible"):
+        rates[key + "_per_active_hour"] = per(key, seconds, 3600)
     for key in ("work_added", "work_removed", "work_parked", "work_reactivated", "work_discarded_parked",
                 "audits_deferred", "audits_finished"):
         if key in c:
@@ -646,7 +800,10 @@ def verification_summary(q, seconds):
             rates[prefix + "commit_ms_per_batch"] = per(prefix + "commit_ns", batches, 1e-6)
             rates[prefix + "commit_seconds"] = per(prefix + "commit_ns", 1e9)
     if "offers_first_used" in c:
-        rates.update(new_offer_use_fraction=per("new_offers_used", c.get("offered")),
+        rates.update(prior_offers_first_used=c["offers_first_used"] - c["new_offers_used"],
+                     new_offers_unserved=c.get("offered", 0) - c["new_offers_used"],
+                     repeats_per_active_hour=ratio((c.get("used", 0) - c["offers_first_used"]) * 3600, seconds),
+                     new_offer_use_fraction=per("new_offers_used", c.get("offered")),
                      new_alternative_use_fraction=per("new_alternatives_used", c["new_alternatives_offered"]),
                      offers_first_used_per_active_hour=per("offers_first_used", seconds, 3600))
     if "resident_hits" in c and "page_decodes" in c:
@@ -670,6 +827,13 @@ def verification_lines(q):
              "Band changes  " + ", ".join(f"{key} {q['changes'][key]:+d}" for key in BANDS),
              "", "Rates use active time including routine saves. A dash marks unavailable data or a zero denominator.",
              "Queue age uses scheduler ticks. Traffic counts logical bytes and can overlap across categories."]
+    lines += ["", "Fresh resolutions count new verdicts, including decisive failures and recipients "
+              "resolved by shared arithmetic. Reuse and retries stay separate. "
+              "Offer-to-use latency is unavailable without matched monotonic events."]
+    if q.get("backlog"):
+        recorded = [row["pending"] for row in q["backlog"] if "pending" in row]
+        if recorded:
+            lines.append(f"Peak observed pending work {max(recorded)} across {len(recorded)} reports.")
     if "offers_first_used" in q["counters"]:
         lines += ["", "First use counts each verdict once on its first successful optimizer step. "
                   "New offers and alternatives count only those offered within the measured interval. "

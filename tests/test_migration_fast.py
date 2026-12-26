@@ -1,7 +1,9 @@
 """Differential tests for the stopped-import paths, including the activation boundary."""
 
+import fcntl
 import hashlib
 import json
+import os
 import sqlite3
 from contextlib import closing
 from types import SimpleNamespace
@@ -14,6 +16,7 @@ from oeis_learn import (
 from oeis_learn.cli import main
 from oeis_learn.evaluation import CurrentArchive
 from oeis_learn.migration_io import AuditWriter, Progress
+from oeis_learn.tested import encode
 
 
 def _files(root):
@@ -50,10 +53,9 @@ def test_batched_and_parallel_rebuild_match_full_publication(stopped_publication
                 db.execute("PRAGMA foreign_keys=ON")
                 if i == 0:
                     ctx.setattr(migration, "AuditWriter", lambda db, **kw: AuditWriter(db, append=False, limit=1))
-                statements = []
-                db.set_trace_callback(statements.append)
+                db.trace(True)
                 history = migration._rebuild(source, target, target.worker.verifier.reader, workers=workers)
-                db.set_trace_callback(None)
+                statements = db.trace(False)
                 saved = history, _capture(target)
                 if i == 0:
                     expected = saved
@@ -230,6 +232,25 @@ def test_progress_is_outside_approval_and_workers_are_ordered(stopped_publicatio
         main([*args, "--workers", "0"])
 
 
+def test_contended_parent_cannot_publish_stage_or_destination(stopped_publication, tmp_path):
+    old = stopped_publication
+    stage, dest = tmp_path / "sealed", tmp_path / "new"
+    before = _files(old.state)
+    args = old.state, old.catalog, dest
+    report = migration.migrate(*args)
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            migration.migrate(*args, stage=stage)
+        with pytest.raises(BlockingIOError):
+            migration.migrate(*args, report["digest"])
+    finally:
+        os.close(directory)
+    assert not stage.exists() and not dest.exists() and not (tmp_path / ".new.migrating").exists()
+    assert _files(old.state) == before
+
+
 def test_approved_stage_retry_never_rebuilds(stopped_publication, tmp_path, monkeypatch):
     old = stopped_publication
     stage, dest = tmp_path / "sealed", tmp_path / "new"
@@ -240,6 +261,7 @@ def test_approved_stage_retry_never_rebuilds(stopped_publication, tmp_path, monk
     assert report["expected"] == plain["expected"] and report["digest"] != plain["digest"]
     assert report["historical"] == plain["historical"]
     assert not dest.exists() and not (stage / "recovery").exists()
+    assert (stage / "preview.json").read_bytes() == encode(report)
     manifest = _files(stage)
     approved = report["digest"]
     monkeypatch.setattr(migration, "_rebuild", lambda *a, **kw: pytest.fail("unexpected rebuild"))
@@ -250,6 +272,7 @@ def test_approved_stage_retry_never_rebuilds(stopped_publication, tmp_path, monk
         with pytest.raises(InterruptedError):
             migration.migrate(*args, approved, stage=stage)
     assert not dest.exists() and (tmp_path / ".new.migrating").is_dir()
+    assert (tmp_path / ".new.migrating" / "migration.json").read_bytes() == encode(report)
     monkeypatch.setattr(migration_stage, "restore", lambda *a: pytest.fail("unexpected work copy"))
     for _ in range(2):
         applied = migration.migrate(*args, approved, stage=stage)

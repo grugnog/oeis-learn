@@ -9,6 +9,7 @@ from contextlib import closing
 import pytest
 import torch
 
+from fixtures.drivers import next_page
 from fixtures.learner import admit_identity, same_checkpoint_value, training_signature
 from oeis_learn.run import Run
 from oeis_learn.state import RecoveryPoints, saved_status
@@ -139,7 +140,7 @@ def test_semantic_fallback_rebuilds_learner_and_search(catalog, tmp_path, fault)
         elif fault == "catalog_cursor":
             bad["catalog_order_cursor"] = ("A999999", 0, 1)
         elif fault == "invalid_subset":
-            prompt, _ = run.page()
+            prompt, _ = next_page(run)
             bad["catalog_order_cursor"] = (prompt["entry"], 0, 1)
             from oeis_learn.attribution import origin
             job = dict(cursor=1, prompt=prompt, subset=[999], model_version=2, origin=origin("model"),
@@ -163,11 +164,15 @@ def test_semantic_fallback_rebuilds_learner_and_search(catalog, tmp_path, fault)
         assert any(p.name.startswith("0000000000000002-") for p in restored.archive.points._records())
 
 
-def test_transient_allocation_failure_does_not_rewind_a_healthy_head(tmp_path, monkeypatch):
-    points = RecoveryPoints(tmp_path)
-    with closing(sqlite3.connect(":memory:")) as db:
+def test_transient_allocation_failure_does_not_rewind_a_healthy_head(catalog, tmp_path, monkeypatch):
+    from oeis_learn.evaluation import CurrentArchive
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    path = tmp_path / "state"
+    with CurrentArchive(root, path) as session:
         for version in (1, 2):
-            points.save(db, dict(configuration={}, roots={}), dict(version=version))
+            session.publish(dict(version=version), {}, lambda: 0)
+    points = RecoveryPoints(path)
     load = torch.load
 
     def fail_once(*args, **kwargs):
@@ -191,13 +196,13 @@ def test_excluded_inventory_cursor_survives_fallback(catalog, tmp_path):
         assert excluded["error"] and cursor.startswith("!invalid/")
         run.cursor = cursor
         run.save()
-        assert run.page()[0]["entry"] == "A000001"
+        assert next_page(run)[0]["entry"] == "A000001"
     points = RecoveryPoints(dest)
     last, _ = points.record()
     (points.root / last["learner"]).write_bytes(b"torn")
     with closing(Run(root, dest, "cpu")) as resumed:
         assert resumed.cursor == cursor
-        assert [p["entry"] for p in resumed.page()] == ["A000001"]
+        assert [p["entry"] for p in next_page(resumed)] == ["A000001"]
 
 
 def test_incompatible_catalog_preserves_complete_publication(catalog, tmp_path):
@@ -257,3 +262,44 @@ def test_recovery_prompt_batches_are_ordered_bounded_and_interruptible(catalog, 
         stopped = True
         with pytest.raises(InterruptedError):
             next(records)
+
+
+@pytest.mark.serial
+def test_fresh_process_loss_between_optimizer_and_usage_keeps_same_next_draw(catalog, tmp_path):
+    """Kill the writer after AdamW changes the model and before it returns a receipt."""
+    import subprocess
+    import sys
+
+    root = catalog({f"A{i:06}": [(n, n) for n in range(-3, 29)] for i in (1, 2)})
+    path = tmp_path / "loss"
+    options = dict(fast_workers=1, solver_workers=1, check_workers=1)
+    with closing(Run(root, path, "cpu", seed=711, **options)) as run:
+        admit_identity(run, "A000001")
+        run.update_learner(1)
+        run.decode_pages()
+        run.save()
+        expected = training_signature(run)
+        expected_pages = list(run.decoded_pages)
+        expected_search = run.rng.getstate()
+        before, _ = run.archive.points.record()
+    code = """
+import os, sys
+from oeis_learn.run import Run
+run = Run(sys.argv[1], sys.argv[2], 'cpu', fast_workers=1, solver_workers=1, check_workers=1)
+step = run.learner.optimizer.step
+def interrupted(*args, **kwargs):
+    step(*args, **kwargs)
+    os._exit(79)
+run.learner.optimizer.step = interrupted
+run.update_learner(1)
+raise AssertionError('optimizer did not run')
+"""
+    child = subprocess.run([sys.executable, "-c", code, str(root), str(path)], capture_output=True, timeout=90)
+    assert child.returncode == 79, child.stderr.decode()
+    with closing(Run(root, path, "cpu", **options)) as restored:
+        assert restored.archive.points.record() == (before, [])
+        assert training_signature(restored) == expected
+        assert restored.rng.getstate() == expected_search and list(restored.decoded_pages) == expected_pages
+        assert restored.writer.version == 1
+        restored.update_learner(1)
+        assert restored.writer.version == 2

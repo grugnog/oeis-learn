@@ -59,6 +59,11 @@ def binding_identity(structure, assignment, executable, guest):
     return _native.binding_identity(structure, assignment, executable, guest)
 
 
+def frozen_binding(binding, guest):
+    """Validate a complete binding, including the exact supplied executable."""
+    return bytes(binding_identity(binding["structure"], binding["assignment"], binding["executable"], guest))
+
+
 def evaluation_identity(selected, snapshot, policy):
     """Share a selection across origins within one visible snapshot and policy."""
     return _native.evaluation_identity(selected, snapshot, policy)
@@ -110,21 +115,24 @@ def _probe(learner, revision):
     return score
 
 
-ORIGINAL_POLICY = "oeis-original-pairs/v4"
+ORIGINAL_POLICY = _native.ORIGINAL_POLICY
 
 
 def receipt_key(domain, *fields):
-    return identity_digest(bytes(_native.identity_bytes(domain, fields)))
+    return _native.receipt_key(domain, fields)
 
 
 def coverage_seal(evaluation, policy, entry, prompt, result, fuel):
     """Commit the verifier's authenticated record before any cache or handoff."""
-    from . import matching
+    visible = bytes(_native.prompt_identity(entry, _native.VISIBLE_SPLIT, prompt))
+    return _coverage_seal(evaluation, policy, visible, result, fuel)
+
+
+def _coverage_seal(evaluation, policy, visible, result, fuel):
     from .tested import encode
 
     ordered = {k: v for k, v in result.items() if k not in ("coverage_seal", "extension_observation")}
-    return receipt_key("verified-source/v1", evaluation.encode(), policy.encode(), ORIGINAL_POLICY.encode(),
-                       bytes(_native.prompt_identity(entry, matching.SPLIT, prompt)), encode(fuel), encode(ordered))
+    return _native.coverage_seal(evaluation, policy, visible, encode(fuel), encode(ordered))
 
 
 def _sparse(result, count):
@@ -174,7 +182,7 @@ def _coverage(result, entry, revision, visible, fuel, *, escalating=True):
     k, n, reason = result["matched"], result["executed"], result["stop_reason"]
     if (not isinstance(result["source_id"], str)
             or receipt.get("entry") != entry or receipt.get("revision") != revision
-            or receipt.get("parser") != "oeis-signed-pairs/v1"
+            or receipt.get("parser") != _native.SOURCE_PARSER
             or receipt.get("source_id") != result["source_id"]
             or receipt.get("verified_end") is not result["source_id"].startswith("sha256:")
             or any(not isinstance(receipt.get(name), str)
@@ -235,8 +243,9 @@ def verdict_receipt(evaluation, rules, entry, prompt, result, *, policy, revisio
     _, mode, selected, split = json.loads(policy)
     if split != matching.SPLIT or rules != [rewrite.rule_version(selected), selected]:
         raise ValueError("incompatible ordered coverage policy")
-    _coverage(result, entry, revision, len(prompt), fuel, escalating=mode == "prefix-fuel/v1")
-    if result.get("coverage_seal") != coverage_seal(evaluation, policy, entry, prompt, result, fuel):
+    _coverage(result, entry, revision, len(prompt), fuel, escalating=mode == _native.PREFIX_FUEL)
+    visible = bytes(_native.prompt_identity(entry, matching.SPLIT, prompt))
+    if result.get("coverage_seal") != _coverage_seal(evaluation, policy, visible, result, fuel):
         raise ValueError("incompatible ordered coverage seal")
     limited = ((source.startswith("git:") and len(source) > 4)
                or bool(re.fullmatch("main-sha256:[a-f0-9]{64}", source)))
@@ -262,10 +271,7 @@ def verdict_receipt(evaluation, rules, entry, prompt, result, *, policy, revisio
                 raise ValueError("inconsistent mismatch")
         elif failure["error"] != reason or failure["actual"] is not None:
             raise ValueError("inconsistent invalid operation")
-    visible = bytes(_native.prompt_identity(entry, matching.SPLIT, prompt))
-    claim = receipt_key("verdict/v1", evaluation.encode(), encode(rules), visible,
-                        source.encode(), ORIGINAL_POLICY.encode())
-    return claim, receipt_key("ordered-coverage/v1", claim.encode(), encode(result))
+    return _native.verdict_receipt(evaluation, encode(rules), visible, source, encode(result))
 
 
 def reassess(reader, entry, prompt, binding, previous, *, previous_prompt, previous_binding,
@@ -294,8 +300,8 @@ def reassess(reader, entry, prompt, binding, previous, *, previous_prompt, previ
         return decision("changed_execution")
     try:
         original = history["original"]
-        binding_identity(original["structure"], original["assignment"], original["executable"], guest)
-        key = bytes(binding_identity(binding["structure"], binding["assignment"], binding["executable"], guest))
+        frozen_binding(original, guest)
+        key = frozen_binding(binding, guest)
         if binding not in (original, history.get("proposed")):
             return decision("missing_selection")
         if "coverage" in previous:

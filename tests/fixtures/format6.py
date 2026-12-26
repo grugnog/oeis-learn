@@ -17,6 +17,7 @@ import torch
 from oeis_learn import _native, attribution, evidence, learning, novelty
 from .catalog import projection_digest
 from .publication import BRANCH, IDENTITY
+from .seals import format6_rows
 
 
 SCHEMA = """
@@ -178,9 +179,11 @@ def stopped(catalog, tmp_path):
                           sequences_solved=1, solved_full=0, solved_short=1, visible_terms_matched=0,
                           compact_weights_sha256=weights, run_id="fixture", source_revision="02dd7c95",
                           catalog_revision=revision, rewrite_metrics={}, cross_target_mode="disabled",
+                          trial_allocations=dict(stateful_edit_share=0.125, stateful_training_share=0.25,
+                                                 reserved_recipient_slots=2),
                           qualified_entries_by_band={"20-99": 1, "100-999": 0, "1000-10001": 0})
             if n == 2:
-                seal = _native.training_seal(db, "{}")
+                seal = format6_rows(db)
                 counts["training_seal"] = digest(f"ordered-training/v1/{checkpoint}/{seal}")
             summary = dict(counts, elapsed_seconds=float(n), new_full_solves_per_hour=0.)
             db.execute("INSERT INTO generations VALUES(?,1,?,?,?,?,?)",

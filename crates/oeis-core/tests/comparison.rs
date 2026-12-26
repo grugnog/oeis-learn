@@ -159,12 +159,12 @@ fn resource_regressions_keep_the_original_program() {
         let label = format!("{} {} at {}", w.entry, w.audit_id, w.index);
         let indices = [w.index];
         if let Some(first) = w.rule_sets.first() {
-            use oeis_core::simplify::{normalize, DEFAULT_RULES, RULES};
-            let rules: Vec<_> = RULES
+            use oeis_core::simplify::{normalize, COST_BASELINE, V5_RULES};
+            let rules: Vec<_> = V5_RULES
                 .iter()
                 .copied()
                 .filter(|r| {
-                    DEFAULT_RULES.contains(r)
+                    COST_BASELINE.contains(r)
                         || (!matches!(*r, "control-literal" | "strict-cost")
                             && (first == "combined"
                                 || first == r
@@ -172,7 +172,7 @@ fn resource_regressions_keep_the_original_program() {
                 })
                 .map(String::from)
                 .collect();
-            let proposed = normalize(&w.original, Some(&rules), Some(&w.assignment)).unwrap();
+            let proposed = normalize(&w.original, &rules, Some(&w.assignment)).unwrap();
             assert_eq!(proposed.trace, w.trace, "{label}");
             assert_eq!(proposed.structure, w.proposal, "{label}");
             assert_eq!(proposed.assignment.as_ref(), Some(&w.values), "{label}");
@@ -203,7 +203,7 @@ fn structural_rewrites_preserve_signed_executions() {
     use oeis_core::{grammar, language::parse, lowering::lower, runtime::Runtime, simplify, GUEST};
     use std::collections::BTreeSet;
     let mut rt = Runtime::new(GUEST).unwrap();
-    let rules: Vec<_> = simplify::RULES
+    let rules: Vec<_> = simplify::V5_RULES
         .iter()
         .filter(|&&r| !matches!(r, "control-literal" | "strict-cost"))
         .map(|s| s.to_string())
@@ -229,12 +229,12 @@ fn structural_rewrites_preserve_signed_executions() {
             let fit = vec![value.to_string(); width];
             let expected = execute(&raw, &fit);
             let mut seen = BTreeSet::from([(raw.clone(), fit.clone())]);
-            for drop in simplify::DEFAULT_RULES.len()..=rules.len() {
+            for drop in simplify::COST_BASELINE.len()..=rules.len() {
                 let mut active = rules.clone();
                 if drop < rules.len() {
                     active.remove(drop);
                 }
-                let norm = simplify::normalize(&raw, Some(&active), Some(&fit)).unwrap();
+                let norm = simplify::normalize(&raw, &active, Some(&fit)).unwrap();
                 let values = norm.assignment.unwrap();
                 if !seen.insert((norm.structure.clone(), values.clone())) {
                     continue;

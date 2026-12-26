@@ -14,21 +14,34 @@ def perfect_score(length):
                 mean_error=0.0, error_ratio=["0", "1"])
 
 
+def _read_refit(binding, proposal, original):
+    """Recover an earlier selection without inventing a rule version or slot map."""
+    history = proposal["rewrite"]
+    # Before precondition receipts the original assignment was the only
+    # recorded premise. The fitter must re-establish the rest on a refit.
+    return dict(proposal=proposal["id"], structure=original["structure"],
+                selected={k: binding[k] for k in ("structure", "assignment")},
+                slot_map=history.get("slot_map"),
+                preconditions=history.get("preconditions") or dict(assignment=original["assignment"]),
+                trace=history.get("trace", []), version=history.get("version"))
+
+
 def with_lineage(binding, proposal):
     """Keep the pre-rewrite request for a refit, without copying its WASM."""
-    history = proposal["rewrite"]
-    original = history.get("original")
+    original = proposal["rewrite"].get("original")
     if not original or (original["structure"], original["assignment"]) == (
             binding["structure"], binding["assignment"]):
         return binding
-    # Older selections predate precondition receipts. The complete original
-    # still lets the fitter re-establish every premise under the current policy.
-    premises = history.get("preconditions") or dict(assignment=original["assignment"])
-    refit = dict(proposal=proposal["id"], structure=original["structure"],
-                 selected={k: binding[k] for k in ("structure", "assignment")},
-                 slot_map=history.get("slot_map"), preconditions=premises,
-                 trace=history.get("trace", []), version=history.get("version"))
-    return dict(binding, refit=refit)
+    return dict(binding, refit=_read_refit(binding, proposal, original))
+
+
+def live_donor_parent(view, db, entry, structure):
+    """Read the surviving origin without exposing held-out outcomes to edits."""
+    from .attribution import recipient_route
+
+    binding, proposal = view.donor(entry, structure)
+    proposal["origin"]["route"] = recipient_route(proposal, entry)
+    return donor_parent(dict(entry=entry, binding=binding, supporting_proposal=proposal), db)
 
 
 def donor_parent(row, db):

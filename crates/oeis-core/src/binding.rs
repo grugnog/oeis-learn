@@ -85,15 +85,6 @@ fn vocabulary() -> Vec<&'static str> {
 fn tokens(source: &str) -> PyResult<String> {
     json(&grammar::encode(&parse(source, true).map_err(err)?).map_err(err)?).map_err(err)
 }
-#[pyfunction]
-fn program_bits(source: &str, assignment: Vec<String>) -> PyResult<usize> {
-    let bits = grammar::encode_bits(source, &assignment).map_err(err)?;
-    let (decoded, values) = grammar::decode_bits(&bits).map_err(err)?;
-    if decoded != source || values != assignment {
-        return Err(err("writer bit reconstruction failed"));
-    }
-    Ok(bits.len())
-}
 
 #[pyclass]
 struct GrammarBatch {
@@ -185,7 +176,7 @@ fn render_batch(
 
 #[pyclass]
 #[derive(Default)]
-struct DonorIndex(crate::donors::Donors);
+pub(crate) struct DonorIndex(pub(crate) crate::donors::Donors);
 #[pymethods]
 impl DonorIndex {
     #[new]
@@ -286,6 +277,25 @@ impl CatalogReader {
     }
     fn reuse_identity(&self, entry: &str, revision: &str) -> Option<String> {
         self.catalog.lock().unwrap().reuse_identity(entry, revision)
+    }
+    fn stale_entries(
+        &self,
+        py: Python<'_>,
+        stamps: std::collections::HashMap<String, Option<String>>,
+    ) -> std::collections::HashSet<String> {
+        py.detach(|| {
+            let c = self.catalog.lock().unwrap();
+            stamps
+                .into_iter()
+                .filter_map(|(entry, stamp)| {
+                    let fresh = stamp.is_some_and(|s| {
+                        !s.is_empty()
+                            && c.reuse_identity(&entry, &c.revision).as_deref() == Some(&s)
+                    });
+                    (!fresh).then_some(entry)
+                })
+                .collect()
+        })
     }
     #[pyo3(signature = (entry, revision, prompt, original, replacement, policy, supplemental, checkpoint=None))]
     fn comparison_window(
@@ -405,17 +415,19 @@ impl CatalogReader {
         .map_err(err)
     }
 }
-#[pyfunction(signature=(structure, rules=None, assignment=None))]
+#[pyfunction]
+fn rewrite_version(rules: Vec<String>) -> PyResult<&'static str> {
+    crate::simplify::rule_version(&rules).map_err(err)
+}
+
+#[pyfunction(signature=(structure, rules, assignment=None))]
 fn normalize(
     structure: &str,
-    rules: Option<Vec<String>>,
+    rules: Vec<String>,
     assignment: Option<Vec<String>>,
 ) -> PyResult<String> {
-    json(
-        &crate::simplify::normalize(structure, rules.as_deref(), assignment.as_deref())
-            .map_err(err)?,
-    )
-    .map_err(err)
+    json(&crate::simplify::normalize(structure, &rules, assignment.as_deref()).map_err(err)?)
+        .map_err(err)
 }
 
 #[pyfunction]
@@ -484,9 +496,37 @@ fn identity_bytes(domain: &str, fields: Vec<Bytes<'_>>) -> PyResult<Vec<u8>> {
     identity::encode(domain, &fields).map_err(err)
 }
 
+#[pyfunction]
+fn receipt_key(domain: &str, fields: Vec<Bytes<'_>>) -> PyResult<String> {
+    let fields = fields.iter().map(|b| b.as_bytes()).collect::<Vec<_>>();
+    identity::receipt(domain, &fields).map_err(err)
+}
+
 #[pyfunction(signature = (content, stored=None))]
 fn identity_digest(content: &[u8], stored: Option<&[u8]>) -> PyResult<String> {
     identity::digest(content, stored).map_err(err)
+}
+
+#[pyfunction]
+fn coverage_seal(
+    evaluation: &str,
+    policy: &str,
+    visible: &[u8],
+    fuel: &[u8],
+    ordered: &[u8],
+) -> PyResult<String> {
+    identity::coverage_seal(evaluation, policy, visible, fuel, ordered).map_err(err)
+}
+
+#[pyfunction]
+fn verdict_receipt(
+    evaluation: &str,
+    rules: &[u8],
+    visible: &[u8],
+    source: &str,
+    result: &[u8],
+) -> PyResult<(String, String)> {
+    identity::verdict_receipt(evaluation, rules, visible, source, result).map_err(err)
 }
 
 #[pyfunction]
@@ -571,23 +611,18 @@ fn pack_features(
         PyBytes::new(py, &batch.scalars),
     ))
 }
-#[derive(FromPyObject)]
-enum FitRequest {
-    Scoped(String, InputTerms, InputTerms, Vec<usize>),
-    Standalone(String, InputTerms),
-}
+// workers.fit_inputs supplies structure, selected pairs, full visible prompt
+// and the ordered subset of positions in that prompt.
+type FitRequest = (String, InputTerms, InputTerms, Vec<usize>);
 
 fn fit_one(request: FitRequest, solver: bool) -> fit::FitResult {
-    let (source, terms, context) = match request {
-        FitRequest::Scoped(s, t, visible, positions) => (s, t, Some((visible, positions))),
-        FitRequest::Standalone(s, t) => (s, t, None),
-    };
+    let (source, terms, visible, positions) = request;
     // The process-local cache cannot cross a build, guest, or solver implementation.
     let key = serde_json::to_vec(&(
         "fit/v2",
         &source,
         &terms,
-        context,
+        (visible, positions),
         solver,
         fit::CHECK_WORK_LIMIT,
         option_env!("OEIS_BUILD_REVISION"),
@@ -751,37 +786,18 @@ impl BestCounts {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::workers::binding::register(module)?;
+    crate::discovery::register(module)?;
     module.add_class::<crate::related::RelatedIndex>()?;
     module.add_function(wrap_pyfunction!(
         crate::training_seal::training_seal,
         module
     )?)?;
-    module.add("COST_VERSION", grammar::COST_VERSION)?;
-    module.add_function(wrap_pyfunction!(program_bits, module)?)?;
-    module.add(
-        "DISCOVERY_REWRITE_VERSION",
-        crate::simplify::DISCOVERY_VERSION,
-    )?;
     module.add(
         "DISCOVERY_REWRITE_RULES",
         crate::simplify::discovery_rules(),
     )?;
-    module.add("REWRITE_VERSION", crate::simplify::VERSION)?;
-    module.add(
-        "STRUCTURAL_REWRITE_VERSION",
-        crate::simplify::STRUCTURAL_VERSION,
-    )?;
-    module.add(
-        "STRUCTURAL_REWRITE_RULES",
-        crate::simplify::STRUCTURAL_RULES.to_vec(),
-    )?;
-    module.add("REWRITE_RULES", crate::simplify::RULES.to_vec())?;
-    module.add(
-        "DEFAULT_REWRITE_RULES",
-        crate::simplify::DEFAULT_RULES.to_vec(),
-    )?;
+    module.add_function(wrap_pyfunction!(rewrite_version, module)?)?;
     module.add("DEFAULT_FUEL", crate::runtime::Rules::default().fuel)?;
-    module.add("REWRITE_GUARDS", crate::simplify::GUARDS.to_vec())?;
     module.add_function(wrap_pyfunction!(tested_stats, module)?)?;
     module.add_function(wrap_pyfunction!(clear_tested, module)?)?;
     module.add_function(wrap_pyfunction!(normalize, module)?)?;
@@ -790,7 +806,15 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(validate_assignment, module)?)?;
     module.add_function(wrap_pyfunction!(validate_frozen, module)?)?;
     module.add_function(wrap_pyfunction!(identity_bytes, module)?)?;
+    module.add_function(wrap_pyfunction!(receipt_key, module)?)?;
     module.add_function(wrap_pyfunction!(identity_digest, module)?)?;
+    module.add("GUEST_SHA256", identity::digest(GUEST, None).map_err(err)?)?;
+    module.add("ORIGINAL_POLICY", score::checks::POLICY)?;
+    module.add("PREFIX_FUEL", score::checks::PREFIX_FUEL)?;
+    module.add("VISIBLE_SPLIT", crate::catalog::VISIBLE_SPLIT)?;
+    module.add("SOURCE_PARSER", crate::catalog::SOURCE_PARSER)?;
+    module.add_function(wrap_pyfunction!(coverage_seal, module)?)?;
+    module.add_function(wrap_pyfunction!(verdict_receipt, module)?)?;
     module.add_function(wrap_pyfunction!(prompt_identity, module)?)?;
     module.add_function(wrap_pyfunction!(binding_identity, module)?)?;
     module.add_function(wrap_pyfunction!(evaluation_identity, module)?)?;

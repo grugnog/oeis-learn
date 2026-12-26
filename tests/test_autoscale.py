@@ -1,5 +1,6 @@
 import pytest
 
+from fixtures.drivers import drain_run, next_page
 from oeis_learn.autoscale import StartupScaler
 
 
@@ -154,7 +155,7 @@ def test_growth_and_pending_work_across_restart(tmp_path, catalog, monkeypatch):
         assert run.worker_scaler.split == (2, 3, 3)
         initial = list(run.workers.slots)
         m = run.timing.handoffs
-        p = run.page()[0]
+        p = next_page(run)[0]
         run.submit(p, "(program (return $index))")
         pending = run.workers.pending()
         def tick(solver, check):
@@ -179,7 +180,7 @@ def test_growth_and_pending_work_across_restart(tmp_path, catalog, monkeypatch):
     with closing(Run(root, dest, "cpu", auto_workers=True)) as run:
         assert run.worker_scaler.split == (2, 3, 3)
         assert not run.worker_scaler.settled and run.workers.depth("fast") == 1
-        run.drain()
+        drain_run(run)
         assert run.worker_failures == 0 and run.archive.short == 1
         run.save()
     with closing(Run(root, dest, "cpu", check_workers=3)) as run:
@@ -265,9 +266,9 @@ def test_current_writer_restores_policy_across_worker_modes(catalog, tmp_path, m
                     "A000002": [(i, i) for i in range(35)]})
     state = tmp_path / "state"
     with closing(Run(root, state, "cpu", seed=1, fast_workers=1, solver_workers=1, check_workers=1)) as run:
-        first, other = run.page()
+        first, other = next_page(run)
         run.submit(first, "(program (return $index))")
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         assert run.archive.entry_ids == [other["entry"]]
         run.update_learner(1)
         assert run.writer.version > 0
@@ -302,19 +303,21 @@ def test_current_writer_restores_policy_across_worker_modes(catalog, tmp_path, m
 
 
 def test_check_pressure_includes_time_staged_for_worker_capacity(monkeypatch):
-    import sqlite3
     from contextlib import closing
-    from oeis_learn import handoffs
+    from oeis_learn import _native, handoffs
     from oeis_learn.obligations import WorkLedger
 
     now = 1_000_000
     monkeypatch.setattr(handoffs, "monotonic_ns", lambda: now)
-    with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+    with closing(_native.Store(":memory:")) as db:
         queue = WorkLedger(db)
         metrics = handoffs.Handoffs()
         queue.observe_waits(metrics)
         queue.submit("fresh-one", b"v", [(0, 3)])
-        now += 30_000_000
+        now += 12_000_000
+        # Coalescing a larger request cannot reset the original queue age.
+        assert queue.submit("fresh-one", b"v", [(0, 4)])
+        now += 18_000_000
         lease = queue.claim("owner")
         job = {"lease": lease}
         metrics.arrival("evaluation", job)
@@ -337,3 +340,45 @@ def test_check_pressure_includes_time_staged_for_worker_capacity(monkeypatch):
         now += 60_000_000
         queue.observe_waits(metrics)
         assert metrics.check_waiting == {"restored": now}
+
+
+def test_settled_scaler_ignores_delayed_capacity_windows(monkeypatch):
+    from types import SimpleNamespace
+    from oeis_learn import autoscale
+
+    # A late completion may refine service for a recorded window. A second
+    # observation must never add another worker or rewrite a settled decision.
+    scaler = StartupScaler(4)
+    scaler.observe(frame(.90), FREE, pytest.fail)
+    scaler.observe(frame(.90), FREE, pytest.fail)
+    scaler.observe(frame(.90), FREE, lambda lane: None)
+    scaler.observe(frame(), FREE, pytest.fail)
+    assert scaler.settled
+    before = scaler.report()
+    metrics = SimpleNamespace(window_index=10, windows=[], window_start=90_000_000_000, started=0)
+    monkeypatch.setattr(autoscale, "WorkerResources", lambda: pytest.fail("sample after settlement"))
+    scaler.advance(SimpleNamespace(slots=[], add_worker=pytest.fail), metrics)
+    assert scaler.report() == before
+
+
+def test_service_ends_at_worker_loss_even_if_owner_pauses():
+    from collections import Counter, deque
+    from oeis_learn.native_workers import Endpoint
+    from oeis_learn.workers import Slot, Workers
+
+    endpoint = Endpoint.__new__(Endpoint)
+    endpoint.id, endpoint.probe, endpoint.invalid = None, False, False
+    endpoint.buffer = deque()
+    endpoint.ingest([(7, 8, 125, 75, True, b"", 0, 0, None, (0, 0, None, 0))])
+    slot = Slot("check", endpoint, stage="evaluation", opened_ns=1, assigned_at=50,
+                serving_at=100, running=True)
+    workers = Workers.__new__(Workers)
+    workers.timing = None
+    assert workers.collect(slot) == ([], True)
+    assert workers.collect(slot) == ([], False)
+    # Classification still needs the started marker until retirement.
+    assert slot.running
+    totals = Counter()
+    slot.account(totals, 10_000)
+    assert totals["service_ns"] == 25
+    assert totals["assigned_ns"] == 9950

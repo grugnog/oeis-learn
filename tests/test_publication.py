@@ -6,6 +6,9 @@ from contextlib import closing
 
 import pytest
 
+from fixtures.receipts import membership_events
+from oeis_learn import _native
+
 from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
 
 
@@ -16,18 +19,18 @@ def test_only_new_discoveries_need_a_representative_lookup(catalog, tmp_path, so
     snapshot, evaluate = evaluated(catalog, tmp_path)
     group, checks = evaluate()
     group.proposals[0]["solver"] = solver
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         migration.create_history(db)
         db.executemany("INSERT INTO historical_audits(id,entry,representative) VALUES(?,?,?)",
                        [("old", LONG, 1), ("attempt", SHORT, 0)])
-        statements = []
-        db.set_trace_callback(statements.append)
+        db.trace(True)
         publisher.publish(publication.prepare(group, checks))
-        db.set_trace_callback(None)
+        statements = db.trace(False)
         lookups = [s for s in statements if "FROM historical_audits WHERE entry" in s]
         assert len(lookups) == (0 if solver == "reattest" else 2)
-        events = {(e["entry"], e["kind"]) for e in publisher.events()}
+        assert all("entry=?" in query for query in lookups)
+        events = {(e["entry"], e["kind"]) for e in membership_events(publisher.db)}
         expected = {(LONG, "first_current"), (SHORT, "first_current")}
         if solver != "reattest":
             expected.add((SHORT, "first_historical"))
@@ -41,13 +44,13 @@ def test_atomic_publication_lineage_and_duplicate_routes(catalog, tmp_path):
     snapshot, evaluate = evaluated(catalog, tmp_path)
     group, checks = evaluate()
     pending = publication.prepare(group, checks)
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         before = publisher.roots()
         db.execute("BEGIN IMMEDIATE")
         expected = publisher.publish(pending)
         assert db.in_transaction and publisher.training().entry_ids == [SHORT, LONG]
-        db.rollback()  # interrupted before the ledger could acknowledge the work
+        db.execute("ROLLBACK")  # interrupted before the ledger could acknowledge the work
         assert publisher.verify() == before
         ids = publisher.publish(json.loads(json.dumps(pending)))
         assert ids == expected and set(ids) == {SHORT, LONG, "A000004", "A000005"}
@@ -69,7 +72,49 @@ def test_atomic_publication_lineage_and_duplicate_routes(catalog, tmp_path):
         assert publisher.roots()["evidence"] != first["evidence"]
         assert publisher.verdict(ids[LONG])["proposals"] == [*group.proposals, *other.proposals]
         assert publisher.training().generation == 1
-        assert any(e["kind"] == "repeat" for e in publisher.events())
+        assert any(e["kind"] == "repeat" for e in membership_events(publisher.db))
+
+
+def test_verified_page_owns_its_exact_rows_and_requires_an_ordered_set(catalog, tmp_path):
+    from oeis_learn import publication
+    from oeis_learn.tested import encode
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    group, checks = evaluate()
+    batch = publication.prepare(group, checks)
+    checks = batch["checks"]  # Unresolved recipients have no publishable verdict.
+    revision, rules, _ = publication._validate(batch, snapshot["snapshot"], 1)
+    inputs = [(e, encode(batch["prompts"][e]).decode(), encode(batch["checks"][e]).decode(), None)
+              for e in sorted(checks)]
+
+    def verify(rows):
+        return _native.verify_page(batch["evaluation"], encode(rules), batch["policy"],
+                                   revision, batch["binding"]["executable"]["rules"]["fuel"], rows)
+
+    for bad in (inputs[::-1], [inputs[0], *inputs]):
+        with pytest.raises(ValueError, match="unordered"):
+            verify(bad)
+    page = verify(inputs)
+    inputs.clear()
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        publisher.publish(publication.prepare(group, {}))
+        proposal = group.proposals[0]["id"]
+        baseline = publisher.verify()
+        db.execute("BEGIN")
+        with pytest.raises(ValueError, match="only re-attestations"):
+            page.publish(db, proposal, 1, append=True)
+        assert publisher.verify() == baseline
+        ids, conflicts, n, eligible = page.publish(db, proposal, 1)
+        assert [entry for entry, _ in ids] == sorted(checks)
+        assert (conflicts, n, eligible) == ([], len(checks), 2)
+        assert db.execute("SELECT offered FROM learning_state").fetchone() == (2,)
+        assert db.execute("SELECT offers FROM discovery_totals").fetchone() == (2,)
+        db.execute("ROLLBACK")
+        assert publisher.verify() == baseline
+        assert publisher.publish(batch) == dict(ids)
+        for entry, verdict in ids:
+            assert publisher.verdict(verdict)["check"] == checks[entry]
 
 
 def test_reject_stale_or_forged_inputs_and_quarantine_contradictions(catalog, tmp_path):
@@ -78,7 +123,7 @@ def test_reject_stale_or_forged_inputs_and_quarantine_contradictions(catalog, tm
     snapshot, evaluate = evaluated(catalog, tmp_path)
     group, checks = evaluate()
     pending = publication.prepare(group, checks)
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         before = publisher.roots()
         with pytest.raises(ValueError, match="snapshot|epoch"):
@@ -118,24 +163,25 @@ def test_reject_stale_or_forged_inputs_and_quarantine_contradictions(catalog, tm
         assert publisher.verify() == quarantined
 
 
-def test_rollback_whole_delta_on_collision_or_misaligned_binding(catalog, tmp_path, monkeypatch):
-    from oeis_learn import evidence, publication
+def test_rollback_whole_delta_on_collision_or_misaligned_binding(catalog, tmp_path):
+    from oeis_learn import publication
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
     group, checks = evaluate(assignment=["80", "1"])
     batch = publication.prepare(group, checks)
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         before = publisher.verify()
-        receipt = evidence.receipt_key
-
-        def collide(domain, *fields):
-            return "0" * 64 if domain == "verdict/v1" else receipt(domain, *fields)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(evidence, "receipt_key", collide)
-            with pytest.raises(ValueError, match="conflicting verdict"):
-                publisher.publish(batch)
+        # Seed the last member with an existing digest over different bytes.
+        # Replaying a whole page must roll back all its earlier members too.
+        db.execute("BEGIN")
+        publisher.publish(publication.prepare(group, {"A000005": checks["A000005"]}))
+        db.execute("UPDATE recipient_verdicts SET result='{}'")
+        damaged = publisher.roots()
+        with pytest.raises(ValueError, match="conflicting evidence digest"):
+            publisher.publish(batch)
+        assert publisher.roots() == damaged
+        db.execute("ROLLBACK")
         assert publisher.verify() == before
         group.proposals[0]["rewrite"]["preconditions"]["assignment"] = ["80", "2"]
         with pytest.raises(ValueError, match="lineage"):
@@ -151,7 +197,7 @@ def test_extended_receipts_bind_source_end_split_and_ordered_ranges(catalog, tmp
     group, checks = evaluate(escalating=True)
     result = checks[LONG]
     source = result["coverage"]
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         assert source["count"] == 40
         for change in [dict(count=41), dict(verified_end=False), dict(visible_count=19),
@@ -179,7 +225,7 @@ def test_optional_observation_cannot_change_training_or_rebind_a_verdict(catalog
     snapshot, evaluate = evaluated(catalog, tmp_path)
     group, checks = evaluate(escalating=True)
     picked = {entry: checks[entry] for entry in (LONG, SHORT)}
-    with closing(sqlite3.connect(":memory:")) as db, closing(TestedStore(tmp_path / "cache")) as store:
+    with closing(_native.Store(":memory:")) as db, closing(TestedStore(tmp_path / "cache")) as store:
         publisher = publication.Publisher(db, snapshot)
         ids = publisher.publish(publication.prepare(group, picked))
         before = publisher.verify()
@@ -205,10 +251,9 @@ def test_optional_observation_cannot_change_training_or_rebind_a_verdict(catalog
         assert saved["extension_observation"] == picked[SHORT]["extension_observation"]
         live = SimpleNamespace()
         assert qualification._extension_total(db, live) == qualification._extension_total(db, None) == 2
-        sql = []
-        db.set_trace_callback(sql.append)
+        db.trace(True)
         assert qualification._extension_total(db, live) == 2
-        db.set_trace_callback(None)
+        sql = db.trace(False)
         assert not any("recipient_verdicts" in query for query in sql)
         publisher.publish(withdraw=[ids[SHORT]])
         assert qualification._extension_total(db, live) == qualification._extension_total(db, None) == 1
@@ -217,3 +262,112 @@ def test_optional_observation_cannot_change_training_or_rebind_a_verdict(catalog
         assert publisher.roots()["evidence"] != prior
         with pytest.raises(ValueError, match="extension"):
             qualification.read_extension(db, ids[LONG])
+
+
+def test_resealed_false_coverage_cannot_publish_a_prefix(catalog, tmp_path):
+    from oeis_learn import publication, qualification
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    group, checks = evaluate(escalating=True)
+    with closing(_native.Store(tmp_path / "live")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        before = publisher.verify()
+        bad = dict(checks["A000005"], held_out=1)
+        qualification.attest(group, "A000005", bad)
+        with pytest.raises(ValueError, match="coverage"):
+            publisher.publish(publication.prepare(group, dict(checks, A000005=bad)))
+        assert publisher.verify() == before
+        publisher.publish(publication.prepare(group, checks))
+        assert publisher.verify() == publisher.roots()
+        assert publisher.training().entry_ids == [SHORT, LONG]
+
+
+def test_pinned_bytes_and_typed_order_survive_backup(tmp_path):
+    from fixtures.publication import saved_payload
+    from oeis_learn.evaluation import address, encode, pack, unpack
+
+    payload = saved_payload()
+    raw, packed = encode(payload), pack(payload)
+    # Regenerate these on the original installed writer with
+    # [address(f(saved_payload())) for f in (encode, pack)].
+    assert address(raw) == "c3429ca8c3fb45221e4357cdf8da033f1a3d3b341e2edc6259f93603d8e24b0e"
+    assert address(packed) == "d8396908e2a7c49a8dfe9a19bb0b09e81d0839d1b8ce9094dbea92bcb014d3f2"
+    assert encode(unpack(packed)) == raw
+    columns = "SELECT typeof(value),value FROM saved ORDER BY value"
+    expected = [("null", None), ("text", raw.decode()), ("blob", raw), ("blob", packed)]
+    expected[2:] = sorted(expected[2:])
+    path = tmp_path / "image"
+    with closing(_native.Store(tmp_path / "live")) as db:
+        db.execute("CREATE TABLE saved(value TEXT)")
+        for _, value in reversed(expected):
+            db.execute("INSERT INTO saved VALUES (?)", (value,))
+        assert db.execute(columns).fetchall() == expected
+        db.backup_to(path)
+    with closing(sqlite3.connect(path)) as image:
+        assert image.execute(columns).fetchall() == expected
+
+
+def test_append_and_full_projection_agree_after_every_offer_and_withdrawal(catalog, tmp_path):
+    from oeis_learn import publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+
+    def projection(db):
+        return [
+            db.execute(f"SELECT * FROM {table} ORDER BY 1,2").fetchall()
+            for table in ("current_examples", "learning_use", "learning_entries",
+                          "learning_state", "discovery_totals")
+        ]
+
+    with closing(_native.Store(":memory:")) as full, closing(_native.Store(":memory:")) as append:
+        ordinary = publication.Publisher(full, snapshot)
+        rebuilding = publication.Publisher(append, snapshot)
+        ids = []
+        for cursor, value in enumerate(["5", "8", "2", "9", "1"], 1):
+            group, checks = evaluate(cursor, assignment=["80", value])
+            group.proposals[0]["solver"] = "reattest"
+            page = publication.prepare(group, checks)
+            ids.append(ordinary.publish(page))
+            assert rebuilding._publish(page, (), append=True) == ids[-1]
+            assert projection(full) == projection(append)
+        # Remove winners, including replacements that were previously
+        # hidden by a better candidate. Count a verdict's offer only once.
+        for index in (4, 2, 0, 1, 3):
+            for publisher in (ordinary, rebuilding):
+                publisher.publish(withdraw=ids[index].values())
+                publisher.publish(withdraw=ids[index].values())
+            assert projection(full) == projection(append)
+        assert not full.execute("SELECT 1 FROM current_examples").fetchone()
+        assert full.execute("SELECT offered FROM learning_state").fetchone() == (10,)
+        assert full.execute("SELECT offers FROM discovery_totals").fetchone() == (2,)
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_only_the_attested_recipient_can_use_an_imported_origin(catalog, tmp_path, historical):
+    from oeis_learn import migration, publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        migration.create_history(db)
+        group, checks = evaluate()
+        origin, = group.proposals
+        origin["solver"] = "reattest"
+        receipts = publisher.publish(publication.prepare(group, checks))
+        db.execute("INSERT INTO historical_audits(id,entry,verdict) VALUES(?,?,?)",
+                   (origin["rng_ref"], SHORT, receipts[SHORT]))
+        if historical:
+            db.execute("DROP TABLE attested_links")
+        else:
+            db.execute("INSERT INTO attested_links VALUES(?,?,?)",
+                       (receipts[SHORT], origin["id"], origin["rng_ref"]))
+        fresh, checks = evaluate(2)
+        assert publisher.publish(publication.prepare(fresh, checks)) == receipts
+        assert publisher.training().origins == {
+            (SHORT, IDENTITY): origin["id"], (LONG, IDENTITY): fresh.proposals[0]["id"]}
+        for entry in (SHORT, LONG):
+            original, = publisher.verdict(receipts[entry], supporting_only=True)["proposals"]
+            assert original["id"] == publisher.training().origins[entry, IDENTITY]
+        db.execute("CREATE TABLE revoked_proposals(proposal TEXT PRIMARY KEY, witness TEXT)")
+        db.execute("INSERT INTO revoked_proposals VALUES(?,'witness')", (origin["id"],))
+        assert set(publisher.training().origins.values()) == {fresh.proposals[0]["id"]}

@@ -88,10 +88,17 @@ When sharing OEIS data, credit The On-Line Encyclopedia of Integer Sequences, li
 
 ## Getting started
 
-CPU and HIP share the [same training implementation](specs/007-optimize-discovery-throughput/quickstart.md).
-Rust schedules isolated worker processes and manages retained search
-state. Workers reuse WebAssembly results in memory and store verified
-results in SQLite. Use Linux with `/proc`, `pidfd_open` and `memfd_create`.
+CPU and HIP share one training path. Rust owns the live work database,
+schedules isolated workers and checks their replies in order. Python
+drives search, PyTorch training and operator commands. The learner
+checks its examples against current evidence before each update and
+records the examples used with the resulting model version. Older saves
+keep their aggregate counts. On resume, the coordinator verifies the saved
+generation before upgrading a private copy. Pending results from earlier
+queues stay ahead of newer work. Keep the original save for rollback.
+
+Use Linux with `/proc`, `pidfd_open` and `memfd_create`. Source builds
+also need the zlib development files (`zlib1g-dev` on Debian and Ubuntu).
 On HIP, the GPU handles the model and CPU workers fit and check programs.
 A new run needs a pinned [catalog](#building-a-catalog) and a writable state directory.
 Use a separate state directory for each independent run. The examples below
@@ -193,6 +200,13 @@ proceed. Suspended work still costs disk space. In the monitor compare
 work and parking. A retirement can hand off a continuation. Growth in
 parked checks alone does not indicate a stopped worker pool.
 
+The monitor shows coordinator activity and fits waiting for admission.
+During a drain, check that outstanding work and undelivered results reach
+zero. If work is suspended, read its reason in `oeis-learn status`, restore
+missing sources or free space, then repeat the run with
+`--drain --retry-verification`. A retry covers the jobs suspended when
+the pass began. Further suspensions remain visible for the next decision.
+
 Use [drain and recovery](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore)
 to finish pending checks before migration, retry repaired inputs or raise
 the verification fuel budget.
@@ -256,6 +270,17 @@ and Wasmtime timings come from the separate Python pass. Worker service
 times overlap. Shared cache transfers are logical bytes, and SQLite
 off-CPU time can include scheduling and storage waits. The normal
 launcher leaves the extra collectors off.
+
+On HIP, the learner waits for the current PyTorch stream to finish each
+optimizer step before recording a successful model update. The
+`optimizer_completion` span measures that wait when timing is enabled.
+It can include earlier work on the same stream.
+
+The profile records the selected save and, when available, why newer
+generations were skipped. Process CPU already includes coordinator helper
+threads. Combine it with separately attributed worker effort only when
+both are present. Missing timing or incomplete coverage leaves a gap in
+the report. Keep the stopped source and local capture for recovery.
 
 The **full profile** measures at least 65 active minutes in the ordinary
 pass. Separate copies collect idle-inclusive Python stacks, native user
@@ -383,8 +408,10 @@ included keyword and none of the excluded ones.
 
 Use [related](specs/008-expand-program-discovery/quickstart.md#4-inspect-relatives-and-test-transfer)
 to find related entries or programs using structure, encoder and writer
-signals. Rankings explain possible starting points for edits. Every fitted
-child goes through the ordinary independent checks.
+signals. The command ranks the eligible donors in a saved generation.
+During training, archive transfer selects a live donor and refits its
+constants for the new prompt. Every fitted child goes through the ordinary
+independent checks.
 
 ## Track and replay simplifier failures
 
@@ -509,9 +536,10 @@ the latest two usable training checkpoints. Older generations can share
 compressed database ranges and compact scoring weights. Offline maintenance
 can save new evidence without rewriting unchanged model and optimizer state.
 
-A suspended drain saves completed fits that could not enter the queue.
-Check the reported pending reasons, restore any missing inputs and run
-`--drain --retry-verification` to continue. The counts for active qualified
+Before upgrading, stop training and copy the complete state and matching
+catalog. For rollback use the previous wheel or image with that untouched
+copy. Keep any later training in a separate directory. A suspended drain
+saves completed fits that could not enter the queue. The counts for active qualified
 entries include retained proofs. The rate of new full solves counts fresh
 discoveries in the current epoch, excluding migration and review catch-up.
 

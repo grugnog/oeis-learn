@@ -8,10 +8,17 @@ from contextlib import closing
 
 import pytest
 
+from fixtures.drivers import advance_check, drain_checks, open_groups
+from fixtures.receipts import affected_records
 from oeis_learn import _native
 from oeis_learn.rewrite_failures import export_failures, replay_failures
 
-# A015936, G52 audit 6ab8d8 with the historical v4 policy.
+
+# A015936, G52 audit 6ab8d8 with its original v4 policy.
+HISTORICAL_RULES = (
+    "compare", "branch", "select", "add-zero", "multiply", "cancel", "commute",
+    "cast-round-trip", "dead-store", "identity-store", "dead-loop", "compact",
+)
 HISTORICAL = (
     "(program (local $b0 bigint) (local $c0 control) (set $b0 (to_bigint (select "
     "(le (to_bigint (to_control (get $b0))) (int 1)) (control 1) (to_control (select "
@@ -40,7 +47,7 @@ def test_comparison_cursor_reuse_and_replay(catalog, tmp_path):
         batch.register(run="test", cursor=8, entry=origin, origin=attribution.origin("model"),
                        model_version=0, solver="fast", policy="sample", rng_ref="seed/22",
                        structure="(program (return (add $index (int 0))))", assignment=[])
-        group, = batch.start()
+        group, = open_groups(batch)
         delta = group.advance(100)
         assert delta["survivors"] == [origin, other]
         return group, delta
@@ -88,7 +95,8 @@ def test_comparison_cursor_reuse_and_replay(catalog, tmp_path):
 @pytest.mark.parametrize("effect", ["numeric_disagreement", "invalid_change"])
 def test_semantic_error_withdraws_dependent_records_and_reviews_original(catalog, tmp_path, monkeypatch, effect):
     from oeis_learn import attribution, review as maintenance, rewrite_failures
-    from oeis_learn.evaluation import FittedReplay, unpack
+    from oeis_learn.evaluation import unpack
+    from fixtures.drivers import FittedReplay
 
     source = "(program (return (add (int 1) (int 0))))"
     normalize = _native.normalize
@@ -109,24 +117,24 @@ def test_semantic_error_withdraws_dependent_records_and_reviews_original(catalog
     root = catalog({entry: [(i, 1) for i in range(24)], late: [*[(i, 1) for i in range(24)], (1226, 1)]})
     original = json.loads(_native.frozen_package(source, []))
     state = tmp_path / "state"
-    with FittedReplay(root, state, rules=list(_native.DEFAULT_REWRITE_RULES)) as session:
+    with FittedReplay(root, state, rules=list(HISTORICAL_RULES)) as session:
         proposal = dict(run="historic", cursor=2, entry=entry, origin=attribution.origin("model"),
                         model_version=0, solver="fast", policy="sample", rng_ref="seed/22",
                         structure=source, assignment=[], executable=original)
         session.enqueue([proposal])
-        while session.step():
+        while advance_check(session):
             pass
         assert session.publisher.training().entry_ids == [entry, late]
         independent = dict(proposal, cursor=3, structure="(program (return (to_bigint (control 1))))")
         del independent["executable"]
         session.enqueue([independent])
-        while session.step():
+        while advance_check(session):
             pass
         assert len(session.publisher.training().support) == 4
         # Only the next occurrence changes a return, at the very last input.
         monkeypatch.setattr(_native, "normalize", faulty)
         session.enqueue([dict(proposal, cursor=4)])
-        while session.step():
+        while advance_check(session):
             pass
         failures = [unpack(blob) for blob, in session.db.execute("SELECT data FROM comparison_log")
                     if unpack(blob)["evidence"]["disposition"] == "rejected"]
@@ -137,7 +145,7 @@ def test_semantic_error_withdraws_dependent_records_and_reviews_original(catalog
         assert session.rewrite_report()["training"]["effects"] == {effect: 1}
         assert set(failure["replay"]["trace"]).isdisjoint(session.rules)
         assert session.compare_rewrites
-        affected = list(rewrite_failures.affected_records(session.db))
+        affected = list(affected_records(session.db))
         assert len(affected) == 1 and affected[0]["entry"] == entry
         assert session.publisher.training().entry_ids == [entry, late]
         assert not set(affected[0]["verdicts"]) & set(session.publisher.training().support.values())
@@ -150,8 +158,8 @@ def test_semantic_error_withdraws_dependent_records_and_reviews_original(catalog
         request = unpack(lease.results[0])
         assert request["review"]["universal"]
         assert request["proposals"][0]["rewrite"]["selected"]["executable"] == original
-        session.receive(lease, session.execute(lease))
-        while session.step():
+        session.receive(lease, session.worker.advance(lease))
+        while advance_check(session):
             pass
         service.tick()
         # A yielded seat now admits the two surviving current links as
@@ -171,7 +179,7 @@ def test_semantic_error_withdraws_dependent_records_and_reviews_original(catalog
         assert replay_failures(archive)["reproduced"] == 1
         with io.BytesIO() as empty:
             assert export_failures(state, 1, empty)["cases"] == 0
-    with FittedReplay(root, state, restore=True, rules=list(_native.DEFAULT_REWRITE_RULES)) as restored:
+    with FittedReplay(root, state, restore=True, rules=list(HISTORICAL_RULES)) as restored:
         assert restored.compare_rewrites
         assert set(failure["replay"]["trace"]).isdisjoint(restored.rules)
         assert restored.publisher.training().entry_ids == [entry, late]
@@ -188,7 +196,8 @@ def historical_candidate(session, entry, binding, history):
 
 def test_universal_review_keeps_earlier_recipients_across_restart(catalog, tmp_path):
     from oeis_learn import review as maintenance
-    from oeis_learn.evaluation import FittedReplay, unpack
+    from oeis_learn.evaluation import unpack
+    from fixtures.drivers import FittedReplay
 
     short, long = "A000001", "A000002"
     root = catalog({short: [(i, i) for i in range(24)], long: [(i, i) for i in range(135)]})
@@ -202,13 +211,13 @@ def test_universal_review_keeps_earlier_recipients_across_restart(catalog, tmp_p
         maintenance.request(service.inbox, "both", root, session.snapshot["snapshot"], "both", "once", 1, 1 << 20)
         assert service.tick() == 1
         while not session.stats()["checked"]:
-            assert session.step()
+            assert advance_check(session)
         assert session.stats()["checked"] == 1
         assert session.publisher.training().entry_ids == [short]
         session.save(dict(model_version=1))
     with FittedReplay(root, state, restore=True, **options) as resumed:
         service = maintenance.Service(resumed)
-        while resumed.step():
+        while advance_check(resumed):
             pass
         service.tick()
         assert service.report("both")["completed"] == 1
@@ -221,7 +230,8 @@ def test_universal_review_keeps_earlier_recipients_across_restart(catalog, tmp_p
 
 def test_canceled_simplification_preserves_comparisons_across_new_job(catalog, tmp_path):
     from oeis_learn import review as maintenance
-    from oeis_learn.evaluation import FittedReplay, unpack
+    from oeis_learn.evaluation import unpack
+    from fixtures.drivers import FittedReplay
 
     entry = "A000001"
     root = catalog({entry: [(i, i) for i in range(26)], "A000002": [(i, i) for i in range(50)]})
@@ -235,10 +245,10 @@ def test_canceled_simplification_preserves_comparisons_across_new_job(catalog, t
             assert service.tick() == 1
             if job == "first":
                 while not session.rewrite_report()["maintenance"]["comparisons"]:
-                    assert session.step()
+                    assert advance_check(session)
                 service.inbox.execute("UPDATE requests SET requested='canceled' WHERE id=?", (job,))
             else:
-                session.drain()
+                drain_checks(session)
             service.tick()
         assert service.report("second")["completed"] == 1
         assert not session.publisher.training().entry_ids
@@ -250,13 +260,14 @@ def test_canceled_simplification_preserves_comparisons_across_new_job(catalog, t
 
 def test_rejected_review_restarts_universally_under_the_original_binding(catalog, tmp_path):
     from oeis_learn import review as maintenance, rewrite
-    from oeis_learn.evaluation import FittedReplay, unpack
+    from oeis_learn.evaluation import unpack
+    from fixtures.drivers import FittedReplay
 
     entry, sibling = "A015936", "A015937"
     root = catalog({entry: [*[(i, 1) for i in range(24)], (1226, 1)], sibling: [(i, 1) for i in range(24)]})
     executable = json.loads(_native.frozen_package(HISTORICAL, []))
     executable["rules"]["fuel"] = 10_000_000
-    rules = list(_native.DEFAULT_REWRITE_RULES)
+    rules = list(HISTORICAL_RULES)
     selected, history = rewrite.select_bound(HISTORICAL, [], executable, _native.guest_bytes(), rules=rules)
     assert selected != history["original"]
     with FittedReplay(root, tmp_path / "state", rules=rules) as session:
@@ -264,7 +275,7 @@ def test_rejected_review_restarts_universally_under_the_original_binding(catalog
         service = maintenance.Service(session)
         maintenance.request(service.inbox, "both", root, session.snapshot["snapshot"], "both", "once", 1, 1 << 20)
         assert service.tick() == 1
-        while session.step():
+        while advance_check(session):
             pass
         service.tick()
         assert service.report("both")["completed"] == 1
@@ -302,7 +313,7 @@ def test_dual_exhaustion_is_insufficient_for_cache_or_rule_rejection(catalog, tm
     batch.register(run="both", cursor=0, entry=entry, origin=attribution.origin("model"),
                    model_version=0, solver="fast", policy="sample", rng_ref="seed/8",
                    structure=source, assignment=[], executable=executable)
-    group, = batch.start()
+    group, = open_groups(batch)
     delta = group.advance(32)
     with closing(TestedStore(tmp_path / "tested.sqlite")) as cache:
         for _ in range(2):
@@ -320,13 +331,14 @@ def test_rule_revocation_survives_a_switch_to_an_earlier_inventory():
     from oeis_learn import rewrite_failures
 
     with closing(sqlite3.connect(":memory:")) as db:
-        session = SimpleNamespace(configuration={"rules": ["add-zero", "control-small"]},
+        session = SimpleNamespace(configuration={"rules": ["add-zero", "control-small", "bound-conversion"]},
                                   db=db, compare_rewrites=False)
         rewrite_failures.restore_revocations(session)
-        assert session.rules == ("add-zero", "control-small") and not session.compare_rewrites
+        assert session.rules == ("add-zero", "control-small", "bound-conversion") and not session.compare_rewrites
         db.executemany("INSERT INTO rewrite_revocations VALUES(?,?,?)", [
-            (_native.STRUCTURAL_REWRITE_VERSION, "control-small", "first"),
-            (_native.REWRITE_VERSION, "add-zero", "later")])
+            ("typed-rewrite/v6", "bound-conversion", "current"),
+            ("typed-rewrite/v5", "control-small", "first"),
+            ("typed-rewrite/v4", "add-zero", "later")])
         rewrite_failures.restore_revocations(session)
         assert not session.rules and session.compare_rewrites
 
@@ -334,7 +346,8 @@ def test_rule_revocation_survives_a_switch_to_an_earlier_inventory():
 @pytest.mark.parametrize("mode", ["training", "simplify", "both"])
 def test_default_rewrite_guard_records_recovered_fuel_without_awarding_staged_work(catalog, tmp_path, mode):
     from oeis_learn import attribution, review as maintenance
-    from oeis_learn.evaluation import FittedReplay, unpack
+    from oeis_learn.evaluation import unpack
+    from fixtures.drivers import FittedReplay
 
     entry = "A000001"
     root = catalog({entry: [(i, i) for i in range(25)]})
@@ -354,7 +367,7 @@ def test_default_rewrite_guard_records_recovered_fuel_without_awarding_staged_wo
             service = maintenance.Service(session)
             maintenance.request(service.inbox, mode, root, session.snapshot["snapshot"], mode, "once", 1, 1 << 20)
             assert service.tick() == 1
-        session.drain()
+        drain_checks(session)
         if mode != "training":
             service.tick()
             assert service.report(mode)["completed"] == 1
@@ -392,7 +405,8 @@ def test_default_rewrite_guard_records_recovered_fuel_without_awarding_staged_wo
 
 def test_late_wrong_value_in_a_mixed_review_still_quarantines_the_trace(catalog, tmp_path, monkeypatch):
     from oeis_learn import review as maintenance
-    from oeis_learn.evaluation import FittedReplay, unpack
+    from oeis_learn.evaluation import unpack
+    from fixtures.drivers import FittedReplay
 
     entry = "A000001"
     root = catalog({entry: [(i, 0) for i in range(36)]})
@@ -421,7 +435,7 @@ def test_late_wrong_value_in_a_mixed_review_still_quarantines_the_trace(catalog,
         service = maintenance.Service(session)
         maintenance.request(service.inbox, "mixed", root, session.snapshot["snapshot"], "simplify", "once", 1, 1 << 20)
         assert service.tick() == 1
-        session.drain()
+        drain_checks(session)
         assert "add-zero" not in session.rules
         assert not session.publisher.training().entry_ids
         data, = session.db.execute("SELECT data FROM review_history").fetchone()
@@ -436,7 +450,7 @@ def test_late_wrong_value_in_a_mixed_review_still_quarantines_the_trace(catalog,
 
 def test_current_rewrites_in_training_use_reviewed_guards(catalog, tmp_path):
     from oeis_learn import attribution
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
 
     entry = "A000001"
     root = catalog({entry: [(i, i*i) for i in range(28)]})
@@ -449,11 +463,11 @@ def test_current_rewrites_in_training_use_reviewed_guards(catalog, tmp_path):
                         structure=source, assignment=[])
         for cursor in (0, 1):
             session.enqueue([dict(proposal, cursor=cursor)])
-            session.drain()
+            drain_checks(session)
         verdict, = session.publisher.training().support.values()
         result = session.publisher.verdict(verdict)
         assert "$c1" not in result["binding"]["structure"]
-        assert result["rules"][0] == _native.DISCOVERY_REWRITE_VERSION
+        assert result["rules"][0] == "typed-rewrite/v6"
         stats = session.rewrite_report()["training"]
         assert stats["fresh"] == stats["reused"] == 1
         assert stats["by_rule"]["dominated-store"]["comparisons"] == 2
@@ -463,7 +477,8 @@ def test_current_rewrites_in_training_use_reviewed_guards(catalog, tmp_path):
 
 def test_visible_miss_detects_lost_match_and_rematches_original(catalog, tmp_path, monkeypatch):
     from oeis_learn import attribution
-    from oeis_learn.evaluation import FittedReplay, unpack
+    from oeis_learn.evaluation import unpack
+    from fixtures.drivers import FittedReplay
 
     entry = "A000001"
     root = catalog({entry: [(i, i) for i in range(36)]})
@@ -482,13 +497,13 @@ def test_visible_miss_detects_lost_match_and_rematches_original(catalog, tmp_pat
                               model_version=1, solver="fast", policy="sample", rng_ref="seed/0",
                               structure=source, assignment=[])])
         while not session.stats()["visible_comparison_positions"]:
-            assert session.step()
+            assert advance_check(session)
         # Probes consume only the unused part of the final visible slice.
         assert 0 < session.stats()["visible_comparison_positions"] <= 6
         assert "add-zero" in session.rules
         session.save({})
     with FittedReplay(root, tmp_path / "run", restore=True, slice_limit=6) as session:
-        session.drain()
+        drain_checks(session)
         assert session.publisher.training().entry_ids == [entry]
         assert "add-zero" not in session.rules and session.compare_rewrites
         visible = len(session.index.prompt(entry))
@@ -503,7 +518,7 @@ def test_visible_miss_detects_lost_match_and_rematches_original(catalog, tmp_pat
 
 def test_lost_sibling_match_cannot_hide_behind_an_unchanged_recipient(catalog, tmp_path, monkeypatch):
     from oeis_learn import attribution
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
 
     entry, sibling = "A000001", "A000002"
     root = catalog({entry: [(i, i) for i in range(42)], sibling: [(i, i) for i in range(100, 142)]})
@@ -530,11 +545,11 @@ def test_lost_sibling_match_cannot_hide_behind_an_unchanged_recipient(catalog, t
                               model_version=1, solver="fast", policy="sample", rng_ref="seed/0",
                               structure=source, assignment=[])])
         while not session.stats()["original_successors"]:
-            assert session.step()
+            assert advance_check(session)
         assert session.stats()["pending_audits"] == 1
         assert not session.stats()["comparison_positions"]
         assert not list(session.deliveries())
-        session.drain()
+        drain_checks(session)
         (_, feedback), = session.deliveries()
         assert feedback["survivors"] == [entry, sibling]
         assert session.publisher.training().entry_ids == [entry, sibling]
@@ -545,7 +560,8 @@ def test_lost_sibling_match_cannot_hide_behind_an_unchanged_recipient(catalog, t
 def test_late_audit_counterexample_quarantines_without_a_second_fallback(catalog, tmp_path, monkeypatch):
     from fixtures.catalog import CatalogEntry
     from oeis_learn import attribution
-    from oeis_learn.evaluation import FittedReplay, unpack
+    from oeis_learn.evaluation import unpack
+    from fixtures.drivers import FittedReplay
 
     origin, late = "A000001", "A000002"
     root = catalog({origin: CatalogEntry([(i, 1) for i in range(20)], source="main"),
@@ -566,9 +582,9 @@ def test_late_audit_counterexample_quarantines_without_a_second_fallback(catalog
                            model_version=0, solver="fast", policy="sample", rng_ref="seed",
                            structure=source, assignment=[])])
         while not live.stats()["original_successors"]:
-            assert live.step()
+            assert advance_check(live)
         assert live.stats()["pending_audits"] == 1 and live.rules == ("add-zero",)
-        live.drain()
+        drain_checks(live)
         assert not live.rules and live.compare_rewrites
         assert live.stats()["original_successors"] == live.stats()["audits_finished"] == 1
         assert list(live.publisher.training().examples[late]) == [source]

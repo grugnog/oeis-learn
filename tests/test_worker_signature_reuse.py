@@ -6,6 +6,7 @@ from contextlib import closing
 import pytest
 
 from fixtures.admission import fitted, indexed, proposal
+from fixtures.drivers import drain_run
 from oeis_learn import _native, qualification, rewrite
 from oeis_learn.tested import TestedStore as Store, encode
 
@@ -57,8 +58,8 @@ def test_worker_reuses_pass_after_restart_without_duplicate_training(catalog, tm
     for number in range(2):
         with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
             run.submit(json.loads(run.reader.prompt(ENTRY)), "(program (return $index))")
-            run.drain(learn=False)
-            assert len(run.archive.training_rows[ENTRY]) == 1
+            drain_run(run, learn=False)
+            assert len(run.archive.examples[ENTRY]) == 1
             assert run.archive.stats()["reused"] == number
 
 

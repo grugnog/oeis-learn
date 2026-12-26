@@ -9,13 +9,13 @@ import sqlite3
 import sys
 import tempfile
 from collections import Counter
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 
 import torch
 
 from . import _native, checkpoint_pages, qualification
-from .archive_reader import immutable_image, require_current
+from .archive_reader import require_current
 from .learning import compact_model, compact_weights_digest
 from .timing import CoordinatorTiming
 
@@ -43,17 +43,12 @@ def saved_status(state, entry=None):
     points = RecoveryPoints(state)
     if not points._records():
         return {"save_generation": None}
-    record, reasons = points.record()
-    with checkpoint_pages.readable(points.root / record["work"]) as path, closing(immutable_image(path)) as db:
+    with points._select() as (record, publisher, reasons, _):
+        db = publisher.db
         summary = points.reconcile_clock(record, json.loads(
             db.execute("SELECT summary FROM training_status").fetchone()[0]))
         summary.update(checkpoint_digest=record["work"], recovery_warnings=reasons)
         if entry:
-            from .publication import Publisher
-            snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
-            publisher = Publisher(db, snapshot, epoch)
-            if publisher.verify() != record["inputs"]["roots"]:
-                raise ValueError("wrong publication roots")
             qualifications, audits, active = [], [], []
             for identity, membership in _entry_receipts(db, entry):
                 proof = publisher.verdict(identity)
@@ -104,7 +99,7 @@ def _rebuild_selection(proof):
 
 def _replay_check(verifier, group, entry, check):
     probes = [(entry, s["ordinal"]) for s in check.get("sparse", ())]
-    escalating = json.loads(group.policy)[1] == "prefix-fuel/v1"
+    escalating = json.loads(group.policy)[1] == _native.PREFIX_FUEL
     cursor = verifier.start(group, escalating=escalating, exclusive=True,
                             allowance=check.get("allowance", 0), probes=probes)
     while True:
@@ -206,6 +201,10 @@ def timed_summary(counts, elapsed):
     return summary
 
 
+class RecoveryUnavailable(ValueError):
+    """The caller must restore these inputs or use a compatible revision."""
+
+
 class RecoveryPoints:
     """Publish the application bundle and the single writer's database together.
 
@@ -231,8 +230,13 @@ class RecoveryPoints:
     def _records(self):
         if self.root.is_symlink():
             raise ValueError("indirect recovery directory")
-        return sorted((p for p in self.root.glob("*.commit") if
-                       re.fullmatch(r"[0-9]{16}-[0-9a-f]{64}\.commit", p.name)), reverse=True)
+        try:
+            # glob suppresses directory read errors. A denied directory is
+            # not evidence that this is a new study.
+            return sorted((p for p in self.root.iterdir() if
+                           re.fullmatch(r"[0-9]{16}-[0-9a-f]{64}\.commit", p.name)), reverse=True)
+        except FileNotFoundError:
+            return []
 
     def _install(self, path):
         with self.timing.span("bundle_fsync"), path.open("rb") as stream:
@@ -246,7 +250,20 @@ class RecoveryPoints:
                 os.replace(path, dest)
         return key
 
+    @staticmethod
+    def _check_inputs(inputs):
+        # Even the earliest format-1 work images identify a snapshot and
+        # all three roots. Check structure before comparing caller settings.
+        config = inputs.get("configuration")
+        roots = inputs.get("roots")
+        if (not isinstance(config, dict) or not isinstance(config.get("snapshot"), str)
+                or not re.fullmatch("[0-9a-f]{64}", config["snapshot"]) or not isinstance(roots, dict)
+                or type(roots.get("generation")) is not int or roots["generation"] < 0
+                or not {"evidence", "membership", "learning"}.issubset(roots)):
+            raise ValueError("missing recovery configuration or membership roots")
+
     def save(self, db, manifest, bundle, *, summary=None, reuse_learner=False):
+        self._check_inputs(manifest)
         if db.in_transaction:
             raise RuntimeError("cannot checkpoint a partially published slice")
         ensure_durable_directory(self.root)
@@ -256,11 +273,23 @@ class RecoveryPoints:
         record = dict(format=1, generation=n, parent=parent, inputs=manifest)
         if summary is not None:
             record["summary"] = json.loads(json.dumps(summary, allow_nan=False))
-        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
-            staging = Path(tmp)
-            with self.timing.span("sqlite_backup"), closing(sqlite3.connect(staging / "work")) as backup:
-                db.backup(backup)
-                backup.execute("PRAGMA journal_mode=DELETE")
+        from .training_snapshot import step_coverage
+
+        coverage = step_coverage(db)
+        if coverage is not None:
+            record["step_history"] = coverage
+        elif self.head and "step_history" in self.head:
+            raise ValueError("lost learning step history")
+        version = (summary or {}).get("model_version")
+        model = bundle.get("bundle", {}).get("learner")
+        if model is not None and model["version"] != version:
+            raise ValueError("learner version differs from checkpoint")
+        with ExitStack() as stack:
+            token = db.freeze(n, version)
+            stack.callback(db.thaw, token)
+            staging = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=self.root)))
+            with self.timing.span("sqlite_backup"):
+                db.backup_to(staging / "work", token)
             record["work"] = self._install(staging / "work")
             # Old archives with an embedded summary need a one-time rewrite.
             if reuse_learner and self.head and "summary" in self.head:
@@ -289,12 +318,10 @@ class RecoveryPoints:
                 record["discovery_clock"] = self.clock_at_commit()
             with self.timing.span("commit_generation"):
                 marker = staging / "commit"
-                with marker.open("xb") as f:
-                    f.write(json.dumps(record, allow_nan=False, sort_keys=True).encode())
-                    f.flush()
-                    os.fsync(f.fileno())
+                raw = json.dumps(record, allow_nan=False, sort_keys=True).encode()
+                name = db.prepare_marker(token, marker, raw)
                 fsync_directory(self.root)
-                os.replace(marker, self.root / f"{n:016}-{self.digest(marker)}.commit")
+                os.replace(marker, self.root / name)
                 fsync_directory(self.root)
             self.head = record
             # A failed commit must leave both complete predecessors intact.
@@ -317,10 +344,14 @@ class RecoveryPoints:
             prior, _ = self.record(generation, require_learner=False)
             if prior["work"] != work:
                 raise ValueError("changed checkpoint ancestry")
-            # Validate the new learner before allowing an older one to retire.
-            # A repeated review can reference the already verified segment.
-            if self.head["learner"] != record["learner"]:
-                self._load_learner(record)
+            # Prove that the new pair and its fallback are both readable
+            # before making any predecessor dependent on shared ranges.
+            previous, _ = self.record(self.head["generation"])
+            if previous != self.head:
+                raise ValueError("changed fallback checkpoint")
+            learner = self._load_learner(record)
+            with closing(_native.Store(self.root / record["work"], readonly=True, immutable=True)) as image:
+                self._verify_image(image, record, learner, self.head, None)
             if work not in (self.head["work"], record["work"]):
                 path = self.root / work
                 if checkpoint_pages.archive(path, retire=False):
@@ -328,10 +359,6 @@ class RecoveryPoints:
             key = prior["learner"]
             if (key not in (self.head["learner"], record["learner"])
                     and "compact_weights_sha256" in prior and (self.root / key).is_file()):
-                # Only remove the full bundle when the fallback is still usable.
-                previous, _ = self.record(self.head["generation"])
-                if previous != self.head:
-                    raise ValueError("changed fallback checkpoint")
                 self._export_model(prior, staging)
                 retire.append(self.root / key)
         except self._damaged as exc:
@@ -386,101 +413,206 @@ class RecoveryPoints:
         with self.timing.span("deserialize_bundle") if restoring else nullcontext():
             # A status read can check the archive without copying every tensor.
             saved = torch.load(path, map_location="cpu", weights_only=True, mmap=not restoring)
+        return self._learner_publication(row, saved)
+
+    @staticmethod
+    def _learner_publication(row, saved):
+        """Read the summary from its authenticated marker or earlier learner segment."""
         if not isinstance(saved, dict):
             raise ValueError("invalid recovery bundle")
         if "summary" in row:
             if "summary" in saved or not isinstance(saved.get("bundle"), dict):
                 raise ValueError("inconsistent learner publication")
             saved["summary"] = dict(row["summary"])
-        if "summary" in saved:
-            summary, bundle = saved["summary"], saved["bundle"]
-            if (summary["save_generation"] != row["generation"]
-                    or "compact_weights_sha256" in row and "learner" not in bundle
-                    or "learner" in bundle and bundle["learner"]["version"] != summary["model_version"]):
-                raise ValueError("incompatible learner publication")
-            if "catalog_order_cursor" in bundle:
-                cursor, passes, ordinal, *rest = bundle["catalog_order_cursor"]
-                if (not re.fullmatch(r"(?:A[0-9]{6}|!invalid/-?[0-9]+)?", cursor)
-                        or len(rest) > 1 or min(passes, ordinal) < 0):
-                    raise ValueError("invalid catalog cursor")
+        elif "summary" not in saved:
+            return saved  # Work-only checkpoints carry no training summary.
+        summary, bundle = saved["summary"], saved["bundle"]
+        if (summary["save_generation"] != row["generation"]
+                or "compact_weights_sha256" in row and "learner" not in bundle
+                or "learner" in bundle and bundle["learner"]["version"] != summary["model_version"]):
+            raise ValueError("incompatible learner publication")
+        if "catalog_order_cursor" in bundle:
+            cursor, passes, ordinal, *rest = bundle["catalog_order_cursor"]
+            if (not re.fullmatch(r"(?:A[0-9]{6}|!invalid/-?[0-9]+)?", cursor)
+                    or len(rest) > 1 or min(passes, ordinal) < 0):
+                raise ValueError("invalid catalog cursor")
         return saved
 
     def _check_training(self, db, row, saved, projection=None):
-        from contextlib import ExitStack
-        from . import matching
+        from . import matching, novelty
+        from .run import SearchRestore
 
         bundle, summary = saved["bundle"], saved["summary"]
         persisted = json.loads(db.execute("SELECT summary FROM training_status").fetchone()[0])
         if json.loads(json.dumps(summary)) != persisted:
             raise ValueError("inconsistent recovery summaries")
-        search = bundle.get("pending_search", {})
-        fits = search.get("ready_fits", [])
-        if fits == []:
-            return
-        # Check the same queue before status, profiling, offline review or
-        # training can select a generation. Training already maps the index.
+        config = row["inputs"]["configuration"]
+        snapshot_id, epoch, membership = db.execute(
+            "SELECT snapshot,epoch,generation FROM discovery_epoch").fetchone()
+        entries, = db.execute("SELECT count(DISTINCT entry) FROM current_examples").fetchone()
+        if (summary.get("catalog_snapshot", snapshot_id) != snapshot_id
+                or summary.get("policy_epoch", epoch) != epoch
+                or summary.get("membership_generation", membership) != membership
+                or summary.get("sequences_solved", entries) != entries):
+            raise ValueError("inconsistent learner and work membership")
+
+        # The immutable projection contains the exact prompts used by the
+        # learner, including the list of excluded cursor positions. A missing
+        # projection is an input problem shared by every generation.
         with ExitStack() as stack:
             if projection is None:
-                config = row["inputs"]["configuration"]
                 prompts = self.root.parent / "prompts"
-                snapshot = matching.read_projection(prompts, expected=config["snapshot"])
-                handle = stack.enter_context(matching.open_ranges(prompts, config["visible"]))
-                index = _native.CatalogIndex(handle, config["visible"]["digest"])
+                try:
+                    snapshot = matching.read_projection(prompts, expected=config["snapshot"])
+                    handle = stack.enter_context(matching.open_ranges(prompts, config["visible"]))
+                    index = _native.CatalogIndex(handle, config["visible"]["digest"])
+                except (FileNotFoundError, ValueError) as error:
+                    raise RecoveryUnavailable(f"unavailable catalog projection: {error}") from error
             else:
                 index, snapshot = projection
-            seen = {job["cursor"] for _, job in search["jobs"]}
-            matching.validate_ready_fits(db, index, snapshot, fits, summary["run_id"],
-                                         bundle["catalog_order_cursor"][2], seen, summary["model_version"],
-                                         (bundle.get("allocation") or {}).get("identity"),
-                                         retry_seed=bundle.get("retry_seed"))
+            if summary.get("catalog_revision", snapshot["revision"]) != snapshot["revision"]:
+                raise ValueError("inconsistent catalog revision")
+            search = bundle.get("pending_search", {})
+            # A partially lost search must not be mistaken for an older
+            # scoring-only bundle, even when both RNG and cursor are absent.
+            training = (bool({"rng", "catalog_order_cursor", "best_visible"} & bundle.keys())
+                        or "jobs" in search or {"training_metrics", "sequences_solved"} <= summary.keys())
+            if training and not {"learner", "rng", "catalog_order_cursor", "pending_search",
+                                 "best_visible"} <= bundle.keys():
+                raise ValueError("incomplete search checkpoint")
+            fits = search.get("ready_fits", [])
+            if fits != []:
+                seen = {job["cursor"] for _, job in search["jobs"]}
+                matching.validate_ready_fits(db, index, snapshot, fits, summary["run_id"],
+                                             bundle["catalog_order_cursor"][2], seen, summary["model_version"],
+                                             (bundle.get("allocation") or {}).get("identity"),
+                                             retry_seed=bundle.get("retry_seed"))
+            if "learner" not in bundle:
+                return
+            model = bundle["learner"]
+            with torch.random.fork_rng(devices=[]):
+                probe = SearchRestore(db, row["generation"], index, snapshot, entries)
+                if training:
+                    rng = bundle["rng"]
+                    if "retry_seed" in bundle:
+                        restore_retry_seed(bundle, rng["search"])
+                    restore_allocation(bundle, summary, rng["search"])
+                    novelty.Novelty(bundle.get("random_proposals")).attach(probe.archive)
+                    probe.restore(bundle, summary, probe)
+                else:
+                    # A historical scoring bundle can omit search state.
+                    probe.learner.restore(model, trained=bool(model["version"] and entries))
+                if ("compact_weights_sha256" in row
+                        and compact_weights_digest(model) != row["compact_weights_sha256"]):
+                    raise ValueError("inconsistent compact learner digest")
 
-    def _select(self, generation=None, *, require_learner=True, before=None, restoring=False, rejected=()):
-        # Search state can reject a structurally sound pair after we return it.
-        # Keep those reasons even if there are no older markers to try.
-        reasons = list(rejected)
+    def _marker(self, path):
+        if path.is_symlink():
+            raise ValueError("indirect recovery marker")
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != path.stem[17:]:
+            raise ValueError("commit digest")
+        row = json.loads(raw)
+        if type(row["format"]) is int and row["format"] > 1:
+            raise RecoveryUnavailable("unsupported recovery format, use its producing revision")
+        if (type(row["format"]) is not int or row["format"] != 1 or type(row["generation"]) is not int
+                or row["generation"] <= 0 or row["generation"] != int(path.stem[:16])):
+            raise ValueError("invalid recovery point")
+        self._check_inputs(row["inputs"])
+        for name in ("work", "learner"):
+            if not re.fullmatch("[0-9a-f]{64}", row[name]):
+                raise ValueError(f"invalid {name} address")
+        return row
+
+    def _parent(self, row, markers):
+        if row.get("parent") is None:
+            return None
+        generation, digest = row["parent"]
+        if (type(generation) is not int or not 0 < generation < row["generation"]
+                or not re.fullmatch("[0-9a-f]{64}", digest)):
+            raise ValueError("invalid recovery parent")
+        # A stopped profile may retain just its selected pair. A predecessor
+        # that is also present must agree exactly, including its step prefix.
+        prior = [p for p in markers if int(p.name[:16]) == generation]
+        if not prior:
+            return None
+        if len(prior) != 1:
+            raise ValueError("ambiguous recovery parent")
+        parent = self._marker(prior[0])
+        if parent["work"] != digest:
+            raise ValueError("changed recovery parent")
+        return parent
+
+    def _verify_image(self, db, row, saved, parent, projection):
+        from .publication import Publisher
+        from .training_snapshot import verify_steps
+
+        db.verify_ledger()
+        config = row["inputs"]["configuration"]
+        snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
+        publisher = Publisher(db, snapshot, epoch) if snapshot == config["snapshot"] else None
+        if publisher is None or publisher.verify() != row["inputs"]["roots"]:
+            raise ValueError("changed membership at recovery")
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='replay_inputs'").fetchone():
+            stored, = db.execute("SELECT config FROM replay_inputs").fetchone()
+            if json.loads(stored) != config:
+                raise ValueError("inconsistent recovery configuration")
+        verify_steps(db, row, parent)
+        if saved is not None and "summary" in saved:
+            self._check_training(db, row, saved, projection)
+        return publisher
+
+    @contextmanager
+    def _select(self, generation=None, *, require_learner=True, restoring=False, expected=None, projection=None):
+        """Keep the verified immutable image open until its reader or installer finishes."""
+        from .allocation import PolicyChange
+
+        reasons = []
         markers = self._records()
-        numbers = Counter(p.name[:16] for p in markers)
+        numbers = Counter(int(p.name[:16]) for p in markers)
         for path in markers:
-            if before is not None and int(path.name[:16]) >= before:
+            n = int(path.name[:16])
+            if generation is not None and generation != n:
                 continue
-            if generation is not None and generation != int(path.name[:16]):
+            if numbers[n] > 1:
+                if reasons[-1:] != [(n, "ambiguous recovery generation")]:
+                    reasons.append((n, "ambiguous recovery generation"))
                 continue
-            try:
-                if numbers[path.name[:16]] > 1:
-                    raise ValueError("ambiguous recovery generation")
-                if path.is_symlink() or self.digest(path) != path.stem[17:]:
-                    raise ValueError("commit digest")
-                row = json.loads(path.read_bytes())
-                if row["format"] != 1 or row["generation"] != int(path.stem[:16]):
-                    raise ValueError("invalid recovery point")
-                if not isinstance(row["inputs"]["configuration"], dict) or not isinstance(row["inputs"]["roots"], dict):
-                    raise ValueError("missing recovery configuration or membership roots")
-                for name in ("work", "learner"):
-                    if not re.fullmatch("[0-9a-f]{64}", row[name]):
-                        raise ValueError(f"invalid {name} address")
-                image = self.root / row["work"]
-                if image.is_symlink():
-                    raise ValueError("indirect work segment")
-                if not image.exists():
-                    checkpoint_pages.materialize(image)
-                elif self.digest(image) != row["work"]:
-                    raise ValueError("corrupt work segment")
-                saved = self._load_learner(row, restoring=restoring) if require_learner else None
-                if require_learner and "summary" in row and not restoring:
-                    with checkpoint_pages.readable(image) as path_to_db, closing(immutable_image(path_to_db)) as db:
-                        self._check_training(db, row, saved)
-            except (torch.OutOfMemoryError, torch.AcceleratorError):
-                # A transient allocation failure must not rewind a valid run.
-                raise
-            except self._damaged as exc:
-                reasons.append((path.name, str(exc)))
-                continue
-            return row, saved, reasons
+            with ExitStack() as stack:
+                try:
+                    row = self._marker(path)
+                    if expected is not None and row["inputs"]["configuration"] != expected:
+                        raise RecoveryUnavailable("checkpoint configuration or catalog changed")
+                    parent = self._parent(row, markers)
+                    image = stack.enter_context(checkpoint_pages.readable(self.root / row["work"]))
+                    if self.digest(image) != row["work"]:
+                        raise ValueError("corrupt work segment")
+                    saved = self._load_learner(row, restoring=restoring) if require_learner else None
+                    source = stack.enter_context(closing(_native.Store(image, readonly=True, immutable=True)))
+                    publisher = self._verify_image(source, row, saved, parent, projection)
+                except (torch.OutOfMemoryError, torch.AcceleratorError, RecoveryUnavailable, PolicyChange):
+                    raise
+                except self._damaged as error:
+                    # Missing advertised segments are demonstrable damage.
+                    # Transient device, filesystem and SQLite failures are not.
+                    if isinstance(error, OSError) and not isinstance(error, FileNotFoundError):
+                        raise
+                    if isinstance(error, sqlite3.OperationalError) and not str(error).startswith((
+                            "no such table", "no such column", "malformed", "Query returned no rows")):
+                        raise
+                    reasons.append((n, str(error)))
+                    continue
+                # Drop mapped learner tensors before a long read. Caller errors
+                # (including installation) must never select an older generation.
+                if not restoring:
+                    saved = None
+                yield row, publisher, reasons, saved
+                return
         raise ValueError(f"no valid recovery point: {reasons}")
 
-    def record(self, generation=None, *, require_learner=True, before=None):
-        row, _, reasons = self._select(generation, require_learner=require_learner, before=before)
-        return row, reasons
+    def record(self, generation=None, *, require_learner=True):
+        with self._select(generation, require_learner=require_learner) as (row, _, reasons, _):
+            return row, reasons
 
     def scoring_path(self, row):
         path = self.root / row["learner"]
@@ -519,15 +651,7 @@ class RecoveryPoints:
     @contextmanager
     def publication(self, generation=None):
         """Open a specific immutable generation, independent of live work."""
-        from .publication import Publisher
-
-        record, _ = self.record(generation, require_learner=generation is None)
-        with checkpoint_pages.readable(self.root / record["work"]) as path, closing(immutable_image(path)) as db:
-            snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
-            owner = Publisher(db, snapshot, epoch)
-            if (record["inputs"]["configuration"]["snapshot"] != snapshot
-                    or owner.verify() != record["inputs"]["roots"]):
-                raise ValueError("wrong publication roots")
+        with self._select(generation, require_learner=generation is None) as (record, owner, _, _):
             yield record, owner
 
     @staticmethod
@@ -538,29 +662,27 @@ class RecoveryPoints:
                 summary.update(timed_summary(summary, summary["elapsed_seconds"]))
         return summary
 
-    def restore(self, db, expected, *, before=None, projection=None, rejected=()):
-        from .publication import Publisher
+    def restore(self, db, expected, *, projection=None):
+        with self._select(restoring=True, expected=expected, projection=projection) as (row, owner, reasons, saved):
+            db.restore_from(owner.db)
+        if "summary" in saved:
+            self.reconcile_clock(row, saved["summary"])
+        self.head = row
+        return row, saved, reasons
 
-        while True:
-            row, saved, rejected = self._select(before=before, restoring=True, rejected=rejected)
-            if row["inputs"]["configuration"] != expected:
-                raise ValueError("checkpoint configuration or catalog changed")
-            try:
-                with checkpoint_pages.readable(self.root / row["work"]) as path, closing(immutable_image(path)) as backup:
-                    snapshot, epoch = backup.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
-                    owner = Publisher(backup, snapshot, epoch)
-                    if snapshot != expected["snapshot"] or owner.verify() != row["inputs"]["roots"]:
-                        raise ValueError("changed membership at recovery")
-                    if isinstance(saved, dict) and "summary" in saved:
-                        self._check_training(backup, row, saved, projection)
-                        self.reconcile_clock(row, saved["summary"])
-                    backup.backup(db)
-                self.head = row
-                return row, saved, rejected
-            except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError,
-                    EOFError, sqlite3.DatabaseError, pickle.UnpicklingError) as error:
-                rejected.append((row["generation"], str(error)))
-                before = row["generation"]
+
+def restore_retry_seed(bundle, seed_state):
+    """Start the stream for future retries without consuming a search draw.
+
+    A checkpoint predating this stream establishes it at the saved search
+    position. An earlier job's own retry receipt remains independent.
+    """
+    if bundle and "retry_seed" in bundle:
+        seed = bundle["retry_seed"]
+        if not isinstance(seed, str) or not re.fullmatch("[0-9a-f]{64}", seed):
+            raise ValueError("invalid subset retry seed")
+        return seed
+    return hashlib.sha256(json.dumps(seed_state, separators=(",", ":")).encode()).hexdigest()
 
 
 def restore_allocation(bundle, summary, seed_state, archive_transfer=None):

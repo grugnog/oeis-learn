@@ -6,6 +6,7 @@ from contextlib import closing
 
 import pytest
 
+from fixtures.drivers import advance_check, drain_checks, open_groups
 from fixtures.catalog import CatalogEntry
 from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
 from oeis_learn import _native, attribution, evidence, matching, publication, qualification
@@ -27,7 +28,7 @@ def group_for(root, tmp_path, entry, program=IDENTITY, assignment=()):
     batch.register(run="receipts", cursor=1, entry=entry, origin=attribution.origin("model"),
                    model_version=1, solver="fixed", policy="test", rng_ref="rng",
                    structure=program, assignment=list(assignment))
-    group, = batch.start()
+    group, = open_groups(batch)
     return group, manifest
 
 
@@ -37,7 +38,7 @@ def test_verify_coverage_before_credit_even_when_counts_match(catalog, tmp_path,
     group, checks = evaluate(escalating=escalating)
     result = checks[LONG]
     assert result["coverage"]["count"] == 40
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         source = result["coverage"]
         for forged in [
@@ -65,7 +66,7 @@ def test_shortened_prefix_with_unchanged_prompt_is_not_an_end(catalog, tmp_path)
         valid = verifier.start(group, escalating=True).advance(80)["checks"][LONG]
         bad = dict(valid, matched=40, executed=40, held_out=20, weight=.2,
                    coverage=dict(valid["coverage"], count=40))
-        with closing(sqlite3.connect(":memory:")) as db:
+        with closing(_native.Store(":memory:")) as db:
             publisher = publication.Publisher(db, manifest)
             with pytest.raises(ValueError, match="coverage"):
                 publisher.publish(publication.prepare(group, {LONG: bad}))
@@ -158,7 +159,7 @@ def test_sparse_hole_and_two_disproofs_survive_publication(catalog, tmp_path):
     root = catalog({LONG: CatalogEntry(rows, offset=0)})
     group, manifest = group_for(root, tmp_path, LONG)
     assert group.advance(20)["complete"]
-    with closing(Results(tmp_path / "cache")) as store, closing(sqlite3.connect(":memory:")) as db:
+    with closing(Results(tmp_path / "cache")) as store, closing(_native.Store(":memory:")) as db:
         verifier = qualification.OriginalVerifier(root, manifest, store)
         cursor = verifier.start(group, escalating=True, probes=[(LONG, 72)], exclusive=True)
         delta = cursor.advance(1)
@@ -202,7 +203,7 @@ def test_comparison_qualification_and_extension_share_one_execution_per_budget(c
         batch.register(run="guard", cursor=1, entry=SHORT, origin=attribution.origin("model"),
                        model_version=1, solver="fast", policy="fixed", rng_ref="rng",
                        structure=source, assignment=[])
-        group, = batch.start()
+        group, = open_groups(batch)
         group.work.share(schedule, work_id)
         return group
 
@@ -264,7 +265,7 @@ def test_raised_visible_fuel_advances_with_a_one_call_slice(catalog, tmp_path):
 
 def test_worker_replays_a_later_sparse_disproof_after_save(catalog, tmp_path):
     from oeis_learn import state
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
 
     rows = [(n, -n if i in (31, 72) else n) for i, n in enumerate(range(-20, 151, 2))]
     root = catalog({LONG: CatalogEntry(rows, offset=0)})
@@ -275,15 +276,15 @@ def test_worker_replays_a_later_sparse_disproof_after_save(catalog, tmp_path):
     with FittedReplay(root, save, slice_limit=7, rules=[]) as replay:
         assert replay.enqueue([fit], probes=[(LONG, 72)]) == 1
         while not replay.stats()["positions"]:
-            assert replay.step()
+            assert advance_check(replay)
         assert replay.stats()["checked"] == 0
         replay.save({})
     with FittedReplay(root, save, slice_limit=7, rules=[], restore=True) as replay:
-        replay.drain()
+        drain_checks(replay)
         assert not replay.publisher.training().entry_ids
         assert replay.stats()["sparse"] == 1
         assert replay.enqueue([dict(fit, cursor=2)], probes=[(LONG, 65)]) == 1
-        replay.drain()
+        drain_checks(replay)
         replay.save({})
     report, = state.replay(root, save, LONG, generation=2)
     assert report["outcome"] == "pass"
@@ -329,7 +330,7 @@ def test_transient_sparse_outcome_cannot_settle_or_withdraw_a_discovery(catalog,
     root = catalog({LONG: [(i, i) for i in range(40)]})
     group, manifest = group_for(root, tmp_path, LONG)
     assert group.advance(20)["complete"]
-    with closing(Results(tmp_path / "cache")) as store, closing(sqlite3.connect(":memory:")) as db:
+    with closing(Results(tmp_path / "cache")) as store, closing(_native.Store(":memory:")) as db:
         verifier = qualification.OriginalVerifier(root, manifest, store)
         publisher = publication.Publisher(db, manifest)
         prior = verifier.start(group, escalating=True).advance(40)["checks"]
@@ -352,7 +353,7 @@ def test_transient_sparse_outcome_cannot_settle_or_withdraw_a_discovery(catalog,
         assert store.get("recipient", key) is None
         with pytest.raises(ValueError, match="sparse"):
             evidence._sparse(bad, 40)
-        with pytest.raises(ValueError, match="recipient evidence"):
+        with pytest.raises(ValueError, match="inconsistent ordered source coverage"):
             publisher.publish(publication.prepare(group, {LONG: bad}))
 
         # A pre-fix sealed cursor can contain a transient outcome. Reopen the
@@ -375,7 +376,7 @@ def test_more_allowance_and_probes_preserve_one_immutable_verdict(catalog, tmp_p
     root = catalog({LONG: [(i, i) for i in range(40)]})
     group, manifest = group_for(root, tmp_path, LONG)
     assert group.advance(20)["complete"]
-    with closing(Results(tmp_path / "cache")) as store, closing(sqlite3.connect(":memory:")) as db:
+    with closing(Results(tmp_path / "cache")) as store, closing(_native.Store(":memory:")) as db:
         verifier = qualification.OriginalVerifier(root, manifest, store)
         publisher = publication.Publisher(db, manifest)
 
@@ -511,7 +512,8 @@ def test_concurrent_execution_pages_share_guest_calls_and_warm_reads_need_no_wri
 
 
 def test_live_pages_spill_and_survive_the_same_budget_restart(catalog, tmp_path):
-    from oeis_learn.evaluation import FittedReplay, unpack
+    from oeis_learn.evaluation import unpack
+    from fixtures.drivers import FittedReplay
 
     root = catalog({LONG: [(i, i) for i in range(300)]})
     state = tmp_path / "archive"
@@ -522,7 +524,7 @@ def test_live_pages_spill_and_survive_the_same_budget_restart(catalog, tmp_path)
     with FittedReplay(root, state, **options) as run:
         run.enqueue([proposal])
         while run.stats()["execution_bytes"] <= options["execution_bytes"]:
-            assert run.step()
+            assert advance_check(run)
         work, = run.db.execute("SELECT id FROM work_items").fetchone()
         saved = run.ledger.get(work)
         assert saved.cursor > 1 and unpack(saved.results[1])["remaining"] == 1
@@ -535,7 +537,7 @@ def test_live_pages_spill_and_survive_the_same_budget_restart(catalog, tmp_path)
         assert run.ledger.get(work).results == saved.results
         run.enqueue([dict(proposal, cursor=n, structure="(program (return (param.get p0)))",
                           assignment=[str(n)]) for n in range(2, 10)])
-        run.drain()
+        drain_checks(run)
         counts = run.stats()
         assert counts["programs"] == 9 and not counts["pending"]
         assert not counts["pressure_events"] and counts["reclaimed_bytes"] > 0
@@ -583,7 +585,7 @@ def test_trainer_resume_rebuilds_damaged_execution_bucket_and_keeps_neighbor(cat
     with closing(Run(root, state, "cpu", seed=21, **options)) as trainer:
         archive = trainer.archive
         archive.enqueue(arrivals(1))
-        archive.drain()
+        drain_checks(archive)
         archive.refresh()
         assert archive.entry_ids == [LONG]
         initial = archive.stats()["guest_calls"]
@@ -603,7 +605,7 @@ def test_trainer_resume_rebuilds_damaged_execution_bucket_and_keeps_neighbor(cat
     for _ in range(2):
         with closing(Run(root, state, "cpu", **options)) as trainer:
             archive = trainer.archive
-            archive.drain()
+            drain_checks(archive)
             archive.refresh()
             assert archive.entry_ids == [LONG] and archive.publisher.generation == 1
             assert archive.stats()["guest_calls"] == initial + 20
@@ -622,9 +624,9 @@ def test_ordinary_check_cannot_claim_automatic_prefix_retry(catalog, tmp_path):
     retry = dict(start=20, end=21, attempts=[[fuel, "fuel_exhausted"], [4 * fuel, "value"]])
     altered = dict(checks[LONG], retries=[retry])
     qualification.attest(group, LONG, altered)
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
-        with pytest.raises(ValueError, match="retry tier"):
+        with pytest.raises(ValueError, match="inconsistent execution retry range"):
             publisher.publish(publication.prepare(group, {LONG: altered}))
         assert not publisher.training().examples
 
@@ -632,7 +634,8 @@ def test_ordinary_check_cannot_claim_automatic_prefix_retry(catalog, tmp_path):
 def test_live_recipient_windows_keep_only_visible_answers_while_layout_stalls(catalog, tmp_path, monkeypatch):
     """A stalled prompt cannot force the other 130 recipients' answers into every successor."""
     from oeis_learn import native_workers
-    from oeis_learn.evaluation import FittedReplay, unpack
+    from oeis_learn.evaluation import unpack
+    from fixtures.drivers import FittedReplay
 
     pairs = tuple((i, i) for i in range(384))
     entries = [f"A{i:06}" for i in range(1, 131)]
@@ -723,3 +726,77 @@ def test_source_moves_at_cache_write_keeps_last_safe_cursor_and_sibling(catalog,
         resume = verifier.start(group, checkpoint=result["suspended"][SHORT])
         repaired = resume.advance(11)
         assert repaired["checks"][SHORT]["eligible"] and repaired["positions"] == 11
+
+
+@pytest.mark.parametrize("fault", ["length", "key", "origin", "future_origin", "weight", "transition", "gap",
+                                   "aggregate", "underdrawn", "rounded", "marker"])
+def test_step_history_binds_order_origin_and_usage_after_withdrawal(catalog, tmp_path, fault):
+    from random import Random
+    from oeis_learn import training_snapshot
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(str(tmp_path / "live"))) as db:
+        publisher = publication.Publisher(db, snapshot)
+        ids = publisher.publish(publication.prepare(*evaluate()))
+        publisher.publish(publication.prepare(*evaluate(2)))
+        view = publisher.training()
+        for version in range(3):
+            sampled, rows = view.sample_batch(Random(version), (2, 2), version)
+            assert view.apply(sampled, version, lambda: None)
+            with pytest.raises(ValueError, match="consumed"):
+                view.apply(sampled, version, lambda: pytest.fail("duplicate completion"))
+        publisher.publish(withdraw=[ids[SHORT]])
+        marker = training_snapshot.step_coverage(db)
+        assert (marker["first"], marker["last"], marker["uses"], marker["supports"]) == (1, 3, 12, 2)
+        training_snapshot.verify_steps(db, {"step_history": marker})
+        step = training_snapshot.learning_step(db, 3)
+        assert step["draws"] == [2, 2] and (step["consumed"], step["produced"]) == (2, 3)
+        assert [support["verdict"] for support in step["supports"]] == [ids[entry] for entry, _ in rows]
+        assert [support["weight"] for support in step["supports"]] == [row[-1] for _, row in rows]
+        if fault == "rounded":
+            # A floating-point sum rounds 2**53 + 1 to 2**53.
+            db.execute("UPDATE learning_state SET sampled=9007199254740992")
+        db.execute({
+            "underdrawn": "UPDATE learning_use SET sampled=sampled+CASE WHEN verdict="
+                          "(SELECT min(verdict) FROM learning_use) THEN 1 ELSE -1 END",
+            "rounded": "UPDATE learning_use SET sampled=CASE WHEN verdict="
+                       "(SELECT min(verdict) FROM learning_use) THEN 9007199254740987 ELSE 6 END",
+            "length": "UPDATE learning_steps SET draws=x'ff' WHERE step=2",
+            "key": "UPDATE learning_steps SET refs=zeroblob(32) WHERE step=2",
+            "origin": "UPDATE learning_supports SET proposal=(SELECT id FROM fitted_proposals ORDER BY rowid DESC LIMIT 1)",
+            "future_origin": "UPDATE origin_summary SET generation=(SELECT max(generation)+1 FROM learning_steps)",
+            "weight": "UPDATE learning_supports SET weight=1",
+            "transition": "UPDATE learning_steps SET consumed=5 WHERE step=2",
+            "gap": "DELETE FROM learning_steps WHERE step=2",
+            "aggregate": "UPDATE learning_use SET used=used-1",
+            "marker": "DELETE FROM learning_coverage",
+        }[fault])
+        with pytest.raises(ValueError, match="history"):
+            training_snapshot.verify_steps(db, {"step_history": marker})
+
+
+def test_step_history_checks_reattestation_for_each_recipient(catalog, tmp_path):
+    from random import Random
+    from oeis_learn import migration, training_snapshot
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        ids = publisher.publish(publication.prepare(*evaluate()))
+        view = publisher.training()
+        sampled, _ = view.sample_batch(Random(0), (2, 2), 0)
+        assert view.apply(sampled, 0, lambda: None)
+        marker = training_snapshot.step_coverage(db)
+        step = training_snapshot.learning_step(db, 1)
+
+        # A shared proposal needs a separate link for each re-attested recipient.
+        migration.create_history(db)
+        db.execute("UPDATE origin_summary SET solver='reattest'")
+        db.execute("INSERT INTO attested_links(verdict,proposal) SELECT verdict,proposal FROM learning_supports")
+        assert training_snapshot.step_coverage(db) == marker
+        assert training_snapshot.learning_step(db, 1) == step
+        db.execute("DELETE FROM attested_links WHERE verdict=?", (ids[SHORT],))
+        with pytest.raises(ValueError, match="history"):
+            training_snapshot.step_coverage(db)
+        with pytest.raises(ValueError, match="history"):
+            training_snapshot.learning_step(db, 1)

@@ -22,13 +22,13 @@ finally:
     sys.path.pop(0)
 
 
-# The bands count distinct qualified IDs. Partial matches only enter the audit totals.
-QUALIFIED = (
+# Read the capped bands only from older logs.
+HISTORICAL_BANDS = (
     ("Qualified 1,000–10,001 terms", "1000-10001", "/h"),
     ("Qualified 100–999 terms", "100-999", "/h"),
     ("Qualified 20–99 terms", "20-99", "/h"),
 )
-METRICS = QUALIFIED + (
+HISTORICAL_METRICS = HISTORICAL_BANDS + (
     ("Full matches", "full_matches", "/h"),
     ("Possible extensions", "possible_extensions", "/h"),
     ("Sequences solved", "sequences_solved", "/h"),
@@ -40,13 +40,11 @@ METRICS = QUALIFIED + (
 )
 
 
-ORIGINAL = (
+CURRENT_METRICS = (
     ("Qualified 100,000+ terms", "100000+", "/h"),
     ("Qualified 10,000–99,999 terms", "10000-99999", "/h"),
     ("Qualified 1,000–9,999 terms", "1000-9999", "/h"),
-    *QUALIFIED[1:],
-)
-CURRENT_METRICS = ORIGINAL + (
+    *HISTORICAL_BANDS[1:],
     ("Possible extensions", "possible_extensions", "/h"),
     ("First current IDs", "first_current", "/h"),
     ("Restored IDs", "restoration", "/h"),
@@ -55,7 +53,7 @@ CURRENT_METRICS = ORIGINAL + (
     ("Proof withdrawals", "withdrawal", "/h"),
     ("Pairs checked", "pairs", "/s"),
     ("Checks returned", "checked", "/s"),
-) + METRICS[len(QUALIFIED) + 2:]
+) + HISTORICAL_METRICS[len(HISTORICAL_BANDS) + 2:]
 
 
 def counts(row):
@@ -170,7 +168,9 @@ def worker_lines(row, previous=None, compact=False):
     current = row.get("worker_handoffs") or {}
     if current.get("pools"):
         split = "/".join(map(str, current["split"]))
-        lines.append(f"Workers {split}   ·   cross cap {current['cap']}")
+        # Only older reports recorded a cross-target limit.
+        cap = f"   ·   cross cap {current['cap']}" if "cap" in current else ""
+        lines.append(f"Workers {split}{cap}")
         for lane, metrics in current["pools"].items():
             wait, busy = metrics.get("p95_wait_ms"), metrics.get("busy_worker_s")
             delay = f"{wait:.1f} ms" if wait is not None else "—"
@@ -277,7 +277,7 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
     if original:
         lines.insert(1, f"Catalog {current['catalog_snapshot'][:12]}   ·   epoch {current['policy_epoch']}"
                         f"   ·   membership {current['membership_generation']}   ·   v4")
-    for label, key, unit in (CURRENT_METRICS if original else METRICS):
+    for label, key, unit in (CURRENT_METRICS if original else HISTORICAL_METRICS):
         value, old = total.get(key), before.get(key)
         signed = original and key in (*CURRENT_BANDS, "sequences_solved", "verified_structures", "possible_extensions")
         comparable = window > 0 and old is not None and value is not None and (signed or value >= old)
@@ -296,7 +296,17 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
                      f"   ·   oldest {verification.get('oldest_age', '—')} ticks")
         if "pending_audits" in verification:
             lines[-1] += f"   ·   background audits {verification['pending_audits']:,}"
+        if "coordinator_state" in current:
+            lines.append(f"Coordinator {current['coordinator_state']}   ·   fits waiting {current['waiting_fits']:,}"
+                         f"   ·   visible deliveries {verification['pending_visible']:,}"
+                         f"   ·   in service {verification['leased']:,}")
         delta = verification_window(previous, current)
+        service = [f"{k[8:]} {v:,}" for k, v in delta.items() if k.startswith("service_") and v]
+        if service and window > 0:
+            lines.append("Replies   " + "   ·   ".join(service))
+        if window > 0 and {"new_verdicts", "new_eligible"} <= delta.keys():
+            lines.append(f"New proofs {delta['new_verdicts']:,}   ·   eligible {delta['new_eligible']:,}"
+                         f"   ·   pairs checked {delta.get('pairs', 0):,}")
         rates = (("work_added", "admitted"), ("work_removed", "retired"), ("programs", "completed"),
                  ("work_parked", "parked"), ("work_reactivated", "reactivated"))
         if window > 0 and all(key in delta for key, _ in rates):
@@ -435,14 +445,11 @@ def monitor(stream, out, interval=60):
             print(line.decode(errors="replace"), file=sys.stderr, flush=True)
             height = 0
             continue
-        if isinstance(row, dict) and ("worker_comparisons" in row or "failed_worker_arm" in row or row.get("question") == 8):
-            display(worker_lines(row))
-            continue
         bands = row.get("qualified_entries_by_band") if isinstance(row, dict) else None
         if not isinstance(bands, dict):
             continue
         original = "verification" in row
-        expected = set(CURRENT_BANDS) if original else {k for _, k, _ in QUALIFIED}
+        expected = set(CURRENT_BANDS) if original else {k for _, k, _ in HISTORICAL_BANDS}
         if set(bands) != expected or any(type(n) is not int or n < 0 for n in bands.values()):
             continue
         if original and (not isinstance(row["verification"], dict)

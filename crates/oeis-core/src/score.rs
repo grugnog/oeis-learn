@@ -27,6 +27,13 @@ pub fn current_band(matched: usize) -> Option<&'static str> {
     }
 }
 
+/// Weight of an eligible receipt. Both validators check the signed SQLite
+/// range first and convert the integer denominator only after adding 80.
+#[cfg(feature = "pyo3")]
+pub(crate) fn evidence_weight(held_out: u64) -> f64 {
+    held_out as f64 / (held_out + 80) as f64
+}
+
 pub(crate) fn grounded(
     structure: &str,
     assignment: &[String],

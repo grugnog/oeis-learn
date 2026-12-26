@@ -221,3 +221,49 @@ def test_recover_current_projection_matches_commit_and_rejects_mixed_epochs(fail
     inputs["source"]["files"].clear()
     with pytest.raises(ValueError, match="generation"):
         recover()
+
+
+def test_resume_keeps_slow_zero_yield_and_reports_generation_fallback(profile_cli, tmp_path):
+    import profile_capture as capture
+    import profile_review as review
+
+    secret = "PRIVATE-sentinel-path"
+    source = dict(publication=dict(generation=7, run_id=secret),
+                  recovery_warnings=[dict(generation=9, reason="step history", private=secret),
+                                     dict(generation=8, reason=secret)])
+    inputs = dict(schedule=["system"], revision=REVISION, image="a"*64, source=source)
+    calls = []
+    def run(attempt, *_):
+        calls.append(attempt.number)
+        (attempt.path / "raw").write_text(secret)
+        if attempt.number == 1:
+            raise RuntimeError(secret)
+        if attempt.number == 2:
+            raise KeyboardInterrupt
+        rows = [live(10, 1), live(4100, 1)]
+        return dict(start_ns=10*NS, end_ns=4100*NS, training=profile_cli.report.training(rows),
+                    split=[1, 1, 1], before=dict(generation=7), after=dict(generation=8))
+    def resume():
+        return capture.execute(tmp_path, capture.manifest(inputs), {}, run)
+    for status in ("failed", "interrupted", "completed", "completed"):
+        assert resume()["passes"]["system"]["status"] == status
+    assert calls == [1, 2, 3]
+    for field in ("source", "image", "revision"):
+        with pytest.raises(ValueError, match="different"):
+            capture.execute(tmp_path, capture.manifest(dict(inputs, **{field: "changed"})), {}, run)
+    damaged = tmp_path / "attempts/system/0003/raw"
+    damaged.write_text("corrupt")
+    summary = resume()
+    assert calls == [1, 2, 3, 4] and damaged.read_text() == "corrupt"
+    summary.update(revision=REVISION, image="a"*64, source_verified=True, device="cpu")
+    review.export(tmp_path, summary)
+    with ZipFile(tmp_path / "review.zip") as archive:
+        assert all(secret.encode() not in archive.read(name) for name in archive.namelist())
+    report = review.rebuild(tmp_path / "review.zip", tmp_path / "checked")
+    assert report["generation_decision"] == dict(selected=7, skipped=[
+        dict(generation=9, reason="step history"), dict(generation=8, reason="inconsistent checkpoint")])
+    window = report["windows"]["system"]
+    assert window["active_seconds"] == 4090 and window["proposals"] == 0
+    assert window["coordination"]["charged_cpu_ns"] is None
+    text = (tmp_path / "checked/review.md").read_text()
+    assert "Selected generation 7" in text and "CPU charge unavailable" in text

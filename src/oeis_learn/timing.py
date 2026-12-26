@@ -208,7 +208,9 @@ class CoordinatorTiming:
         def counts(totals):
             return {key: values.copy() for key, values in totals.items()}
 
-        return dict(session_start_ns=self.started, monotonic_ns=self.wall, phase_ns=counts(self.totals), counters=dict(self.counters),
+        return dict(session_start_ns=self.started, monotonic_ns=self.wall,
+                    process_cpu_ns=time.process_time_ns() if self.enabled and hasattr(time, "process_time_ns") else None,
+                    phase_ns=counts(self.totals), counters=dict(self.counters),
                     calls={k: dict(v, bins=v["bins"].copy()) for k, v in self.calls.items()},
                     # Copying a list can trigger observe_gc and insert a new phase.
                     # Freeze the keys before copying the mutable per-phase totals.

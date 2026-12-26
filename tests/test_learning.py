@@ -3,6 +3,8 @@ import json
 import pytest
 import torch
 
+from fixtures.drivers import drain_run, next_page
+from fixtures.receipts import learning_summary
 from oeis_learn import _native
 from oeis_learn.learning import targets, token_loss
 from oeis_learn.run import Run
@@ -23,7 +25,7 @@ def test_only_verified_identity_updates_both_halves(catalog, tmp_path, monkeypat
             [p.clone().detach() for p in m.parameters()] for m in (r.encoder, r.writer)
         ]
         r.submit(prompt, "(program (return $index))")
-        r.drain()
+        drain_run(r)
         assert len(r.archive.examples["A000001"]) == 1
         assert r.writer.version >= 1
         for initial, model in zip(before, (r.encoder, r.writer)):
@@ -61,20 +63,20 @@ def test_samples_uniform_entries_and_verified_alternatives(catalog, tmp_path, mo
     live = ("(program (local $b bigint) (local $c control) (loop $c (to_control $index) "
             "(set $b (add (get $b) (param.get p0)))) (return (get $b)))")
     with Run(root, state, "cpu", solver_workers=1, check_workers=1, seed=11) as run:
-        prompt, _ = run.page()
+        prompt, _ = next_page(run)
         run.submit(prompt, identity)
-        run.drain()
+        drain_run(run)
         run.submit(prompt, live)
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         view = run.archive.view
-        assert [len(view.training_rows[e]) for e in (full, short)] == [2, 2]
+        assert [len(view.examples[e]) for e in (full, short)] == [2, 2]
         selected, = set(view.examples[full]) - {identity}
         assert "(loop " in selected
         live_tokens = tuple(json.loads(_native.tokens(selected)))
         rng = Random(473)
         ids, stateful = Counter(), Counter()
         for _ in range(1024):
-            (entry, (_, tokens, weight)), = view.sample_examples(rng, 1)
+            (entry, (_, tokens, weight)), = view.sample_batch(rng, (1,), run.writer.version)[1]
             ids[entry] += 1
             stateful[entry] += tokens == live_tokens
             assert weight == (0.5 if entry == full else 0.2)
@@ -92,10 +94,10 @@ def test_samples_uniform_entries_and_verified_alternatives(catalog, tmp_path, mo
         run.train_pending()
         assert sorted(observed) == pytest.approx([0.2, 0.5])
         saved_version = run.writer.version
-        expected = list(view.sample_examples(Random(56), 2))
+        expected = view.sample_batch(Random(56), (2,), saved_version)[1]
     with Run(root, state, "cpu", solver_workers=1, check_workers=1) as resumed:
         assert resumed.writer.version == saved_version
-        assert list(resumed.archive.view.sample_examples(Random(56), 2)) == expected
+        assert resumed.archive.view.sample_batch(Random(56), (2,), saved_version)[1] == expected
 
 
 def test_learning_and_publication_while_a_recipient_check_is_in_flight(catalog, tmp_path):
@@ -107,8 +109,8 @@ def test_learning_and_publication_while_a_recipient_check_is_in_flight(catalog, 
     root = catalog({entry: [(i, i) for i in range(40)]})
     state = tmp_path / "state"
     with closing(Run(root, state, "cpu", solver_workers=1, check_workers=1)) as run:
-        run.submit(run.page()[0], "(program (return $index))")
-        run.drain()
+        run.submit(next_page(run)[0], "(program (return $index))")
+        drain_run(run)
         version = run.writer.version
         run.archive.enqueue([dict(run="pending", cursor=1, entry=entry, solver="fast",
                                   model_version=version, policy="fixed", origin=origin("model"),
@@ -121,7 +123,7 @@ def test_learning_and_publication_while_a_recipient_check_is_in_flight(catalog, 
         assert saved["model_version"] == version + 1
         assert saved["sequences_solved"] == 1
     with Run(root, state, "cpu") as resumed:
-        resumed.drain(learn=False)
+        drain_run(resumed, learn=False)
         assert resumed.archive.ledger.pending() == 0
         assert resumed.archive.entry_ids == [entry]
         assert resumed.progress()["current_discovery"]["first_current"] == 1
@@ -140,7 +142,7 @@ def test_paired_updates_preserve_exposure_and_resume_an_unfinished_pair(catalog,
     with Run(root, dest, "cpu", training_batch_size=16, seed=22) as run:
         prompts = [row["prompt"] for row in json.loads(run.reader.page("", 9))]
         run.submit(prompts[0], offset)
-        run.drain()
+        drain_run(run)
         assert totals(run) == (1, 1) and run.writer.version == run.first_verified_version + 1
         run.learn_due = True
         run.train_pending()
@@ -153,7 +155,7 @@ def test_paired_updates_preserve_exposure_and_resume_an_unfinished_pair(catalog,
         assert run.pending_training_draws == [1] and run.learning_rng.getstate() == rng
         for prompt in prompts[1:]:
             run.submit(prompt, offset)
-        run.drain()
+        drain_run(run)
         assert totals(run) == (10, 2)  # One row from the first opportunity, eight from the next.
         for _ in range(3):
             run.learn_due = True
@@ -174,9 +176,9 @@ def test_four_draws_keep_their_sizes_across_growth_resume_and_smaller_batches(ca
     state = tmp_path / "four-draws"
     offset = "(program (return (add $index (param.get p0))))"
     with Run(root, state, "cpu", training_batch_size=32, seed=22) as run:
-        prompts = run.page()
+        prompts = next_page(run)
         run.submit(prompts[0], offset)
-        run.drain()
+        drain_run(run)
         assert run.writer.version == 1 and run.training_metrics["examples"] == 1
         rng = run.learning_rng.getstate()
         run.learn_due = True
@@ -184,18 +186,20 @@ def test_four_draws_keep_their_sizes_across_growth_resume_and_smaller_batches(ca
         for group in (prompts[1:3], prompts[3:]):
             for prompt in group:
                 run.submit(prompt, offset)
-            run.drain()
+            drain_run(run)
         assert run.pending_training_draws == [1, 3, 8] and run.writer.version == 1
 
     with Run(root, state, "cpu", training_batch_size=32) as run:
         run.train_pending()  # An idle poll cannot finish a group.
         assert run.pending_training_draws == [1, 3, 8] and run.learning_rng.getstate() == rng
         sizes = []
-        sample = run.archive.view.sample_examples
-        def observe(rng, size):
-            sizes.append(size)
-            return sample(rng, size)
-        monkeypatch.setattr(run.archive.view, "sample_examples", observe)
+        sample = run.archive.view.sample_batch
+
+        def observe(rng, group, version):
+            sizes.extend(group)
+            return sample(rng, group, version)
+
+        monkeypatch.setattr(run.archive.view, "sample_batch", observe)
         for _ in range(8):
             run.learn_due = True
             run.train_pending()
@@ -217,8 +221,8 @@ def test_first_saved_verified_update_is_immediate_when_pairing(catalog, tmp_path
     root = catalog({"A000001": [(n, n) for n in range(24)]})
     dest = tmp_path / "verified"
     with Run(root, dest, "cpu") as run:
-        run.submit(run.page()[0], "(program (return $index))")
-        run.drain(learn=False)
+        run.submit(next_page(run)[0], "(program (return $index))")
+        drain_run(run, learn=False)
     with Run(root, dest, "cpu", training_batch_size=16) as run:
         run.train_pending()
         assert run.progress()["training_metrics"]["examples"] == run.writer.version == 1
@@ -305,7 +309,6 @@ def test_preparation_survives_regrouping_and_model_updates(monkeypatch):
     assert len(prepared) == 265
 
 
-
 def test_evidence_weight_is_monotone_and_bounded_at_full_horizon():
     from oeis_learn.learning import evidence_weight
 
@@ -324,16 +327,16 @@ def test_ordered_training_draws_survive_restart(catalog, tmp_path, fallback):
     state = tmp_path / "run"
 
     def exercise(run):
-        rows = [next(run.archive.view.sample_examples(run.learning_rng, 1)) for _ in range(32)]
+        rows = [run.archive.view.sample_batch(run.learning_rng, (1,), run.writer.version)[1][0] for _ in range(32)]
         run.update_learner(1)
         return rows, run.learning_rng.getstate(), run.learner.capture()
 
     with closing(Run(root, state, "cpu", seed=47)) as run:
-        prompt, = run.page()
+        prompt, = next_page(run)
         for src in ("(program (return $index))",
                     "(program (return (select (lt $index (int 0)) (int 0) $index)))"):
             run.submit(prompt, src)
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         assert len(run.archive.examples["A000001"]) == 2
         run.save()
         expected = exercise(run)
@@ -353,8 +356,8 @@ def test_profile_training_stages(catalog, tmp_path, monkeypatch):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: pytest.fail("unexpected fence"))
     root = catalog({"A000001": [(i, i) for i in range(50)]})
     with Run(root, tmp_path / "profile", "cpu", seed=9) as r:
-        r.submit(r.page()[0], "(program (return $index))")
-        r.drain()
+        r.submit(next_page(r)[0], "(program (return $index))")
+        drain_run(r)
         snap = r.timing.snapshot()
         for phase in ("chunk_encoding", "sequence_encoding", "prediction", "targets", "loss",
                       "clear_gradients", "backward", "optimizer"):
@@ -378,8 +381,12 @@ def test_prompt_identity_survives_batch_update_and_restore(reverse):
         step()
         return True
 
-    archive = SimpleNamespace(examples=True, revision="r", apply=apply, receipt=lambda entry, row: row[0],
-        sample_examples=lambda rng, n: [(p["entry"], (p["terms"], [3, 7], 0.5)) for p in rows])
+    def sample_batch(rng, sizes, version):
+        assert sizes == (2,)
+        draws = [(p["entry"], (p["terms"], [3, 7], 0.5)) for p in rows]
+        return [p["terms"] for p in rows], draws
+
+    archive = SimpleNamespace(examples=True, revision="r", apply=apply, sample_batch=sample_batch)
     for phase in range(3):
         with torch.no_grad():
             for batch in (rows, rows[::-1], rows[:1], rows[1:]):
@@ -398,7 +405,6 @@ def test_prompt_identity_survives_batch_update_and_restore(reverse):
 
 
 def test_current_offers_draws_withdrawals_and_committed_use(catalog, tmp_path, monkeypatch):
-    import sqlite3
     from contextlib import closing
     from random import Random
 
@@ -411,23 +417,26 @@ def test_current_offers_draws_withdrawals_and_committed_use(catalog, tmp_path, m
     model = Learner("cpu")
     rng = Random(11)
     path = tmp_path / "current.sqlite"
-    with closing(sqlite3.connect(path)) as db:
+    with closing(_native.Store(path)) as db:
         publisher = publication.Publisher(db, snapshot)
         receipts = publisher.publish(batch)
         assert publisher.publish(batch) == receipts
-        assert publisher.learning()["offered"] == [SHORT, LONG]
-        assert publisher.learning()["sampled"] == publisher.learning()["used"] == []
+        assert learning_summary(publisher.db)["offered"] == [SHORT, LONG]
+        assert learning_summary(publisher.db)["sampled"] == learning_summary(publisher.db)["used"] == []
         active = publisher.training()
         assert model.writer.version == 0
-        # Drawn and differentiated, but the optimizer never commits.
+        # A failure before authorization charges the sample and leaves the model usable.
         with monkeypatch.context() as patch:
-            def fail():
-                raise RuntimeError("optimizer failed")
+            backward = torch.Tensor.backward
 
-            patch.setattr(model.optimizer, "step", fail)
-            with pytest.raises(RuntimeError, match="optimizer failed"):
+            def fail(*args, **kwargs):
+                backward(*args, **kwargs)
+                raise RuntimeError("backward failed")
+
+            patch.setattr(torch.Tensor, "backward", fail)
+            with pytest.raises(RuntimeError, match="backward failed"):
                 model.update(active, rng, (2,))
-        learning = publisher.learning()
+        learning = learning_summary(publisher.db)
         assert learning["sampled"] == [SHORT, LONG] and not learning["used"]
         assert learning["step"] == model.writer.version == 0
         assert not model.encoder.training and not model.writer.training
@@ -442,12 +451,12 @@ def test_current_offers_draws_withdrawals_and_committed_use(catalog, tmp_path, m
 
             patch.setattr(torch.Tensor, "backward", withdraw)
             assert model.update(active, rng, (2,)) == 0
-        assert model.writer.version == 0 and not publisher.learning()["used"]
+        assert model.writer.version == 0 and not learning_summary(publisher.db)["used"]
         assert all(torch.equal(p, q) for p, q in zip(model.parameters, before))
         assert model.update(publisher.training(), rng, (2,)) == 1
         assert any(not torch.equal(p, q) for p, q in zip(model.parameters, before))
         assert model.optimizer.state and model.writer.version == 1
-        learning = publisher.learning()
+        learning = learning_summary(publisher.db)
         assert learning["step"] == 1 and learning["used"] == [LONG]
         applied = learning["by_verdict"][receipts[LONG]]
         assert applied["used"] == 1 and applied["sampled"] == 3
@@ -455,19 +464,18 @@ def test_current_offers_draws_withdrawals_and_committed_use(catalog, tmp_path, m
         assert applied["route"] == "cross_target" and applied["model_version"] == 1
         assert applied["applied_generation"] == publisher.training().generation
         saved, state, roots = model.capture(), rng.getstate(), publisher.verify()
-    with closing(sqlite3.connect(path)) as db:
+    with closing(_native.Store(path)) as db:
         publisher = publication.Publisher(db, snapshot)
-        assert publisher.verify() == roots and publisher.learning() == learning
+        assert publisher.verify() == roots and learning_summary(publisher.db) == learning
         restored = Learner("cpu")
         restored.restore(saved, trained=True)
         rng.setstate(state)
         assert restored.update(publisher.training(), rng, (2,)) == 1
-        assert publisher.learning()["step"] == restored.writer.version == 2
-        assert publisher.learning()["used"] == [LONG]
+        assert learning_summary(publisher.db)["step"] == restored.writer.version == 2
+        assert learning_summary(publisher.db)["used"] == [LONG]
 
 
 def test_entry_draw_does_not_multiply_family_mass_by_bindings(catalog, tmp_path):
-    import sqlite3
     from contextlib import closing
     from random import Random
 
@@ -475,7 +483,7 @@ def test_entry_draw_does_not_multiply_family_mass_by_bindings(catalog, tmp_path)
     from oeis_learn import learning, publication
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
         first = publication.prepare(*evaluate())
         publisher.publish(first)
@@ -486,18 +494,106 @@ def test_entry_draw_does_not_multiply_family_mass_by_bindings(catalog, tmp_path)
         assert extra["checks"][SHORT]["eligible"]
         assert not extra["checks"][LONG]["eligible"]
         publisher.publish(extra)
-        summary = publisher.learning()
+        summary = learning_summary(publisher.db)
         assert summary["offered"] == [SHORT, LONG]
         assert len(summary["by_verdict"]) == 3
         view = publisher.training()
         assert len(view.examples[SHORT]) == 2 and len(view.examples[LONG]) == 1
         rng = Random(913)
         for _ in range(8):
-            draws = dict(view.sample_examples(rng, 8))
+            draws = dict(view.sample_batch(rng, (8,), 0)[1])
             assert set(draws) == {SHORT, LONG}
             assert draws[SHORT][2] < draws[LONG][2]
             assert draws[LONG][2] == learning.evidence_weight(20)
-        sampled = publisher.learning()["by_verdict"]
+        sampled = learning_summary(publisher.db)["by_verdict"]
         assert {entry: sum(x["sampled"] for x in sampled.values() if x["entry"] == entry)
                 for entry in (SHORT, LONG)} == {SHORT: 8, LONG: 8}
-        assert not publisher.learning()["used"]
+        assert not learning_summary(publisher.db)["used"]
+
+
+@pytest.mark.parametrize("change", ["withdraw", "generation", "cancel", "complete", "early_error", "late_error", "lost_ack"])
+def test_ordered_optimizer_permit(catalog, tmp_path, monkeypatch, change):
+    from contextlib import closing
+    from random import Random
+
+    from fixtures.publication import SHORT, evaluated
+    from oeis_learn import publication
+    from oeis_learn.learning import Learner
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(str(tmp_path / "live"))) as db:
+        publisher = publication.Publisher(db, snapshot)
+        ids = publisher.publish(publication.prepare(*evaluate()))
+        view = publisher.training()
+        learner = Learner("cpu")
+        before = [p.detach().clone() for p in learner.parameters]
+        rng = Random(42)
+        initial_rng = rng.getstate()
+        backward, step = torch.Tensor.backward, learner.optimizer.step
+        calls = []
+
+        def during_backward(*args, **kwargs):
+            backward(*args, **kwargs)
+            if change == "withdraw":
+                publisher.publish(withdraw=[ids[SHORT]])
+            if change == "generation":
+                publisher.publish(publication.prepare(*evaluate(2, assignment=["80", "1"])))
+            if change == "cancel":
+                raise KeyboardInterrupt()
+
+        def after_authorization():
+            assert not db.in_transaction
+            with pytest.raises(RuntimeError, match="permit"):
+                publisher.publish(withdraw=[ids[SHORT]])
+            calls.append("step")
+            if change == "early_error":
+                raise RuntimeError("optimizer failed")
+            step()
+            if change == "late_error":
+                raise RuntimeError("late error")
+
+        monkeypatch.setattr(torch.Tensor, "backward", during_backward)
+        monkeypatch.setattr(learner.optimizer, "step", after_authorization)
+        if change == "lost_ack":
+            finish = _native.finish_update
+
+            def lose(*args):
+                finish(*args)
+                raise RuntimeError("lost acknowledgment")
+
+            monkeypatch.setattr(_native, "finish_update", lose)
+        if change in ("early_error", "late_error", "lost_ack"):
+            with pytest.raises(RuntimeError, match="optimizer failed|late error|lost acknowledgment"):
+                learner.update(view, rng, (2,))
+            assert learner.writer.version == 0 and calls == ["step"]
+            with pytest.raises(RuntimeError, match="recover"):
+                learner.update(view, rng, (2,))
+            with pytest.raises(RuntimeError, match="recover"):
+                learner.capture()
+            with pytest.raises(RuntimeError, match="recover"):
+                db.execute("SELECT 1")
+            # Direct callers may catch the error and try work outside batch().
+            # No member, dispatch or draw should reach the worker pools.
+            run = Run.__new__(Run)
+            run.learner = learner
+            for operation, args in ((run.submit, ({}, "")), (run.poll_results, ()),
+                                    (run.accept_results, ([],)), (run.train_pending, ())):
+                with pytest.raises(RuntimeError, match="recover"):
+                    operation(*args)
+            return
+        if change == "cancel":
+            with pytest.raises(KeyboardInterrupt):
+                learner.update(view, rng, (2,))
+        else:
+            assert learner.update(view, rng, (2,)) == (2 if change == "complete" else 0)
+        assert initial_rng != rng.getstate()
+        assert not learner.encoder.training and not learner.writer.training
+        if change == "complete":
+            publisher.publish(withdraw=[ids[SHORT]])
+            assert learner.writer.version == 1 and calls == ["step"]
+            assert learner.optimizer.state and any(not torch.equal(p, q) for p, q in zip(before, learner.parameters))
+            assert db.execute("SELECT step,sampled,used FROM learning_state").fetchone() == (1, 2, 2)
+        else:
+            assert learner.writer.version == 0 and not learner.optimizer.state and not calls
+            assert all(torch.equal(p, q) and q.grad is None for p, q in zip(before, learner.parameters))
+            assert db.execute("SELECT step,sampled,used FROM learning_state").fetchone() == (0, 2, 0)

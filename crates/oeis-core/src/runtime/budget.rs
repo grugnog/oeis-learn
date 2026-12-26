@@ -36,22 +36,6 @@ impl ExecutionOwner {
             .collect()
     }
 
-    pub fn demand_verified(&self, index: &str, prefix: usize) -> (Execution, usize) {
-        let (answer, calls) = self.demand_tiers(index, tiers(prefix, 0), usize::MAX);
-        (answer.unwrap(), calls)
-    }
-
-    /// A slice can yield in the middle of a retry ladder. Earlier failed
-    /// attempts are cached under their own limits and do not spend the next slice.
-    pub(crate) fn demand_tiers(
-        &self,
-        index: &str,
-        tiers: usize,
-        limit: usize,
-    ) -> (Option<Execution>, usize) {
-        self.demand_counted(index, tiers, limit, |_| {})
-    }
-
     /// Report actual attempts as they occur, including a slice ending
     /// between the base exhaustion and the next authorized tier.
     pub(crate) fn demand_counted(
@@ -220,4 +204,72 @@ impl ExecutionOwner {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ordered_fuel_retries_share_only_a_compatible_attempt() {
+    use crate::{language::parse, lowering::lower, runtime::Runtime, GUEST};
+
+    fn demand(owner: &ExecutionOwner, index: &str, prefix: usize) -> (Execution, usize) {
+        let (answer, calls) = owner.demand_counted(index, tiers(prefix, 0), usize::MAX, |_| {});
+        (answer.unwrap(), calls)
+    }
+    let source = "(program (return (to_bigint (to_control $index))))";
+    let mut exe = lower(&parse(source, false).unwrap()).unwrap();
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let ordinary = rt.owner(source, &[], &exe).unwrap();
+    assert_eq!(
+        demand(&ordinary, "-8", 100_000).0.outcome,
+        "invalid_operation"
+    );
+    let before = ordinary.stats().fuel_used;
+    assert_eq!(
+        demand(&ordinary, "8", 100_000).0.value.as_deref(),
+        Some("8")
+    );
+    assert_eq!(ordinary.stats().calls, 2);
+    let used = ordinary.stats().fuel_used - before;
+    assert!(used > 0);
+    exe.rules.fuel = 1;
+    let bounded = rt.owner(source, &[], &exe).unwrap();
+    for (prefix, calls) in [
+        (0, 1),
+        (19, 0),
+        (20, 1),
+        (1_000, 1),
+        (100_000, 1),
+        (100_001, 0),
+    ] {
+        assert_eq!(demand(&bounded, "8", prefix).1, calls);
+    }
+    assert_eq!(bounded.stats().calls, 4);
+    assert_eq!(bounded.stats().retries, 3);
+    assert_eq!(bounded.execute("8").outcome, "fuel_exhausted");
+    assert_eq!(
+        bounded
+            .attempts("8")
+            .iter()
+            .map(|(f, _)| *f)
+            .collect::<Vec<_>>(),
+        [1, 4, 16, 64]
+    );
+
+    // Derive an allowance from this guest instead of pinning a compiler cost.
+    exe.rules.fuel = used.div_ceil(8);
+    let marginal = rt.owner(source, &[], &exe).unwrap();
+    assert_eq!(marginal.execute("8").outcome, "fuel_exhausted");
+    let (result, _) = demand(&marginal, "8", 1000);
+    assert_eq!(result.value.as_deref(), Some("8"));
+    assert_eq!(demand(&marginal, "8", 100_000).1, 0);
+    assert_eq!(marginal.execute("8").outcome, "fuel_exhausted");
+    let bytes = marginal.snapshot().unwrap();
+    let fresh = Runtime::new(GUEST)
+        .unwrap()
+        .owner(source, &[], &exe)
+        .unwrap();
+    assert!(bounded.import(&bytes).is_err());
+    fresh.import(&bytes).unwrap();
+    assert_eq!(demand(&fresh, "8", 1000), (result, 0));
+    assert_eq!(fresh.execute("8").outcome, "fuel_exhausted");
 }

@@ -1,0 +1,558 @@
+//! The private work image has exactly one SQLite implementation, including
+//! worker reads, typed seals and backup. No connection or statement crosses
+//! the Python boundary. Remaining synchronous consumers see only owned rows.
+
+use super::{learning::Gate, recovery};
+use pyo3::{
+    exceptions::{PyMemoryError, PyRuntimeError, PyTypeError, PyValueError},
+    prelude::*,
+    types::{PyBytes, PyDict, PyFloat, PyInt, PyString, PyTuple},
+    IntoPyObjectExt,
+};
+use rusqlite::{
+    limits::Limit,
+    params_from_iter,
+    trace::{TraceEvent, TraceEventCodes},
+    types::Value,
+    Connection, ErrorCode,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    thread::{self, ThreadId},
+};
+
+pyo3::import_exception!(sqlite3, DatabaseError);
+pyo3::import_exception!(sqlite3, IntegrityError);
+pyo3::import_exception!(sqlite3, OperationalError);
+pyo3::import_exception!(sqlite3, ProgrammingError);
+
+pub(crate) fn sqlite_error(error: rusqlite::Error) -> PyErr {
+    let message = error.to_string();
+    match error.sqlite_error_code() {
+        Some(ErrorCode::OutOfMemory) => PyMemoryError::new_err(message),
+        Some(ErrorCode::ConstraintViolation | ErrorCode::TypeMismatch) => {
+            IntegrityError::new_err(message)
+        }
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
+            DatabaseError::new_err(message)
+        }
+        Some(ErrorCode::ApiMisuse | ErrorCode::ParameterOutOfRange) => {
+            ProgrammingError::new_err(message)
+        }
+        _ => OperationalError::new_err(message),
+    }
+}
+
+fn parameter(v: &Bound<'_, PyAny>) -> PyResult<Value> {
+    Ok(if v.is_none() {
+        Value::Null
+    } else if let Ok(s) = v.cast::<PyString>() {
+        Value::Text(s.to_str()?.to_owned())
+    } else if let Ok(b) = v.cast::<PyBytes>() {
+        Value::Blob(b.as_bytes().to_owned())
+    } else if let Ok(n) = v.cast::<PyInt>() {
+        Value::Integer(n.extract()?)
+    } else if let Ok(n) = v.cast::<PyFloat>() {
+        Value::Real(n.value())
+    } else {
+        return Err(PyTypeError::new_err("unsupported work database parameter"));
+    })
+}
+
+enum Arguments {
+    Sequence(Vec<Value>),
+    Named(HashMap<String, Value>),
+}
+
+impl Arguments {
+    fn read(values: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(mapping) = values.cast::<PyDict>() {
+            Ok(Self::Named(
+                mapping
+                    .iter()
+                    .map(|(key, value)| Ok((key.extract()?, parameter(&value)?)))
+                    .collect::<PyResult<_>>()?,
+            ))
+        } else {
+            Ok(Self::Sequence(
+                values
+                    .try_iter()?
+                    .map(|value| parameter(&value?))
+                    .collect::<PyResult<_>>()?,
+            ))
+        }
+    }
+
+    fn ordered(self, stmt: &rusqlite::Statement<'_>) -> PyResult<Vec<Value>> {
+        match self {
+            Self::Sequence(values) => Ok(values),
+            Self::Named(mut values) => (1..=stmt.parameter_count())
+                .map(|i| {
+                    stmt.parameter_name(i)
+                        .and_then(|s| s.get(1..))
+                        .and_then(|name| values.remove(name))
+                        .ok_or_else(|| ProgrammingError::new_err("missing work database parameter"))
+                })
+                .collect(),
+        }
+    }
+}
+
+type Row = Vec<Value>;
+
+fn python_row(py: Python<'_>, row: Row) -> PyResult<Py<PyTuple>> {
+    let cells: PyResult<Vec<_>> = row
+        .into_iter()
+        .map(|cell| match cell {
+            Value::Null => Ok(py.None()),
+            Value::Integer(i) => i.into_py_any(py),
+            Value::Real(r) => r.into_py_any(py),
+            Value::Text(s) => s.into_py_any(py),
+            Value::Blob(b) => Ok(PyBytes::new(py, &b).into_any().unbind()),
+        })
+        .collect();
+    Ok(PyTuple::new(py, cells?)?.unbind())
+}
+
+fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    (0..row.as_ref().column_count())
+        .map(|i| row.get(i))
+        .collect()
+}
+
+// A Python loop can issue writes on the very same connection. Complete the
+// read at its original transaction boundary. Keep only a bounded prefix in
+// memory. A private auto-deleting temporary database holds any overflow,
+// with NONE affinity so even BLOB values in TEXT columns survive verbatim.
+#[derive(Default)]
+struct Results {
+    rows: VecDeque<Row>,
+    overflow: Option<Connection>,
+    through: i64,
+}
+
+impl Results {
+    fn collect(mut source: rusqlite::Rows<'_>) -> rusqlite::Result<Self> {
+        let mut result = Self::default();
+        let mut bytes = 0;
+        while let Some(row) = source.next()? {
+            let row = read_row(row)?;
+            bytes += row
+                .iter()
+                .map(|v| {
+                    std::mem::size_of::<Value>()
+                        + match v {
+                            Value::Text(s) => s.len(),
+                            Value::Blob(b) => b.len(),
+                            _ => 0,
+                        }
+                })
+                .sum::<usize>();
+            if bytes <= 1 << 20 || result.rows.is_empty() {
+                result.rows.push_back(row);
+                continue;
+            }
+            let temp = Connection::open("")?;
+            let names: Vec<_> = (0..row.len()).map(|i| format!("c{i}")).collect();
+            temp.execute_batch(&format!(
+                "PRAGMA cache_size=-512; CREATE TABLE spool({}); BEGIN",
+                names.join(",")
+            ))?;
+            let args = vec!["?"; row.len()].join(",");
+            {
+                let mut insert = temp.prepare(&format!("INSERT INTO spool VALUES({args})"))?;
+                insert.execute(params_from_iter(&row))?;
+                while let Some(next) = source.next()? {
+                    insert.execute(params_from_iter(read_row(next)?))?;
+                }
+            }
+            result.overflow = Some(temp);
+            break;
+        }
+        Ok(result)
+    }
+
+    fn next(&mut self) -> rusqlite::Result<Option<Row>> {
+        if let Some(row) = self.rows.pop_front() {
+            return Ok(Some(row));
+        }
+        if let Some(db) = &self.overflow {
+            let mut select = db.prepare_cached("SELECT * FROM spool WHERE rowid=?")?;
+            self.through += 1;
+            return select
+                .query([self.through])?
+                .next()?
+                .map(read_row)
+                .transpose();
+        }
+        Ok(None)
+    }
+}
+
+#[pyclass]
+struct Cursor {
+    data: Mutex<Results>,
+    #[pyo3(get)]
+    rowcount: i64,
+}
+
+#[pymethods]
+impl Cursor {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
+        self.fetchone(py)
+    }
+
+    fn fetchone(&self, py: Python<'_>) -> PyResult<Option<Py<PyTuple>>> {
+        let mut result = self.data.lock().unwrap();
+        let row = if result.rows.is_empty() && result.overflow.is_some() {
+            drop(result);
+            py.detach(|| self.data.lock().unwrap().next())
+                .map_err(sqlite_error)?
+        } else {
+            result.rows.pop_front()
+        };
+        row.map(|r| python_row(py, r)).transpose()
+    }
+
+    #[pyo3(signature = (size=1))]
+    fn fetchmany(&self, py: Python<'_>, size: usize) -> PyResult<Vec<Py<PyTuple>>> {
+        let mut rows = Vec::new();
+        while rows.len() < size {
+            let Some(row) = self.fetchone(py)? else { break };
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    fn fetchall(&self, py: Python<'_>) -> PyResult<Vec<Py<PyTuple>>> {
+        self.fetchmany(py, usize::MAX)
+    }
+}
+
+#[pyclass(frozen)]
+pub(crate) struct Store {
+    db: Mutex<Option<Connection>>,
+    owner: ThreadId,
+    destination: Mutex<Option<PathBuf>>,
+    frozen: Mutex<Option<recovery::Freeze>>,
+    trace_log: Arc<Mutex<Vec<String>>>,
+    pub(crate) learning: Gate,
+}
+
+impl Store {
+    fn check_thread(&self) -> PyResult<()> {
+        if thread::current().id() != self.owner {
+            return Err(ProgrammingError::new_err(
+                "work database belongs to another thread",
+            ));
+        }
+        Ok(())
+    }
+
+    fn with_connection<T>(&self, f: impl FnOnce(&Connection) -> PyResult<T>) -> PyResult<T> {
+        self.check_thread()?;
+        let guard = self.db.lock().unwrap();
+        f(guard
+            .as_ref()
+            .ok_or_else(|| ProgrammingError::new_err("closed work database"))?)
+    }
+
+    fn require_unfrozen(&self) -> PyResult<()> {
+        if self.frozen.lock().unwrap().is_some() {
+            return Err(PyRuntimeError::new_err(
+                "publication is frozen for checkpoint",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_model_db<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> PyResult<T>,
+    ) -> PyResult<T> {
+        self.require_unfrozen()?;
+        self.with_connection(f)
+    }
+
+    pub(crate) fn with_db<T>(&self, f: impl FnOnce(&Connection) -> PyResult<T>) -> PyResult<T> {
+        self.learning.ready()?;
+        self.with_model_db(f)
+    }
+}
+
+#[pymethods]
+impl Store {
+    #[new]
+    #[pyo3(signature = (path, *, readonly=false, immutable=false, restore=false))]
+    fn new(
+        py: Python<'_>,
+        path: PathBuf,
+        readonly: bool,
+        immutable: bool,
+        restore: bool,
+    ) -> PyResult<Self> {
+        if immutable && !readonly {
+            return Err(PyValueError::new_err(
+                "immutable work images must be read-only",
+            ));
+        }
+        if restore && readonly {
+            return Err(PyValueError::new_err("cannot restore a read-only database"));
+        }
+        let db = py.detach(|| -> PyResult<_> {
+            let db = if restore {
+                // No reads, sidecar creation or journal replay on an untrusted tail.
+                Connection::open_in_memory().map_err(sqlite_error)?
+            } else if readonly {
+                recovery::open_reader(&path, immutable)?
+            } else {
+                return recovery::open_writer(&path);
+            };
+            db.set_prepared_statement_cache_capacity(256);
+            db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;")
+                .map_err(sqlite_error)?;
+            Ok(db)
+        })?;
+        Ok(Self {
+            db: Mutex::new(Some(db)),
+            owner: thread::current().id(),
+            destination: Mutex::new(restore.then_some(path)),
+            frozen: Mutex::default(),
+            trace_log: Arc::default(),
+            learning: Gate::default(),
+        })
+    }
+
+    #[getter]
+    fn in_transaction(&self) -> PyResult<bool> {
+        self.with_model_db(|db| Ok(!db.is_autocommit()))
+    }
+
+    fn getlimit(&self, category: i32) -> PyResult<i32> {
+        let variables = Limit::SQLITE_LIMIT_VARIABLE_NUMBER;
+        if category != variables as i32 {
+            return Err(PyValueError::new_err("unsupported work database limit"));
+        }
+        self.with_db(|db| db.limit(variables).map_err(sqlite_error))
+    }
+
+    // Observe statements issued by both Rust and Python, without expanding
+    // bound values. With tracing off, ordinary queries touch no log or lock.
+    fn trace(&self, enabled: bool) -> PyResult<Vec<String>> {
+        self.check_thread()?;
+        self.require_unfrozen()?;
+        self.learning.ready()?;
+        let mut guard = self.db.lock().unwrap();
+        let db = guard
+            .as_mut()
+            .ok_or_else(|| ProgrammingError::new_err("closed work database"))?;
+        if enabled {
+            let log = Arc::clone(&self.trace_log);
+            db.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        log.lock().unwrap().push(sql.to_owned());
+                    }
+                }),
+            )
+        } else {
+            db.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        }
+        .map_err(sqlite_error)?;
+        Ok(std::mem::take(&mut *self.trace_log.lock().unwrap()))
+    }
+
+    #[pyo3(signature = (sql, args=None))]
+    fn execute(
+        &self,
+        py: Python<'_>,
+        sql: &str,
+        args: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Cursor> {
+        let values = args
+            .map(Arguments::read)
+            .transpose()?
+            .unwrap_or_else(|| Arguments::Sequence(vec![]));
+        py.detach(|| {
+            self.with_db(|db| {
+                let mut query = db.prepare_cached(sql).map_err(sqlite_error)?;
+                let values = values.ordered(&query)?;
+                if query.column_count() == 0 {
+                    let changed = query
+                        .execute(params_from_iter(values))
+                        .map_err(sqlite_error)?;
+                    Ok(Cursor {
+                        data: Mutex::default(),
+                        rowcount: changed as i64,
+                    })
+                } else {
+                    let result = query
+                        .query(params_from_iter(values))
+                        .map_err(sqlite_error)?;
+                    let data = Results::collect(result).map_err(sqlite_error)?;
+                    Ok(Cursor {
+                        data: Mutex::new(data),
+                        rowcount: -1,
+                    })
+                }
+            })
+        })
+    }
+
+    fn executemany(&self, py: Python<'_>, sql: &str, args: &Bound<'_, PyAny>) -> PyResult<Cursor> {
+        let mut rows = args.try_iter()?;
+        let mut rowcount = 0;
+        loop {
+            // Never enter Python while the database is borrowed.
+            let batch: Vec<_> = rows
+                .by_ref()
+                .take(128)
+                .map(|row| Arguments::read(&row?))
+                .collect::<PyResult<_>>()?;
+            if batch.is_empty() {
+                break;
+            }
+            rowcount += py.detach(|| {
+                self.with_db(|db| {
+                    let mut stmt = db.prepare_cached(sql).map_err(sqlite_error)?;
+                    let mut changed = 0;
+                    for row in batch {
+                        let row = row.ordered(&stmt)?;
+                        changed +=
+                            stmt.execute(params_from_iter(row)).map_err(sqlite_error)? as i64;
+                    }
+                    Ok(changed)
+                })
+            })?;
+        }
+        Ok(Cursor {
+            data: Mutex::default(),
+            rowcount,
+        })
+    }
+
+    fn executescript(&self, py: Python<'_>, sql: &str) -> PyResult<()> {
+        py.detach(|| self.with_db(|db| db.execute_batch(sql).map_err(sqlite_error)))
+    }
+
+    fn initialize_work(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.with_db(recovery::initialize_work))
+    }
+
+    #[pyo3(signature = (*, bound=false))]
+    fn proposal_link(&self, py: Python<'_>, bound: bool) -> PyResult<String> {
+        let verdict = if bound { ":verdict" } else { "v.id" };
+        py.detach(|| {
+            self.with_db(|db| {
+                super::membership::proposal_link(
+                    db,
+                    "(SELECT solver FROM origin_summary WHERE proposal=p.id)",
+                    verdict,
+                )
+                .map_err(Into::into)
+            })
+        })
+    }
+
+    fn verify_ledger(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.with_db(recovery::verify_ledger))
+    }
+
+    fn freeze(&self, py: Python<'_>, generation: u64, version: Option<i64>) -> PyResult<u64> {
+        py.detach(|| {
+            self.with_db(|db| {
+                let paused = recovery::Freeze::begin(db, generation, version)?;
+                let token = paused.ticket;
+                *self.frozen.lock().unwrap() = Some(paused);
+                Ok(token)
+            })
+        })
+    }
+
+    fn thaw(&self, token: u64) -> PyResult<()> {
+        self.check_thread()?;
+        let mut guard = self.frozen.lock().unwrap();
+        if guard.as_ref().map(|cut| cut.ticket) != Some(token) {
+            return Err(PyRuntimeError::new_err("stale frozen checkpoint"));
+        }
+        *guard = None;
+        Ok(())
+    }
+
+    fn prepare_marker(
+        &self,
+        py: Python<'_>,
+        token: u64,
+        path: PathBuf,
+        data: Vec<u8>,
+    ) -> PyResult<String> {
+        self.learning.ready()?;
+        py.detach(|| {
+            self.with_connection(|db| {
+                let guard = self.frozen.lock().unwrap();
+                let paused = guard
+                    .as_ref()
+                    .ok_or_else(|| PyRuntimeError::new_err("checkpoint is not frozen"))?;
+                paused.prepare(db, token, &path, &data)
+            })
+        })
+    }
+
+    #[pyo3(signature=(path, token=None))]
+    fn backup_to(&self, py: Python<'_>, path: PathBuf, token: Option<u64>) -> PyResult<()> {
+        self.learning.ready()?;
+        py.detach(|| {
+            self.with_connection(|db| {
+                let guard = self.frozen.lock().unwrap();
+                match (&*guard, token) {
+                    (Some(paused), Some(key)) => paused.check(db, key)?,
+                    (None, None) => (),
+                    _ => return Err(PyRuntimeError::new_err("stale frozen checkpoint")),
+                }
+                recovery::backup(db, &path)
+            })
+        })
+    }
+
+    fn restore_from(&self, py: Python<'_>, source: &Store) -> PyResult<()> {
+        self.require_unfrozen()?;
+        self.check_thread()?;
+        self.learning.ready()?;
+        py.detach(|| {
+            let mut guard = self.db.lock().unwrap();
+            let dest = guard
+                .as_mut()
+                .ok_or_else(|| ProgrammingError::new_err("closed work database"))?;
+            if std::ptr::eq(self, source) {
+                return Err(PyValueError::new_err("restore source equals destination"));
+            }
+            let mut pending = self.destination.lock().unwrap();
+            source.with_db(|db| {
+                if let Some(path) = pending.as_ref() {
+                    *dest = recovery::install(db, path)?;
+                    *pending = None;
+                    Ok(())
+                } else {
+                    recovery::restore(dest, db)
+                }
+            })
+        })
+    }
+
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.check_thread()?;
+        py.detach(|| {
+            if let Some(db) = self.db.lock().unwrap().take() {
+                db.close().map_err(|(_, error)| sqlite_error(error))?;
+            }
+            Ok(())
+        })
+    }
+}

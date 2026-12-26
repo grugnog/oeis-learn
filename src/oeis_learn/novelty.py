@@ -11,6 +11,10 @@ from . import _native
 from .tested import encode
 
 POLICY_VERSION = "random-novelty/v3"
+# Frozen pre-fit normalization for v3 keys. Changes to discovery or its
+# revocations must never change how a saved draw is recognized.
+LOOP_RULES = ("compact", "commute")
+STRAIGHT_LINE_RULES = (*LOOP_RULES, "add-zero")
 SIZE_BUDGET = {"min": 4, "max": 128, "exponential_mean": 16}
 MAX_ENTRIES = 8192
 MAX_BYTES = 8 << 20
@@ -77,16 +81,9 @@ class Novelty:
                 self.saved_membership, archive.db, archive.generation)
 
     def record_template(self, digest):
-        key = self.period, digest
-        if self.archive.db.execute(
-            "SELECT 1 FROM proposal_templates WHERE period=? AND digest=? AND generation<=?",
-            (*key, self.archive.generation)
-        ).fetchone() is None:
-            inserted = self.archive.db.execute(
-                "INSERT OR IGNORE INTO templates VALUES(?,?)", key)
-            self.template_count += inserted.rowcount
-            if inserted.rowcount:
-                self.template_sum += template_term(*key)
+        if _native.record_template(self.archive.db, self.period, digest, self.archive.generation):
+            self.template_count += 1
+            self.template_sum += template_term(self.period, digest)
 
     def remember(self, key, fingerprint):
         if len(key) > MAX_BYTES:
@@ -112,9 +109,7 @@ class Novelty:
         # No fitted values enter the typed normalizer. Its result is used only
         # as a collision-checked key, while fitting receives the original tree.
         try:
-            rules = ["compact", "commute"]
-            if "(loop " not in raw:
-                rules.append("add-zero")
+            rules = LOOP_RULES if "(loop " in raw else STRAIGHT_LINE_RULES
             result = json.loads(_native.normalize(raw, rules))
             canonical = result["structure"]
         except ValueError:

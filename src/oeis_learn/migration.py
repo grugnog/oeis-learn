@@ -1,6 +1,5 @@
 """Import a stopped discovery publication without running a search or a check."""
 
-import fcntl
 import hashlib
 import json
 import os
@@ -17,12 +16,12 @@ from pathlib import Path
 import torch
 
 from . import (
-    _native, archive_reader, attribution, compact, evidence, format6, learning,
+    _native, archive_reader, attribution, checkpoint_pages, compact, evidence, format6, learning,
     matching, migration_stage, novelty, publication, qualification, rewrite_failures, state,
 )
 from .evaluation import CurrentArchive
 from .migration_checks import ordered
-from .migration_io import AuditWriter, Progress
+from .migration_io import AuditWriter, Progress, locked_directory, write_marker
 from .tested import encode
 from .timing import CoordinatorTiming
 
@@ -30,7 +29,7 @@ from .timing import CoordinatorTiming
 @dataclass
 class Source:
     root: Path
-    db: sqlite3.Connection
+    db: sqlite3.Connection | _native.Store
     receipt: dict
     bundle: dict
     summary: dict
@@ -87,7 +86,7 @@ def _format6(root, stack, progress=None):
     if membership != bundle["membership_digest"] or manifest != (bundle["qualification_membership"],):
         raise ValueError("incompatible saved discovery or qualification membership")
     if summary.get("training_seal"):
-        rows = _native.training_seal(db, "{}")
+        rows = _native.training_seal(db)
         seal = hashlib.sha256(f'{format6.TRAINING_VERSION}/{receipt["checkpoint_digest"]}/{rows}'.encode())
         if seal.hexdigest() != summary["training_seal"]:
             raise ValueError("changed training seal")
@@ -108,7 +107,7 @@ def _current(root, stack):
         raise ValueError("recover the damaged current save before activating a new epoch")
     # A private scratch image lets Publisher verify its projections without
     # ever obtaining a write handle to a saved content-addressed segment.
-    db = stack.enter_context(closing(sqlite3.connect("", isolation_level=None)))
+    db = stack.enter_context(closing(_native.Store("")))
     config = row["inputs"]["configuration"]
     recovered, saved, rejected = points.restore(db, config)
     if rejected or recovered != row:
@@ -131,8 +130,11 @@ def _current(root, stack):
         if (directory / ranges["digest"]).is_file():
             path = stack.enter_context(matching.open_ranges(directory, ranges))
             source.visible = _native.CatalogIndex(path, ranges["digest"])
-    for name in (row["learner"], row["work"], points._records()[0].name):
+    for name in (row["learner"], points._records()[0].name):
         _asset(source, Path("recovery") / name)
+    work = points.root / row["work"]
+    for path in ([work] if work.is_file() else checkpoint_pages.segments(work)):
+        _asset(source, path.relative_to(root))
     if (root / "requests.sqlite").exists():
         with closing(archive_reader.immutable_image(_asset(source, "requests.sqlite"))) as inbox:
             # The command inbox is durable independently of the publisher.
@@ -592,8 +594,7 @@ def _reconcile(target, bundle):
                     "SELECT count(*) FROM historical_audits").fetchone()[0])
 
 
-def _prepare(source, target, destination, archive_transfer, *, workers=None, progress=None):
-    progress = progress or Progress()
+def _prepare(source, target, destination, archive_transfer, *, workers, progress):
     revision = target.snapshot["revision"]
     db, bundle = target.db, source.bundle
     summary = source.summary.copy()
@@ -746,9 +747,7 @@ def _install(source, catalog, staged, destination, report, progress):
     # Keep recovery commits unreachable at NEW until the independent process
     # has validated the complete publication. The rename is the activation.
     partial = destination.with_name("." + destination.name + ".migrating")
-    directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with locked_directory(destination.parent) as directory:
         if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
             _compatible(destination, report)
             with _read(destination) as saved:
@@ -764,10 +763,7 @@ def _install(source, catalog, staged, destination, report, progress):
             return None
         else:
             _retained(source, staged, progress)
-            with (staged / "migration.json").open("xb") as out:
-                out.write(encode(report))
-                out.flush()
-                os.fsync(out.fileno())
+            write_marker(staged / "migration.json", report)
             state.fsync_directory(staged)
             staged.rename(partial)
             os.fsync(directory)
@@ -776,8 +772,6 @@ def _install(source, catalog, staged, destination, report, progress):
         partial.rename(destination)
         os.fsync(directory)
         return verified
-    finally:
-        os.close(directory)
 
 
 def _predecessor(source, supplied, destination):

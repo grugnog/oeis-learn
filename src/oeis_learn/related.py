@@ -2,7 +2,6 @@
 
 from collections import Counter
 from dataclasses import dataclass
-from hashlib import sha256
 from itertools import batched
 import json
 import math
@@ -18,18 +17,12 @@ def _prompt(prompt):
     return dict(entry=prompt["entry"], revision=prompt["revision"], terms=terms)
 
 
-def _identity(value):
-    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
-                             allow_nan=False).encode()).hexdigest()
-
-
 @dataclass(frozen=True)
 class Donor:
     entry: str
     structure: str
     binding: str
-    assignment: tuple[str, ...] = ()
-    ground: str | None = None
+    assignment: tuple[str, ...]
 
     @property
     def key(self):
@@ -105,38 +98,15 @@ class RelatedSearch:
         self.prompts = {entry: _prompt(p) for entry, p in prompts.items()}
         if any(entry != p["entry"] for entry, p in self.prompts.items()):
             raise ValueError("mismatched donor prompt")
-        self.donors, self.by_entry, self.structures = {}, {}, {}
-        self._insert(donors)
-        self.index = _native.RelatedIndex(generation, membership, list(self.donors))
-        self.prepared = False
-
-    def _insert(self, donors):
-        added = set()
+        if not membership:
+            raise ValueError("missing related membership root")
+        self.donors, structures = {}, {}
         for donor in donors:
             if self.donors.setdefault(donor.key, donor) != donor:
                 raise ValueError("conflicting related donor")
-            self.by_entry.setdefault(donor.entry, set()).add(donor.key)
-            added.add(donor.entry)
-        for entry in added:
-            self.structures[entry] = sorted({s for _, s, _ in self.by_entry[entry]})
-
-    def refresh(self, generation, membership, changed, donors, prompts):
-        """Replace precisely the entries touched since the pinned live generation."""
-        delta = {e: _prompt(p) for e, p in prompts.items()}
-        rows = {d.key: d for d in donors}
-        if (not delta.keys() <= set(changed) or any(e != p["entry"] for e, p in delta.items())
-                or any(d.entry not in delta or rows[d.key] != d for d in donors)):
-            raise ValueError("incompatible related update")
-        visible = [(e, p["terms"]) for e, p in delta.items()] if self.prepared else []
-        self.index.refresh(generation, membership, list(changed), list(rows), visible)
-        for entry in changed:
-            self.prompts.pop(entry, None)
-            self.structures.pop(entry, None)
-            for key in self.by_entry.pop(entry, ()):
-                del self.donors[key]
-        self._insert(donors)
-        self.prompts.update(delta)
-        self.generation, self.membership = generation, membership
+            structures.setdefault(donor.entry, set()).add(donor.structure)
+        self.structures = {entry: sorted(group) for entry, group in structures.items()}
+        self.index = _native.RelatedIndex(list(self.structures.values()))
 
     def query(self, *, entry=None, program=None, assignment=None, target=None,
               mode="combined", group="entry", limit=20):
@@ -157,59 +127,17 @@ class RelatedSearch:
                 ground = _native.validate_assignment(program, list(assignment))
         else:
             structures = self.structures.get(entry, []).copy()
-        if target and target not in self.by_entry:
+        if target and target not in self.structures:
             omissions.append(f"unsolved target {target}")
         query = dict(entry=entry, target=target, program=program, structures=structures,
                      constants=assignment, ground=ground, mode=mode, group=group)
-        pool = {key: [] for key, d in self.donors.items() if d.entry != target
-                and not (d.structure == program and
-                         (assignment is None or tuple(assignment) == tuple(d.assignment)))}
-        return self._rank(query, prompt, pool, limit, omissions, live=False)
+        locations = sorted(key for key, donor in self.donors.items()
+                           if donor.entry != target and not (
+                               donor.structure == program and
+                               (assignment is None or tuple(assignment) == donor.assignment)))
+        return self._rank(query, prompt, locations, limit, omissions)
 
-    def live(self, prompt, proposals, *, limit=20, structures=()):
-        """Select proposal witnesses only. A child always enters universal evaluation."""
-        prompt = _prompt(prompt)
-        if limit < 1:
-            raise ValueError("invalid shortlist limit")
-        entry = prompt["entry"]
-        if entry in self.prompts and prompt != self.prompts[entry]:
-            raise ValueError("stale visible prompt")
-        if not self.prepared:
-            self.index.prepare([(e, self.prompts[e]["terms"]) for e in self.by_entry])
-            self.prepared = True
-        own = sorted(set(structures).union(self.structures.get(entry, ())[:limit]))[:limit]
-        proposals = sorted(set(proposals))[:limit]
-        pool = dict(self.index.shortlist(entry, prompt["terms"], own, proposals, limit))
-        query = dict(entry=entry, target=entry, structures=own or proposals,
-                     mode="combined", group="entry", writer_proposals=proposals)
-        report = self._rank(query, prompt, pool, limit, [], live=True)
-        report["scope"].update(candidate_policy="bounded-postings/v1", per_channel=limit)
-        for row in report["results"]:
-            row["selection"] = self._selection(row, prompt)
-        return report
-
-    def _selection(self, row, prompt):
-        signature = self.learner.parameter_versions() if self.learner is not None else None
-        return _identity([self.membership, self.generation, prompt, row, signature])
-
-    def dispatch(self, result, prompt, membership, learner, *, model_version=None):
-        """Revalidate a live choice, including its prompt and exact selected binding."""
-        row = result.copy()
-        seal = row.pop("selection", None)
-        key = row["entry"], row["structure"], row["binding"]
-        if (membership != self.membership or key not in self.donors
-                or model_version is not None and model_version != row["model_version"]
-                or seal != self._selection(row, _prompt(prompt))
-                or learner is not self.learner
-                or learner is not None and
-                (learner.writer.version != row["model_version"]
-                 or learner.parameter_versions() != learner.signature
-                 or learner.writer.training or learner.encoder.training)):
-            raise ValueError("stale related selection")
-        return self.donors[key]
-
-    def _rank(self, query, prompt, pool, limit, omissions, *, live):
-        locations = sorted(pool)
+    def _rank(self, query, prompt, locations, limit, omissions):
         structures = sorted({s for _, s, _ in locations})
         entries = sorted({e for e, _, _ in locations})
         queries = query["structures"]
@@ -275,16 +203,16 @@ class RelatedSearch:
                 witness["query_structure"] = queries[index]
                 if "structure" in scores:
                     values.update({k: parts[k] for k in ("body", "updates", "idf")})
-            ground = _native.validate_assignment(source, list(donor.assignment), donor.ground)
+            ground = _native.validate_assignment(source, list(donor.assignment))
             rows.append(dict(rank=i, entry=donor.entry, id=donor.id, binding=donor.binding,
                              structure=source, constants=list(donor.assignment), ground=ground,
                              score=score, scores=values, ranks=ranks, tied=ties[score] > 1,
                              contributions={k: 1 / (1 + v) for k, v in ranks.items()}
                              if mode == "combined" else {mode: score},
-                             signals=pool[key] if live else list(scores), witness=witness,
+                             signals=list(scores), witness=witness,
                              model_version=version))
         feature, ranking = self.index.policies()
-        scope = dict(exhaustive=not live, shortlist=len(locations) if live else None,
+        scope = dict(exhaustive=True, shortlist=None,
                      bindings=len(locations), distinct_structures=len(structures),
                      entries=len(entries), membership=self.membership, limit=limit,
                      fewer_than_requested=len(rows) < limit)
@@ -315,22 +243,20 @@ def _program_file(path):
     return data["structure"], assignment
 
 
-def _archive_donors(db, snapshot, entries=None):
-    """Load current witnesses, optionally just a membership delta.
+def _archive_donors(db, snapshot):
+    """Load all binding witnesses in the pinned publication.
 
     A rule policy is part of evaluation identity, not binding identity.
-    Tie-break equivalent support exactly as compact.refresh_example does.
+    Use the same order as the training projection for equivalent support.
     """
     donors, prompts, receipts = {}, {}, {}
     bindings = {}
-    where = "" if entries is None else "WHERE c.entry IN (SELECT value FROM json_each(?))"
-    args = () if entries is None else (json.dumps(list(entries)),)
-    for entry, evaluation, verdict, raw in db.execute(f"""
+    for entry, evaluation, verdict, raw in db.execute("""
             SELECT c.entry, v.evaluation, c.verdict, s.prompt
             FROM current_support c JOIN recipient_verdicts v ON v.id=c.verdict
             JOIN fitted_evaluations e ON e.id=v.evaluation
-            JOIN recipient_sources s ON s.entry=c.entry {where}
-            ORDER BY c.entry,c.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding""", args):
+            JOIN recipient_sources s ON s.entry=c.entry
+            ORDER BY c.entry,c.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding"""):
         if evaluation not in bindings:
             revision, encoded, policy = db.execute(
                 "SELECT revision,binding,policy FROM fitted_evaluations WHERE id=?", (evaluation,)).fetchone()
@@ -355,37 +281,11 @@ def _archive_donors(db, snapshot, entries=None):
     return list(donors.values()), prompts, receipts
 
 
-def live_membership(archive, generation):
-    # One publisher exclusively owns this in-process projection. Its monotonic
-    # generation invalidates live rows. Saved queries still check all sealed roots.
-    return _identity(["related-live/v1", archive.snapshot["snapshot"], archive.publisher.epoch, generation])
-
-
-def live_search(archive, learner, generation, search=None):
-    membership = live_membership(archive, generation)
-    changed = archive.publisher.changed_entries(search.generation) if search is not None else None
-    donors, prompts, receipts = _archive_donors(archive.db, archive.snapshot, changed)
-    if archive.publisher.generation != generation:
-        raise ValueError("membership changed during refresh")
-    if search is None:
-        search = RelatedSearch(generation, membership, donors, prompts, learner)
-        search.receipts = receipts
-    else:
-        replaced = [search.donors[key].id for entry in changed for key in search.by_entry.get(entry, ())]
-        search.refresh(generation, membership, changed, donors, prompts)
-        for identity in replaced:
-            del search.receipts[identity]
-        search.receipts.update(receipts)
-    return search
-
-
 def saved_search(args):
-    from contextlib import closing
     from pathlib import Path
     import re
 
-    from . import archive_reader, matching
-    from .publication import Publisher
+    from . import matching
     from .state import RecoveryPoints
 
     target = args.entry or args.target
@@ -393,27 +293,21 @@ def saved_search(args):
         raise ValueError("invalid OEIS ID")
     program, assignment = _program_file(args.program) if args.program else (None, None)
     points = RecoveryPoints(args.state)
-    record, _ = points.record(args.generation, require_learner=False)
-    configuration = record["inputs"]["configuration"]
-    directory = Path(args.state) / "prompts"
-    manifest = matching.read_projection(directory, expected=configuration["snapshot"])
-    catalog = Path(args.catalog)
-    reader = _native.CatalogReader(str(catalog))
-    before = matching._inputs(catalog)
-    if (reader.revision != manifest["revision"]
-            or matching._digest(catalog / "inventory.sqlite") != manifest["inventory"]
-            or manifest["objects"] != (matching._digest(catalog / "result.json")
-                                       if "result.json" in before else None)
-            or matching._inputs(catalog) != before):
-        raise ValueError("catalog differs from the pinned publication")
-    roots = record["inputs"]["roots"]
-    from .checkpoint_pages import readable
-    with readable(points.root / record["work"]) as path, closing(archive_reader.immutable_image(path)) as db:
-        snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
-        publisher = Publisher(db, snapshot, epoch)
-        if snapshot != manifest["snapshot"] or publisher.verify() != roots:
-            raise ValueError("wrong related publication roots")
-        donors, prompts, receipts = _archive_donors(db, manifest)
+    with points.publication(args.generation) as (record, publisher):
+        configuration = record["inputs"]["configuration"]
+        directory = Path(args.state) / "prompts"
+        manifest = matching.read_projection(directory, expected=configuration["snapshot"])
+        catalog = Path(args.catalog)
+        reader = _native.CatalogReader(str(catalog))
+        before = matching._inputs(catalog)
+        if (reader.revision != manifest["revision"]
+                or matching._digest(catalog / "inventory.sqlite") != manifest["inventory"]
+                or manifest["objects"] != (matching._digest(catalog / "result.json")
+                                           if "result.json" in before else None)
+                or matching._inputs(catalog) != before):
+            raise ValueError("catalog differs from the pinned publication")
+        roots = record["inputs"]["roots"]
+        donors, prompts, receipts = _archive_donors(publisher.db, manifest)
         if target is not None:
             ranges = configuration["visible"]
             if ranges["projection"] != manifest["visible"]:
@@ -433,7 +327,8 @@ def saved_search(args):
         report = index.query(entry=args.entry, target=args.target, program=program,
                              assignment=assignment, mode=args.mode, group=args.group, limit=args.limit)
         report["catalog"] = {k: manifest[k] for k in ("revision", "snapshot", "split", "visible")}
-        report["scope"].update(archive=record["work"], epoch=epoch, membership_generation=roots["generation"])
+        report["scope"].update(archive=record["work"], epoch=publisher.epoch,
+                               membership_generation=roots["generation"])
         report["model"].update(digest=digest,
                                segment=points.scoring_path(record).name if digest else record["learner"])
         # The only qualification reads in the ranking path come after final top-k.

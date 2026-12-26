@@ -17,10 +17,10 @@ def prepare(group, checks, *, epoch=1):
     if group.work is None and all(p["solver"] == "reattest" for p in group.proposals):
         # Migration only authenticates retained evidence. It needs the
         # frozen binding identity, never an executing guest per recipient.
-        bound = _binding(group.binding, _native.guest_bytes())
+        bound = evidence.frozen_binding(group.binding, _native.guest_bytes())
     else:
         bound = group.work.identity
-    if group.identity != bytes(_native.evaluation_identity(bound, group.snapshot, group.policy)):
+    if group.identity != bytes(evidence.evaluation_identity(bound, group.snapshot, group.policy)):
         raise ValueError("incompatible frozen evaluation")
     settled = {entry: check for entry, check in checks.items() if check["first_unresolved"] is None}
     batch = dict(epoch=epoch, snapshot=group.snapshot, policy=group.policy,
@@ -30,11 +30,6 @@ def prepare(group, checks, *, epoch=1):
                  prompts={entry: group.index.prompt(entry) for entry in settled})
     raw = encode(batch)
     return dict(json.loads(raw), seal=evidence.receipt_key("publication/v1", raw))
-
-
-def _binding(binding, guest):
-    return bytes(evidence.binding_identity(binding["structure"], binding["assignment"],
-                                           binding["executable"], guest))
 
 
 def _validate(batch, snapshot, epoch):
@@ -50,14 +45,16 @@ def _validate(batch, snapshot, epoch):
         raise ValueError("incompatible visible policy")
     guest = _native.guest_bytes()
     binding = batch["binding"]
-    key = _binding(binding, guest)
+    key = evidence.frozen_binding(binding, guest)
     evaluation = bytes(evidence.evaluation_identity(key, snapshot, batch["policy"]))
     if evidence.identity_digest(evaluation) != batch["evaluation"]:
         raise ValueError("incompatible selected binding")
     version = rewrite.rule_version(rules)
-    guest_id = evidence.identity_digest(guest)
+    guest_id = _native.GUEST_SHA256
     revision = batch["proposals"][0]["prompt"]["revision"]
-    originals = {}
+    # An unchanged rewrite has already passed the full frozen binding
+    # check. Match its canonical bytes, including the exact executable.
+    originals = {encode(binding): evidence.identity_digest(key)}
     for proposal in batch["proposals"]:
         attribution.validate(proposal["origin"])
         identity = evidence.receipt_key("proposal/v1", proposal["run"].encode(), str(proposal["cursor"]).encode())
@@ -65,7 +62,7 @@ def _validate(batch, snapshot, epoch):
         original = history["original"]
         frozen = encode(original)
         if frozen not in originals:
-            originals[frozen] = evidence.identity_digest(_binding(original, guest))
+            originals[frozen] = evidence.identity_digest(evidence.frozen_binding(original, guest))
         if (identity != proposal["id"] or revision != proposal["prompt"]["revision"]
                 or history["selected"] != binding or history["guest_sha256"] != guest_id
                 or history["rules"] != rules or history["version"] != version
@@ -77,11 +74,20 @@ def _validate(batch, snapshot, epoch):
             raise ValueError("inconsistent proposal lineage")
     # Validate every detached recipient before linking any proposals. The
     # transport checksum alone cannot establish a source end or a binding.
-    for entry, check in batch["checks"].items():
-        evidence.verdict_receipt(batch["evaluation"], [version, rules], entry, batch["prompts"][entry],
-                                 qualification.validation_only(check), policy=batch["policy"],
-                                 revision=revision, fuel=binding["executable"]["rules"]["fuel"])
-    return revision, [version, rules]
+    selected = [version, rules]
+    fuel = binding["executable"]["rules"]["fuel"]
+    inputs = []
+    for entry in sorted(batch["checks"]):
+        check = batch["checks"][entry]
+        prompt = batch["prompts"][entry]
+        result = qualification.validation_only(check)
+        observed = check.get("extension_observation")
+        qualification.extension_projection(batch["evaluation"], entry, result, observed)
+        inputs.append((entry, encode(prompt).decode(), encode(result).decode(),
+                       qualification.encode(observed) if observed is not None else None))
+    page = _native.verify_page(batch["evaluation"], encode(selected), batch["policy"], revision,
+                               fuel, inputs) if inputs else None
+    return revision, selected, page
 
 
 def _insert(db, table, row):
@@ -115,23 +121,11 @@ def _supplements(db, verdict):
             WHERE verdict=? ORDER BY digest""", (verdict,))
 
 
-def linked_proposal(db, verdict="v.id"):
-    """SQL for proposal p. Only fresh fits apply to an entire evaluation."""
-    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='attested_links'").fetchone():
-        link = f"SELECT 1 FROM attested_links l WHERE l.verdict={verdict} AND l.proposal=p.id"
-    elif db.execute("SELECT 1 FROM sqlite_schema WHERE name='historical_audits'").fetchone():
-        # Earlier epochs recorded one attestation per individual audit.
-        link = f"""SELECT 1 FROM historical_audits h WHERE h.verdict={verdict}
-                   AND h.id=json_extract(p.data,'$.rng_ref')"""
-    else:
-        return "1"
-    return f"""((SELECT solver FROM origin_summary WHERE proposal=p.id)!='reattest' OR EXISTS({link}))"""
-
-
 class Publisher:
     """One fixed current policy, sharing its owner's SQLite connection."""
 
-    def __init__(self, db, snapshot, epoch=1):
+    def __init__(self, db, snapshot, epoch=1, *, count=None):
+        self.count = count
         self.db, self.epoch = db, epoch
         self.revision = snapshot.get("revision") if isinstance(snapshot, dict) else None
         if isinstance(snapshot, dict):
@@ -153,7 +147,7 @@ class Publisher:
         return row[0]
 
     def _link(self, batch, generation):
-        revision, rules = _validate(batch, self.snapshot, self.epoch)
+        revision, rules, page = _validate(batch, self.snapshot, self.epoch)
         if self.revision is not None and self.revision != revision:
             raise ValueError("incompatible catalog revision")
         evaluation, binding = batch["evaluation"], batch["binding"]
@@ -179,61 +173,34 @@ class Publisher:
                 if n:
                     self.db.execute("UPDATE discovery_totals SET repeats=repeats+?", (n,))
         if proposals[0]["solver"] == "reattest":
-            return rules, proposals[0]["id"]
+            return proposals[0]["id"], page
         first, = self.db.execute("""SELECT p.id FROM fitted_proposals p JOIN origin_summary a ON a.proposal=p.id
             WHERE p.evaluation=? AND a.solver!='reattest' ORDER BY p.rowid LIMIT 1""", (evaluation,)).fetchone()
-        return rules, first
+        return first, page
 
-    def _record(self, batch, entry, rules, proposal, generation, *, append=False):
+    def _adjudicate(self, verdict, check, digest, generation):
         db = self.db
-        evaluation = batch["evaluation"]
-        prompt = batch["prompts"][entry]
-        result = qualification.validation_only(batch["checks"][entry])
-        verdict, digest = evidence.verdict_receipt(
-            evaluation, rules, entry, prompt, result, policy=batch["policy"],
-            revision=batch["proposals"][0]["prompt"]["revision"],
-            fuel=batch["binding"]["executable"]["rules"]["fuel"])
-        _insert(db, "recipient_sources", dict(entry=entry, prompt=encode(prompt).decode(),
-                                              source=result["source_id"]))
+        result = qualification.validation_only(check)
         data = encode(result).decode()
-        prior = db.execute("SELECT evaluation,entry,result,digest FROM recipient_verdicts WHERE id=?",
-                           (verdict,)).fetchone()
-        if not prior:
-            db.execute("INSERT INTO recipient_verdicts VALUES(?,?,?,?,?,?)",
-                       (verdict, evaluation, entry, proposal, data, digest))
-            n, = db.execute("""UPDATE evaluation_sizes SET verdicts=verdicts+1
-                                WHERE evaluation=? RETURNING proposals""", (evaluation,)).fetchone()
-            if n > 1:
-                db.execute("UPDATE discovery_totals SET repeats=repeats+?", (n - 1,))
-            if result["eligible"]:
-                activate = compact.append_reattestation if append else compact.activate
-                activate(db, entry, batch["binding"]["structure"], verdict, proposal, generation)
-            return verdict, result["eligible"]
-        if prior[:2] != (evaluation, entry):
-            raise ValueError("conflicting verdict identity")
-        if prior[2:] != (data, digest):
-            if prior[3] == digest:
-                raise ValueError("conflicting evidence digest")
-            # The semantic verdict stays immutable. Supplemental probes do
-            # not activate, withdraw or multiply a training example.
-            proof = self.verdict(verdict, supporting_only=True)
-            saved = [proof["check"], *proof["supplements"]]
-            if all(_compatible_checks(check, result) for check in saved):
-                if result.get("sparse") and not any(check.get("sparse") == result["sparse"] for check in saved):
-                    db.execute("""CREATE TABLE IF NOT EXISTS verdict_supplements(
-                        verdict TEXT NOT NULL REFERENCES recipient_verdicts,
-                        digest TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(verdict,digest))""")
-                    db.execute("INSERT OR IGNORE INTO verdict_supplements VALUES(?,?,?)", (verdict, digest, data))
-                    if db.execute("SELECT result FROM verdict_supplements WHERE verdict=? AND digest=?",
-                                  (verdict, digest)).fetchone() != (data,):
-                        raise ValueError("conflicting supplement digest")
-                return verdict, False
-            db.execute("INSERT OR IGNORE INTO verdict_conflicts VALUES(?,?,?)", (verdict, digest, data))
-            if db.execute("SELECT result FROM verdict_conflicts WHERE verdict=? AND digest=?",
-                          (verdict, digest)).fetchone() != (data,):
-                raise ValueError("conflicting quarantine digest")
-            return verdict, compact.withdraw(db, verdict, generation)
-        return verdict, False
+        # The semantic verdict stays immutable. Supplemental probes do
+        # not activate, withdraw or multiply a training example.
+        proof = self.verdict(verdict, supporting_only=True)
+        saved = [proof["check"], *proof["supplements"]]
+        if all(_compatible_checks(check, result) for check in saved):
+            if result.get("sparse") and not any(check.get("sparse") == result["sparse"] for check in saved):
+                db.execute("""CREATE TABLE IF NOT EXISTS verdict_supplements(
+                    verdict TEXT NOT NULL REFERENCES recipient_verdicts,
+                    digest TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(verdict,digest))""")
+                db.execute("INSERT OR IGNORE INTO verdict_supplements VALUES(?,?,?)", (verdict, digest, data))
+                if db.execute("SELECT result FROM verdict_supplements WHERE verdict=? AND digest=?",
+                              (verdict, digest)).fetchone() != (data,):
+                    raise ValueError("conflicting supplement digest")
+            return False
+        db.execute("INSERT OR IGNORE INTO verdict_conflicts VALUES(?,?,?)", (verdict, digest, data))
+        if db.execute("SELECT result FROM verdict_conflicts WHERE verdict=? AND digest=?",
+                      (verdict, digest)).fetchone() != (data,):
+            raise ValueError("conflicting quarantine digest")
+        return _native.withdraw_verdict(db, verdict, generation)
 
     def publish(self, batch=None, *, withdraw=()):
         """Return stable semantic receipts. Redelivery cannot undo withdrawal."""
@@ -251,13 +218,20 @@ class Publisher:
                 generation, changed = self.generation + 1, False
                 receipts = {}
                 for verdict in withdrawals:
-                    changed |= compact.withdraw(self.db, verdict, generation)
+                    changed |= _native.withdraw_verdict(self.db, verdict, generation)
                 if batch is not None:
-                    rules, proposal = self._link(batch, generation - 1)
-                    for entry in sorted(batch["checks"]):
-                        receipts[entry], change = self._record(batch, entry, rules, proposal, generation, append=append)
-                        qualification.publish_extension(self.db, receipts[entry], batch["checks"][entry])
-                        changed |= change
+                    proposal, page = self._link(batch, generation - 1)
+                    if page is not None:
+                        ids, existing, added, eligible = page.publish(self.db, proposal, generation, append=append)
+                        receipts.update(ids)
+                        changed |= bool(eligible)
+                        if self.count and added:
+                            self.count(new_verdicts=added, new_eligible=eligible)
+                        for entry, digest in existing:
+                            verdict, check = receipts[entry], batch["checks"][entry]
+                            if digest is not None:
+                                changed |= self._adjudicate(verdict, check, digest, generation)
+                            qualification.publish_extension(self.db, verdict, check)
                 if changed:
                     self.db.execute("UPDATE discovery_epoch SET generation=?", (generation,))
             return receipts
@@ -300,7 +274,7 @@ class Publisher:
         evaluation, entry = record["evaluation"], record["entry"]
         # Historical receipts keep all the original paths. Current provenance
         # and replay must never depend on a revoked path to the same execution.
-        linked = linked_proposal(self.db, ":verdict")
+        linked = self.db.proposal_link(bound=True)
         query = f"FROM fitted_proposals p WHERE p.evaluation=:evaluation AND {linked}"
         params = dict(evaluation=evaluation, verdict=identity)
         survivors = ""
@@ -352,18 +326,6 @@ class Publisher:
             decisions.append(row)
         return decisions
 
-    def events(self):
-        for generation, entry, verdict, kind, proposal in self.db.execute("""
-            SELECT m.generation,v.entry,m.verdict,m.kind,m.proposal FROM membership_events m
-            JOIN recipient_verdicts v ON v.id=m.verdict
-            UNION ALL SELECT max(a.generation,coalesce((SELECT min(generation) FROM membership_events
-                WHERE verdict=v.id),0)),v.entry,v.id,'repeat',p.id
-                FROM fitted_proposals p JOIN origin_summary a ON a.proposal=p.id
-                JOIN recipient_verdicts v ON p.evaluation=v.evaluation AND p.id!=v.proposal
-                WHERE a.solver!='reattest'
-            ORDER BY 1,2,4,3,5"""):
-            yield dict(generation=generation, entry=entry, verdict=verdict, kind=kind, proposal=proposal)
-
     def training(self):
         with publication_transaction(self.db):
             return training_snapshot.CurrentTraining(self.db, self.snapshot, self.epoch, self.generation)
@@ -375,24 +337,27 @@ class Publisher:
             FROM membership_events m JOIN recipient_verdicts v ON v.id=m.verdict
             WHERE m.generation>? AND m.kind!='repeat' ORDER BY v.entry""", (since,))]
 
-    def refresh_training(self, view):
-        """Refresh a consumed view between optimizer batches."""
+    def advance_training(self, view):
+        """Refresh once between draws and return the affected entries and prior members."""
+        if view._db is not self.db or view._epoch != self.epoch or view._snapshot != self.snapshot:
+            raise ValueError("stale training snapshot")
+        generation = self.generation
+        lineage = view.lineage_changes()
+        if generation == view.generation and not lineage:
+            return (), ()
         with publication_transaction(self.db):
-            if (view._db is not self.db or view._epoch != self.epoch or view._snapshot != self.snapshot):
-                raise ValueError("stale training snapshot")
-            entries = self.changed_entries(view.generation)
-            if entries:
-                view.refresh(entries, self.generation)
-            return view
-
-    def learning(self):
-        with publication_transaction(self.db):
-            return training_snapshot.learning_summary(self.db)
+            # An origin-only change invalidates outstanding decisions but
+            # does not create another opportunity to train.
+            changed = self.changed_entries(view.generation) if generation != view.generation else ()
+            prior = view.examples.keys() & changed
+            entries = sorted(set(changed).union(lineage)) if lineage else changed
+            view.refresh(entries, generation)
+            return changed, prior
 
     def roots(self):
         with publication_transaction(self.db):
             return dict(generation=self.generation, **{
-                key: _native.training_seal(self.db, "{}", scope=key)
+                key: _native.training_seal(self.db, scope=key)
                 for key in ("evidence", "membership", "learning")})
 
     def verify(self):
@@ -400,6 +365,6 @@ class Publisher:
             roots = self.roots()
             if self.db.execute("PRAGMA foreign_key_check").fetchone():
                 raise ValueError("broken publication reference")
-            if roots["membership"] != _native.training_seal(self.db, "{}", scope="rebuild"):
+            if roots["membership"] != _native.training_seal(self.db, scope="rebuild"):
                 raise ValueError("current membership differs from rebuilt evidence")
             return roots

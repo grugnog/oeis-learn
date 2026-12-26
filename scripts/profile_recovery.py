@@ -31,6 +31,11 @@ def checked_profile(root, dest):
             or summary["device"] != inputs["options"][inputs["options"].index("--device") + 1]
             or summary["source_verified"] is not True):
         raise ValueError("Missing source verification or inconsistent profile identity")
+    decision = host.selection(inputs["source"])
+    if summary.get("generation_decision", decision) != decision:
+        raise ValueError("Selection differs from the capture manifest")
+    if decision:
+        summary["generation_decision"] = decision
     for path in (root, Path(inputs["source"]["state"]), Path(inputs["source"]["root"])):
         if dest.is_relative_to(path) or path.is_relative_to(dest):
             raise ValueError("Use a separate destination outside the profile, state and catalog")

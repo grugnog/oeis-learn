@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from fixtures.drivers import drain_run, next_page
 from fixtures.learner import sample_tokens
 from fixtures.parents import parent_choices, position_parents
 from fixtures.queues import take_handles, waiting
@@ -10,6 +11,7 @@ from oeis_learn import _native
 from oeis_learn.attribution import origin
 from oeis_learn.retained import Parents
 from oeis_learn.run import Run
+from oeis_learn.workers import fit_inputs
 
 
 def test_visible_error_and_rare_parent():
@@ -66,7 +68,7 @@ def test_subset_fit_and_checker_do_not_choose_next_edit(catalog, tmp_path, monke
         with Run(root, tmp_path / ("r" + str(flip)), "cpu", seed=14) as run:
             prompt = json.loads(run.reader.page("", 1))[0]["prompt"]
             run.submit(prompt, p, subset=[1, 4, 7])
-            run.drain(learn=False)
+            drain_run(run, learn=False)
             parents = parent_choices(run.parents[prompt["entry"]])
             masks.append(parents)
             next_edits.append(_native.edits([run.edit_input(prompt, parents[0])])[0])
@@ -191,7 +193,7 @@ def test_grouped_catalog_reads_match_single_pages_through_bad_rows_and_wrap(cata
             assert run.catalog_pages(20) == expected and sizes == [128, 32]
             assert (run.cursor, run.source_errors, run.last_source_error) == (cursor, len(errors), errors[-1])
             assert run.pass_usable == sum(map(len, expected)) and run.passes == 0
-            assert run.page(wrap=False) is None
+            assert next_page(run, wrap=False) is None
             assert run.catalog_pages(3) == expected[:3]
             assert sizes[-2:] == [24, 24] and run.cursor == "A000024"
             assert (run.passes, run.pass_usable, run.source_errors) == (1, 16, len(errors) + 8)
@@ -260,7 +262,7 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
     with Run(root, dest, "cpu", seed=3) as run:
         known = json.loads(run.reader.prompt("A000070"))
         run.submit(known, "(program (return (add $index (param.get p0))))")
-        run.drain()
+        drain_run(run)
         version = run.writer.version
         # Hold a real fast queue just below its watermark. Only the first
         # scheduling page can enter it before the run checkpoints.
@@ -279,13 +281,13 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
 
     with Run(root, dest, "cpu", proposal_batch_size=3) as run:
         assert run.progress()["proposal_batch_size"] == 3 and run.workers.pending() == jobs
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         run.train_pending()
         before = run.writer.version
         for page in range(1, 8):
             run.batch()
             assert len(submitted) == 8 * (page + 1)
-            run.drain(learn=False)
+            drain_run(run, learn=False)
         run.train_pending()
         assert run.writer.version == before + 7
         assert decoded == [(64, version)]
@@ -314,7 +316,7 @@ def test_independent_draws_keep_their_prompt_rows(catalog, tmp_path, monkeypatch
     with Run(root, tmp_path / "state", "cpu", seed=4) as run:
         for entry in entries:
             run.submit(json.loads(run.reader.prompt(entry)), identity)
-        run.drain()
+        drain_run(run)
         monkeypatch.setattr(run.writer, "sample", lambda memory, padding, budgets: [identity] * len(budgets))
         run.decode_pages()
         monkeypatch.setattr(run.rng, "choice", lambda parents: parents[0])
@@ -341,13 +343,14 @@ def test_hard_satisfiable_fit_releases_the_solver_for_the_next_candidate():
     product = ("(program (return (mul (mul (param.get p0) (param.get p0)) "
                "(mul (param.get p1) (mul (param.get p1) (param.get p1))))))")
     square = "(program (return (mul (param.get p0) (param.get p0))))"
-    jobs = [(product, [("0", str(target))]), (square, [("0", "81")])]
+    jobs = [dict(structure=source, prompt={"terms": [["0", str(value)]]}, subset=[0])
+            for source, value in [(product, target), (square, 81)]]
     probe = """
 import json
 import sys
 from oeis_learn import _native
-jobs = [(source, terms) for source, terms in json.load(sys.stdin)]
-print(_native.fit_batch(jobs, True))
+from oeis_learn.workers import fit_inputs
+print(_native.fit_batch(fit_inputs(json.load(sys.stdin)), True))
 """
     result = subprocess.run(
         [sys.executable, "-c", probe], input=json.dumps(jobs), text=True,
@@ -365,11 +368,10 @@ print(_native.fit_batch(jobs, True))
 def test_refit_an_outlier_subset_scores_the_whole_visible_prompt():
     p = "(program (return (mul $index (param.get p0))))"
     terms = [(str(i), str(2 * i if i != 3 else 10000)) for i in range(1, 8)]
-    assert (
-        json.loads(_native.fit_batch([(p, terms)], True))[0]["outcome"]
-        == "inconsistent"
-    )
-    f = json.loads(_native.fit_batch([(p, terms[:2])], True))[0]
+    jobs = [dict(structure=p, prompt={"terms": terms}, subset=positions)
+            for positions in (list(range(len(terms))), [0, 1])]
+    full, f = json.loads(_native.fit_batch(fit_inputs(jobs), True))
+    assert full["outcome"] == "inconsistent" and f["assignment"] == ["2"]
     score = json.loads(visible_batch([(f["ground"], terms)]))[0][1]
     assert score["exact"] == 6 and score["match_mask"] == [
         True,
@@ -407,7 +409,7 @@ def test_batch_fits_outlier_before_any_assigned_parent(catalog, tmp_path, monkey
         monkeypatch.setattr(_native, "draws", lambda *args: [structure])
         for _ in range(12):
             run.batch()
-            run.drain(learn=False)
+            drain_run(run, learn=False)
             p = run.parents.get("A000001")
             if p and parent_choices(p)[0]["score"]["exact"] == 6:
                 assert parent_choices(p)[0]["score"]["match_mask"] == [True, True, False, True, True, True, True]
@@ -423,7 +425,7 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
     identity = "(program (return $index))"
     slow = "(program (return (mul (param.get p0) (param.get p0))))"
     with Run(root, state, "cpu", seed=3) as run:
-        prompt = run.page()[0]
+        prompt = next_page(run)[0]
         for cursor in range(1, 98):
             run.workers.submit("solver", dict(cursor=cursor, structure=slow, subset=[0], prompt=prompt,
                                               origin=origin("model"), model_version=0))
@@ -460,7 +462,7 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
             run.workers.dispatch()
             assert len([w for w in run.workers.activity() if w["stage"] == "solver"]) == count
             if count == 1:
-                run.drain()
+                drain_run(run)
                 assert run.worker_failures == 0 and run.archive.entry_ids == ["A000001"]
 
 
@@ -476,7 +478,7 @@ def test_fast_backlog_uses_spare_solver_capacity_and_resumes_once(catalog, tmp_p
     square = "(program (return (mul (param.get p0) (param.get p0))))"
     identity = "(program (return $index))"
     with Run(root, state, "cpu", solver_workers=2) as run:
-        background, target = run.page()
+        background, target = next_page(run)
         workers = run.workers
 
         def finish_fast(count):
@@ -524,10 +526,37 @@ def test_fast_backlog_uses_spare_solver_capacity_and_resumes_once(catalog, tmp_p
     with Run(root, state, "cpu", solver_workers=1) as run:
         pending = [j["cursor"] for s, j in run.workers.pending() if s == "solver"]
         assert pending == [1, recovered, reserved, reopened] and skipped not in pending
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         assert run.transfer_metrics["solver_fits"] == 1 and run.archive.full == 1
         assert run.solver_capacity_recoveries == run.solver_capacity_skips == 1
     assert replay(root, state, target["entry"])[0]["outcome"] == "pass"
+
+
+def test_scoped_fit_progress_and_bad_position_isolation():
+    from contextlib import closing
+    from oeis_learn.workers import Workers
+    from worker_fixture import run_jobs
+
+    prompt = {"terms": [["-1", "8"], ["1", "9"]]}
+    request = dict(structure="(program (return (param.get p0)))", prompt=prompt)
+    jobs = [dict(request, cursor=i, subset=[i]) for i in range(2)]
+    events = []
+
+    def report(index, encoded):
+        events.append((index, None if encoded is None else json.loads(encoded)["assignment"]))
+
+    assert _native.fit_batch(fit_inputs(jobs), False, report) is None
+    assert events == [(0, None), (0, ["8"]), (1, None), (1, ["9"])]
+    with closing(Workers(None, fast_workers=1, solver_workers=1, check_workers=1)) as pool:
+        pid = pool.slots[0].process.pid
+        for job in [jobs[0], dict(request, cursor=2, subset=[-1]), jobs[1]]:
+            pool.submit("fast", job)
+        replies = run_jobs(pool)
+        assert [job["cursor"] for _, job, _, _ in replies] == [0, 2, 1]
+        assert replies[0][2]["assignment"] == ["8"] and replies[0][3] is None
+        assert replies[1][2] is None and replies[1][3]
+        assert replies[2][2]["assignment"] == ["9"] and replies[2][3] is None
+        assert pool.slots[0].process.pid == pid
 
 
 def test_mixed_fast_batch_and_compact_visible_results(catalog, tmp_path):
@@ -535,7 +564,7 @@ def test_mixed_fast_batch_and_compact_visible_results(catalog, tmp_path):
     zero = "(program (return (int 0)))"
     root = catalog({"A000001": [(i, i) for i in range(24)]})
     with Run(root, tmp_path / "run", "cpu") as run:
-        prompt = run.page()[0]
+        prompt = next_page(run)[0]
         pid = next(s.process.pid for s in run.workers.slots if s.lane == "fast")
         for source in [identity, "invalid", zero]:
             run.submit(prompt, source)
@@ -546,7 +575,7 @@ def test_mixed_fast_batch_and_compact_visible_results(catalog, tmp_path):
             (1, "fitted"), (2, "invalid_source"), (3, "fitted")
         ]
         run.accept_results(results)
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         assert run.execution_failures == {"invalid_source": 1}
         assert pid == next(s.process.pid for s in run.workers.slots if s.lane == "fast")
         assert run.archive.entry_ids == ["A000001"]
@@ -558,10 +587,10 @@ def test_mixed_fast_batch_and_compact_visible_results(catalog, tmp_path):
 def test_reserved_failure_is_counted_without_entering_search(catalog, tmp_path):
     root = catalog({"A000001": [(0, 1), (1, 0), (2, 0), (3, 0)]})
     with Run(root, tmp_path / "run", "cpu") as run:
-        prompt = run.page()[0]
+        prompt = next_page(run)[0]
         source = "(program (return (to_bigint (to_control (sub (int 1) $index)))))"
         run.submit(prompt, source)
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         assert not run.progress()["execution_failures"]
         assert run.archive.db.execute(
             "SELECT json_extract(result,'$.stop_reason') FROM recipient_verdicts").fetchone() == ("invalid_operation",)
@@ -579,7 +608,7 @@ def test_one_batched_edit_keeps_deep_failures_local(catalog, tmp_path, monkeypat
     root = catalog({f"A{i:06}": [(n, n) for n in range(2*(i + 9))] for i in range(1, 9)})
     dest = tmp_path / "mixed"
     with Run(root, dest, "cpu", seed=2) as run:
-        prompts = run.page()
+        prompts = next_page(run)
         parents = [deep, identity, slot, identity, slot, identity, slot, identity]
         for prompt, parent in zip(prompts, parents):
             assignment = ["2"] if parent == slot else []
@@ -614,7 +643,7 @@ def test_one_batched_edit_keeps_deep_failures_local(catalog, tmp_path, monkeypat
                 assert len(jobs) == 2
             else:
                 assert (jobs[2]["structure"], jobs[2]["subset"]) == result
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         assert run.execution_failures["invalid_edit"] == 1 and len(run.archive.examples) == 8
         sources = run.progress()["proposal_sources"]
         assert [sources[key]["submitted"] for key in ("model", "independent", "edit")] == [8, 8, 7]
@@ -631,7 +660,7 @@ def test_invalid_visible_index_can_still_supply_a_slotted_edit_parent(catalog, t
         monkeypatch.setattr(_native, "draws", lambda *args: [structure])
         for _ in range(10):
             run.batch()
-            run.drain(learn=False)
+            drain_run(run, learn=False)
             if run.parents:
                 break
         parent = parent_choices(run.parents["A000001"])[0]
@@ -648,14 +677,14 @@ def test_index_work_limit_retries_one_subset_and_repairs_the_parent_score(catalo
     root = catalog({"A000001": [(i, 2*i + (not last_matches and i == indices[3])) for i in indices]})
     with Run(root, tmp_path / "run", "cpu") as run:
         run.retry_seed = f"{4:064x}"  # Cursor one retries positions 0, 1, 2.
-        run.propose(run.page()[0], source, source="model")
-        run.drain()
+        run.propose(next_page(run)[0], source, source="model")
+        drain_run(run)
         # The fourth position is unknown until a larger budget settles it.
         # A failed attempt must not be learned as a genuine wrong answer.
         assert run.archive.stats()["pending_layouts"] == 1
         assert "A000001" not in run.parents and not run.archive.examples
         assert run.archive.retry(extra_tiers=3) == 1
-        run.drain()
+        drain_run(run)
         assert not run.archive.ledger.pending()
         parent = parent_choices(run.parents["A000001"])[0]
         assert parent["assignment"] == ["2"]
@@ -668,7 +697,7 @@ def test_index_work_limit_retries_one_subset_and_repairs_the_parent_score(catalo
 def test_optimizer_refills_only_fast_workers_before_training(catalog, tmp_path, monkeypatch):
     root = catalog({"A000001": [(i, i) for i in range(100)]})
     with Run(root, tmp_path / "state", "cpu", fast_workers=2, solver_workers=1, check_workers=1) as run:
-        prompt = run.page()[0]
+        prompt = next_page(run)[0]
         for _ in range(4):
             run.submit(prompt, "(program (return $index))")
         run.workers.submit("solver", dict(waiting(run.workers, "fast")[0], cursor=5))
@@ -679,7 +708,7 @@ def test_optimizer_refills_only_fast_workers_before_training(catalog, tmp_path, 
             return 0
         monkeypatch.setattr(run.learner, "update", update)
         run.update_learner(1)
-        run.drain(learn=False)
+        drain_run(run, learn=False)
 
 
 def test_hidden_suffix_does_not_change_visible_search(catalog, tmp_path, monkeypatch):
@@ -687,9 +716,9 @@ def test_hidden_suffix_does_not_change_visible_search(catalog, tmp_path, monkeyp
         pairs = [(i, i if i < 20 else suffix) for i in range(30)]
         root = catalog({"A000001": pairs}, name=f"catalog{suffix}")
         with Run(root, tmp_path / str(suffix), "cpu", seed=17, proposal_batch_size=1) as run:
-            prompt, = run.page()
+            prompt, = next_page(run)
             run.submit(prompt, "(program (return (int 0)))", source="model")
-            run.drain(learn=False)
+            drain_run(run, learn=False)
             proposals = []
             monkeypatch.setattr(run, "propose", lambda *a, **kw: proposals.append((a, kw)))
             run.batch()
@@ -708,7 +737,7 @@ def test_policy_receipt_resumes_and_hidden_suffix_cannot_change_allocations(cata
         path = tmp_path / f"policy-{i}"
         root = catalog({"A000001": terms}, name=f"policy-catalog-{i}")
         with closing(Run(root, path, "cpu", seed=7)) as run:
-            prompt, = run.page()
+            prompt, = next_page(run)
             assert all(x == y for x, y in prompt["terms"])
             for _ in range(50):
                 run.allocation.stateful()
@@ -728,9 +757,9 @@ def test_saved_allocation_and_transfer_cannot_change_implicitly(catalog, tmp_pat
     root = catalog({"A000001": [(n, n) for n in range(24)]})
     path = tmp_path / "alloc-state"
     with closing(Run(root, path, "cpu", archive_transfer=True, seed=11)) as run:
-        prompt, = run.page()
+        prompt, = next_page(run)
         run.submit(prompt, "(program (return $index))", source="model")
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         report = run.progress()
         assert report["current_discovery"]["first_current"] == 1
         assert report["current_discovery"]["behaviors"] == 1

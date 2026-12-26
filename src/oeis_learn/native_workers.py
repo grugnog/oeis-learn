@@ -9,7 +9,9 @@ from queue import Empty
 from select import select
 from socket import socket
 from struct import Struct
+import json
 import os
+import stat
 import pickle
 import sys
 import time
@@ -34,7 +36,8 @@ def budget_ns(seconds):
 
 
 def encode(value):
-    data = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+    # The native reader validates the exact protocol-5 completion envelope.
+    data = pickle.dumps(value, protocol=5)
     if len(data) > MAX:
         raise ValueError("oversized worker frame")
     return data
@@ -129,11 +132,29 @@ class Endpoint:
         self.expired = False
         self.peak_bytes = None
 
+    def send_checks(self, jobs, *, wall, measured=False):
+        # A diagnostic reply includes timestamps or extra counters. Only
+        # ordinary evaluations carry the native Advance envelope.
+        if self.probe or any("lease" not in job or job.get("sent_ns") is not None for job in jobs):
+            return self.send("evaluation", jobs, wall=wall, measured=measured)
+        contexts = []
+        for job in jobs:
+            lease = job["lease"]
+            contexts.append((advance_context(lease), _reply_limit(lease)))
+        self._send("evaluation", jobs, wall, 0, None, measured, contexts)
+
     def send(self, stage, jobs, *, wall, fit=0, identity=None, measured=False):
+        self._send(stage, jobs, wall, fit, identity, measured, ())
+
+    def _send(self, stage, jobs, wall, fit, identity, measured, contexts):
         single = stage in ("solver", "evaluation")
         wall_ns, fit_ns = budget_ns(wall), budget_ns(fit)
         requests = {}
         batch = []
+        if self.requests:
+            raise BufferError("worker seat already occupied")
+        if not 1 <= len(jobs) <= 8:
+            raise ValueError("invalid worker batch size")
         for member, group in enumerate(([j] for j in jobs) if single else [jobs]):
             token = self.token + member + 1
             start = time.monotonic_ns() if self.probe else 0
@@ -146,10 +167,21 @@ class Endpoint:
                 time.monotonic_ns() - start if self.probe else 0,
             )
             batch.append((raw, len(group), wall_ns, fit_ns))
-        # Only publish token ownership once all encodings succeeded.
+        # Rejected requests never cross the transport boundary. A disconnect
+        # can instead leave an uncertain send, requiring process retirement.
+        try:
+            if contexts:
+                self.io.send_checks(self.id, self.token + 1, batch, contexts)
+            else:
+                self.io.send(self.id, batch)
+        except OSError as exc:
+            import errno
+            if exc.errno != errno.EINVAL:
+                self.requests = requests
+                self.token += len(batch)
+            raise
         self.requests = requests
         self.token += len(batch)
-        self.io.send(self.id, batch)
 
     def ingest(self, events):
         if self.invalid:
@@ -208,7 +240,7 @@ class Endpoint:
                 wakeup = dict(notify_ns=ns, notified=int(notified), coalesced=int(not notified))
             terminal = (dict(wakeup, published=at),) if wakeup and kind in (7, 8) else ()
             if kind == 8:
-                self.buffer.append(("closed", None, None, *terminal))
+                self.buffer.append(("closed", None, at, *terminal))
                 continue
             if token != next(iter(self.requests), None):
                 raise ValueError("unexpected assignment")
@@ -245,8 +277,15 @@ class Endpoint:
                     )
                 )
                 continue
+            if kind == 9:
+                raise ValueError("invalid evaluation frame")
             begin = time.monotonic_ns() if self.probe else 0
-            msg = pickle.loads(raw)
+            if isinstance(raw, _native.PreparedAdvance):
+                if stage != "evaluation" or kind != 2 or self.probe:
+                    raise ValueError("unexpected evaluation receipt")
+                msg = ("done", [raw], header_stamp)
+            else:
+                msg = pickle.loads(raw)
             if msg[0] != KINDS[kind]:
                 raise ValueError("worker event kind mismatch")
             if kind in (1, 2) and header_stamp != (
@@ -324,6 +363,8 @@ def advance_context(lease):
 
 def frame_advance(lease, payload, *, staging=None):
     """Stream large messages to disk directly from the authenticated framer."""
+    if len(payload) > _reply_limit(lease):
+        raise ValueError("oversized Advance result")
     if staging is not None and len(payload) >= MAX // 4:
         with open(staging, "xb") as out:
             def emit(frame):
@@ -336,19 +377,53 @@ def frame_advance(lease, payload, *, staging=None):
     return frames
 
 
-def receive_advance(lease, frames, persist):
-    receiver = _native.AdvanceReceiver(*advance_context(lease), max_bytes=1 << 20)
-    if isinstance(frames, list):
-        chunks = bytearray()
-        for frame in frames:
-            receiver.push(frame, chunks.extend)
-        return receiver.finish(lambda count, size, checksum: persist(chunks, bytes(checksum)))
+def _reply_limit(lease):
+    # A page can be much larger than its remaining ledger reservation.
+    pinned = sum(map(len, getattr(lease, "results", ())))
+    units = getattr(lease, "limit", 256)
+    return min(512 << 20, (64 << 20) + 4 * pinned + (units << 20))
 
+
+def unpack_reply(payload, lease, *, max_bytes=None):
+    limit = _reply_limit(lease)
+    if max_bytes is not None:
+        limit = min(limit, max_bytes)
+    if not isinstance(payload, bytes):
+        payload = bytes(payload)
+    reply = json.loads(_native.expand_reply(payload, limit))
+    if not isinstance(reply, dict):
+        raise ValueError("invalid evaluation reply")
+    if "pressure" in reply:
+        if len(reply) != 1 or reply["pressure"] is not True:
+            raise ValueError("invalid pressure reply")
+    elif "status" in reply:
+        if reply["status"] not in ("ready", "parked", "finished") or (
+                (reply["status"] == "finished") != (reply.get("progress") is None)):
+            raise ValueError("inconsistent evaluation completion")
+    return reply
+
+
+def receive_advance(lease, frames, persist):
+    # Measured replies and replies received under preparation pressure
+    # arrive inline. The native collector bounds the entire envelope.
+    if isinstance(frames, (list, _native.PreparedAdvance)):
+        if isinstance(frames, list):
+            data, checksum = _native.collect_advance(advance_context(lease), frames, _reply_limit(lease))
+        else:
+            data, checksum = frames.take(advance_context(lease))
+        receipt = persist(data, checksum)
+        if not isinstance(receipt, bytes) or not receipt:
+            raise ValueError("missing durable successor receipt")
+        return receipt
+    receiver = _native.AdvanceReceiver(*advance_context(lease), max_bytes=1 << 20)
     import mmap
     import tempfile
     with tempfile.TemporaryFile() as data:
+        limit = _reply_limit(lease)
         for frame in frames:
             receiver.push(frame, data.write)
+            if data.tell() > limit:
+                raise ValueError("oversized Advance result")
         def commit(count, size, checksum):
             data.flush()
             if not size:
@@ -359,12 +434,24 @@ def receive_advance(lease, frames, persist):
 
 
 def read_frames(path):
-    with open(path, "rb") as f:
+    # Never follow a worker-created link or block on a FIFO. Only the
+    # coordinator issues paths. Check file size again as bytes are read.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(fd)
+        remaining = info.st_size
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or remaining > 513 << 20:
+            raise ValueError("invalid staged file")
         while header := f.read(4):
             size = int.from_bytes(header, "big")
-            if len(header) != 4 or not 0 < size <= MAX:
+            if len(header) != 4 or not 0 < size <= min(MAX, (1 << 20) + 4096):
                 raise ValueError("invalid staged frame")
+            remaining -= size + 4
+            if remaining < 0:
+                raise ValueError("truncated staged frame")
             chunk = f.read(size)
             if len(chunk) != size:
                 raise ValueError("truncated staged frame")
             yield chunk
+        if remaining:
+            raise ValueError("truncated staged file")

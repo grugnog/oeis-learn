@@ -88,7 +88,7 @@ def worker(pipe, catalog, handler):
                 try:
                     _native.fit_batch(fit_inputs(jobs), False, report)
                     continue
-                except (ValueError, TypeError, KeyError, IndexError):
+                except (ValueError, TypeError, KeyError, IndexError, OverflowError):
                     # A malformed batch argument can fail conversion before Rust
                     # starts it. Isolate remaining inputs and preserve healthy peers.
                     jobs = jobs[completed:]
@@ -349,6 +349,8 @@ class Workers:
             identity = dict(run_id=self.run_id, worker=slot.incarnation, pid=slot.process.pid, batch=slot.batch)
             slot.process.send(stage, batch, wall=TRANSPORT_SECONDS, fit=self.solver_fit_seconds,
                               identity=identity, measured=measured)
+        elif stage == "evaluation" and self.handler is native_stage:
+            slot.process.send_checks(batch, wall=TRANSPORT_SECONDS, measured=measured)
         else:
             slot.process.send(stage, batch, wall=TRANSPORT_SECONDS, measured=measured)
 
@@ -432,7 +434,9 @@ class Workers:
                 if event == "timeout":
                     slot.timeout = data
                     slot.cutoff_ns = error
-                    # The watchdog stopped the job before the owner collected it.
+                # A native disconnect or watchdog expiry can precede the
+                # owner collecting it by an entire training interval.
+                if error is not None:
                     slot.finish_service(error)
             else:
                 if detail:
@@ -580,8 +584,11 @@ class Workers:
         """Cumulative slot time per invocation, including resized and replaced workers."""
         now = time.monotonic_ns()
         totals = {lane: counts.copy() for lane, counts in self.retired_time.items()}
-        for slot in self.slots:
-            slot.account(totals[slot.lane], now)
+        for index, slot in enumerate(self.slots):
+            # A failed replacement leaves the retired slot at this index.
+            # Its time was already folded into retired_time by retire().
+            if index not in self._vacant:
+                slot.account(totals[slot.lane], now)
         return dict(session_start_ns=self.session_start_ns, pools=totals)
 
     def activity(self):

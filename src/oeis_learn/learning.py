@@ -3,8 +3,7 @@
 import hashlib
 import json
 from collections import OrderedDict
-from itertools import chain
-from time import thread_time
+from time import thread_time, monotonic_ns
 
 import torch
 from torch.nn import functional as F
@@ -69,6 +68,7 @@ class Learner:
     def __init__(self, device, timing=None):
         self.timing = timing or CoordinatorTiming()
         self.device = device
+        self._unsettled = False
         self.encoder = Encoder().to(device).eval()
         self.writer = Writer().to(device).eval()
         self.encoder.timing = self.writer.timing = self.timing
@@ -80,6 +80,10 @@ class Learner:
         self.feature_prep_cpu_seconds = 0.0
         self.memories = OrderedDict()
         self.signature = self.parameter_versions()
+
+    def ensure_ready(self):
+        if self._unsettled:
+            raise RuntimeError("unsettled model update, recover the last complete save")
 
     def parameter_versions(self):
         return tuple(p._version for p in self.parameters)
@@ -120,6 +124,7 @@ class Learner:
 
     @torch.no_grad()
     def encode(self, prompts):
+        self.ensure_ready()
         if self.signature != self.parameter_versions():
             self.invalidate()
         key = tuple(map(prompt_key, prompts))
@@ -129,6 +134,7 @@ class Learner:
         return self.cached(self.memories, key, lambda: self.encoder(self.inputs(prompts)))
 
     def update(self, archive: CurrentTraining, rng, draw_sizes=(TRAINING_DRAW_SIZE,)):
+        self.ensure_ready()
         if not archive.examples:
             return 0
         if self.timing.enabled:
@@ -139,45 +145,68 @@ class Learner:
         started = thread_time()
         with self.timing.span("training_draw"):
             prompts, rows, weights = [], [], []
-            sampled = []
-            draws = chain.from_iterable(archive.sample_examples(rng, size) for size in draw_sizes)
-            for entry, row in draws:
-                prompt, target, weight = row
-                sampled.append(archive.receipt(entry, row))
+            sampled, draws = archive.sample_batch(rng, draw_sizes, self.writer.version)
+            for entry, (prompt, target, weight) in draws:
                 weights.append(weight)
                 prompts.append(dict(entry=entry, revision=archive.revision, terms=prompt))
                 rows.append(target)
         self.encoder.train()
         self.writer.train()
-        batch = self.inputs(prompts, started=started)
-        with self.timing.span("forward_loss"):
-            memory, padding = self.encoder(batch)
-            with self.timing.span("targets"):
-                inputs, labels = targets(rows, self.device)
-            if self.timing.enabled:
-                self.timing.counters["train_target_tokens"] += sum(map(len, rows))
-                self.timing.counters["train_target_positions"] += labels.numel()
-                for row in rows:
-                    self.timing.counters[f"train_length_{len(row)}"] += 1
-                self.timing.shape("training_labels", labels)
-                self.timing.shape("training_memory", memory)
-            with self.timing.span("prediction"):
-                logits = self.writer(inputs, memory, padding)
-            with self.timing.span("loss"):
-                loss = token_loss(logits, labels, torch.tensor(weights, device=self.device))
-            with self.timing.span("clear_gradients"):
-                self.optimizer.zero_grad(set_to_none=True)
-        with self.timing.span("backward"):
-            loss.backward()
+        applied = False
+
+        def optimize():
+            # A return from AdamW only confirms submission on an accelerator.
+            # Backward and step depend on the current PyTorch stream.
+            if self.timing.details:
+                self.timing.counters["optimizer.permit_ns"] += monotonic_ns() - requested
+                self.timing.counters["optimizer.permits"] += 1
+            self._unsettled = True
+            self.optimizer.step()
+            if torch.device(self.device).type == "cuda":
+                with self.timing.span("optimizer_completion"):
+                    event = torch.cuda.Event()
+                    event.record(torch.cuda.current_stream(self.device))
+                    event.synchronize()
+
         try:
+            batch = self.inputs(prompts, started=started)
+            with self.timing.span("forward_loss"):
+                memory, padding = self.encoder(batch)
+                with self.timing.span("targets"):
+                    inputs, labels = targets(rows, self.device)
+                if self.timing.enabled:
+                    self.timing.counters["train_target_tokens"] += sum(map(len, rows))
+                    self.timing.counters["train_target_positions"] += labels.numel()
+                    for row in rows:
+                        self.timing.counters[f"train_length_{len(row)}"] += 1
+                    self.timing.shape("training_labels", labels)
+                    self.timing.shape("training_memory", memory)
+                with self.timing.span("prediction"):
+                    logits = self.writer(inputs, memory, padding)
+                with self.timing.span("loss"):
+                    loss = token_loss(logits, labels, torch.tensor(weights, device=self.device))
+                with self.timing.span("clear_gradients"):
+                    self.optimizer.zero_grad(set_to_none=True)
+            with self.timing.span("backward"):
+                loss.backward()
             with self.timing.span("optimizer"):
-                if not archive.apply(sampled, self.writer.version, self.optimizer.step):
+                requested = monotonic_ns() if self.timing.details else None
+                if not archive.apply(sampled, self.writer.version, optimize):
                     return 0
+                # Never expose a changed writer while the usage outcome is unknown.
+                self.invalidate()
+                applied = True
+                self._unsettled = False
                 self.timing.optimizer_returned()
+        except BaseException:
+            if self._unsettled:
+                _native.uncertain_update(archive._db)
+            raise
         finally:
+            if not applied:
+                self.optimizer.zero_grad(set_to_none=True)
             self.encoder.eval()
             self.writer.eval()
-        self.invalidate()
         if self.timing.enabled:
             t = self.timing
             t.updates.append(dict(batch=t.batch, page=t.pages, consumed=t.model_version, published=self.writer.version,
@@ -188,6 +217,7 @@ class Learner:
         return len(rows)
 
     def capture(self):
+        self.ensure_ready()
         return dict(
             version=self.writer.version,
             encoder=self.encoder.state_dict(),

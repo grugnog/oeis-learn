@@ -221,25 +221,15 @@ fn full_original_binds_signed_ordinals_and_authenticated_seek_ranges() {
         receipt.pair_digest,
         format!("sha256:{}", digest_bytes(&canonical))
     );
-    let ranges = source.chunk_ranges();
-    assert!(ranges.len() > 2);
-    assert_eq!(ranges[0].start, 0);
-    assert_eq!(ranges.last().unwrap().end, receipt.count);
-    assert_eq!(ranges.last().unwrap().commitment, receipt.chain);
-    for pair in ranges.windows(2) {
-        assert_eq!(pair[0].end, pair[1].start);
-        assert_eq!(pair[0].offset + pair[0].bytes, pair[1].offset);
-        assert_eq!(pair[0].commitment, pair[1].previous);
+    // The reader accepts only ordinals. Seek across chunk boundaries
+    // and back again without accepting byte offsets from callers.
+    for i in [512, 513, 511, 1024, 510] {
+        let n = i - 1;
+        assert_eq!(
+            source.pair(i).unwrap(),
+            ((3 * n).to_string(), (n * n).to_string())
+        );
     }
-    let mut forged = ranges[1].clone();
-    forged.offset += 1;
-    assert!(source.read_chunk(&forged).is_err());
-    let mut wrong_predecessor = ranges[1].clone();
-    wrong_predecessor.previous = ranges[0].previous.clone();
-    assert!(source.read_chunk(&wrong_predecessor).is_err());
-    let mut missing = ranges[1].clone();
-    missing.start += 1;
-    assert!(source.read_chunk(&missing).is_err());
     assert_eq!(
         source.pair(11401).unwrap(),
         ("140000000000000000003".into(), "-7".into())

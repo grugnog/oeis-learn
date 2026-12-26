@@ -14,7 +14,7 @@ from . import _native
 from .state import fsync_directory
 
 
-SPLIT = "visible-first-half-up-to-20/v1"
+SPLIT = _native.VISIBLE_SPLIT
 PARSER = "catalog-signed-decimal/v1"
 
 
@@ -180,7 +180,7 @@ def open_ranges(root, receipt):
 class FittedGroup:
     identity: bytes
     binding: dict
-    work: _native.Evaluation
+    work: _native.Evaluation | None
     proposals: tuple[dict, ...]
     index: _native.CatalogIndex
     snapshot: str
@@ -271,8 +271,7 @@ class FittedBatch:
                 trace.update(selected=binding, preconditions=dict(
                     assignment=list(assignment), rules=original["rules"],
                     original=_native.identity_digest(original_id)))
-                key = bytes(evidence.binding_identity(binding["structure"], binding["assignment"],
-                                                      json.dumps(binding["executable"]), self._guest))
+                key = evidence.frozen_binding(binding, self._guest)
                 self._selections[original_id] = key, trace
             key, trace = self._selections[original_id]
             proposal["rewrite"] = trace
@@ -280,7 +279,7 @@ class FittedBatch:
         self._requests[identity] = request
         return identity
 
-    def start(self, *, prepare=True):
+    def start(self):
         from .tested import encode
 
         if self._sealed:
@@ -290,21 +289,80 @@ class FittedBatch:
             binding = proposals[0]["rewrite"]["selected"]
             policy = encode([self.snapshot, self.policy, self.rules, SPLIT]).decode()
             evaluation = bytes(_native.evaluation_identity(key, self.snapshot, policy))
-            origins = sorted({p["prompt"]["entry"] for p in proposals})
-            # Queue admission freezes identity only. Cranelift runs in the reader.
-            work = None
-            if prepare:
-                work = self.index.start(binding["structure"], binding["assignment"],
-                                        json.dumps(binding["executable"]), origins, policy=policy)
-            yield FittedGroup(evaluation, binding, work, tuple(proposals), self.index,
+            # The reader opens the frozen selection when it claims the work.
+            yield FittedGroup(evaluation, binding, None, tuple(proposals), self.index,
                               self.snapshot, policy)
+
+
+def completed_fit_inputs(job, solver_fit_seconds, solver_work_limit):
+    """Read the actual submitted positions without changing a pending job."""
+    subset = job["subset"]
+    retry = job.get("fit_retry")
+    if retry is None and job["origin"].get("retry"):
+        # Earlier checkpoints kept the positions but no seed or failure cause.
+        retry = dict(legacy=True, subset=subset, seed=None, stage=None, outcome=None)
+    initial = list(range(len(job["prompt"]["terms"]))) if retry else subset
+    return dict(structure=job["structure"], initial_subset=initial, subset=subset,
+                retry_position=job.get("retry_position"), retry=retry,
+                fast_only=job.get("fast_only", False), solver_fit_seconds=solver_fit_seconds,
+                solver_work_limit=solver_work_limit)
+
+
+def _validate_converted_fit(fit):
+    """Migration preserves the originating stage and its execution limits."""
+    if (fit["solver"] not in ("visible", "admit", "cross_admit") or fit["assignment"] is None
+            or fit["rng_ref"] != f'{fit["run"]}/{fit["cursor"]}' or "fit_inputs" in fit
+            or fit["solver"] != "visible" and not fit.get("executable")):
+        raise ValueError("invalid converted fit")
+    if fit.get("executable"):
+        rules = json.loads(_native.frozen_package(fit["structure"], fit["assignment"]))["rules"]
+        if rules != fit["executable"]["rules"]:
+            raise ValueError("incompatible converted execution limits")
+
+
+def _validate_fit_inputs(index, fit, tokens, retry_seed):
+    import random
+    from . import validate_solver_fit_seconds
+
+    inputs = fit["fit_inputs"]
+    validate_solver_fit_seconds(inputs["solver_fit_seconds"])
+    position = inputs["retry_position"]
+    if (fit["solver"] not in ("fast", "solver")
+            or "executable" in fit or type(inputs["fast_only"]) is not bool
+            or inputs["solver_work_limit"] != _native.solver_work_limit()
+            or _native.tokens(inputs["structure"]) != tokens
+            or position is not None and (type(position) is not int or
+                not 0 <= position < len(index.prompt(fit["entry"])) or
+                fit["origin"]["operation"] != "stateful_mutation")):
+        raise ValueError("incompatible completed fit inputs")
+    retry = inputs["retry"]
+    if not retry or retry.get("legacy"):
+        # Admission checks both subsets and the receipt digest. Only a
+        # recorded retry stream can also reproduce the random selection.
+        return
+    if (retry["stage"] not in ("fast", "solver")
+            or retry["outcome"] not in ("inconsistent", "invalid_operation", "resource_exhausted")
+            or retry["solver_work_limit"] != inputs["solver_work_limit"]):
+        raise ValueError("incompatible completed fit inputs")
+    validate_solver_fit_seconds(retry["solver_fit_seconds"])
+    initial = list(range(len(index.prompt(fit["entry"]))))
+    seed = retry["seed"]
+    if position is None:
+        run, cursor = fit["run"], fit["cursor"]
+        if seed not in (f"{run}/{cursor}/retry", f"subset/v1/{retry_seed}/{cursor}"):
+            raise ValueError("incompatible completed fit retry stream")
+        rng = random.Random(seed)
+        expected = sorted(rng.sample(initial, rng.randrange(1, len(initial))))
+    else:
+        if seed is not None:
+            raise ValueError("position retry cannot have a seed")
+        expected = [position]
+    if inputs["initial_subset"] != initial or inputs["subset"] != expected:
+        raise ValueError("incompatible completed fit retry subset")
 
 
 def validate_ready_fits(db, index, snapshot, fits, run, ordinal, seen, version, policy, *, retry_seed=None):
     """Validate completed fits under exactly the admission rules, before activation."""
-    import random
-    from . import validate_solver_fit_seconds
-
     if type(fits) is not list:
         raise ValueError("invalid completed fit queue")
     if not fits:
@@ -321,50 +379,12 @@ def validate_ready_fits(db, index, snapshot, fits, run, ordinal, seen, version, 
             raise ValueError("invalid completed fit identity")
         seen.add(cursor)
         tokens = _native.tokens(fit["structure"])
-        edits = fit["origin"].get("edits")
-        if edits and edits[-1]["structure"] != fit["structure"]:
-            raise ValueError("completed fit has a different final child")
         if fit["policy"] == "converted-fit/v1":
-            if (fit["solver"] not in ("visible", "admit", "cross_admit") or assignment is None
-                    or fit["rng_ref"] != f"{run}/{cursor}" or "fit_inputs" in fit
-                    or fit["solver"] != "visible" and not fit.get("executable")):
-                raise ValueError("invalid converted fit")
-            if fit.get("executable"):
-                rules = json.loads(_native.frozen_package(fit["structure"], assignment))["rules"]
-                if rules != fit["executable"]["rules"]:
-                    raise ValueError("incompatible converted execution limits")
+            _validate_converted_fit(fit)
+        elif fit["policy"] == policy:
+            _validate_fit_inputs(index, fit, tokens, retry_seed)
         else:
-            inputs = fit["fit_inputs"]
-            validate_solver_fit_seconds(inputs["solver_fit_seconds"])
-            retry = inputs["retry"]
-            position = inputs["retry_position"]
-            if (fit["policy"] != policy or fit["solver"] not in ("fast", "solver")
-                    or "executable" in fit or type(inputs["fast_only"]) is not bool
-                    or inputs["solver_work_limit"] != _native.solver_work_limit()
-                    or _native.tokens(inputs["structure"]) != tokens
-                    or position is not None and (type(position) is not int or
-                        not 0 <= position < len(index.prompt(fit["entry"])) or
-                        fit["origin"]["operation"] != "stateful_mutation")
-                    or retry and not retry.get("legacy") and (
-                        retry["stage"] not in ("fast", "solver") or
-                        retry["outcome"] not in ("inconsistent", "invalid_operation", "resource_exhausted") or
-                        retry["solver_work_limit"] != inputs["solver_work_limit"])):
-                raise ValueError("incompatible completed fit inputs")
-            if retry and not retry.get("legacy"):
-                validate_solver_fit_seconds(retry["solver_fit_seconds"])
-                initial = list(range(len(index.prompt(fit["entry"]))))
-                seed = retry["seed"]
-                if position is None:
-                    if seed not in (f"{run}/{cursor}/retry", f"subset/v1/{retry_seed}/{cursor}"):
-                        raise ValueError("incompatible completed fit retry stream")
-                    rng = random.Random(seed)
-                    expected = sorted(rng.sample(initial, rng.randrange(1, len(initial))))
-                else:
-                    if seed is not None:
-                        raise ValueError("position retry cannot have a seed")
-                    expected = [position]
-                if inputs["initial_subset"] != initial or inputs["subset"] != expected:
-                    raise ValueError("incompatible completed fit retry subset")
+            raise ValueError("unsupported completed fit policy")
         identity = batch.register(**fit)
         if db.execute("SELECT 1 FROM proposals_seen WHERE id=?", (identity,)).fetchone():
             raise ValueError("completed fit already admitted")

@@ -1,6 +1,5 @@
 """A sealed but inactive migration. An operator-supplied digest authorizes reuse."""
 
-import fcntl
 import hashlib
 import json
 import os
@@ -11,6 +10,7 @@ from pathlib import Path
 import torch
 
 from . import _native, archive_reader, evidence, matching, state
+from .migration_io import locked_directory, write_marker
 from .tested import encode
 
 
@@ -134,21 +134,14 @@ def seal(stage, work, source, summary, report, catalogs, progress):
     report["stage"] = dict(format=1, path=str(stage), files=files, catalogs=catalogs, bytes=size)
     report["storage_estimate_bytes"] += size
     report["digest"] = evidence.receipt_key(DOMAIN, encode(report))
-    with (ready / MARKER).open("xb") as out:
-        out.write(encode(report))
-        out.flush()
-        os.fsync(out.fileno())
+    write_marker(ready / MARKER, report)
     state.fsync_directory(ready / "prompts")
     state.fsync_directory(ready)
-    directory = os.open(stage.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with locked_directory(stage.parent) as directory:
         if stage.exists() or stage.is_symlink():
             raise ValueError("migration stage already exists")
         ready.rename(stage)
         os.fsync(directory)
-    finally:
-        os.close(directory)
 
 
 def approved(stage, source, catalog, destination, digest, archive_transfer, progress):
@@ -211,9 +204,11 @@ def restore(stage, target, report, stamps, progress):
     before = stamps["work.sqlite"]
     if before != matching._stamp(path):
         raise ValueError("changed staged database")
-    with closing(archive_reader.immutable_image(path)) as saved:
-        saved.backup(target.db, pages=2048, progress=lambda status, left, total:
-                     progress.update(total - left, total, unit="pages"))
+    with closing(_native.Store(path, readonly=True, immutable=True)) as saved:
+        pages, = saved.execute("PRAGMA page_count").fetchone()
+        progress.update(0, pages, unit="pages")
+        target.db.restore_from(saved)
+        progress.update(pages, pages, unit="pages", final=True)
     if matching._stamp(path) != before:
         raise ValueError("changed staged database")
     return bundle, json.loads(summary)

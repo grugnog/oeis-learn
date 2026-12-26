@@ -1,6 +1,6 @@
 //! A manifest names immutable result objects and half-open ordinal ranges.
-//! A split retains the admission scope so a late repeat cannot reintroduce
-//! recipients already acknowledged by a sibling.
+//! Retain the full admission scope across yields so late repeats cannot
+//! reintroduce recipients already acknowledged.
 use crate::identity;
 use sha2::{Digest, Sha256};
 
@@ -66,7 +66,6 @@ fn number(bytes: &[u8]) -> Result<u64, String> {
 }
 
 #[derive(Clone)]
-#[cfg_attr(feature = "pyo3", pyo3::pyclass(frozen))]
 pub struct Obligation {
     pub id: String,
     pub demand: String,
@@ -184,32 +183,8 @@ impl Obligation {
         .validate()
     }
 
-    pub fn split(&self, child: String, mut count: u64) -> Result<(Self, Self), String> {
-        let (mut left, mut right) = (Vec::new(), Vec::new());
-        for &(start, end) in &self.spans {
-            let size = count.min(end - start);
-            if size > 0 {
-                left.push((start, start + size));
-                count -= size;
-            }
-            if start + size < end {
-                right.push((start + size, end));
-            }
-        }
-        if child.is_empty() || child == self.id || left.is_empty() || right.is_empty() {
-            return Err("invalid obligation split".into());
-        }
-        Ok((
-            Self {
-                spans: left,
-                ..self.clone()
-            },
-            Self {
-                id: child,
-                spans: right,
-                ..self.clone()
-            },
-        ))
+    pub fn has_full_scope(&self) -> bool {
+        self.scope == self.spans
     }
 
     /// Compatible repeat submissions may add consumers before dispatch.

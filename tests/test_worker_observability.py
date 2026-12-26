@@ -3,6 +3,7 @@ from contextlib import closing
 import pytest
 from worker_fixture import handle, run_jobs
 
+from fixtures.drivers import drain_run, next_page
 from fixtures.queues import waiting
 from oeis_learn.timing import CoordinatorTiming
 from oeis_learn.workers import Workers
@@ -43,7 +44,7 @@ def test_live_and_saved_reports_preserve_worker_accounting(mode, catalog, tmp_pa
     monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1" if mode == "1" else "0")
     root = catalog({"A000001": [(i, i) for i in range(40)]})
     with closing(Run(root, tmp_path / "state", "cpu", seed=4)) as run:
-        run.submit(run.page()[0], "(program (return $index))")
+        run.submit(next_page(run)[0], "(program (return $index))")
 
         def report(summary=None):
             capsys.readouterr()
@@ -52,10 +53,10 @@ def test_live_and_saved_reports_preserve_worker_accounting(mode, catalog, tmp_pa
             assert capsys.readouterr().out == stream.getvalue()
             return json.loads(stream.getvalue())
 
-        run.drain()
+        drain_run(run)
         a = report()
         run.batch()
-        run.drain()
+        drain_run(run)
         b = report()
         assert sorted(b["worker_pools"].values()) == ["check", "check", "fast", "solver", "solver"]
         assert ("profile_flow" in b) == bool(mode)
@@ -78,7 +79,7 @@ def test_solver_profile_links_direct_and_recipient_checks(catalog, tmp_path, mon
     with closing(Run(root, tmp_path / "state", "cpu")) as run:
         prompt = json.loads(run.reader.prompt("A000001"))
         run.submit(prompt, "(program (return (mul (param.get p0) (param.get p0))))", source="model")
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         solver = run.timing.solver
         assert not solver.pending
         counts = sum((values for _, _, values in solver.report()["rows"]), Counter())
@@ -161,6 +162,7 @@ def test_native_frames_wakes_and_distinct_waits(monkeypatch):
 @pytest.mark.parametrize("mixed", [False, True])
 def test_early_checks_overlap_model_work_without_splitting_a_burst(mixed):
     from collections import Counter
+    from types import SimpleNamespace
 
     from oeis_learn.run import Run
 
@@ -172,6 +174,7 @@ def test_early_checks_overlap_model_work_without_splitting_a_burst(mixed):
         Workers(None, handler=handle, fast_workers=1, solver_workers=1, check_workers=3, timing=timer)
     ) as pool:
         app = Run.__new__(Run)
+        app.learner = SimpleNamespace(ensure_ready=lambda: None)
         app.workers, app.timing = pool, timer
         app.training_metrics = Counter()
         snapshots = []

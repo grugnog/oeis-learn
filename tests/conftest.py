@@ -21,14 +21,6 @@ def catalog(tmp_path):
 
 
 @pytest.fixture
-def structural_rules():
-    """Structural rewrite rules excluding control literals and the strict cost guard."""
-    from oeis_learn import _native
-
-    return [name for name in _native.REWRITE_RULES if name not in ("control-literal", "strict-cost")]
-
-
-@pytest.fixture
 def stopped_publication(catalog, tmp_path):
     from fixtures.format6 import stopped
     return stopped(catalog, tmp_path)

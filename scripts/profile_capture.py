@@ -214,6 +214,10 @@ def source_identity(state, catalog, files, *, current=None):
     identity, required = current or current_inputs(state)
     if not set(required).issubset(files):
         raise ValueError("Current generation changed before profile lock")
+    # Record skipped generations separately from the accepted pair's identity.
+    if "recovery_warnings" in identity:
+        identity = dict(identity)
+        source["recovery_warnings"] = identity.pop("recovery_warnings")
     source["publication"] = identity
     return source
 
@@ -230,6 +234,24 @@ def history(root, kind):
     return records
 
 
+RECOVERY_REASONS = ("ambiguous", "parent", "optimizer", "step history", "membership", "learner",
+                    "pin", "work segment", "recovery range", "catalog cursor", "summary", "digest")
+
+
+def selection(source):
+    """Preserve the selected generation and allowlisted rejection categories only."""
+    if "publication" not in source:
+        return None
+    selected = source["publication"]["generation"]
+    skipped = [dict(generation=row["generation"],
+                    reason=row["reason"] if row.get("reason") in RECOVERY_REASONS else "inconsistent checkpoint")
+               for row in source.get("recovery_warnings", ())]
+    if (type(selected) is not int or selected < 0 or any(
+            type(row["generation"]) is not int or row["generation"] <= selected for row in skipped)):
+        raise ValueError("Invalid generation decision")
+    return dict(selected=selected, skipped=skipped)
+
+
 def execute(root, profile, tools, run):
     """A pass never consumes another pass's mutated learner state."""
     manifest_path = root / "manifest.json"
@@ -243,6 +265,8 @@ def execute(root, profile, tools, run):
     results = {}
     summary = dict(profile_id=profile["id"], modes=kinds, passes={}, history={}, results=results,
                    errors={}, cancelled=False, source_verified=False)
+    if decision := selection(profile["inputs"].get("source", {})):
+        summary["generation_decision"] = decision
     for kind in kinds:
         split = results.get("system", {}).get("split")
         blocked = (kind != "system" and "system" in kinds and not split)
@@ -510,8 +534,12 @@ class Perf:
 def current_inputs(state, image=None):
     """Use the learner's selector. A HIP host need only have the standard library."""
     if image is None:
-        record, files = committed_files(state)
-        return current_identity(state, record), files
+        warnings = []
+        record, files = committed_files(state, warnings=warnings)
+        identity = current_identity(state, record)
+        if warnings:
+            identity["recovery_warnings"] = warnings
+        return identity, files
     tools = Path(__file__).parent.resolve()
     if any(c in str(path) for path in (state, tools) for c in ",\r\n"):
         raise ValueError("Unsupported profile mount")
@@ -539,8 +567,58 @@ print(json.dumps([identity, [str(p.relative_to(state)) for p in files]]))
     return identity, files
 
 
-def committed_files(state):
-    """Copy just the selected pair, including any shared immutable ranges."""
+def _review_pins(points, head):
+    """Find older work images that a pending operator request must authenticate on restart."""
+    import sqlite3
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from oeis_learn import archive_reader, checkpoint_pages, review
+
+    state = points.root.parent
+    config = head["inputs"]["configuration"]
+    # Read a private mailbox copy so SQLite can replay a journal or rebuild
+    # shared memory without writing anything in the stopped source.
+    with TemporaryDirectory() as scratch:
+        for suffix in ("", "-wal", "-journal"):
+            source = state / ("requests.sqlite" + suffix)
+            if source.is_symlink() or source.exists() and not source.is_file():
+                raise ValueError("Indirect review mailbox")
+            if source.is_file():
+                shutil.copyfile(source, Path(scratch) / source.name)
+            elif not suffix:
+                return set()
+        with closing(sqlite3.connect(Path(scratch) / "requests.sqlite")) as inbox:
+            if not review.exists(inbox, "request_scope"):
+                return set()
+            pending = inbox.execute("""SELECT id,operation,scope,generation,digest,through
+                FROM requests JOIN request_scope USING(id)
+                WHERE requested='running' AND snapshot=? AND generation < ?""",
+                (config["snapshot"], head["generation"])).fetchall()
+    if not pending:
+        return set()
+
+    points.head = head
+    session = SimpleNamespace(points=points, generation=head["generation"])
+    pins = set()
+    with (checkpoint_pages.readable(points.root / head["work"]) as image,
+          closing(archive_reader.immutable_image(image)) as db):
+        epoch, = db.execute("SELECT epoch FROM discovery_epoch").fetchone()
+        jobs, scans = review.exists(db, "review_jobs"), review.exists(db, "review_scans")
+        for job, operation, scope, generation, digest, through in pending:
+            if jobs and db.execute("SELECT 1 FROM review_jobs WHERE id=? AND state='complete'", (job,)).fetchone():
+                continue
+            scan = scans and db.execute("SELECT generation,digest,through FROM review_scans WHERE id=?",
+                                        (job,)).fetchone()
+            if scan and (scope != "once" or scan != (generation, digest, through)):
+                continue
+            identity = review.review_identity(config, epoch, operation)
+            if review._scope_available(session, identity, generation, digest, json.loads(through)):
+                pins.add(generation)
+    return pins
+
+
+def committed_files(state, *, warnings=None):
+    """Copy the selected pair and the work and ancestry needed by pending reviews."""
     from oeis_learn import checkpoint_pages
     from oeis_learn.state import RecoveryPoints
 
@@ -548,14 +626,32 @@ def committed_files(state):
     if directory.is_symlink() or prompts.is_symlink():
         raise ValueError("Redirected recovery or prompt directory")
     points = RecoveryPoints(state)
-    record, _ = points.record()
-    marker, = (p for p in points._records() if int(p.name[:16]) == record["generation"])
-    files = [marker, directory / record["learner"]]
-    work = directory / record["work"]
-    if work.is_file():
-        files.append(work)
-    else:
-        files.extend(dict.fromkeys(checkpoint_pages.segments(work)))
+    record, rejected = points.record()
+    if warnings is not None:
+        # Never export exception text, local paths or tensor contents.
+        for generation, detail in rejected:
+            reason = next((s for s in RECOVERY_REASONS if s in detail.lower()), "inconsistent checkpoint")
+            warnings.append(dict(generation=generation, reason=reason))
+    markers = {}
+    for marker in points._records():
+        markers.setdefault(int(marker.name[:16]), []).append(marker)
+    pins = _review_pins(points, record)
+    files = [directory / record["learner"]]
+    row = record
+    while True:
+        generation = row["generation"]
+        marker, = markers[generation]
+        files.append(marker)
+        if row is record or generation in pins:
+            work = directory / row["work"]
+            files.extend([work] if work.is_file() else checkpoint_pages.segments(work))
+            pins.discard(generation)
+        if not pins:
+            break
+        parent = row.get("parent")
+        row = points._parent(row, markers.get(parent[0], ())) if parent else None
+        if row is None:
+            raise ValueError("Changed review ancestry")
     configuration = record["inputs"]["configuration"]
     for folder, key in ((prompts, configuration["visible"]["projection"]),
                         (prompts, configuration["visible"]["digest"])):
@@ -576,7 +672,7 @@ def committed_files(state):
             or manifest["visible"] != configuration["visible"]["projection"]
             or json.loads(ranges.read_bytes()) != configuration["visible"]):
         raise ValueError("Incomplete or incompatible visible projection")
-    return record, [*files, projection, ranges]
+    return record, list(dict.fromkeys([*files, projection, ranges]))
 
 
 def current_identity(state, record, *, verification=None):

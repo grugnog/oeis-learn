@@ -294,3 +294,103 @@ fn parked_ordinal_reopens_on_an_explicitly_larger_schedule() {
     assert_eq!(last["retries"]["A000000"][0]["attempts"][1][1], "value");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn signed_arithmetic_and_loop_carried_writes_match_integer_recurrences() {
+    let mut runtime = Runtime::new(GUEST).unwrap();
+    for k in -3_i64..=3 {
+        let sources = [
+            format!("(program (return (add (int {k}) $index)))"),
+            format!("(program (return (sub $index (int {k}))))"),
+            format!("(program (return (mul $index (int {k}))))"),
+            format!(
+                "(program (local $b0 bigint) (local $b1 bigint) (local $c0 control)
+                (set $b1 (int {k})) (loop $c0 (to_control $index)
+                (set $b0 (add (get $b0) (get $b1)))
+                (set $b1 (sub (get $b0) (to_bigint (get $c0))))) (return (get $b1)))"
+            ),
+        ];
+        for (operation, source) in sources.iter().enumerate() {
+            let exe = lower(&parse(source, false).unwrap()).unwrap();
+            let guest = runtime.prepare(&exe).unwrap();
+            for n in -6..=12 {
+                let answer = guest.execute(&n.to_string());
+                let expected = match operation {
+                    0 => k + n,
+                    1 => n - k,
+                    2 => n * k,
+                    _ if n < 0 => {
+                        assert_eq!(answer.outcome, "invalid_operation");
+                        assert!(answer.value.is_none());
+                        continue;
+                    }
+                    _ => (0..n).fold((0, k), |(a, b), i| (a + b, a + b - i)).1,
+                };
+                assert_eq!(answer.value, Some(expected.to_string()), "{source} at {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn loop_bounds_precede_counter_reset_and_exhaustion_requires_a_real_retry() {
+    let mut runtime = Runtime::new(GUEST).unwrap();
+    let sum = "(program (local $b0 bigint) (local $c0 control)
+        (loop $c0 (to_control $index) (set $b0 (add (get $b0) (to_bigint (get $c0)))))
+        (return (get $b0)))";
+    let reused = "(program (local $b0 bigint) (local $c0 control)
+        (set $c0 (control 1))
+        (loop $c0 (get $c0) (set $b0 (add (get $b0) (int 1))))
+        (loop $c0 (to_control $index) (set $b0 (add (get $b0) (to_bigint (get $c0)))))
+        (return (add (to_bigint (get $c0)) (get $b0))))";
+    for source in [sum, reused] {
+        let mut exe = lower(&parse(source, false).unwrap()).unwrap();
+        exe.rules.fuel = 20_000;
+        let cheap = runtime.prepare(&exe).unwrap();
+        for n in ["4096", "2147483647"] {
+            assert_eq!(cheap.execute(n).outcome, "fuel_exhausted");
+        }
+        exe.rules.fuel = 64_000_000;
+        let retry = runtime.prepare(&exe).unwrap();
+        for n in [0_i64, 1, 2, 7, 1027, 4096] {
+            let value = n * (n - 1) / 2 + if source == reused { 1 + n } else { 0 };
+            assert_eq!(retry.execute(&n.to_string()).value, Some(value.to_string()));
+        }
+        for n in ["-1", "2147483648", "18446744073709551616"] {
+            assert_eq!(retry.execute(n).outcome, "invalid_operation");
+        }
+    }
+    let increment = "(program (return (to_bigint (increment (to_control $index)))))";
+    let exe = lower(&parse(increment, false).unwrap()).unwrap();
+    let guest = runtime.prepare(&exe).unwrap();
+    assert_eq!(
+        guest.execute("2147483646").value.as_deref(),
+        Some("2147483647")
+    );
+    assert_eq!(guest.execute("2147483647").outcome, "invalid_operation");
+}
+
+#[test]
+fn wide_signed_aliases_observe_every_ordered_write() {
+    use dashu_int::IBig;
+    let source = "(program (local $b0 bigint) (local $c0 control) (set $b0 (param.get p0))
+        (loop $c0 (control 1) (set $b0 (sub (get $b0) $index))
+        (set $b0 (mul (get $b0) (param.get p0)))) (return (get $b0)))";
+    let coeff = -(IBig::ONE << 1024usize) + IBig::ONE;
+    let index = -(IBig::ONE << 768usize) + IBig::from(11);
+    let expected = (&coeff - &index) * &coeff;
+    let ground = source.replace("(param.get p0)", &format!("(int {coeff})"));
+    let exe = lower(&parse(&ground, false).unwrap()).unwrap();
+    let owner = Runtime::new(GUEST)
+        .unwrap()
+        .owner(
+            &parse(source, true).unwrap().source,
+            &[coeff.to_string()],
+            &exe,
+        )
+        .unwrap();
+    assert_eq!(
+        owner.execute(&index.to_string()).value,
+        Some(expected.to_string())
+    );
+}

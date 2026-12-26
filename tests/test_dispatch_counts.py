@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from fixtures.drivers import drain_run, next_page
 from fixtures.queues import waiting
 from oeis_learn.timing import CoordinatorTiming
 from oeis_learn.workers import Slot, Workers
@@ -134,6 +135,7 @@ def test_recovery_accounts_for_timeout_loss_and_handler_fault_without_losing_pee
         assert sorted(answer for _, _, answer, error in results if error is None) == [3, 4, 5]
         failed = [row for row in results if row[-1] is not None]
         owner = SimpleNamespace(workers=pool, timing=timing, timeout_receipts=[], worker_failure_causes=Counter(),
+                                learner=SimpleNamespace(ensure_ready=lambda: None),
                                 allocation=SimpleNamespace(counts=Counter()), advance_evaluation=lambda _: None,
                                 worker_failures=0, execution_failures=Counter())
         Run.accept_results(owner, failed)
@@ -159,6 +161,7 @@ def test_ordinary_slot_time_includes_partial_batches_and_pool_growth(monkeypatch
     now = 10
     monkeypatch.setattr(workers.time, "monotonic_ns", lambda: now)
     pool = Workers.__new__(Workers)
+    pool._vacant = set()
     pool.timing = None
     pool.handler = handle
     pool.session_start_ns = 0
@@ -283,14 +286,14 @@ def test_transport_timeout_saved_and_reopened(monkeypatch, tmp_path, catalog):
         patch.setattr(workers, "worker", stalled_transport)
         patch.setattr(workers, "TRANSPORT_SECONDS", 1)
         with Run(root, state, "cpu") as run:
-            run.submit(run.page()[0], "(program (return $index))")
+            run.submit(next_page(run)[0], "(program (return $index))")
             waiting(run.workers, "fast")[0]["stall"] = "partial"
-            run.drain(learn=False)
+            drain_run(run, learn=False)
             assert run.worker_failures == 1 and not run.workers.depth()
     with Run(root, state, "cpu") as run:
         assert run.worker_failure_causes["transport_timeout"] == 1
-        run.submit(run.page()[0], "(program (return $index))")
-        run.drain(learn=False)
+        run.submit(next_page(run)[0], "(program (return $index))")
+        drain_run(run, learn=False)
         assert run.archive.entry_ids == ["A000001"]
 
 

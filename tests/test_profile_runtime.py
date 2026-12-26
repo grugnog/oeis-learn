@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from fixtures.drivers import drain_run, next_page
 from oeis_learn.run import Run
 
 
@@ -13,8 +14,8 @@ def stopped_profile(tmp_path, catalog):
     root = catalog({f"A{i:06}": [(j, j) for j in range(100)] for i in range(1, 10)})
     state = tmp_path / "state"
     with Run(root, state, "cpu", seed=11, archive_transfer=True) as run:
-        run.submit(run.page()[0], "(program (return $index))")
-        run.drain()
+        run.submit(next_page(run)[0], "(program (return $index))")
+        drain_run(run)
         run.decode_pages()
     return state, root
 
@@ -64,9 +65,9 @@ def test_live_timing_covers_update_to_next_batch_without_persisting(catalog, tmp
     root = catalog({"A000001": [(i, i) for i in range(24)]})
     monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
     with Run(root, tmp_path / "timed", "cpu", seed=7) as run:
-        prompt = run.page()[0]
+        prompt = next_page(run)[0]
         run.submit(prompt, "(program (return $index))")
-        run.drain()
+        drain_run(run)
         run.update_learner(1)
         run.decode_pages()
         run.save()
@@ -151,7 +152,7 @@ def test_profile_fixed_continuation(stopped_profile, tmp_path, monkeypatch):
             assert run.timing.enabled == (mode != "0")
             with patch.object(run, "propose", record):
                 run.release_page()
-                run.drain()
+                drain_run(run)
             for component in ("draws", "edits", "novelty", "submit"):
                 assert (run.timing.counters["proposal." + component + ".wall_ns"] > 0) == (mode == "1")
             run.update_learner(1)
@@ -226,3 +227,68 @@ def test_profile_publication_after_return():
     assert snap["phases"]["commit_generation"][0] > 0
     t.optimizer_returned()
     assert t.snapshot()["publications"][0]["next_update_ns"] >= snap["end_ns"]
+
+
+def test_only_profile_snapshots_read_process_clock(monkeypatch):
+    from oeis_learn import timing
+
+    calls = []
+    monkeypatch.setattr(timing.time, "process_time_ns", lambda: calls.append(1) or 77)
+    default = timing.CoordinatorTiming()
+    with default.span("evaluation"):
+        assert not default.details and default.solver is None
+    assert not calls and not default.calls and not default.totals
+    measured = timing.CoordinatorTiming("summary")
+    assert not measured.details and measured.snapshot()["process_cpu_ns"] == 77
+
+
+def test_coordinator_clock_includes_helpers_once_and_does_not_invent_worker_zero(profile_cli):
+    from fixtures.profile import NS, published
+    import profile_review as review
+    import profile_workload as workload
+
+    rows = [published(10, 1), published(15, 2)]
+    for i, row in enumerate(rows):
+        row["verification"].update(new_verdicts=i*10, service_group=i*2)
+        row["coordinator_timing"] = dict(
+            session_start_ns=NS, monotonic_ns=row["monotonic_ns"], process_cpu_ns=(i+1)*4*NS,
+            phase_ns={"worker_poll": [i*NS, i*NS//2], "publish": [i*NS, i*NS//2],
+                      "backward": [i*3*NS, i*NS]},
+            counters={}, input_gap_phase_ns={}, full_gc={}, input_gaps=0,
+            publications=[dict(generation=8, start_ns=11*NS, end_ns=12*NS)] if i else [])
+    rows[1]["evaluation_profile"]["group.completion_to_commit_ns"] = dict(
+        count=1, max=8, total=8, bins={"4": 1})
+    timing = rows[1]["coordinator_timing"]
+    def summarize():
+        w = review.window_record("system", profile_cli.report.training(rows))
+        workload.describe(w, {"supervisor": {"running_ns": NS}, "helper": {"running_ns": NS}},
+                          {"diagnostics": [], "timeline": []})
+        return w["coordination"]
+    observed = summarize()
+    assert observed["process_cpu_ns"] == 4*NS and observed["owner_cpu_ns"] == 2*NS
+    assert observed["cpu_seconds_per_1000_resolved"] is None
+    assert observed["missing_completion_stamps"] == 1
+    for i, row in enumerate(rows):
+        row["coordinator_timing"]["shifted_cpu_ns"] = i*NS
+    observed = summarize()
+    assert observed["cpu_seconds_per_1000_resolved"] == 500
+    assert observed["charged_cpu_ns"] == 5*NS
+    timing["monotonic_ns"] = 10*NS
+    with pytest.raises(ValueError, match="clock"):
+        summarize()
+    timing["monotonic_ns"] = 15*NS
+    timing["phase_ns"]["worker_poll"][0] += 1
+    with pytest.raises(ValueError, match="phase"):
+        summarize()
+
+
+def test_model_and_worker_intersection_count_each_interval_once(profile_cli):
+    overlap = profile_cli.report.intersection_ns
+    model = [(1, 10), (4, 7), (12, 20)]
+    service = [(0, 5), (8, 14), (16, 17)]
+    assert overlap(model, service, (2, 16)) == 7
+    assert overlap(model, [(10, 12)], (2, 16)) == 0
+    assert overlap([], service, (2, 16)) is None
+    with pytest.raises(ValueError):
+        overlap([(2, 1)], service, (2, 16))
+    assert profile_cli.report.scheduler(dict(start=2), dict(start=3), 100) is None

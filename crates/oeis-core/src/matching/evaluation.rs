@@ -206,9 +206,9 @@ struct Slice<'a> {
 impl Slice<'_> {
     fn get(&mut self, index: &str) -> Option<&Execution> {
         if !self.answers.contains_key(index) {
-            let (answer, calls) = self
-                .owner
-                .demand_tiers(index, self.allowance, self.remaining);
+            let (answer, calls) =
+                self.owner
+                    .demand_counted(index, self.allowance, self.remaining, |_| {});
             self.remaining -= calls;
             self.answers.insert(index.into(), answer?);
         }

@@ -1,0 +1,421 @@
+//! Apply an already checked immutable page in its owner's outer savepoint.
+//! Only conflicting, previously published claims need supplement adjudication.
+use super::{
+    evidence::{self, Input, Proof},
+    store::{sqlite_error, Store},
+};
+use pyo3::{exceptions::PyValueError, prelude::*};
+use rusqlite::{params, Connection, OptionalExtension};
+
+struct Page {
+    evaluation: String,
+    rows: Vec<Proof>,
+}
+
+#[pyclass(frozen)]
+struct VerifiedPage(Page);
+
+#[pyfunction]
+fn verify_page(
+    py: Python<'_>,
+    evaluation: String,
+    rules: &[u8],
+    policy: String,
+    revision: String,
+    fuel: u64,
+    inputs: Vec<Input>,
+) -> PyResult<VerifiedPage> {
+    let rows = py
+        .detach(|| evidence::prepare(&evaluation, rules, &policy, &revision, fuel, inputs))
+        .map_err(PyValueError::new_err)?;
+    Ok(VerifiedPage(Page { evaluation, rows }))
+}
+
+fn cached<'a>(db: &'a Connection, sql: &'static str) -> PyResult<rusqlite::CachedStatement<'a>> {
+    db.prepare_cached(sql).map_err(sqlite_error)
+}
+
+#[derive(Clone, Copy)]
+enum Admission {
+    Ordinary { has_history: bool },
+    Reattest,
+    Append,
+}
+
+// Use the complete current support for both ordinary admission and withdrawal.
+// The append-only importer can compare just the incumbent and its next challenger.
+fn winner_for(db: &Connection, entry: &str, structure: &str) -> rusqlite::Result<String> {
+    db.prepare_cached(
+        "SELECT c.verdict FROM current_support c
+        JOIN recipient_verdicts v ON v.id=c.verdict
+        JOIN fitted_evaluations e ON e.id=v.evaluation
+        WHERE c.entry=? AND c.structure=?
+        ORDER BY c.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding LIMIT 1",
+    )?
+    .query_row([entry, structure], |r| r.get(0))
+}
+
+fn offer(
+    db: &Connection,
+    entry: &str,
+    structure: &str,
+    winner: &str,
+    generation: i64,
+) -> PyResult<(bool, bool)> {
+    cached(db,"INSERT INTO current_examples VALUES(?,?,?) ON CONFLICT(entry,structure) DO UPDATE SET verdict=excluded.verdict")?
+        .execute([entry,structure,winner]).map_err(sqlite_error)?;
+    let offered = cached(
+        db,
+        "INSERT OR IGNORE INTO learning_use(verdict,offered_generation) VALUES(?,?)",
+    )?
+    .execute(params![winner, generation])
+    .map_err(sqlite_error)?
+        != 0;
+    let first_offer = offered
+        && cached(
+            db,
+            "INSERT OR IGNORE INTO learning_entries(entry) VALUES(?)",
+        )?
+        .execute([entry])
+        .map_err(sqlite_error)?
+            != 0;
+    Ok((offered, first_offer))
+}
+
+fn count_offers(db: &Connection, offers: i64, first_offers: i64) -> PyResult<()> {
+    if offers != 0 {
+        cached(db, "UPDATE learning_state SET offered=offered+?")?
+            .execute([offers])
+            .map_err(sqlite_error)?;
+    }
+    if first_offers != 0 {
+        cached(db, "UPDATE discovery_totals SET offers=offers+?")?
+            .execute([first_offers])
+            .map_err(sqlite_error)?;
+    }
+    Ok(())
+}
+
+// The caller owns the same outer transaction and band tracking as an
+// admission. Never expose a withdrawal without its replacement or deletion.
+#[pyfunction]
+fn withdraw_verdict(
+    py: Python<'_>,
+    store: &Store,
+    verdict: &str,
+    generation: i64,
+) -> PyResult<bool> {
+    py.detach(|| {
+        store.with_db(|db| {
+            let (entry, structure, proposal, eligible): (String, String, String, bool) = cached(
+                db,
+                "SELECT v.entry,e.structure,v.proposal,json_extract(v.result,'$.eligible')
+             FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id=v.evaluation WHERE v.id=?",
+            )?
+            .query_row([verdict], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()
+            .map_err(sqlite_error)?
+            .ok_or_else(|| PyValueError::new_err("unknown verdict for withdrawal"))?;
+            if !eligible
+                || cached(
+                    db,
+                    "INSERT OR IGNORE INTO membership_events VALUES(?,'withdrawal',?,?)",
+                )?
+                .execute(params![verdict, proposal, generation])
+                .map_err(sqlite_error)?
+                    == 0
+            {
+                return Ok(false);
+            }
+            if let Some(winner) = winner_for(db, &entry, &structure)
+                .optional()
+                .map_err(sqlite_error)?
+            {
+                let (offered, first) = offer(db, &entry, &structure, &winner, generation)?;
+                count_offers(db, i64::from(offered), i64::from(first))?;
+            } else {
+                cached(
+                    db,
+                    "DELETE FROM current_examples WHERE entry=? AND structure=?",
+                )?
+                .execute([entry, structure])
+                .map_err(sqlite_error)?;
+            }
+            Ok(true)
+        })
+    })
+}
+
+fn activate(
+    db: &Connection,
+    row: &Proof,
+    structure: &str,
+    proposal: &str,
+    generation: i64,
+    admission: Admission,
+    fresh_source: bool,
+) -> PyResult<(bool, bool)> {
+    let entry = &row.entry;
+    let append = matches!(admission, Admission::Append);
+    let (mut historical, current, active, incumbent): (bool, bool, bool, Option<String>) =
+        if fresh_source {
+            // Verdicts reference recipient_sources. No previous verdict or
+            // current membership can exist for a newly inserted source.
+            (false, false, false, None)
+        } else if append {
+            // A fresh format-6 import has no withdrawals. Active membership
+            // therefore also tells us whether this entry has ever been current.
+            let incumbent = cached(
+                db,
+                "SELECT verdict FROM current_examples WHERE entry=? AND structure=?",
+            )?
+            .query_row([entry.as_str(), structure], |r| r.get(0))
+            .optional()
+            .map_err(sqlite_error)?;
+            let active = incumbent.is_some()
+                || cached(db, "SELECT 1 FROM current_examples WHERE entry=? LIMIT 1")?
+                    .exists([entry])
+                    .map_err(sqlite_error)?;
+            (true, active, active, incumbent)
+        } else {
+            cached(db,"
+        SELECT EXISTS(SELECT 1 FROM membership_events m JOIN recipient_verdicts v ON v.id=m.verdict WHERE v.entry=?1 AND m.kind='first_historical'),
+               EXISTS(SELECT 1 FROM membership_events m JOIN recipient_verdicts v ON v.id=m.verdict WHERE v.entry=?1 AND m.kind='first_current'),
+               EXISTS(SELECT 1 FROM current_examples WHERE entry=?1),
+               (SELECT verdict FROM current_examples WHERE entry=?1 AND structure=?2)")?
+        .query_row([entry.as_str(),structure],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(sqlite_error)?
+        };
+    // Re-attested discoveries predate this rebuild, even before the audit
+    // rows are flushed and indexed. Only new discoveries need a lookup.
+    if !historical && matches!(admission, Admission::Ordinary { has_history: true }) {
+        historical = cached(
+            db,
+            "SELECT 1 FROM historical_audits WHERE entry=? AND representative LIMIT 1",
+        )?
+        .exists([entry])
+        .map_err(sqlite_error)?;
+    }
+    // Tie breaking uses only the assignment, policy and frozen binding.
+    // A hidden source digest must never steer a refit or a future draw.
+    let winner: String = if fresh_source {
+        row.id.clone()
+    } else if append {
+        // Compare each new candidate with the prefix winner. Preserve every
+        // intermediate training offer, using the full projection's ordering.
+        match &incumbent {
+            Some(previous) => cached(
+                db,
+                "SELECT v.id FROM recipient_verdicts v
+                JOIN fitted_evaluations e ON e.id=v.evaluation WHERE v.id IN (?,?)
+                ORDER BY e.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding LIMIT 1",
+            )?
+            .query_row([previous, &row.id], |r| r.get(0))
+            .map_err(sqlite_error)?,
+            None => row.id.clone(),
+        }
+    } else {
+        winner_for(db, entry, structure).map_err(sqlite_error)?
+    };
+    if append && winner != row.id {
+        cached(
+            db,
+            "INSERT INTO membership_events VALUES(?,'alternative',?,?)",
+        )?
+        .execute(params![row.id, proposal, generation])
+        .map_err(sqlite_error)?;
+        return Ok((false, false));
+    }
+    let offers = offer(db, entry, structure, &winner, generation)?;
+    let mut event = cached(db, "INSERT INTO membership_events VALUES(?,?,?,?)")?;
+    if !historical && matches!(admission, Admission::Ordinary { .. }) {
+        event
+            .execute(params![row.id, "first_historical", proposal, generation])
+            .map_err(sqlite_error)?;
+    }
+    let kind = if !current {
+        "first_current"
+    } else if !active {
+        "restoration"
+    } else if incumbent.is_some() && winner == row.id {
+        "improvement"
+    } else {
+        "alternative"
+    };
+    event
+        .execute(params![row.id, kind, proposal, generation])
+        .map_err(sqlite_error)?;
+    Ok(offers)
+}
+
+// An unchanged delivery carrying an extension still needs an extension check.
+// Only a new conflicting digest requires adjudication against earlier evidence.
+type Receipts = (
+    Vec<(String, String)>,
+    Vec<(String, Option<String>)>,
+    i64,
+    i64,
+);
+
+impl Page {
+    fn apply(
+        &self,
+        db: &Connection,
+        proposal: &str,
+        generation: i64,
+        append: bool,
+    ) -> PyResult<Receipts> {
+        if db.is_autocommit() {
+            return Err(PyValueError::new_err(
+                "publication requires a writer transaction",
+            ));
+        }
+        let (structure,reattest):(String,bool)=cached(db,"SELECT e.structure,o.solver='reattest'
+            FROM fitted_proposals p JOIN fitted_evaluations e ON e.id=p.evaluation JOIN origin_summary o ON o.proposal=p.id
+            WHERE p.id=? AND p.evaluation=?")?.query_row([proposal,&self.evaluation],|r|Ok((r.get(0)?,r.get(1)?))).map_err(sqlite_error)?;
+        let admission = match (reattest, append) {
+            (false, true) => {
+                return Err(PyValueError::new_err(
+                    "only re-attestations can use append-only publication",
+                ))
+            }
+            (true, true) => Admission::Append,
+            (true, false) => Admission::Reattest,
+            (false, false) => Admission::Ordinary {
+                has_history: db
+                    .table_exists(None::<&str>, "historical_audits")
+                    .map_err(sqlite_error)?,
+            },
+        };
+        let mut ids = Vec::with_capacity(self.rows.len());
+        let (mut offers, mut first_offers) = (0i64, 0i64);
+        let mut existing = vec![];
+        let mut eligible = 0;
+        let mut extension = false;
+        let mut source = cached(
+            db,
+            "INSERT INTO recipient_sources VALUES(?,?,?) ON CONFLICT DO NOTHING",
+        )?;
+        let mut prior = cached(
+            db,
+            "SELECT evaluation,entry,result,digest FROM recipient_verdicts WHERE id=?",
+        )?;
+        let mut verdict = cached(db, "INSERT INTO recipient_verdicts VALUES(?,?,?,?,?,?)")?;
+        let mut added = 0i64;
+        for row in &self.rows {
+            ids.push((row.entry.clone(), row.id.clone()));
+            let fresh_source = source
+                .execute(params![row.entry, row.prompt, row.source])
+                .map_err(sqlite_error)?
+                != 0;
+            if !fresh_source
+                && !cached(
+                    db,
+                    "SELECT 1 FROM recipient_sources WHERE entry=? AND prompt=? AND source=?",
+                )?
+                .exists(params![row.entry, row.prompt, row.source])
+                .map_err(sqlite_error)?
+            {
+                return Err(PyValueError::new_err(
+                    "conflicting recipient_sources identity",
+                ));
+            }
+            let old = prior
+                .query_row([&row.id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .optional()
+                .map_err(sqlite_error)?;
+            if let Some((evaluation, entry, data, digest)) = old {
+                if evaluation != self.evaluation || entry != row.entry {
+                    return Err(PyValueError::new_err("conflicting verdict identity"));
+                }
+                if digest == row.digest && data != row.data {
+                    return Err(PyValueError::new_err("conflicting evidence digest"));
+                }
+                if digest != row.digest || row.observation.is_some() {
+                    existing.push((
+                        row.entry.clone(),
+                        (digest != row.digest).then(|| row.digest.clone()),
+                    ));
+                }
+                continue;
+            }
+            verdict
+                .execute(params![
+                    row.id,
+                    self.evaluation,
+                    row.entry,
+                    proposal,
+                    row.data,
+                    row.digest
+                ])
+                .map_err(sqlite_error)?;
+            added += 1;
+            if row.eligible {
+                let (offered, first) = activate(
+                    db,
+                    row,
+                    &structure,
+                    proposal,
+                    generation,
+                    admission,
+                    fresh_source,
+                )?;
+                offers += i64::from(offered);
+                first_offers += i64::from(first);
+                eligible += 1;
+            }
+            if let Some(observed) = &row.observation {
+                if !extension {
+                    db.execute_batch("CREATE TABLE IF NOT EXISTS extension_observations(
+                         verdict TEXT PRIMARY KEY REFERENCES recipient_verdicts, observation TEXT NOT NULL)").map_err(sqlite_error)?;
+                    extension = true;
+                }
+                cached(db, "INSERT INTO extension_observations VALUES(?,?)")?
+                    .execute([&row.id, observed])
+                    .map_err(sqlite_error)?;
+            }
+        }
+        // These totals are consumed only after the atomic page. Leave the
+        // membership events and per-verdict offers in encounter order.
+        count_offers(db, offers, first_offers)?;
+        if added != 0 {
+            let n:i64=cached(db,"UPDATE evaluation_sizes SET verdicts=verdicts+? WHERE evaluation=? RETURNING proposals")?
+                .query_row(params![added,self.evaluation],|r|r.get(0)).map_err(sqlite_error)?;
+            if n > 1 {
+                cached(db, "UPDATE discovery_totals SET repeats=repeats+?")?
+                    .execute([added
+                        .checked_mul(n - 1)
+                        .ok_or_else(|| PyValueError::new_err("repeat count overflow"))?])
+                    .map_err(sqlite_error)?;
+            }
+        }
+        Ok((ids, existing, added, eligible))
+    }
+}
+
+#[pymethods]
+impl VerifiedPage {
+    #[pyo3(signature=(store, proposal, generation, *, append=false))]
+    fn publish(
+        &self,
+        py: Python<'_>,
+        store: &Store,
+        proposal: &str,
+        generation: i64,
+        append: bool,
+    ) -> PyResult<Receipts> {
+        py.detach(|| store.with_db(|db| self.0.apply(db, proposal, generation, append)))
+    }
+}
+pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(withdraw_verdict, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_page, m)?)
+}

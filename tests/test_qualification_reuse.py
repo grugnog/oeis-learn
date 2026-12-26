@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from fixtures.drivers import open_groups
 from fixtures.format6 import identity_check
 from oeis_learn import _native
 
@@ -75,7 +76,7 @@ def test_reassessment_continues_at_authenticated_suffix(catalog, tmp_path):
     batch.register(run="source", cursor=1, entry=entry, origin=attribution.origin("model"),
                    model_version=0, solver="fast", policy="sample", rng_ref="seed/1",
                    structure=structure, assignment=[])
-    group, = batch.start()
+    group, = open_groups(batch)
     assert group.advance(20)["survivors"] == [entry]
     store = TestedStore(tmp_path / "tested.sqlite")
     try:

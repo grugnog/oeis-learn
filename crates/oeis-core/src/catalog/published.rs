@@ -1,8 +1,6 @@
 //! Full-source authorization precedes execution. Only byte ranges and one
 //! decoded chunk survive a scan. A seek never takes an offset from a caller.
-use super::{
-    file_stamp, hex_digest, number, row, Catalog, FileStamp, IBig, SourceError, Terms, SELECT,
-};
+use super::{file_stamp, hex_digest, number, Catalog, FileStamp, IBig, SourceError, Terms};
 use crate::identity;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const PARSER: &str = "oeis-signed-pairs/v1";
+pub(crate) const PARSER: &str = "oeis-signed-pairs/v1";
 const CHUNK_PAIRS: usize = 512;
 const CHUNK_BYTES: u64 = 32 * 1024;
 type Diagnostic = (&'static str, String);
@@ -51,7 +49,7 @@ impl SourceReceipt {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ChunkReceipt {
+struct ChunkReceipt {
     pub start: usize,
     pub end: usize,
     pub offset: u64,
@@ -223,10 +221,7 @@ impl Catalog {
     }
 
     fn authenticate(&self, id: &str, prompt: &Terms) -> Result<PublishedSource, SourceError> {
-        let r = self
-            .db
-            .query_row(&format!("{SELECT} WHERE e.aid=?"), [id], row)
-            .map_err(SourceError::retry)?;
+        let r = self.entry_row(id).map_err(SourceError::retry)?;
         let processed = r
             .processed
             .as_deref()
@@ -377,23 +372,11 @@ impl PublishedSource {
         &self.receipt
     }
 
-    pub fn chunk_ranges(&self) -> &[ChunkReceipt] {
-        &self.chunks
-    }
-
     pub fn verify_current(&self) -> Result<(), Diagnostic> {
         if let Some(raw) = &self.original {
             raw.verify().map_err(SourceError::diagnostic)?;
         }
         Ok(())
-    }
-
-    pub fn read_chunk(&self, expected: &ChunkReceipt) -> Result<Terms, Diagnostic> {
-        let slot = self.chunks.partition_point(|c| c.end <= expected.start);
-        if self.chunks.get(slot) != Some(expected) {
-            return Err(("source_conflict", "untrusted original range".into()));
-        }
-        self.load(expected).map_err(SourceError::diagnostic)
     }
 
     fn load(&self, chunk: &ChunkReceipt) -> Result<Terms, SourceError> {
@@ -441,5 +424,57 @@ impl PublishedSource {
             self.first = chunk.start;
         }
         Ok(self.decoded[ordinal - self.first].clone())
+    }
+}
+
+#[test]
+fn committed_ranges_bind_ordinals_offsets_and_predecessors() {
+    let mut record = Recorder::default();
+    let count = 2 * CHUNK_PAIRS + 1;
+    for i in 0..count {
+        let row = format!("{i} {i}\n");
+        let pair = parse_pair(&row).unwrap();
+        record
+            .observe(row.as_bytes(), pair.as_ref(), &IBig::from(0))
+            .unwrap();
+    }
+    record.close().unwrap();
+    let ranges = &record.chunks;
+    assert_eq!(ranges.len(), 3);
+    assert_eq!(ranges[0].start, 0);
+    assert_eq!(ranges.last().unwrap().end, count);
+    assert_eq!(ranges.last().unwrap().commitment, record.previous);
+    for pair in ranges.windows(2) {
+        assert_eq!(pair[0].end, pair[1].start);
+        assert_eq!(pair[0].offset + pair[0].bytes, pair[1].offset);
+        assert_eq!(pair[0].commitment, pair[1].previous);
+    }
+    // An independent reconstruction catches a missing ordinal, forged offset
+    // or wrong predecessor even if adjacent directory entries agree.
+    let mut previous = String::new();
+    let mut offset = 0_u64;
+    for (number, chunk) in ranges.iter().enumerate() {
+        let first = number * CHUNK_PAIRS;
+        let end = (first + CHUNK_PAIRS).min(count);
+        let raw = (first..end)
+            .map(|n| format!("{n} {n}\n"))
+            .collect::<String>();
+        let bytes = raw.len() as u64;
+        let digest = format!("sha256:{}", hex_digest(&Sha256::digest(&raw)));
+        let data = identity::encode(
+            "original-chunk/v1",
+            &[
+                previous.as_bytes(),
+                &(first as u64).to_be_bytes(),
+                &(end as u64).to_be_bytes(),
+                &offset.to_be_bytes(),
+                &bytes.to_be_bytes(),
+                digest.as_bytes(),
+            ],
+        )
+        .unwrap();
+        previous = format!("sha256:{}", identity::digest(&data, None).unwrap());
+        assert_eq!(chunk.commitment, previous);
+        offset += bytes;
     }
 }
