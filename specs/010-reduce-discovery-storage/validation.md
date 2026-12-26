@@ -188,14 +188,43 @@ and both one-sided 95% bounds passed for each metric on this host.
 | Wall | 13.7234 | 13.9335 | 1.0133 | 1.0031 | 1.0151 | 1.0037 | 1.0240 | 1/1.03 to 1.03 |
 | Coordinator CPU | 2.6397 | 2.6385 | 1.0018 | 1.0045 | 1.0021 | 0.9954 | 1.0075 | 1/1.05 to 1.05 |
 
-The short design gives 12 routine saves and 12 restores per arm.
-Each p95 result is inconclusive below 100. Run the [longer CPU
-pilot](#workstation-with-podman) to check these latencies. Allow about
-8.5 times the previous replay time, excluding the image build. The
-reported wall medians imply about 24 minutes inside the timed windows
-alone. Process startup, fixture creation and restore add time.
+The short design gave 12 routine saves and 12 restores per arm. Both
+p95 results were inconclusive below the minimum of 100. Keep the short
+observations separate from the longer pilot.
 
-This resolves the short timing check only on the workstation. Keep the
-reference active. The instrumented workload still needs calibration,
-including mature reads, both arrival patterns and sustained learning
-in the final interval. Neither pilot compares storage formats.
+### Workstation latency retest
+
+The operator supplied a second same-build summary from the [longer paced
+CPU pilot](#workstation-with-podman). Increasing the number of replays
+from two to 17 per arm in each of six pairs gave 204 runs. Each arm now
+has 102 observations of each operation. Time and CPU still use six paired
+totals. The table gives medians of those totals in seconds and operation
+p95s in milliseconds. Order and bound columns are B/A ratios.
+
+| Metric | A | B | Ratio | AB | BA | Lower | Upper | Calibration |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Wall (s) | 120.3884 | 120.6432 | 1.0072 | 1.0051 | 0.9842 | 0.9908 | 1.0248 | Within 3% |
+| Coordinator CPU (s) | 22.4959 | 22.5911 | 1.0053 | 1.0044 | 1.0033 | 1.0012 | 1.0099 | Within 5% |
+| Routine save p95 (ms) | 92.64 | 84.76 | 0.9150 | 1.2504 | 0.8307 | 0.8307 | 1.5219 | Inconclusive |
+| Restore p95 (ms) | 246.52 | 259.29 | 1.0518 | 1.0285 | 1.0306 | 0.9718 | 1.0893 | Inconclusive |
+
+Both orders and both one-sided 95% bounds must fall between 1/1.05
+and 1.05 for each latency. Save p95 was higher in the second position
+in both orders, by 25.0% for AB and 20.4% for BA (the reciprocal of the
+BA ratio). Restore p95 differed by 12.77 ms. Both restore order ratios
+were in range, but the upper bound exceeded 1.05. The pooled p95 ratio
+uses both full samples and can differ from both order ratios.
+
+Each order has three pairs and 51 observations per arm. Nearest-rank
+p95 selects the third slowest value within each order and the sixth
+slowest overall. Resampling keeps the paired blocks intact. The summary
+alone cannot distinguish a few isolated stalls from a consistent position
+effect. Neither pilot measures a storage change or HIP training.
+
+**Paused for [operator direction](contracts/measurement.md#unresolved-thresholds).**
+Keep the baseline and existing margins. The recommended next step is to
+inspect the saved `paced/raw.jsonl` privately by pair, execution position
+and replay index. Check whether slow operations cluster in particular
+runs. Preserve all samples. Avoid rerunning an unchanged pilot to obtain
+a pass. Mature reads, burst arrivals and sustained learning in the final
+interval still require instrumented calibration before candidate timing.
