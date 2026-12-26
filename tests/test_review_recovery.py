@@ -770,14 +770,10 @@ def test_attestations_share_originals_across_two_activations(catalog, tmp_path, 
         fill(old, [(8, ADD), (12, INDEX)], rules=["add-zero"], entries=entries[:-1])
         fill(old, [(14, INDEX)], entries=entries[-1:])
         assert old.db.execute("SELECT repeats FROM discovery_totals").fetchone() == (len(entries)-1,)
-        start = matching.FittedBatch.start
 
-        def frozen(batch, *, prepare=True):
-            if prepare:
-                pytest.fail("attestation prepared a new guest runtime")
-            return start(batch, prepare=False)
+        def no_execution(*args, **kwargs):
+            pytest.fail("attestation prepared a new guest runtime")
 
-        monkeypatch.setattr(matching.FittedBatch, "start", frozen)
         for before, after in ((old, current), (current, new)):
             source = SimpleNamespace(db=before.db, publisher=before.publisher, receipt={"model_version": 22})
             if before is current:
@@ -785,7 +781,9 @@ def test_attestations_share_originals_across_two_activations(catalog, tmp_path, 
                     pytest.fail("reopened all origins to read one attested receipt")
 
                 monkeypatch.setattr(before.publisher, "verdict", no_reopen)
-            report = migration._rebuild(source, after, after.worker.verifier.reader)
+            with monkeypatch.context() as guard:
+                guard.setattr(_native.CatalogIndex, "start", no_execution)
+                report = migration._rebuild(source, after, after.worker.verifier.reader)
             assert report["events"] == 2 * len(entries) - 1
             assert after.db.execute("SELECT count(*) FROM fitted_proposals").fetchone() == (3,)
             assert after.db.execute("SELECT count(*) FROM selection_history").fetchone() == (3,)
@@ -802,7 +800,6 @@ def test_attestations_share_originals_across_two_activations(catalog, tmp_path, 
             rows = list(review.sources(after.db, "both"))
             assert len(rows) == report["events"]
             assert all(state == "reusable" for _, _, state in rows)
-        monkeypatch.setattr(matching.FittedBatch, "start", start)
         fill(new, [(18, INDEX)], entries=entries)
         assert new.db.execute("SELECT repeats FROM discovery_totals").fetchone() == (len(entries),)
         assert sum(event["kind"] == "repeat" for event in membership_events(new.publisher.db)) == len(entries)
