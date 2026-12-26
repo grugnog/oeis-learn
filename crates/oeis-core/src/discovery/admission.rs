@@ -72,7 +72,11 @@ mod bindings {
     use super::*;
     use crate::discovery::store::{sqlite_error, Store};
     use pyo3::{exceptions::PyValueError, prelude::*};
-    use rusqlite::{params, types::ValueRef, OptionalExtension};
+    use rusqlite::{
+        params,
+        types::{ToSqlOutput::Borrowed, ValueRef},
+        OptionalExtension,
+    };
 
     #[pyfunction]
     fn admit_proposals(
@@ -125,7 +129,7 @@ mod bindings {
                             ValueRef::Null
                         };
                         let prior = seen
-                            .query_row([key], |r| {
+                            .query_row([Borrowed(key)], |r| {
                                 Ok(r.get_ref(0)? == digest && r.get_ref(1)? == saved)
                             })
                             .optional()
@@ -136,7 +140,7 @@ mod bindings {
                             }
                             Ok(false)
                         } else {
-                            add.execute(params![key, digest, saved])
+                            add.execute(params![Borrowed(key), Borrowed(digest), Borrowed(saved)])
                                 .map_err(sqlite_error)?;
                             Ok(true)
                         }
