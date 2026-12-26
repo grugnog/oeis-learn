@@ -8,13 +8,17 @@
 
 **Input** Fit historical discovery and continued training on the workstation.
 Can we remember which catalog a program was checked against and retain just
-the matches? Keep training fast, preserve the science and protect restart.
+the matches? Preserve the science and restart behavior. Show whether a
+smaller save can sustain or improve the rate of useful work, including
+when a researcher resumes a mature run.
 
 **Goal** An operator can estimate the space needed before starting a long
 import, finish it once and continue training with much slower disk growth.
 A researcher can still explain every decision and reproduce a saved run.
-The numerical targets below are proposed acceptance criteria. Implementation
-and measurements on the full workstation save are outstanding.
+The numerical targets below are proposed acceptance criteria. A claim
+of equal performance needs a bounded comparison. A claim of improvement
+needs a demonstrated gain. Implementation and measurements on the full
+workstation save are outstanding.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -28,7 +32,7 @@ disk. During training they need to see which costs will keep growing.
 the rebuild alone. Optimizing a small component could leave the problem intact.
 
 **Independent Test** Compare the forecast and category totals to a measured
-small import with separate work and destination volumes. Repeat with a late
+small import with separate temporary and destination volumes. Repeat with a late
 cluster of unusually long records and with a nearly full device.
 
 **Acceptance Scenarios**
@@ -41,13 +45,17 @@ cluster of unusually long records and with a nearly full device.
 3. **Given** two complete training intervals, **when** their sizes are compared,
    **then** show growth per attempt, per completed check, per hour and per save
    with transient, reclaimable and retained bytes separated.
+4. **Given** enough space for import but too little for the following save,
+   **when** assessing readiness, **then** report the limiting phase and
+   remaining training time under measured growth. If growth is unknown,
+   withhold the duration estimate and explain what observation is missing.
 
 ### User Story 2 - Bring forward the historical archive once (Priority P1)
 
 The operator needs to carry the original evidence into a new save. Thousands
 of events may share the same index sequence, prompt, program or history.
-They should pay for each unique value once within an archive, plus the
-information identifying each occurrence.
+Preserve every occurrence while avoiding unnecessary copies within and
+across subsequent conversions.
 
 **Why this priority** 39,618 of the last 40,100 observed events qualified for
 reuse. Removing failed comparisons would leave this cost largely intact.
@@ -69,6 +77,13 @@ existing import policy. Install, restore and repeat on a changed catalog.
    it reuses the approved work, validates the installed save independently
    and leaves the source unchanged. Any changed input or mismatched approval
    prevents installation.
+4. **Given** a stopped current run with pending work and failed attempts,
+   **when** only its storage changes, **then** the catalog, rules, generation,
+   review positions, pending work and next decisions remain identical.
+   Repeating the conversion preserves the same logical event count.
+5. **Given** a different catalog, **when** activating its rules, **then**
+   reassess each affected claim, distinguish newly required checks from
+   completed ones and leave earlier evidence replayable.
 
 ### User Story 3 - Keep training growth proportional to new evidence (Priority P1)
 
@@ -102,15 +117,19 @@ reward and subsequent model update to the reference. Change one input at a time.
 5. **Given** repeated attempts and an exact retry, **when** one origin is
    withdrawn, **then** distinct attempts retain their original order, credit
    and support. The retry adds nothing. Independent support still counts.
+6. **Given** the same request for one result or a page of donors, **when**
+   unrelated history grows, **then** the answer keeps its order and
+   multiplicity. Loading details is confined to requested records and
+   their dependencies.
 
-### User Story 4 - Save and recover without multiplying history (Priority P2)
+### User Story 4 - Preserve recovery as history grows (Priority P1)
 
 A run can outlive many checkpoints. A new save should avoid unnecessarily
-copying old evidence. Either of the newest two complete recovery points must
-remain usable even if a newly written component is lost.
+copying old evidence. Both recent recovery points must be usable independently before damage.
+Losing one new storage component must leave a complete recovery point.
 
-**Why this priority** Copies multiply the cost of large working sets. Changes
-to the backup mechanism need separate evidence that recovery remains reliable.
+**Why this priority** Preserving recovery is mandatory for every change.
+Further reductions in backup size are optional and require separate proof.
 
 **Independent Test** Save five generations with mostly unchanged history, inject
 failure during save and reclamation, damage a new component, move the complete
@@ -127,6 +146,36 @@ save away from its source and resume from each retained generation.
    **when** maintenance runs, **then** everything reachable remains readable.
    Unverifiable state blocks reclamation.
 
+### User Story 5 - Decide whether the smaller save keeps pace (Priority P1)
+
+A maintainer needs to know whether the workstation makes as much progress
+after the change, including on a large existing run. A fast first minute
+could hide a growing queue, slower saves or long waits for the next update.
+
+**Why this priority** The observed import slowed markedly as it grew.
+Users pay for the complete run, including waits, storage maintenance and
+recovery. A storage gain alone cannot justify a slower training loop.
+
+**Independent Test** Compare the current release to itself and to controlled
+changes that delay work, leave checks pending or omit a save. Repeat on a
+populated save. Verify that only comparable runs can support a decision.
+
+**Acceptance Scenarios**
+
+1. **Given** identical starting conditions and completed work, **when** the
+   comparison finishes, **then** show elapsed time, checks and updates per
+   hour, active and waiting time, slow loads, save pauses and recovery
+   separately for each workload, including late in the run.
+2. **Given** faster submissions but omitted replies, altered results, fewer
+   applied updates or outstanding maintenance, **when** comparing runs,
+   **then** refuse a performance claim and identify the first discrepancy.
+3. **Given** an apparent gain with too few observations, inconsistent
+   results by run order or an untested target machine, **when** reporting
+   readiness, **then** identify what remains unproven. Distinguish sustained
+   performance within the allowed margin from demonstrated improvement.
+4. **Given** a fast fresh run and a slower mature one, **when** reviewing
+   results, **then** an average across the two cannot conceal the regression.
+
 ### Edge Cases
 
 - Negative, gapped, enormous or repeated layouts, truncated legacy checks,
@@ -139,6 +188,9 @@ save away from its source and resume from each retained generation.
   blocked rewrite, independent witnesses, a withdrawal followed by repair.
 - Low space on a separate temporary volume, changed inbox during preview,
   concurrent save or reader, lost shared object and interrupted cleanup.
+- No completed checks or updates in a time window, bursts after long idle
+  periods, cold restart, delayed feedback, background cleanup after exit,
+  or earlier generations that no longer fit in memory.
 
 ## Requirements *(mandatory)*
 
@@ -161,7 +213,8 @@ save away from its source and resume from each retained generation.
   rebuilding decisions, independent restore and rollback. Isolate older approvals.
 - **FR-006** A visible miss can be inferred only inside a proven completed
   domain with identical immutable inputs and rules. Preserve survivors, gaps,
-  exclusions by reason and unfinished checks. Never require a row per miss.
+  exclusion counts by reason and unfinished checks. Outside a completed screen,
+  absence never proves a miss.
 - **FR-007** Retain exact attempt identity, order, delivery conflicts, original
   and selected programs, lineage, scores, donor and rewrite evidence, independent
   support and settled outcomes, including ineligible ones. Share repeated values.
@@ -177,6 +230,19 @@ save away from its source and resume from each retained generation.
 - **FR-011** Keep the exact executable bytes once per distinct shared program.
   Bind each use to its original constants, rules and execution environment.
   A listing or progress report must avoid loading unrelated executables.
+- **FR-012** Include the next routine save and a stated period of continued
+  training in the capacity assessment. Identify the limiting device, reserve,
+  uncertainty and time to the next space constraint.
+- **FR-013** Distinguish a storage-only conversion from a change of catalog
+  or rules. Preserve every logical record and generation in the first case.
+  In the second, authenticate earlier evidence before granting current credit.
+- **FR-014** Compare fresh and mature runs, ordinary and burst arrivals,
+  cold and warm reads, and earlier and later intervals separately. Measure
+  completions, applied learning steps, waiting and pending work. Reject
+  comparisons that change the work, release rules or durable outcomes.
+- **FR-015** Report whether each workload improved, met the permitted margin,
+  regressed or lacks sufficient evidence. Retain the observations, inputs,
+  decision rules and reasons needed to reproduce the result.
 
 ### Key Entities
 
@@ -187,6 +253,8 @@ save away from its source and resume from each retained generation.
   its chronology, recipients and later changes in standing.
 - **Recovery point** binds the learner and outstanding work to their complete
   evidence. **Capacity report** describes where and when these bytes are needed.
+- **Comparison** relates a reference run to a candidate using the same inputs,
+  work, observation boundaries and acceptance criteria.
 
 ## Success Criteria *(mandatory)*
 
@@ -194,7 +262,9 @@ save away from its source and resume from each retained generation.
 
 - **SC-001** Reconcile every measured file without double counting, label any
   unattributed bytes and cover actual peaks on held-out runs with the reported
-  upper estimate. Under injected pressure, zero partial installations or lost saves.
+  upper estimate, including the next save. The training horizon must be
+  supported by measured growth or explicitly unknown. Under injected
+  pressure, zero partial installations or lost saves.
 - **SC-002** On the agreed positive-heavy legacy fixture, reduce retained
   discovery bytes per imported event by at least 75% versus the reference.
   The full 29,970,545-event run must also fit every measured phase with its
@@ -204,15 +274,28 @@ save away from its source and resume from each retained generation.
   growth on the all-unique control. Report whole-run space and growth per hour.
 - **SC-004** Across fixed inputs, zero missing or extra events, changed
   decisions, lost obligations, double credits, leaked reserved information or
-  changes in the next deterministic training steps. Every recovery test passes.
+  changes in the next deterministic training steps. A second storage-only
+  conversion adds zero logical occurrences. Every recovery test passes.
 - **SC-005** Demonstrate a one-sided 95% upper bound of 1.03 or less on the
   ratio of candidate to reference elapsed time for equal training work through
   drain and save. Limit increases in coordinator CPU per unit of work, 95th
   percentile save pause and restore time to 5% each. Report migration time
-  separately and require no slowdown on comparable imports.
+  separately and require no slowdown on comparable imports. Apply these
+  limits separately to fresh and mature runs on the intended hardware.
 - **SC-006** For the optional checkpoint change, reduce peak incremental save
   space by at least 30% on the five-save workload with all recovery guarantees
   intact. Keep the existing backup strategy if this gate fails.
+- **SC-007** On matched fixed-duration training runs, demonstrate a one-sided
+  95% lower bound of at least 0.97 on both completed recipient checks per
+  hour and applied learning steps per hour relative to the reference.
+  Include final backlog drain in the matching equal-work comparison.
+- **SC-008** On a mature save, keep the 95th percentile time to load one
+  result or a requested donor page within 5% of the reference for each
+  operation. Return exactly the same records in order.
+- **SC-009** Every controlled comparison with missing work, an omitted
+  save, a changed result or insufficient evidence must withhold approval.
+  Claim an improvement only when the confidence bound clears parity and
+  both run orders agree. Publish all required comparisons, including losses.
 
 ## Assumptions
 
@@ -220,4 +303,8 @@ The operator can keep a stopped source and supply its authenticated catalog.
 The reported archive size is approximate. Actual per-device space, data mix and
 training growth need measurement. No change to discovery policy, search,
 eligibility, retention period, model, hardware or checkpoint cadence is assumed.
-The [plan](plan.md) defines the comparison workloads and staged adoption gates.
+Use the existing training schedule. Compare useful rates only on windows
+that actually exercise both checks and learning. A zero reference rate
+requires a longer or different representative workload. A 24-hour horizon
+is proposed for the initial capacity report, with the next save shown
+separately. The [plan](plan.md) defines workloads and adoption gates.

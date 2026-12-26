@@ -2,6 +2,7 @@
 
 **Created** 2026-12-25 · [Feature](../spec.md) · [Plan](../plan.md)
 
+**Purpose** Check completeness and testability before planning.
 This review covers design readiness. Implementation tests and performance
 measurements remain open in the [task list](../tasks.md).
 
@@ -18,17 +19,34 @@ measurements remain open in the [task list](../tasks.md).
 - [x] Each requirement has an observable acceptance test.
 - [x] Measurable outcomes include storage, time, capacity and recovery.
 - [x] Success criteria do not prescribe implementation technology.
-- [x] Acceptance scenarios cover preflight, migration, training and recovery.
+- [x] Acceptance scenarios cover preflight, migration, training, recovery and performance decisions.
 - [x] Edge cases include incomplete coverage, changed inputs and damage.
 - [x] Scope preserves existing science, history and restart behavior.
 - [x] Assumptions and external dependencies are identified.
 
 ## Feature readiness
 
-- [x] The verification matrix maps all requirements and outcomes to work.
+- [x] Each requirement has a testable outcome in the specification.
 - [x] Primary workflows have independent tests and a fallback.
-- [x] The plan defines how to demonstrate each proposed target.
+- [x] The specification defines how to judge each proposed target.
 - [x] Operational and technical choices are separated from user requirements.
+
+## Review notes
+
+The initial review found three gaps. The second review passed all 16
+checklist items after these revisions.
+
+- US1 previously ended at “per hour and per save”. It could declare
+  success just before the next save ran out of space. FR-012 and SC-001
+  now cover the next save and the period of continued training.
+- US2's “repeat on a changed catalog” left storage-only conversion
+  ambiguous. FR-013 and SC-004 separate these operations and test
+  repeated conversion with unfinished and unsuccessful work.
+- SC-005 covered “equal training work through drain and save” without
+  testing sustained learning or the cost of retrieving individual records.
+  US5 and SC-007–009 cover steady rates, mature reads, invalid comparisons
+  and inconclusive runs. US4 makes fallback mandatory even when the
+  optional backup optimization is declined.
 
 ## Verification matrix
 
@@ -41,4 +59,7 @@ measurements remain open in the [task list](../tasks.md).
 | FR-007, FR-008 | Delivery, support, edits, scoring, credit, review and repair | T035–T036, T040–T046 | SC-003, SC-004 |
 | FR-009 | Damage, independent recovery, pins and reclamation | T047–T053 | SC-004, SC-006 |
 | FR-010 | Matched baseline, performance gates and combined release | T001–T007, T033, T046, T049, T053–T056 | SC-001–SC-006 |
-| FR-011 | Binary equality, binding identity and bounded reads | T015, T019–T025, T037, T041–T044 | SC-002–SC-005 |
+| FR-011 | Binary equality, binding identity and bounded reads | T015, T019–T025, T037, T041–T044 | SC-002–SC-005, SC-008 |
+| FR-012 | Next save, available time and unknown growth | US1 scenario 4 | SC-001 |
+| FR-013 | Conversion repeated without policy change versus reassessment | US2 scenarios 4–5 | SC-004 |
+| FR-014, FR-015 | Matched work, sustained rates and honest release decision | US5 scenarios 1–4 | SC-005, SC-007, SC-008, SC-009 |
