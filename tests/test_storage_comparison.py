@@ -194,6 +194,43 @@ def test_trace_counts_only_new_work_and_uses_the_indexed_counter(opening):
             publisher.publish(1)
 
 
+def test_live_diagnostic_rejects_mismatched_work_and_uses_whole_save_intervals():
+    from scripts.profile_storage import summarize_live
+
+    row = dict(wall=10., cpu=7., restore=3., peak_bytes=900, image_bytes=100, recovery_bytes=700,
+               training=dict(steps=10, fresh=20, chain="original"), save_ns=[10**9]*5)
+    trial = dict(row, wall=8., image_bytes=80, recovery_bytes=560)
+    result = summarize_live(row, trial)
+    assert result["steps_hour"] == 4500 and result["checks_hour"] == 9000
+    assert result["save_seconds"] == 5 and result["image_bytes"] == 80
+    for change in (dict(training=dict(row["training"], chain="changed")),
+                   dict(training=dict(row["training"], fresh=19)), dict(save_ns=[1]*4)):
+        with pytest.raises(ValueError):
+            summarize_live(row, dict(trial, **change))
+
+
+@pytest.mark.serial
+def test_live_trial_through_five_real_checkpoints(tmp_path):
+    import sys
+    from scripts.profile_storage import measure, live_env, summarize_live
+
+    reference = None
+    for variant in ("original", "combined-parallel"):
+        root = tmp_path / variant
+        root.mkdir()
+        row = measure(sys.executable, root, "live", env=live_env(),
+                      settings=dict(variant=variant, repeats=1, updates=1))
+        if reference is None:
+            reference = row
+        result = summarize_live(reference, row)
+        assert result["steps_hour"] > 0 and result["checks_hour"] > 0
+        assert row["training"]["attempts"] == 80 and row["training"]["steps"] >= 5
+        assert row["recovery_bytes"] >= row["image_bytes"] * 2
+        assert all(x > 0 for x in row["save_ns"])
+        assert len(row["checkpoint_phases"]) == 5
+        assert all("verify_ranges" in phases for phases in row["checkpoint_phases"][2:])
+
+
 @pytest.mark.serial
 @pytest.mark.parametrize(("depth", "mode", "duration"), [(0, "paced", None), (10, "burst", 5.)])
 def test_end_to_end_cpu_control(tmp_path, depth, mode, duration):
@@ -299,7 +336,7 @@ def test_legacy_pilot_requires_same_mode_throughout(tmp_path):
     assert report()["decision"] == "inconclusive"
 
 
-@pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure", "latency", "invalid", "extra"])
+@pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure", "latency", "live", "invalid", "extra"])
 def test_podman_cpu_pilot(tmp_path, case):
     import os
     import subprocess
@@ -351,7 +388,8 @@ fi
 """)
     for tool in (python, podman):
         tool.chmod(0o755)
-    args = {"latency": ["--latency"], "invalid": ["--typo"], "extra": ["--latency", "extra"]}.get(case, [])
+    args = {"latency": ["--latency"], "live": ["--live"], "invalid": ["--typo"],
+            "extra": ["--latency", "extra"]}.get(case, [])
     proc = subprocess.run(["bash", str(repo / "scripts/pilot-storage.sh"), *args], cwd=tmp_path,
                           capture_output=True, text=True, env=env, timeout=15)
     if case in ("invalid", "extra"):
@@ -366,6 +404,13 @@ fi
     for name in ("scripts", "tests"):
         assert f"src={repo}/{name},dst=/opt/oeis-learn/{name},readonly" in calls
     assert "PYTHONPATH=/opt/oeis-learn/tests" in calls
+    if case == "live":
+        assert proc.returncode == 0, proc.stderr
+        work, = tmp_path.glob("oeis-storage-live.*")
+        assert f"-m scripts.profile_storage {work}/trial --live-trial --repeat 2" in calls.splitlines()
+        assert not any(line.startswith("-m scripts.compare_storage ") for line in calls.splitlines())
+        assert not list(tmp_path.glob("oeis-storage-pilot.*"))
+        return
     work, = tmp_path.glob("oeis-storage-pilot.*")
     repeat = 17 if case == "latency" else 2
     assert f"-m scripts.profile_storage {work}/paced --repeat {repeat}" in calls.splitlines()

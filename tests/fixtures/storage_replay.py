@@ -255,6 +255,86 @@ def execute(base, mode="paced", *, depth=0, duration=None, audit=False):
     return stats
 
 
+def live_trial(base, variant, repeats, updates):
+    """Five equal waves on a disposable run, including real optimizer updates."""
+    from fixtures.drivers import drain_run
+    from fixtures.storage_oracle import digest
+    from oeis_learn import compact, training_snapshot
+    from oeis_learn.run import Run
+
+    if variant not in ("original", "receipts", "steps", "combined", "combined-parallel"):
+        raise ValueError("unknown live trial")
+    if not 1 <= repeats <= 4 or updates < 1:
+        raise ValueError("need 1–4 copies per fit and positive updates")
+    root, requests = coordinator_inputs(base, "small")
+    state = base / "state"
+    options = dict(seed=8181, fast_workers=1, solver_workers=1, check_workers=1)
+    trace = Trace()
+    with Run(root, state, "cpu", **options) as run:
+        if variant != "original":
+            compact.enable_live_trial(run.archive.db, receipts=variant != "steps", steps=variant != "receipts")
+        run.archive.points.range_workers = 2 if variant == "combined-parallel" else 1
+        trace.attach(run)
+        start, cpu = time.monotonic(), time.process_time()
+        for wave in range(5):
+            # Keep each producing cursor distinct, including identical fits.
+            batch = []
+            for i in range(16 * wave, 16 * (wave + 1)):
+                for copy in range(repeats):
+                    cursor = 1 + i * repeats + copy
+                    batch.append(dict(requests[i], cursor=cursor, rng_ref=f"seed/8/{cursor}"))
+            run.archive.enqueue(batch)
+            run.advance_evaluation([])
+            drain_run(run)
+            for _ in range(updates):
+                run.update_learner(8, 8)
+            if wave < 4:
+                run.save()
+        # The fifth publication is the normal stop, including the final drain.
+    wall, cpu = time.monotonic() - start, time.process_time() - cpu
+    saves = list(run.timing.publications)
+    if ([s["generation"] for s in saves] != list(range(1, 6))
+            or any(s["outcome"] != "complete" for s in saves)
+            or any("verify_ranges" not in s["phases"] for s in saves[2:])):
+        raise ValueError("missing save or incomplete rotation")
+
+    # Keep the readback and independent replay outside the training clock.
+    t = time.monotonic()
+    resumed = Run(root, state, "cpu", **options)
+    try:
+        restore = time.monotonic() - t
+        archive = resumed.archive
+        points = archive.points
+        stats = archive.stats()
+        attempts, = archive.db.execute("SELECT count(*) FROM proposals_seen").fetchone()
+        steps = resumed.training_metrics["optimizer_steps"]
+        fresh = stats["new_verdicts"]
+        if (archive.generation != 5 or archive.rejected or resumed.ready_fits or stats["pending"]
+                or stats["pending_visible"] or resumed.worker_failures or steps < updates * 5
+                or attempts != repeats * 80 or trace.points[-1][1:] != (fresh, steps)):
+            raise ValueError("changed endpoint or incomplete live trial")
+        cuts = []
+        for number in range(1, 6):
+            marker, _ = points.record(number, require_learner=number >= 4)
+            if (points.root / marker["work"]).is_file() != (number >= 4):
+                raise ValueError("unexpected standalone image inventory")
+            cuts.append((marker["inputs"]["roots"], marker["step_history"]))
+        first = training_snapshot.learning_step(archive.db, 1)
+        last = training_snapshot.learning_step(archive.db, steps)
+        if not first or not last or cuts[-1][0] != trace.replay():
+            raise ValueError("live replay changed a root or dropped a step")
+        training = dict(steps=steps, fresh=fresh, attempts=attempts, chain=digest([cuts, first, last]),
+                        learner=digest(resumed.learner.capture()), rng=digest(resumed.learning_rng.getstate()))
+        image_bytes = (points.root / points.head["work"]).stat().st_size
+        recovery_bytes = sum(p.stat().st_blocks * 512 for p in points.root.rglob("*") if p.is_file())
+    finally:
+        resumed.close()
+    return dict(variant=variant, training=training, wall=wall, cpu=cpu, restore=restore,
+                image_bytes=image_bytes, recovery_bytes=recovery_bytes,
+                save_ns=[s["end_ns"] - s["start_ns"] for s in saves],
+                checkpoint_phases=[s["phases"] for s in saves])
+
+
 def read_block(base, operation, repeats):
     """One cold process, followed by warm requests. Leave the OS cache alone."""
     from oeis_learn.run import Run
@@ -300,7 +380,7 @@ if __name__ == "__main__":
     if sys.argv[2] == "read":
         (base / "read.json").write_text(json.dumps(read_block(base, **settings)))
         sys.exit(0)
-    report = execute(base, sys.argv[2], **settings)
+    report = live_trial(base, **settings) if sys.argv[2] == "live" else execute(base, sys.argv[2], **settings)
     report['revision'] = _native.build_revision()
     child = resource.getrusage(resource.RUSAGE_CHILDREN)
     report.update(children=child.ru_utime + child.ru_stime,

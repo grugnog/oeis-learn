@@ -141,9 +141,10 @@ def measure(python, directory, mode, *, settings=None, env=None):
     if proc.returncode:
         raise ValueError((directory / "log").read_text()[-2000:])
     row = json.loads((directory / "report").read_text())
+    saves = [ns / 1e9 for ns in row["save_ns"]] if mode == "live" else [row["routine"], row["final"]]
     row.update(tree_cpu=row["process"] + row["children"], samples=samples,
                peak_bytes=max(s[1] for s in samples), minimum_free=min(s[2] for s in samples),
-               device=directory.stat().st_dev, saves=[row["routine"], row["final"]])
+               device=directory.stat().st_dev, saves=saves)
     return row
 
 
@@ -229,6 +230,53 @@ def freeze(output, python, candidate, seconds, repeat, pairs, *, env):
 THREADS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "RAYON_NUM_THREADS")
 
 
+def live_env():
+    tests = Path(__file__).resolve().parents[1] / "tests"
+    return dict(os.environ, **dict.fromkeys(THREADS, "1"), PYTHONHASHSEED="0", OEIS_PHASE_TIMING="summary",
+                PYTHONPATH=os.pathsep.join(filter(None, (str(tests), os.environ.get("PYTHONPATH")))))
+
+
+def summarize_live(reference, row):
+    """Compare only identical logical runs. No diagnostic arm can pass a gate."""
+    if row["training"] != reference["training"]:
+        raise ValueError("unmatched live work, history, model or RNG")
+    if any(len(r["save_ns"]) != 5 or min(r["save_ns"]) <= 0 for r in (reference, row)):
+        raise ValueError("expected five complete saves")
+    return dict(steps_hour=row["training"]["steps"] * 3600 / row["wall"],
+                checks_hour=row["training"]["fresh"] * 3600 / row["wall"],
+                save_seconds=sum(row["save_ns"]) / 1e9,
+                **{k: row[k] for k in ("wall", "cpu", "restore", "peak_bytes", "image_bytes", "recovery_bytes")})
+
+
+def live_trials(output, rounds, repeats, updates):
+    """Run one arm at a time. Retain diagnostics privately, including failures."""
+    if rounds < 1 or updates < 1:
+        raise ValueError("need positive rounds and updates")
+    variants = ("original", "receipts", "steps", "combined", "combined-parallel")
+    output.mkdir(mode=0o700)
+    env = live_env()
+    reference = None
+    with (output / "live.jsonl").open("x") as out:
+        for iteration in range(rounds):
+            for variant in (variants[::-1] if iteration % 2 else variants):
+                settings = dict(variant=variant, repeats=repeats, updates=updates)
+                row = {}
+                try:
+                    with tempfile.TemporaryDirectory(dir=output) as temp:
+                        row = measure(sys.executable, Path(temp), "live", settings=settings, env=env)
+                    if reference is None:
+                        reference = row
+                    result = summarize_live(reference, row)
+                except BaseException as exc:
+                    print(json.dumps(dict(row, settings=settings, iteration=iteration, excluded=str(exc))),
+                          file=out, flush=True)
+                    raise
+                print(json.dumps(dict(row, settings=settings, iteration=iteration), allow_nan=False),
+                      file=out, flush=True)
+                os.fsync(out.fileno())
+                print(json.dumps(dict(variant=variant, iteration=iteration, diagnostic=result)), flush=True)
+
+
 def throttle():
     try:
         return {k: int(v) for k, v in (r.split() for r in Path("/sys/fs/cgroup/cpu.stat").read_text().splitlines())}
@@ -296,6 +344,9 @@ if __name__ == "__main__":
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--database", action="store_true", help="inspect a stopped SQLite copy")
     operation.add_argument("--matrix", action="store_true", help="record all strata on two installed builds")
+    operation.add_argument("--live-trial", action="store_true", help="diagnose live layouts across five saves")
+    parser.add_argument("--copies", type=int, choices=range(1, 5), default=2, help="live trial cursors per fit")
+    parser.add_argument("--updates", type=int, default=4, help="extra optimizer updates per live trial save")
     parser.add_argument("--repeat", type=int, help="independent blocks per arm (pilot 1, matrix 17)")
     parser.add_argument("--pairs", type=int, choices=(12, 24, 48), default=48)
     parser.add_argument("--seconds", type=float, default=5)
@@ -306,6 +357,8 @@ if __name__ == "__main__":
         args.repeat = 17 if args.matrix else 1
     if args.database:
         print(json.dumps(database_cut(args.output), sort_keys=True))
+    elif args.live_trial:
+        live_trials(args.output.resolve(), args.repeat, args.copies, args.updates)
     elif args.matrix:
         print(json.dumps(matrix(args.output.resolve(), args.candidate_python, args.seconds, args.repeat,
                                 args.pairs, args.calibration), sort_keys=True))

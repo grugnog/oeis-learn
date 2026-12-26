@@ -113,10 +113,10 @@ cold caches and failures through training and restore (FR-006–008,
 FR-010–011, FR-014, SC-003–005, SC-007–009).
 
 - [ ] T044 [P] [US3] Add zero-hit, incomplete screen, hidden failure, missing origin scores, changed inputs, eviction and cold restart cases in `tests/test_evaluation_recovery.py`.
-- [ ] T045 [P] [US3] Test legacy compressed retry digests, failed fits, changed delivery, distinct original bindings and stable proposal order in `tests/test_proposal_receipts.py`.
+- [X] T045 [P] [US3] Test legacy compressed retry digests, failed fits, changed delivery, distinct original bindings and stable proposal order in `tests/test_proposal_receipts.py`.
 - [ ] T046 [P] [US3] Verify no Cartesian expansion, correct independent support, intermediate credit, withdrawal, review and repair in `tests/test_publication.py` and `tests/test_rewrite_failures.py`.
 - [ ] T047 [P] [US3] Add counted metadata and batched detail reads, random replay, donor ordering and changed-key cache invalidation in `tests/test_storage_loading.py`. Scale to 10,000 structures on the requested entry, revoke the first and last supplier and check stale generation rejection.
-- [ ] T048 [P] [US3] Test step lookup and prefix replay with changed boundaries, renumbered support, withdrawn evidence and sparse earlier coverage in `tests/test_training_snapshot.py` and `tests/test_learning.py`.
+- [X] T048 [P] [US3] Test step lookup and prefix replay with changed boundaries, renumbered support, withdrawn evidence and sparse earlier coverage in `tests/test_training_snapshot.py` and `tests/test_learning.py`.
 - [ ] T049 [US3] Preserve sparse visible coverage, stable hit order and gap ownership in `crates/oeis-core/src/matching/evaluation.rs` and `crates/oeis-core/src/matching/ranges.rs` per [data-model.md](data-model.md#screen) `Screen.key`, `Screen.coverage` and `Screen.survivors`.
 - [ ] T050 [US3] Measure cross-restart reuse and compare bounded survivor pages with current caches in `src/oeis_learn/evaluation.py` and `src/oeis_learn/tested.py`. Report any increase in net cost at the acceptance checkpoint.
 - [ ] T051 [US3] Implement per-cursor receipt and order preservation in `crates/oeis-core/src/discovery/admission.rs` and `src/oeis_learn/publication.py` per [data-model.md](data-model.md#attempt) `Attempt.delivery` and `Attempt.order`.
@@ -127,6 +127,12 @@ FR-010–011, FR-014, SC-003–005, SC-007–009).
 - [ ] T056 [US3] Compare a shared history boundary to repeated step metadata in `crates/oeis-core/src/discovery/history.rs` and `src/oeis_learn/training_snapshot.py` per [data-model.md](data-model.md#step) `Step.boundary` and `Step.receipt`. Compare original chains, direct reads, total recovery bytes and training cost.
 - [ ] T057 [US3] Measure pinned work, journal and cache overage, request and log growth in `scripts/profile_storage.py`. Test bounded reclaimable cache maintenance in `tests/test_tested_cache.py` and `tests/test_shared_execution.py` without discarding owners.
 - [ ] T058 [US3] Run the paired storage, load, pressure, throughput and endurance matrix. Record individual and combined decisions in `specs/010-reduce-discovery-storage/live.md`.
+
+**Live and checkpoint investigation.** The [five-save experiment](live.md)
+compares binary delivery receipts, a shared step boundary and concurrent
+range writes on disposable runs. T051, T056 and T061–T062 remain open for
+integration and measurements. Keep the current writer and serial rotation
+as defaults.
 
 **Checkpoint** Investigate regressions or lost work and repeat activation
 with live output, including attempts that never produced a verdict.
