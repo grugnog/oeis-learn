@@ -11,6 +11,81 @@ import pytest
 from fixtures.profile import live, published
 
 
+def live_rows():
+    from scripts.profile_storage import LIVE_VARIANTS
+
+    for i, variant in enumerate((*LIVE_VARIANTS, *LIVE_VARIANTS[::-1])):
+        yield dict(variant=variant, iteration=i//5, revision="private", device=7,
+                   settings=dict(variant=variant, repeats=2, updates=4),
+                   training=dict(steps=10, fresh=30, attempts=160, learner="private", rng="seed", chain="same"),
+                   image_bytes=65536, recovery_bytes=262144, peak_bytes=1048576,
+                   cpu=2., wall=10. if i < 5 else 15., restore=.25, save_ns=[10**9]*5,
+                   checkpoint_phases=[dict(sqlite_backup=[10**9, 10**8]) for _ in range(5)])
+
+
+def test_live_diagnosis_pools_time_and_preserves_slow_rounds(tmp_path, capsys):
+    from scripts.diagnose_storage import live_stats, show_live
+
+    rows = list(live_rows())
+    result = live_stats(rows)
+    assert result["original"]["steps_h"] == 20 * 3600 / 25
+    assert result["original"]["checks_h"] == 60 * 3600 / 25
+    assert result["original"]["save_ms"] == 5000
+    assert result["original"]["outside_ms"] == [5000, 10000]
+    assert result["original"]["phases_ms"]["sqlite_backup"] == 5000
+    show_live(result)
+    assert "private" not in capsys.readouterr().out
+    path = tmp_path / "live.jsonl"
+    path.write_text("".join(json.dumps(r)+"\n" for r in rows))
+    before = path.read_bytes()
+    result = subprocess.run([sys.executable, "-BS", "-m", "scripts.diagnose_storage", "--live", str(path)],
+                            cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0 and "combined-parallel" in result.stdout
+    assert "private" not in result.stdout and path.read_bytes() == before
+
+
+def test_live_storage_separates_tables_from_retained_assets(capsys):
+    from scripts.diagnose_storage import live_stats, show_live
+
+    rows = list(live_rows())
+    for r in rows:
+        r["outside_save_ns"] = {"worker_poll": 1000000000, "private": int((r["wall"]-6)*1e9)}
+        r["space"] = dict(allocated={"images": 131072, "learners": 65536, "private": 4096},
+                          tables={"fitted_proposals": {"table": 40960, "indexes": 8192},
+                                  "private": {"table": 4096, "indexes": 0}})
+    report = live_stats(rows)
+    assert report["steps"]["allocated_kib"]["images"] == 128
+    assert report["steps"]["tables_kib"]["fitted_proposals"] == 48
+    show_live(report)
+    out = capsys.readouterr().out
+    assert "worker_poll" in out and "fitted_proposals" in out and "private" not in out
+
+
+@pytest.mark.parametrize("cause", ["missing", "order", "mixed", "duration", "phases", "clock", "work", "excluded"])
+def test_invalid_live_comparisons_fail_closed(cause):
+    from scripts.diagnose_storage import live_stats
+
+    rows = list(live_rows())
+    if cause == "missing":
+        rows.pop()
+    if cause == "order":
+        rows[7], rows[8] = rows[8], rows[7]
+    if cause == "mixed":
+        rows[1]["revision"] = "other"
+    if cause == "duration":
+        rows[1]["wall"] = float("nan")
+    if cause == "phases":
+        rows[1]["checkpoint_phases"][0]["sqlite_backup"][0] += 1
+    if cause == "clock":
+        rows[1]["outside_save_ns"] = {"other": 1000}
+    if cause == "work":
+        rows[-1]["training"]["chain"] = "other"
+    if cause == "excluded":
+        rows[1]["excluded"] = "unmatched"
+    with pytest.raises(ValueError):
+        live_stats(rows)
+
+
 def replays():
     for pair in range(6):
         for position in range(2):

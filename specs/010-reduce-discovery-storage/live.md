@@ -51,6 +51,32 @@ The reopen uses the same process and an unmanaged OS cache. Keep
 thread CPU nanoseconds for each checkpoint phase. Worker CPU contributes
 to process CPU, outside the coordinator thread counters.
 
+## Review a completed trial
+
+From the checkout root, pass the directory printed by the launcher or
+the path to its `live.jsonl` file. This report uses host Python and the
+standard library. It never opens a save.
+
+```bash
+python3 -BS -m scripts.diagnose_storage --live "$work"
+```
+
+The report checks the reversed order, revision, settings, completed work,
+learner, learning RNG and history across rounds. It divides pooled steps
+and fresh verdicts by pooled wall time. It keeps slow rounds and shows
+their time outside the five saves separately. Earlier trials support
+that residual and the checkpoint phase report.
+
+New trials also record exclusive coordinator phases outside saves. Worker
+polling can include waiting for results. A delay outside a save cannot
+be assigned to one of its phases. After the learner process exits, the
+parent counts allocated files once per inode. It separates standalone
+work images, learners, scoring models, archived ranges and manifests.
+Post-shutdown journal sizes exclude transient peaks. Where the host
+SQLite supports `dbstat`, a read-only inspection breaks down the latest
+image by table, including each table's indexes. Those pages are already
+counted in the work images. Fixed pages can dominate small trials.
+
 ## What changes
 
 The [admission path](../../crates/oeis-core/src/discovery/admission.rs)
@@ -71,6 +97,14 @@ Workers compress and sync private files. The owner installs each unique
 range in order, syncs the manifest and directory, then independently
 reads and verifies the ranges. The two latest complete work images stay
 standalone. Retirement still follows durable marker publication.
+
+Checkpoint and migration digests consume the original contiguous CPU
+bytes in logical order, including when checking each independent model.
+The NumPy bridge exposes those bytes directly when available. The
+fallback converts at most 64 KiB of tensor data at a time. Existing
+model and continuation digests retain their encoding. All trial arms
+share this implementation. Compare builds separately to measure its
+effect on training or restoration.
 
 ## Decision
 

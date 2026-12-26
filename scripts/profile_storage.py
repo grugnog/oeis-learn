@@ -11,6 +11,79 @@ import sys
 import tempfile
 import time
 
+LIVE_VARIANTS = ("original", "receipts", "steps", "combined", "combined-parallel")
+
+
+def live_space(state, *, fallback=False):
+    """Account for the disposable state after the replay process has stopped."""
+    from collections import Counter
+    from contextlib import closing
+    import re
+    import sqlite3
+
+    root = state / "recovery"
+    if state.is_symlink() or root.is_symlink():
+        raise ValueError("indirect trial state")
+    markers = sorted(root.glob("*.commit"))
+    if len(markers) != 5 or any(p.is_symlink() for p in markers):
+        raise ValueError("expected five direct checkpoint markers")
+    rows = [json.loads(p.read_bytes()) for p in markers]
+    if ([r["generation"] for r in rows] != list(range(1, 6))
+            or any(not re.fullmatch("[0-9a-f]{64}", r[k]) for r in rows for k in ("work", "learner"))):
+        raise ValueError("unexpected trial image inventory")
+    images = {root / r["work"] for r in rows}
+    learners = {root / r["learner"] for r in rows}
+    allocated, seen = Counter(), set()
+    for path in sorted(state.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("indirect trial asset")
+        if not path.is_file():
+            continue
+        info = path.stat()
+        key = info.st_dev, info.st_ino
+        if key in seen:
+            continue
+        seen.add(key)
+        if path in images:
+            role = "images"
+        elif path in learners:
+            role = "learners"
+        elif path.parent == root / "pages":
+            role = "manifests" if path.suffix == ".json" else "ranges"
+        elif path.parent == root:
+            role = "models" if path.match("model-*.pt") else "markers" if path in markers else "other"
+        elif path.name.startswith("current.sqlite"):
+            role = "live" if path.name == "current.sqlite" else "journal"
+        elif path.name.startswith("cache.sqlite"):
+            role = "cache"
+        else:
+            role = "other"
+        allocated[role] += info.st_blocks * 512
+
+    # This is a breakdown of the latest image, already counted in images.
+    # Never open a second SQLite implementation in the learner process.
+    result = dict(allocated=dict(allocated), tables=None)
+    if fallback:
+        return result
+    image = root / rows[-1]["work"]
+    uri = image.absolute().as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        try:
+            owners = dict(db.execute("SELECT name,tbl_name FROM sqlite_schema WHERE type='index'"))
+            sizes = dict(db.execute("SELECT name,sum(pgsize) FROM dbstat GROUP BY name"))
+        except sqlite3.DatabaseError as exc:
+            if "no such table: dbstat" in str(exc) or "unsafe use of json_extract" in str(exc):
+                return result
+            raise
+    tables = {}
+    for name, size in sizes.items():
+        entry = tables.setdefault(owners.get(name, name), dict(table=0, indexes=0))
+        entry["indexes" if name in owners else "table"] += size
+    result.update(tables=tables, unassigned=image.stat().st_size - sum(sizes.values()))
+    return result
+
 
 def database_cut(path, *, limit=256, fallback=False):
     """Inspect a disposable, stopped copy in an independent Python process."""
@@ -141,6 +214,8 @@ def measure(python, directory, mode, *, settings=None, env=None):
     if proc.returncode:
         raise ValueError((directory / "log").read_text()[-2000:])
     row = json.loads((directory / "report").read_text())
+    if mode == "live":
+        row["space"] = live_space(directory / "state")
     saves = [ns / 1e9 for ns in row["save_ns"]] if mode == "live" else [row["routine"], row["final"]]
     row.update(tree_cpu=row["process"] + row["children"], samples=samples,
                peak_bytes=max(s[1] for s in samples), minimum_free=min(s[2] for s in samples),
@@ -252,7 +327,7 @@ def live_trials(output, rounds, repeats, updates):
     """Run one arm at a time. Retain diagnostics privately, including failures."""
     if rounds < 1 or updates < 1:
         raise ValueError("need positive rounds and updates")
-    variants = ("original", "receipts", "steps", "combined", "combined-parallel")
+    variants = LIVE_VARIANTS
     output.mkdir(mode=0o700)
     env = live_env()
     reference = None

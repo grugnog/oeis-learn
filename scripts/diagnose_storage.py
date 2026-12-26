@@ -5,15 +5,100 @@ import json
 import math
 from pathlib import Path
 import runpy
-from statistics import median
+from statistics import mean, median
 
 from scripts.compare_storage import MIN_TAIL_SAMPLES, _quantile, summarize_pilot
+from scripts.profile_storage import LIVE_VARIANTS
 from scripts.profile_workload import verification_period
 
 # Load the same stdlib-only counter checks as the progress monitor without
 # importing the installed learner, Torch or the native extension.
 benchmark_window = runpy.run_path(str(Path(__file__).resolve().parents[1] /
                                        "src/oeis_learn/discovery_windows.py"))["benchmark_window"]
+
+
+def live_stats(rows):
+    """Pool equal work through all five saves. Keep each round's residual time."""
+    n = len(LIVE_VARIANTS)
+    if not rows or len(rows) % n:
+        raise ValueError("incomplete live rounds")
+    reference = rows[0]
+    work = reference["training"]
+    if (any(type(work[k]) is not int or work[k] <= 0 for k in ("steps", "fresh", "attempts"))
+            or not all(work[k] for k in ("chain", "learner", "rng"))):
+        raise ValueError("missing live work or receipts")
+    arms = {v: [] for v in LIVE_VARIANTS}
+    for i, r in enumerate(rows):
+        iteration, slot = divmod(i, n)
+        v = LIVE_VARIANTS[slot if iteration % 2 == 0 else -1-slot]
+        if ("excluded" in r or r["variant"] != v or r["iteration"] != iteration
+                or r["settings"] != dict(reference["settings"], variant=v)
+                or any(r[k] != reference[k] for k in ("revision", "device", "training"))):
+            raise ValueError("unmatched live comparison")
+        saves, phases = r["save_ns"], r["checkpoint_phases"]
+        if (len(saves) != 5 or len(phases) != 5 or any(type(x) is not int or x <= 0 for x in saves)
+                or any(type(r[k]) not in (int, float) or not math.isfinite(r[k]) or r[k] <= 0
+                       for k in ("wall", "cpu", "restore", "peak_bytes", "image_bytes", "recovery_bytes"))):
+            raise ValueError("invalid counters or durations")
+        for elapsed, costs in zip(saves, phases):
+            if (any(len(pair) != 2 or any(type(x) is not int or x < 0 for x in pair) for pair in costs.values())
+                    or sum(w for w, _ in costs.values()) != elapsed):
+                raise ValueError("inconsistent checkpoint phases")
+        outside = round(r["wall"] * 1e9) - sum(saves)
+        # Original diagnostics only have the aggregate residual.
+        measured = r.get("outside_save_ns", {"unattributed": outside})
+        if (any(type(x) is not int or x < 0 for x in measured.values()) or sum(measured.values()) != outside):
+            raise ValueError("inconsistent training clock")
+        arms[v].append(r)
+    result = {}
+    for v, arm in arms.items():
+        seconds = mean(r["wall"] for r in arm)
+        keys = {k for r in arm for phase in r["checkpoint_phases"] for k in phase}
+        result[v] = dict(
+            steps_h=work["steps"]*3600/seconds, checks_h=work["fresh"]*3600/seconds,
+            save_ms=mean(sum(r["save_ns"]) for r in arm)/1e6,
+            outside_ms=[(round(r["wall"]*1e9)-sum(r["save_ns"]))/1e6 for r in arm],
+            phases_ms={k: mean(sum(p.get(k, (0, 0))[0] for p in r["checkpoint_phases"]) for r in arm)/1e6
+                       for k in keys},
+            **{k: mean(r[k] for r in arm) for k in ("image_bytes", "recovery_bytes", "peak_bytes", "restore", "cpu")})
+        if all("outside_save_ns" in r for r in arm):
+            result[v]["outside_phases_ms"] = {
+                k: mean(r["outside_save_ns"].get(k, 0) for r in arm)/1e6
+                for k in ("worker_poll", "handle_results", "training_draw", "forward_loss", "backward",
+                          "optimizer", "other")}
+        if all("space" in r for r in arm):
+            result[v]["allocated_kib"] = {
+                k: mean(r["space"]["allocated"].get(k, 0) for r in arm)/1024
+                for k in ("live", "journal", "cache", "images", "learners", "models", "ranges", "manifests")}
+            if all(r["space"]["tables"] is not None for r in arm):
+                result[v]["tables_kib"] = {
+                    k: mean(sum(r["space"]["tables"].get(k, {}).values()) for r in arm)/1024
+                    for k in ("proposals_seen", "fitted_proposals", "origin_summary", "fitted_evaluations",
+                              "recipient_verdicts", "recipient_sources", "learning_steps", "learning_supports",
+                              "learning_boundary_v1")}
+    return result
+
+
+def show_live(stats):
+    print("Five saves per run, diagnostic only. Rates include saves. Times in ms and sizes in KiB.")
+    print("Variant             Steps/h  Fresh/h    Saves   Restore    Image  Recovery   Outside saves by round")
+    for name, r in stats.items():
+        other = " / ".join(f"{x:.1f}" for x in r["outside_ms"])
+        print(f"{name:18} {r['steps_h']:8.0f} {r['checks_h']:8.0f} {r['save_ms']:8.1f} {r['restore']*1e3:9.1f}"
+              f" {r['image_bytes']/1024:8.1f} {r['recovery_bytes']/1024:9.1f}   {other}")
+    for field, title in (("phases_ms", "Checkpoint phases per run (ms)"),
+                         ("outside_phases_ms", "Selected phases outside saves (ms)"),
+                         ("allocated_kib", "Selected files after shutdown (allocated KiB)"),
+                         ("tables_kib", "Tables with indexes within the newest image (KiB)")):
+        if not all(field in r for r in stats.values()):
+            continue
+        print(title)
+        print(" "*22, *(f"{name:>17}" for name in stats))
+        keys = ("sqlite_backup", "archive_ranges", "verify_ranges", "verify_prior", "verify_fallback",
+                "verify_new", "compact_weights", "rotate") if field == "phases_ms" else stats["original"][field]
+        for key in keys:
+            if all(key in r[field] for r in stats.values()):
+                print(f"{key:22}", *(f"{r[field][key]:17.1f}" for r in stats.values()))
 
 
 def pilot_stats(rows):
@@ -156,13 +241,24 @@ def main():
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--pilot", type=Path, help="directory printed by the Podman launcher")
     inputs.add_argument("--latest-pilot", action="store_true", help="most recently summarized pilot in HOME")
+    inputs.add_argument("--live", type=Path, help="live.jsonl or directory from the five-save trial")
     parser.add_argument("--progress", type=Path, help="progress JSONL file or directory (newest file)")
     args = parser.parse_args()
-    if not (args.progress or args.pilot or args.latest_pilot):
-        parser.error("select --progress, --pilot, or --latest-pilot")
+    if not (args.progress or args.pilot or args.latest_pilot or args.live):
+        parser.error("select --progress, --pilot, --latest-pilot or --live")
     # Handle inputs independently. Avoid echoing private paths, log lines or field values.
     errors = (OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError)
     shown = False
+    if args.live:
+        try:
+            path = args.live
+            if path.is_dir():
+                path = path / "trial/live.jsonl" if (path / "trial").is_dir() else path / "live.jsonl"
+            with path.open() as f:
+                show_live(live_stats([json.loads(line) for line in f]))
+            shown = True
+        except errors:
+            print("Live comparison unavailable (check file, clocks, matched work and complete rounds)")
     if args.progress:
         try:
             path = args.progress

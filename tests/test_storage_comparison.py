@@ -209,6 +209,47 @@ def test_live_diagnostic_rejects_mismatched_work_and_uses_whole_save_intervals()
             summarize_live(row, dict(trial, **change))
 
 
+def test_live_space_charges_indexes_and_counts_repeated_assets_once(tmp_path):
+    import hashlib
+    import json
+    import sqlite3
+    from contextlib import closing
+    from scripts.profile_storage import live_space
+
+    recovery = tmp_path / "recovery"
+    pages = recovery / "pages"
+    pages.mkdir(parents=True)
+    image = recovery / ("a" * 64)
+    with closing(sqlite3.connect(image)) as db:
+        db.execute("CREATE TABLE proposals_seen(id BLOB PRIMARY KEY, digest BLOB)")
+        db.execute("CREATE INDEX by_digest ON proposals_seen(digest)")
+        page = db.execute("PRAGMA page_size").fetchone()[0]
+    learner = recovery / ("b" * 64)
+    learner.write_bytes(b"learner")
+    for n in range(1, 6):
+        data = json.dumps(dict(generation=n, work=image.name, learner=learner.name)).encode()
+        (recovery / f"{n:016}-{hashlib.sha256(data).hexdigest()}.commit").write_bytes(data)
+    (recovery / "model-old.pt").write_bytes(b"old model")
+    block = pages / "block"
+    block.write_bytes(b"compressed")
+    (pages / "alias").hardlink_to(block)
+    (tmp_path / "current.sqlite").write_bytes(b"work")
+    (tmp_path / "cache.sqlite").write_bytes(b"cache")
+    result = live_space(tmp_path)
+    assert result["allocated"]["ranges"] == block.stat().st_blocks * 512
+    assert result["allocated"]["images"] == image.stat().st_blocks * 512
+    assert result["allocated"]["learners"] == learner.stat().st_blocks * 512
+    assert result["allocated"]["models"] > 0 and result["allocated"]["cache"] > 0
+    tables = result["tables"]
+    if tables is not None:
+        assert tables["proposals_seen"] == {"table": page, "indexes": 2*page}
+        assert sum(sum(item.values()) for item in tables.values()) == image.stat().st_size
+    assert live_space(tmp_path, fallback=True)["tables"] is None
+    (recovery / "alias").symlink_to(image)
+    with pytest.raises(ValueError, match="indirect"):
+        live_space(tmp_path)
+
+
 @pytest.mark.serial
 def test_live_trial_through_five_real_checkpoints(tmp_path):
     import sys
@@ -229,6 +270,10 @@ def test_live_trial_through_five_real_checkpoints(tmp_path):
         assert all(x > 0 for x in row["save_ns"])
         assert len(row["checkpoint_phases"]) == 5
         assert all("verify_ranges" in phases for phases in row["checkpoint_phases"][2:])
+        assert sum(row["outside_save_ns"].values()) + sum(row["save_ns"]) == round(row["wall"] * 1e9)
+        assert row["space"]["allocated"]["images"] > 0
+        assert row["space"]["allocated"]["ranges"] > 0
+        assert row["space"]["allocated"]["models"] > 0
 
 
 @pytest.mark.serial

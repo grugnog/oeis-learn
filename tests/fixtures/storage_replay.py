@@ -275,7 +275,10 @@ def live_trial(base, variant, repeats, updates):
             compact.enable_live_trial(run.archive.db, receipts=variant != "steps", steps=variant != "receipts")
         run.archive.points.range_workers = 2 if variant == "combined-parallel" else 1
         trace.attach(run)
-        start, cpu = time.monotonic(), time.process_time()
+        timing = run.timing
+        timing.switch(timing.phase)
+        start, cpu = timing.wall, time.process_time()
+        initial = {name: value[0] for name, value in timing.totals.items()}
         for wave in range(5):
             # Keep each producing cursor distinct, including identical fits.
             batch = []
@@ -291,12 +294,21 @@ def live_trial(base, variant, repeats, updates):
             if wave < 4:
                 run.save()
         # The fifth publication is the normal stop, including the final drain.
-    wall, cpu = time.monotonic() - start, time.process_time() - cpu
-    saves = list(run.timing.publications)
+    timing.switch(timing.phase)
+    wall, cpu = (timing.wall - start) / 1e9, time.process_time() - cpu
+    saves = list(timing.publications)
     if ([s["generation"] for s in saves] != list(range(1, 6))
             or any(s["outcome"] != "complete" for s in saves)
             or any("verify_ranges" not in s["phases"] for s in saves[2:])):
         raise ValueError("missing save or incomplete rotation")
+    # Charge each nanosecond once, even when a save polls for worker results.
+    outside = {name: value[0] - initial.get(name, 0) for name, value in timing.totals.items()}
+    for save in saves:
+        for name, (elapsed, _) in save["phases"].items():
+            outside[name] -= elapsed
+    if (min(outside.values()) < 0 or sum(outside.values()) + sum(
+            s["end_ns"] - s["start_ns"] for s in saves) != timing.wall - start):
+        raise ValueError("inconsistent live timing boundaries")
 
     # Keep the readback and independent replay outside the training clock.
     t = time.monotonic()
@@ -329,7 +341,7 @@ def live_trial(base, variant, repeats, updates):
         recovery_bytes = sum(p.stat().st_blocks * 512 for p in points.root.rglob("*") if p.is_file())
     finally:
         resumed.close()
-    return dict(variant=variant, training=training, wall=wall, cpu=cpu, restore=restore,
+    return dict(variant=variant, training=training, wall=wall, cpu=cpu, restore=restore, outside_save_ns=outside,
                 image_bytes=image_bytes, recovery_bytes=recovery_bytes,
                 save_ns=[s["end_ns"] - s["start_ns"] for s in saves],
                 checkpoint_phases=[s["phases"] for s in saves])
