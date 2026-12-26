@@ -4,9 +4,6 @@ import hashlib
 import json
 import time
 
-from fixtures.drivers import drain_run
-from oeis_learn.run import Run
-
 
 def coordinator_inputs(directory, case):
     """Pinned successful fits, including an origin miss and a decisive late sibling."""
@@ -53,9 +50,23 @@ class Trace:
         publish, update = publisher.publish, run.update_learner
         self.snapshot = publisher.snapshot
 
+        def counters():
+            # Read the indexed publication counter. Counting the entire verdict
+            # table after each batch adds work proportional to archive size.
+            row = run.archive.db.execute("SELECT n FROM evaluation_counts WHERE key='new_verdicts'").fetchone()
+            return (0 if row is None else row[0]), run.training_metrics["optimizer_steps"]
+
+        opening_checks, opening_steps = counters()
+
         def point():
-            count, = run.archive.db.execute("SELECT count(*) FROM recipient_verdicts").fetchone()
-            self.points.append((time.monotonic(), count, run.writer.version))
+            when = time.monotonic()
+            checks, steps = counters()
+            checks -= opening_checks
+            steps -= opening_steps
+            previous_checks, previous_steps = self.points[-1][1:] if self.points else (0, 0)
+            if checks < previous_checks or steps < previous_steps:
+                raise ValueError("replay work counter reset")
+            self.points.append((when, checks, steps))
 
         def record(batch=None, *, withdraw=()):
             result = publish(batch, withdraw=withdraw)
@@ -97,6 +108,8 @@ class Trace:
 def prepare_cut(root, state, options, depth, trace):
     """Grow unrelated misses in deterministic cursor order, save and reopen."""
     from fixtures.admission import proposal
+    from fixtures.drivers import drain_run
+    from oeis_learn.run import Run
     if depth:
         with Run(root, state, "cpu", **options) as run:
             trace.attach(run)
@@ -128,6 +141,9 @@ def windows(points, start, wall, duration):
 
 
 def execute(base, mode="paced", *, depth=0, duration=None, audit=False):
+    from fixtures.drivers import drain_run
+    from oeis_learn.run import Run
+
     root, requests = coordinator_inputs(base, "mixed")
     state = base / "state"
     schedule = [(0, 8), (.5, 16), (1., 24), (1.5, 32), (2., 64), (2., 88), (2.01, 97),
@@ -144,6 +160,8 @@ def execute(base, mode="paced", *, depth=0, duration=None, audit=False):
             from fixtures.storage_oracle import digest
             trace.attach(run)
             baseline = run.archive.stats()
+            opening_steps = run.training_metrics["optimizer_steps"]
+            opening_version = run.writer.version
             stats["start"] = digest([run.archive.publisher.verify(), depth, options, run.learner.capture(),
                                      run.learning_rng.getstate(), baseline["pending"]])
             stats["start_counts"] = {k: baseline.get(k, 0) for k in ("programs", "work_removed", "pending")}
@@ -212,9 +230,16 @@ def execute(base, mode="paced", *, depth=0, duration=None, audit=False):
         stats["resolved"] = len(rows)
         stats["verdicts"] = hashlib.sha256(json.dumps(rows).encode()).hexdigest()
         if audit:
+            stats.update(inventory=a.snapshot["inventory"], recipients=_digest([r[0] for r in rows]),
+                         members=_digest(sorted(a.entry_ids)))
             for name in ("work_added", "work_removed", "checked", "reused", "programs", "pairs", "guest_calls"):
                 stats[name] -= baseline.get(name, 0)
-            stats.update(parked=res["parked"], steps=stats["version"], backlog=baseline["pending"],
+            checks = res["new_verdicts"] - baseline["new_verdicts"]
+            steps = resumed.training_metrics["optimizer_steps"] - opening_steps
+            if (trace.points[-1][1:] != (checks, steps)
+                    or (checks, steps) != (stats["resolved"], stats["version"] - opening_version)):
+                raise ValueError("replay counters disagree with restored work")
+            stats.update(parked=res["parked"], steps=steps, backlog=baseline["pending"],
                          final_steps=stats["version"]-stats["routine_version"])
         expected = dict(resolved=1098, reused=2004, eligible=823, version=3, work_added=99,
                         work_removed=99, pending=0, pending_visible=0, failed=0)
@@ -232,6 +257,8 @@ def execute(base, mode="paced", *, depth=0, duration=None, audit=False):
 
 def read_block(base, operation, repeats):
     """One cold process, followed by warm requests. Leave the OS cache alone."""
+    from oeis_learn.run import Run
+
     keys = [tuple(x) for x in json.loads((base / "report").read_text())["read_keys"]]
     start = time.monotonic_ns()
     run = Run(base / "catalog", base / "state", "cpu", seed=8181,

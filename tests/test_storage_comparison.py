@@ -154,12 +154,53 @@ def test_missed_pilot_requires_resolution_and_a_new_design_is_independent():
     assert observed == ["inconclusive", "within margin", "inconclusive"]
 
 
+@pytest.mark.parametrize("opening", [0, 1_000_000])
+def test_trace_counts_only_new_work_and_uses_the_indexed_counter(opening):
+    from contextlib import closing
+    from random import Random
+    import sqlite3
+    from types import SimpleNamespace
+    from fixtures.storage_replay import Trace
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        # Deliberately no verdict table. An empty archive has no counter row yet.
+        db.execute("CREATE TABLE evaluation_counts(key TEXT PRIMARY KEY, n INTEGER NOT NULL)")
+        if opening:
+            db.execute("INSERT INTO evaluation_counts VALUES('new_verdicts',?)", (opening,))
+
+        def publish(batch, **_):
+            db.execute("INSERT INTO evaluation_counts VALUES('new_verdicts',?) "
+                       "ON CONFLICT(key) DO UPDATE SET n=n+excluded.n", (batch,))
+            return batch
+
+        def learn():
+            run.training_metrics["optimizer_steps"] += 1
+            run.writer.version += 1
+
+        publisher = SimpleNamespace(snapshot="catalog", publish=publish)
+        run = SimpleNamespace(archive=SimpleNamespace(db=db, publisher=publisher),
+                              writer=SimpleNamespace(version=87), training_metrics={"optimizer_steps": 33},
+                              learning_rng=Random(0), update_learner=learn)
+        trace = Trace()
+        trace.attach(run)
+        assert publisher.publish(7) == 7
+        publisher.publish(0)
+        run.update_learner()
+        publisher.publish(5)
+        assert [p[1:] for p in trace.points] == [(7, 0), (7, 0), (7, 1), (12, 1)]
+        assert trace.actions[2][-1] == 87  # Replay still needs the absolute model version.
+        db.execute("DELETE FROM evaluation_counts")
+        with pytest.raises(ValueError, match="reset"):
+            publisher.publish(1)
+
+
 @pytest.mark.serial
 @pytest.mark.parametrize(("depth", "mode", "duration"), [(0, "paced", None), (10, "burst", 5.)])
 def test_end_to_end_cpu_control(tmp_path, depth, mode, duration):
     import os
     import sys
     from scripts.profile_storage import observe, THREADS
+    from fixtures.storage_replay import _digest
 
     tests = str(Path(__file__).resolve().parent)
     pythonpath = os.pathsep.join(filter(None, (tests, os.environ.get("PYTHONPATH"))))
@@ -167,7 +208,17 @@ def test_end_to_end_cpu_control(tmp_path, depth, mode, duration):
     row = observe(sys.executable, tmp_path, dict(depth=depth, mode=mode, duration=duration, reads=bool(depth)), env)
     assert row["resolved"] == 1098 and row["reused"] == 2004 and row["eligible"] == 823
     assert row["roots"] == row["replay"]
-    assert row["roots"]["membership"] == "3ef8d989e9255060986927aec382ac6522a4b044b4c516c4fdb8461b2c704720"
+    # The physical inventory is part of the snapshot. SQLite writers can
+    # encode identical fixture rows differently. Check the exact recipients
+    # and eligible IDs on every host, including the late and sparse cases.
+    shifted = [f"A{i+1:06}" for i in range(1, 97)]
+    identity = [f"A{i+1000:06}" for i in range(1000)]
+    assert row["recipients"] == _digest(shifted + identity + ["A003000", "A003001"])
+    eligible = [entry for i, entry in enumerate(shifted, 1) if i % 4]
+    eligible.extend(entry for i, entry in enumerate(identity) if i % 4)
+    assert row["members"] == _digest(eligible + ["A003001"])
+    if row["inventory"] == "f4e44fc0a0a226df03db1d1b1dff174d6b9962c25b7058e0dc587a15d4025395":
+        assert row["roots"]["membership"] == "3ef8d989e9255060986927aec382ac6522a4b044b4c516c4fdb8461b2c704720"
     assert row["steps"] == 3 and row["final_steps"] > 0
     assert row["work_added"] == row["work_removed"] == 99
     assert row["save_ids"][1] > row["save_ids"][0]

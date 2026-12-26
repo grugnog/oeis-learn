@@ -67,8 +67,12 @@ both workstation pilots passed elapsed time and CPU checks. The [latency
 retest](validation.md#workstation-latency-retest) increased routine saves
 and restores from 12 to 102 per arm. Save p95 varied by order and the
 restore p95 upper bound exceeded 1.05. The [operator decision](validation.md#operator-decision)
-is to investigate further, prioritizing training throughput. T019, T021 and
-T022 remain open. Keep the reference active and the existing thresholds.
+is to investigate further, prioritizing training throughput. The
+[workstation report](validation.md#workstation-training-and-checkpoint-findings)
+shows 6.03% of active time in routine saves and lower late throughput
+even after accounting for stalls. T019, T021 and T022 remain open for
+matched latency and throughput evidence, including fresh verdicts.
+Keep the reference active and the existing thresholds.
 
 **Checkpoint** The estimator must reject deliberately mismatched work,
 hold noisy comparisons and detect controlled gains and slowdowns. Use this

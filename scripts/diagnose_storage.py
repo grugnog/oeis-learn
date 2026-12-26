@@ -66,6 +66,7 @@ def _interval(start, end):
     checks = (end[4] - start[4])*3600/seconds if None not in (end[4], start[4]) else None
     return dict(seconds=seconds, stall_pct=100*stalls/seconds, stalls=stalls, saves=saves,
                 stall_per_save=stalls/saves if saves else None,
+                steps_h_ex_stalls=steps*3600/(seconds-stalls) if seconds > stalls else None,
                 steps_h=steps*3600/seconds, verdicts_h=checks)
 
 
@@ -106,6 +107,7 @@ def progress_stats(rows):
     cut = first[0] + 2*(end[0]-first[0])/3
     late = next((s for s in longest[:-1] if s[0] >= cut), None)
     return dict(segments=segments, reports=len(longest), whole=_interval(first, end),
+                earlier=_interval(first, late) if late else None,
                 late=_interval(late, end) if late else None)
 
 
@@ -114,17 +116,17 @@ def show_progress(report):
         value = (part or {}).get(key)
         if value is None:
             return "n/a"
-        return str(value) if key == "saves" else f"{value:,.3f}"
+        return str(value) if key == "saves" else f"{value:.3f}"
 
     print(f"Training over {report['reports']} live reports")
     if report["segments"] > 1:
         print(f"Longest of {report['segments']} separate periods")
-    print(f"{'':18}{'Whole':>12}{'Late':>12}")
+    print(f"{'':17}{'Whole':>10}{'Earlier':>10}{'Late':>10}")
     for key, label in (("seconds", "Active s"), ("steps_h", "Optimizer steps/h"),
                        ("verdicts_h", "Fresh verdicts/h"), ("saves", "Saves"),
                        ("stalls", "Save stalls s"), ("stall_pct", "Save stalls %"),
-                       ("stall_per_save", "Stall s/save")):
-        print(f"{label:18}{display(report['whole'], key):>12}{display(report['late'], key):>12}")
+                       ("stall_per_save", "Stall s/save"), ("steps_h_ex_stalls", "Steps/h ex stalls")):
+        print(f"{label:17} " + " ".join(f"{display(report[part], key):>9}" for part in ("whole", "earlier", "late")))
 
 
 def show_pilot(report):

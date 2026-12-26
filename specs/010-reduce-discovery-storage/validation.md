@@ -27,7 +27,9 @@ The first table uses the longest continuous period of live reports in
 the selected log. It separates sessions, settings, verification periods
 and counter resets. It excludes the saved summary at shutdown. The late
 window begins at the first report at or after two thirds of active
-time. A missing endpoint or an older log without fresh verdict counts
+time. The earlier window ends at that same report. The two windows
+partition all work and stalls without double counting the shared cut.
+A missing endpoint or an older log without fresh verdict counts
 gives `n/a`. Reused checks receive no credit as fresh work.
 
 Read optimizer steps and fresh verdicts per active hour first. Both
@@ -35,7 +37,10 @@ include recorded save stalls. Compare the whole interval and the late
 window. Save stalls as a percentage of active time measure the direct
 pause cost. For scale, 36 seconds per active hour is 1%. The per-save
 figure divides accumulated stall time by the increase in save generation.
-A period with no saves cannot establish their cost. Live progress lacks
+A period with no saves cannot establish their cost. The final row
+divides the same steps by active hours after subtracting recorded stalls.
+Use it only to check how much of a rate difference remains. Save stalls
+stay in the primary throughput denominator. Live progress lacks
 matched demand and independent replay, so these are diagnostic rates.
 
 The [training loop](../../src/oeis_learn/run.py) checks after each batch
@@ -293,3 +298,63 @@ checkpoint latency. Retain [the existing thresholds](contracts/measurement.md#un
 and the baseline. Keep every observation. Mature reads, burst arrivals
 and sustained learning in the final interval still require instrumented
 calibration before candidate timing.
+
+### Workstation training and checkpoint findings
+
+The operator provided a read-only summary of 4,899 live reports. Six
+routine saves took 1,578.166 seconds of 26,175.610 active seconds. The
+earlier interval below comes from subtracting the late interval's time,
+stall seconds, saves and implied step count from the whole observation.
+Rates are rounded. Fresh verdict counts were unavailable throughout.
+
+| Measurement | Whole | Earlier | Late |
+| --- | ---: | ---: | ---: |
+| Active seconds | 26,175.61 | 17,453.36 | 8,722.25 |
+| Optimizer steps per active hour | 44,082 | 44,621 | 43,001 |
+| Routine saves | 6 | 4 | 2 |
+| Mean recorded seconds per save | 263.03 | 256.67 | 275.75 |
+| Recorded stall share | 6.03% | 5.88% | 6.32% |
+| Steps per hour excluding recorded stalls, diagnostic only | 46,910 | 47,410 | 45,904 |
+
+Late throughput was 3.63% below the earlier interval. Subtracting the
+recorded pauses leaves a 3.18% difference. The change in stall share
+alone would reduce throughput by about 0.47% at equal work rates outside
+saves. The remaining variation needs matched demand and workload data.
+This single run cannot establish a regression or pass the 97% comparison
+floor. It contains no matched candidate and no fresh verdict rate.
+
+At unchanged work and time outside saves, halving these stalls would
+recover about 13 minutes per observed run and raise throughput by 3.11%.
+This is a sensitivity calculation. The log does not identify the time
+spent on backup, hashing, verification, prior-image rotation or model
+serialization. Measure them separately on matched mature states. Maintain
+the hourly schedule, both independent recovery points and full checks.
+
+The CPU pilot spent 0.85% of replay time saving and 2.21% in final stop.
+Save medians by chronological position were 55.58 and 56.31 ms. The
+corresponding p95s were 87.30 and 108.48 ms. Pair one accounted for
+9 of 12 saves and 10 of 12 restores at or above their respective arm's
+p95. The other slow saves were in pair six and restores in pair four.
+This concentration limits any inference about order or startup. Keep
+all six pairs. Any future warm-up must be specified prospectively.
+
+### Replay measurement checks
+
+The instrumented replay now reads the indexed `new_verdicts` counter and
+the learner's `optimizer_steps` relative to their opening values. On
+restore it reconciles both against the trace, verdict rows and model
+progress. The previous per-publication row count scanned a covering
+index. In a local SQLite 3.55.0 in-memory probe, the median cost of that
+query grew from 1.44 µs at 1,098 verdicts to 503 µs at 300,000. The indexed
+counter took 1.13 and 1.57 µs respectively. Each median used 12 alternating
+blocks of 200 reads per query. This isolates measurement overhead.
+The workstation training loop and the 204-replay pilot did not use this
+instrumentation. Freeze the revised driver for a new instrumented study.
+
+The physical inventory digest participates in the catalog snapshot and
+membership root. SQLite 3.46.1 and 3.55.0 produced different inventory
+bytes for the same ordered logical fixture rows in a local check. The
+serial controls check all 1,098 recipient IDs and 823 eligible IDs across
+hosts and preserve the pinned root assertion for the original inventory.
+Every run must still reproduce its full roots under exact delivery replay.
+Matched arms must still agree on snapshot and membership.

@@ -95,6 +95,27 @@ def test_legacy_progress_cannot_substitute_reuses_or_checked_totals():
     assert progress_stats(rows)["whole"]["verdicts_h"] is None
 
 
+def test_disjoint_rate_windows_preserve_save_cost_in_primary_rate():
+    from scripts.diagnose_storage import progress_stats
+
+    # Nonzero initial counters and a save precisely at the boundary.
+    rows = [live(t, steps, generation) for t, steps, generation in
+            [(0, 10, 7), (3600, 110, 8), (7200, 210, 9), (10800, 300, 10)]]
+    for row, stalls in zip(rows, (20, 80, 140, 500)):
+        row["discovery_clock"]["save_stalls"] = stalls
+    report = progress_stats(rows)
+    first, late = report["earlier"], report["late"]
+    assert first["steps_h"] == 100 and late["steps_h"] == 90
+    assert first["saves"] == 2 and late["saves"] == 1
+    assert first["stalls"] + late["stalls"] == report["whole"]["stalls"] == 480
+    assert report["whole"]["steps_h"] == pytest.approx(290/3)
+    assert late["steps_h_ex_stalls"] == 100
+    assert first["steps_h_ex_stalls"] == pytest.approx(200*3600/(7200-120))
+    assert progress_stats(rows[:2])["earlier"] is None
+    rows[-1]["discovery_clock"]["save_stalls"] = 3740
+    assert progress_stats(rows)["late"]["steps_h_ex_stalls"] is None
+
+
 @pytest.mark.parametrize("change", ["settings", "clock", "reset", "session", "verification"])
 def test_training_windows_do_not_cross_incompatible_reports(change):
     from scripts.diagnose_storage import progress_stats
