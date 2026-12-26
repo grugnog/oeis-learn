@@ -162,6 +162,83 @@ def test_template_verification_reuses_prefix_and_preserves_encoding():
                 assert [period, keys[0]] not in [c.args[0] for c in encode.call_args_list]
 
 
+def test_observer_never_replaces_independent_fit_inputs(catalog, tmp_path, monkeypatch):
+    """Compare every dispatched independent tree and seed with observation disabled."""
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    original = "(program (return (add $index (int 0))))"
+    normalized = "(program (return $index))"
+    draws = (original, normalized, "unparseable", original)
+
+    def replay(enabled):
+        run = Run(root, tmp_path / str(enabled), "cpu", seed=1701, fast_workers=1,
+                  solver_workers=1, check_workers=1)
+        try:
+            submitted = []
+            prompt, = next_page(run)
+            if not enabled:
+                monkeypatch.setattr(run.novelty, "record", lambda *a, **kw: None)
+            monkeypatch.setattr(run, "budget", lambda: 32)
+            monkeypatch.setattr(run, "propose", lambda p, raw, **kw: submitted.append((p, raw, kw)))
+            for draw in draws:
+                monkeypatch.setattr(_native, "draws", lambda inputs: [draw])
+                run.decoded_pages.append([(prompt, normalized)])
+                run.release_page()
+            return submitted, run.rng.getstate(), run.novelty.snapshot()
+        finally:
+            run.close()
+
+    plain, rng, _ = replay(False)
+    observed, after, snapshot = replay(True)
+    assert plain == observed and rng == after
+    assert tuple(tree for _, tree, kw in observed if kw["source"] == "independent") == draws
+    assert snapshot["counts"] == {"raw_draws": 4, "exact_repeats": 2}
+    # The invalid draw still contributes its raw template, never an exact context hit.
+    assert len(snapshot["history"]) == 1 and snapshot["template_count"] == 2
+
+
+def test_empty_tiny_and_duplicate_periods_keep_their_own_committed_identity():
+    from contextlib import closing
+    from types import SimpleNamespace
+    import pytest
+    from oeis_learn.compact import publication_transaction
+
+    with closing(_native.Store(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE templates(period, digest, PRIMARY KEY(period, digest));
+            CREATE TABLE proposal_templates(period, digest, generation, PRIMARY KEY(period, digest));
+        """)
+        archive = SimpleNamespace(db=db, generation=0)
+        first = Novelty()
+        empty = first.snapshot()
+        first = Novelty(empty)
+        archive.generation = 1
+        first.attach(archive)
+        assert first.report()["distinct_canonical_submissions"] == 0
+        key = "a"*64
+        first.record_template(key)
+        with publication_transaction(db):
+            _native.promote_templates(db, 2)
+        # A correct future key is still invisible at generation one.
+        Novelty(empty).attach(archive)
+        archive.generation = 2
+        saved = first.snapshot()
+        resumed = Novelty(saved)
+        resumed.attach(archive)
+        resumed.record_template(key)
+        assert resumed.snapshot() == saved
+        other = Novelty().snapshot()
+        Novelty(other).attach(archive)
+        for change in (dict(template_period=other["template_period"]), dict(template_count=0),
+                       dict(template_digest="0"*64)):
+            with pytest.raises(ValueError):
+                Novelty(dict(saved, **change)).attach(archive)
+        db.execute("UPDATE proposal_templates SET digest=?", ("b"*64,))
+        with pytest.raises(ValueError, match="membership"):
+            Novelty(saved).attach(archive)
+
+
 def test_allocation_retains_incumbent_streams_through_maturity_and_restore():
     from oeis_learn.allocation import Allocation
 

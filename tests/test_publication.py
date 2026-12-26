@@ -12,6 +12,49 @@ from oeis_learn import _native
 from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
 
 
+def test_exact_first_publication_is_epoch_local_and_transactional(catalog, tmp_path):
+    from fixtures.publication import BRANCH
+    from oeis_learn import migration, publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    plain = evaluate()
+    retry = evaluate(2, assignment=["80", "1"])
+    retry[0].proposals[0]["solver"] = "reattest"
+    alternate = evaluate(3, assignment=["80", "2"])
+    for epoch in (1, 2):
+        with closing(_native.Store(":memory:")) as db:
+            owner = publication.Publisher(db, snapshot, epoch=epoch)
+            migration.create_history(db)
+            db.execute("INSERT INTO historical_audits(id,entry,representative,data) VALUES(?,?,?,?)",
+                       ("historical", SHORT, 1, json.dumps({"structure": BRANCH})))
+
+            def check(*expected):
+                published = {json.loads(value)["structure"]
+                             for value, in db.execute("SELECT binding FROM fitted_evaluations")}
+                assert published == set(expected)
+                assert db.execute("SELECT shapes FROM discovery_totals").fetchone() == (len(published),)
+
+            check()
+            batch = publication.prepare(*plain, epoch=epoch)
+            db.execute("BEGIN IMMEDIATE")
+            receipts = owner.publish(batch)
+            check(IDENTITY)
+            db.execute("ROLLBACK")
+            check()
+            assert owner.publish(batch) == receipts
+            assert owner.publish(batch) == receipts
+            check(IDENTITY)
+            reattested = publication.prepare(*retry, epoch=epoch)
+            ids = owner.publish(reattested)
+            check(IDENTITY, BRANCH)
+            alternate_ids = owner.publish(publication.prepare(*alternate, epoch=epoch))
+            check(IDENTITY, BRANCH)
+            for group in (ids, alternate_ids, receipts):
+                owner.publish(withdraw=group.values())
+                check(IDENTITY, BRANCH)
+            assert not owner.training().entry_ids
+
+
 @pytest.mark.parametrize("solver", ["reattest", "fast", "review"])
 def test_only_new_discoveries_need_a_representative_lookup(catalog, tmp_path, solver):
     from oeis_learn import migration, publication
