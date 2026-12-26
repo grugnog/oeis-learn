@@ -3,7 +3,9 @@
 These names describe logical records. Physical layouts compete under the
 [measurement contract](contracts/measurement.md). Reconstruct every original
 field, including absent versus null, decimal strings and ordered arrays.
-Keep public identities stable across storage changes. A reference is local
+Keep public identities stable across storage changes. The only lossy
+operation is a separately approved change of variety reporting. It never
+applies to an evidence field or an ordinary repack. A reference is local
 to its verified store. Index and cache contents are never authority for proof.
 
 ## Capacity
@@ -23,12 +25,28 @@ to its verified store. Index and cache contents are never authority for proof.
 | `Object.identity` | Domain, schema version, canonical length and digest over exact logical content. A duplicate must resolve identically. Conflicting content, type or length fails closed. Map a source ID only after authenticating its owner and scope. |
 | `Object.payload` | Versioned lossless representation, decoded length, checksum and bounded reader. Support raw bytes, shared values and optional compression. Preserve originals, WASM bytes, assignments, rules, prompts, targets, histories and retries. |
 | `Object.layout` | Exact checked index strings in original order. A tagged run may encode canonical contiguous positions with exact signed start and count. Use original strings for gaps, extremes or unsupported runs. Never assume zero start, fixed width or the current catalog. Match original canonical bytes and digest on expansion. |
+| `Object.shape` | Exact structure identity and first published use per epoch. Count once on publishing the first evaluation, including re-attestation. Loading history, repeated bindings and withdrawal cannot add or subtract a first use. Rebuild independently from all published evaluations. |
 
 Use one immutable object per identical value selected for sharing. Map local
 integer IDs to objects with indexed uniqueness. Process oversized values in
 bounded pieces. A declared size never authorizes an unbounded allocation.
 Eviction of a decoded value discards its trust state. Revalidate contextual
 claims such as prompt, revision, source and policy on reuse.
+
+## Variety
+
+| Field | Invariant |
+| --- | --- |
+| `Variety.context` | Keep the original normalization version, pre-fit context bytes, bounded repeat sample and counters. Feed the identical original draw to fitting. No diagnostic read may change RNG, selection, assignment, attribution or credit. |
+| `Variety.method` | Separate method version, period, deterministic key encoding, precision, rounding and update rules. Exact saves keep their original membership and commitment. In estimated mode retain bounded registers, count estimate and accuracy description. The committed estimator state and metadata together meet SC-010. No growing set of per-draw keys for this metric. |
+| `Variety.transition` | For an approved exact-to-estimated change retain the original period, generation, verified distinct total and membership commitment. Bind source, target method, result state and change report to stage approval and recovery. Include only that period through the committed cut. An initialized new period has no inherited members. |
+| `Variety.report` | Scope, method version, estimate flag, value, validation limits and optional exact value at transition. Keep historical exact values distinct. Never silently place an estimate in an exact field. Reports and checkpoints agree at the same cut. |
+
+Exact → verified staged estimate → approved estimated period. Reopening
+or repacking preserves the method. Reprocessing an estimated period
+preserves the exact register state. Missing, malformed or altered state
+blocks activation or selects a valid fallback. Recover exact historical
+reporting from the producing save. An estimate cannot recreate membership.
 
 ## Screen
 
@@ -126,7 +144,21 @@ See [storage contract](contracts/storage.md).
 | `Recovery.assets` | Versioned transitive file inventory, ordered ranges and hashes where applicable, independent verified copies for the two latest complete pairs and durable reader pins. Preserve historic roots and export dependencies. |
 | `Recovery.commit` | Publish a synced marker only after all referenced bytes are durable. Retire only after verification and atomic publication. An unreadable marker, object or inventory cannot authorize deletion. |
 
-While retained, every generation remains reconstructible without walking a
+## Retention
+
+| Field | Invariant |
+| --- | --- |
+| `Retention.location` | A stable logical ID resolves via a verified inventory to kind, codec, length, digest and ordered segments. Distinguish active work, sealed evidence, replicas, diagnostics, disposable cache and scratch. Never infer authority from a path or age. |
+| `Retention.replicas` | Each recent pair has a complete independently readable copy of every dependency, including reused learner bytes and archived failed payloads. No shared failure of one stored component can invalidate both. Preserve reachability of earlier generations and readers. |
+| `Retention.retirement` | A durable cut binds outcomes, outstanding owners and pins. Under exclusive inventory access recheck reachability from all saves, readers, stages, exports and running work before retirement. A missing, corrupt or stale inventory defers deletion. Repeating cleanup is idempotent. |
+| `Retention.accounting` | Per class and device record before and after allocation, referenced and replicated bytes, new writes, reclaimed versus reusable space, over-budget pinned bytes, deferred work and observed recomputation. Include maintenance through durable cleanup and the next cold read. |
+
+Active → settled and verified → sealed and referenced. Only superseded
+physical copies or disposable work may reach retirement. Never prune a
+scientific fact, including an unsuccessful attempt. Retiring a scratch
+page cannot erase its remaining gap or retry owner.
+
+Every retained generation remains reconstructible without walking a
 chain of mutable parents. Same-policy repacking preserves exact chronological
 state. Policy activation deliberately creates a new epoch after reassessment.
 

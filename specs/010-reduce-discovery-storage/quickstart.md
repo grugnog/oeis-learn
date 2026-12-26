@@ -38,7 +38,8 @@ python -m pytest -q -n 0 \
   tests/test_migration.py tests/test_migration_fast.py tests/test_qualification_reuse.py \
   tests/test_publication.py tests/test_evaluation_recovery.py tests/test_proposal_receipts.py \
   tests/test_training_seal.py tests/test_review_recovery.py tests/test_rewrite_failures.py \
-  tests/test_paired_recovery.py tests/test_checkpoint_timing.py tests/test_profile_accounting.py
+  tests/test_paired_recovery.py tests/test_checkpoint_timing.py tests/test_profile_accounting.py \
+  tests/test_random_proposals.py tests/test_storage_comparison.py tests/test_storage_diagnosis.py
 ```
 
 Use the [existing preview and install exercise](../008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore)
@@ -50,7 +51,8 @@ entire archive.
 ## Validate the candidate after implementation
 
 The [read-only estimate](capacity.md) is available on this branch.
-The later **resume** and **repack** examples remain planned. Set `OLD` and `CATALOG` to a stopped disposable source and its
+The **resume**, **repack** and **template-count** examples remain planned.
+Set `OLD` and `CATALOG` to a stopped disposable source and its
 authenticated catalog. Set `WORK` to a private directory with ample space.
 Use the same shell for subsequent steps.
 
@@ -106,6 +108,49 @@ same-policy exercise. Use the fixture's retained generation for repack.
 oeis-learn run --catalog "$CATALOG" --state "$new" --device cpu --run-seconds 60
 oeis-learn run --catalog "$CATALOG" --state "$new" --device cpu --run-seconds 60
 ```
+
+For US3, redeliver an archived failed attempt after recovery. An exact
+retry adds nothing and a changed payload fails. For US4, move a complete
+export without OLD, stage or caches. Restore both recent pairs separately,
+including a review-only save. Test losing either replica on separate copies.
+Pin a historical reader during cleanup, then repeat cleanup at the same cut.
+Verify no reachable bytes were removed, no further deletion occurs and a
+deliberately unreadable inventory prevents reclamation.
+
+## US6 — Check a reporting transition after implementation
+
+Start a **separate** staged activation against the unchanged stopped
+fixture. Use the same `OLD`, `CATALOG` and private `WORK` as above.
+
+```bash
+trial=$(mktemp -d "$WORK/variety-test.XXXXXXXX")
+options=(--state "$OLD" --catalog "$CATALOG" --destination "$trial/new"
+         --stage "$trial/stage" --template-count estimated)
+oeis-learn migrate "${options[@]}" --estimate
+```
+
+After checking capacity, preview and review the transition.
+
+```bash
+oeis-learn migrate "${options[@]}" --preview > "$trial/preview.json"
+cat "$trial/preview.json"
+```
+
+Check the period, verified count at transition, estimated field, method,
+accuracy limits, storage, lost membership queries and rollback. Only
+after explicit approval of this preview, use its own digest.
+
+```bash
+oeis-learn migrate "${options[@]}" --apply "${VARIETY_PREVIEW:?set the reviewed transition digest}"
+oeis-learn status --state "$trial/new"
+```
+
+Compare with an exact control, staged restart, second repack and a
+duplicate-heavy continuation. Expect unchanged draws and exact statistics.
+Reject a same-count substitution, wrong approval or corrupt estimate.
+Check the [accuracy matrix](contracts/measurement.md#validate-bounded-reporting)
+independently. Neither an older approval nor a storage-only repack
+authorizes this change.
 
 ## US5 — Decide whether the candidate keeps pace
 

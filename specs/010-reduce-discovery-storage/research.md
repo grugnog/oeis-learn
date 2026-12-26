@@ -1,10 +1,92 @@
 # What occupies the disk?
 
-The biggest opportunity in the observed import is **repeated positive
-evidence**. In live training it is **the full history kept for each attempt**.
+The first import target is **repeated positive evidence**. In live
+training the leading candidates are repeated attempt payloads and
+unbounded variety accounting. Measure them separately on a mature save.
 Retaining only the catalog time and verified winners would lose work and
 would leave much of the import unchanged. Confirm the ranking with the
 [measurement contract](contracts/measurement.md) before changing a format.
+
+## Retention decisions
+
+**Measure the right store.** The stopped legacy archive, the rebuilding
+destination and the small new-layout replay measure different things.
+Inspect event and index pages together, then separate nested occurrence
+metadata, template membership and already-shared results and programs.
+The [current sampler](../../scripts/profile_storage.py) takes a prefix
+of each table. Consecutive events can share one entry and generation,
+and sorted template keys can share a period. Use stratified windows and
+measure repeated subfields. Never multiply a prefix mean by the full row
+count or infer a missed check from an event count. Keep private profiles
+off the branch.
+
+**Separate two growth mechanisms.** The [importer](../../src/oeis_learn/migration.py)
+expands evidence in the rebuild. It copies template keys later in
+pending-work transfer. Eliminating that copy cannot explain or fix a
+slow publication loop. Preserve object sharing and profile the duplicate
+path even if variety accounting becomes cheap.
+
+**Bound one diagnostic.** [Run](../../src/oeis_learn/run.py) submits the
+original independent draw after [observation](../../src/oeis_learn/novelty.py).
+Only the distinct canonical submission total needs the unbounded key set.
+Keep the bounded context sample, including its existing version in each
+key. A count or digest alone cannot distinguish an old draw from a new
+one. Use an independently versioned HyperLogLog estimate for new periods
+or an approved transition. Seed it with the verified existing keys.
+Adding an old exact total to an estimate of later draws double counts
+overlap. Exact reporting remains the fallback.
+
+As an exact control, a synthetic in-memory SQLite comparison of 100,000
+ordered unique lowercase hex keys in one period used about 229 bytes per
+key for the current destination table and primary index, 117 with
+`WITHOUT ROWID`, 82 with binary digests too, and 45 with a shared integer
+period as well. These page counts exclude the schema page. A separate
+five-generation exercise checked the original membership commitment.
+The alternatives still grow with unique draws. Test unsorted admission,
+noncanonical keys, point checks, packing cost, restore and old exports
+before adopting any exact-layout optimization. These figures describe
+synthetic tables only.
+
+### Estimator calibration
+
+The [candidate](contracts/native.md#variety-accounting) uses 32,768
+one-byte registers. A local calibration using NumPy 2.3.5 PCG64 raw
+64-bit words, seeds 24000–24099, exposed bias near the switch from
+linear counting to the raw estimate. Switching at a raw estimate of
+2.5 times the register count passed the 3% error check in only 81 of
+100 trials at 80,000 distinct inputs. Using linear counting while at
+least 1,024 registers remain empty passed 100 of 100 there. Keep that
+transition region in regression tests.
+
+For a separate check, use the first eight bytes of SHA-256 over the
+big-endian 32-bit seed followed by the big-endian 32-bit ordinal starting
+at zero. For each seed 26000–26099, measure at 100, 1,000, 10,000,
+80,000, 100,000, 110,000, 113,500, 115,000, 120,000, 131,072, 160,000
+and 200,000 values. Each size passed 100 of 100 with the revised switch.
+The largest error was 2.388% at 110,000. Combining successive chunks
+matched a reversed pass. These are synthetic calibration results. They
+exercise neither the installed writer nor legacy transition and cannot
+qualify SC-010. Reserve other seeds for confirmation.
+
+### Evidence and recovery
+
+**Keep exact evidence.** [Publication](../../src/oeis_learn/publication.py)
+counts a structure on its first published evaluation, including a
+re-attestation. Use that transition on the shared structure record.
+Counting dictionary rows would include historical objects loaded in
+advance. Counting current winners would lose withdrawn structures.
+[Admission](../../crates/oeis-core/src/discovery/admission.rs) compares
+failed delivery bytes as well as their digest. Keep authenticated exact
+compressed bytes off the frequent read path. A digest alone cannot
+restore them. Do not introduce a time limit on failed attempts.
+
+**Reuse immutable history.** First consolidate inside the compact
+database. Then benchmark independently replicated, sealed history against
+the compact standalone backup. The extra copies and cold reads can erase
+save gains. A single shared file would couple the two recent recovery
+points. Protect archived dependencies and reused learners on review-only
+saves as well as new training generations. See the
+[lifecycle](contracts/storage.md#save-and-reclamation-experiments).
 
 ## Two observations from the stopped format-6 preview
 

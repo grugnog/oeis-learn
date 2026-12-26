@@ -1,17 +1,19 @@
 # Operator, migration and recovery contract
 
-This describes the proposed interface. Only the [current commands](../../../README.md#format-boundary)
-are available on the reference build.
+This describes the proposed interface. The [reference commands](../../../README.md#format-boundary)
+remain the control. This branch also implements the [estimate](../capacity.md).
+Resume, repack and the reporting transition below remain planned.
 
 ## Operations
 
 | Operation | Effect |
 | --- | --- |
-| `migrate --estimate` | New read-only capacity assessment. Use the same paths and settings as preview. Bound scratch use and remove private samples. Produce no stage or approval. |
+| `migrate --estimate` | Read-only capacity assessment. Use the same paths and settings as preview. Bound scratch use and remove private samples. Produce no stage or approval. |
 | `migrate --preview --stage PATH` | Prepare a fresh private stage. Check capacity first. A complete preview returns the digest, impacts, blockers and storage report. |
 | `migrate --preview --stage PATH --resume` | New explicit continuation of a compatible incomplete stage. Validate pins, committed chunks and free space before proceeding. |
 | `migrate --apply DIGEST --stage PATH` | Recheck approval and inputs, install only sealed bytes, verify in a fresh process and atomically activate. An exact retry does no duplicate work. |
 | `migrate --repack` with one of the above modes | Proposed stopped current-save storage conversion with no policy, catalog, epoch, generation or learning change. Use a fresh destination. Reject legacy input and conflicting activation options. |
+| `migrate --template-count estimated` | Proposed opt-in change to the distinct independent-template statistic on a new staged activation. Include it in estimate, preview, resume and apply. Reject it with repack, unstaged activation or an old approval. Omission preserves the source method. |
 
 Keep existing unstaged behavior for compatibility. It requires a second
 preparation at apply. Direct workstation guidance to staged use. Retain
@@ -22,6 +24,38 @@ for epoch activation. Repacking must preserve pending and parked state,
 requests, original ordinal watermarks and every retained generation.
 Activation reassesses old evidence under a new epoch. Neither operation
 changes the original save. Mixing source formats is an error.
+
+## Reporting transition
+
+This option affects [variety reporting](../data-model.md#variety) alone.
+Keep the existing exact path and old readers. Only a qualified release
+may initialize a new run in estimated mode. Never change an existing
+period implicitly at restart, upgrade or repack.
+
+1. Validate the old checkpoint, generation, active period, exact count
+   and commitment over eligible keys. Exclude future rows and other
+   periods. Fail on substitution even at equal counts. Bind the method,
+   verified cut and state to the staged approval. A capacity estimate
+   neither creates a new reporting period nor authorizes activation.
+2. Seed the approved period once using the [native contract](native.md#variety-accounting).
+   Keep the exact baseline and its commitment. Skip copying exact keys
+   for the converted diagnostic. Do not add the baseline to the estimate.
+   Preserve prior reports and every exact-mode checkpoint that needs its
+   own membership. Repeated conversion of estimated input preserves its
+   verified state without attempting to manufacture old keys.
+3. Preview names the source and target methods, period, original count,
+   validation limits, the loss of per-template diagnostic membership in
+   the new period representation and the rollback path. Activate only the
+   reviewed bytes. Bind a separate reporting-state digest to reconciliation,
+   recovery and exports. The current optimizer continuation digest alone
+   omits the random proposal observer.
+4. Exact mode keeps `distinct_canonical_submissions`. Estimated mode
+   publishes a distinct `estimated_canonical_submissions` field with the
+   [report metadata](../data-model.md#variety), including in the first
+   migrated summary. Consumers cannot interpret a missing exact field as
+   zero. Reject unknown versions, damaged states and mismatched summaries.
+   Roll back to the unchanged predecessor with its matching build. This
+   cannot merge later learning or recover later exact template membership.
 
 ## Check whether activation can proceed
 
@@ -152,10 +186,20 @@ under the producing version.
 
 ## Save and reclamation experiments
 
-First keep the normal frozen backup and two standalone recent images.
-A smaller working database benefits this path immediately. If cold history
-still dominates, compare two independently verified stores for immutable
-objects, one for each of the latest pairs. Share only within a store unless
+Keep the normal frozen backup and two standalone recent images as the
+control. Compare a compact database alone with separate sealed historical
+objects in two independently verified stores, one for each recent pair.
+Keep an indexed receipt and explicit ordinal in active state. Resolve
+failed retries to the exact original compressed bytes, including the old
+codec, before accepting redelivery. Archive immutable qualification,
+rewrite and training detail with its original dependencies. Keep active
+support, queues and unanswered work available to the writer.
+
+Write new segments privately, authenticate, sync and publish their
+inventory with the paired marker. Reuse verified immutable segments
+within a store. Never modify a segment referenced by an earlier save.
+Include all segments in stage sealing, approval, apply, replica checks,
+profile clones and portable export. Share only within a store unless
 a separately verified redundant copy exists. Include both replicas in disk
 accounting. A hard link or two filenames for one extent cannot establish
 damage isolation. Keep the existing complete pair until its replacement and
@@ -176,3 +220,12 @@ snapshot, trace references, recheck pins before unlink, sync and make retries
 idempotent. Defer cleanup on any ambiguity. Distinguish cache eviction from
 deletion of evidence. Test every crash boundary, single-replica loss, broken
 marker, full disk, stale references, missing OLD and cold recovery.
+
+Apply [retirement rules](../data-model.md#retention) to both layouts.
+Retire completed pages and gaps only in step with durable settlement or
+transfer of each remaining obligation. Existing work deletion triggers
+already handle pages and gaps. Test their ownership boundaries before
+extending cleanup. Evict verified disposable cache entries under a budget,
+recompute on misses and charge pinned overage. Record freed pages separately
+from actual filesystem space returned. Never delete evidence, old saves,
+unsettled work, active request history or the operator's source by age.

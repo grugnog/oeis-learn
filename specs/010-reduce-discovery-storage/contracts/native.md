@@ -113,6 +113,52 @@ exceptions and review seek remain exact and bounded.
    changes. Validate summaries against an independent full rebuild. Avoid
    per-duplicate scans of all prior programs for a popular entry.
 
+## Variety accounting
+
+Keep [Variety](../data-model.md#variety) separate from [Screen](../data-model.md#screen).
+The existing observer counts normalized independent submissions **before**
+fitting, including unsuccessful ones. The bounded context sample measures
+repeated draws under the same conditions. Neither is a seen-proposal
+receipt. Keep the context version, invalid-draw fallback and sample order in
+[novelty.py](../../../src/oeis_learn/novelty.py). Select a separate
+reporting codec. Leave raw draws, work allocation and RNG untouched.
+
+Proposed `hll-v1` uses the high 64 bits of the existing lowercase
+64-hex-digit key in big-endian order. For other valid legacy text take
+the high 64 bits of SHA-256 over ASCII `hll-v1/text`, a zero byte and
+the original [canonical string encoding](../../../src/oeis_learn/tested.py).
+Never fold case, normalize Unicode or use this mapping for legacy
+authentication.
+Reject malformed source types. Use 15 high bits for the register and one
+plus the leading zeros of the remaining 49 bits for rank, at most 50.
+Keep the maximum rank seen, with zero for unused registers. Combine
+only matching periods and versions by register maxima. Pin test vectors
+for empty, repeated, escaped, uppercase, Unicode and boundary inputs.
+
+With `m = 32768` and `V` empty registers, use `m × ln(m/V)` when
+`V >= 1024`. Otherwise use
+`(0.7213 / (1 + 1.079/m)) × m² / sum(2^(-register))`.
+Round to nearest integer with ties to even. Pin evaluation order,
+version, register range, persisted length and checksum. Verify the same
+result in the oracle and the native path. The [calibration](../research.md#estimator-calibration)
+motivates this candidate. SC-010 governs selection.
+
+The owner updates the estimate once per observed draw. Snapshot it
+with the exact sample, counters and RNG at the same frozen cut. In
+estimated mode bypass both [per-key admission and promotion](../../../crates/oeis-core/src/discovery/admission.rs).
+Avoid a register scan on every draw. Profile the normalization, update
+and reporting costs separately. Seed conversion by streaming keys
+through the existing exact verifier and estimator in the same read.
+Commit the estimate only on successful authentication. On interruption
+repeat the bounded-memory scan or resume from a verified boundary.
+
+Compute [exact fitted variety](../data-model.md#object) at the point
+where [publication](../../../src/oeis_learn/publication.py) currently
+inserts into `fitted_shapes`. Update the shared structure's first-use
+marker and aggregate in the same transaction as first publication.
+Validate against distinct published structures after rollback, concurrent
+retries, activation and repack. Remove the duplicate set only after parity.
+
 ## Bound the cost of mature reads
 
 - Bypass result materialization only for a pinned immutable scan. The

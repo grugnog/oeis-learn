@@ -24,6 +24,11 @@ before collecting comparison data. Keep raw private inputs off the branch.
   payload lengths and separately rebuilt table estimates. Do not load a
   second SQLite library into the live process. Record sample cardinality,
   duplication, bytes per column, largest values, hot reads and fan-out.
+  Report the prefix sample as such. For decisions use reproducible early,
+  interior and late windows by generation and entry. Separate committed
+  membership, event payload subfields, table and index pages, failed fits
+  and already-shared objects. Show joint reuse across windows. Publish no
+  keys, prompts, source paths or private workstation counts.
 - **Retained discovery growth** is final allocated bytes minus an identical
   empty schema cut for the active database and all necessary evidence,
   dictionaries, indexes and persistent side files, after the same drain and
@@ -112,6 +117,43 @@ databases as well as empty starts. Label synthetic distributions.
    range reuse separately on real storage. Include learner, fsync, rotation,
    GC and eventual restore. Repeat the selected combination against the
    original pinned reference to catch cumulative regressions.
+6. Isolate observer cost on actual independent draws. Compare exact
+   membership, compact exact storage and bounded estimates with identical
+   inputs. Include admission, promotion, old verification, seeding, save,
+   reopen and summary time. Time template transfer separately from audit
+   rebuild. A replay injecting ready fits skips observation and cannot
+   establish this gain. Include new, repeated and failed draws.
+7. Separate borrowed SQLite reads and direct tensor hashing by build.
+   Repeat the [five-save arms](../live.md) against the same build and
+   compare serial and parallel range writing at fixed layout. Vary archive
+   age at constant new work. Measure verification per image, transient and
+   retained copies on both stores, cleanup, cold misses and later replay.
+   Charge all required replicas in whole-run and peak space. Include any
+   copy needed for ordinary operation in retained discovery bytes too.
+
+## Validate bounded reporting
+
+Use exact sets only in the oracle or the exact control. Freeze 100 fresh
+seeds per cell before confirmation, disjoint from [calibration](../research.md#estimator-calibration).
+Test distinct counts 0, 1, 32, 100, 1,000, 10,000, 80,000, 110,000,
+113,500, 120,000 and 1,000,000. Use unique draws, four copies per key
+and a skewed stream with nine repeats of a hot key per new key. Include
+shuffled order, duplicates spanning transition, new periods, old escaped
+keys, interruption and recovery. Use the same distinct set across mixes
+within a seed. Count each seed once in its cell. Record absolute and
+relative errors, worst case, pass fraction and serialized size. Report
+zero separately. The observed fraction is a test criterion, never a
+per-run guarantee. Include a deliberately biased control and an over-budget
+state. Confirm separately on a held-out recorded stream of actual draws.
+
+In the [oracle](../../../tests/fixtures/storage_oracle.py), compare the
+exact historical commitment first. Compare exact-mode bundles as before.
+For an explicitly authorized method difference, compare the changed
+diagnostic against its independent expected state and report, then
+compare every other field exactly. Never mask the whole observer,
+continuation or summary. Check sample bytes, counters, draw order, fit
+inputs, fitted structures, evidence, delivery outcomes, RNG, learner
+and subsequent applied steps. Alter one unrelated field to prove rejection.
 
 ## Validate the work before timing a winner
 
@@ -200,6 +242,8 @@ applicable threshold that remains unmet after normal troubleshooting.
 | SC-007 | Lower 95% bound and order medians ≥0.97 for both completed checks/hour and applied steps/hour on whole and late fixed-duration windows. Reconcile the drain. |
 | SC-008 | Upper 95% bound and both order ratios ≤1.05 for p95 point and donor-page latency separately on mature saves, cold and warm, with exact outputs. |
 | SC-009 | No approval from a missing save, changed work, altered result, incomplete pair, insufficient samples, uncalibrated host or order disagreement. |
+| SC-010 | Estimator and metadata ≤64 KiB per active period. Exact zero. At least 95 of 100 seeds within 3% relative error in each nonempty cell. Identical results across resumed and uninterrupted processing. All other exact outputs and decisions agree. |
+| SC-011 | No lost records, obligations or reachable dependencies under cleanup, pin races, interrupted retirement and relocation. Damage each recent copy separately and recover the newest intact generation exactly. A second cleanup at the same cut retires nothing. Include high churn and review-only generations with reused learner data. |
 
 ## Decision rules
 

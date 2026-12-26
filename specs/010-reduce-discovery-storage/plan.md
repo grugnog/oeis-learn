@@ -1,6 +1,6 @@
 # Implementation Plan — Reduce discovery storage
 
-**Branch** `010-reduce-discovery-storage` · **Date** 2026-12-25 · [Specification](spec.md)
+**Branch** `010-reduce-discovery-storage` · **Updated** 2026-12-26 · [Specification](spec.md)
 
 **Input** [Workstation observations and code review](research.md) against
 [merged main](https://github.com/grugnog/oeis-learn/tree/14ddde5e363f8194d209e4d03cd57ccc47c42614).
@@ -12,6 +12,12 @@ publication and keep each event as an ordered record of references and
 decisions. Then use the same representation for repeated live proposals.
 Measure peak space including recovery at every step. Keep the selected Rust
 coordinator and its current saving strategy as the control.
+
+**Prioritize useful training per hour.** Optimize active storage and
+checkpoint cost together. Every new layout must survive save, restore,
+withdrawal and replay. Start the independent [variety reporting](#phase-2b--bound-variety-reporting)
+work on the reference while preparing the compact layout. It addresses
+growth after publication. The template copy runs after the main rebuild.
 
 The proposed short answer to the catalog question is **yes for a completed
 visible screen**. Store the exact catalog and evaluation identity, completion
@@ -30,7 +36,17 @@ time. Calibrate first and withhold a decision when the data are noisy.
 
 The [layout](probe.py), [binary WASM](wasm_probe.py), [learning
 step](step_probe.py) and timing probes run now without touching a save.
-Production formats and commands remain unchanged.
+The existing format stays active pending qualification.
+
+## Implementation status
+
+| Scope | Present on the branch | Remaining proof or change |
+| --- | --- | --- |
+| Import control | [Paged source reads](../../src/oeis_learn/format6.py), ordered worker preparation, one writer, guarded append, [bounded multi-row audit and link writes](../../src/oeis_learn/migration_io.py), deferred secondary audit indexes and reuse of a completed stage. | Time duplicate publication, encoding and index creation separately. Test ordered joins and the Rust engine against this optimized control. Committed mid-build resume is outstanding. |
+| Diagnostics | [Read-only estimate and reserves](capacity.md), table and index accounting, paired CPU driver, [progress and checkpoint diagnosis](validation.md), post-stop inventory and balanced comparison tools. | Replace prefix-only inference with representative sampling. Qualify sustained demand, mature reads, peak costs and HIP performance. The latency calibration remains inconclusive. |
+| Default execution | Sparse visible survivors, automatic retirement of work pages and gaps, borrowed SQLite values, [contiguous tensor hashing](../../src/oeis_learn/learning.py) with bounded fallback, standalone recent images and compressed older ranges. | Compare builds to isolate shared changes. Preserve byte identity and verify damage detection. No production throughput gain is established. |
+| Disposable trials | [Five-save arms](live.md) exercise binary receipts, shared learning boundaries, their combination and two range writers. | Test separately at realistic scale and churn. Keep the original receipt layout, step layout and serial writer active. |
+| Proposed | [Scoping evidence](research.md#retention-decisions) for exact and estimated variety reporting, compact shared history and cleanup. | Implement and qualify the new representation, its migration and all readers. No production pruning or precision change yet. |
 
 ## Technical Context
 
@@ -41,8 +57,8 @@ Production formats and commands remain unchanged.
 | Storage | Mutable work database and journal, immutable evidence, paired recovery, read-only source and catalogs. Try typed rows, local IDs, canonical bytes and existing codecs before adding dependencies. |
 | Tests | Cargo, installed-wheel pytest, legacy fixture, independent direct WASM comparisons, deterministic replay, injected failures, matched CPU and workstation runs. |
 | Scale | 29,970,545 legacy events, 5,000-position stress layouts, uncapped longer files, thousands of recipients per program and hundreds of thousands of pending recipients. |
-| Goals | SC-001–009. Fit the device through the next save. Require elapsed time ≤103%, checks and learning rates ≥97%, and CPU per unit, p95 loads, saves and restore ≤105% of the reference under their respective confidence bounds. |
-| Constraints | Preserve exact public behavior, one-action restart, previous recovery, scheduling, ordered releases, training and checkpoint cadence. No service or policy change. |
+| Goals | SC-001–011. Fit the device through the next save. Require elapsed time ≤103%, checks and learning rates ≥97%, and CPU per unit, p95 loads, saves and restore ≤105% of the reference under their respective confidence bounds. Separately qualify diagnostic error, storage and cleanup. |
+| Constraints | Preserve one-action restart, prior saves, exact evidence, scheduling, ordered releases, training and checkpoint cadence. Only explicitly versioned distinct-template reporting may change precision. |
 
 ## Constitution Check
 
@@ -58,6 +74,7 @@ evidence in the [validation contract](contracts/measurement.md).
 | IV. Workstation time | Keep batched Rust processing, overlap and in-memory updates. | Pass by design. Check charged CPU, sustained checks and applied steps as well as full drain and durable save. Reject unaccounted work or order-sensitive performance claims. |
 | V. Failures and restart | Preserve bounded attempts, all obligations and complete paired predecessor. | Pass by design. Test crash boundaries, isolated damage, exact retry, fresh restore and rollback. |
 | Simplification and search review | Preserve originals, versions, assignment, evidence, selected replacements and quarantine. | Pass by design. Compare withdrawals, independent support and repair under both readers. Proposal policy stays fixed. |
+| Variety and retention | Report variety and preserve reproducible inputs. | Pass by design. Compare fixed draws with an exact oracle. Verify historical counts, exact fitted structures and unaffected proposals. Test recovery after reader races, relocation and replica damage. |
 
 ## Project Structure
 
@@ -77,6 +94,7 @@ evidence in the [validation contract](contracts/measurement.md).
 | Capacity | `scripts/profile_report.py`, `profile_capture.py`, `src/oeis_learn/migration_io.py`, `cli.py` and monitoring. |
 | Import | `format6.py`, `migration.py`, `migration_stage.py`, `evidence.py`, `qualification.py` and `publication.py` in `src/oeis_learn/`. |
 | Live path | `crates/oeis-core/src/matching/`, `discovery/`, `training_seal.rs` and Python schema, evaluation and reader adapters. |
+| Reporting | `src/oeis_learn/novelty.py`, `run.py`, `evaluation.py`, `publication.py`, `attribution.py`, `crates/oeis-core/src/discovery/admission.rs` and a native variety codec. |
 | Recovery and readers | Native store/recovery, `state.py`, `checkpoint_pages.py`, listings, replay, review, related results, rewrite repair, training snapshots and profile clones. |
 | Validation | `tests/fixtures/`, `tests/test_*.py`, native unit tests, isolated benchmark driver and results under this feature. |
 
@@ -95,7 +113,9 @@ the operator** before advancing or deciding to drop the change. Follow the
 2. Break down allocations by file, table, index and repeated field. Compare
    bytes written, allocated, reclaimable and retained. Count distinct values,
    sharing, fan-out, updates and lookup rates. Record the largest contributors
-   and their required readers. Publish aggregate results only.
+   and their required readers. Use stratified field samples across
+   generations and entries. Charge all required history and replicas,
+   including those outside the work database. Keep raw samples private.
 3. Sample a stopped input before rebuilding. Show which device fills first
    at each phase and when to stop. Give the operator this diagnostic even
    if every subsequent optimization is rejected.
@@ -106,7 +126,9 @@ the operator** before advancing or deciding to drop the change. Follow the
 5. Calibrate the paired tests on the intended host. Exercise controlled
    delays, changed work, missing saves, order effects, zero completions
    and queue growth. Freeze the comparison manifest and decision rules
-   before comparing any candidate.
+   before comparing any candidate. The current finite replay and lightly
+   populated cuts suffice for diagnosis. Add continuous arrivals and
+   matched mature histories before relying on whole and late rates.
 
 **Exit** A reproducible baseline, tested pressure stop and credible peak range.
 Reorder experiments if the measured ranking differs. Keep acceptance targets fixed.
@@ -150,13 +172,16 @@ Run the full archive only after capacity is demonstrated. If copies still
 dominate the peak, move the immutable-history part of Phase 3 forward and
 repeat the whole gate before workstation use.
 
-### Phase 2 — Reduce live writes without slowing discovery
+### Phase 2a — Reduce live writes without slowing discovery
 
 1. Factor successful proposals into one record per cursor plus reusable
    immutable evidence. Preserve explicit searchable fields for support,
    review, withdrawal, donors and first-use queries. Keep the existing failed
    receipt and retry semantics. Measure compact keys and remove a redundant
-   projection only after all its read plans have an equivalent.
+   projection only after all its read plans have an equivalent. Share
+   binding, origin, prompt and rewrite subfields. Keep a narrow indexed
+   receipt for each failed fit and a reference to exact compressed retry
+   bytes. Compare them on redelivery. Never replace chronology with totals.
 2. Preserve the sparse visible screen. Try compact survivor pages and a
    bounded completed-screen cache only where profiling shows additional
    cross-restart savings. Require cache eviction, cold restart and new origin
@@ -164,7 +189,9 @@ repeat the whole gate before workstation use.
 3. Profile active work objects, leases, pins, spills, request history, learning
    receipts, cache overage, logging and WAL growth. Bound avoidable churn.
    Compare direct indexed reads with batched resolution. Leave unique records
-   inline when sharing is more expensive.
+   inline when sharing is more expensive. Bound disposable caches, charge
+   recomputation and prove I/O is saved through the next cold start.
+   Retire scratch only after settlement or durable transfer of ownership.
 4. Test the two [mature-read opportunities](contracts/native.md#bound-the-cost-of-mature-reads)
    independently. Restrict a donor lookup to the requested structure and
    share the snapshot and epoch across a covered learning history. Keep
@@ -173,23 +200,55 @@ repeat the whole gate before workstation use.
    combined. Preserve independently releasable import changes even if the
    live changes fail.
 
-**Exit** SC-003–005 and SC-007–009, including real disk saves, deferred
+**Exit** SC-003–005, SC-007–009 and SC-011, including real disk saves, deferred
 work reconciliation, mature reads and representative workstation validation.
 
-### Phase 3 — Verify recovery and decide whether to change backups
+### Phase 2b — Bound variety reporting
+
+1. Keep the existing observer as the control. Freeze exact sample bytes,
+   RNG, raw draws and normalization. Compare exact membership on the
+   current key layout and a compact single-tree layout with shared periods.
+   Separately test [HyperLogLog](contracts/native.md#variety-accounting)
+   with a bounded, authenticated state per period. Only the variety
+   diagnostic changes. Protect the existing repeat sample version.
+2. Add the [approved transition](contracts/storage.md#reporting-transition).
+   Verify the original exact commitment while seeding from committed
+   keys. Bind the result to stage, approval, restore and first summary.
+   Avoid per-key writes, promotion and rescanning for estimated periods.
+   Preserve normal exact reopens and repacks. Never infer prior membership
+   from the count. Keep old readers and the unchanged predecessor.
+3. Independently replace the fitted shape set with a first-publication
+   marker on each shared structure per epoch. Reconcile the exact count
+   against all published evaluations, including withdrawals. This step
+   depends on the compact dictionary. The estimator does not.
+
+**Exit** SC-004, SC-005, SC-007–010. Run the [accuracy matrix](contracts/measurement.md#validate-bounded-reporting)
+and real draw path. Compare setup, seeding, steady work and restore.
+Withhold adoption of a failing component independently.
+
+### Phase 3 — Separate settled history and validate recovery
 
 Verify existing recovery on each compact representation, including
 corruption of old learning references and interrupted compaction. Measure
 work per image during rotation as prior history grows with fixed new work.
-If copies still dominate, test isolating immutable evidence with verified
-recovery replicas.
-Then compare the existing frozen backup to independently addressable
-image ranges. Separately test reclamation of unpinned cache and journal
-pages. Adopt only components that improve measured device peaks and
-pass the full damage, restore and timing gates. Never trade a lost
-predecessor for lower reported disk use.
+Build a candidate with two independently verified stores for immutable
+evidence. Keep support indexes, active obligations, recent writes and
+references to archived payloads in the working set. Seal settled
+qualification, rewrite, failed-delivery and training detail outside the
+frequently copied image. Reuse unchanged segments within each store.
+Publish the transitive inventory with the paired marker and protect
+readers during compaction. Include reused learner files, recovery
+replicas, stages and portable copies in the damage and cost tests.
 
-**Exit** Verify SC-004–005 and, if testing a backup change, SC-006.
+Benchmark compact standalone images against this split. Only if image
+copies still dominate, also test independent range construction. Follow
+the [retirement rules](contracts/storage.md#save-and-reclamation-experiments)
+on every layout. Verify interrupted cleanup, stale pins and a second
+cleanup with nothing left to retire. Keep the current backups active
+until a replacement passes SC-006 and every recovery and timing gate.
+
+**Exit** Verify SC-004–006, SC-008 and SC-011 for the replacement.
+SC-006 applies only to backup changes. SC-011 applies to every layout.
 Record the decision, remaining limits, instructions and retained artifacts.
 
 ### Phase 4 — Verify the combined release
@@ -205,7 +264,9 @@ blocks that deployment. Keep an independently proven diagnostic available.
 five principles. The suggested storage experiments retain exact visible
 feedback, full original verification and replayable history. Moving work
 outside the measurement window or reducing checks would violate these
-constraints. No change to search or qualification policy is proposed.
+constraints. An estimated observer has no path into training decisions.
+The proposed reporting transition is distinct from search or qualification
+policy and leaves the former exact reporting history accessible.
 
 ## Complexity Tracking
 

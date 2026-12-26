@@ -4,7 +4,7 @@
 
 **Created** 2026-12-25
 
-**Status** Draft for maintainer review
+**Updated** 2026-12-26 · Retention policy agreed. Release acceptance remains open.
 
 **Input** Fit historical discovery and continued training on the workstation.
 Can we remember which catalog a program was checked against and retain just
@@ -19,6 +19,19 @@ The numerical targets below are proposed acceptance criteria. A claim
 of equal performance needs a bounded comparison. A claim of improvement
 needs a demonstrated gain. Implementation and measurements on the full
 workstation save are outstanding.
+
+## What the run retains
+
+| Class | What the operator can rely on | When space can be reclaimed |
+| --- | --- | --- |
+| Active state | Current support, learner, optimizer, random state, search position, retry identities and unfinished work resume together. | Superseded copies may retire after durable publication and a check of every retained dependency. |
+| Scientific history | Every attempt and outcome stays recoverable in order, including failed fits, unsuccessful checks, originals, rewrites, attribution, withdrawals and ordered training inputs. | Keep evidence indefinitely. Share identical content and retire redundant copies only when all readers and recovery points remain protected. |
+| Diagnostics and temporary work | Only the count of distinct normalized independent draws may become an estimate. Observed repeats, fitted structure counts and scientific results stay exact. | Bound that estimate and replaceable caches. Retire completed scratch work once its results and obligations are durable. |
+
+An operator can still investigate an unsuccessful attempt or restore an
+older save. This change authorizes neither expiry of old saves nor cleanup
+of the source archive. Charge the space and time of historical reads,
+backups, moves and recovery to the design that needs them.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -49,6 +62,10 @@ cluster of unusually long records and with a nearly full device.
    **when** assessing readiness, **then** report the limiting phase and
    remaining training time under measured growth. If growth is unknown,
    withhold the duration estimate and explain what observation is missing.
+5. **Given** a sample from a single entry, **when** estimating savings,
+   **then** distinguish measured totals from projections. Report gaps in
+   sampling across generations, repeated and unique data, and any history
+   required outside the active save.
 
 ### User Story 2 - Bring forward the historical archive once (Priority P1)
 
@@ -121,6 +138,12 @@ reward and subsequent model update to the reference. Change one input at a time.
    unrelated history grows, **then** the answer keeps its order and
    multiplicity. Loading details is confined to requested records and
    their dependencies.
+7. **Given** a settled failed fit, **when** its temporary work has retired
+   and the run restarts, **then** its exact inputs remain retrievable.
+   Redelivery has no effect and a changed delivery is rejected.
+8. **Given** two draws of the same structure with different fitted constants,
+   **when** reporting variety, **then** count the fitted structure once
+   and distinguish both attempts, bindings and outcomes.
 
 ### User Story 4 - Preserve recovery as history grows (Priority P1)
 
@@ -145,6 +168,13 @@ save away from its source and resume from each retained generation.
 3. **Given** a retained historical checkpoint or a reader still using data,
    **when** maintenance runs, **then** everything reachable remains readable.
    Unverifiable state blocks reclamation.
+4. **Given** new work against mostly unchanged history, **when** saving
+   five times, **then** unchanged evidence can stay outside routine copying.
+   A moved recovery point includes all required history. Losing one copy
+   cannot break both recent recovery points.
+5. **Given** a crash before or after retirement, **when** recovering without
+   replaceable caches, **then** pending work, review, repair, training inputs
+   and next decisions agree with recovery without cleanup.
 
 ### User Story 5 - Decide whether the smaller save keeps pace (Priority P1)
 
@@ -179,6 +209,33 @@ populated save. Verify that only comparable runs can support a decision.
    retest resolve it, **then** record both results and continue. If the
    miss persists, pause and ask the operator how to proceed before advancing.
 
+### User Story 6 - Understand the cost and accuracy of variety reporting (Priority P1)
+
+An operator wants to see whether independent draws explore new structures
+without retaining a growing list of every distinct draw for that statistic.
+
+**Why this priority** Tracking variety adds work to proposal submission,
+migration and restore. Changing this measurement must never select
+proposals, suppress a retry or alter credit.
+
+**Independent Test** Compare the same recorded draws under exact and
+estimated reporting. Interrupt conversion, save, reopen, repeat draws
+from before the change and compare all search and training decisions.
+
+**Acceptance Scenarios**
+
+1. **Given** a save with exact counts, **when** previewing a transition,
+   **then** show its scope, loss of individual diagnostic membership queries,
+   accuracy limits and rollback. Reject changed membership even at equal
+   counts. A normal reopen or storage-only repack keeps the existing method.
+2. **Given** an approved transition, **when** resuming the same reporting
+   period, **then** include the verified earlier draws exactly once, retain
+   the exact count at transition and label subsequent estimates. Earlier
+   saves still report their original values.
+3. **Given** identical, mixed or all-new draws, **when** comparing methods,
+   **then** only the designated statistic and its reporting metadata may
+   differ. A missing or damaged estimate cannot silently restart at zero.
+
 ### Edge Cases
 
 - Negative, gapped, enormous or repeated layouts, truncated legacy checks,
@@ -194,6 +251,9 @@ populated save. Verify that only comparable runs can support a decision.
 - No completed checks or updates in a time window, bursts after long idle
   periods, cold restart, delayed feedback, background cleanup after exit,
   or earlier generations that no longer fit in memory.
+- Empty and very small reporting periods, repeated draws across a save,
+  future or substituted keys, interrupted conversion and a new reporting
+  period with the same program. Many readers may share a damaged copy.
 
 ## Requirements *(mandatory)*
 
@@ -247,6 +307,22 @@ populated save. Verify that only comparable runs can support a decision.
   regressed or lacks sufficient evidence. Retain the observations, inputs,
   decision rules and reasons needed to reproduce the result. Escalate
   unresolved acceptance thresholds to the operator for a decision.
+- **FR-016** Bound storage for distinct normalized independent submissions
+  per reporting period. Label estimates with method, scope and accuracy
+  information. Keep fitted structure counts exact as programs are added,
+  rediscovered or withdrawn. Preserve the existing repeat sample.
+- **FR-017** Verify earlier exact membership and carry the same period
+  across an explicitly approved reporting change. Preserve the earlier
+  count and verification record. An unchanged conversion retains the
+  original method. A reporting change grants no new authority over evidence.
+- **FR-018** Keep settled evidence separately reusable across saves.
+  Retain exact failed deliveries, qualification failures, ordered training
+  records and rewrite history. A portable save includes all dependencies.
+  Protect two independent recent recovery points and every retained reader.
+- **FR-019** Limit automatic pruning to replaceable data, reconciled work
+  and surplus copies proven safe to retire. Measure space recovered, work
+  repeated, deferred cleanup and impact on training. Uncertainty blocks
+  retirement. Never weaken duplicate detection or discard outstanding work.
 
 ### Key Entities
 
@@ -259,6 +335,8 @@ populated save. Verify that only comparable runs can support a decision.
   evidence. **Capacity report** describes where and when these bytes are needed.
 - **Comparison** relates a reference run to a candidate using the same inputs,
   work, observation boundaries and acceptance criteria.
+- **Variety report** distinguishes exact history at transition, the
+  ongoing estimate for one period and exact measures of fitted structures.
 
 ## Success Criteria *(mandatory)*
 
@@ -307,13 +385,29 @@ changing the target or closing the work.
   save, a changed result or insufficient evidence must withhold approval.
   Claim an improvement only when the confidence bound clears parity and
   both run orders agree. Publish all required comparisons, including losses.
+- **SC-010** Proposed diagnostic budget per active period is at most 64 KiB
+  of persisted estimator state including metadata, independent of draw
+  count. Empty input reports zero. For each tested nonempty size and mix,
+  at least 95 of 100 predetermined trials must be within 3% of the exact
+  distinct count.
+  Repeating identical keys, saving and reopening must reproduce the same
+  estimate as uninterrupted processing. Zero differences in exact measures
+  and decisions. Report all additional storage under SC-001 and SC-003.
+- **SC-011** Across five saves, interruption, relocation and cleanup with
+  a pinned reader, retire zero reachable dependencies. Damage each recent
+  copy separately. Restore the newest intact pair with zero missing records
+  for that generation. Repeating cleanup at the same cut retires nothing
+  further. Show retained, reused, reclaimed and peak bytes including
+  independent copies. Apply SC-006 to any replacement backup strategy.
 
 ## Assumptions
 
 The operator can keep a stopped source and supply its authenticated catalog.
 The reported archive size is approximate. Actual per-device space, data mix and
-training growth need measurement. No change to discovery policy, search,
-eligibility, retention period, model, hardware or checkpoint cadence is assumed.
+training growth need measurement. Only the distinct independent-template
+diagnostic may change precision. Scientific retention, search, eligibility,
+model, hardware and checkpoint cadence stay fixed. Individual membership
+in the old diagnostic set remains available from the unchanged old save.
 Use the existing training schedule. Compare useful rates only on windows
 that actually exercise both checks and learning. A zero reference rate
 requires a longer or different representative workload. A 24-hour horizon
