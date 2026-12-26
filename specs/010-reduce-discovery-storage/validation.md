@@ -2,11 +2,32 @@
 
 ## Run a reference pilot
 
-Install the repository CPU wheel and its test dependencies, then run from
-the repository root on an otherwise idle machine. The replay generates
-a synthetic catalog and owns temporary states inside the new output
-directory. It needs no training save or production input. Paste the
-whole block into Bash. It keeps the shell options and thread settings
+Run from the repository root on an otherwise idle machine. The replay
+generates a synthetic catalog and owns temporary states inside the new
+output directory. It needs no training save or production input.
+
+### Workstation with Podman
+
+If host Python cannot import `oeis_learn`, use the installed wheel in
+the workstation image. Run the launcher as a separate Bash process.
+
+```bash
+bash scripts/pilot-storage.sh || printf 'Pilot failed (status %s).\n' "$?" >&2
+```
+
+The [launcher](../../scripts/pilot-storage.sh) reuses a matching
+`oeis-learn:storage-pilot` or `oeis-learn:hip` image, or builds the
+checkout under the pilot tag. To select a specific matching image, set
+`OEIS_HIP_IMAGE`. The first build can take longer than the calibration.
+The pilot uses CPU only. It mounts `scripts/` and `tests/` read-only
+and writes to a fresh directory under `$HOME`. It prints progress for
+all 24 replays. The printed directory contains `pilot.log`, the raw
+observations in `paced/raw.jsonl` and the final `summary.json`.
+
+### Host with the Python package installed
+
+Install the repository CPU wheel and its test dependencies first. Paste
+the whole block into Bash. It keeps the shell options and thread settings
 local to the pilot and prints the output directory before starting.
 
 ```bash
@@ -21,7 +42,7 @@ work=$(mktemp -d "$HOME/oeis-storage-pilot.XXXXXXXX") && (
 ) || printf 'Pilot failed (status %s).\n' "$?" >&2
 ```
 
-The collector is normally quiet. Each completed replay adds a line to
+Each completed replay adds a line to
 `$work/paced/raw.jsonl`, for a total of 24. On failure, read the error
 in the terminal or inspect `$work/pilot.log`. Retry with the whole block.
 The collector requires a fresh output directory and refuses to overwrite

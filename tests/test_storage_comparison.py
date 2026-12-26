@@ -158,3 +158,89 @@ def test_end_to_end_cpu_control(tmp_path, depth, mode, duration):
         assert sum(t["steps"] for t in row["thirds"]) == 3
     for read in row["reads"].values():
         assert read["cold"] > 0 and len(read["warm"]) == 8 and min(read["warm"]) > 0
+
+
+def test_pilot_progress_after_each_durable_block(tmp_path, monkeypatch, capsys):
+    import json
+    from scripts import profile_storage
+
+    monkeypatch.setattr(profile_storage, "measure", lambda *args: {"wall": 1.23})
+    output = tmp_path / "pilot"
+    profile_storage.pilot(output, "paced", repeat=2)
+    rows = [json.loads(line) for line in (output / "raw.jsonl").read_text().splitlines()]
+    messages = capsys.readouterr().err.splitlines()
+    assert len(rows) == len(messages) == 24
+    assert "1/24 " in messages[0] and "24/24 " in messages[-1]
+
+
+@pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure"])
+def test_podman_cpu_pilot(tmp_path, case):
+    import os
+    import subprocess
+
+    repo = Path(__file__).resolve().parents[1]
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    env = dict(os.environ, PATH=str(tmp_path)+os.pathsep+os.environ["PATH"], HOME=str(tmp_path),
+               OEIS_HIP_IMAGE="pinned" if case == "stale" else "", CASE=case, REVISION=revision)
+    podman = tmp_path / "podman"
+    podman.write_text(r"""#!/bin/bash
+set -eu
+echo "$*" >> "$HOME/calls"
+case "$1" in
+  image)
+    if [[ "$4" == '{{.Id}}' ]]; then
+      echo sha256:abc
+    elif [[ "$CASE" == stale ]]; then
+      echo wrong
+    elif [[ "$5" == oeis-learn:storage-pilot && ! -f $HOME/built ]]; then
+      exit 1
+    elif [[ "$CASE" == build && "$5" == oeis-learn:hip ]]; then
+      exit 1
+    else
+      echo "$REVISION"
+    fi ;;
+  build) touch "$HOME/built" ;;
+  run)
+    while [[ "$1" != --entrypoint ]]; do
+      if [[ "$1" == --mount && "$2" == *,dst=/out ]]; then
+        target=${2#type=bind,src=}
+        target=${target%,dst=/out}
+      fi
+      shift
+    done
+    [[ "$2" == /bin/bash && "$3" == abc && "$4" == -ec ]]
+    /bin/bash -ec "${5//\/out/$target}" ;;
+  *) exit 1 ;;
+esac
+""")
+    python = tmp_path / "python3"
+    python.write_text(r"""#!/bin/bash
+echo "$*" >> "$HOME/calls"
+if [[ "$2" == scripts.profile_storage ]]; then
+    echo "running pilot"
+    if [[ "$CASE" == failure ]]; then exit 23; fi
+else
+    echo '{"summary":true}'
+fi
+""")
+    for tool in (python, podman):
+        tool.chmod(0o755)
+    proc = subprocess.run(["bash", str(repo / "scripts/pilot-storage.sh")], cwd=tmp_path,
+                          capture_output=True, text=True, env=env, timeout=15)
+    calls = (tmp_path / "calls").read_text()
+    if case == "stale":
+        assert proc.returncode and "does not match" in proc.stderr and "run --rm" not in calls
+        return
+    assert ("build --build-arg OEIS_CODE_REVISION=" + revision in calls) == (case == "build")
+    assert "--userns=keep-id" in calls and "--device" not in calls and "dst=/state" not in calls
+    for name in ("scripts", "tests"):
+        assert f"src={repo}/{name},dst=/opt/oeis-learn/{name},readonly" in calls
+    assert "PYTHONPATH=/opt/oeis-learn/tests" in calls
+    work, = tmp_path.glob("oeis-storage-pilot.*")
+    assert f"scripts.profile_storage {work}/paced --repeat 2" in calls
+    assert "running pilot" in (work / "pilot.log").read_text()
+    if case == "failure":
+        assert proc.returncode == 23 and not (work / "summary.json").exists()
+    else:
+        assert proc.returncode == 0, proc.stderr
+        assert (work / "summary.json").read_text().strip() == '{"summary":true}'

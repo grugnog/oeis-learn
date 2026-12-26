@@ -163,6 +163,9 @@ def pilot(output, mode, repeat=1):
                                driver=hashlib.sha256(driver.read_bytes()).hexdigest())
                     print(json.dumps(row), file=out, flush=True)
                     os.fsync(out.fileno())
+                    completed = (2*pair + position)*repeat + block + 1
+                    print(f"Completed replay {completed}/{12*repeat} in {row['wall']:.2f}s",
+                          file=sys.stderr, flush=True)
 
 
 def fingerprint(obj):
