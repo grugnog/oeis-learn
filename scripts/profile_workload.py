@@ -876,3 +876,35 @@ def verification_lines(q):
     else:
         lines += ["", "Slice distributions unavailable in this interval."]
     return lines
+
+
+def storage_work_errors(row):
+    """Reject lost work before considering any speed ratio."""
+    errors = []
+    if row["backlog"] + row["work_added"] != row["work_removed"] + row["pending"]:
+        errors.append("unbalanced work release")
+    if row["work_added"] != len(row["offered_ids"]) or row["demand"] != row["offered_ids"]:
+        errors.append("different offered_ids or demand")
+    if row["resolved"] + row["reused"] != row["checked"]:
+        errors.append("unreconciled fresh verdicts")
+    for key in ("pending", "parked", "pending_visible", "failed"):
+        if row[key] != 0:
+            errors.append(f"undrained {key}")
+    if row["roots"] != row["replay"] or not row["roots"].get("membership"):
+        errors.append("delivery replay changed roots")
+    if not row["maint_done"]:
+        errors.append("unfinished maintenance")
+    if (len(row["save_ids"]) != len(row["saves"]) or len(row["saves"]) < 2
+            or any(left >= right for left, right in zip(row["save_ids"], row["save_ids"][1:]))):
+        errors.append("missing durable save")
+    clocks = [row[k] for k in ("wall", "cpu", "tree_cpu", "process", "children", "cleanup", "restore")]
+    if any(not isfinite(x) or x <= 0 for x in clocks + row["saves"]):
+        errors.append("missing or reset clock")
+    if row["cpu"] > row["process"] or abs(row["process"] + row["children"] - row["tree_cpu"]) > 1e-6:
+        errors.append("unreconciled tree cpu")
+    if row["cleanup"] > row["wall"] or row["cleanup"] > row["saves"][-1]:
+        errors.append("cleanup missing from final save or clock")
+    if row["duration"] is not None and (row.get("demand_exhausted", True)
+                                         or row["duration"] <= 0 or row["duration"] > row["wall"]):
+        errors.append("insufficient continuing demand")
+    return errors

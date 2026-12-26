@@ -1,0 +1,130 @@
+# Storage comparison controls
+
+## Run a reference pilot
+
+Install the repository CPU wheel and its test dependencies, then run from
+the repository root on an otherwise idle machine. The replay generates
+a synthetic catalog and owns temporary states inside the new output
+directory. It needs no training save or production input.
+
+```bash
+set -euo pipefail
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export RAYON_NUM_THREADS=1 PYTHONHASHSEED=0
+export PYTHONPATH="$PWD/tests"
+work=$(mktemp -d "$HOME/oeis-storage-pilot.XXXXXXXX")
+python -m scripts.profile_storage "$work/paced" --repeat 2
+python -m scripts.compare_storage "$work/paced" --pilot | tee "$work/summary.json"
+printf 'Private observations in %s\n' "$work"
+```
+
+Six alternating AB and BA pairs each run two independent 99-cursor
+replays per arm. Sum elapsed time and coordinator CPU within each arm
+before pairing. Record routine save and restore as individual observations.
+The short pilot can detect noise. It cannot qualify p95 latency or a
+candidate. CPU process affinity on Linux can be set by prefixing the
+collector with `taskset -c` and the selected CPU list. Keep the same
+CPU set, filesystem and system settings throughout.
+
+## Method
+
+A full study uses `python -m scripts.profile_storage "$work/aa" --matrix
+--candidate-python "$OTHER_PYTHON" --pairs 48 --repeat 17 --seconds 5`
+with two separate installed environments. This is a long benchmark. The
+pilot duration is exploratory. Fix the representative timed interval on
+reference data before locking the design. Use no production save.
+
+The collector records the design before running, including installed
+wheel RECORD and native file hashes, reported revision, guest, SQLite
+flags, library versions, host fingerprint, worker settings, CPU set,
+device and driver. It uses reference/reference measurements first.
+A comparison in a new directory requires the same arguments and
+`--calibration "$work/aa"`. It refuses a changed design or a failed
+calibration. To audit existing observations, run
+`python -m scripts.compare_storage "$work/aa"` or add
+`--calibration "$work/aa"` when inspecting a candidate directory.
+Retain every excluded trial with its reason. Replace a failed pair
+together using a separate campaign. No mixing across hosts or strata.
+
+Fresh and two populated controls use zero, one and ten unrelated fitted
+misses, with a real save and restart for populated controls. These are
+synthetic age controls. They do not represent a mature workstation
+archive. Run paced and saturated arrivals separately. Record first,
+middle and last thirds by resolved work for fixed work and monotonic
+time for fixed duration. The primary elapsed window starts at enqueue
+and includes drain and final durable stop. Track startup, routine save,
+first update, reopen and separately charged process-tree CPU. The latter
+includes out-of-window setup and verification. The five-second cut must
+still have demand. Zero reference rates remain inconclusive.
+
+For each run replay the actual publication order and learner tickets
+in a separate store after stopping. Compare rebuilt publication,
+learning and membership roots. Across arms compare logical starting
+cuts, offered IDs, completed work, drain, saved generation IDs,
+order-independent verdicts and membership. Check cold and warm point
+reads and 64-item donor pages against their exact outputs. Each cold
+measurement includes opening in a fresh process and verifying the save.
+The OS page cache is unmanaged. A timing clock coarser than the tested
+margin invalidates the observation.
+
+Scalar ratios are candidate divided by reference. Weight the two
+order-specific mean log ratios equally. Resample pairs within order
+10,000 times with seed 10. Use nearest-rank 5th and 95th percentiles
+and both order medians. Recompute p95 across sampled paired blocks
+on every draw, including within-order checks. The full design collects
+102 routine saves and restores per calibration arm per fixed-work
+stratum. Populated cuts also include 102 cold and 816 warm reads per
+operation and arm. Production decisions require all relevant guards in
+the [measurement contract](contracts/measurement.md). No aggregate
+score compensates for a failed stratum.
+
+
+## Local decision
+
+**Hold candidate timing and retain the reference.** These were CPU controls
+on the same revision in [baseline.md](baseline.md), with synthetic
+inputs on real disk. Each pilot had six pairs. Across 60 executions all
+runs agreed on the 1,098 recipient verdicts, 2,004 reuses, 823 eligible
+entries, three updates, 99 releases and zero pending. Compare times only
+within a row. A and B seconds are medians of the arm totals. Lower and
+upper values are one-sided 95% bounds on B/A.
+
+| Pilot | Blocks per arm | Metric | A seconds | B seconds | AB median | BA median | Lower | Upper |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared | 1 | Wall | 13.138 | 12.164 | 0.990 | 0.782 | 0.836 | 0.965 |
+| Shared | 1 | Coordinator CPU | 3.523 | 3.369 | 1.090 | 0.778 | 0.853 | 0.996 |
+| Affinity | 2 | Wall | 22.387 | 24.525 | 0.971 | 1.044 | 0.948 | 1.046 |
+| Affinity | 2 | Coordinator CPU | 6.450 | 6.926 | 0.979 | 1.051 | 0.924 | 1.030 |
+| Quieter host | 2 | Wall | 20.471 | 19.627 | 0.954 | 0.938 | 0.918 | 1.002 |
+| Quieter host | 2 | Coordinator CPU | 5.858 | 5.621 | 0.962 | 0.949 | 0.912 | 0.994 |
+
+The first pilot showed a pronounced run-order effect. We doubled fixed
+work and pinned the replay to CPUs 3–8. Other tests were confined to
+CPUs 0–2 but still shared storage. The last pilot retained that affinity
+and block size and stopped competing local test suites. There was no
+exclusive host reservation. Neither the 1/1.03 to 1.03 elapsed range
+nor the 1/1.05 to 1.05 CPU range held in both directions. No runs were
+discarded. Per-arm save and restore counts were 6, 12 and 12 in the
+three independent trials. None reaches 100. Pooling the trials would
+hide changes in conditions.
+
+Separate instrumented checks covered a fresh paced replay and a burst
+after reopening ten prior misses. Both matched their own replayed roots
+and applied two updates after the routine save. The five-second burst
+sample completed 1,097 checks and two updates before the cut. It had
+zero updates in the last third. The drain completed one further check
+and update. This tests reconciliation and illustrates why the rate
+window needs longer, continuing reference demand before acceptance.
+The 64-item donor and point probes exercised cold opens and warm repeats.
+Their latency bounds remain unqualified.
+
+Controlled timing fixtures include a resolved miss, a persistent miss,
+a 6% slowdown, a faster case, crossed orders, unequal work and missing
+tails. The short pilot uses the archived driver pinned in the baseline.
+The extended driver adds separate delivery replay and work accounting.
+Recalibrate the actual instrumented driver before comparing binaries.
+No HIP, operator archive, full matrix or candidate measurement was made.
+The raw pilot and capacity JSONL files are retained privately with
+the operator. There is no operator waiver. The next decision is whether
+to recalibrate on the dedicated workstation or retain the reference
+without proceeding to conversion.

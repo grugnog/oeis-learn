@@ -68,7 +68,9 @@ def capture(source):
                       verdicts=list(db.execute("SELECT * FROM recipient_verdicts ORDER BY id")))
         for name in ("fitted_proposals", "fitted_evaluations", "recipient_sources", "membership_events",
                      "current_examples", "learning_entries", "learning_state", "attested_links",
-                     "selection_history", "work", "visible_order"):
+                     "selection_history", "work_items", "work_flow", "work_load", "work_gaps",
+                     "work_repair", "review_items", "review_jobs", "visible_order", "visible_delivery",
+                     "verdict_conflicts", "qualification_changes", "original_rechecks", "verdict_supplements"):
             if name in names:
                 result[name] = sorted(db.execute(f"SELECT * FROM {name}"), key=digest)
     return result

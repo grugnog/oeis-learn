@@ -72,5 +72,28 @@ def test_golden(stopped_publication, tmp_path):
         assert golden["roots"] == current.publisher.verify()
         compare(golden, capture(current))
         assert golden["continuation"]["learner"] == before["continuation"]["learner"]
-        assert digest(sorted(golden["verdicts"])) == digest(sorted(reversed(golden["verdicts"])))
         assert json.dumps(golden["roots"])
+
+
+def test_reversed_arrivals_preserve_verdicts_and_replay_their_own_roots(catalog, tmp_path):
+    from contextlib import closing
+    from fixtures.publication import evaluated
+    from fixtures.storage_replay import Trace
+    from oeis_learn import _native, publication
+
+    snapshot, prepare = evaluated(catalog, tmp_path)
+    batches = [publication.prepare(*prepare()), publication.prepare(*prepare(2, assignment=["40", "1"]))]
+    results = []
+    for sequence in (batches, batches[::-1]):
+        with closing(_native.Store("")) as db:
+            publisher = publication.Publisher(db, snapshot)
+            replay = Trace()
+            replay.snapshot = publisher.snapshot
+            for batch in sequence:
+                publisher.publish(batch)
+                replay.actions.append(("publish", batch, ()))
+            assert replay.replay() == publisher.verify()
+            results.append(list(db.execute("SELECT entry,evaluation,digest FROM recipient_verdicts ORDER BY 1,2")))
+            replay.actions.pop()
+            assert replay.replay() != publisher.verify()
+    assert results[0] == results[1] and results[0]

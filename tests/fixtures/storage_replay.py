@@ -1,8 +1,9 @@
-"""Finite, paced inputs through real worker processes and the shared learner."""
+"""Real process replay adapted from the Spec 009 driver at b16194b3."""
 
 import hashlib
 import json
 import time
+
 from fixtures.drivers import drain_run
 from oeis_learn.run import Run
 
@@ -36,7 +37,97 @@ def coordinator_inputs(directory, case):
     return fixture_catalog(directory)(rows), requests
 
 
-def execute(base, mode="paced"):
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+class Trace:
+    """Record ordered publications and learner permits, then replay outside the window."""
+
+    def __init__(self):
+        self.actions = []
+        self.points = []
+
+    def attach(self, run):
+        publisher = run.archive.publisher
+        publish, update = publisher.publish, run.update_learner
+        self.snapshot = publisher.snapshot
+
+        def point():
+            count, = run.archive.db.execute("SELECT count(*) FROM recipient_verdicts").fetchone()
+            self.points.append((time.monotonic(), count, run.writer.version))
+
+        def record(batch=None, *, withdraw=()):
+            result = publish(batch, withdraw=withdraw)
+            self.actions.append(("publish", batch, tuple(withdraw)))
+            point()
+            return result
+
+        def learn(*sizes):
+            state, version = run.learning_rng.getstate(), run.writer.version
+            result = update(*sizes)
+            if run.writer.version != version:
+                self.actions.append(("learn", state, sizes, version))
+                point()
+            return result
+
+        publisher.publish, run.update_learner = record, learn
+
+    def replay(self):
+        from contextlib import closing
+        from random import Random
+        from oeis_learn import _native, publication
+
+        with closing(_native.Store("")) as db:
+            owner = publication.Publisher(db, self.snapshot)
+            for action in self.actions:
+                if action[0] == "publish":
+                    owner.publish(action[1], withdraw=action[2])
+                else:
+                    _, state, sizes, version = action
+                    rng = Random(0)
+                    rng.setstate(state)
+                    view = owner.training()
+                    ticket, _ = view.sample_batch(rng, sizes, version)
+                    if not view.apply(ticket, version, lambda: None):
+                        raise ValueError("replay lost a learner permit")
+            return owner.verify()
+
+
+def prepare_cut(root, state, options, depth, trace):
+    """Grow unrelated misses in deterministic cursor order, save and reopen."""
+    from fixtures.admission import proposal
+    if depth:
+        with Run(root, state, "cpu", **options) as run:
+            trace.attach(run)
+            for i in range(1, depth+1):
+                row = proposal(1000+i, "(program (return (add $index (param.get p0))))", [str(-i)])
+                run.archive.enqueue([row])
+                run.advance_evaluation([])
+                drain_run(run)
+    trace.points.clear()
+
+
+def windows(points, start, wall, duration):
+    """Keep all thirds, with late and whole selected in advance."""
+    end = duration or wall
+    result = []
+    previous = (0, 0, 0)
+    for i in range(1, 4):
+        if duration:
+            elapsed = end*i/3
+        elif i < 3:
+            elapsed = next(t-start for t, done, _ in points if done*3 >= 1098*i)
+        else:
+            elapsed = wall
+        values = [(t, n, version) for t, n, version in points if t-start <= elapsed]
+        _, n, version = values[-1] if values else (0, 0, 0)
+        result.append(dict(seconds=elapsed-previous[0], checks=n-previous[1], steps=version-previous[2]))
+        previous = elapsed, n, version
+    return result
+
+
+def execute(base, mode="paced", *, depth=0, duration=None, audit=False):
     root, requests = coordinator_inputs(base, "mixed")
     state = base / "state"
     schedule = [(0, 8), (.5, 16), (1., 24), (1.5, 32), (2., 64), (2., 88), (2.01, 97),
@@ -45,13 +136,26 @@ def execute(base, mode="paced"):
         schedule = [(0, end) for _, end in schedule]
     options = dict(seed=8181, fast_workers=1, solver_workers=1, check_workers=2)
     stats = {"schedule": hashlib.sha256(json.dumps((requests, schedule), sort_keys=True).encode()).hexdigest()}
+    trace = Trace()
+    prepare_cut(root, state, options, depth, trace)
     begin = time.monotonic()
     with Run(root, state, "cpu", **options) as run:
+        if audit:
+            from fixtures.storage_oracle import digest
+            trace.attach(run)
+            baseline = run.archive.stats()
+            stats["start"] = digest([run.archive.publisher.verify(), depth, options, run.learner.capture(),
+                                     run.learning_rng.getstate(), baseline["pending"]])
+            stats["start_counts"] = {k: baseline.get(k, 0) for k in ("programs", "work_removed", "pending")}
+            stats["execution_target"] = run.archive.execution_target
+            stats["retained_saves"] = len(run.archive.points._records())
+            stats["starting_bytes"] = sum(p.stat().st_blocks*512 for p in state.rglob("*") if p.is_file())
         start, cpu = time.monotonic(), time.process_time()
         run.archive.enqueue(requests[:1])
         run.advance_evaluation([])
         stats["startup"] = start - begin
         releases = [(1, 0)]
+        offered = [requests[0]["cursor"]]
         at = 1
         queue = []
         for delay, end in schedule:
@@ -61,6 +165,7 @@ def execute(base, mode="paced"):
                 run.poll_results(max(0, min(.01, start + delay - time.monotonic())))
             releases.append((end, time.monotonic()-start))
             run.archive.enqueue(requests[at:end])
+            offered.extend(r["cursor"] for r in requests[at:end])
             at = end
             run.advance_evaluation([])
             queue.append(run.archive.ledger.pending())
@@ -71,26 +176,46 @@ def execute(base, mode="paced"):
                 run.save()
                 stats["routine_version"] = run.writer.version
                 stats["routine"] = time.monotonic() - t
+                if audit:
+                    stats["save_ids"] = [run.archive.points.head["generation"]]
         t = time.monotonic()
         drain_run(run)
         stats["drain"] = time.monotonic() - t
         t = time.monotonic()
-    stats.update(wall=time.monotonic()-start, cpu=time.process_time()-cpu, final=time.monotonic()-t, queue=queue)
-    stats.update(options=options, mode=mode, offered_ids=[r["cursor"] for r in requests], releases=releases)
+    stop, used = time.monotonic(), time.process_time()
+    if audit:
+        stats["cleanup"] = stop-t
+        stats["first_update"] = next(when-start for when, _, version in trace.points if version)
+        stats["clock_resolution"] = time.get_clock_info("monotonic").resolution
+        stats["duration"] = duration
+        stats["demand"] = [r["cursor"] for r in requests]
+        stats["thirds"] = windows(trace.points, start, stop-start, duration)
+        stats["demand_exhausted"] = bool(duration and trace.points[-1][0] < start+duration)
+    stats.update(wall=stop-start, cpu=used-cpu, final=stop-t, queue=queue)
+    stats.update(options=options, mode=mode, depth=depth, offered_ids=offered, releases=releases)
     t = time.monotonic()
     resumed = Run(root, state, "cpu", **options)
     try:
-        stats["restore"] = time.monotonic()-t
+        stats["restore"] = time.monotonic() - t
         a = resumed.archive
         res = a.stats()
-        stats.update({k:res.get(k) for k in ("pending","pending_visible","work_added","work_removed",
-                                            "programs","pairs","checked","reused","guest_calls")})
+        if audit:
+            stats["save_ids"].append(a.points.head["generation"])
+            stats["maint_done"] = not (res["pending"] or res["pending_visible"] or resumed.ready_fits)
+            stats["read_keys"] = sorted(a.view.support)[:64]
+        stats.update({k: res.get(k) for k in ("pending", "pending_visible", "work_added", "work_removed",
+                                               "programs", "pairs", "checked", "reused", "guest_calls")})
         stats.update(version=resumed.writer.version, failed=resumed.worker_failures,
                      eligible=len(a.entry_ids), roots=a.publisher.verify(),
                      usage=a.db.execute("SELECT offered,sampled,used FROM learning_state").fetchone())
-        rows=a.db.execute("SELECT entry,evaluation,digest FROM recipient_verdicts ORDER BY 1,2").fetchall()
-        stats["resolved"]=len(rows)
-        stats["verdicts"]=hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+        rows = a.db.execute("SELECT entry,evaluation,digest FROM recipient_verdicts ORDER BY 1,2").fetchall()
+        stats["resolved"] = len(rows)
+        stats["verdicts"] = hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+        if audit:
+            for name in ("work_added", "work_removed", "checked", "reused", "programs", "pairs", "guest_calls"):
+                stats[name] -= baseline.get(name, 0)
+            stats.update(parked=res["parked"], steps=stats["version"], backlog=baseline["pending"],
+                         final_steps=stats["version"]-stats["routine_version"])
         expected = dict(resolved=1098, reused=2004, eligible=823, version=3, work_added=99,
                         work_removed=99, pending=0, pending_visible=0, failed=0)
         bad = {k: stats[k] for k in expected if stats[k] != expected[k]}
@@ -98,15 +223,57 @@ def execute(base, mode="paced"):
             raise ValueError(f"unexpected replay endpoint {bad} or no learning after save")
     finally:
         resumed.close()
+    if audit:
+        stats["replay"] = trace.replay()
+        if stats["roots"] != stats["replay"]:
+            raise ValueError(f"delivery replay mismatch {stats['roots']} {stats['replay']}")
     return stats
 
 
+def read_block(base, operation, repeats):
+    """One cold process, followed by warm requests. Leave the OS cache alone."""
+    keys = [tuple(x) for x in json.loads((base / "report").read_text())["read_keys"]]
+    start = time.monotonic_ns()
+    run = Run(base / "catalog", base / "state", "cpu", seed=8181,
+              fast_workers=1, solver_workers=1, check_workers=2)
+    try:
+        archive = run.archive
+        if len(keys) != 64:
+            raise ValueError("need 64 donor keys")
+
+        def read():
+            if operation == "point":
+                return archive.publisher.verdict(archive.view.support[keys[0]])
+            if operation == "donor":
+                return [archive.view.donor(*key) for key in keys]
+            raise ValueError("unsupported read operation")
+
+        value = read()
+        cold = time.monotonic_ns()-start
+        root = _digest(value)
+        warm = []
+        for _ in range(repeats):
+            before = time.monotonic_ns()
+            answer = read()
+            warm.append(time.monotonic_ns()-before)
+            if value != answer:
+                raise ValueError("changed warm read")
+        return dict(cold=cold, warm=warm, keys=_digest(keys), result=root)
+    finally:
+        run.close()
+
+
 if __name__ == "__main__":
-    import sys, resource
+    import resource
+    import sys
     from pathlib import Path
     from oeis_learn import _native
     base = Path(sys.argv[1])
-    report = execute(base, sys.argv[2])
+    settings = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
+    if sys.argv[2] == "read":
+        (base / "read.json").write_text(json.dumps(read_block(base, **settings)))
+        sys.exit(0)
+    report = execute(base, sys.argv[2], **settings)
     report['revision'] = _native.build_revision()
     child = resource.getrusage(resource.RUSAGE_CHILDREN)
     report.update(children=child.ru_utime + child.ru_stime,

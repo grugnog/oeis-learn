@@ -112,12 +112,12 @@ def capacity_control(directory, length):
                 upper=volume["conversion_bytes"]["upper"], next_upper=volume["next_save_bytes"]["upper"])
 
 
-def measure(python, directory, mode):
+def measure(python, directory, mode, *, settings=None, env=None):
     """Use a fresh process per arm. Sample outside its charged CPU clocks."""
     samples = []
     start = time.monotonic_ns()
     with (directory / "log").open("xb") as log, subprocess.Popen(
-            [python, "-m", "fixtures.storage_replay", str(directory), mode],
+            [python, "-m", "fixtures.storage_replay", str(directory), mode, json.dumps(settings or {})], env=env,
             stdout=log, stderr=subprocess.STDOUT) as proc:
         try:
             while True:
@@ -165,14 +165,143 @@ def pilot(output, mode, repeat=1):
                     os.fsync(out.fileno())
 
 
+def fingerprint(obj):
+    data = json.dumps(obj, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def build(python, env):
+    """Fingerprint the installed package, including the native build and guest."""
+    probe = """
+from contextlib import closing
+import hashlib, json, pathlib, sys, torch
+from importlib.metadata import distribution, version
+from oeis_learn import _native
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+package = pathlib.Path(_native.__file__).parent
+with closing(_native.Store("")) as db:
+    options = sorted(r[0] for r in db.execute("PRAGMA compile_options"))
+    sqlite = db.execute("SELECT sqlite_version()").fetchone()[0]
+print(json.dumps(dict(revision=_native.build_revision(), native=sha(pathlib.Path(_native.__file__)),
+    record=hashlib.sha256(distribution("oeis-learn").read_text("RECORD").encode()).hexdigest(),
+    modules={p.name: sha(p) for p in package.glob("*.py")}, sqlite=sqlite, options=options,
+    guest=hashlib.sha256(bytes(_native.guest_bytes())).hexdigest(), python=sys.version,
+    torch=torch.__version__, z3=version("z3-solver"))))
+"""
+    return json.loads(subprocess.check_output([python, "-c", probe], env=env))
+
+
+def freeze(output, python, candidate, seconds, repeat, pairs, *, env):
+    """Lock both arms before any candidate timing. Host fingerprints stay private."""
+    import platform
+    import math
+    if not math.isfinite(seconds) or seconds <= 0 or repeat < 1 or pairs not in (12, 24, 48):
+        raise ValueError("invalid comparison parameters")
+    a, b = build(python, env), build(candidate, env)
+    for field in ("guest", "python", "torch", "z3", "sqlite", "options"):
+        if a[field] != b[field]:
+            raise ValueError(f"unmatched {field}")
+    tests = Path(__file__).resolve().parents[1] / "tests"
+    scripts = [Path(__file__), Path(__file__).with_name("compare_storage.py"),
+               *[tests / "fixtures" / (name+".py") for name in ("storage_replay", "drivers", "catalog", "admission")]]
+    strata = {}
+    for mode in ("paced", "burst"):
+        for depth in (0, 1, 10):
+            for window in ("work", "time"):
+                key = f"{mode}/{depth}/{window}"
+                strata[key] = dict(mode=mode, depth=depth, duration=seconds if window == "time" else None,
+                                   reads=bool(depth and window == "work"))
+    return dict(version=1, arms=[a, b], machine=fingerprint(platform.uname()._asdict()),
+                cpus=sorted(os.sched_getaffinity(0)), device=output.parent.stat().st_dev,
+                cache="cold application process, unmanaged OS page cache", strata=strata,
+                repeat=repeat, pairs=pairs, seed=8181, order="alternating AB BA", draws=10000,
+                workers=[1, 1, 2], driver={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in scripts},
+                thread_settings={k: env[k] for k in THREADS})
+
+
+THREADS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "RAYON_NUM_THREADS")
+
+
+def throttle():
+    try:
+        return {k: int(v) for k, v in (r.split() for r in Path("/sys/fs/cgroup/cpu.stat").read_text().splitlines())}
+    except (OSError, ValueError):
+        return None
+
+
+def observe(python, directory, spec, env):
+    """Run one fixed cut. A cold point and a cold page require distinct processes."""
+    before = throttle()
+    row = measure(python, directory, spec["mode"], env=env,
+                  settings=dict(audit=True, depth=spec["depth"], duration=spec["duration"]))
+    row.update(throttle_before=before, throttle_after=throttle(), reads={})
+    if spec["reads"]:
+        for kind in ("point", "donor"):
+            params = json.dumps(dict(operation=kind, repeats=8))
+            with (directory / "log").open("ab") as log:
+                subprocess.run([python, "-m", "fixtures.storage_replay", str(directory), "read", params],
+                               check=True, env=env, stdout=log, stderr=log)
+            row["reads"][kind] = json.loads((directory / "read.json").read_text())
+    return row
+
+
+def matrix(output, candidate, seconds, repeat, pairs, calibration):
+    from scripts.compare_storage import assess_matrix
+    env = dict(os.environ, **dict.fromkeys(THREADS, "1"), PYTHONHASHSEED="0",
+               PYTHONPATH=str(Path(__file__).resolve().parents[1] / "tests"))
+    interpreters = (sys.executable, candidate or sys.executable)
+    design = freeze(output, *interpreters, seconds, repeat, pairs, env=env)
+    if calibration:
+        if design != json.loads((calibration / "design.json").read_text()):
+            raise ValueError("changed frozen settings or machines")
+        verdict = assess_matrix(calibration, design, calibration=True)
+        if not verdict["pass"]:
+            raise ValueError("unresolved calibration, keep the reference and investigate")
+    output.mkdir(mode=0o700)
+    (output / "design.json").write_text(json.dumps(design, sort_keys=True))
+    with (output / "raw.jsonl").open("x") as out:
+        for stratum, spec in design["strata"].items():
+            for pair in range(pairs if calibration else 6):
+                for position in range(2):
+                    arm = position ^ (pair % 2)
+                    index = arm if calibration else 0
+                    for block in range(repeat):
+                        tag = dict(pair=pair, position=position, arm=arm, block=block,
+                                   stratum=stratum, design=fingerprint(design),
+                                   build=fingerprint(design["arms"][index]), calibration=not bool(calibration))
+                        try:
+                            with tempfile.TemporaryDirectory(dir=output) as directory:
+                                row = observe(interpreters[index], Path(directory), spec, env)
+                            if row["revision"] != design["arms"][index]["revision"]:
+                                raise ValueError("running a different wheel")
+                        except BaseException as exc:
+                            print(json.dumps(dict(tag, excluded=str(exc))), file=out, flush=True)
+                            raise
+                        print(json.dumps(dict(row, **tag), allow_nan=False), file=out, flush=True)
+                        os.fsync(out.fileno())
+    return assess_matrix(output, design, calibration=not bool(calibration))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--mode", choices=("burst", "paced"), default="paced")
-    parser.add_argument("--database", action="store_true", help="inspect a stopped SQLite copy")
-    parser.add_argument("--repeat", type=int, default=1)
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--database", action="store_true", help="inspect a stopped SQLite copy")
+    operation.add_argument("--matrix", action="store_true", help="record all strata on two installed builds")
+    parser.add_argument("--repeat", type=int, help="independent blocks per arm (pilot 1, matrix 17)")
+    parser.add_argument("--pairs", type=int, choices=(12, 24, 48), default=48)
+    parser.add_argument("--seconds", type=float, default=5)
+    parser.add_argument("--candidate-python")
+    parser.add_argument("--calibration", type=Path, help="matching completed calibration required before A/B")
     args = parser.parse_args()
+    if args.repeat is None:
+        args.repeat = 17 if args.matrix else 1
     if args.database:
         print(json.dumps(database_cut(args.output), sort_keys=True))
+    elif args.matrix:
+        print(json.dumps(matrix(args.output.resolve(), args.candidate_python, args.seconds, args.repeat,
+                                args.pairs, args.calibration), sort_keys=True))
     else:
         pilot(args.output.resolve(), args.mode, args.repeat)

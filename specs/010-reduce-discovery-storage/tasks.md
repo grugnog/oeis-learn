@@ -53,14 +53,20 @@ must identify which measurement is missing.
 trials, then run the reference against itself on real disk (FR-010,
 FR-014–015, SC-004–005, SC-007–009).
 
-- [ ] T015 [P] [US5] Add paired fixtures in `tests/test_storage_comparison.py` for ties, faster results, a 6% regression, crossed orders, noisy bounds, missing arms, zero rates, incomplete tails and a mature-only slowdown. Cross-check scalar ratios against `specs/010-reduce-discovery-storage/timing_probe.py`.
-- [ ] T016 [P] [US5] Extend `tests/test_profile_accounting.py` with missing releases, altered roots, omitted saves, shifted CPU, reset clocks, parked obligations, unequal demand and delayed cleanup. Require actionable mismatch reasons.
-- [ ] T017 [US5] Pin matched starting cuts, workload strata, balanced orders and frozen settings in `tests/fixtures/storage_replay.py` and `scripts/profile_storage.py` per [data-model.md](data-model.md#comparison) `Comparison.design`.
-- [ ] T018 [US5] Reconcile offered IDs, fresh verdicts, applied steps, backlog, drain and saved outcomes using `scripts/profile_workload.py` and `scripts/profile_report.py` per [data-model.md](data-model.md#comparison) `Comparison.work`. Compare asynchronous outcomes with their own deterministic replay.
+- [X] T015 [P] [US5] Add paired fixtures in `tests/test_storage_comparison.py` for ties, faster results, a 6% regression, crossed orders, noisy bounds, missing arms, zero rates, incomplete tails and a mature-only slowdown. Cross-check scalar ratios against `specs/010-reduce-discovery-storage/timing_probe.py`.
+- [X] T016 [P] [US5] Extend `tests/test_profile_accounting.py` with missing releases, altered roots, omitted saves, shifted CPU, reset clocks, parked obligations, unequal demand and delayed cleanup. Require actionable mismatch reasons.
+- [X] T017 [US5] Pin matched starting cuts, workload strata, balanced orders and frozen settings in `tests/fixtures/storage_replay.py` and `scripts/profile_storage.py` per [data-model.md](data-model.md#comparison) `Comparison.design`.
+- [X] T018 [US5] Reconcile offered IDs, fresh verdicts, applied steps, backlog, drain and saved outcomes using `scripts/profile_workload.py` and `scripts/profile_report.py` per [data-model.md](data-model.md#comparison) `Comparison.work`. Compare asynchronous outcomes with their own deterministic replay.
 - [ ] T019 [US5] Collect matched cold and warm point reads, donor pages, saves, restores, charged CPU and process-tree times in `scripts/profile_storage.py` per [data-model.md](data-model.md#comparison) `Comparison.samples`. Verify raw timings resolve the proposed p95 limits.
-- [ ] T020 [US5] Implement direction-aware paired bounds, run-order checks, block resampling for tails and the four outcomes in `scripts/compare_storage.py` per [data-model.md](data-model.md#comparison) `Comparison.decision` and the [decision rules](contracts/measurement.md#decision-rules).
+- [X] T020 [US5] Implement direction-aware paired bounds, run-order checks, block resampling for tails and the four outcomes in `scripts/compare_storage.py` per [data-model.md](data-model.md#comparison) `Comparison.decision` and the [decision rules](contracts/measurement.md#decision-rules).
 - [ ] T021 [US5] Automate paired paced and burst trials on fresh and mature cuts in `scripts/profile_storage.py`. Compare fixed work through save and fixed duration with post-cut reconciliation, including predeclared late windows. Confirm all controls on the reference.
 - [ ] T022 [US5] Verify calibration, sample counts and command reproducibility in `specs/010-reduce-discovery-storage/validation.md`. Exercise a resolved miss and a persistent miss requiring operator direction. Record raw data locations privately. Publish the comparison method and redacted results, including inconclusive controls.
+
+**Operator hold.** See the [three calibration results](validation.md#local-decision).
+The paired estimator and replay controls are implemented. T019, T021
+and T022 remain open for qualified tail samples, representative sustained
+demand and operator direction on the unresolved reference noise. Keep
+the reference active before selecting or timing a storage change.
 
 **Checkpoint** The estimator must reject deliberately mismatched work,
 hold noisy comparisons and detect controlled gains and slowdowns. Use this

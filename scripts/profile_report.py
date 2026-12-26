@@ -1389,3 +1389,20 @@ def growth_forecast(intervals, reserves, hours=24):
     stop = forecasts[limiting]["crossing_hours"]
     return dict(status="fit" if stop >= hours else "insufficient", hours=hours,
                 limiting=limiting, crossing_hours=stop, volumes=forecasts)
+
+
+def storage_mismatches(a, b):
+    """Allow differing delivery orders only after individual replay and drain."""
+    errors = []
+    try:
+        for name, row in (("A", a), ("B", b)):
+            errors.extend(f"{name} {reason}" for reason in workload.storage_work_errors(row))
+        for key in ("start", "schedule", "duration", "demand", "offered_ids", "work_added", "work_removed",
+                    "checked", "reused", "resolved", "steps", "save_ids", "verdicts", "backlog"):
+            if a[key] != b[key]:
+                errors.append(f"unequal {key}")
+        if a["roots"]["membership"] != b["roots"]["membership"]:
+            errors.append("unequal membership")
+    except (KeyError, ValueError, TypeError) as exc:
+        errors.append(f"incomplete accounting {exc}")
+    return errors

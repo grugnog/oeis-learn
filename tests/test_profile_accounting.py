@@ -493,3 +493,22 @@ def test_interval_growth_uses_deltas_and_one_reserve():
     assert growth_forecast([second], {"disk": 100})["status"] == "unknown"
     with pytest.raises(ValueError, match="cut"):
         storage_interval(b, a, {"disk": 320})
+
+
+def test_storage_work_matches_through_final_cleanup():
+    from scripts.profile_report import storage_mismatches
+
+    row = dict(start="empty", schedule="pinned", demand=[1, 2], offered_ids=[1, 2],
+               work_added=2, work_removed=2, pending=0, parked=0, pending_visible=0, failed=0,
+               checked=4, reused=1, resolved=3, steps=2, backlog=0,
+               save_ids=[1, 2], saves=[1., 2.], verdicts="v", roots={"membership": "m", "learning": "a"},
+               replay={"membership": "m", "learning": "a"}, wall=2., cpu=.5, children=.1, process=.8,
+               tree_cpu=.9, cleanup=1., restore=.2, duration=None, maint_done=True)
+    assert not storage_mismatches(row, row)
+    for key, value, expected in (
+        ("work_removed", 1, "release"), ("verdicts", "changed", "verdicts"), ("save_ids", [1], "save"),
+        ("saves", [1], "save"), ("tree_cpu", .7, "cpu"), ("cpu", 1.2, "cpu"), ("parked", 1, "parked"),
+        ("cleanup", 3., "cleanup"), ("wall", -1, "clock"), ("demand", [1], "demand"), ("maint_done", False, "maintenance"),
+        ("replay", {"learning": "b"}, "replay"), ("offered_ids", [2, 1], "offered_ids"),
+    ):
+        assert expected in " ".join(storage_mismatches(row, dict(row, **{key: value})))
