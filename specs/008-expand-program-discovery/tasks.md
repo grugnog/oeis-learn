@@ -6,6 +6,11 @@ description: "Implementation, local validation and retirement tasks for catalog-
 
 [Spec 008](spec.md) · [Plan](plan.md) · [Constitution 4.0.0](../../.specify/memory/constitution.md) · [Research](research.md) · [Measurements](measurements.md) · [Data model](data-model.md) · [Quickstart](quickstart.md)
 
+The [cutover inventory](retirement.md) records which experiments were
+selected. Remaining cleanup for this spec and the Rust coordinator is
+tracked together in [Spec 009 Phase 10](../009-migrate-coordinator-to-rust/tasks.md#phase-10--remove-superseded-discovery-code-without-changing-behavior)
+and its [file inventory](../009-migrate-coordinator-to-rust/cleanup-audit.md#file-inventory).
+
 **Agreed direction.** Pursue universal matching with a rejection-only arithmetic filter, migrate with proven membership and opt-in background catch-up, use exhaustive offline retrieval and a current-model shortlist in training, reduce mature independent draws in trials, test more stateful and coordinated edits, and retain continuous evidence weighting while comparing entry balancing. The six decisions authorize these comparisons. Select live defaults on reviewed evidence under [the study contract](contracts/validation.md).
 
 **Working conventions.** Paths are repository-relative. New modules belong to the current packages. `[P]` identifies tasks in the same independent group that can start together after their prerequisites. Each `[USn]` maps to a story in the specification. Linked `Entity.field` names use the wording of the [identity table](data-model.md#identity-and-access), including fields named in its invariants. For each story establish the new failing cases first, keep existing characterizations passing where applicable, then run the focused tests through its checkpoint. Commit coherent increments.

@@ -34,6 +34,7 @@ identify the accepted code and hardware questions still open.
 | 7. US5 · P2 | T095–T113 | Matched evidence and a decision for each proposed move |
 | 8. Closure | T114–T123 | One selected production path and reproducible evidence |
 | 9. Optimization | T124–T134 | [Native profiles and repeated comparisons](phase-9.md) |
+| 10. Cleanup | T135–T169 | [One active implementation per responsibility](cleanup-audit.md) with operator and recovery parity |
 
 **Working conventions** Paths are repository-relative. A new file path
 identifies its intended home. Extend existing modules and fixtures where they
@@ -328,6 +329,85 @@ before reconsidering the decision at `85828af6`. Follow the existing
 - [X] T133 Select one path using SC-001 through SC-008. Preserve the optimized Rust revision, measurement recipe and sanitized results. Remove temporary diagnostics and rejected alternatives from the active tree. Document any hardware question for later.
 - [X] T134 Complete Rust and installed-wheel CPU validation, all pytest partitions, compiler and interpreter checks, operator rehearsal, profile parity, replay, rollback and endurance. Reconcile results, review the diff and update the operator instructions and decision after cleanup.
 
+## Phase 10 — Remove superseded discovery code without changing behavior
+
+**Goal** Finish the cleanup of Specs 008 and 009 on the selected Rust
+coordinator. Use the [file-by-file audit](cleanup-audit.md) for the exact
+scope, including the migration changes merged between them. This is one
+phase across both specs. Earlier completion marks describe the original
+releases. Use paths under
+`src/oeis_learn/` for Python modules and `crates/oeis-core/src/` for Rust
+modules unless a longer path is given.
+
+**Acceptance** One implementation per responsibility, with CPU operation
+and all three device decoders preserved. Keep the run, monitor, profile
+and migration workflows and their dependencies. Keep the other public
+commands and existing semantics. Do not change search, budgets, evidence,
+formats, defaults or measured work to make a deletion easier. If an item
+would require a behavioral decision, stop and ask before changing it.
+
+The [audit findings](cleanup-audit.md#what-should-disappear) distinguish
+deletions from changes that need a replacement first. Record a retained
+dependency and its caller if it falsifies a proposed removal. Do not
+silently change the behavior of a supported command to close a task.
+
+### Establish what must survive
+
+- [ ] T135 Pin the pre-cleanup head and refresh the three comparisons in [the audit](cleanup-audit.md#coverage). Trace every new caller, including dynamic PyO3 calls, subprocesses, packaged entry points and private test helpers. Record a disposition for any changed path outside that inventory.
+- [ ] T136 Capture small deterministic controls on private copies before editing. Use `tests/fixtures/`, `tests/workstation_smoke.py` and [the operator contract](contracts/validation.md#operator-contract) to freeze CLI defaults, run and profile launches, archived queries, migration receipts, ordered replies, visible parents, proposals, RNG states, verdicts, offers, model steps, recovery and progress. Use fixed event order for exact comparisons. Track scheduling variation separately.
+
+### Retire rejected experiments and old ranking
+
+- [ ] T137 [P] In `tests/test_archive_transfer.py`, `tests/test_proposal_receipts.py` and `tests/test_related.py`, cover original lineage, constant refits, stale membership, version pins and off-target success through the selected donor path or saved query. Split mixed tests before deleting assertions specific to the rejected shortlist.
+- [ ] T138 After T137 remove `Run.related_edit`, `attribution.related_origin`, `related.live_membership`, `live_search`, `RelatedSearch.live`, `_selection`, `dispatch` and the incremental live refresh. Simplify `_rank` and `_archive_donors` to the saved query. Preserve `scope.exhaustive`, `scope.shortlist`, `signals`, all four scoring modes, witnesses, stable ties and the selected archive-transfer mutation and refit flow.
+- [ ] T139 Remove the corresponding `RelatedIndex.prepare`, `refresh`, `shortlist`, token-prefix and mutable posting maintenance from `crates/oeis-core/src/related.rs` and the shortlist-only `VisibleIndex` and anchors from `donors.rs`. Prune stranded fields and bindings. Keep feature extraction, distinct-entry frequencies, CLI scoring and `Donors`. Check identical ordered query output and seeded donor choices.
+- [ ] T140 [P] Transfer any unique signed, trap, loop, fuel or alias regressions to the shipped evaluator tests. Retire the unselected arithmetic exclusion implementation, checker and arm runner under `crates/oeis-core/tests/` in `visible_exclusion.rs` and `support/{producer,exclusion,proofs}.rs`. Remove `OEIS_EXCLUSION_PANEL`, `OEIS_EXCLUSION_ARM` and `PROOF_RESULT`. Retain the independent exhaustive evaluator and link the research oracle to its producing revision in Spec 008.
+- [ ] T141 [P] Replace the private archive replay in `tests/test_extended_qualification.py` with self-contained cases for late divergence, long sources, bounded slices and restart. Remove `tests/fixtures/long_controls.py`, private digests and `OEIS_LONG_EXPORT`, `OEIS_LONG_REWRITES` and `OEIS_LONG_SCALE` selectors. Preserve a discoverable isolated synthetic stress case without imposing a runtime gate.
+- [ ] T142 [P] Remove timing-only counters, printing and capture bypasses in `tests/test_signature_scaling.py` and trial diagnostics in `crates/oeis-core/tests/simplification.rs`. Replace the historical `study` matrix with named guard and active policy cases where they cover the same risks. Retain distinct cold and warm checks, avoided calls, exact lookup counts, fuel boundaries, rewrite safety and resource outcomes. Check for orphaned fixture imports and unused dependencies.
+- [ ] T143 Check downstream bindings before retiring the unreferenced `_native.program_bits` and `COST_VERSION` exports in `binding.rs`. Replace bit-codec-only assertions in `crates/oeis-core/tests/{language,simplification}.rs` with canonical token, assignment and malformed-input tests before dropping the obsolete `grammar.rs` bit codec and private helpers. Preserve writer vocabulary, masks, parser, actual strict token cost and imported evidence.
+- [ ] T144 In `simplify/mod.rs`, `binding.rs`, `rewrite.py` and `novelty.py` distinguish active rules, the internal cost baseline, novelty normalization, explicit original execution and historical identifiers. Remove redundant old-policy entry paths and duplicate rule-version selection only after testing frozen replay, refused rewrites, slot maps, empty rules, quarantine and exact novelty keys. Keep one normalization engine.
+- [ ] T145 Replace test-only two-field fit requests with the scoped shape from `workers.fit_inputs` in the worker fixtures, discovery, search and scaling tests. Retire `FitRequest::Standalone` and its unscoped cache-key branch in `binding.rs`. Preserve the fast stage, solver fallback, progress callbacks, malformed-member isolation, exact subset key and fit outcomes.
+
+### Separate the test harness from the installed application
+
+- [ ] T146 Remove the unused `attribution.admission_events` classifier. Replace test-only `rewrite_failures.affected_records` and `Publisher.events` with focused fixture assertions over persisted outcomes. Keep the live `CurrentDiscovery`, `affected_selection`, revocation, withdrawal, replay, historical attribution and failure export paths.
+- [ ] T147 In `run.py` move test-only `Run.page` and `Run.drain` conveniences to reusable fixtures against `catalog_pages`, production result handling and learner scheduling. Check actual `--drain`, stop and blocked-exit behavior separately. Preserve `drain_step`, periodic saves and the pending final update.
+- [ ] T148 In `evaluation.py` separate the shared archive session from `FittedReplay` test construction, explicit restore modes, direct `execute`, `step` and `drain` drivers. Move synchronous driving and test limit overrides to `tests/fixtures/`. Keep a single owner, verified startup under lock, normal dispatch, review-only claims, the verifier used by migration and the same publication and failure code in tests.
+- [ ] T149 Remove the unused production eager branch of `FittedBatch.start` and the repeated `prepare=False` calls in `matching.py`, `evaluation.py`, `review.py` and `migration_checks.py`. Adapt fixtures to open the frozen group through the same identity checks. Keep deferred compilation, original fallback, completed-fit validation and saved sparse probes.
+- [ ] T150 Trace `native_workers.py`, `workers.py`, `workers/{binding,supervisor,transport}.rs` and `discovery/{receipt,workers}.rs` after T148. Remove local-only frame adapters and injection branches that no longer have a caller. Share framing checks. Preserve real inline, spill, measured, pressure and queue-full processing, bounded decoding, deadlines, stale rejection and acknowledgment only after commit.
+- [ ] T151 In `obligations.py` and `discovery/ledger.rs` retire test-only manual split, merge and single-item activation entry points. Transfer invariant tests to Rust or drive production coalescing, interruptions and explicit repair. Keep `Obligation.merge`, inclusion, scope validation, activation inside repair, parked pins, shared byte accounting and supported in-flight work. Check `workers/scheduler/obligation.rs` for newly unreachable helpers.
+- [ ] T152 Review the [test-only accessors](cleanup-audit.md#boundaries-to-check-before-deletion) in `binding.rs`, `catalog/published.rs`, `matching/{evaluation,ranges}.rs`, `runtime/budget.rs` and `discovery/store.rs`. Remove purely redundant accessors or move assertions next to the native implementation. Keep independent decoder, page pressure, SQL transaction and guest smoke checks. Never create a separate test implementation of the coordinator.
+
+### Consolidate ownership and isolate historical inputs
+
+- [ ] T153 Replace dual live `visible_delivery` and `visible_order` polling in `evaluation.py` and `discovery/delivery.rs` with one ordered queue. Handle populated earlier inputs exactly once on a verified working copy. Check legacy-first sequence, unset heads, repeated payloads, old and new slots, byte charges, late acknowledgments, interruption and reopen. Keep migration inventory of pending source work. Never drop pending rows.
+- [ ] T154 Consolidate fresh schema creation and verified working-copy upgrades across `compact.py`, `evaluation.py`, `obligations.py` and `discovery/{ledger,recovery}.rs`. Create final columns directly for new databases. Confine `slot`, `born`, `first_step`, `work_load.extra` and flow backfill to one upgrade boundary. Check triggers, indexes, pins, foreign keys, unknown first-use history, rollback and idempotence before removing scattered probes.
+- [ ] T155 Isolate earlier allocation streams, missing retry seeds, converted fits, older parent receipts and embedded learner summaries at authenticated input boundaries in `allocation.py`, `run.py`, `matching.py`, `retained.py` and `state.py`. Remove dormant experiment decisions while keeping identities, unknown values, draw order, read-ahead, novelty bytes and original retry provenance. Reject unsupported inputs explicitly.
+- [ ] T156 In `publication.py` and `training_snapshot.py` retire test-only `refresh_training`, `sample_examples` and unversioned sample shortcuts. Use `advance_training` and versioned `sample_batch` through production permits. Replace `Publisher.learning` and `learning_summary` with independent fixture assertions for aggregate use. Preserve verified per-step lookup and the profiler's `offer_usage`.
+- [ ] T157 Remove the unused live `training_rows` list and `CurrentArchive` alias. Consolidate redundant row-to-verdict maps in `CurrentTraining` using the support key already returned by `TrainingIndex` where equivalent. Keep ordered entry and structure selection, Python tensor inputs, unchanged-row identity, exact support, origins and stale-batch invalidation. Check seeded draws, failed updates and resume through `tests/test_training_snapshot.py` and `tests/test_learning.py`.
+- [ ] T158 Consolidate `compact.refresh_example` and the winner and offer updates in `discovery/publication.rs` behind one authoritative native operation for admission and withdrawal. Cover empty support, alternate winners, ties, first-offer counts and restoration. Preserve the ordered migration prefix optimization and verify every intermediate offer against full recomputation. Keep `training_seal.rs` rebuild independent.
+- [ ] T159 Unify recipient-link eligibility in `publication.linked_proposal`, `discovery/membership.rs::linked` and their history, review and withdrawal consumers. Preserve actual query scope, revoked and missing supporters, recipient-specific re-attestations, replacement order and older historical audit links. Test current, imported, revoked and reused proofs together.
+- [ ] T160 Narrow `training_seal.rs` to one current-image hashing path and the required format-6 input verifier. Move `related.saved_search` off the Python connection for current seals first. Preserve immutable path and sidecar checks. Trace `Publisher.verify`, `RecoveryPoints`, staged activation and profile readers. Remove unused incremental-prefix input and duplicate current traversal only after replacing test comparisons with an independent oracle. Keep block boundaries, typed fields, optional-table treatment, pinned transactions and every digest byte.
+- [ ] T161 Reconcile repeated policy, binding, coverage and weight calculations in `evidence.py`, `publication.py`, `qualification.py`, `identity.rs` and `discovery/{evidence,membership}.rs`. Remove duplicate production calculations with byte-level agreement tests. Retain independent validation of untrusted worker, cache, imported and restored data and an independent full projection. Check malformed input and no credit across gaps.
+- [ ] T162 Keep the `oeis-learn migrate` entry point and its format-6 and current input adapters. Audit `migration.py`, `migration_checks.py`, `migration_io.py` and `migration_stage.py` for superseded pre-batching helpers. Share proof and installation operations while retaining ordered serial and parallel processing, sealed preview reuse, progress, source locks, historical readers, rejection and restart.
+- [ ] T163 In `review.py` and `discovery/review.rs` isolate earlier cursor and verdict-only recovery at intake. Consolidate repeated enrollment, scope and linkage decisions. Preserve offline and follow commands, mailbox durability, cancellation, reservations, exact original selection, independent mandatory audits and source changes. Check both recovery suites.
+
+### Verify the shipped surface
+
+- [ ] T164 Exercise `scripts/run-hip.sh`, `scripts/monitor-progress.py`, `scripts/profile-hip.py` and every `scripts/profile_*.py` dependency. Cover the [obsolete worker display fields](cleanup-audit.md#monitor-display-finding) in `tests/test_progress_monitor.py` and distinguish existing failures from regressions. Remove obsolete producer wiring and duplicate report definitions where equivalent. Track the existing monitor defect separately from cleanup. Isolate read-only historical counter translations. Check old and new reports, unavailable fields, intervals, sparse ordinary metrics, detailed trace opt-in, review, recovery, regrouping, redaction and standalone host imports.
+- [ ] T165 Update `README.md`, `tests/README.md`, both quickstarts and the Spec 008 retirement notes. Remove trial names and stale switches from active code, comments, fixtures, examples, build inputs and workflow steps. Point historical reproduction instructions at pinned trees. Preserve receipts, accepted decisions, attribution, toolchain, packaged guest, solver loading, licenses and all supported configuration.
+- [ ] T166 Recheck references, exported bindings, static and dynamic imports, build features and fixture consumers. Share the repeated catalog projection setup in `tests/fixtures/publication.py` and `tests/test_comparison_rates.py`. Extend `tests/test_retirement.py` for durable ownership or packaging invariants where useful. Avoid a permanent list of historical symbol names. Verify independent expected values and every transferred regression before removing superseded tests.
+- [ ] T167 Run the [CPU validation](quickstart.md) and `.github/workflows/cpu.yml` partitions against a clean installed wheel, including locked Rust tests, isolated guest, parallel CPU, serial, offline AMD compilation and interpreter. Run resource-intensive recovery and endurance controls separately. Resolve failures without weakening oracle checks or introducing new timing gates.
+- [ ] T168 Compare the T136 controls after cleanup. Exercise CPU start, interruption, save, resume, drain, repair, maintenance, historical access, staged and direct migration, and profile collection and offline replay on disposable inputs. Check launchers with mocked devices. Record any physical HIP coverage gap separately. No workstation performance study is planned.
+- [ ] T169 Reconcile every row of [the audit](cleanup-audit.md) against the final diff, including new files, dependencies and actually installed artifacts. Report removals, required exceptions, tests transferred, deferred refactors and validation evidence in `results.md`. Mark closure only after all verified cleanup items pass and behavior matches T136.
+
+**Order** Start with T135–T136. T137–T139 are one dependency chain.
+T140–T142 may proceed independently after T136. Transfer regression coverage before
+T143–T152 remove helpers. Settle T153–T155 before changing persistence or
+projection code in T156–T163. Run T164–T169 on the combined tree.
+Keep the [larger refactors](cleanup-audit.md#larger-refactors) separate
+from this acceptance decision.
+
 ## Dependencies and execution order
 
 ```text
@@ -340,6 +420,7 @@ Setup (T001–T006)
   → US5 · Integrated comparison and selection (T095–T113)
   → Cleanup and release validation (T114–T123)
   → Native profiling, optimization and repeated trials (T124–T134)
+  → Cross-spec cleanup and operator regression checks (T135–T169)
 ```
 
 All P1 stories use the same writer. The order above keeps the ownership
@@ -377,3 +458,6 @@ together.
 3. Evaluate the combined candidate and its safe removals. Keep valid partial
    evidence. Follow the measured selection through cleanup and final validation,
    even when the current release wins.
+4. Use the selected tree and the [cleanup audit](cleanup-audit.md) to
+   remove remaining experiments and duplicate live decisions. Close the
+   phase against the same user-visible behavior and preserved evidence.
