@@ -13,6 +13,7 @@ MIN_TAIL_SAMPLES = 100
 RATES = {"checks_hour", "steps_hour", "late_checks_hour", "late_steps_hour"}
 TAILS = {"save", "restore", "point_cold", "point_warm", "donor_cold", "donor_warm"}
 COSTS = {"wall": 1.03, "cpu": 1.05, "cpu_per_attempt": 1.05, "import": 1.00,
+         "inclusive_cpu": 1.05, "inclusive_cpu_per_attempt": 1.05,
          **dict.fromkeys(TAILS, 1.05)}
 
 
@@ -158,6 +159,10 @@ def _metrics(spec, blocks):
     result = dict(wall=wall, cpu=1000*whole_cpu/sum(row["resolved"] for row in blocks),
                   cpu_per_attempt=1000*whole_cpu/sum(len(row["offered_ids"]) for row in blocks),
                   save=[t for row in blocks for t in row["saves"][:-1]], restore=[row["restore"] for row in blocks])
+    if "waves" in spec:
+        charged = sum(row["coordination"]["charged_cpu_ns"] for row in blocks) / 1e9
+        result["inclusive_cpu"] = 1000*charged/sum(row["resolved"] for row in blocks)
+        result["inclusive_cpu_per_attempt"] = 1000*charged/sum(len(row["offered_ids"]) for row in blocks)
     if spec["reads"]:
         result.update(_read_metrics(blocks))
     return result
@@ -191,6 +196,32 @@ def _valid_thirds(row):
         if sum(counts) > total or (duration is None and sum(counts) != total):
             return False
     return True
+
+
+def _valid_flow(row, waves):
+    """Reconstruct the cutoff independently from raw receipts in offer order."""
+    flow, duration = row["flow"], row["duration"]
+    if (len(flow) != waves or [item[0] for item in flow] != row["offered_ids"]
+            or len(set(row["offered_ids"])) != waves):
+        return False
+    prior = None
+    for i, (_, due, entered, completed) in enumerate(flow):
+        if (due != (i * .125 if row["mode"] == "paced" else 0.)
+                or not due <= entered < completed <= row["wall"]
+                or (prior and prior != (entered, completed) and entered < prior[1])):
+            return False
+        prior = entered, completed
+    for key, total in (("steps", "steps"), ("checks", "resolved")):
+        left = row["drain_"+key]
+        if type(left) is not int or left < 0 or sum(p[key] for p in row["thirds"]) + left != row[total]:
+            return False
+    if duration is None:
+        return row["cutoff"] is None and 0 <= row["drain"] <= row["wall"]
+    due, entered, completed = (sum(item[i] < duration for item in flow) for i in (1, 2, 3))
+    return (completed < waves and not row["demand_exhausted"] and 0 < entered <= due
+            and math.isclose(duration + row["drain"], row["wall"])
+            and row["cutoff"] == dict(due=due, entered=entered, completed=completed,
+                                       owned=entered-completed, waiting=due-entered, future=waves-due))
 
 
 def _reader_error(row, reference, extra):
@@ -253,6 +284,15 @@ def reduce_stratum(rows, spec, *, count, repeat, calibration):
                     return held("no applied update after routine save")
                 if not _valid_thirds(row):
                     return held("invalid time or work thirds")
+                if "waves" in spec:
+                    if (not _valid_flow(row, spec["waves"]) or len(row["saves"]) != 3
+                            or "independent_cpu" not in row or "coordination" not in row
+                            or row["retained_saves"] < int(bool(spec["depth"]))):
+                        return held("incomplete sustained demand, CPU, history or drain")
+                    if spec["depth"] != "stopped" and (
+                            row["start_counts"]["new_verdicts"] != spec["depth"]*128
+                            or row["resolved"] != spec["waves"]*16):
+                        return held("incorrect age or incomplete suffix")
                 if position:
                     a, b = rows[index-repeat], row
                     errors = storage_mismatches(a, b)
@@ -260,6 +300,9 @@ def reduce_stratum(rows, spec, *, count, repeat, calibration):
                         failure = any(token in reason for token in ("replay", "verdicts", "membership", "release",
                                       "offered_ids", "undrained", "missing durable") for reason in errors)
                         return dict(decision="regression" if failure else "inconclusive", reason=", ".join(errors))
+                    if ("waves" in spec and spec["mode"] == "paced"
+                            and any(a[k] != b[k] for k in ("learning", "rng", "roots"))):
+                        return dict(decision="regression", reason="deterministic learning or delivery changed")
                     if spec["reads"]:
                         for op in ("point", "donor"):
                             for key in ("result", "keys"):
@@ -280,7 +323,17 @@ def reduce_stratum(rows, spec, *, count, repeat, calibration):
 
 
 def assess_matrix(directory, design, *, calibration):
-    from scripts.profile_storage import fingerprint
+    from scripts.profile_storage import fingerprint, workloads
+    try:
+        if (design.get("version") != 3 or design["strata"] != workloads(
+                design["seconds"], design["waves"], stopped=bool(design["stopped"]))):
+            return {"pass": False, "reason": "obsolete or incomplete workload strata"}
+        if (not 6 <= design["waves"] <= 8192 or not math.isfinite(design["seconds"])
+                or design["seconds"] <= 0 or design["pairs"] not in (12, 24, 48)
+                or len(design["arms"]) != 2 or design["draws"] != DRAWS or design["repeat"] < 1):
+            return {"pass": False, "reason": "invalid workload design"}
+    except (KeyError, TypeError, ValueError):
+        return {"pass": False, "reason": "incomplete workload strata or settings"}
     grouped = {k: [] for k in design["strata"]}
     if not grouped or design["repeat"] <= 0:
         return {"pass": False, "reason": "no strata"}
@@ -299,7 +352,8 @@ def assess_matrix(directory, design, *, calibration):
             except (KeyError, ValueError, IndexError, TypeError) as exc:
                 return {"pass": False, "reason": f"incomplete raw data {exc}"}
     results = {name: reduce_stratum(group, design["strata"][name], count=design["pairs"],
-                                    repeat=design["repeat"], calibration=calibration)
+                                    repeat=1 if design["strata"][name].get("duration") else design["repeat"],
+                                    calibration=calibration)
                for name, group in grouped.items()}
     return {"pass": all(r.get("pass", False) for r in results.values()), "strata": results,
             "calibration": calibration}

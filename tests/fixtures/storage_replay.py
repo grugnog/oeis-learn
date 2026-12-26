@@ -50,6 +50,7 @@ class Trace:
         publisher = run.archive.publisher
         publish, update = publisher.publish, run.update_learner
         self.snapshot = publisher.snapshot
+        self.epoch = getattr(publisher, "epoch", 1)
 
         def counters():
             # Read the indexed publication counter. Counting the entire verdict
@@ -85,13 +86,13 @@ class Trace:
 
         publisher.publish, run.update_learner = record, learn
 
-    def replay(self):
+    def replay(self, image=""):
         from contextlib import closing
         from random import Random
         from oeis_learn import _native, publication
 
-        with closing(_native.Store("")) as db:
-            owner = publication.Publisher(db, self.snapshot)
+        with closing(_native.Store(image)) as db:
+            owner = publication.Publisher(db, self.snapshot, self.epoch)
             for action in self.actions:
                 if action[0] == "publish":
                     owner.publish(action[1], withdraw=action[2])
@@ -131,7 +132,7 @@ def windows(points, start, wall, duration):
         if duration:
             elapsed = end*i/3
         elif i < 3:
-            elapsed = next(t-start for t, done, _ in points if done*3 >= 1098*i)
+            elapsed = next(t-start for t, done, _ in points if done*3 >= points[-1][1]*i)
         else:
             elapsed = wall
         values = [(t, n, version) for t, n, version in points if t-start <= elapsed]
@@ -141,10 +142,32 @@ def windows(points, start, wall, duration):
     return result
 
 
-def execute(base, mode="paced", *, depth=0, duration=None, audit=False):
+def cutoff(flow, duration):
+    """The common offered prefix, including queued and not-yet-due arrivals."""
+    due, entered, completed = (sum(row[i] < duration for row in flow) for i in (1, 2, 3))
+    return dict(due=due, entered=entered, completed=completed, owned=entered-completed,
+                waiting=due-entered, future=len(flow)-due)
+
+
+def helper_clock(slots=()):
+    """Linux process clocks of live workers plus already reaped children."""
+    import resource
+    import sys
+
+    if sys.platform != "linux":
+        raise ValueError("worker CPU clocks require Linux")
+    waited = resource.getrusage(resource.RUSAGE_CHILDREN)
+    # Linux MAKE_PROCESS_CPUCLOCK(pid, CPUCLOCK_SCHED), all threads of that pid.
+    live = sum(time.clock_gettime_ns((~slot.process.pid << 3) | 2) for slot in slots)
+    return live + round((waited.ru_utime + waited.ru_stime) * 1e9)
+
+
+def execute(base, mode="paced", *, depth=0, duration=None, audit=False, waves=None, held_out=False):
     from fixtures.drivers import drain_run
     from oeis_learn.run import Run
 
+    if waves is not None:
+        return sustained(base, mode, depth, duration, waves, held_out)
     root, requests = coordinator_inputs(base, "mixed")
     state = base / "state"
     schedule = [(0, 8), (.5, 16), (1., 24), (1.5, 32), (2., 64), (2., 88), (2.01, 97),
@@ -169,6 +192,8 @@ def execute(base, mode="paced", *, depth=0, duration=None, audit=False):
             stats["execution_target"] = run.archive.execution_target
             stats["retained_saves"] = len(run.archive.points._records())
             stats["starting_bytes"] = sum(p.stat().st_blocks*512 for p in state.rglob("*") if p.is_file())
+        if audit:
+            stats["helper_start_ns"] = helper_clock(run.workers.slots)
         start, cpu = time.monotonic(), time.process_time()
         run.archive.enqueue(requests[:1])
         run.advance_evaluation([])
@@ -204,6 +229,7 @@ def execute(base, mode="paced", *, depth=0, duration=None, audit=False):
     stop, used = time.monotonic(), time.process_time()
     if audit:
         stats["startup_cpu"] = cpu
+        stats["helper_stop_ns"] = helper_clock()
         stats["cleanup"] = stats["stop"] = stop-t
         stats["first_update"] = next(when-start for when, _, version in trace.points if version)
         stats["clock_resolution"] = time.get_clock_info("monotonic").resolution
@@ -355,10 +381,161 @@ def donor_program(number):
     """Distinct grammar-compatible structures returning the index on this cut."""
     if not 0 <= number < 2**16:
         raise ValueError("structure outside fixture range")
-    terms = [f"(int {bit})" for bit in f"{number:016b}"]
-    while len(terms) > 1:
-        terms = [f"(sub {a} {b})" for a, b in zip(terms[::2], terms[1::2])]
-    return f"(program (return (select (lt $index (int 0)) {terms[0]} $index)))"
+    # Constant-only trees can disappear under the normal rewrite policy.
+    term = "(add $index (int 1))"
+    for bit in f"{number:016b}":
+        op = "mul" if bit == "1" else "add"
+        term = f"({op} $index {term})"
+    return f"(program (return (select (lt $index (int 0)) {term} $index)))"
+
+
+def sustained_inputs(base, options, depth, waves, held_out):
+    """Warm a real populated archive, or consume only a verified disposable copy."""
+    from fixtures.admission import proposal
+    from fixtures.catalog import fixture_catalog
+    from fixtures.drivers import drain_run
+    from oeis_learn.run import Run
+
+    if not 6 <= waves <= 8192:
+        raise ValueError("use 6–8192 waves per replay")
+    if depth == "stopped":
+        fits = json.loads((base / "fits.json").read_text())
+        if len(fits) != waves or len({r["cursor"] for r in fits}) != waves:
+            raise ValueError("need one distinct stopped fit per wave")
+        return base / "catalog", fits
+    if depth not in (0, 1, 10):
+        raise ValueError("unknown history size")
+    offset = 32768 if held_out else 0
+    rows = {"A000001": [(k, -k) for k in range(24)]}
+    rows.update({f"A{j:06}": [(k, k) for k in range(24)] for j in range(2, 18)})
+    root = fixture_catalog(base)(rows)
+    if depth:
+        with Run(root, base / "state", "cpu", **options) as run:
+            for i in range(depth * 8):
+                run.archive.enqueue([proposal(i+1, donor_program(offset+i))])
+                run.advance_evaluation([])
+                drain_run(run)
+            if run.archive.stats()["new_verdicts"] != depth * 8 * 16 or run.worker_failures:
+                raise ValueError("incomplete history")
+    # Identical suffix and cursor space for all three ages.
+    return root, [proposal(1000+i, donor_program(offset+1000+i)) for i in range(waves)]
+
+
+def sustained(base, mode, depth, duration, waves, held_out):
+    from fixtures.drivers import drain_run
+    from fixtures.storage_oracle import digest
+    from oeis_learn.run import Run
+
+    options = dict(seed=8181, fast_workers=1, solver_workers=1, check_workers=2)
+    root, fits = sustained_inputs(base, options, depth, waves, held_out)
+    state, oracle = base / "state", base / "oracle.sqlite"
+    due = [i * .125 if mode == "paced" else 0. for i in range(waves)]
+    saves_at = [waves//3, 2*waves//3]
+    trace = Trace()
+    flow, queue, pauses, save_ids = [], [], [], []
+    start_open = time.monotonic()
+    with Run(root, state, "cpu", **options) as run:
+        archive = run.archive
+        startup = time.monotonic() - start_open
+        baseline = archive.stats()
+        if (archive.rejected or bool(depth) != bool(archive.generation) or run.ready_fits
+                or any(baseline[k] for k in ("pending", "pending_visible", "parked", "pending_audits"))):
+            raise ValueError("need an intact drained starting cut")
+        trace.attach(run)
+        steps0, version0 = run.training_metrics["optimizer_steps"], run.writer.version
+        counts = {k: baseline[k] for k in ("new_verdicts", "work_removed", "pending", "programs", "learning_step")}
+        roots = archive.publisher.verify()
+        opening = digest([roots, counts, archive.generation, run.learner.capture(), run.learning_rng.getstate()])
+        archive.db.backup_to(oracle)
+        initial_bytes = sum(p.stat().st_blocks*512 for p in state.rglob("*") if p.is_file())
+        retained = len(archive.points._records())
+        target = archive.execution_target
+        failed = run.worker_failures
+        # The full arrival trace is locked before the clock. A burst is
+        # continuously backlogged. Paced demand uses absolute deadlines.
+        worker_start = helper_clock(run.workers.slots)
+        cpu, start = time.process_time(), time.monotonic()
+        n = 0
+        while n < waves:
+            release = due[n]
+            # Submit multiple independent groups to both check workers in
+            # burst mode. Preserve the same exact checkpoint boundaries.
+            limit = next(k for k in [*saves_at, waves] if k > n)
+            batch = fits[n:min(n + (4 if mode == "burst" else 1), limit)]
+            remaining = start + release - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+            admitted = time.monotonic() - start
+            archive.enqueue(batch)
+            n += len(batch)
+            run.advance_evaluation([])
+            queue.append(archive.ledger.pending())
+            drain_run(run)
+            completed = time.monotonic() - start
+            flow.extend([request["cursor"], release, admitted, completed] for request in batch)
+            # A deterministic opportunity per wave even when membership
+            # already existed at the starting cut.
+            for _ in batch:
+                run.update_learner(8, 8)
+            if n in saves_at:
+                before = time.monotonic()
+                run.save()
+                pauses.append(time.monotonic() - before)
+                save_ids.append(archive.generation)
+                routine_version = run.writer.version
+        final_start = time.monotonic()
+    stop, spent = time.monotonic(), time.process_time()
+    worker_stop = helper_clock()
+    wall = stop - start
+    shutdown = run.shutdown_timing
+    pauses.append(shutdown["publication_seconds"])
+    parts = windows(trace.points, start, wall, duration)
+    at_cut = cutoff(flow, duration) if duration else None
+    first = next(t-start for t, _, steps in trace.points if steps)
+    t = time.monotonic()
+    resumed = Run(root, state, "cpu", **options)
+    try:
+        restore = time.monotonic() - t
+        a = resumed.archive
+        end = a.stats()
+        steps = resumed.training_metrics["optimizer_steps"] - steps0
+        checks = end["new_verdicts"] - baseline["new_verdicts"]
+        save_ids.append(a.generation)
+        if (a.rejected or resumed.ready_fits or resumed.worker_failures != failed or end["pending_audits"]
+                or trace.points[-1][1:] != (checks, steps) or steps < waves or checks <= 0
+                or steps != resumed.writer.version-version0 or steps != end["learning_step"]-counts["learning_step"]
+                or save_ids != list(range(save_ids[0], save_ids[0]+3))):
+            raise ValueError("unreconciled durable replay")
+        final_roots = a.publisher.verify()
+        evidence = hashlib.sha256()
+        for row in a.db.execute("SELECT entry,evaluation,digest FROM recipient_verdicts ORDER BY 1,2"):
+            evidence.update(json.dumps(row, separators=(",", ":")).encode() + b"\n")
+        deltas = {k: end[k] - baseline[k] for k in ("work_added", "work_removed", "checked", "reused",
+                                                   "guest_calls", "pairs", "programs")}
+        result = dict(deltas, version=resumed.writer.version, eligible=len(a.entry_ids), failed=0,
+                      roots=final_roots, verdicts=evidence.hexdigest(), learning=digest(resumed.learner.capture()),
+                      rng=digest(resumed.learning_rng.getstate()), final_steps=resumed.writer.version-routine_version,
+                      pending=end["pending"], pending_visible=end["pending_visible"], parked=end["parked"],
+                      maint_done=not (end["pending"] or end["pending_visible"]), read_keys=sorted(a.view.support)[:64])
+    finally:
+        resumed.close()
+    result["replay"] = trace.replay(oracle)
+    if result["replay"] != final_roots:
+        raise ValueError("delivery replay mismatch")
+    return dict(result, start=opening, start_counts=counts, execution_target=target, retained_saves=retained,
+                starting_bytes=initial_bytes, schedule=_digest([fits, due, saves_at]), startup=startup,
+                demand=[r["cursor"] for r in fits], offered_ids=[r[0] for r in flow], flow=flow,
+                depth=depth, mode=mode, steps=steps, resolved=checks, backlog=counts["pending"],
+                wall=wall, cpu=spent-cpu, startup_cpu=cpu, cpu_stop=spent, first_update=first,
+                helper_start_ns=worker_start, helper_stop_ns=worker_stop, save_ids=save_ids,
+                save_ns=[round(p*1e9) for p in pauses], routine=round(pauses[0]*1e9)/1e9,
+                final=round(pauses[-1]*1e9)/1e9, cleanup=stop-final_start, stop=stop-final_start,
+                restore=restore, clock_resolution=time.get_clock_info("monotonic").resolution,
+                queue=queue, duration=duration, thirds=parts, cutoff=at_cut,
+                demand_exhausted=bool(duration and at_cut["completed"] == waves),
+                drain=wall-duration if duration else shutdown["drain_seconds"],
+                drain_checks=checks-sum(p["checks"] for p in parts),
+                drain_steps=steps-sum(p["steps"] for p in parts))
 
 
 def grow_entry(base, extra):

@@ -114,6 +114,11 @@ def test_process_accounting_and_real_save_samples():
                after_cpu=.2, stop=.25, independent_restore=99, save_ids=[1, 2, 3],
                saves=[.1, .08, .12], cleanup=.25, final=.12)
     assert not storage_work_errors(row)
+    charge = dict(process_cpu_ns=500000000, shifted_cpu_ns=10000000, charged_cpu_ns=510000000)
+    measured = dict(row, coordination=charge, helper_start_ns=1200, helper_stop_ns=10001200)
+    assert not storage_work_errors(measured)
+    for key in charge:
+        assert storage_work_errors(dict(measured, coordination=dict(charge, **{key: charge[key]+10})))
     assert _metrics(dict(duration=None, reads=False), [row])["save"] == [.1, .08]
     for change in (dict(cpu=.6), dict(tree_cpu=1.), dict(independent_cpu=.89), dict(after_cpu=None),
                    dict(children=math.nan), dict(exit_cpu=-.01), dict(final=.25), dict(stop=.1),
@@ -150,6 +155,77 @@ def test_read_blocks_cannot_mix_sizes_or_pool_warm_and_cold():
         read[key] = before
     read["result"] = "different"
     assert reduce()["decision"] == "regression"
+
+
+def test_sustained_deadline_splits_work_and_keeps_the_drain():
+    from fixtures.storage_replay import cutoff, windows
+    from scripts.compare_storage import _valid_flow
+    flow = [[0, 0., .1, .8], [1, 0., .8, 1.9], [2, 0., 1.9, 3.9], [3, 0., 3.9, 5.]]
+    points = [(100.6, 2, 1), (101.9, 4, 2), (102.2, 5, 2), (103.8, 6, 3), (105., 8, 4)]
+    row = dict(flow=flow, wall=6., duration=3., offered_ids=list(range(4)), mode="burst",
+               thirds=windows(points, 100., 6., 3.), cutoff=cutoff(flow, 3.), demand_exhausted=False,
+               resolved=8, steps=4, drain_checks=3, drain_steps=2, drain=3.)
+    assert row["cutoff"] == dict(due=4, entered=3, completed=2, owned=1, waiting=1, future=0)
+    assert [p["checks"] for p in row["thirds"]] == [2, 2, 1]
+    assert _valid_flow(row, 4)
+    for change in (dict(drain_checks=4), dict(drain_steps=-1), dict(drain=.1),
+                   dict(cutoff=dict(row["cutoff"], owned=0)), dict(mode="paced"),
+                   dict(flow=flow[:-1]), dict(flow=flow[:2] + flow[1:3])):
+        assert not _valid_flow(dict(row, **change), 4)
+    assert cutoff(flow, 6.)["completed"] == 4
+    assert cutoff(flow, .8)["entered"] == 1
+    assert sum(t["checks"] for t in windows(points, 100., 6., None)) == 8
+
+
+def test_missing_matrix_arms_and_ages_never_calibrate(tmp_path):
+    from scripts.profile_storage import workloads
+    from scripts.compare_storage import assess_matrix
+    complete = workloads(3., 20, stopped=True)
+    assert len(complete) == 19
+    for key in ("burst/0/time", "paced/1/work", "burst/10/time", "read/10000", "paced/stopped/time"):
+        short = complete.copy()
+        del short[key]
+        result = assess_matrix(tmp_path, dict(version=3, strata=short, seconds=3., waves=20,
+                                             repeat=17, stopped="pin", pairs=12), calibration=True)
+        assert not result["pass"] and "strata" in result["reason"]
+    assert not assess_matrix(tmp_path, dict(version=1, strata={"old": {}}), calibration=True)["pass"]
+
+
+def test_stopped_fixture_pin_covers_catalog_workload_and_recovery(tmp_path):
+    from scripts.profile_storage import stopped_pin, copy_stopped
+    origin, trial = tmp_path / "original", tmp_path / "trial"
+    for name in ("catalog", "state"):
+        (origin / name).mkdir(parents=True)
+        (origin / name / "file").write_bytes(b"durable")
+    trial.mkdir()
+    (origin / "fits.json").write_text("[]")
+    pin = stopped_pin(origin)
+    copy_stopped(origin, trial, pin)
+    (trial / "state/file").write_bytes(b"altered")
+    assert stopped_pin(origin) == pin
+    for name in ("catalog/file", "state/file", "fits.json"):
+        path = origin / name
+        saved = path.read_bytes()
+        path.write_bytes(b"changed")
+        assert stopped_pin(origin) != pin
+        path.write_bytes(saved)
+
+
+@pytest.mark.serial
+def test_sustained_control_reopens_genuine_history_and_reconciles_the_tail(tmp_path):
+    import sys
+    from scripts.profile_storage import live_env, observe
+    from scripts.profile_workload import storage_work_errors
+    from scripts.compare_storage import _valid_flow
+
+    spec = dict(mode="burst", waves=6, duration=.001, depth=1, reads=False)
+    row = observe(sys.executable, tmp_path, spec, live_env())
+    assert row["start_counts"]["new_verdicts"] == 8 * 16
+    assert row["resolved"] == 6 * 16 and row["steps"] >= 6
+    assert row["cutoff"]["completed"] < 6 and _valid_flow(row, 6)
+    assert row["roots"] == row["replay"] and len(row["save_ids"]) == 3
+    assert row["coordination"]["charged_cpu_ns"] > row["cpu"] * 1e9
+    assert not storage_work_errors(row)
 
 
 @pytest.mark.serial

@@ -902,6 +902,16 @@ def storage_work_errors(row):
         errors.append("missing or reset clock")
     if row["cpu"] > row["process"] or abs(row["process"] + row["children"] - row["tree_cpu"]) > 1e-6:
         errors.append("unreconciled tree cpu")
+    if "coordination" in row:
+        c = row["coordination"]
+        opening, end = row["helper_start_ns"], row["helper_stop_ns"]
+        if (not all(natural(v) for v in (opening, end, c["shifted_cpu_ns"], c["process_cpu_ns"],
+                                         c["charged_cpu_ns"]))
+                or c["process_cpu_ns"] != round(row["cpu"]*1e9)
+                or not opening < end <= round(row["children"] * 1e9) + 2000
+                or c["shifted_cpu_ns"] != end-opening
+                or c["charged_cpu_ns"] != c["process_cpu_ns"] + c["shifted_cpu_ns"]):
+            errors.append("unreconciled CPU charge")
     if row["cleanup"] > row["wall"] or row["cleanup"] > row.get("stop", row["saves"][-1]):
         errors.append("cleanup missing from final save or clock")
     if "independent_cpu" in row:
