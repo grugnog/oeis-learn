@@ -7,6 +7,11 @@ tasks. `[P]` permits parallel work on disjoint files once prerequisites
 are complete. Run the tests for each phase against its control before
 changing behavior. Keep production defaults until the relevant gates pass.
 
+**At every acceptance checkpoint**, investigate, try reasonable fixes
+and retest. If any applicable threshold still fails or remains unverified,
+[pause and ask the operator](contracts/measurement.md#unresolved-thresholds).
+Wait for direction before advancing or marking the work complete.
+
 ## Phase 1 — Setup
 
 - [ ] T001 Pin reference and candidate revisions, installed wheel identities, compiler, catalog, seeds, CPU/HIP settings and volume layout in `specs/010-reduce-discovery-storage/baseline.md`.
@@ -55,7 +60,7 @@ FR-014–015, SC-004–005, SC-007–009).
 - [ ] T019 [US5] Collect matched cold and warm point reads, donor pages, saves, restores, charged CPU and process-tree times in `scripts/profile_storage.py` per [data-model.md](data-model.md#comparison) `Comparison.samples`. Verify raw timings resolve the proposed p95 limits.
 - [ ] T020 [US5] Implement direction-aware paired bounds, run-order checks, block resampling for tails and the four outcomes in `scripts/compare_storage.py` per [data-model.md](data-model.md#comparison) `Comparison.decision` and the [decision rules](contracts/measurement.md#decision-rules).
 - [ ] T021 [US5] Automate paired paced and burst trials on fresh and mature cuts in `scripts/profile_storage.py`. Compare fixed work through save and fixed duration with post-cut reconciliation, including predeclared late windows. Confirm all controls on the reference.
-- [ ] T022 [US5] Verify calibration, sample counts and command reproducibility in `specs/010-reduce-discovery-storage/validation.md`. Record raw data locations privately. Publish the comparison method and redacted results, including inconclusive controls.
+- [ ] T022 [US5] Verify calibration, sample counts and command reproducibility in `specs/010-reduce-discovery-storage/validation.md`. Exercise a resolved miss and a persistent miss requiring operator direction. Record raw data locations privately. Publish the comparison method and redacted results, including inconclusive controls.
 
 **Checkpoint** The estimator must reject deliberately mismatched work,
 hold noisy comparisons and detect controlled gains and slowdowns. Use this
@@ -107,7 +112,7 @@ FR-010–011, FR-014, SC-003–005, SC-007–009).
 - [ ] T047 [P] [US3] Add counted metadata and batched detail reads, random replay, donor ordering and changed-key cache invalidation in `tests/test_storage_loading.py`. Scale to 10,000 structures on the requested entry, revoke the first and last supplier and check stale generation rejection.
 - [ ] T048 [P] [US3] Test step lookup and prefix replay with changed boundaries, renumbered support, withdrawn evidence and sparse earlier coverage in `tests/test_training_snapshot.py` and `tests/test_learning.py`.
 - [ ] T049 [US3] Preserve sparse visible coverage, stable hit order and gap ownership in `crates/oeis-core/src/matching/evaluation.rs` and `crates/oeis-core/src/matching/ranges.rs` per [data-model.md](data-model.md#screen) `Screen.key`, `Screen.coverage` and `Screen.survivors`.
-- [ ] T050 [US3] Measure cross-restart reuse and compare bounded survivor pages with current caches in `src/oeis_learn/evaluation.py` and `src/oeis_learn/tested.py`. Reject persistence if net cost grows.
+- [ ] T050 [US3] Measure cross-restart reuse and compare bounded survivor pages with current caches in `src/oeis_learn/evaluation.py` and `src/oeis_learn/tested.py`. Report any increase in net cost at the acceptance checkpoint.
 - [ ] T051 [US3] Implement per-cursor receipt and order preservation in `crates/oeis-core/src/discovery/admission.rs` and `src/oeis_learn/publication.py` per [data-model.md](data-model.md#attempt) `Attempt.delivery` and `Attempt.order`.
 - [ ] T052 [US3] Factor live proposals, bindings, trace, origin summary and selection in `src/oeis_learn/publication.py` and `crates/oeis-core/src/discovery/publication.rs` per [data-model.md](data-model.md#attempt) `Attempt.lineage` and `Attempt.evaluation`.
 - [ ] T053 [US3] Implement compact settlement and links in `crates/oeis-core/src/discovery/evidence.rs` and `crates/oeis-core/src/discovery/membership.rs` per [data-model.md](data-model.md#verdict) `Verdict.identity`, `Verdict.check` and `Verdict.support`.
@@ -117,8 +122,9 @@ FR-010–011, FR-014, SC-003–005, SC-007–009).
 - [ ] T057 [US3] Measure pinned work, journal and cache overage, request and log growth in `scripts/profile_storage.py`. Test bounded reclaimable cache maintenance in `tests/test_tested_cache.py` and `tests/test_shared_execution.py` without discarding owners.
 - [ ] T058 [US3] Run the paired storage, load, pressure, throughput and endurance matrix. Record individual and combined decisions in `specs/010-reduce-discovery-storage/live.md`.
 
-**Checkpoint** Reject regressions or loss of work. Re-run activation with
-live output, including attempts that never produced a verdict.
+**Checkpoint** Investigate regressions or lost work and repeat activation
+with live output, including attempts that never produced a verdict.
+Pause for operator direction on unresolved results.
 
 ## Phase 7 — US4 · Preserve recovery as history grows · P1
 
@@ -159,7 +165,8 @@ shows insufficient benefit. T066 still validates the retained scheme.
   T034 and T036. US4 follows a measured compact image. If copies block
   US2, run US4 against that image first and repeat T043.
 - T067–T069 require the selected combination and documented exclusions.
-  A failed gate retains the reference path. Do not mark deferred work done.
+  Retain the reference path while awaiting direction on an unresolved gate.
+  Do not mark deferred work done.
 
 ## Parallel examples and implementation strategy
 

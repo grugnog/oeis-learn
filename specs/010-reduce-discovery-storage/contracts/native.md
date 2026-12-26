@@ -137,8 +137,9 @@ exceptions and review seek remain exact and bounded.
   Check every existing row against the claimed boundary before conversion.
   Retain exact support IDs and the original step digest. Cross-check
   first, middle and final step reads, withdrawal, parent prefixes, a
-  changed boundary and corrupt old support. Keep the original layout if
-  whole-run or load gates fail.
+  changed boundary and corrupt old support. Keep the original layout active
+  while [awaiting operator direction](measurement.md#unresolved-thresholds)
+  on persistent whole-run or load regressions.
 - Time verification of each prior and new image separately at rotation.
   Compare a streaming or batched reader to full verification at constant
   new work. Keep full validation unless a reusable prefix is independently

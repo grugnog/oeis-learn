@@ -165,8 +165,9 @@ If necessary, try streaming the native frozen image into independent ordered
 range manifests. Verify the reconstructed image byte-for-byte against the
 work digest. Count scanning, hashing, changed ranges, extra scratch copies
 and fsync in the comparison. Never assemble a checkpoint from guessed page
-changes, timestamps or a live WAL. Retain the current scheme if a full
-temporary backup is still needed and space or time targets fail.
+changes, timestamps or a live WAL. Keep the current scheme active
+while [awaiting operator direction](measurement.md#unresolved-thresholds)
+on any persistent space or time shortfall.
 
 Publish learner and work together under the existing freeze protocol. Pin
 latest, fallback, all retained history, staged imports, active readers,

@@ -186,6 +186,9 @@ deployment. A memory-backed CPU fixture supports development decisions only.
 
 ## Release gates
 
+Apply the [operator decision procedure](#unresolved-thresholds) to any
+applicable threshold that remains unmet after normal troubleshooting.
+
 | Gate | Required result |
 | --- | --- |
 | SC-001 | Every measured byte categorized or explicitly residual. Actual held-out peaks including the next save fit the forecast upper bounds. Test measured and unknown training horizons. Forced pressure and interruption preserve usable state. |
@@ -222,8 +225,27 @@ deployment. A memory-backed CPU fixture supports development decisions only.
    Evaluate the final combined build on held-out inputs after selecting
    components. Preserve all failures, exclusions and retest reasons.
 
-Publish separate go, hold or reject decisions for diagnostics, conversion,
-live writes, caches and recovery. Missing representative evidence leaves
-workstation adoption open. Preserve baseline operation on inconclusive
-or negative results. Record remaining growth from unique evidence and
+## Unresolved thresholds
+
+Apply this procedure to actual acceptance results. A deliberately failing
+test case that behaves as expected passes its control check.
+
+1. **Investigate first.** Check the inputs, instrumentation and run
+   conditions. Address likely causes and retest under the same acceptance
+   rules. Keep all results. A resolved miss needs no escalation. Avoid
+   repeated runs solely to obtain a passing sample.
+2. **Pause and ask the operator** if a threshold still fails or the
+   evidence remains inconclusive after reasonable attempts. Report the
+   workload, target, baseline, observed value and uncertainty, fixes tried,
+   retest results and practical impact. Recommend a next step and ask
+   whether to investigate further, retain the baseline, or revise the
+   proposed target or scope.
+3. **Wait for explicit direction.** Keep the baseline active and the
+   affected work open. Record the operator's decision before proceeding.
+   Preserve the original result. Evaluate any revised target prospectively
+   with fresh evidence. This decision does not authorize migration or
+   bypass correctness, recovery or disk safety checks.
+
+Report the outcome separately for diagnostics, conversion, live writes,
+caches and recovery. Include remaining growth from unique evidence and
 a measured disk horizon at observed throughput.

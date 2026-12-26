@@ -82,6 +82,11 @@ evidence in the [validation contract](contracts/measurement.md).
 
 ## Delivery sequence
 
+At each phase exit, investigate missed thresholds, make reasonable fixes
+and retest. If a miss or inconclusive result persists, **pause and ask
+the operator** before advancing or deciding to drop the change. Follow the
+[operator decision procedure](contracts/measurement.md#unresolved-thresholds).
+
 ### Phase 0 — Establish the reference and the capacity limit
 
 1. Freeze the current release, test corpus, settings and arrival orders.
@@ -184,8 +189,8 @@ pages. Adopt only components that improve measured device peaks and
 pass the full damage, restore and timing gates. Never trade a lost
 predecessor for lower reported disk use.
 
-**Exit** SC-004–006 or keep the existing save mechanism. Record the decision,
-remaining limits, operational instructions and retained artifacts.
+**Exit** Verify SC-004–005 and, if testing a backup change, SC-006.
+Record the decision, remaining limits, instructions and retained artifacts.
 
 ### Phase 4 — Verify the combined release
 

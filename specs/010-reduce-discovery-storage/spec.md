@@ -175,6 +175,9 @@ populated save. Verify that only comparable runs can support a decision.
    performance within the allowed margin from demonstrated improvement.
 4. **Given** a fast fresh run and a slower mature one, **when** reviewing
    results, **then** an average across the two cannot conceal the regression.
+5. **Given** a missed threshold, **when** a routine fix and a comparable
+   retest resolve it, **then** record both results and continue. If the
+   miss persists, pause and ask the operator how to proceed before advancing.
 
 ### Edge Cases
 
@@ -242,7 +245,8 @@ populated save. Verify that only comparable runs can support a decision.
   comparisons that change the work, release rules or durable outcomes.
 - **FR-015** Report whether each workload improved, met the permitted margin,
   regressed or lacks sufficient evidence. Retain the observations, inputs,
-  decision rules and reasons needed to reproduce the result.
+  decision rules and reasons needed to reproduce the result. Escalate
+  unresolved acceptance thresholds to the operator for a decision.
 
 ### Key Entities
 
@@ -259,6 +263,13 @@ populated save. Verify that only comparable runs can support a decision.
 ## Success Criteria *(mandatory)*
 
 ### Measurable Outcomes
+
+**For every applicable threshold below**, first investigate the cause,
+try reasonable fixes and repeat the affected checks under comparable
+conditions. If a threshold is still missed or cannot be verified,
+**pause and ask the operator how to proceed**. Show the target, measured
+result, impact and fixes tried. Wait for direction before advancing,
+changing the target or closing the work.
 
 - **SC-001** Reconcile every measured file without double counting, label any
   unattributed bytes and cover actual peaks on held-out runs with the reported
@@ -284,7 +295,7 @@ populated save. Verify that only comparable runs can support a decision.
   limits separately to fresh and mature runs on the intended hardware.
 - **SC-006** For the optional checkpoint change, reduce peak incremental save
   space by at least 30% on the five-save workload with all recovery guarantees
-  intact. Keep the existing backup strategy if this gate fails.
+  intact. Keep the existing backup strategy active pending any operator decision.
 - **SC-007** On matched fixed-duration training runs, demonstrate a one-sided
   95% lower bound of at least 0.97 on both completed recipient checks per
   hour and applied learning steps per hour relative to the reference.

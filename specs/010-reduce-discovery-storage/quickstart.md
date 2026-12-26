@@ -122,6 +122,11 @@ oeis-learn run --catalog "$CATALOG" --state "$new" --device cpu --run-seconds 60
 4. Run paced workstation confirmation with actual saves and continued
    learning. Record the combined candidate against the original control
    and verify rollback.
+5. Exercise the [operator decision procedure](contracts/measurement.md#unresolved-thresholds).
+   Simulate a 6% elapsed-time slowdown against the 3% limit. Verify that a
+   fix followed by a passing retest permits progress. Repeat with a
+   persistent miss and confirm the reviewer pauses, reports the gap and
+   asks the operator for direction. Leave the decision open until answered.
 
 Apply the [full gate matrix](contracts/measurement.md) separately. These
 commands check basic usability. They cannot establish throughput or safe

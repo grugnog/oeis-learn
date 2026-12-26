@@ -62,4 +62,4 @@ checklist items after these revisions.
 | FR-011 | Binary equality, binding identity and bounded reads | T023, T028–T034, T047, T052–T055 | SC-002–SC-005, SC-008 |
 | FR-012 | Next save, available time and unknown growth | T009, T012–T014, T068 | SC-001 |
 | FR-013 | Conversion repeated without policy change versus reassessment | T025, T039–T043, T060 | SC-004 |
-| FR-014, FR-015 | Matched work, sustained rates and honest release decision | T015–T022, T043, T058, T066–T068 | SC-005, SC-007, SC-008, SC-009 |
+| FR-014, FR-015 | Matched work, sustained rates and operator decisions on unresolved thresholds | T015–T022, T043, T058, T066–T068 | SC-001–SC-009 |
