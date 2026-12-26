@@ -344,6 +344,8 @@ def assess_matrix(directory, design, *, calibration):
                 arm = 0 if calibration else row["arm"]
                 if ("excluded" in row or row["calibration"] != calibration
                         or row["design"] != fingerprint(design)
+                        or row["accelerator"] != design["accelerator"]
+                        or ("extra" not in row and row["held_out"] != (not calibration))
                         or row["device"] != design["device"]
                         or row["build"] != fingerprint(design["arms"][arm])
                         or row["revision"] != design["arms"][arm]["revision"]):

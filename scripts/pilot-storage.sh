@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
-# CPU storage diagnostics using the installed workstation wheel. No training state or GPU.
+# Synthetic storage diagnostics using the installed workstation wheel. No training state.
 set -euo pipefail
 
 mode=pilot
+runtime=()
+devices=()
 if (( $# == 0 )); then
     repeat=2
+elif (( $# == 1 )) && [[ $1 == --hip-throughput ]]; then
+    mode=hip
+    repeat=1
+    runtime=(--runtime=crun)
+    devices=(--group-add=keep-groups --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}")
 elif (( $# == 1 )) && [[ $1 == --live ]]; then
     mode=live
     repeat=2
 elif (( $# == 1 )) && [[ $1 == --latency ]]; then
     repeat=17  # Six pairs give 102 routine saves and restores per arm.
 else
-    printf 'Usage: %s [--latency | --live]\n' "$0" >&2
+    printf 'Usage: %s [--latency | --live | --hip-throughput]\n' "$0" >&2
     exit 2
 fi
 
@@ -40,8 +47,8 @@ if [[ $(podman image inspect --format "$label" "$image") != "$revision" ]]; then
 fi
 
 work=$(mktemp -d "$HOME/oeis-storage-$mode.XXXXXXXX")
-printf 'CPU storage %s for %s\nWriting results to %s\n' "$mode" "$revision" "$work"
-podman run --rm --init --network=none --userns=keep-id \
+printf 'Storage %s for %s\nWriting results to %s\n' "$mode" "$revision" "$work"
+podman "${runtime[@]}" run --rm --init --network=none --userns=keep-id "${devices[@]}" \
     --workdir /opt/oeis-learn \
     --mount "type=bind,src=$repo/scripts,dst=/opt/oeis-learn/scripts,readonly" \
     --mount "type=bind,src=$repo/tests,dst=/opt/oeis-learn/tests,readonly" \
@@ -51,6 +58,9 @@ podman run --rm --init --network=none --userns=keep-id \
     -e RAYON_NUM_THREADS=1 -e PYTHONHASHSEED=0 \
     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=sha256:$image" \
     --entrypoint /bin/bash "$image" -ec '
+        if [[ $2 == hip ]]; then
+            exec python3 -m scripts.profile_storage /out/trial --throughput --accelerator hip
+        fi
         if [[ $2 == live ]]; then
             exec python3 -m scripts.profile_storage /out/trial --live-trial --repeat "$1"
         fi

@@ -45,6 +45,7 @@ class Trace:
     def __init__(self):
         self.actions = []
         self.points = []
+        self.epoch = 1  # Standalone traces can replay an initial publisher without a Run.
 
     def attach(self, run):
         publisher = run.archive.publisher
@@ -162,12 +163,13 @@ def helper_clock(slots=()):
     return live + round((waited.ru_utime + waited.ru_stime) * 1e9)
 
 
-def execute(base, mode="paced", *, depth=0, duration=None, audit=False, waves=None, held_out=False):
+def execute(base, mode="paced", *, depth=0, duration=None, audit=False, waves=None, held_out=False,
+            accelerator="cpu"):
     from fixtures.drivers import drain_run
     from oeis_learn.run import Run
 
     if waves is not None:
-        return sustained(base, mode, depth, duration, waves, held_out)
+        return sustained(base, mode, depth, duration, waves, held_out, accelerator)
     root, requests = coordinator_inputs(base, "mixed")
     state = base / "state"
     schedule = [(0, 8), (.5, 16), (1., 24), (1.5, 32), (2., 64), (2., 88), (2.01, 97),
@@ -389,7 +391,7 @@ def donor_program(number):
     return f"(program (return (select (lt $index (int 0)) {term} $index)))"
 
 
-def sustained_inputs(base, options, depth, waves, held_out):
+def sustained_inputs(base, options, depth, waves, held_out, accelerator):
     """Warm a real populated archive, or consume only a verified disposable copy."""
     from fixtures.admission import proposal
     from fixtures.catalog import fixture_catalog
@@ -410,7 +412,7 @@ def sustained_inputs(base, options, depth, waves, held_out):
     rows.update({f"A{j:06}": [(k, k) for k in range(24)] for j in range(2, 18)})
     root = fixture_catalog(base)(rows)
     if depth:
-        with Run(root, base / "state", "cpu", **options) as run:
+        with Run(root, base / "state", accelerator, **options) as run:
             for i in range(depth * 8):
                 run.archive.enqueue([proposal(i+1, donor_program(offset+i))])
                 run.advance_evaluation([])
@@ -421,20 +423,20 @@ def sustained_inputs(base, options, depth, waves, held_out):
     return root, [proposal(1000+i, donor_program(offset+1000+i)) for i in range(waves)]
 
 
-def sustained(base, mode, depth, duration, waves, held_out):
+def sustained(base, mode, depth, duration, waves, held_out, accelerator):
     from fixtures.drivers import drain_run
     from fixtures.storage_oracle import digest
     from oeis_learn.run import Run
 
     options = dict(seed=8181, fast_workers=1, solver_workers=1, check_workers=2)
-    root, fits = sustained_inputs(base, options, depth, waves, held_out)
+    root, fits = sustained_inputs(base, options, depth, waves, held_out, accelerator)
     state, oracle = base / "state", base / "oracle.sqlite"
     due = [i * .125 if mode == "paced" else 0. for i in range(waves)]
     saves_at = [waves//3, 2*waves//3]
     trace = Trace()
     flow, queue, pauses, save_ids = [], [], [], []
     start_open = time.monotonic()
-    with Run(root, state, "cpu", **options) as run:
+    with Run(root, state, accelerator, **options) as run:
         archive = run.archive
         startup = time.monotonic() - start_open
         baseline = archive.stats()
@@ -493,7 +495,7 @@ def sustained(base, mode, depth, duration, waves, held_out):
     at_cut = cutoff(flow, duration) if duration else None
     first = next(t-start for t, _, steps in trace.points if steps)
     t = time.monotonic()
-    resumed = Run(root, state, "cpu", **options)
+    resumed = Run(root, state, accelerator, **options)
     try:
         restore = time.monotonic() - t
         a = resumed.archive
@@ -523,6 +525,7 @@ def sustained(base, mode, depth, duration, waves, held_out):
     if result["replay"] != final_roots:
         raise ValueError("delivery replay mismatch")
     return dict(result, start=opening, start_counts=counts, execution_target=target, retained_saves=retained,
+                accelerator=accelerator, held_out=held_out,
                 starting_bytes=initial_bytes, schedule=_digest([fits, due, saves_at]), startup=startup,
                 demand=[r["cursor"] for r in fits], offered_ids=[r[0] for r in flow], flow=flow,
                 depth=depth, mode=mode, steps=steps, resolved=checks, backlog=counts["pending"],
@@ -538,7 +541,7 @@ def sustained(base, mode, depth, duration, waves, held_out):
                 drain_steps=steps-sum(p["steps"] for p in parts))
 
 
-def grow_entry(base, extra):
+def grow_entry(base, extra, accelerator="cpu"):
     """Build once per arm and size, outside the measured read processes."""
     from fixtures.admission import proposal
     from fixtures.catalog import fixture_catalog
@@ -549,7 +552,7 @@ def grow_entry(base, extra):
     root = fixture_catalog(base)({"A000001": [(i, -i) for i in range(24)],
                                   entry: [(i, i) for i in range(24)]})
     keys = [(entry, donor_program(i)) for i in range(64)]
-    with Run(root, base / "state", "cpu", seed=8181, fast_workers=1, solver_workers=1, check_workers=2) as run:
+    with Run(root, base / "state", accelerator, seed=8181, fast_workers=1, solver_workers=1, check_workers=2) as run:
         for start in range(0, 64 + extra, 16):
             run.archive.enqueue([proposal(i+1, donor_program(i)) for i in range(start, min(start+16, 64+extra))])
             run.advance_evaluation([])
@@ -559,7 +562,7 @@ def grow_entry(base, extra):
             raise ValueError("same-entry donor population changed")
         roots = run.archive.publisher.verify()
         generation = run.archive.generation + 1
-    return dict(read_keys=keys, fanout=len(support), roots=roots, save_ids=[generation])
+    return dict(read_keys=keys, fanout=len(support), roots=roots, save_ids=[generation], accelerator=accelerator)
 
 
 def read_block(base, operation, repeats):
@@ -569,7 +572,7 @@ def read_block(base, operation, repeats):
     report = json.loads((base / "report").read_text())
     keys = [tuple(x) for x in report["read_keys"]]
     start = time.monotonic_ns()
-    run = Run(base / "catalog", base / "state", "cpu", seed=8181,
+    run = Run(base / "catalog", base / "state", report.get("accelerator", "cpu"), seed=8181,
               fast_workers=1, solver_workers=1, check_workers=2)
     try:
         restore = time.monotonic_ns() - start

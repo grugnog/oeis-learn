@@ -87,6 +87,20 @@ compression ratio, tail bound or training horizon.
   A larger matched dry run is needed before relying on these scenarios.
   Unknown training duration requires comparable installed growth and
   burst observations. An unknown result does not authorize conversion.
+- With training fully stopped, run the following from the checkout using
+  host Python 3.12 or newer. Keep training stopped through completion.
+  This opens only the standalone archive, current work and visible index
+  files that exist, with SQLite immutable read-only mode and query-only
+  guards. It checks file identity, size and modification timestamps before
+  and after scanning. It may read the full databases. Keep sidecars intact
+  if refused. Never remove them to make inspection succeed.
+
+  ```bash
+  out=$(mktemp -d "$HOME/oeis-readonly.XXXXXXXX") &&
+    python3 -B -m scripts.profile_storage --stopped-databases "${OEIS_RUN:-$HOME/oeis-state}" > "$out/databases.json" &&
+    printf 'Private report saved in %s/databases.json\n' "$out"
+  ```
+
 - In a separate process, use `python -m scripts.profile_storage --database
   "$COPY"` on a standalone, stopped SQLite copy. This reports page and
   index totals, free pages, sampled value sizes and fan-out. The exact

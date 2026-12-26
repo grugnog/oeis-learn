@@ -210,8 +210,39 @@ def _sample_table(db, table, limit):
     return result, rows
 
 
+def stopped_databases(directory):
+    """Inspect standalone databases in a stopped run. Open no training services."""
+    import stat
+
+    def pins():
+        result = {}
+        for name in ("archive.sqlite", "current.sqlite", "visible-index.sqlite"):
+            path = directory / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if (not stat.S_ISREG(info.st_mode) or not info.st_size
+                    or any(p.is_symlink() or (p.exists() and p.stat().st_size)
+                           for p in (directory / (name + suffix) for suffix in ("-wal", "-journal")))):
+                raise ValueError(f"need a standalone stopped database for {name}, leave sidecars intact")
+            result[name] = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        return result
+
+    before = pins()
+    if not before:
+        raise ValueError("no supported stopped databases in this directory")
+    result = {}
+    for name in before:
+        print(f"Inspecting {name} read-only", file=sys.stderr, flush=True)
+        result[name] = database_cut(directory / name)
+        if pins() != before:
+            raise ValueError("stopped database changed during inspection")
+    return result
+
+
 def database_cut(path, *, limit=256, fallback=False):
-    """Inspect a disposable, stopped copy in an independent Python process."""
+    """Inspect a stopped standalone image in an independent Python process."""
     from contextlib import closing
     import sqlite3
 
@@ -384,7 +415,7 @@ def fingerprint(obj):
     return hashlib.sha256(data).hexdigest()
 
 
-def build(python, env):
+def build(python, env, accelerator="cpu"):
     """Fingerprint the installed package, including the native build and guest."""
     probe = """
 from contextlib import closing
@@ -394,6 +425,13 @@ from oeis_learn import _native
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 package = pathlib.Path(_native.__file__).parent
+hardware = {"accelerator": sys.argv[1]}
+if sys.argv[1] == "hip":
+    if not torch.version.hip or not torch.cuda.is_available():
+        raise SystemExit("HIP requested but unavailable")
+    device = torch.cuda.get_device_properties(0)
+    hardware.update(hip=torch.version.hip, name=device.name, architecture=getattr(device, "gcnArchName", None),
+                    memory=device.total_memory)
 with closing(_native.Store("")) as db:
     options = sorted(r[0] for r in db.execute("PRAGMA compile_options"))
     sqlite = db.execute("SELECT sqlite_version()").fetchone()[0]
@@ -401,9 +439,9 @@ print(json.dumps(dict(revision=_native.build_revision(), native=sha(pathlib.Path
     record=hashlib.sha256(distribution("oeis-learn").read_text("RECORD").encode()).hexdigest(),
     modules={p.name: sha(p) for p in package.glob("*.py")}, sqlite=sqlite, options=options,
     guest=hashlib.sha256(bytes(_native.guest_bytes())).hexdigest(), python=sys.version,
-    torch=torch.__version__, z3=version("z3-solver"))))
+    torch=torch.__version__, z3=version("z3-solver"), hardware=hardware)))
 """
-    return json.loads(subprocess.check_output([python, "-c", probe], env=env))
+    return json.loads(subprocess.check_output([python, "-c", probe, accelerator], env=env))
 
 
 def stopped_pin(directory):
@@ -445,7 +483,7 @@ def workloads(seconds, waves, *, stopped):
     return strata
 
 
-def freeze(output, python, candidate, seconds, repeat, pairs, *, env, waves=64, stopped=None):
+def freeze(output, python, candidate, seconds, repeat, pairs, *, env, waves=64, stopped=None, accelerator="cpu"):
     """Lock both arms before any candidate timing. Host fingerprints stay private."""
     import platform
     import math
@@ -459,8 +497,9 @@ def freeze(output, python, candidate, seconds, repeat, pairs, *, env, waves=64, 
         pins = {kind: stopped_pin(stopped / kind) for kind in ("control", "held-out")}
         if len(set(pins.values())) != 2:
             raise ValueError("need disjoint control and held-out inputs")
-    a, b = build(python, env), build(candidate, env)
-    for field in ("guest", "python", "torch", "z3", "sqlite", "options"):
+    a = build(python, env, accelerator)
+    b = build(candidate, env, accelerator) if candidate != python else a
+    for field in ("guest", "python", "torch", "z3", "sqlite", "options", "hardware"):
         if a[field] != b[field]:
             raise ValueError(f"unmatched {field}")
     tests = Path(__file__).resolve().parents[1] / "tests"
@@ -470,7 +509,7 @@ def freeze(output, python, candidate, seconds, repeat, pairs, *, env, waves=64, 
                  ("storage_replay", "drivers", "catalog", "admission", "storage_oracle")]]
     strata = workloads(seconds, waves, stopped=bool(stopped))
     return dict(version=3, arms=[a, b], machine=fingerprint(platform.uname()._asdict()),
-                seconds=seconds, waves=waves, stopped=pins,
+                seconds=seconds, waves=waves, stopped=pins, accelerator=accelerator,
                 cpus=sorted(os.sched_getaffinity(0)), device=output.parent.stat().st_dev,
                 cache="cold application process, unmanaged OS page cache", strata=strata,
                 repeat=repeat, pairs=pairs, seed=8181, order="alternating AB BA", draws=10000,
@@ -535,11 +574,11 @@ def throttle():
         return None
 
 
-def reader_cut(python, directory, extra, env):
+def reader_cut(python, directory, extra, env, accelerator="cpu"):
     """Prepare one immutable logical cut per fan-out and build."""
     with (directory / "log").open("xb") as log:
         subprocess.run([python, "-m", "fixtures.storage_replay", str(directory), "grow",
-                        json.dumps(dict(extra=extra))], check=True, env=env, stdout=log, stderr=log)
+                        json.dumps(dict(extra=extra, accelerator=accelerator))], check=True, env=env, stdout=log, stderr=log)
 
 
 def _reader(python, directory, operation, env):
@@ -557,6 +596,7 @@ def reader_observation(python, directory, extra, env):
         raise ValueError("wrong number of unrelated donors")
     reads = {kind: _reader(python, directory, kind, env) for kind in ("point", "donor")}
     return dict(reads=reads, extra=extra, start=fingerprint(cut["roots"]), revision=cut["revision"],
+                accelerator=cut["accelerator"],
                 device=directory.stat().st_dev, clock_resolution=time.get_clock_info("monotonic").resolution,
                 throttle_before=before, throttle_after=throttle())
 
@@ -566,7 +606,8 @@ def observe(python, directory, spec, env):
     before = throttle()
     row = measure(python, directory, spec["mode"], env=env,
                   settings=dict(audit=True, depth=spec["depth"], duration=spec["duration"],
-                                waves=spec.get("waves"), held_out=spec.get("held_out", False)))
+                                waves=spec.get("waves"), held_out=spec.get("held_out", False),
+                                accelerator=spec.get("accelerator", "cpu")))
     row.update(throttle_before=before, throttle_after=throttle(), reads={})
     reopened = _reader(python, directory, "restore", env)
     row["in_process_restore"] = row["restore"]
@@ -578,12 +619,63 @@ def observe(python, directory, spec, env):
     return row
 
 
-def matrix(output, candidate, seconds, repeat, pairs, calibration, *, waves=64, stopped=None):
+def throughput_result(row, waves):
+    """Identify incomplete demand and empty rate windows before expensive pairing."""
+    from scripts.compare_storage import _metrics, _valid_flow, _valid_thirds
+    from scripts.profile_workload import storage_work_errors
+
+    issues = storage_work_errors(row)
+    if not _valid_thirds(row) or not _valid_flow(row, waves):
+        issues.append("unreconciled cutoff or insufficient demand")
+    rates = _metrics(dict(duration=row["duration"]), [row])
+    if not all(rates.values()):
+        issues.append("zero reference rate")
+    return dict(rates, diagnostic=True, issues=issues, mode=row["mode"], depth=row["depth"],
+                accelerator=row["accelerator"], wall=row["wall"], seconds=row["duration"],
+                remaining_at_cutoff=waves-row["cutoff"]["completed"], last_completion=row["flow"][-1][-1],
+                first_update=row["first_update"], save_samples=len(row["saves"])-1,
+                routine_seconds=sum(row["saves"][:-1]), restore_seconds=row["restore"])
+
+
+def throughput(output, seconds, waves, accelerator):
+    """Six unpaired reference observations for locking the next calibration design."""
+    env = live_env()
+    design = freeze(output, sys.executable, sys.executable, seconds, 1, 12, env=env, waves=waves,
+                    accelerator=accelerator)
+    output.mkdir(mode=0o700)
+    cases = {name: spec for name, spec in design["strata"].items() if spec.get("duration")}
+    plan = dict(design, strata=cases, purpose="duration diagnostic", pairs=0)
+    (output / "design.json").write_text(json.dumps(plan, sort_keys=True))
+    started = time.monotonic()
+    summary = []
+    with (output / "raw.jsonl").open("x") as out:
+        for name, spec in cases.items():
+            print(f"Starting {name}", file=sys.stderr, flush=True)
+            try:
+                with tempfile.TemporaryDirectory(dir=output) as temp:
+                    row = observe(sys.executable, Path(temp), dict(spec, accelerator=accelerator), env)
+                if row["revision"] != design["arms"][0]["revision"] or row["accelerator"] != accelerator:
+                    raise ValueError("unmatched accelerator or revision")
+                print(json.dumps(dict(row, stratum=name), allow_nan=False), file=out, flush=True)
+                os.fsync(out.fileno())
+                result = throughput_result(row, waves)
+            except BaseException as exc:
+                print(json.dumps(dict(stratum=name, excluded=str(exc))), file=out, flush=True)
+                raise
+            summary.append(result)
+            (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+            print(json.dumps(result), flush=True)
+            remaining = (time.monotonic()-started) * (len(cases)-len(summary)) / len(summary)
+            print(f"Completed {len(summary)}/{len(cases)} (~{remaining:.0f}s left)", file=sys.stderr, flush=True)
+
+
+def matrix(output, candidate, seconds, repeat, pairs, calibration, *, waves=64, stopped=None, accelerator="cpu"):
     from scripts.compare_storage import assess_matrix
     env = dict(os.environ, **dict.fromkeys(THREADS, "1"), PYTHONHASHSEED="0",
                PYTHONPATH=str(Path(__file__).resolve().parents[1] / "tests"))
     interpreters = (sys.executable, candidate or sys.executable)
-    design = freeze(output, *interpreters, seconds, repeat, pairs, env=env, waves=waves, stopped=stopped)
+    design = freeze(output, *interpreters, seconds, repeat, pairs, env=env, waves=waves, stopped=stopped,
+                    accelerator=accelerator)
     if calibration:
         if design != json.loads((calibration / "design.json").read_text()):
             raise ValueError("changed frozen settings or machines")
@@ -607,7 +699,7 @@ def matrix(output, candidate, seconds, repeat, pairs, calibration, *, waves=64, 
                                 cut = Path(cuts) / f"{index}-{spec['extra']}"
                                 if not cut.exists():
                                     cut.mkdir()
-                                    reader_cut(interpreters[index], cut, spec["extra"], env)
+                                    reader_cut(interpreters[index], cut, spec["extra"], env, accelerator)
                                 row = reader_observation(interpreters[index], cut, spec["extra"], env)
                             else:
                                 with tempfile.TemporaryDirectory(dir=output) as directory:
@@ -615,7 +707,7 @@ def matrix(output, candidate, seconds, repeat, pairs, calibration, *, waves=64, 
                                         kind = "held-out" if calibration else "control"
                                         copy_stopped(stopped / kind, Path(directory), design["stopped"][kind])
                                     row = observe(interpreters[index], Path(directory),
-                                                  dict(spec, held_out=bool(calibration)), env)
+                                                  dict(spec, held_out=bool(calibration), accelerator=accelerator), env)
                             if row["revision"] != design["arms"][index]["revision"]:
                                 raise ValueError("running a different wheel")
                         except BaseException as exc:
@@ -634,26 +726,41 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=("burst", "paced"), default="paced")
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--database", action="store_true", help="inspect a stopped SQLite copy")
+    operation.add_argument("--stopped-databases", action="store_true",
+                           help="read-only inventory of standalone databases in a stopped state directory")
     operation.add_argument("--matrix", action="store_true", help="record all strata on two installed builds")
+    operation.add_argument("--throughput", action="store_true", help="check timed demand in six reference cases")
     operation.add_argument("--live-trial", action="store_true", help="diagnose live layouts across five saves")
     parser.add_argument("--copies", type=int, choices=range(1, 5), default=2, help="live trial cursors per fit")
     parser.add_argument("--updates", type=int, default=4, help="extra optimizer updates per live trial save")
     parser.add_argument("--repeat", type=int, help="independent blocks per arm (pilot 1, matrix 17)")
     parser.add_argument("--pairs", type=int, choices=(12, 24, 48), default=48)
     parser.add_argument("--seconds", type=float, default=5)
+    parser.add_argument("--accelerator", choices=("cpu", "hip"), default="cpu")
     parser.add_argument("--waves", type=int, default=64, help="predeclared fits in each sustained trial")
     parser.add_argument("--stopped", type=Path, help="private control/ and held-out/ inputs for the matrix")
     parser.add_argument("--candidate-python")
     parser.add_argument("--calibration", type=Path, help="matching completed calibration required before A/B")
     args = parser.parse_args()
+    if not args.matrix and (args.candidate_python or args.calibration or args.stopped):
+        parser.error("candidate, calibration and stopped inputs require --matrix")
+    if not (args.matrix or args.throughput) and args.accelerator != "cpu":
+        parser.error("--accelerator hip needs --matrix or --throughput")
+    if args.throughput and args.repeat is not None:
+        parser.error("--throughput runs once per case")
     if args.repeat is None:
         args.repeat = 17 if args.matrix else 1
-    if args.database:
+    if args.stopped_databases:
+        print(json.dumps(stopped_databases(args.output), sort_keys=True))
+    elif args.database:
         print(json.dumps(database_cut(args.output), sort_keys=True))
     elif args.live_trial:
         live_trials(args.output.resolve(), args.repeat, args.copies, args.updates)
+    elif args.throughput:
+        throughput(args.output.resolve(), args.seconds, args.waves, args.accelerator)
     elif args.matrix:
         print(json.dumps(matrix(args.output.resolve(), args.candidate_python, args.seconds, args.repeat,
-                                args.pairs, args.calibration, waves=args.waves, stopped=args.stopped), sort_keys=True))
+                                args.pairs, args.calibration, waves=args.waves, stopped=args.stopped,
+                                accelerator=args.accelerator), sort_keys=True))
     else:
         pilot(args.output.resolve(), args.mode, args.repeat)

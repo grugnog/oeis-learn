@@ -137,36 +137,87 @@ candidate. CPU process affinity on Linux can be set by prefixing the
 collector with `taskset -c` and the selected CPU list. Keep the same
 CPU set, filesystem and system settings throughout.
 
+## Select the duration on the workstation
+
+Run this once on an idle HIP workstation from the checkout being tested.
+
+```bash
+bash scripts/pilot-storage.sh --hip-throughput || printf 'HIP probe failed (status %s).\n' "$?" >&2
+```
+
+This uses the installed wheel, the training accelerator and disposable
+synthetic state. It passes through the render node and KFD only for this
+mode. It does not mount the training save. The six cases cover paced
+and burst arrivals at fresh, 1× and 10× history. The initial five-second
+cut and 64 waves are exploratory. Each trial finishes the common suffix
+and reopens the checkpoint in a separate process. Keep the raw records
+and logs private. Share the six diagnostic records in
+`trial/summary.json` to choose the duration. The ordinary CPU equivalent
+is `python -m scripts.profile_storage "$work/probe" --throughput`.
+
+Inspect `remaining_at_cutoff`, `first_update`, `last_completion`,
+`issues`, and both whole and last-third rates. Lengthen the trace if
+demand runs out. Use a longer clock if initialization dominates or a
+third has no completed work. Repeat the reference diagnostic after
+addressing the cause, then freeze the design. This probe cannot qualify
+a candidate, replace paired measurements, or substitute for the separate
+uninterrupted workstation endurance test.
+
 ## Method
 
-A full study uses `python -m scripts.profile_storage "$work/aa" --matrix
---candidate-python "$OTHER_PYTHON" --pairs 48 --repeat 17 --seconds 5`
-with two separate installed environments. This is a long benchmark. The
-pilot duration is exploratory. Fix the representative timed interval on
-reference data before locking the design. Use no production save.
+Use two installed environments on the same device for the full study.
+The following example shows the settings to lock **after** a reference
+probe. Choose the pair count prospectively from measured noise. Use
+`--accelerator hip` in both commands for a separate HIP study.
 
-The collector records the design before running, including installed
-wheel RECORD and native file hashes, reported revision, guest, SQLite
-flags, library versions, host fingerprint, worker settings, CPU set,
-device and driver. It uses reference/reference measurements first.
-A comparison in a new directory requires the same arguments and
-`--calibration "$work/aa"`. It refuses a changed design or a failed
-calibration. To audit existing observations, run
-`python -m scripts.compare_storage "$work/aa"` or add
-`--calibration "$work/aa"` when inspecting a candidate directory.
-Retain every excluded trial with its reason. Replace a failed pair
-together using a separate campaign. No mixing across hosts or strata.
+```bash
+common=(--matrix --candidate-python "$OTHER_PYTHON" --pairs 48 --repeat 17 --seconds 5 --waves 64)
+python -m scripts.profile_storage "$work/aa" "${common[@]}"
+python -m scripts.compare_storage "$work/aa"
+# Continue only with qualified A/A measurements.
+python -m scripts.profile_storage "$work/ab" "${common[@]}" --calibration "$work/aa"
+python -m scripts.compare_storage "$work/ab" --calibration "$work/aa"
+```
 
-Fresh and two populated controls use zero, one and ten unrelated fitted
-misses, with a real save and restart for populated controls. These are
-synthetic age controls. They do not represent a mature workstation
-archive. Run paced and saturated arrivals separately. Record first,
-middle and last thirds by resolved work for fixed work and monotonic
-time for fixed duration. The primary elapsed window starts at enqueue
-and includes drain and final durable stop. Track startup, routine save,
-first update, reopen and separately charged process-tree CPU. The latter
-includes out-of-window setup and verification. The five-second cut must
-still have demand. Zero reference rates remain inconclusive.
+The version 3 design pins the installed wheel RECORD, native file,
+reported revision, accelerator, guest, SQLite flags, library versions,
+host, worker settings, CPU set, device and driver. Unknown, earlier,
+incomplete and changed designs cannot qualify. Retain every excluded
+trial with its reason. Replace a failed pair together in a new campaign.
+Never pool different hosts, builds, ages, devices or arrival patterns.
+
+For a separate stopped-copy study add `--stopped "$cuts"` to the common
+arguments. Provide disjoint `control/` and `held-out/` directories,
+each containing a drained disposable `state/`, its matching `catalog/`
+and `fits.json` with one successful proposal per wave in
+[enqueue format](../../tests/fixtures/admission.py). Use distinct new
+run/cursor identities and fresh matching evaluations. Pin the exact
+logical cut on both arms. Do not supply a live run. The collector hashes
+relative names and contents, checks each private copy before opening,
+rejects links and keeps output outside the inputs. Allow scratch for
+the whole copy, an independent replay image and subsequent generations.
+A missing stopped cut limits conclusions to the synthetic cases.
+
+Synthetic histories contain 0, 8 and 80 prior fits with 16 fresh
+verdicts each. Populated states stop and reopen. The same suffix runs
+across ages, with a disjoint range of templates for confirmation. Paced
+releases are 125 ms apart. Bursts have all arrivals available at startup
+and process up to four groups together. Checkpoint after the first and
+second thirds of admissions and save again at shutdown. Charge fixed
+work from first offer through the full drain, durable stop and teardown.
+Keep initialization and independent reopen separate. Each timed pair
+runs once per arm. Separate admissions and service completed before the
+cutoff from outstanding batches, waiting offers, future arrivals and
+subsequent drain. The timed denominator includes save stalls.
+
+Record the coordinator process CPU delta and a conservative inclusive
+guard adding **all** concurrent worker CPU. Measure live Linux process
+clocks at entry, then waited child usage through close. This bounds the
+cost of shifted coordination without identifying it separately from
+evaluation. Keep both per-unit comparisons. Reconcile the startup,
+measured and postprocessing process intervals with child totals and the
+parent's independent wait measurement, including interpreter shutdown.
+A missing or reset clock holds the comparison.
 
 Reconcile each third before comparing arms. Timed thirds each span one
 third of the declared duration. They can leave work for the drain, but
@@ -189,13 +240,28 @@ Scalar ratios are candidate divided by reference. Weight the two
 order-specific mean log ratios equally. Resample pairs within order
 10,000 times with seed 10. Use nearest-rank 5th and 95th percentiles
 and both order medians. Recompute p95 across sampled paired blocks
-on every draw, including within-order checks. The full design collects
-102 routine saves and restores per calibration arm per fixed-work
-stratum. Populated cuts also include 102 cold and 816 warm reads per
-operation and arm. Production decisions require all relevant guards in
+on every draw, including within-order checks. With 17 blocks and six pairs, the design collects
+204 routine saves and 102 independent restores per calibration arm
+per fixed-work case. Final publication is timed separately from shutdown.
+Each dedicated read case has 64 requested structures and 1, 100 or
+10,000 unrelated donors on the same entry. Each operation and fan-out
+has 102 fresh-process and 816 warm observations per arm. Production decisions require all relevant guards in
 the [measurement contract](contracts/measurement.md). No aggregate
 score compensates for a failed stratum.
 
+
+### Reducer verification
+
+A generated 1,908-record equal-work control covered all 15 synthetic
+cases at six A/A pairs and 17 fixed-work and read blocks. The reducer
+returned the counts above, including six independent paired whole and
+late observations per timed case. This verifies accounting only. A
+controlled 6% elapsed-time offset held calibration. Removing the offset
+on the new control resolved the miss. Repeating the offset kept it
+inconclusive and required operator direction. Additional controls reject
+missing strata, wrong ages, exhausted demand, altered donor results,
+inconsistent CPU totals and truncated tails. The private campaign files
+remain in each operator-selected output directory.
 
 ## Local decision
 

@@ -472,6 +472,41 @@ def test_table_budget_without_dbstat(tmp_path):
     assert path.read_bytes() == before
 
 
+def test_database_cut_stopped_inventory_and_source_guard(tmp_path):
+    from contextlib import closing
+    import sqlite3
+    import unittest
+    from unittest.mock import patch
+    from scripts import profile_storage
+
+    check = unittest.TestCase()
+    for name in ("archive.sqlite", "visible-index.sqlite", "current.sqlite", "unrelated.sqlite"):
+        with closing(sqlite3.connect(tmp_path / name)) as db, db:
+            db.execute("CREATE TABLE counts(value TEXT)")
+            db.execute("INSERT INTO counts VALUES('leave this private')")
+    def inventory():
+        return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()}
+    before = inventory()
+    result = profile_storage.stopped_databases(tmp_path)
+    assert set(result) == set(before) - {"unrelated.sqlite"}
+    assert "leave this private" not in str(result) and inventory() == before
+    source = tmp_path / "archive.sqlite"
+    for suffix in ("-wal", "-journal"):
+        side = tmp_path / ("archive.sqlite"+suffix)
+        side.write_bytes(b"pending")
+        with check.assertRaisesRegex(ValueError, "standalone"):
+            profile_storage.stopped_databases(tmp_path)
+        assert side.read_bytes() == b"pending"
+        side.unlink()
+    with patch.object(profile_storage, "database_cut", side_effect=lambda p: p.touch()):
+        with check.assertRaisesRegex(ValueError, "changed"):
+            profile_storage.stopped_databases(tmp_path)
+    source.unlink()
+    source.symlink_to(tmp_path / "current.sqlite")
+    with check.assertRaisesRegex(ValueError, "standalone"):
+        profile_storage.stopped_databases(tmp_path)
+
+
 def test_database_cut_samples_generations_entries_and_periods(tmp_path):
     import json
     import sqlite3

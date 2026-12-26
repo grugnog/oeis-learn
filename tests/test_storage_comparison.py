@@ -211,6 +211,21 @@ def test_stopped_fixture_pin_covers_catalog_workload_and_recovery(tmp_path):
         path.write_bytes(saved)
 
 
+def test_throughput_scout_never_passes_a_gate():
+    from scripts.profile_storage import throughput_result
+    row = dict(observation(0, 0, timed=True), duration=3., mode="paced", depth=0,
+               flow=[[1, 0, 0., 1.1], [2, .125, 1.2, 3.3]], drain_checks=0, drain_steps=0,
+               cutoff=dict(due=2, entered=2, completed=1, owned=1, waiting=0, future=0),
+               saves=[.1, .1, .2], save_ids=[1, 2, 3], drain=1., accelerator="hip",
+               first_update=.4, resolved=3, checked=4)
+    result = throughput_result(row, 2)
+    assert result["diagnostic"] and "pass" not in result and not result["issues"]
+    assert result["checks_hour"] == result["late_steps_hour"] == 3600
+    assert result["save_samples"] == 2 and result["remaining_at_cutoff"] == 1
+    assert throughput_result(dict(row, demand_exhausted=True), 2)["issues"]
+    assert throughput_result(dict(row, pending=1), 2)["issues"]
+
+
 @pytest.mark.serial
 def test_sustained_control_reopens_genuine_history_and_reconciles_the_tail(tmp_path):
     import sys
@@ -318,6 +333,7 @@ def test_trace_counts_only_new_work_and_uses_the_indexed_counter(opening):
                               writer=SimpleNamespace(version=87), training_metrics={"optimizer_steps": 33},
                               learning_rng=Random(0), update_learner=learn)
         trace = Trace()
+        assert trace.epoch == 1
         trace.attach(run)
         assert publisher.publish(7) == 7
         publisher.publish(0)
@@ -521,7 +537,7 @@ def test_legacy_pilot_requires_same_mode_throughout(tmp_path):
     assert report()["decision"] == "inconclusive"
 
 
-@pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure", "latency", "live", "invalid", "extra"])
+@pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure", "latency", "live", "hip", "invalid", "extra"])
 def test_podman_cpu_pilot(tmp_path, case):
     import os
     import subprocess
@@ -534,6 +550,7 @@ def test_podman_cpu_pilot(tmp_path, case):
     podman.write_text(r"""#!/bin/bash
 set -eu
 echo "$*" >> "$HOME/calls"
+if [[ $1 == --runtime=crun ]]; then shift; fi
 case "$1" in
   image)
     if [[ "$4" == '{{.Id}}' ]]; then
@@ -573,7 +590,7 @@ fi
 """)
     for tool in (python, podman):
         tool.chmod(0o755)
-    args = {"latency": ["--latency"], "live": ["--live"], "invalid": ["--typo"],
+    args = {"latency": ["--latency"], "live": ["--live"], "hip": ["--hip-throughput"], "invalid": ["--typo"],
             "extra": ["--latency", "extra"]}.get(case, [])
     proc = subprocess.run(["bash", str(repo / "scripts/pilot-storage.sh"), *args], cwd=tmp_path,
                           capture_output=True, text=True, env=env, timeout=15)
@@ -585,10 +602,17 @@ fi
         assert proc.returncode and "does not match" in proc.stderr and "run --rm" not in calls
         return
     assert ("build --build-arg OEIS_CODE_REVISION=" + revision in calls) == (case == "build")
-    assert "--userns=keep-id" in calls and "--device" not in calls and "dst=/state" not in calls
+    assert "--userns=keep-id" in calls and "dst=/state" not in calls
+    assert ("--device" in calls) == (case == "hip")
     for name in ("scripts", "tests"):
         assert f"src={repo}/{name},dst=/opt/oeis-learn/{name},readonly" in calls
     assert "PYTHONPATH=/opt/oeis-learn/tests" in calls
+    if case == "hip":
+        assert proc.returncode == 0, proc.stderr
+        assert "--runtime=crun run" in calls and "--device /dev/kfd" in calls and "--group-add=keep-groups" in calls
+        work, = tmp_path.glob("oeis-storage-hip.*")
+        assert f"-m scripts.profile_storage {work}/trial --throughput --accelerator hip" in calls.splitlines()
+        return
     if case == "live":
         assert proc.returncode == 0, proc.stderr
         work, = tmp_path.glob("oeis-storage-live.*")

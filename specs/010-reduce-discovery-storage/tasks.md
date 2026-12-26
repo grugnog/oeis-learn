@@ -72,21 +72,24 @@ FR-014–015, SC-004–005, SC-007–009).
 - [X] T016 [P] [US5] Extend `tests/test_profile_accounting.py` with missing releases, altered roots, omitted saves, shifted CPU, reset clocks, parked obligations, unequal demand and delayed cleanup. Require actionable mismatch reasons.
 - [X] T017 [US5] Pin matched starting cuts, workload strata, balanced orders and frozen settings in `tests/fixtures/storage_replay.py` and `scripts/profile_storage.py` per [data-model.md](data-model.md#comparison) `Comparison.design`.
 - [X] T018 [US5] Reconcile offered IDs, fresh verdicts, applied steps, backlog, drain and saved outcomes using `scripts/profile_workload.py` and `scripts/profile_report.py` per [data-model.md](data-model.md#comparison) `Comparison.work`. Compare asynchronous outcomes with their own deterministic replay.
-- [ ] T019 [US5] Extend the existing cold and warm probes in `scripts/profile_storage.py` and `tests/fixtures/storage_replay.py` per [data-model.md](data-model.md#comparison) `Comparison.samples`. Grow unrelated donors on the same entry, time actual saves and independent restores, reconcile charged and process-tree CPU and verify raw p95 sample sufficiency.
+- [X] T019 [US5] Extend the existing cold and warm probes in `scripts/profile_storage.py` and `tests/fixtures/storage_replay.py` per [data-model.md](data-model.md#comparison) `Comparison.samples`. Grow unrelated donors on the same entry, time actual saves and independent restores, reconcile charged and process-tree CPU and verify raw p95 sample sufficiency.
 - [X] T020 [US5] Implement direction-aware paired bounds, run-order checks, block resampling for tails and the four outcomes in `scripts/compare_storage.py` per [data-model.md](data-model.md#comparison) `Comparison.decision` and the [decision rules](contracts/measurement.md#decision-rules).
-- [ ] T021 [US5] Extend the paired matrix in `scripts/profile_storage.py` and `tests/fixtures/storage_replay.py` beyond the short finite trace. Provide continuing demand, matched 1× and 10× histories, held-out stopped cuts, paced and burst orders, fresh and mature rates through the last third, backlog reconciliation and a fixed-work drain through save. Reject incomplete strata in `scripts/compare_storage.py`.
+- [X] T021 [US5] Extend the paired matrix in `scripts/profile_storage.py` and `tests/fixtures/storage_replay.py` beyond the short finite trace. Provide continuing demand, matched 1× and 10× histories, held-out stopped cuts, paced and burst orders, fresh and mature rates through the last third, backlog reconciliation and a fixed-work drain through save. Reject incomplete strata in `scripts/compare_storage.py`.
 - [ ] T022 [US5] Verify calibration, sample counts and command reproducibility in `specs/010-reduce-discovery-storage/validation.md`. Exercise a resolved miss and a persistent miss requiring operator direction. Record raw data locations privately. Publish the comparison method and redacted results, including inconclusive controls.
 
-**Already available.** `scripts/diagnose_storage.py` separates training
-from save stalls. The existing matrix collects calibration and paired
-blocks. The finite replay neither maintains demand through saturation
-nor exercises a mature production archive.
+**Comparison status.** The [version 3 harness](validation.md#method)
+replays sustained demand across fresh and populated starts. It can
+also verify and clone stopped inputs. The earlier 99-arrival control
+remains a separate regression fixture. The cold reader and restore
+processes, two routine checkpoints and fixed-time drain have synthetic
+coverage. These checks establish harness behavior only.
 
-**Reference investigation.** Follow the [operator decision](validation.md#operator-decision)
-and prioritize [training throughput](validation.md#interpreting-training-changes).
-T019, T021 and T022 remain open for matched latency and throughput
-evidence, including fresh verdicts. Keep the reference active and the
-existing thresholds.
+**Reference investigation.** Follow the [operator decision](validation.md#operator-decision).
+T022 remains open for workstation [duration selection](validation.md#select-the-duration-on-the-workstation)
+and qualified calibration. Keep the reference active and the existing
+thresholds. Keep the private evidence and previous inconclusive
+checkpoint controls. No HIP or production performance claim follows
+from the synthetic comparison.
 
 **Checkpoint** The estimator must reject deliberately mismatched work,
 hold noisy comparisons and detect controlled gains and slowdowns. Use this
