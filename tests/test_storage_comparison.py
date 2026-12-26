@@ -75,7 +75,7 @@ def test_strata_cannot_mask_a_mature_regression():
 
 
 def observation(position, pair, *, timed):
-    thirds = [dict(seconds=1., checks=1, steps=1) for _ in range(3)]
+    thirds = [dict(seconds=1. if timed else 4/3, checks=1, steps=1) for _ in range(3)]
     return dict(pair=pair, arm=position ^ (pair % 2), position=position, block=0,
                 stratum="burst/1/time" if timed else "burst/1/work", build="control",
                 start="pinned", schedule="pinned", device=1, mode="burst", final_steps=2, clock_resolution=1e-9,
@@ -113,6 +113,29 @@ def test_incomplete_tails_block_good_scalars():
     result = reduce_stratum(rows, spec, count=12, repeat=1, calibration=False)
     assert result["metrics"]["wall"]["decision"] == "within margin"
     assert not result["pass"] and "100" in result["metrics"]["save"]["reason"]
+
+
+@pytest.mark.parametrize("error", ["steps", "checks", "fraction", "unequal", "missing", "clock"])
+def test_identical_bad_throughput_windows_cannot_calibrate(error):
+    from scripts.compare_storage import reduce_stratum
+
+    timed = error not in ("missing", "clock")
+    rows = [observation(i, pair, timed=timed) for pair in range(6) for i in range(2)]
+    for row in rows:
+        first, _, last = row["thirds"]
+        if error in ("steps", "checks"):
+            last[error] += 1  # More work before the cutoff than after drain.
+        elif error == "fraction":
+            last["steps"] = .5
+        elif error == "unequal":
+            first["seconds"], last["seconds"] = 1.9, .1  # Total still matches.
+        elif error == "missing":
+            first["checks"] = 0
+        else:
+            last["seconds"] = 2.
+    spec = dict(mode="burst", duration=rows[0]["duration"], reads=False)
+    report = reduce_stratum(rows, spec, count=12, repeat=1, calibration=True)
+    assert report.get("decision") == "inconclusive" and "thirds" in report["reason"]
 
 
 def test_tails_resample_whole_blocks_and_preserve_order():

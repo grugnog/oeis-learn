@@ -62,13 +62,13 @@ FR-014–015, SC-004–005, SC-007–009).
 - [ ] T021 [US5] Automate paired paced and burst trials on fresh and mature cuts in `scripts/profile_storage.py`. Compare fixed work through save and fixed duration with post-cut reconciliation, including predeclared late windows. Confirm all controls on the reference.
 - [ ] T022 [US5] Verify calibration, sample counts and command reproducibility in `specs/010-reduce-discovery-storage/validation.md`. Exercise a resolved miss and a persistent miss requiring operator direction. Record raw data locations privately. Publish the comparison method and redacted results, including inconclusive controls.
 
-**Paused for operator direction.** After [three noisy local pilots](validation.md#local-decision)
+**Reference investigation.** After [three noisy local pilots](validation.md#local-decision)
 both workstation pilots passed elapsed time and CPU checks. The [latency
 retest](validation.md#workstation-latency-retest) increased routine saves
 and restores from 12 to 102 per arm. Save p95 varied by order and the
-restore p95 upper bound exceeded 1.05. T019, T021 and T022 remain open.
-Keep the reference active and record the [operator decision](contracts/measurement.md#unresolved-thresholds)
-before proceeding. No margin or storage change has been approved.
+restore p95 upper bound exceeded 1.05. The [operator decision](validation.md#operator-decision)
+is to investigate further, prioritizing training throughput. T019, T021 and
+T022 remain open. Keep the reference active and the existing thresholds.
 
 **Checkpoint** The estimator must reject deliberately mismatched work,
 hold noisy comparisons and detect controlled gains and slowdowns. Use this

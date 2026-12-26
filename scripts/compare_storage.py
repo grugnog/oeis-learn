@@ -166,6 +166,27 @@ def _metrics(spec, blocks):
     return result
 
 
+def _valid_thirds(row):
+    """Reconcile work before comparing rates, even when both arms share a bad trace."""
+    parts, duration = row["thirds"], row["duration"]
+    if len(parts) != 3 or any(type(p["seconds"]) not in (int, float)
+                              or not math.isfinite(p["seconds"]) or p["seconds"] <= 0 for p in parts):
+        return False
+    if duration is None:
+        if not math.isclose(sum(p["seconds"] for p in parts), row["wall"]):
+            return False
+    elif any(not math.isclose(p["seconds"], duration/3) for p in parts):
+        return False
+    for key, total in (("steps", row["steps"]), ("checks", row["resolved"])):
+        counts = [p[key] for p in parts]
+        if any(type(v) is not int or v < 0 for v in [total, *counts]):
+            return False
+        # A timed cutoff can leave work for the drain. Fixed work includes it all.
+        if sum(counts) > total or (duration is None and sum(counts) != total):
+            return False
+    return True
+
+
 def reduce_stratum(rows, spec, *, count, repeat, calibration):
     from scripts.profile_report import storage_mismatches
     observations = {}
@@ -199,12 +220,8 @@ def reduce_stratum(rows, spec, *, count, repeat, calibration):
                 return held("clock cannot resolve the 5% tail margin")
             if row["final_steps"] < 1:
                 return held("no applied update after routine save")
-            if len(row["thirds"]) != 3 or any(
-                    not math.isfinite(t["seconds"]) or t["seconds"] <= 0 or min(t["steps"], t["checks"]) < 0
-                    for t in row["thirds"]):
+            if not _valid_thirds(row):
                 return held("invalid time or work thirds")
-            if spec["duration"] and not math.isclose(sum(t["seconds"] for t in row["thirds"]), spec["duration"]):
-                return held("different actual rate windows")
             if position:
                 a, b = rows[index-repeat], row
                 errors = storage_mismatches(a, b)
@@ -259,7 +276,11 @@ def assess_matrix(directory, design, *, calibration):
 def pilot_report(directory):
     """Exploratory A/A timing only. No promotion from a short reference pilot."""
     with (directory / "raw.jsonl").open() as stream:
-        rows = [json.loads(line) for line in stream]
+        return summarize_pilot([json.loads(line) for line in stream])
+
+
+def summarize_pilot(rows):
+    """Check the same trial ordering and work before reporting or diagnosing it."""
     if not rows or len(rows) % 12:
         return held("incomplete pilot")
     n = len(rows)//12

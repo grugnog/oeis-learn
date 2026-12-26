@@ -1,5 +1,62 @@
 # Storage comparison controls
 
+## Inspect existing training and pilot data
+
+Run this [read-only report](../../scripts/diagnose_storage.py) from the
+checkout root on the workstation. It uses host Python and the standard
+library. It reads JSONL files without opening any checkpoint or database.
+
+```bash
+python3 -B -m scripts.diagnose_storage \
+  --progress "$HOME/oeis-state/progress" --latest-pilot \
+  || printf 'Report unavailable (status %s).\n' "$?" >&2
+```
+
+Each input works independently. A progress directory selects its most
+recently modified JSONL file. To select a specific run, give its log file
+instead. `--latest-pilot` chooses the most recently modified
+`$HOME/oeis-storage-pilot.*/summary.json` and reads the sibling
+`paced/raw.jsonl`. For a particular pilot replace `--latest-pilot` with
+`--pilot "$work"` using the directory printed by the launcher. Confirm
+the replay total and A/B p95s match the intended pilot. Share the printed
+table only. Leave logs, paths, hashes and raw reports on the workstation.
+
+### Training throughput
+
+The first table uses the longest continuous period of live reports in
+the selected log. It separates sessions, settings, verification periods
+and counter resets. It excludes the saved summary at shutdown. The late
+window begins at the first report at or after two thirds of active
+time. A missing endpoint or an older log without fresh verdict counts
+gives `n/a`. Reused checks receive no credit as fresh work.
+
+Read optimizer steps and fresh verdicts per active hour first. Both
+include recorded save stalls. Compare the whole interval and the late
+window. Save stalls as a percentage of active time measure the direct
+pause cost. For scale, 36 seconds per active hour is 1%. The per-save
+figure divides accumulated stall time by the increase in save generation.
+A period with no saves cannot establish their cost. Live progress lacks
+matched demand and independent replay, so these are diagnostic rates.
+
+The [training loop](../../src/oeis_learn/run.py) checks after each batch
+whether at least an hour has passed since the last save. The CPU pilot
+forces one routine save at proposal 32 in every 99-proposal replay.
+Its elapsed time includes the routine save and the final stop. Reopening
+the stopped run is timed separately. Projecting that synthetic save
+frequency or pause duration onto a mature workstation run would misstate
+the cost of training.
+
+### Checkpoint timing
+
+The second table separates the two chronological positions in each
+pair. Slash-separated figures in a pair row follow the displayed order.
+For BA the first value is B. Counts include every operation at or above
+its own arm's p95 across all pairs, including ties. The peak index is
+the one-based replay number of the first maximum in that group. Look
+for slow operations concentrated in a few pairs versus a repeated shift
+in the second position's median. These observations alone cannot identify
+a cause or qualify a storage change.
+
 ## Run a reference pilot
 
 Run from the repository root on an otherwise idle machine. The replay
@@ -105,6 +162,13 @@ and includes drain and final durable stop. Track startup, routine save,
 first update, reopen and separately charged process-tree CPU. The latter
 includes out-of-window setup and verification. The five-second cut must
 still have demand. Zero reference rates remain inconclusive.
+
+Reconcile each third before comparing arms. Timed thirds each span one
+third of the declared duration. They can leave work for the drain, but
+their combined verdict and update counts cannot exceed the durable totals.
+Fixed-work thirds must account for the entire elapsed window and all
+completed work. Reject fractional counts and unmatched windows even when
+both arms report identical rates.
 
 For each run replay the actual publication order and learner tickets
 in a separate store after stopping. Compare rebuilt publication,
@@ -221,10 +285,11 @@ slowest overall. Resampling keeps the paired blocks intact. The summary
 alone cannot distinguish a few isolated stalls from a consistent position
 effect. Neither pilot measures a storage change or HIP training.
 
-**Paused for [operator direction](contracts/measurement.md#unresolved-thresholds).**
-Keep the baseline and existing margins. The recommended next step is to
-inspect the saved `paced/raw.jsonl` privately by pair, execution position
-and replay index. Check whether slow operations cluster in particular
-runs. Preserve all samples. Avoid rerunning an unchanged pilot to obtain
-a pass. Mature reads, burst arrivals and sustained learning in the final
-interval still require instrumented calibration before candidate timing.
+### Operator decision
+
+After reviewing the inconclusive latency retest, the operator chose to
+continue investigating and give training throughput higher priority than
+checkpoint latency. Retain [the existing thresholds](contracts/measurement.md#unresolved-thresholds)
+and the baseline. Keep every observation. Mature reads, burst arrivals
+and sustained learning in the final interval still require instrumented
+calibration before candidate timing.
