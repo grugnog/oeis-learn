@@ -391,7 +391,11 @@ def test_hidden_failures_and_check_order_leave_visible_edits_and_donors_unchange
 
 def request(cursor, *, assignment="2", run="trial"):
     key = evidence.receipt_key("proposal/v1", run.encode(), str(cursor).encode())
-    return key, encode(dict(run=run, cursor=cursor, assignment=[assignment], id=key))
+    # Distinct original parameter bindings may simplify to one selection.
+    original = dict(structure="(program (return (mul (param.get p0) (int 0))))",
+                    assignment=[assignment])
+    selected = dict(structure=ZERO, assignment=[])
+    return key, encode(dict(run=run, cursor=cursor, id=key, rewrite=dict(original=original, selected=selected)))
 
 
 def submit(db, rows, failed=False):
@@ -402,7 +406,7 @@ def submit(db, rows, failed=False):
 @pytest.mark.parametrize("binary", [False, True])
 def test_delivery_round_trip_and_conflicts(tmp_path, binary):
     path = tmp_path / "work"
-    first, second, third = request(70), request(2), request(2, run="next")
+    first, second, third = request(70), request(2, assignment="7"), request(2, run="next")
     with closing(_native.Store(path)) as db:
         db.initialize_work()
         if binary:
@@ -416,7 +420,7 @@ def test_delivery_round_trip_and_conflicts(tmp_path, binary):
         assert submit(db, [first, second]) == [False, False]
         assert submit(db, [third], True) == [False]
         for changed, failed in [(request(70, assignment="3"), False), (first, True),
-                                (third, False), ((second[0], first[1]), False),
+                                (third, False), ((second[0], first[1]), False), ((first[0].upper(), first[1]), False),
                                 (request(2, assignment="3", run="next"), True)]:
             with pytest.raises(ValueError, match="conflicting proposal"):
                 submit(db, [request(4), changed], failed)
