@@ -94,14 +94,20 @@ class Trace:
 
         with closing(_native.Store(image)) as db:
             owner = publication.Publisher(db, self.snapshot, self.epoch)
+            view = None
             for action in self.actions:
                 if action[0] == "publish":
+                    # Rebuild independently of live incremental refresh, even on
+                    # an origin-only change. Consecutive tickets change usage,
+                    # never the ordered membership or suppliers.
+                    view = None
                     owner.publish(action[1], withdraw=action[2])
                 else:
                     _, state, sizes, version = action
                     rng = Random(0)
                     rng.setstate(state)
-                    view = owner.training()
+                    if view is None:
+                        view = owner.training()
                     ticket, _ = view.sample_batch(rng, sizes, version)
                     if not view.apply(ticket, version, lambda: None):
                         raise ValueError("replay lost a learner permit")

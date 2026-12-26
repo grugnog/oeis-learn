@@ -192,8 +192,8 @@ change in training capacity.
 
 ### Paired HIP rate calibration
 
-The following command launched the longer control. A new campaign
-awaits the [operator decision](#hip-calibration-results).
+The following command launched the longer control. See the
+[operator decision](#operator-decision) before repeating it.
 
 ```bash
 bash scripts/pilot-storage.sh --hip-calibrate
@@ -309,7 +309,7 @@ use unrounded values.
   Replay constructs a training view for each learning ticket. This
   affects turnaround outside the measured rate window.
 
-**Decision pending.** Keep the reference, the original tolerances and
+**Disposition.** Keep the reference, the original tolerances and
 all observations. The earlier checkpoint p95 controls remain inconclusive.
 The proposed next step is a focused diagnostic on fresh paced and mature
 burst workloads. Time worker waits, publication, training view refresh,
@@ -473,9 +473,16 @@ observations. Any warm-up must be specified before collecting data.
 
 ### Operator decision
 
-The earlier decision prioritized training throughput. Retain the
-[existing thresholds](contracts/measurement.md#unresolved-thresholds)
-and keep the reference active until the comparison is qualified.
+After the [paired HIP run](#hip-calibration-results), the operator chose
+further investigation with the [thresholds unchanged](contracts/measurement.md#unresolved-thresholds).
+Prioritize training throughput and short targeted traces. Keep the
+reference active and T022 open. Diagnostic results cannot qualify a build.
+
+For subsequent controls, independent replay reconstructs the full
+training view after each publication that precedes a draw. It reuses
+that view across consecutive learning tickets only. Every ticket still
+checks support and records the original sample and update. Replayed roots
+must match. This affects post-stop verification time only.
 
 ### Interpreting training changes
 

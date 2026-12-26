@@ -368,6 +368,41 @@ def test_missed_pilot_requires_resolution_and_a_new_design_is_independent():
     assert observed == ["inconclusive", "within margin", "inconclusive"]
 
 
+def test_replay_shares_only_consecutive_draws_between_publications(catalog, tmp_path):
+    from contextlib import closing
+    from random import Random
+    from unittest.mock import patch
+    from fixtures.publication import SHORT, evaluated
+    from fixtures.storage_replay import Trace
+    from oeis_learn import _native, publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    trace = Trace()
+    trace.snapshot = snapshot
+    rng = Random(455)
+    version = 0
+    first, repeat = (publication.prepare(*evaluate(i)) for i in (1, 2))
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        ids = {}
+        for page in (first, repeat, None):
+            withdraw = (ids[SHORT],) if page is None else ()
+            trace.actions.append(("publish", page, withdraw))
+            ids = publisher.publish(page, withdraw=withdraw)
+            for sizes in ((8,), (1, 1), (2,)):
+                trace.actions.append(("learn", rng.getstate(), sizes, version))
+                view = publisher.training()  # independent full rebuild on every ticket
+                ticket, _ = view.sample_batch(rng, sizes, version)
+                assert view.apply(ticket, version, lambda: None)
+                version += 1
+        expected = publisher.verify()
+
+    original = publication.Publisher.training
+    with patch.object(publication.Publisher, "training", autospec=True, side_effect=original) as load:
+        assert trace.replay(":memory:") == expected
+        assert load.call_count == 3  # even redelivery without a generation change must invalidate
+
+
 @pytest.mark.parametrize("opening", [0, 1_000_000])
 def test_trace_counts_only_new_work_and_uses_the_indexed_counter(opening):
     from contextlib import closing

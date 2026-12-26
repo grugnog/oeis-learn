@@ -87,10 +87,10 @@ coverage. These checks establish harness behavior only.
 **Reference investigation.** Follow the [operator decision](validation.md#operator-decision).
 The [paired HIP control](validation.md#hip-calibration-results) resolved
 empty windows and exhausted demand. Twelve of 24 rate measurements
-remain inconclusive across the six workloads. Keep T022 open and pause
-for operator direction under the [threshold procedure](contracts/measurement.md#unresolved-thresholds).
-Preserve the reference, the original thresholds, the raw observations
-and the earlier inconclusive checkpoint results.
+remain inconclusive across the six workloads. The operator chose to
+investigate growing processing costs and stalls under unchanged
+thresholds. Keep T022 open and the reference active. Preserve the
+raw observations and earlier inconclusive checkpoint results.
 
 **Checkpoint** The estimator must reject deliberately mismatched work,
 hold noisy comparisons and detect controlled gains and slowdowns. Use this
