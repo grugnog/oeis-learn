@@ -165,15 +165,67 @@ def test_pilot_progress_after_each_durable_block(tmp_path, monkeypatch, capsys):
     from scripts import profile_storage
 
     monkeypatch.setattr(profile_storage, "measure", lambda *args: {"wall": 1.23})
+    ticks = iter(range(0, 250, 10))
+    monkeypatch.setattr(profile_storage.time, "monotonic", lambda: next(ticks))
     output = tmp_path / "pilot"
     profile_storage.pilot(output, "paced", repeat=2)
     rows = [json.loads(line) for line in (output / "raw.jsonl").read_text().splitlines()]
     messages = capsys.readouterr().err.splitlines()
     assert len(rows) == len(messages) == 24
     assert "1/24 " in messages[0] and "24/24 " in messages[-1]
+    assert "230s left" in messages[0] and "0s left" in messages[-1]
 
 
-@pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure"])
+@pytest.mark.parametrize("repeat", [2, 16, 17])
+def test_pilot_operation_counts(tmp_path, monkeypatch, repeat):
+    import json
+    from scripts import profile_storage, compare_storage
+
+    def measure(*_):
+        row = observation(0, 0, timed=False)
+        row.update(revision="rev", options={}, version=3, eligible=2, final=.2)
+        return row
+
+    monkeypatch.setattr(profile_storage, "measure", measure)
+    output = tmp_path / "pilot"
+    profile_storage.pilot(output, "burst", repeat=repeat)
+    path = output / "raw.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert len(rows) == 12 * repeat
+    report = compare_storage.pilot_report(output)
+    assert report["wall"]["samples_per_arm"] == report["cpu"]["samples_per_arm"] == 6
+    for metric, value in (("save", .1), ("restore", .2)):
+        result = report[metric]
+        assert result["samples_per_arm"] == 6 * repeat
+        if repeat < 17:
+            assert result["decision"] == "inconclusive" and result["required_samples_per_arm"] == 100
+            assert "ratio" not in result
+        else:
+            assert result["decision"] == "within margin"
+            assert result["reference"] == result["observed"] == value
+    # Losing the last block from every arm still leaves a balanced but incomplete pilot.
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows if row["block"] < repeat-1))
+    assert compare_storage.pilot_report(output)["decision"] == "inconclusive"
+
+
+def test_legacy_pilot_requires_same_mode_throughout(tmp_path):
+    import json
+    from scripts.compare_storage import pilot_report
+
+    rows = [dict(observation(pos, pair, timed=False), calibration=True, driver="driver",
+                 revision="rev", options={}, version=3, eligible=2, block=block)
+            for pair in range(6) for pos in range(2) for block in range(2)]
+
+    def report():
+        (tmp_path / "raw.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return pilot_report(tmp_path)
+
+    assert report()["save"]["samples_per_arm"] == 12
+    rows[-1]["mode"] = "paced"
+    assert report()["decision"] == "inconclusive"
+
+
+@pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure", "latency", "invalid", "extra"])
 def test_podman_cpu_pilot(tmp_path, case):
     import os
     import subprocess
@@ -209,7 +261,7 @@ case "$1" in
       shift
     done
     [[ "$2" == /bin/bash && "$3" == abc && "$4" == -ec ]]
-    /bin/bash -ec "${5//\/out/$target}" ;;
+    /bin/bash -ec "${5//\/out/$target}" "${@:6}" ;;
   *) exit 1 ;;
 esac
 """)
@@ -225,8 +277,12 @@ fi
 """)
     for tool in (python, podman):
         tool.chmod(0o755)
-    proc = subprocess.run(["bash", str(repo / "scripts/pilot-storage.sh")], cwd=tmp_path,
+    args = {"latency": ["--latency"], "invalid": ["--typo"], "extra": ["--latency", "extra"]}.get(case, [])
+    proc = subprocess.run(["bash", str(repo / "scripts/pilot-storage.sh"), *args], cwd=tmp_path,
                           capture_output=True, text=True, env=env, timeout=15)
+    if case in ("invalid", "extra"):
+        assert proc.returncode == 2 and "Usage" in proc.stderr and not (tmp_path / "calls").exists()
+        return
     calls = (tmp_path / "calls").read_text()
     if case == "stale":
         assert proc.returncode and "does not match" in proc.stderr and "run --rm" not in calls
@@ -237,7 +293,8 @@ fi
         assert f"src={repo}/{name},dst=/opt/oeis-learn/{name},readonly" in calls
     assert "PYTHONPATH=/opt/oeis-learn/tests" in calls
     work, = tmp_path.glob("oeis-storage-pilot.*")
-    assert f"scripts.profile_storage {work}/paced --repeat 2" in calls
+    repeat = 17 if case == "latency" else 2
+    assert f"-m scripts.profile_storage {work}/paced --repeat {repeat}" in calls.splitlines()
     assert "running pilot" in (work / "pilot.log").read_text()
     if case == "failure":
         assert proc.returncode == 23 and not (work / "summary.json").exists()

@@ -62,11 +62,13 @@ FR-014–015, SC-004–005, SC-007–009).
 - [ ] T021 [US5] Automate paired paced and burst trials on fresh and mature cuts in `scripts/profile_storage.py`. Compare fixed work through save and fixed duration with post-cut reconciliation, including predeclared late windows. Confirm all controls on the reference.
 - [ ] T022 [US5] Verify calibration, sample counts and command reproducibility in `specs/010-reduce-discovery-storage/validation.md`. Exercise a resolved miss and a persistent miss requiring operator direction. Record raw data locations privately. Publish the comparison method and redacted results, including inconclusive controls.
 
-**Operator hold.** See the [three calibration results](validation.md#local-decision).
-The paired estimator and replay controls are implemented. T019, T021
-and T022 remain open for qualified tail samples, representative sustained
-demand and operator direction on the unresolved reference noise. Keep
-the reference active before selecting or timing a storage change.
+**Calibration status.** After [three noisy local pilots](validation.md#local-decision)
+the [workstation pilot](validation.md#workstation-pilot) passed elapsed
+time and CPU checks. It collected 12 of 100 required routine saves and
+restores per arm. T019, T021 and T022 remain open for latency measurements,
+sustained demand and instrumented reference calibration. Keep the reference
+active before selecting or timing a storage change. Ask the operator for
+direction if a threshold remains unresolved after investigation and retest.
 
 **Checkpoint** The estimator must reject deliberately mismatched work,
 hold noisy comparisons and detect controlled gains and slowdowns. Use this

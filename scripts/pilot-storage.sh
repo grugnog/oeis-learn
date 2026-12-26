@@ -2,6 +2,15 @@
 # CPU reference pilot using the installed workstation wheel. No training state or GPU.
 set -euo pipefail
 
+if (( $# == 0 )); then
+    repeat=2
+elif (( $# == 1 )) && [[ $1 == --latency ]]; then
+    repeat=17  # Six pairs give 102 routine saves and restores per arm.
+else
+    printf 'Usage: %s [--latency]\n' "$0" >&2
+    exit 2
+fi
+
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 revision=$(git -C "$repo" rev-parse HEAD)
 label='{{ index .Config.Labels "org.opencontainers.image.revision" }}'
@@ -38,7 +47,7 @@ podman run --rm --init --network=none --userns=keep-id \
     -e RAYON_NUM_THREADS=1 -e PYTHONHASHSEED=0 \
     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=sha256:$image" \
     --entrypoint /bin/bash "$image" -ec '
-        python3 -m scripts.profile_storage /out/paced --repeat 2
+        python3 -m scripts.profile_storage /out/paced --repeat "$1"
         python3 -m scripts.compare_storage /out/paced --pilot > /out/summary.json
         cat /out/summary.json
-    ' 2>&1 | tee "$work/pilot.log"
+    ' pilot "$repeat" 2>&1 | tee "$work/pilot.log"

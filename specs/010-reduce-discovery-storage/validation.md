@@ -20,9 +20,27 @@ The [launcher](../../scripts/pilot-storage.sh) reuses a matching
 checkout under the pilot tag. To select a specific matching image, set
 `OEIS_HIP_IMAGE`. The first build can take longer than the calibration.
 The pilot uses CPU only. It mounts `scripts/` and `tests/` read-only
-and writes to a fresh directory under `$HOME`. It prints progress for
-all 24 replays. The printed directory contains `pilot.log`, the raw
-observations in `paced/raw.jsonl` and the final `summary.json`.
+and writes to a fresh directory under `$HOME`. The default is 24 replays.
+After each replay the launcher estimates seconds remaining from actual
+elapsed time, including setup and cleanup of each replay. The estimate
+excludes the image build and final analysis. The printed directory contains
+`pilot.log`, the raw observations in `paced/raw.jsonl` and the final
+`summary.json`.
+
+Once wall and CPU timing are stable, run the longer save and restore pilot
+on the same idle workstation.
+
+```bash
+bash scripts/pilot-storage.sh --latency || printf 'Pilot failed (status %s).\n' "$?" >&2
+```
+
+This uses 17 replays per arm in each of six pairs, 204 replays in total.
+Each replay contributes one routine save and one restore. Elapsed time
+includes the final stop. The routine save sample excludes it.
+With 102 samples of each operation per arm, the pilot can estimate p95.
+The two order ratios and both bounds still have to meet the 5% margin.
+Keep the short and long results separate. Send only `summary.json` for
+review and retain the raw observations privately.
 
 ### Host with the Python package installed
 
@@ -42,14 +60,15 @@ work=$(mktemp -d "$HOME/oeis-storage-pilot.XXXXXXXX") && (
 ) || printf 'Pilot failed (status %s).\n' "$?" >&2
 ```
 
+For the longer pilot change `--repeat 2` to `--repeat 17` in a fresh run.
 Each completed replay adds a line to
-`$work/paced/raw.jsonl`, for a total of 24. On failure, read the error
+`$work/paced/raw.jsonl`. On failure, read the error
 in the terminal or inspect `$work/pilot.log`. Retry with the whole block.
 The collector requires a fresh output directory and refuses to overwrite
 an existing `paced` directory.
 
-Six alternating AB and BA pairs each run two independent 99-cursor
-replays per arm. Sum elapsed time and coordinator CPU within each arm
+In the short pilot six alternating AB and BA pairs each run two independent
+99-cursor replays per arm. Sum elapsed time and coordinator CPU within each arm
 before pairing. Record routine save and restore as individual observations.
 The short pilot can detect noise. It cannot qualify p95 latency or a
 candidate. CPU process affinity on Linux can be set by prefixing the
@@ -155,6 +174,28 @@ The extended driver adds separate delivery replay and work accounting.
 Recalibrate the actual instrumented driver before comparing binaries.
 No HIP, operator archive, full matrix or candidate measurement was made.
 The raw pilot and capacity JSONL files are retained privately with
-the operator. There is no operator waiver. The next decision is whether
-to recalibrate on the dedicated workstation or retain the reference
-without proceeding to conversion.
+the operator. There is no operator waiver.
+
+## Workstation pilot
+
+The operator supplied a summary of the short paced CPU pilot. The two
+arms ran the same build. The table reports median seconds for each
+two-replay arm and B/A ratios over six pairs. Both execution orders
+and both one-sided 95% bounds passed for each metric on this host.
+
+| Metric | A seconds | B seconds | Ratio | AB median | BA median | Lower | Upper | Allowed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Wall | 13.7234 | 13.9335 | 1.0133 | 1.0031 | 1.0151 | 1.0037 | 1.0240 | 1/1.03 to 1.03 |
+| Coordinator CPU | 2.6397 | 2.6385 | 1.0018 | 1.0045 | 1.0021 | 0.9954 | 1.0075 | 1/1.05 to 1.05 |
+
+The short design gives 12 routine saves and 12 restores per arm.
+Each p95 result is inconclusive below 100. Run the [longer CPU
+pilot](#workstation-with-podman) to check these latencies. Allow about
+8.5 times the previous replay time, excluding the image build. The
+reported wall medians imply about 24 minutes inside the timed windows
+alone. Process startup, fixture creation and restore add time.
+
+This resolves the short timing check only on the workstation. Keep the
+reference active. The instrumented workload still needs calibration,
+including mature reads, both arrival patterns and sustained learning
+in the final interval. Neither pilot compares storage formats.

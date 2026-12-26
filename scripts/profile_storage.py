@@ -152,6 +152,8 @@ def pilot(output, mode, repeat=1):
         raise ValueError("need positive repetitions")
     output.mkdir(mode=0o700)
     driver = Path(__file__).resolve().parents[1] / "tests/fixtures/storage_replay.py"
+    started = time.monotonic()
+    total = 12 * repeat
     with (output / "raw.jsonl").open("x") as out:
         for pair in range(6):
             for position in range(2):
@@ -159,12 +161,13 @@ def pilot(output, mode, repeat=1):
                 for block in range(repeat):
                     with tempfile.TemporaryDirectory(dir=output) as temp:
                         row = measure(sys.executable, Path(temp), mode)
-                    row.update(pair=pair, block=block, arm=arm, position=position, calibration=True,
+                    row.update(pair=pair, block=block, repeat=repeat, arm=arm, position=position, calibration=True,
                                driver=hashlib.sha256(driver.read_bytes()).hexdigest())
                     print(json.dumps(row), file=out, flush=True)
                     os.fsync(out.fileno())
                     completed = (2*pair + position)*repeat + block + 1
-                    print(f"Completed replay {completed}/{12*repeat} in {row['wall']:.2f}s",
+                    remaining = (time.monotonic() - started) * (total - completed) / completed
+                    print(f"Completed replay {completed}/{total} in {row['wall']:.2f}s (~{remaining:.0f}s left)",
                           file=sys.stderr, flush=True)
 
 

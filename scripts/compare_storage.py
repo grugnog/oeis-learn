@@ -9,6 +9,7 @@ from statistics import fmean, median
 
 DRAWS = 10_000
 SEED = 10
+MIN_TAIL_SAMPLES = 100
 RATES = {"checks_hour", "steps_hour", "late_checks_hour", "late_steps_hour"}
 TAILS = {"save", "restore", "point_cold", "point_warm", "donor_cold", "donor_warm"}
 COSTS = {"wall": 1.03, "cpu": 1.05, "cpu_per_attempt": 1.05, "import": 1.00,
@@ -125,8 +126,10 @@ def paired(rows, metric, *, calibration=False, count=12):
             return dict(decision="inconclusive" if calibration else "regression",
                         reason="zero candidate completions against positive reference demand")
         samples = expected*(sample_count or 1)
-        if tail and samples < 100:
-            return held("need at least 100 matched observations per arm")
+        if tail and samples < MIN_TAIL_SAMPLES:
+            return dict(held(f"need at least {MIN_TAIL_SAMPLES} matched observations per arm"),
+                        metric=metric, calibration=calibration, pairs=expected,
+                        samples_per_arm=samples, required_samples_per_arm=MIN_TAIL_SAMPLES)
         point, orders, draws = _bounds(groups, tail)
     except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError) as exc:
         return held(f"invalid paired samples {exc}")
@@ -260,6 +263,9 @@ def pilot_report(directory):
     if not rows or len(rows) % 12:
         return held("incomplete pilot")
     n = len(rows)//12
+    # Earlier pilots recorded only the block index, without the planned length.
+    if any("repeat" in row for row in rows) and any(row.get("repeat") != n for row in rows):
+        return held("incomplete pilot")
     blocks = []
     for offset in range(0, len(rows), n):
         group = rows[offset:offset+n]
@@ -269,7 +275,7 @@ def pilot_report(directory):
             if ((row["pair"], row["position"], row["arm"], row.get("block", 0)) !=
                     (pair, position, position ^ (pair % 2), i) or not row["calibration"]
                     or row["roots"]["membership"] != rows[0]["roots"]["membership"]
-                    or any(row[k] != rows[0][k] for k in ("driver", "schedule", "options", "revision", "device",
+                    or any(row[k] != rows[0][k] for k in ("driver", "mode", "schedule", "options", "revision", "device",
                                                          "offered_ids", "work_removed", "verdicts", "version",
                                                          "resolved", "reused", "pending", "eligible"))):
                 return held("unmatched pilot block")
