@@ -3,16 +3,15 @@
 import hashlib
 import json
 
-import torch
-
 
 def digest(value):
     def encode(item):
+        if isinstance(item, bytes):
+            return ["binary", item.hex()]
+        import torch
         if isinstance(item, torch.Tensor):
             raw = item.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
             return ["tensor", str(item.dtype), list(item.shape), hashlib.sha256(bytes(raw.tolist())).hexdigest()]
-        if isinstance(item, bytes):
-            return ["binary", item.hex()]
         raise TypeError(type(item))
     wire = json.dumps(value, default=encode, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(wire.encode()).hexdigest()
@@ -55,7 +54,8 @@ def capture(source):
     db, bundle = source.db, source.bundle
     continuation = {k: digest(bundle[k]) for k in ("learner", "rng", "catalog_order_cursor", "pending_search",
                                                    "allocation", "random_proposals") if k in bundle}
-    result = dict(continuation=continuation, scope=source.receipt)
+    result = dict(continuation=continuation, scope=source.receipt, summary=source.summary,
+                  observer=bundle.get("random_proposals"))
     if source.publisher is None:
         result.update(events=list(legacy(source)), credit=list(db.execute("SELECT * FROM solution_tags ORDER BY rowid")),
                       roots=list(db.execute("SELECT * FROM discovery_members ORDER BY rowid")))
@@ -80,3 +80,37 @@ def compare(reference, candidate):
     assert reference.keys() == candidate.keys()
     for key, value in reference.items():
         assert digest(value) == digest(candidate[key]), key
+
+
+def compare_reporting(reference, candidate, keys, *, period, generation, method, commitment):
+    """Allow only the independently reconstructed observer at a pinned logical cut."""
+    from fixtures.storage_variety import estimate, registers
+
+    saved = reference["observer"]
+    assert reference["scope"]["generation"] == generation
+    assert reference["continuation"]["random_proposals"] == digest(saved)
+    assert saved["template_period"] == period and method == "hll-v1"
+    assert "template_method" not in saved and "template_variety" not in saved
+    members = set(keys)
+    assert saved["template_count"] == len(members)
+    total = sum(int(digest([period, k]), 16) for k in members)
+    assert saved["template_digest"] == commitment == digest([period, len(members), total % 2**256])
+
+    # Build the expected bytes from the independent oracle, never the native reader.
+    data = registers(members)
+    tag = period.encode()
+    wire = b"hll-v1\0\x0f" + len(tag).to_bytes(2, "big") + tag + data
+    state = dict(saved)
+    del state["template_count"], state["template_digest"]
+    state.update(template_method=method, template_variety=wire + hashlib.sha256(wire).digest())
+    report = dict(reference["summary"]["random_proposals"])
+    assert report.pop("distinct_canonical_submissions") == len(members)
+    assert "estimated_canonical_submissions" not in report and "variety" not in report
+    report.update(estimated_canonical_submissions=estimate(data),
+                  variety=dict(method=method, period=period, estimated=True,
+                               scope="independent pre-fit templates",
+                               validation="experimental, no per-run error guarantee"))
+    expected = dict(reference, observer=state,
+                    continuation=dict(reference["continuation"], random_proposals=digest(state)),
+                    summary=dict(reference["summary"], random_proposals=report))
+    compare(expected, candidate)

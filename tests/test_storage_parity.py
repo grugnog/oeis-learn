@@ -12,6 +12,68 @@ from fixtures.storage_oracle import capture, compare, digest
 from oeis_learn import migration
 
 
+def test_reporting_approval_is_scoped_to_the_authenticated_period_and_nothing_else():
+    from contextlib import closing
+    from types import SimpleNamespace
+    from fixtures.storage_oracle import compare_reporting
+    from oeis_learn import _native
+    from oeis_learn.novelty import Novelty
+
+    exact = Novelty()
+    bounded = Novelty.experimental_estimate(exact.period)
+    draws = ["(program (return $index))", "invalid", "(program (return (add $index (int 0))))"]
+    prompt = {"entry": "A000001", "terms": [["1", "1"]]}
+    with closing(_native.Store(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE templates(period, digest, PRIMARY KEY(period, digest));
+            CREATE TABLE proposal_templates(period, digest, generation, PRIMARY KEY(period, digest));
+        """)
+        exact.attach(SimpleNamespace(generation=0, db=db))
+        for draw in draws:
+            for observer in (exact, bounded):
+                observer.record(prompt, 32, draw, (5., 1000, False), allocation=SimpleNamespace(identity="v1"))
+        keys = [k for k, in db.execute("SELECT digest FROM templates")]
+
+    def projection(observer):
+        saved = observer.snapshot()
+        return dict(scope=dict(generation=2), observer=saved,
+                    continuation=dict(random_proposals=digest(saved), learner="weights", rng="after",
+                                      pending_search="pending", allocation="v1"),
+                    summary=dict(random_proposals=observer.report(), steps=5), draws=list(draws),
+                    fit_inputs=[prompt], retry=dict(key="attempt", result=b"failure"),
+                    credit=[("origin", 2)], evidence=["result"], applied=[5])
+
+    approval = dict(period=exact.period, generation=2, method="hll-v1",
+                    commitment=exact.snapshot()["template_digest"])
+    base, trial = projection(exact), projection(bounded)
+    compare_reporting(base, trial, keys, **approval)
+    with pytest.raises(AssertionError):
+        compare(base, trial)  # No implicit exception for any difference.
+    with pytest.raises(AssertionError):
+        compare_reporting(base, trial, [keys[0], "b"*64], **approval)
+    for field, value in (("period", "elsewhere"), ("generation", 1), ("method", "future"),
+                         ("commitment", "unapproved")):
+        with pytest.raises(AssertionError):
+            compare_reporting(base, trial, keys, **dict(approval, **{field: value}))
+
+    for path in (("observer", "history", 0), ("observer", "template_variety"),
+                 ("observer", "counts", "raw_draws"), ("summary", "random_proposals", "exact_repeats"),
+                 ("summary", "random_proposals", "estimated_canonical_submissions"), ("summary", "steps"),
+                 ("continuation", "rng"), ("continuation", "learner"), ("continuation", "pending_search"),
+                 ("continuation", "allocation"), ("continuation", "random_proposals"),
+                 ("draws", 0), ("fit_inputs", 0), ("retry", "result"), ("credit", 0),
+                 ("evidence", 0), ("applied", 0)):
+        other = copy.deepcopy(trial)
+        obj = other
+        for part in path[:-1]:
+            obj = obj[part]
+        obj[path[-1]] = "mutated"
+        if path[0] == "observer":
+            other["continuation"]["random_proposals"] = digest(other["observer"])
+        with pytest.raises(AssertionError):
+            compare_reporting(base, other, keys, **approval)
+
+
 @pytest.mark.parametrize("case", ["repeat", "unique", "skewed", "legacy", "mixed"])
 def test_generator(case):
     counts = Counter()
