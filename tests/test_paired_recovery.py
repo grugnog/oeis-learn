@@ -120,7 +120,8 @@ def test_first_save_syncs_state_before_publishing(catalog, tmp_path, monkeypatch
         assert points.record(1)[0]["generation"] == 1
 
 
-def test_page_retirement_orders_manifest_and_directory_sync(tmp_path, monkeypatch):
+@pytest.mark.parametrize("workers", [1, 2])
+def test_page_retirement_orders_manifest_and_directory_sync(tmp_path, monkeypatch, workers):
     from oeis_learn import checkpoint_pages, state
 
     data = b"historical work" * 9000
@@ -169,10 +170,88 @@ def test_page_retirement_orders_manifest_and_directory_sync(tmp_path, monkeypatc
             patch.setattr(os, "replace", swapped)
             patch.setattr(Path, "unlink", removed)
             with pytest.raises(OSError, match=stop):
-                checkpoint_pages.archive(image)
+                checkpoint_pages.archive(image, workers=workers)
         assert image.exists() == (stop != "after_unlink")
         with checkpoint_pages.readable(image) as verified:
             assert verified.read_bytes() == data
+
+
+def test_parallel_range_failure_retains_source_and_retry_is_identical(tmp_path, monkeypatch):
+    from oeis_learn import checkpoint_pages as pages
+
+    blocks = [bytes([n]) * pages.PAGE_BYTES for n in range(10)]
+    data = b"".join([blocks[0], *blocks, blocks[0], b"tail"])
+    digest = hashlib.sha256(data).hexdigest()
+    for name in ("reference", "trial"):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / digest).write_bytes(data)
+    assert pages.archive(tmp_path / "reference" / digest)
+    image = tmp_path / "trial" / digest
+    folder = image.parent / "pages"
+    stage = pages._stage_range
+
+    def interrupt(path, block):
+        stage(path, block)
+        if block == blocks[5]:
+            raise OSError("range failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pages, "_stage_range", interrupt)
+        with pytest.raises(OSError, match="range failure"):
+            pages.archive(image, workers=2)
+    assert image.read_bytes() == data
+    assert not (folder / (digest + ".json")).exists()
+    assert all(p.is_file() for p in folder.iterdir())
+    assert pages.archive(image, workers=2, retire=False)
+    assert image.read_bytes() == data
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == {
+        p.name: p.read_bytes() for p in (tmp_path / "reference" / "pages").iterdir()}
+    # A previously shared range must still be read and verified before unlink.
+    (folder / hashlib.sha256(blocks[0]).hexdigest()).write_bytes(b"damaged")
+    with pytest.raises(ValueError, match="recovery range"):
+        pages.archive(image, workers=2)
+    assert image.read_bytes() == data
+
+
+def test_compact_live_rotates_and_reopens_with_independent_fallback(catalog, tmp_path):
+    from random import Random
+    from fixtures.admission import proposal
+    from fixtures.drivers import FittedReplay
+    from oeis_learn import compact, training_snapshot
+    from oeis_learn.timing import CoordinatorTiming
+
+    root = catalog({ENTRY: [(i, i) for i in range(30)]})
+    state = tmp_path / "trial"
+    timing = CoordinatorTiming("summary")
+    records = []
+    with FittedReplay(root, state, timing=timing) as live:
+        compact.enable_live_trial(live.db, receipts=True, steps=True)
+        live.points.range_workers = 2
+        for version in range(5):
+            live.enqueue([proposal(version+1)])
+            drain_checks(live)
+            list(live.deliveries())
+            view = live.publisher.training()
+            ticket, _ = view.sample_batch(Random(version), (1,), version)
+            assert view.apply(ticket, version, lambda: None)
+            with timing.checkpoint(version + 1):
+                records.append(live.save({}))
+        assert {"verify_live_steps", "verify_prior", "verify_fallback", "verify_new",
+                "sqlite_backup", "archive_ranges", "verify_ranges"} <= timing.publications[-1]["phases"].keys()
+        for i, row in enumerate(records):
+            assert live.points.record(i+1)[0] == row
+            assert (live.points.root / row["work"]).is_file() == (i >= 3)
+        # The newest pair can fail independently of the standby. Neither
+        # should depend on the archived first three work images.
+        (live.points.root / records[-1]["work"]).write_bytes(b"damaged latest")
+    with FittedReplay(root, state, restore=True) as resumed:
+        assert resumed.points.head == records[-2]
+        assert training_snapshot.step_coverage(resumed.db) == records[-2]["step_history"]
+        assert training_snapshot.learning_step(resumed.db, 5) is None
+        resumed.enqueue([proposal(4), proposal(5)])
+        drain_checks(resumed)
+        assert resumed.db.execute("SELECT count(*) FROM proposals_seen").fetchone() == (5,)
 
 
 def test_benchmark_pinned_endpoints_do_not_access_learners(catalog, tmp_path, monkeypatch):

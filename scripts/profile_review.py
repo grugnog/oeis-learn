@@ -66,6 +66,8 @@ RESOURCE = re.compile(
     r"executions\.sqlite|current\.sqlite|cache\.sqlite|requests\.sqlite|"
     r"recovery_bytes|prompts_bytes)[a-z0-9_.]{0,64}")
 ROLES = (*POOLS, "coordinator", "other", "unresolved", "background")
+CHECKPOINT_COSTS = {"verify_live_steps", "freeze_ledger", "sqlite_backup", "verify_prior",
+                    "verify_fallback", "verify_new", "archive_ranges", "verify_ranges"}
 SITES = ("allocation", "qualification", "simplification", "solving", "fitting", "execution", "data",
          "supervision", "scheduling", "shared_execution", "retained", "sqlite", "z3_integer", "anonymous", "extension",
          "worker", "training", "generation", "wait", "unresolved")
@@ -81,7 +83,7 @@ worker_dispatch training_draw prepare_input upload_input forward_loss targets pr
 backward optimizer optimizer_completion chunk_encoding sequence_encoding grammar_mask grammar_step decode_step prefill update_to_input
 sample_choice compact_rows deferred wait sampling apply_choice worker_wake worker_results
 review verification evaluation evaluation_enqueue evaluation_publish
-sqlite_write sqlite_backup checkpoint_owner""".split())
+sqlite_write checkpoint_owner""".split()) | CHECKPOINT_COSTS
 SOURCES = set("""archive_transfer independent edit model unattributed unknown transfer_refit cross original
 direct cross_target expression_mutation stateful_mutation constant_refit transfer_mutation requalification""".split()) | set(workload.BANDS)
 # Older archives can still contain live query spans and a capped final band.
@@ -744,7 +746,7 @@ AREAS = {
 }
 STORAGE = set("""capture_state capture_loops publish lineage_flush pack_parents capture_training_snapshot
 bundle_write bundle_serialize serialize_bundle bundle_fsync bundle_directory_fsync bundle_hash compact_weights
-commit_generation seal_training_snapshot publication export_model export_serialize export_fsync rotate""".split())
+commit_generation seal_training_snapshot publication export_model export_serialize export_fsync rotate""".split()) | CHECKPOINT_COSTS
 
 
 def findings(windows):
