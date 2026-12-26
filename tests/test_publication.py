@@ -81,6 +81,31 @@ def test_only_new_discoveries_need_a_representative_lookup(catalog, tmp_path, so
         publisher.verify()
 
 
+def test_shared_binding_preserves_all_origins_without_materializing_cross_product(catalog, tmp_path):
+    from oeis_learn import publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(":memory:")) as db:
+        owner = publication.Publisher(db, snapshot)
+        ordered = []
+        for cursor in range(1, 9):
+            group, checks = evaluate(cursor, origin=SHORT if cursor % 2 else LONG)
+            ordered.extend(group.proposals)
+            ids = owner.publish(publication.prepare(group, checks))
+        assert len(ids) == 4
+        assert db.execute("SELECT count(*) FROM fitted_evaluations").fetchone() == (1,)
+        for table, count in (("origin_summary", 8), ("fitted_proposals", 8),
+                             ("recipient_verdicts", 4), ("recipient_sources", 4)):
+            assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (count,)
+        assert db.execute("SELECT proposals,verdicts FROM evaluation_sizes").fetchone() == (8, 4)
+        for key in ids.values():
+            assert owner.verdict(key)["proposals"] == ordered
+        owner.publish(withdraw=[ids[SHORT]])
+        assert owner.training().entry_ids == [LONG]
+        assert owner.verdict(ids[LONG])["proposals"] == ordered
+        owner.verify()
+
+
 def test_atomic_publication_lineage_and_duplicate_routes(catalog, tmp_path):
     from oeis_learn import publication
 

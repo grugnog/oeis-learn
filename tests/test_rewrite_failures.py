@@ -131,6 +131,9 @@ def test_semantic_error_withdraws_dependent_records_and_reviews_original(catalog
         while advance_check(session):
             pass
         assert len(session.publisher.training().support) == 4
+        independent_ids = {key: verdict for key, verdict in session.publisher.training().support.items()
+                           if any(p["cursor"] == 3 for p in session.publisher.verdict(verdict)["proposals"])}
+        assert {key[0] for key in independent_ids} == {entry, late}
         # Only the next occurrence changes a return, at the very last input.
         monkeypatch.setattr(_native, "normalize", faulty)
         session.enqueue([dict(proposal, cursor=4)])
@@ -151,6 +154,7 @@ def test_semantic_error_withdraws_dependent_records_and_reviews_original(catalog
         assert not set(affected[0]["verdicts"]) & set(session.publisher.training().support.values())
         assert session.db.execute("SELECT count(*) FROM membership_events WHERE kind='withdrawal'").fetchone() == (2,)
         assert rewrite_failures.revoke_on_difference(session, failure) == 0
+        assert independent_ids.items() <= session.publisher.training().support.items()
         service = maintenance.Service(session)
         maintenance.request(service.inbox, "retry", root, session.snapshot["snapshot"], "both", "once", 1, 1 << 20)
         assert service.tick() == 1
@@ -163,7 +167,9 @@ def test_semantic_error_withdraws_dependent_records_and_reviews_original(catalog
             pass
         service.tick()
         # A yielded seat now admits the two surviving current links as
-        # well. Only one of the three completions is an original repair.
+        # well. The independently supported bindings retain their proofs.
+        assert independent_ids.items() <= session.publisher.training().support.items()
+        # Only one of the three completions is an original repair.
         rows = session.db.execute("""SELECT source,entry FROM review_items
                                   WHERE id='retry' AND state='done' ORDER BY number""").fetchall()
         assert service.report("retry")["completed"] == len(rows) == 3
@@ -183,6 +189,7 @@ def test_semantic_error_withdraws_dependent_records_and_reviews_original(catalog
         assert restored.compare_rewrites
         assert set(failure["replay"]["trace"]).isdisjoint(restored.rules)
         assert restored.publisher.training().entry_ids == [entry, late]
+        assert independent_ids.items() <= restored.publisher.training().support.items()
 
 
 def historical_candidate(session, entry, binding, history):

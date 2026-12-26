@@ -70,6 +70,60 @@ def test_duplicate_mid_slice_and_after_cache_eviction(catalog, tmp_path):
         assert sum(e["kind"] == "repeat" for e in membership_events(resumed.publisher.db)) == 2
 
 
+def test_cold_screen_keeps_zero_hits_gaps_origin_scores_and_hidden_failures(catalog, tmp_path):
+    from fixtures.evaluation import evaluate
+
+    hidden, exact, shifted = "A000002", "A000003", "A000004"
+    root = catalog({
+        ENTRY: [(n, n + (n == 3)) for n in range(40)],
+        hidden: [(n, n + (n == 27)) for n in range(40)],
+        exact: [(n, n) for n in range(40)],
+        shifted: [(n, n+1) for n in range(40)],
+    })
+    path = tmp_path / "state"
+
+    def check(session, cursor, program, origin, assignment=()):
+        package = json.loads(_native.frozen_package(program, list(assignment)))
+        expected = evaluate(root, package, [origin])
+        drain_checks(session)
+        (proposals, visible), = session.deliveries()
+        assert [p["cursor"] for p in proposals] == [cursor]
+        assert visible["origins"] == expected["origins"]
+        assert visible["survivors"] == expected["survivors"]
+        assert not session.ledger.pending()
+        return visible
+
+    with CurrentArchive(root, path) as session:
+        miss = "(program (return (int 0)))"
+        session.enqueue([proposal(1, miss)])
+        assert check(session, 1, miss, ENTRY)["survivors"] == []
+        assert not session.stats()["new_verdicts"]
+        session.ledger.slice_limit = 1
+        session.enqueue([proposal(2)])
+        assert advance_check(session)
+        assert session.ledger.pending() and not list(session.deliveries())
+        session.publish({}, {}, lambda: 0)
+    with CurrentArchive(root, path) as resumed:
+        assert check(resumed, 2, IDENTITY, ENTRY)["survivors"] == [hidden, exact]
+        assert resumed.publisher.training().entry_ids == [exact]
+        assert resumed.stats()["new_verdicts"] == 2
+        resumed.publish({}, {}, lambda: 0)
+    for name in ("executions.sqlite", "cache.sqlite"):
+        (path / name).unlink(missing_ok=True)
+    with CurrentArchive(root, path) as cold:
+        # The earlier survivors do not contain this new origin's score.
+        cold.enqueue([proposal(3, entry=shifted)])
+        again = check(cold, 3, IDENTITY, shifted)
+        assert again["origins"][shifted]["exact"] == 0
+        assert again["survivors"] == [hidden, exact] and cold.stats()["new_verdicts"] == 2
+        changed = "(program (return (add $index (param.get p0))))"
+        for i, offset in enumerate(("1", "2"), 4):
+            cold.enqueue([proposal(i, changed, [offset])])
+            result = check(cold, i, changed, ENTRY, [offset])
+            assert result["survivors"] == ([shifted] if offset == "1" else [])
+        assert cold.publisher.training().entry_ids == [exact, shifted]
+
+
 def test_blocked_reserve_and_bounded_failure_retry(catalog, tmp_path):
     root = catalog({ENTRY: [(i, i) for i in range(31)]})
     path = tmp_path / "state"

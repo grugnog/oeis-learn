@@ -404,6 +404,35 @@ def submit(db, rows, failed=False):
 
 
 @pytest.mark.parametrize("binary", [False, True])
+def test_failed_receipt_after_move_requires_the_original_bytes_and_outcome(tmp_path, binary):
+    source = tmp_path / "source"
+    failed = request(1, assignment="77")
+    with closing(_native.Store(source)) as db:
+        db.initialize_work()
+        if binary:
+            compact.enable_live_trial(db, receipts=True)
+        assert submit(db, [failed], failed=True) == [True]
+    moved = tmp_path / "relocated"
+    source.rename(moved)
+    with closing(_native.Store(moved)) as db:
+        db.initialize_work()
+        assert submit(db, [failed], failed=True) == [False]
+        with pytest.raises(ValueError, match="conflicting proposal"):
+            submit(db, [failed], failed=False)
+        original, = db.execute("SELECT failed FROM proposals_seen").fetchone()
+        assert zlib.decompress(original) == failed[1]
+        encoded = zlib.compress(failed[1], 9)
+        assert encoded != original and zlib.decompress(encoded) == failed[1]
+        for changed in (encoded, original[:-1], None):
+            db.execute("UPDATE proposals_seen SET failed=?", (changed,))
+            with pytest.raises(ValueError, match="conflicting proposal"):
+                submit(db, [request(2), failed], failed=True)
+            assert not compact.proposal_seen(db, request(2)[0])
+        db.execute("UPDATE proposals_seen SET failed=?", (original,))
+        assert submit(db, [failed], failed=True) == [False]
+
+
+@pytest.mark.parametrize("binary", [False, True])
 def test_delivery_round_trip_and_conflicts(tmp_path, binary):
     path = tmp_path / "work"
     first, second, third = request(70), request(2, assignment="7"), request(2, run="next")
