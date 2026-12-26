@@ -397,3 +397,118 @@ def test_intermediate_active_and_suspended_balances_are_checked(profile_cli):
         with pytest.raises(ValueError, match="balance"):
             workload.verification(rows)
         rows[1]["verification"][key] -= 1
+
+
+def test_storage_cut_deduplicates_allocation_and_keeps_residuals(tmp_path):
+    import os
+    from scripts.profile_report import storage_cut
+
+    state = tmp_path / "state"
+    state.mkdir()
+    data = state / "current.sqlite"
+    with data.open("wb") as output:
+        output.seek(8 << 20)
+        output.write(b"x")
+    (state / "current.sqlite-wal").write_bytes(b"journal")
+    (state / "current.sqlite-shm").write_bytes(b"mapped")
+    (state / "other").write_bytes(b"?")
+    (state / "pointer").symlink_to(data)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    os.link(data, stage / "work.sqlite")
+    (stage / "bundle.pt").write_bytes(b"hi")
+    cut = storage_cut({"state": state, "stage": stage}, {"attempts": 2, "resolved": 0})
+    assert cut["logical"] == (8 << 20) + 17
+    assert cut["aliases"] == 1 and cut["symlinks"] == 1
+    assert cut["allocated"] == sum(file.stat().st_blocks * 512 for file in [
+        data, state / "current.sqlite-wal", state / "current.sqlite-shm", state / "other", stage / "bundle.pt"])
+    volume, = cut["volumes"].values()
+    assert volume["categories"]["sidecars"]["logical"] == 13
+    assert volume["categories"]["residual"]["logical"] == 1
+    assert cut["per_unit"] == {"attempts": cut["allocated"]/2, "resolved": None}
+
+
+def test_storage_cut_uses_device_and_inode(tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from scripts.profile_report import storage_cut
+
+    for filename in ("left", "right"):
+        (tmp_path / filename).write_bytes(b"data")
+    original = Path.lstat
+
+    def split(path):
+        info = original(path)
+        if path.name in ("left", "right"):
+            return SimpleNamespace(st_mode=info.st_mode, st_dev=int(path.name == "right"),
+                                   st_ino=11, st_size=4, st_blocks=1)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", split)
+    result = storage_cut({"state": tmp_path})
+    assert result["allocated"] == 1024 and len(result["volumes"]) == 2
+
+
+def test_table_budget_without_dbstat(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from scripts.profile_storage import database_cut
+
+    path = tmp_path / "copy.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE evidence(id INTEGER PRIMARY KEY, data BLOB)")
+        db.execute("CREATE INDEX by_data ON evidence(data)")
+        db.executemany("INSERT INTO evidence(data) VALUES(?)", [(b"bytes",)] * 20)
+    before = path.read_bytes()
+    for fallback in (True, False):
+        cut = database_cut(path, fallback=fallback)
+        field = cut["tables"]["evidence"]["fields"]["data"]
+        assert field == dict(values=20, unique=1, bytes=100, largest=5, max_fanout=20)
+        assert cut["page_count"] * cut["page_size"] == len(before)
+        if cut["pages"] is not None:
+            assert cut["pages"]["by_data"] > 0
+        else:
+            assert cut["tables"]["evidence"]["rebuilt_bytes"] > 0
+    assert path.read_bytes() == before
+
+
+def test_interval_growth_uses_deltas_and_one_reserve():
+    from scripts.profile_report import storage_interval, growth_forecast
+
+    def cut(n, free):
+        categories = {"discovery": {"allocated": n*90}, "tested": {"allocated": 10*n}}
+        return dict(run="r", policy="p", build="a", vanished=0, end_ns=n*10**9,
+                    volumes={"disk": dict(allocated=n*100, categories=categories, free=free)},
+                    work=dict(attempts=n*10, resolved=n*5, saves=n, active_seconds=n*3600))
+
+    a, b, c = cut(1, 1000), cut(2, 900), cut(3, 800)
+    first = storage_interval(a, b, {"disk": 260})
+    second = storage_interval(b, c, {"disk": 320})
+    data = first["volumes"]["disk"]
+    assert data["per_unit"] == dict(attempts=10, resolved=20, saves=100, active_hours=100)
+    assert data["reclaimable"] == 10 and data["retained"] == 90 and data["transient"] == 60
+    report = growth_forecast([first, second], {"disk": 100}, hours=12)
+    assert report["crossing_hours"] == 6.4 and report["limiting"] == "disk"
+    assert report["status"] == "insufficient"
+    assert growth_forecast([second], {"disk": 100})["status"] == "unknown"
+    with pytest.raises(ValueError, match="cut"):
+        storage_interval(b, a, {"disk": 320})
+
+
+def test_storage_work_matches_through_final_cleanup():
+    from scripts.profile_report import storage_mismatches
+
+    row = dict(start="empty", schedule="pinned", demand=[1, 2], offered_ids=[1, 2],
+               work_added=2, work_removed=2, pending=0, parked=0, pending_visible=0, failed=0,
+               checked=4, reused=1, resolved=3, steps=2, backlog=0,
+               save_ids=[1, 2], saves=[1., 2.], verdicts="v", roots={"membership": "m", "learning": "a"},
+               replay={"membership": "m", "learning": "a"}, wall=2., cpu=.5, children=.1, process=.8,
+               tree_cpu=.9, cleanup=1., restore=.2, duration=None, maint_done=True)
+    assert not storage_mismatches(row, row)
+    for key, value, expected in (
+        ("work_removed", 1, "release"), ("verdicts", "changed", "verdicts"), ("save_ids", [1], "save"),
+        ("saves", [1], "save"), ("tree_cpu", .7, "cpu"), ("cpu", 1.2, "cpu"), ("parked", 1, "parked"),
+        ("cleanup", 3., "cleanup"), ("wall", -1, "clock"), ("demand", [1], "demand"), ("maint_done", False, "maintenance"),
+        ("replay", {"learning": "b"}, "replay"), ("offered_ids", [2, 1], "offered_ids"),
+    ):
+        assert expected in " ".join(storage_mismatches(row, dict(row, **{key: value})))

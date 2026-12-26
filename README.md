@@ -563,6 +563,14 @@ cold evidence. The current reader never resumes a format-6 run in place.
 See the [older revision guide](specs/004-harden-discovery/quickstart.md#historical-revisions)
 for earlier layouts.
 
+Before a large rebuild, run `oeis-learn migrate --estimate` with the same
+`--state`, `--catalog`, `--destination` and optional `--stage` paths.
+Review [device limits and uncertainties](specs/010-reduce-discovery-storage/capacity.md)
+for conversion, the next save and training separately. The diagnostic
+does not stage or approve anything. A blocked activation lists work to
+drain or cancel before retrying. Use `--reserve-bytes N` to increase
+the minimum protected space per device.
+
 For a large archive, pass `--stage PATH` to both `migrate --preview` and
 `migrate --apply DIGEST` to reuse the reviewed rebuild. Choose a fresh
 private sibling of the destination on the same filesystem. Keep the stage

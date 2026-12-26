@@ -347,7 +347,7 @@ def test_unsealed_preview_is_discarded_on_low_space(stopped_publication, tmp_pat
         migration.migrate(old.state, old.catalog, dest, "0"*64, stage=stage)
 
 
-def test_staged_activation_rechecks_control_inbox_and_blockers(stopped_publication, tmp_path):
+def test_staged_activation_rechecks_control_inbox_and_blockers(stopped_publication, tmp_path, monkeypatch):
     old = stopped_publication
     current = tmp_path / "current"
     prior = migration.migrate(old.state, old.catalog, current)
@@ -364,7 +364,11 @@ def test_staged_activation_rechecks_control_inbox_and_blockers(stopped_publicati
     with pytest.raises(ValueError, match="stale"):
         migration.migrate(*args, preview["digest"], stage=stage)
     blocked = tmp_path / "blocked"
+    monkeypatch.setattr(migration, "_prepare", lambda *a, **kw: pytest.fail("rebuilt blocked source"))
+    monkeypatch.setattr(migration, "_pending", lambda *a, **kw: pytest.fail("transferred blocked work"))
+    forecast = migration.migrate(current, old.catalog, blocked, stage=tmp_path / "pending", estimate=True)
     check = migration.migrate(current, old.catalog, blocked, stage=tmp_path / "pending")
-    with pytest.raises(ValueError, match="drain_or_cancel_requests"):
-        migration.migrate(current, old.catalog, blocked, check["digest"], stage=tmp_path / "pending")
+    assert check["status"] == "blocked" and "digest" not in check
+    assert check["pending"]["blockers"] == forecast["blockers"] == {"drain_or_cancel_requests": 1}
+    assert not (tmp_path / "pending").exists()
     assert not blocked.exists()

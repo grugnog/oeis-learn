@@ -219,6 +219,7 @@ class RecoveryPoints:
         require_current(root)
         self.root = Path(root) / "recovery"
         self.timing = timing or CoordinatorTiming()
+        self.range_workers = 1  # Only disposable storage trials select two.
         # A rejected head still reserves its number, but cannot be the parent.
         self.head = None
 
@@ -275,7 +276,8 @@ class RecoveryPoints:
             record["summary"] = json.loads(json.dumps(summary, allow_nan=False))
         from .training_snapshot import step_coverage
 
-        coverage = step_coverage(db)
+        with self.timing.span("verify_live_steps"):
+            coverage = step_coverage(db)
         if coverage is not None:
             record["step_history"] = coverage
         elif self.head and "step_history" in self.head:
@@ -285,8 +287,9 @@ class RecoveryPoints:
         if model is not None and model["version"] != version:
             raise ValueError("learner version differs from checkpoint")
         with ExitStack() as stack:
-            token = db.freeze(n, version)
-            stack.callback(db.thaw, token)
+            with self.timing.span("freeze_ledger"):
+                token = db.freeze(n, version)
+                stack.callback(db.thaw, token)
             staging = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=self.root)))
             with self.timing.span("sqlite_backup"):
                 db.backup_to(staging / "work", token)
@@ -341,21 +344,25 @@ class RecoveryPoints:
             return retire
         try:
             generation, work = self.head["parent"]
-            prior, _ = self.record(generation, require_learner=False)
+            with self.timing.span("verify_prior"):
+                prior, _ = self.record(generation, require_learner=False)
             if prior["work"] != work:
                 raise ValueError("changed checkpoint ancestry")
             # Prove that the new pair and its fallback are both readable
             # before making any predecessor dependent on shared ranges.
-            previous, _ = self.record(self.head["generation"])
+            with self.timing.span("verify_fallback"):
+                previous, _ = self.record(self.head["generation"])
             if previous != self.head:
                 raise ValueError("changed fallback checkpoint")
-            learner = self._load_learner(record)
-            with closing(_native.Store(self.root / record["work"], readonly=True, immutable=True)) as image:
-                self._verify_image(image, record, learner, self.head, None)
+            with self.timing.span("verify_new"):
+                learner = self._load_learner(record)
+                with closing(_native.Store(self.root / record["work"], readonly=True, immutable=True)) as image:
+                    self._verify_image(image, record, learner, self.head, None)
             if work not in (self.head["work"], record["work"]):
                 path = self.root / work
-                if checkpoint_pages.archive(path, retire=False):
-                    retire.append(path)
+                with self.timing.span("archive_ranges"):
+                    if checkpoint_pages.archive(path, retire=False, workers=self.range_workers, timing=self.timing):
+                        retire.append(path)
             key = prior["learner"]
             if (key not in (self.head["learner"], record["learner"])
                     and "compact_weights_sha256" in prior and (self.root / key).is_file()):

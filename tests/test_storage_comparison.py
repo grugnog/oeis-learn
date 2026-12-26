@@ -1,0 +1,422 @@
+"""Controlled changes qualify the estimator independently of workstation timing."""
+
+import math
+from pathlib import Path
+import runpy
+
+import pytest
+
+from scripts.compare_storage import paired
+
+
+def trials(factor=1.0, *, count=12, reference=1.0, tail=False):
+    for pair in range(count):
+        for arm in range(2):
+            ratio = factor(pair) if callable(factor) else factor
+            value = reference * (ratio if arm else 1)
+            yield dict(pair=pair, arm=arm, position=arm ^ (pair % 2), stratum="mature/burst",
+                       build="control", value=[value]*10 if tail else value)
+
+
+@pytest.mark.parametrize(("factor", "decision"), [
+    (1, "within margin"), (.97, "improved"), (1.03, "within margin"), (1.06, "regression"),
+    (lambda p: .90 if p % 2 else 1.1, "inconclusive"),
+    (lambda p: 1.15 if p % 3 else .85, "inconclusive"),
+])
+def test_wall(factor, decision):
+    assert paired(list(trials(factor)), "wall")["decision"] == decision
+
+
+def test_probe():
+    probe = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                               "specs/010-reduce-discovery-storage/timing_probe.py"))
+    rows = list(trials(lambda p: .97 + p * .005))
+    logs = [[math.log(r["value"]) for r in rows if r["arm"] and r["pair"] % 2 == i] for i in range(2)]
+    result = paired(rows, "wall")
+    assert (result["ratio"], *result["orders"], result["upper"]) == pytest.approx(probe["estimate"](logs))
+
+
+def test_rate_direction_and_zero():
+    assert paired(list(trials(1.01)), "checks_hour")["decision"] == "improved"
+    assert paired(list(trials(.93)), "steps_hour")["decision"] == "regression"
+    assert paired(list(trials(0)), "steps_hour")["decision"] == "regression"
+    assert paired(list(trials(reference=0)), "steps_hour")["decision"] == "inconclusive"
+    assert paired(list(trials(0)), "cpu")["decision"] == "inconclusive"
+
+
+def test_tail_samples_and_blocks():
+    rows = list(trials(1.06, tail=True))
+    assert paired(rows, "restore")["decision"] == "regression"
+    for row in rows:
+        row["value"] = [1]*9 + [20 if row["arm"] else 10]
+    result = paired(rows, "save")
+    assert result["ratio"] == result["lower"] == 2 and result["samples_per_arm"] == 120
+    rows[-1]["value"].pop()
+    assert paired(rows, "save")["decision"] == "inconclusive"
+    assert paired(list(trials()), "point_cold")["decision"] == "inconclusive"
+
+
+def test_invalid_and_unbalanced():
+    rows = list(trials())
+    for invalid in (rows[1:], rows + rows[:1], rows[:-4], [*rows[:-1], dict(rows[-1], build="other")],
+                    [dict(rows[0], stratum="fresh"), *rows[1:]], [dict(rows[0], value=math.nan), *rows[1:]],
+                    [dict(rows[0], position=1), *rows[1:]]):
+        assert paired(invalid, "wall")["decision"] == "inconclusive"
+    assert paired(list(trials(1.06, count=6)), "wall", calibration=True)["decision"] == "inconclusive"
+    assert paired(list(trials(.93, count=6)), "wall", calibration=True)["decision"] == "inconclusive"
+    assert paired(list(trials(count=6)), "wall", calibration=True)["decision"] == "within margin"
+
+
+def test_strata_cannot_mask_a_mature_regression():
+    mature = list(trials(1.06))
+    fresh = [dict(row, stratum="fresh/burst") for row in trials(.8)]
+    assert paired(mature, "wall")["decision"] == "regression"
+    assert paired(fresh + mature, "wall")["decision"] == "inconclusive"
+
+
+def observation(position, pair, *, timed):
+    thirds = [dict(seconds=1. if timed else 4/3, checks=1, steps=1) for _ in range(3)]
+    return dict(pair=pair, arm=position ^ (pair % 2), position=position, block=0,
+                stratum="burst/1/time" if timed else "burst/1/work", build="control",
+                start="pinned", schedule="pinned", device=1, mode="burst", final_steps=2, clock_resolution=1e-9,
+                duration=3. if timed else None, demand_exhausted=False,
+                demand=[1, 2], offered_ids=[1, 2], work_added=2, work_removed=2,
+                pending=0, parked=0, pending_visible=0, failed=0, checked=4, reused=1,
+                resolved=3, steps=3, backlog=0, save_ids=[32, 99], saves=[.1, .2], routine=.1,
+                verdicts="v", roots={"membership": "m", "learning": str(position)},
+                replay={"membership": "m", "learning": str(position)}, wall=4., cpu=.5,
+                children=.1, process=.8, tree_cpu=.9, cleanup=.2, restore=.2, maint_done=True,
+                thirds=thirds)
+
+
+def test_trial_rate_window_and_own_order_replay():
+    from scripts.compare_storage import reduce_stratum
+
+    rows = [observation(i, pair, timed=True) for pair in range(6) for i in range(2)]
+    spec = dict(mode="burst", duration=3., reads=False)
+    def assess():
+        return reduce_stratum(rows, spec, count=12, repeat=1, calibration=True)
+    assert assess()["pass"]
+    rows[-1]["thirds"][-1]["steps"] = 0
+    assert not assess()["pass"]
+    rows[-1]["demand_exhausted"] = True
+    assert "demand" in assess()["reason"]
+    rows[-1]["demand_exhausted"] = False
+    rows[-1]["replay"]["learning"] = "other"
+    assert "replay" in assess()["reason"]
+
+
+def test_incomplete_tails_block_good_scalars():
+    from scripts.compare_storage import reduce_stratum
+    rows = [observation(i, pair, timed=False) for pair in range(12) for i in range(2)]
+    spec = dict(mode="burst", duration=None, reads=False)
+    result = reduce_stratum(rows, spec, count=12, repeat=1, calibration=False)
+    assert result["metrics"]["wall"]["decision"] == "within margin"
+    assert not result["pass"] and "100" in result["metrics"]["save"]["reason"]
+
+
+@pytest.mark.parametrize("error", ["steps", "checks", "fraction", "unequal", "missing", "clock"])
+def test_identical_bad_throughput_windows_cannot_calibrate(error):
+    from scripts.compare_storage import reduce_stratum
+
+    timed = error not in ("missing", "clock")
+    rows = [observation(i, pair, timed=timed) for pair in range(6) for i in range(2)]
+    for row in rows:
+        first, _, last = row["thirds"]
+        if error in ("steps", "checks"):
+            last[error] += 1  # More work before the cutoff than after drain.
+        elif error == "fraction":
+            last["steps"] = .5
+        elif error == "unequal":
+            first["seconds"], last["seconds"] = 1.9, .1  # Total still matches.
+        elif error == "missing":
+            first["checks"] = 0
+        else:
+            last["seconds"] = 2.
+    spec = dict(mode="burst", duration=rows[0]["duration"], reads=False)
+    report = reduce_stratum(rows, spec, count=12, repeat=1, calibration=True)
+    assert report.get("decision") == "inconclusive" and "thirds" in report["reason"]
+
+
+def test_tails_resample_whole_blocks_and_preserve_order():
+    # Each order contains one slow block. Drawing neither slow block
+    # happens much more than 5% of the time, even with 120 operations.
+    rows = list(trials(lambda p: 2 if p < 2 else 1, tail=True))
+    result = paired(rows, "donor_warm")
+    assert result["ratio"] == 2 and result["lower"] == 1 and result["decision"] == "inconclusive"
+    assert paired(list(trials(1, count=6, tail=True)), "restore", calibration=True)["decision"] == "inconclusive"
+
+
+def test_missed_pilot_requires_resolution_and_a_new_design_is_independent():
+    failed = list(trials(1.06, count=6))
+    fixed = list(trials(1, count=6))
+    observed = [paired(rows, "wall", calibration=True)["decision"] for rows in (failed, fixed, failed)]
+    assert observed == ["inconclusive", "within margin", "inconclusive"]
+
+
+@pytest.mark.parametrize("opening", [0, 1_000_000])
+def test_trace_counts_only_new_work_and_uses_the_indexed_counter(opening):
+    from contextlib import closing
+    from random import Random
+    import sqlite3
+    from types import SimpleNamespace
+    from fixtures.storage_replay import Trace
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        # Deliberately no verdict table. An empty archive has no counter row yet.
+        db.execute("CREATE TABLE evaluation_counts(key TEXT PRIMARY KEY, n INTEGER NOT NULL)")
+        if opening:
+            db.execute("INSERT INTO evaluation_counts VALUES('new_verdicts',?)", (opening,))
+
+        def publish(batch, **_):
+            db.execute("INSERT INTO evaluation_counts VALUES('new_verdicts',?) "
+                       "ON CONFLICT(key) DO UPDATE SET n=n+excluded.n", (batch,))
+            return batch
+
+        def learn():
+            run.training_metrics["optimizer_steps"] += 1
+            run.writer.version += 1
+
+        publisher = SimpleNamespace(snapshot="catalog", publish=publish)
+        run = SimpleNamespace(archive=SimpleNamespace(db=db, publisher=publisher),
+                              writer=SimpleNamespace(version=87), training_metrics={"optimizer_steps": 33},
+                              learning_rng=Random(0), update_learner=learn)
+        trace = Trace()
+        trace.attach(run)
+        assert publisher.publish(7) == 7
+        publisher.publish(0)
+        run.update_learner()
+        publisher.publish(5)
+        assert [p[1:] for p in trace.points] == [(7, 0), (7, 0), (7, 1), (12, 1)]
+        assert trace.actions[2][-1] == 87  # Replay still needs the absolute model version.
+        db.execute("DELETE FROM evaluation_counts")
+        with pytest.raises(ValueError, match="reset"):
+            publisher.publish(1)
+
+
+def test_live_diagnostic_rejects_mismatched_work_and_uses_whole_save_intervals():
+    from scripts.profile_storage import summarize_live
+
+    row = dict(wall=10., cpu=7., restore=3., peak_bytes=900, image_bytes=100, recovery_bytes=700,
+               training=dict(steps=10, fresh=20, chain="original"), save_ns=[10**9]*5)
+    trial = dict(row, wall=8., image_bytes=80, recovery_bytes=560)
+    result = summarize_live(row, trial)
+    assert result["steps_hour"] == 4500 and result["checks_hour"] == 9000
+    assert result["save_seconds"] == 5 and result["image_bytes"] == 80
+    for change in (dict(training=dict(row["training"], chain="changed")),
+                   dict(training=dict(row["training"], fresh=19)), dict(save_ns=[1]*4)):
+        with pytest.raises(ValueError):
+            summarize_live(row, dict(trial, **change))
+
+
+@pytest.mark.serial
+def test_live_trial_through_five_real_checkpoints(tmp_path):
+    import sys
+    from scripts.profile_storage import measure, live_env, summarize_live
+
+    reference = None
+    for variant in ("original", "combined-parallel"):
+        root = tmp_path / variant
+        root.mkdir()
+        row = measure(sys.executable, root, "live", env=live_env(),
+                      settings=dict(variant=variant, repeats=1, updates=1))
+        if reference is None:
+            reference = row
+        result = summarize_live(reference, row)
+        assert result["steps_hour"] > 0 and result["checks_hour"] > 0
+        assert row["training"]["attempts"] == 80 and row["training"]["steps"] >= 5
+        assert row["recovery_bytes"] >= row["image_bytes"] * 2
+        assert all(x > 0 for x in row["save_ns"])
+        assert len(row["checkpoint_phases"]) == 5
+        assert all("verify_ranges" in phases for phases in row["checkpoint_phases"][2:])
+
+
+@pytest.mark.serial
+@pytest.mark.parametrize(("depth", "mode", "duration"), [(0, "paced", None), (10, "burst", 5.)])
+def test_end_to_end_cpu_control(tmp_path, depth, mode, duration):
+    import os
+    import sys
+    from scripts.profile_storage import observe, THREADS
+    from fixtures.storage_replay import _digest
+
+    tests = str(Path(__file__).resolve().parent)
+    pythonpath = os.pathsep.join(filter(None, (tests, os.environ.get("PYTHONPATH"))))
+    env = dict(os.environ, **dict.fromkeys(THREADS, "1"), PYTHONHASHSEED="0", PYTHONPATH=pythonpath)
+    row = observe(sys.executable, tmp_path, dict(depth=depth, mode=mode, duration=duration, reads=bool(depth)), env)
+    assert row["resolved"] == 1098 and row["reused"] == 2004 and row["eligible"] == 823
+    assert row["roots"] == row["replay"]
+    # The physical inventory is part of the snapshot. SQLite writers can
+    # encode identical fixture rows differently. Check the exact recipients
+    # and eligible IDs on every host, including the late and sparse cases.
+    shifted = [f"A{i+1:06}" for i in range(1, 97)]
+    identity = [f"A{i+1000:06}" for i in range(1000)]
+    assert row["recipients"] == _digest(shifted + identity + ["A003000", "A003001"])
+    eligible = [entry for i, entry in enumerate(shifted, 1) if i % 4]
+    eligible.extend(entry for i, entry in enumerate(identity) if i % 4)
+    assert row["members"] == _digest(eligible + ["A003001"])
+    if row["inventory"] == "f4e44fc0a0a226df03db1d1b1dff174d6b9962c25b7058e0dc587a15d4025395":
+        assert row["roots"]["membership"] == "3ef8d989e9255060986927aec382ac6522a4b044b4c516c4fdb8461b2c704720"
+    assert row["steps"] == 3 and row["final_steps"] > 0
+    assert row["work_added"] == row["work_removed"] == 99
+    assert row["save_ids"][1] > row["save_ids"][0]
+    assert row["maint_done"] and row["cleanup"] > 0
+    assert row["retained_saves"] == int(bool(depth))
+    assert row["tree_cpu"] > row["cpu"] > 0
+    if duration:
+        assert sum(t["seconds"] for t in row["thirds"]) == pytest.approx(duration)
+    else:
+        assert sum(t["checks"] for t in row["thirds"]) == 1098
+        assert sum(t["steps"] for t in row["thirds"]) == 3
+    for read in row["reads"].values():
+        assert read["cold"] > 0 and len(read["warm"]) == 8 and min(read["warm"]) > 0
+
+
+def test_pilot_progress_after_each_durable_block(tmp_path, monkeypatch, capsys):
+    import json
+    from scripts import profile_storage
+
+    monkeypatch.setattr(profile_storage, "measure", lambda *args: {"wall": 1.23})
+    ticks = iter(range(0, 250, 10))
+    monkeypatch.setattr(profile_storage.time, "monotonic", lambda: next(ticks))
+    output = tmp_path / "pilot"
+    profile_storage.pilot(output, "paced", repeat=2)
+    rows = [json.loads(line) for line in (output / "raw.jsonl").read_text().splitlines()]
+    messages = capsys.readouterr().err.splitlines()
+    assert len(rows) == len(messages) == 24
+    assert "1/24 " in messages[0] and "24/24 " in messages[-1]
+    assert "230s left" in messages[0] and "0s left" in messages[-1]
+
+
+@pytest.mark.parametrize("repeat", [2, 16, 17])
+def test_pilot_operation_counts(tmp_path, monkeypatch, repeat):
+    import json
+    from scripts import profile_storage, compare_storage
+
+    def measure(*_):
+        row = observation(0, 0, timed=False)
+        row.update(revision="rev", options={}, version=3, eligible=2, final=.2)
+        return row
+
+    monkeypatch.setattr(profile_storage, "measure", measure)
+    output = tmp_path / "pilot"
+    profile_storage.pilot(output, "burst", repeat=repeat)
+    path = output / "raw.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert len(rows) == 12 * repeat
+    report = compare_storage.pilot_report(output)
+    assert report["wall"]["samples_per_arm"] == report["cpu"]["samples_per_arm"] == 6
+    for metric, value in (("save", .1), ("restore", .2)):
+        result = report[metric]
+        assert result["samples_per_arm"] == 6 * repeat
+        if repeat < 17:
+            assert result["decision"] == "inconclusive" and result["required_samples_per_arm"] == 100
+            assert "ratio" not in result
+        else:
+            assert result["decision"] == "within margin"
+            assert result["reference"] == result["observed"] == value
+    # Losing the last block from every arm still leaves a balanced but incomplete pilot.
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows if row["block"] < repeat-1))
+    assert compare_storage.pilot_report(output)["decision"] == "inconclusive"
+
+
+def test_legacy_pilot_requires_same_mode_throughout(tmp_path):
+    import json
+    from scripts.compare_storage import pilot_report
+
+    rows = [dict(observation(pos, pair, timed=False), calibration=True, driver="driver",
+                 revision="rev", options={}, version=3, eligible=2, block=block)
+            for pair in range(6) for pos in range(2) for block in range(2)]
+
+    def report():
+        (tmp_path / "raw.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return pilot_report(tmp_path)
+
+    assert report()["save"]["samples_per_arm"] == 12
+    rows[-1]["mode"] = "paced"
+    assert report()["decision"] == "inconclusive"
+
+
+@pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure", "latency", "live", "invalid", "extra"])
+def test_podman_cpu_pilot(tmp_path, case):
+    import os
+    import subprocess
+
+    repo = Path(__file__).resolve().parents[1]
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    env = dict(os.environ, PATH=str(tmp_path)+os.pathsep+os.environ["PATH"], HOME=str(tmp_path),
+               OEIS_HIP_IMAGE="pinned" if case == "stale" else "", CASE=case, REVISION=revision)
+    podman = tmp_path / "podman"
+    podman.write_text(r"""#!/bin/bash
+set -eu
+echo "$*" >> "$HOME/calls"
+case "$1" in
+  image)
+    if [[ "$4" == '{{.Id}}' ]]; then
+      echo sha256:abc
+    elif [[ "$CASE" == stale ]]; then
+      echo wrong
+    elif [[ "$5" == oeis-learn:storage-pilot && ! -f $HOME/built ]]; then
+      exit 1
+    elif [[ "$CASE" == build && "$5" == oeis-learn:hip ]]; then
+      exit 1
+    else
+      echo "$REVISION"
+    fi ;;
+  build) touch "$HOME/built" ;;
+  run)
+    while [[ "$1" != --entrypoint ]]; do
+      if [[ "$1" == --mount && "$2" == *,dst=/out ]]; then
+        target=${2#type=bind,src=}
+        target=${target%,dst=/out}
+      fi
+      shift
+    done
+    [[ "$2" == /bin/bash && "$3" == abc && "$4" == -ec ]]
+    /bin/bash -ec "${5//\/out/$target}" "${@:6}" ;;
+  *) exit 1 ;;
+esac
+""")
+    python = tmp_path / "python3"
+    python.write_text(r"""#!/bin/bash
+echo "$*" >> "$HOME/calls"
+if [[ "$2" == scripts.profile_storage ]]; then
+    echo "running pilot"
+    if [[ "$CASE" == failure ]]; then exit 23; fi
+else
+    echo '{"summary":true}'
+fi
+""")
+    for tool in (python, podman):
+        tool.chmod(0o755)
+    args = {"latency": ["--latency"], "live": ["--live"], "invalid": ["--typo"],
+            "extra": ["--latency", "extra"]}.get(case, [])
+    proc = subprocess.run(["bash", str(repo / "scripts/pilot-storage.sh"), *args], cwd=tmp_path,
+                          capture_output=True, text=True, env=env, timeout=15)
+    if case in ("invalid", "extra"):
+        assert proc.returncode == 2 and "Usage" in proc.stderr and not (tmp_path / "calls").exists()
+        return
+    calls = (tmp_path / "calls").read_text()
+    if case == "stale":
+        assert proc.returncode and "does not match" in proc.stderr and "run --rm" not in calls
+        return
+    assert ("build --build-arg OEIS_CODE_REVISION=" + revision in calls) == (case == "build")
+    assert "--userns=keep-id" in calls and "--device" not in calls and "dst=/state" not in calls
+    for name in ("scripts", "tests"):
+        assert f"src={repo}/{name},dst=/opt/oeis-learn/{name},readonly" in calls
+    assert "PYTHONPATH=/opt/oeis-learn/tests" in calls
+    if case == "live":
+        assert proc.returncode == 0, proc.stderr
+        work, = tmp_path.glob("oeis-storage-live.*")
+        assert f"-m scripts.profile_storage {work}/trial --live-trial --repeat 2" in calls.splitlines()
+        assert not any(line.startswith("-m scripts.compare_storage ") for line in calls.splitlines())
+        assert not list(tmp_path.glob("oeis-storage-pilot.*"))
+        return
+    work, = tmp_path.glob("oeis-storage-pilot.*")
+    repeat = 17 if case == "latency" else 2
+    assert f"-m scripts.profile_storage {work}/paced --repeat {repeat}" in calls.splitlines()
+    assert "running pilot" in (work / "pilot.log").read_text()
+    if case == "failure":
+        assert proc.returncode == 23 and not (work / "summary.json").exists()
+    else:
+        assert proc.returncode == 0, proc.stderr
+        assert (work / "summary.json").read_text().strip() == '{"summary":true}'

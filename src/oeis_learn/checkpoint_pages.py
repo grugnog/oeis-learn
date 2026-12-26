@@ -1,6 +1,6 @@
 """Share immutable SQLite ranges across older recovery points."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -13,32 +13,63 @@ import zlib
 PAGE_BYTES = 64 << 10
 
 
-def archive(path, *, retire=True):
+def _stage_range(path, block):
+    """A worker may write only a private, previously absent staging file."""
+    with path.open("xb") as out:
+        out.write(zlib.compress(block, 1))
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def _stage_image(image, folder, staging, workers):
+    # A short queue lets compression and sync overlap. Only the owner
+    # installs files and orders the manifest. It never depends on which
+    # worker finishes first, including when a range repeats in flight.
+    from concurrent.futures import ThreadPoolExecutor
+
+    pending = {}
+    parts = []
+    digest = hashlib.sha256()
+
+    def install_first():
+        key = next(iter(pending))
+        pending.pop(key).result()
+        (staging / key).replace(folder / key)
+
+    with ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext() as pool:
+        while block := image.read(PAGE_BYTES):
+            digest.update(block)
+            key = hashlib.sha256(block).hexdigest()
+            parts.append(key)
+            if key in pending or (folder / key).exists():
+                continue
+            if pool is None:
+                _stage_range(staging / key, block)
+                (staging / key).replace(folder / key)
+            else:
+                if len(pending) == workers * 2:
+                    install_first()
+                pending[key] = pool.submit(_stage_range, staging / key, block)
+        while pending:
+            install_first()
+    return digest.hexdigest(), parts
+
+
+def archive(path, *, retire=True, workers=1, timing=None):
     """Keep the newest two standalone. Convert an older image atomically."""
     from .state import ensure_durable_directory, fsync_directory
 
+    if type(workers) is not int or workers not in (1, 2):
+        raise ValueError("expected one or two archive workers")
     if not path.is_file() or path.is_symlink():
         return
     folder = path.parent / "pages"
     if folder.is_symlink():
         raise ValueError("indirect recovery ranges")
     ensure_durable_directory(folder)
-    parts = []
-    digest = hashlib.sha256()
     with tempfile.TemporaryDirectory(dir=folder) as tmp, path.open("rb") as image:
-        while block := image.read(PAGE_BYTES):
-            digest.update(block)
-            key = hashlib.sha256(block).hexdigest()
-            dest = folder / key
-            if not dest.exists():
-                part = Path(tmp) / key
-                with part.open("xb") as out:
-                    out.write(zlib.compress(block, 1))
-                    out.flush()
-                    os.fsync(out.fileno())
-                part.replace(dest)
-            parts.append(key)
-        if digest.hexdigest() != path.name:
+        digest, parts = _stage_image(image, folder, Path(tmp), workers)
+        if digest != path.name:
             return
         manifest = Path(tmp) / "ranges"
         with manifest.open("x") as out:
@@ -48,7 +79,8 @@ def archive(path, *, retire=True):
         manifest.replace(folder / (path.name + ".json"))
         fsync_directory(folder)
         # Verify the exact committed bytes before releasing the old full copy.
-        materialize(path)
+        with timing.span("verify_ranges") if timing is not None else nullcontext():
+            materialize(path)
         if retire:
             path.unlink()
             fsync_directory(path.parent)

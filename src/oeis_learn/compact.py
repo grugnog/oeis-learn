@@ -61,6 +61,45 @@ def current_schema(db, snapshot, epoch):
         raise ValueError("incompatible publication snapshot or policy epoch")
 
 
+# Experimental layouts for disposable comparison arms only. No production
+# creation, migration or recovery path opts in. The ordinal is independent
+# of key order and remains stable if SQLite repacks the table.
+BINARY_RECEIPTS = """
+CREATE TABLE proposals_seen(
+    ordinal INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE CHECK(length(id)=32),
+    digest BLOB NOT NULL CHECK(length(digest)=32), failed BLOB
+) STRICT"""
+SHARED_BOUNDARY = """
+CREATE TABLE learning_boundary_v1(
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    snapshot TEXT NOT NULL, epoch INTEGER NOT NULL
+) STRICT"""
+
+
+def enable_live_trial(db, *, receipts=False, steps=False):
+    """Select independent layouts on an empty receipt or step history."""
+    with publication_transaction(db):
+        if steps:
+            if db.execute("""SELECT 1 FROM sqlite_schema WHERE name IN
+                            ('learning_coverage','learning_steps','learning_baseline','learning_supports',
+                             'learning_boundary_v1')""").fetchone():
+                raise ValueError("nonempty step history")
+            snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
+            db.execute(SHARED_BOUNDARY)
+            db.execute("INSERT INTO learning_boundary_v1 VALUES(1,?,?)", (snapshot, epoch))
+        if receipts:
+            if db.execute("SELECT 1 FROM proposals_seen LIMIT 1").fetchone():
+                raise ValueError("nonempty delivery history")
+            db.execute("DROP TABLE proposals_seen")
+            db.execute(BINARY_RECEIPTS)
+
+
+def proposal_seen(db, identity):
+    """Probe the unique key for either physical encoding during recovery."""
+    return db.execute("SELECT 1 FROM proposals_seen WHERE id IN (?,?)",
+                      (identity, bytes.fromhex(identity))).fetchone() is not None
+
+
 @contextmanager
 def publication_transaction(db):
     """Join the ledger's commit when nested. Never release a partial batch."""

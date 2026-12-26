@@ -701,3 +701,15 @@ def current_identity(state, record, *, verification=None):
                 work_bytes=work_bytes, learner_digest=record["learner"], **{k: summary[k] for k in (
                     "catalog_snapshot", "catalog_revision", "policy_epoch", "qualification_policy",
                     "membership_generation", "run_id", "model_version")})
+
+
+def storage_snapshot(roots, work, *, phase, build, policy, run):
+    """Full independent cut outside timed training. Do not walk cold storage per tick."""
+    if __package__:
+        from .profile_report import storage_cut
+    else:
+        from profile_report import storage_cut
+    started = time.monotonic_ns()
+    cut = storage_cut(roots, work)
+    return dict(run=run, build=build, phase=phase, policy=policy, start_ns=started,
+                end_ns=time.monotonic_ns(), **cut)

@@ -1,13 +1,17 @@
 """Current proposal replay uses visible inputs and the actual supporting binding."""
 
+from contextlib import closing
+import hashlib
 import json
 import random
+import zlib
 
 import pytest
 
 from fixtures.drivers import drain_checks, drain_run, next_page, open_groups
-from oeis_learn import _native, attribution, matching
+from oeis_learn import _native, attribution, compact, evidence, matching
 from oeis_learn.run import Run
+from oeis_learn.tested import encode
 from oeis_learn.workers import fit_inputs
 
 
@@ -383,3 +387,57 @@ def test_hidden_failures_and_check_order_leave_visible_edits_and_donors_unchange
             subset = sorted(rng.sample(range(20), rng.randrange(1, 20)))
             observed.append((outputs, donor, parent, edit, subset, rng.getstate()))
     assert observed[0] == observed[1]
+
+
+def request(cursor, *, assignment="2", run="trial"):
+    key = evidence.receipt_key("proposal/v1", run.encode(), str(cursor).encode())
+    # Distinct original parameter bindings may simplify to one selection.
+    original = dict(structure="(program (return (mul (param.get p0) (int 0))))",
+                    assignment=[assignment])
+    selected = dict(structure=ZERO, assignment=[])
+    return key, encode(dict(run=run, cursor=cursor, id=key, rewrite=dict(original=original, selected=selected)))
+
+
+def submit(db, rows, failed=False):
+    with compact.publication_transaction(db):
+        return _native.admit_proposals(db, rows, failed)
+
+
+@pytest.mark.parametrize("binary", [False, True])
+def test_delivery_round_trip_and_conflicts(tmp_path, binary):
+    path = tmp_path / "work"
+    first, second, third = request(70), request(2, assignment="7"), request(2, run="next")
+    with closing(_native.Store(path)) as db:
+        db.initialize_work()
+        if binary:
+            compact.enable_live_trial(db, receipts=True)
+        assert submit(db, [first, second, first]) == [True, True, False]
+        assert submit(db, [third], True) == [True]
+        with pytest.raises(ValueError, match="nonempty"):
+            compact.enable_live_trial(db, receipts=True)
+    with closing(_native.Store(path)) as db:
+        db.initialize_work()
+        assert submit(db, [first, second]) == [False, False]
+        assert submit(db, [third], True) == [False]
+        for changed, failed in [(request(70, assignment="3"), False), (first, True),
+                                (third, False), ((second[0], first[1]), False), ((first[0].upper(), first[1]), False),
+                                (request(2, assignment="3", run="next"), True)]:
+            with pytest.raises(ValueError, match="conflicting proposal"):
+                submit(db, [request(4), changed], failed)
+        # Even the first insert in each rejected batch rolled back.
+        order = "ordinal" if binary else "rowid"
+        rows = db.execute(f"SELECT id,digest,failed FROM proposals_seen ORDER BY {order}").fetchall()
+        expected = []
+        for key, raw in (first, second, third):
+            packed = zlib.compress(raw, 1)
+            digest = hashlib.sha256(packed)
+            expected.append((bytes.fromhex(key) if binary else key,
+                             digest.digest() if binary else digest.hexdigest(),
+                             packed if key == third[0] else None))
+        assert rows == expected
+        for key, *_ in rows:
+            assert compact.proposal_seen(db, key.hex() if binary else key)
+        assert not compact.proposal_seen(db, request(4)[0])
+        db.execute("UPDATE proposals_seen SET failed=x'00' WHERE failed IS NOT NULL")
+        with pytest.raises(ValueError, match="conflicting proposal"):
+            submit(db, [third], True)

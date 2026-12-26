@@ -67,11 +67,11 @@ def identity_check(prompt, pairs):
     return binding, history, check
 
 
-def _events(db, history, prompt):
+def _events(db, history, prompt, length=32):
     guest = bytes(_native.guest_bytes())
     db.execute("INSERT INTO guests VALUES(?,?)", (digest(guest), guest))
-    binding, lineage, passed = identity_check(prompt, 32)
-    passed.update(possible_extension={"index": "32", "value": "32"})
+    binding, lineage, passed = identity_check(prompt, length)
+    passed.update(possible_extension={"index": str(length), "value": str(length)})
     failed = dict(passed, eligible=False, matched=1, executed=2, held_out=0, band=None,
                   stop_reason="mismatch", source_end=False, checked_indices=["0", "1"],
                   first_failure=dict(index="1", expected="1", actual="0", error=None))
@@ -120,8 +120,8 @@ def _events(db, history, prompt):
                        (revision, entry, structure, int(structure == BRANCH), encode(origin)))
 
 
-def stopped(catalog, tmp_path):
-    root = catalog({"A000001": [(i, i) for i in range(32)]})
+def stopped(catalog, tmp_path, *, length=32):
+    root = catalog({"A000001": [(i, i) for i in range(length)]})
     path = tmp_path / "source"
     (path / "history").mkdir(parents=True)
     (path / "writer.lock").touch()
@@ -133,7 +133,7 @@ def stopped(catalog, tmp_path):
         db.executescript(SCHEMA)
         db.executemany("INSERT INTO info VALUES(?,?)", [("revision", revision), ("head", "2")])
         history.execute("CREATE TABLE rewrites(id TEXT PRIMARY KEY, data BLOB)")
-        _events(db, history, prompt)
+        _events(db, history, prompt, length)
         torch.manual_seed(321)
         learner = learning.Learner("cpu")
         search = random.Random(321)
@@ -176,16 +176,18 @@ def stopped(catalog, tmp_path):
             weights = learning.compact_weights_digest(model)
             counts = dict(save_generation=n, model_version=n, training_metrics=dict(optimizer_steps=n),
                           qualification_policy="oeis-indexed-prefix/v2", verified_structures=n + 1,
-                          sequences_solved=1, solved_full=0, solved_short=1, visible_terms_matched=0,
+                          sequences_solved=1, solved_full=int(length >= 100), solved_short=int(length < 100),
+                          visible_terms_matched=0,
                           compact_weights_sha256=weights, run_id="fixture", source_revision="02dd7c95",
                           catalog_revision=revision, rewrite_metrics={}, cross_target_mode="disabled",
                           trial_allocations=dict(stateful_edit_share=0.125, stateful_training_share=0.25,
                                                  reserved_recipient_slots=2),
-                          qualified_entries_by_band={"20-99": 1, "100-999": 0, "1000-10001": 0})
+                          qualified_entries_by_band={"20-99": int(length < 100), "100-999": int(100 <= length < 1000),
+                                                     "1000-10001": int(length >= 1000)})
             if n == 2:
                 seal = format6_rows(db)
                 counts["training_seal"] = digest(f"ordered-training/v1/{checkpoint}/{seal}")
-            summary = dict(counts, elapsed_seconds=float(n), new_full_solves_per_hour=0.)
+            summary = dict(counts, elapsed_seconds=float(n), new_full_solves_per_hour=counts["solved_full"] * 3600 / n)
             db.execute("INSERT INTO generations VALUES(?,1,?,?,?,?,?)",
                        (n, filename.name, checkpoint, encode(counts), encode(summary), membership))
         with torch.no_grad():

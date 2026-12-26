@@ -1,7 +1,9 @@
 //! Idempotence is per producing cursor. A successful solver handoff may
 //! share an evaluation with peers but may never overwrite an earlier fit.
 use super::codec;
+use crate::catalog::hex_digest;
 use crate::identity;
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -30,6 +32,18 @@ pub fn action(
 }
 
 pub fn delivery(id: &str, canonical: &[u8]) -> Result<(String, Vec<u8>), String> {
+    let receipt = receipt(id, canonical)?;
+    Ok((hex_digest(&receipt.digest), receipt.data))
+}
+
+struct Receipt {
+    #[cfg(feature = "pyo3")]
+    key: [u8; 32],
+    digest: [u8; 32],
+    data: Vec<u8>,
+}
+
+fn receipt(id: &str, canonical: &[u8]) -> Result<Receipt, String> {
     let fields: serde_json::Value =
         serde_json::from_slice(canonical).map_err(|_| "invalid proposal")?;
     let run = fields["run"].as_str().ok_or("missing proposal run")?;
@@ -38,11 +52,17 @@ pub fn delivery(id: &str, canonical: &[u8]) -> Result<(String, Vec<u8>), String>
         "proposal/v1",
         &[run.as_bytes(), cursor.to_string().as_bytes()],
     )?;
-    if identity::digest(&expected, None)? != id {
+    let key: [u8; 32] = Sha256::digest(&expected).into();
+    if hex_digest(&key) != id {
         return Err("conflicting proposal delivery".into());
     }
     let data = codec::compress(canonical)?;
-    Ok((identity::digest(&data, None)?, data))
+    Ok(Receipt {
+        #[cfg(feature = "pyo3")]
+        key,
+        digest: Sha256::digest(&data).into(),
+        data,
+    })
 }
 
 #[cfg(feature = "pyo3")]
@@ -52,7 +72,11 @@ mod bindings {
     use super::*;
     use crate::discovery::store::{sqlite_error, Store};
     use pyo3::{exceptions::PyValueError, prelude::*};
-    use rusqlite::{params, OptionalExtension};
+    use rusqlite::{
+        params,
+        types::{ToSqlOutput::Borrowed, ValueRef},
+        OptionalExtension,
+    };
 
     #[pyfunction]
     fn admit_proposals(
@@ -68,29 +92,55 @@ mod bindings {
                         "admission requires writer transaction",
                     ));
                 }
+                if inputs.is_empty() {
+                    return Ok(Vec::new());
+                }
+                // Keep the v1 delivery check for both layouts. Bind bytes
+                // directly to avoid re-decoding digests in every SQL call.
+                let binary = db
+                    .column_exists(None, "proposals_seen", "ordinal")
+                    .map_err(sqlite_error)?;
                 let mut seen = db
                     .prepare_cached("SELECT digest,failed FROM proposals_seen WHERE id=?")
                     .map_err(sqlite_error)?;
                 let mut add = db
-                    .prepare_cached("INSERT INTO proposals_seen VALUES(?,?,?)")
+                    .prepare_cached("INSERT INTO proposals_seen(id,digest,failed) VALUES(?,?,?)")
                     .map_err(sqlite_error)?;
                 inputs
                     .into_iter()
                     .map(|(id, canonical)| {
-                        let (digest, raw) =
-                            delivery(&id, &canonical).map_err(PyValueError::new_err)?;
-                        let prior: Option<(String, Option<Vec<u8>>)> = seen
-                            .query_row([&id], |r| Ok((r.get(0)?, r.get(1)?)))
+                        let delivery = receipt(&id, &canonical).map_err(PyValueError::new_err)?;
+                        let text;
+                        let (key, digest) = if binary {
+                            (
+                                ValueRef::Blob(&delivery.key),
+                                ValueRef::Blob(&delivery.digest),
+                            )
+                        } else {
+                            text = hex_digest(&delivery.digest);
+                            (
+                                ValueRef::Text(id.as_bytes()),
+                                ValueRef::Text(text.as_bytes()),
+                            )
+                        };
+                        let saved = if failed {
+                            ValueRef::Blob(&delivery.data)
+                        } else {
+                            ValueRef::Null
+                        };
+                        let prior = seen
+                            .query_row([Borrowed(key)], |r| {
+                                Ok(r.get_ref(0)? == digest && r.get_ref(1)? == saved)
+                            })
                             .optional()
                             .map_err(sqlite_error)?;
-                        let saved = failed.then_some(raw);
-                        if let Some(row) = prior {
-                            if row != (digest, saved) {
+                        if let Some(matches) = prior {
+                            if !matches {
                                 return Err(PyValueError::new_err("conflicting proposal delivery"));
                             }
                             Ok(false)
                         } else {
-                            add.execute(params![id, digest, saved])
+                            add.execute(params![Borrowed(key), Borrowed(digest), Borrowed(saved)])
                                 .map_err(sqlite_error)?;
                             Ok(true)
                         }

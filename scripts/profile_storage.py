@@ -1,0 +1,366 @@
+"""Isolated storage probes. Only write observations into a new private directory."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def database_cut(path, *, limit=256, fallback=False):
+    """Inspect a disposable, stopped copy in an independent Python process."""
+    from collections import Counter
+    from contextlib import closing
+    import sqlite3
+
+    path = Path(path).absolute()
+    if limit <= 0 or path.is_symlink() or any(
+            side.exists() and side.stat().st_size for side in
+            (path.with_name(path.name + suffix) for suffix in ("-wal", "-journal"))):
+        raise ValueError("need a standalone stopped copy and a positive sample size")
+    uri = path.as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        out = {k: db.execute(f"PRAGMA {k}").fetchone()[0]
+               for k in ("page_count", "page_size", "freelist_count")}
+        pages = None
+        if not fallback:
+            try:
+                pages = dict(db.execute("SELECT name,sum(pgsize) FROM dbstat GROUP BY name"))
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc):
+                    raise
+        out.update(pages=pages, tables={}, sqlite=sqlite3.sqlite_version,
+                   compile_options=[row[0] for row in db.execute("PRAGMA compile_options")])
+        for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
+            table = '"' + name.replace('"', '""') + '"'
+            sample = db.execute(f"SELECT * FROM {table} LIMIT ?", (limit,))
+            rows = sample.fetchall()
+            fields = {}
+            for i, (column, *_) in enumerate(sample.description):
+                freq = Counter((type(r[i]), r[i]) for r in rows if r[i] is not None)
+                sizes = [len(v if isinstance(v, bytes) else str(v).encode()) * n
+                         for (_, v), n in freq.items()]
+                fields[column] = dict(values=freq.total(), unique=len(freq), bytes=sum(sizes),
+                                      largest=max((s // n for s, n in zip(sizes, freq.values())), default=0),
+                                      max_fanout=max(freq.values(), default=0))
+            result = dict(rows=db.execute(f"SELECT count(*) FROM {table}").fetchone()[0],
+                          sampled=len(rows), fields=fields)
+            if pages is None and rows:
+                with closing(sqlite3.connect(":memory:")) as rebuilt:
+                    rebuilt.execute(f"PRAGMA page_size={out['page_size']}")
+                    rebuilt.execute("CREATE TABLE sample(" + ",".join(f"v{i}" for i in range(len(fields))) + ")")
+                    rebuilt.executemany("INSERT INTO sample VALUES(" + ",".join("?"*len(fields)) + ")", rows)
+                    size = rebuilt.execute("PRAGMA page_count").fetchone()[0] - 1
+                    result["rebuilt_bytes"] = size * out["page_size"]
+                    result["estimate_basis"] = "sample only, rowid table without indexes"
+            out["tables"][name] = result
+        return out
+
+
+def capacity_control(directory, length):
+    """Validate both forecast windows against a real staged round trip."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from fixtures.catalog import fixture_catalog
+    from fixtures.format6 import stopped
+    from oeis_learn.migration import migrate
+    from oeis_learn.run import Run
+    from scripts.profile_report import storage_cut
+
+    source = stopped(fixture_catalog(directory), directory, length=length)
+    work = directory / "volume"
+    work.mkdir()
+    args = source.state, source.catalog, work / "new"
+    stage = work / "preview"
+    forecast = migrate(*args, stage=stage, estimate=True)
+    observations = []
+    stop = Event()
+
+    def sample():
+        while not stop.wait(.01):
+            observations.append(storage_cut({"work": work})["allocated"])
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    reader = pool.submit(sample)
+    try:
+        preview = migrate(*args, stage=stage, workers=1)
+        stage_bytes = storage_cut({"work": work})["allocated"]
+        observations.append(stage_bytes)
+        applied = migrate(*args, preview["digest"], stage=stage)
+        if applied["reconciled"] != preview["expected"]:
+            raise ValueError("restore mismatch")
+        installed = storage_cut({"work": work})["allocated"]
+        observations.append(installed)
+        peak = max(observations)
+        with Run(source.catalog, args[-1], "cpu", fast_workers=1, solver_workers=1, check_workers=1):
+            pass  # normal final publication without training
+        observations.append(storage_cut({"work": work})["allocated"])
+    finally:
+        stop.set()
+        pool.shutdown()
+        reader.result()
+    volume = forecast["volumes"][str(work.stat().st_dev)]
+    return dict(length=length, forecast=forecast, observations=len(observations), stage=stage_bytes,
+                installed=installed, peak=peak, next_peak=max(observations),
+                upper=volume["conversion_bytes"]["upper"], next_upper=volume["next_save_bytes"]["upper"])
+
+
+def measure(python, directory, mode, *, settings=None, env=None):
+    """Use a fresh process per arm. Sample outside its charged CPU clocks."""
+    samples = []
+    start = time.monotonic_ns()
+    with (directory / "log").open("xb") as log, subprocess.Popen(
+            [python, "-m", "fixtures.storage_replay", str(directory), mode, json.dumps(settings or {})], env=env,
+            stdout=log, stderr=subprocess.STDOUT) as proc:
+        try:
+            while True:
+                allocated, seen = 0, set()
+                for path in directory.rglob("*"):
+                    try:
+                        stat = path.lstat()
+                    except FileNotFoundError:
+                        continue
+                    key = stat.st_dev, stat.st_ino
+                    if key not in seen:
+                        allocated += stat.st_blocks * 512
+                        seen.add(key)
+                samples.append((time.monotonic_ns()-start, allocated, shutil.disk_usage(directory).free))
+                if proc.poll() is not None:
+                    break
+                time.sleep(.1)
+        except BaseException:
+            proc.terminate()
+            raise
+    if proc.returncode:
+        raise ValueError((directory / "log").read_text()[-2000:])
+    row = json.loads((directory / "report").read_text())
+    saves = [ns / 1e9 for ns in row["save_ns"]] if mode == "live" else [row["routine"], row["final"]]
+    row.update(tree_cpu=row["process"] + row["children"], samples=samples,
+               peak_bytes=max(s[1] for s in samples), minimum_free=min(s[2] for s in samples),
+               device=directory.stat().st_dev, saves=saves)
+    return row
+
+
+def pilot(output, mode, repeat=1):
+    if repeat <= 0:
+        raise ValueError("need positive repetitions")
+    output.mkdir(mode=0o700)
+    driver = Path(__file__).resolve().parents[1] / "tests/fixtures/storage_replay.py"
+    started = time.monotonic()
+    total = 12 * repeat
+    with (output / "raw.jsonl").open("x") as out:
+        for pair in range(6):
+            for position in range(2):
+                arm = position ^ (pair % 2)
+                for block in range(repeat):
+                    with tempfile.TemporaryDirectory(dir=output) as temp:
+                        row = measure(sys.executable, Path(temp), mode)
+                    row.update(pair=pair, block=block, repeat=repeat, arm=arm, position=position, calibration=True,
+                               driver=hashlib.sha256(driver.read_bytes()).hexdigest())
+                    print(json.dumps(row), file=out, flush=True)
+                    os.fsync(out.fileno())
+                    completed = (2*pair + position)*repeat + block + 1
+                    remaining = (time.monotonic() - started) * (total - completed) / completed
+                    print(f"Completed replay {completed}/{total} in {row['wall']:.2f}s (~{remaining:.0f}s left)",
+                          file=sys.stderr, flush=True)
+
+
+def fingerprint(obj):
+    data = json.dumps(obj, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def build(python, env):
+    """Fingerprint the installed package, including the native build and guest."""
+    probe = """
+from contextlib import closing
+import hashlib, json, pathlib, sys, torch
+from importlib.metadata import distribution, version
+from oeis_learn import _native
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+package = pathlib.Path(_native.__file__).parent
+with closing(_native.Store("")) as db:
+    options = sorted(r[0] for r in db.execute("PRAGMA compile_options"))
+    sqlite = db.execute("SELECT sqlite_version()").fetchone()[0]
+print(json.dumps(dict(revision=_native.build_revision(), native=sha(pathlib.Path(_native.__file__)),
+    record=hashlib.sha256(distribution("oeis-learn").read_text("RECORD").encode()).hexdigest(),
+    modules={p.name: sha(p) for p in package.glob("*.py")}, sqlite=sqlite, options=options,
+    guest=hashlib.sha256(bytes(_native.guest_bytes())).hexdigest(), python=sys.version,
+    torch=torch.__version__, z3=version("z3-solver"))))
+"""
+    return json.loads(subprocess.check_output([python, "-c", probe], env=env))
+
+
+def freeze(output, python, candidate, seconds, repeat, pairs, *, env):
+    """Lock both arms before any candidate timing. Host fingerprints stay private."""
+    import platform
+    import math
+    if not math.isfinite(seconds) or seconds <= 0 or repeat < 1 or pairs not in (12, 24, 48):
+        raise ValueError("invalid comparison parameters")
+    a, b = build(python, env), build(candidate, env)
+    for field in ("guest", "python", "torch", "z3", "sqlite", "options"):
+        if a[field] != b[field]:
+            raise ValueError(f"unmatched {field}")
+    tests = Path(__file__).resolve().parents[1] / "tests"
+    scripts = [Path(__file__), Path(__file__).with_name("compare_storage.py"),
+               *[tests / "fixtures" / (name+".py") for name in ("storage_replay", "drivers", "catalog", "admission")]]
+    strata = {}
+    for mode in ("paced", "burst"):
+        for depth in (0, 1, 10):
+            for window in ("work", "time"):
+                key = f"{mode}/{depth}/{window}"
+                strata[key] = dict(mode=mode, depth=depth, duration=seconds if window == "time" else None,
+                                   reads=bool(depth and window == "work"))
+    return dict(version=1, arms=[a, b], machine=fingerprint(platform.uname()._asdict()),
+                cpus=sorted(os.sched_getaffinity(0)), device=output.parent.stat().st_dev,
+                cache="cold application process, unmanaged OS page cache", strata=strata,
+                repeat=repeat, pairs=pairs, seed=8181, order="alternating AB BA", draws=10000,
+                workers=[1, 1, 2], driver={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in scripts},
+                thread_settings={k: env[k] for k in THREADS})
+
+
+THREADS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "RAYON_NUM_THREADS")
+
+
+def live_env():
+    tests = Path(__file__).resolve().parents[1] / "tests"
+    return dict(os.environ, **dict.fromkeys(THREADS, "1"), PYTHONHASHSEED="0", OEIS_PHASE_TIMING="summary",
+                PYTHONPATH=os.pathsep.join(filter(None, (str(tests), os.environ.get("PYTHONPATH")))))
+
+
+def summarize_live(reference, row):
+    """Compare only identical logical runs. No diagnostic arm can pass a gate."""
+    if row["training"] != reference["training"]:
+        raise ValueError("unmatched live work, history, model or RNG")
+    if any(len(r["save_ns"]) != 5 or min(r["save_ns"]) <= 0 for r in (reference, row)):
+        raise ValueError("expected five complete saves")
+    return dict(steps_hour=row["training"]["steps"] * 3600 / row["wall"],
+                checks_hour=row["training"]["fresh"] * 3600 / row["wall"],
+                save_seconds=sum(row["save_ns"]) / 1e9,
+                **{k: row[k] for k in ("wall", "cpu", "restore", "peak_bytes", "image_bytes", "recovery_bytes")})
+
+
+def live_trials(output, rounds, repeats, updates):
+    """Run one arm at a time. Retain diagnostics privately, including failures."""
+    if rounds < 1 or updates < 1:
+        raise ValueError("need positive rounds and updates")
+    variants = ("original", "receipts", "steps", "combined", "combined-parallel")
+    output.mkdir(mode=0o700)
+    env = live_env()
+    reference = None
+    with (output / "live.jsonl").open("x") as out:
+        for iteration in range(rounds):
+            for variant in (variants[::-1] if iteration % 2 else variants):
+                settings = dict(variant=variant, repeats=repeats, updates=updates)
+                row = {}
+                try:
+                    with tempfile.TemporaryDirectory(dir=output) as temp:
+                        row = measure(sys.executable, Path(temp), "live", settings=settings, env=env)
+                    if reference is None:
+                        reference = row
+                    result = summarize_live(reference, row)
+                except BaseException as exc:
+                    print(json.dumps(dict(row, settings=settings, iteration=iteration, excluded=str(exc))),
+                          file=out, flush=True)
+                    raise
+                print(json.dumps(dict(row, settings=settings, iteration=iteration), allow_nan=False),
+                      file=out, flush=True)
+                os.fsync(out.fileno())
+                print(json.dumps(dict(variant=variant, iteration=iteration, diagnostic=result)), flush=True)
+
+
+def throttle():
+    try:
+        return {k: int(v) for k, v in (r.split() for r in Path("/sys/fs/cgroup/cpu.stat").read_text().splitlines())}
+    except (OSError, ValueError):
+        return None
+
+
+def observe(python, directory, spec, env):
+    """Run one fixed cut. A cold point and a cold page require distinct processes."""
+    before = throttle()
+    row = measure(python, directory, spec["mode"], env=env,
+                  settings=dict(audit=True, depth=spec["depth"], duration=spec["duration"]))
+    row.update(throttle_before=before, throttle_after=throttle(), reads={})
+    if spec["reads"]:
+        for kind in ("point", "donor"):
+            params = json.dumps(dict(operation=kind, repeats=8))
+            with (directory / "log").open("ab") as log:
+                subprocess.run([python, "-m", "fixtures.storage_replay", str(directory), "read", params],
+                               check=True, env=env, stdout=log, stderr=log)
+            row["reads"][kind] = json.loads((directory / "read.json").read_text())
+    return row
+
+
+def matrix(output, candidate, seconds, repeat, pairs, calibration):
+    from scripts.compare_storage import assess_matrix
+    env = dict(os.environ, **dict.fromkeys(THREADS, "1"), PYTHONHASHSEED="0",
+               PYTHONPATH=str(Path(__file__).resolve().parents[1] / "tests"))
+    interpreters = (sys.executable, candidate or sys.executable)
+    design = freeze(output, *interpreters, seconds, repeat, pairs, env=env)
+    if calibration:
+        if design != json.loads((calibration / "design.json").read_text()):
+            raise ValueError("changed frozen settings or machines")
+        verdict = assess_matrix(calibration, design, calibration=True)
+        if not verdict["pass"]:
+            raise ValueError("unresolved calibration, keep the reference and investigate")
+    output.mkdir(mode=0o700)
+    (output / "design.json").write_text(json.dumps(design, sort_keys=True))
+    with (output / "raw.jsonl").open("x") as out:
+        for stratum, spec in design["strata"].items():
+            for pair in range(pairs if calibration else 6):
+                for position in range(2):
+                    arm = position ^ (pair % 2)
+                    index = arm if calibration else 0
+                    for block in range(repeat):
+                        tag = dict(pair=pair, position=position, arm=arm, block=block,
+                                   stratum=stratum, design=fingerprint(design),
+                                   build=fingerprint(design["arms"][index]), calibration=not bool(calibration))
+                        try:
+                            with tempfile.TemporaryDirectory(dir=output) as directory:
+                                row = observe(interpreters[index], Path(directory), spec, env)
+                            if row["revision"] != design["arms"][index]["revision"]:
+                                raise ValueError("running a different wheel")
+                        except BaseException as exc:
+                            print(json.dumps(dict(tag, excluded=str(exc))), file=out, flush=True)
+                            raise
+                        print(json.dumps(dict(row, **tag), allow_nan=False), file=out, flush=True)
+                        os.fsync(out.fileno())
+    return assess_matrix(output, design, calibration=not bool(calibration))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--mode", choices=("burst", "paced"), default="paced")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--database", action="store_true", help="inspect a stopped SQLite copy")
+    operation.add_argument("--matrix", action="store_true", help="record all strata on two installed builds")
+    operation.add_argument("--live-trial", action="store_true", help="diagnose live layouts across five saves")
+    parser.add_argument("--copies", type=int, choices=range(1, 5), default=2, help="live trial cursors per fit")
+    parser.add_argument("--updates", type=int, default=4, help="extra optimizer updates per live trial save")
+    parser.add_argument("--repeat", type=int, help="independent blocks per arm (pilot 1, matrix 17)")
+    parser.add_argument("--pairs", type=int, choices=(12, 24, 48), default=48)
+    parser.add_argument("--seconds", type=float, default=5)
+    parser.add_argument("--candidate-python")
+    parser.add_argument("--calibration", type=Path, help="matching completed calibration required before A/B")
+    args = parser.parse_args()
+    if args.repeat is None:
+        args.repeat = 17 if args.matrix else 1
+    if args.database:
+        print(json.dumps(database_cut(args.output), sort_keys=True))
+    elif args.live_trial:
+        live_trials(args.output.resolve(), args.repeat, args.copies, args.updates)
+    elif args.matrix:
+        print(json.dumps(matrix(args.output.resolve(), args.candidate_python, args.seconds, args.repeat,
+                                args.pairs, args.calibration), sort_keys=True))
+    else:
+        pilot(args.output.resolve(), args.mode, args.repeat)

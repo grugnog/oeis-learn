@@ -44,6 +44,21 @@ class Progress:
         self.samples = deque(maxlen=5)
         self.timings = Counter()
         self.root = None
+        self.guard = None
+        self.role = "work"
+        self.mix = None
+
+    def check(self, phase, size=4 << 20, *, sort=0):
+        if self.guard is not None:
+            needs = {self.role: size}
+            if sort:
+                needs["temp"] = sort
+            self.guard.check(phase, needs)
+
+    def image_bytes(self):
+        if self.root:
+            return sum(p.stat().st_size for p in self.root.glob("current.sqlite*"))
+        return 0
 
     def begin(self, phase, **fields):
         if self.enabled:
@@ -52,6 +67,7 @@ class Progress:
             self.phase = phase
             self.last = self.since = time.monotonic()
             self.samples.clear()
+            self.mix = None
             self.emit(**fields)
 
     def emit(self, **fields):
@@ -63,7 +79,16 @@ class Progress:
                    peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, **fields)
         if self.root and self.root.is_dir():
             row["free_bytes"] = shutil.disk_usage(self.root).free
-            row["work_bytes"] = sum(p.stat().st_size for p in self.root.glob("current.sqlite*"))
+            row["work_bytes"] = self.image_bytes()
+            row["sidecar_bytes"] = sum(p.stat().st_size for p in self.root.glob("current.sqlite-*"))
+            if fields.get("events"):
+                row["bytes_per_event"] = round(row["work_bytes"]/fields["events"], 2)
+        if self.guard:
+            # Re-sample after the previous unit, including completed renames.
+            self.guard.observe()
+            row["devices"] = self.guard.readings()
+            usage = resource.getrusage(resource.RUSAGE_SELF)
+            row["cpu_s"] = round(usage.ru_utime + usage.ru_stime, 3)
         if self.timings:
             row["seconds"] = {k: round(v, 3) for k, v in self.timings.items()}
         print(json.dumps(row, sort_keys=True), file=sys.stderr, flush=True)
@@ -74,11 +99,16 @@ class Progress:
         now = time.monotonic()
         if not final and now - self.last < self.interval:
             return
+        if completed and "prefix_pairs" in fields:
+            mix = (fields["prefix_pairs"] / completed, fields.get("reusable", 0) / completed)
+            if self.mix and any(abs(x-y) > .25*max(x,y,1e-6) for x,y in zip(self.mix, mix)):
+                self.samples.clear()
+            self.mix = mix
         if self.samples and total is not None and total > completed:
             start, previous = self.samples[0]
             rate = (completed - previous) / max(now - start, 1e-9)
             fields[unit + "_per_s"] = round(rate, 2)
-            if rate and len(self.samples) >= 2:
+            if rate > 0 and len(self.samples) >= 2:
                 t, count = self.samples[-1]
                 recent = (completed - count) / max(now - t, 1e-9)
                 if 0.5 * rate <= recent <= 1.5 * rate:

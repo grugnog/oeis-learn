@@ -10,7 +10,7 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from contextlib import contextmanager
 
-from . import _native
+from . import _native, compact
 from .state import fsync_directory
 
 
@@ -386,7 +386,7 @@ def validate_ready_fits(db, index, snapshot, fits, run, ordinal, seen, version, 
         else:
             raise ValueError("unsupported completed fit policy")
         identity = batch.register(**fit)
-        if db.execute("SELECT 1 FROM proposals_seen WHERE id=?", (identity,)).fetchone():
+        if compact.proposal_seen(db, identity):
             raise ValueError("completed fit already admitted")
 
 
