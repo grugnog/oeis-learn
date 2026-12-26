@@ -5,18 +5,27 @@
 Install the repository CPU wheel and its test dependencies, then run from
 the repository root on an otherwise idle machine. The replay generates
 a synthetic catalog and owns temporary states inside the new output
-directory. It needs no training save or production input.
+directory. It needs no training save or production input. Paste the
+whole block into Bash. It keeps the shell options and thread settings
+local to the pilot and prints the output directory before starting.
 
 ```bash
-set -euo pipefail
-export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-export RAYON_NUM_THREADS=1 PYTHONHASHSEED=0
-export PYTHONPATH="$PWD/tests"
-work=$(mktemp -d "$HOME/oeis-storage-pilot.XXXXXXXX")
-python -m scripts.profile_storage "$work/paced" --repeat 2
-python -m scripts.compare_storage "$work/paced" --pilot | tee "$work/summary.json"
-printf 'Private observations in %s\n' "$work"
+work=$(mktemp -d "$HOME/oeis-storage-pilot.XXXXXXXX") && (
+  set -o pipefail
+  export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+  export RAYON_NUM_THREADS=1 PYTHONHASHSEED=0
+  export PYTHONPATH="$PWD/tests"
+  printf 'Pilot directory: %s\n' "$work"
+  python -m scripts.profile_storage "$work/paced" --repeat 2 2>&1 | tee "$work/pilot.log" &&
+    python -m scripts.compare_storage "$work/paced" --pilot | tee "$work/summary.json"
+) || printf 'Pilot failed (status %s).\n' "$?" >&2
 ```
+
+The collector is normally quiet. Each completed replay adds a line to
+`$work/paced/raw.jsonl`, for a total of 24. On failure, read the error
+in the terminal or inspect `$work/pilot.log`. Retry with the whole block.
+The collector requires a fresh output directory and refuses to overwrite
+an existing `paced` directory.
 
 Six alternating AB and BA pairs each run two independent 99-cursor
 replays per arm. Sum elapsed time and coordinator CPU within each arm
