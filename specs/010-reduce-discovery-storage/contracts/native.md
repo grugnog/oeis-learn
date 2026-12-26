@@ -113,6 +113,38 @@ exceptions and review seek remain exact and bounded.
    changes. Validate summaries against an independent full rebuild. Avoid
    per-duplicate scans of all prior programs for a popular entry.
 
+## Bound the cost of mature reads
+
+- Bypass result materialization only for a pinned immutable scan. The
+  current [store](../../../crates/oeis-core/src/discovery/store.rs) collects
+  rows before yielding and can spill to a second database. Seek by source
+  ordinal, fetch narrow keys first, and resolve payloads within the byte
+  budget. One oversized record must use bounded chunks or a safe error.
+  Preserve the existing snapshot boundary for cursors that can see writes.
+- For historical review, verify [ReviewOrder](../data-model.md#revieworder)
+  before paging. Use a source-bound cut for each ordering. A count that
+  happens to equal a high-water mark is insufficient. Compare indexed
+  paging with a single bounded sort per cut. Charge scratch files and
+  review rebuilds to the measured operation.
+- For an individual donor use the current entry and structure to select its
+  verdict, then validate just that verdict's active support in the pinned
+  transaction. Preserve first unrevoked supplier, historical link rules,
+  generation and writer checks. Reject a stale or withdrawn donor. Batch
+  distinct related-result queries and restore ties in canonical order.
+  Count metadata reads separately from required image authentication.
+- Test one immutable [learning boundary](../data-model.md#step) per covered
+  history while keeping each draw and reference independently addressable.
+  Check every existing row against the claimed boundary before conversion.
+  Retain exact support IDs and the original step digest. Cross-check
+  first, middle and final step reads, withdrawal, parent prefixes, a
+  changed boundary and corrupt old support. Keep the original layout if
+  whole-run or load gates fail.
+- Time verification of each prior and new image separately at rotation.
+  Compare a streaming or batched reader to full verification at constant
+  new work. Keep full validation unless a reusable prefix is independently
+  authenticated and changed earlier bytes are detected under every damage
+  test. Never infer validity from a cursor alone.
+
 ## Adoption sequence
 
 - Capture golden cases for every format-6 digest, canonical value, malformed

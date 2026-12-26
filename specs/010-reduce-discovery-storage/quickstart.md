@@ -1,20 +1,26 @@
 # Validation guide
 
-## Run the two scoping probes now
+## Run the four scoping probes now
 
 From the repository root, use Python 3.12+ with standard-library SQLite.
-Both programs operate on synthetic data entirely in memory.
+Three programs use in-memory synthetic data. One replays committed timings.
 
 ```bash
 python3 specs/010-reduce-discovery-storage/probe.py
 python3 specs/010-reduce-discovery-storage/wasm_probe.py
+python3 specs/010-reduce-discovery-storage/step_probe.py
+python3 specs/010-reduce-discovery-storage/timing_probe.py
 ```
 
 The first checks both shared and unique arrays and reproduces the observed
 preview slope. The second reads back every WASM module in occurrence order
-for each representation. Compare to the [reference observations](research.md).
-Exact timings vary by host. A successful run demonstrates round trips and
-field-level sizes only.
+for each representation. The third checks every synthetic learning row
+and 4,096 random lookups with and without a shared boundary. The fourth
+replays earlier Spec 009 comparisons and rejects deliberately broken
+pairs. Expect the same-build upper elapsed ratio to exceed 1.03 even
+though its geometric mean is below 1.00. Compare to the [reference
+observations](research.md). Exact local timings vary. The probes establish
+neither full-save performance nor capacity.
 
 ## Establish a production baseline
 
@@ -60,6 +66,9 @@ oeis-learn migrate "${args[@]}" --estimate
 1. **US1** Check per-volume categories, confidence, reserve and upper bound.
    Test a separate constrained temporary volume first. Continue with a fit
    result on the normal fixture. Compare actual peaks to the forecast.
+   Test a known activation blocker before spending time on a rebuild.
+   Compare immediate fit, the next save and the stated training horizon.
+   Missing growth data must leave that last estimate unknown.
 2. **US2** Start a preview and interrupt after a reported committed chunk.
    Confirm OLD is unchanged and NEW absent. Repeat with changed inputs on
    a disposable copy and require rejection. Resume the unmodified fixture.
@@ -97,6 +106,22 @@ same-policy exercise. Use the fixture's retained generation for repack.
 oeis-learn run --catalog "$CATALOG" --state "$new" --device cpu --run-seconds 60
 oeis-learn run --catalog "$CATALOG" --state "$new" --device cpu --run-seconds 60
 ```
+
+## US5 — Decide whether the candidate keeps pace
+
+1. Run a reference/reference calibration. Freeze the balanced sample
+   count, workload, cache definitions and exclusion rules. Reject a
+   sample with a changed setting, missing reply, save or altered credit.
+2. Replay the same offered workload through drain and save. Repeat with
+   the populated fixture and high-fan-out donors. Check slow reads,
+   independent cold restore and both run orders.
+3. Compare fixed-duration windows, then reconcile the unfinished work.
+   Check new verdicts, applied optimizer steps and backlog in the final
+   third separately. Verify that a controlled slowdown and a zero candidate
+   rate cannot pass. Keep an underpowered run inconclusive.
+4. Run paced workstation confirmation with actual saves and continued
+   learning. Record the combined candidate against the original control
+   and verify rollback.
 
 Apply the [full gate matrix](contracts/measurement.md) separately. These
 commands check basic usability. They cannot establish throughput or safe

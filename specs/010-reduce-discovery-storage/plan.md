@@ -21,8 +21,15 @@ visible misses. Later failures, unresolved evidence and origins have distinct
 uses. Of the 40,100 observed historical events, 39,618 were positive
 re-attestations. That makes compact history the first place to reduce disk use.
 
-This is a design and investigation plan. The [layout](probe.py) and
-[binary WASM](wasm_probe.py) probes run now without touching a save.
+**Keep performance decisions separate from byte savings.** Compare the
+same arrivals through drain and save, then check sustained completions
+and actual learning steps on a populated run. The [historical timing
+check](timing_probe.py) shows why. Even a same-build comparison that
+averaged close to parity could not rule out a 9.2% increase in elapsed
+time. Calibrate first and withhold a decision when the data are noisy.
+
+The [layout](probe.py), [binary WASM](wasm_probe.py), [learning
+step](step_probe.py) and timing probes run now without touching a save.
 Production formats and commands remain unchanged.
 
 ## Technical Context
@@ -34,7 +41,7 @@ Production formats and commands remain unchanged.
 | Storage | Mutable work database and journal, immutable evidence, paired recovery, read-only source and catalogs. Try typed rows, local IDs, canonical bytes and existing codecs before adding dependencies. |
 | Tests | Cargo, installed-wheel pytest, legacy fixture, independent direct WASM comparisons, deterministic replay, injected failures, matched CPU and workstation runs. |
 | Scale | 29,970,545 legacy events, 5,000-position stress layouts, uncapped longer files, thousands of recipients per program and hundreds of thousands of pending recipients. |
-| Goals | SC-001–006. Fit the actual device, reduce retained bytes at equal work, keep end-to-end elapsed time within 3% and guard CPU, save and recovery separately. |
+| Goals | SC-001–009. Fit the device through the next save. Require elapsed time ≤103%, checks and learning rates ≥97%, and CPU per unit, p95 loads, saves and restore ≤105% of the reference under their respective confidence bounds. |
 | Constraints | Preserve exact public behavior, one-action restart, previous recovery, scheduling, ordered releases, training and checkpoint cadence. No service or policy change. |
 
 ## Constitution Check
@@ -48,7 +55,7 @@ evidence in the [validation contract](contracts/measurement.md).
 | I. Catalog learning | Preserve independent draws, model versions, full catalog and legal fitting. | Pass by design. Compare proposals, data order, RNG, structure and fitted runnable programs in replay. |
 | II. Exact original positions | Preserve pinned split, signed arbitrary precision, every pair, first stop and original policy. | Pass by design. Reconstruct legacy layouts exactly. Verify unlimited authenticated ends, changed sources, all five bands, partial and limited results against the oracle. |
 | III. Evidence weight | Keep at least 20 consecutive published pairs, complete source and at least one held-out pair for verified training. | Pass by design. Check weights, visible masks and errors after mismatch, edits, credit and absence of hidden feedback. |
-| IV. Workstation time | Keep batched Rust processing, overlap and in-memory updates. | Pass by design. Test equal demand through drain and durable save. Reject deferred work and regressions outside the gates. |
+| IV. Workstation time | Keep batched Rust processing, overlap and in-memory updates. | Pass by design. Check charged CPU, sustained checks and applied steps as well as full drain and durable save. Reject unaccounted work or order-sensitive performance claims. |
 | V. Failures and restart | Preserve bounded attempts, all obligations and complete paired predecessor. | Pass by design. Test crash boundaries, isolated damage, exact retry, fresh restore and rollback. |
 | Simplification and search review | Preserve originals, versions, assignment, evidence, selected replacements and quarantine. | Pass by design. Compare withdrawals, independent support and repair under both readers. Proposal policy stays fixed. |
 
@@ -87,6 +94,14 @@ evidence in the [validation contract](contracts/measurement.md).
 3. Sample a stopped input before rebuilding. Show which device fills first
    at each phase and when to stop. Give the operator this diagnostic even
    if every subsequent optimization is rejected.
+4. Distinguish activation from repack before estimating. Report clear
+   activation blockers early. Include capacity for the next save and
+   measured continued growth over a stated horizon, initially 24 hours.
+   Keep these outcomes distinct when training data are unavailable.
+5. Calibrate the paired tests on the intended host. Exercise controlled
+   delays, changed work, missing saves, order effects, zero completions
+   and queue growth. Freeze the comparison manifest and decision rules
+   before comparing any candidate.
 
 **Exit** A reproducible baseline, tested pressure stop and credible peak range.
 Reorder experiments if the measured ranking differs. Keep acceptance targets fixed.
@@ -119,7 +134,11 @@ Reorder experiments if the measured ranking differs. Keep acceptance targets fix
 6. Test both legacy migration and current epoch activation. Introduce a
    separate same-policy repack for existing paired saves. It must include
    zero-hit attempts, failures, pending work and prior checkpoints. Do not
-   rely on walking verdicts for this conversion.
+   rely on walking verdicts for this conversion. Check a second repack.
+7. Replace large immutable result collections with ordered bounded reads
+   before they spill to another database. Compare per-cut review ordering
+   for full and qualification-only scans. Test sparse ordinals and partial
+   cursors. Charge sort and temporary space even for unlinked files.
 
 **Exit** SC-001, SC-002, SC-004 and comparable import/restore performance.
 Run the full archive only after capacity is demonstrated. If copies still
@@ -141,16 +160,24 @@ repeat the whole gate before workstation use.
    receipts, cache overage, logging and WAL growth. Bound avoidable churn.
    Compare direct indexed reads with batched resolution. Leave unique records
    inline when sharing is more expensive.
-4. Run the fixed and asynchronous comparisons after each change and again
+4. Test the two [mature-read opportunities](contracts/native.md#bound-the-cost-of-mature-reads)
+   independently. Restrict a donor lookup to the requested structure and
+   share the snapshot and epoch across a covered learning history. Keep
+   individual learning receipts and the original ordered support IDs.
+5. Run the fixed and asynchronous comparisons after each change and again
    combined. Preserve independently releasable import changes even if the
    live changes fail.
 
-**Exit** SC-003–005, including real disk saves, deferred work reconciliation,
-long-run growth and representative workstation validation.
+**Exit** SC-003–005 and SC-007–009, including real disk saves, deferred
+work reconciliation, mature reads and representative workstation validation.
 
-### Phase 3 — Reduce backup amplification only if still necessary
+### Phase 3 — Verify recovery and decide whether to change backups
 
-First test isolating immutable evidence with verified recovery replicas.
+Verify existing recovery on each compact representation, including
+corruption of old learning references and interrupted compaction. Measure
+work per image during rotation as prior history grows with fixed new work.
+If copies still dominate, test isolating immutable evidence with verified
+recovery replicas.
 Then compare the existing frozen backup to independently addressable
 image ranges. Separately test reclamation of unpinned cache and journal
 pages. Adopt only components that improve measured device peaks and
@@ -159,6 +186,21 @@ predecessor for lower reported disk use.
 
 **Exit** SC-004–006 or keep the existing save mechanism. Record the decision,
 remaining limits, operational instructions and retained artifacts.
+
+### Phase 4 — Verify the combined release
+
+Compare held-out fixed-work and fixed-duration runs on fresh and mature
+states. Measure the whole run and final third with identical settings.
+Check rates, tails and saved outcomes independently. Use the [decision
+rules](contracts/measurement.md#decision-rules) to publish one disposition
+per required metric with a reason. A regression or inconclusive result
+blocks that deployment. Keep an independently proven diagnostic available.
+
+**Post-design review** The additional checks preserve the constitution's
+five principles. The suggested storage experiments retain exact visible
+feedback, full original verification and replayable history. Moving work
+outside the measurement window or reducing checks would violate these
+constraints. No change to search or qualification policy is proposed.
 
 ## Complexity Tracking
 

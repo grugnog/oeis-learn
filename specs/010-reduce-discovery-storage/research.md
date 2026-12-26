@@ -214,3 +214,72 @@ stores. The [tested cache](../../src/oeis_learn/tested.py) defaults to
 256 MiB of logical durable payload. [Execution pages](../../src/oeis_learn/evaluation.py)
 target 128 MiB with pinned overage possible. Neither is a physical disk cap.
 No automatic expiry of evidence or weakening of pending-work guarantees.
+
+## Research for the performance review
+
+### Separate storage gains from changes in useful throughput
+
+[Replaying the earlier paired data](timing_probe.py) exercises the proposed
+scalar estimator against the [Spec 009 CSV](../009-migrate-coordinator-to-rust/phase-9-pairs.csv).
+It also checks a tie, a 6% delay, missing and duplicate arms, a changed
+membership root and a non-finite time. Ratios below divide the second arm's
+metric by the reference metric within each pair, regardless of run order.
+The two order columns are medians. The upper bound comes from 10,000
+order-stratified bootstrap draws on log ratios.
+
+| Historical comparison | Pairs | Ratio of geometric means | Reference first | Other arm first | One-sided upper 95% |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Same build, elapsed | 6 | 0.9888 | 1.0354 | 1.1051 | 1.0921 |
+| Optimized build, elapsed | 10 | 0.8448 | 0.8468 | 0.8467 | 0.8724 |
+| Optimized build, routine save | 10 | 0.9607 | 1.0631 | 1.0542 | 1.0655 |
+| Optimized build, restore | 10 | 1.2606 | 1.2383 | 1.2921 | 1.3306 |
+
+**Decision** Calibrate reference against reference before attempting to
+resolve a 3% change. Compare both run orders and late windows. Measure load
+tails, save and restore separately. In the same-build trial an apparent
+1.1% saving still allowed a 9.2% slowdown at the upper bound. An overall
+elapsed-time win also coexisted with slower restores. A pooled average or
+absence of a significant difference cannot settle these questions.
+
+The [previous study](../009-migrate-coordinator-to-rust/phase-9.md) used
+different selection criteria and reported a paired median. This check uses
+the new estimator for illustration. The CSV lacks the raw tail samples,
+full work manifests and current-release measurements needed for adoption.
+No historical row establishes the performance of Spec 010.
+
+### Keep one learning boundary per covered history
+
+[Learning history](../../crates/oeis-core/src/discovery/history.rs) writes
+the same snapshot and epoch with every step and verifies both against
+the boundary. [step_probe.py](step_probe.py) keeps individual receipts and
+moves just these fields to a single header. It reconstructs every column
+of 65,536 two-draw steps, including the same 8-byte support IDs, and checks
+4,096 seeded point reads. Each run uses one warm-up and eight alternating
+rounds, private in-memory SQLite 3.55.0 databases, and 4 KiB pages.
+
+| Synthetic step table | Bytes | Median insert CPU, runs 1 / 2 | Median point-read CPU, runs 1 / 2 |
+| --- | ---: | ---: | ---: |
+| Repeated boundary | 6,995,968 | 62.762 / 76.303 ms | 15.330 / 18.719 ms |
+| One header | 2,449,408 | 56.356 / 68.163 ms | 13.676 / 19.496 ms |
+
+**Decision** Try the header on the real learning path. The reduction was
+65.0% of this table. Read timings reversed between runs. These synthetic
+writes used a single transaction and precomputed input tuples. They
+exclude support lookups, model updates, digest checks, journals, backups
+and fsync. Keep direct step access. The earlier grouped compression trial
+made reads expensive. The existing step chain covers snapshot, epoch and
+raw ordered support references, so renumbering references during a repack
+can invalidate history even if the displayed verdicts look identical.
+
+### Avoid work that grows with unrelated history
+
+| Observation | Decision and alternative considered | Discriminating test |
+| --- | --- | --- |
+| [Current activation](../../src/oeis_learn/migration.py) calls `_pending` after rebuilding and indexing. It also mutates pending state. | Add a pure early check of definitely blocking requests, active reviews and queued work. Keep the authoritative later check for prompt compatibility and races. Avoid using the mutating transfer routine as a preflight. | Known blocker yields a reason before any rebuild or stage allocation. Changing the inbox after a clean check still stops apply. A storage-only conversion preserves the queue. |
+| [Active audit scan](../../src/oeis_learn/migration.py) requests all old rows including payload. [Rust result collection](../../crates/oeis-core/src/discovery/store.rs) can spool the rest of a query after about 1 MiB to a temporary database before returning. | Stream the pinned immutable history by stable ordinal with row and byte limits. Retain snapshot collection for mutable cursors where Python may issue writes. A smaller fetch from an already materialized result cannot remove this cost. | Scale source by 10×, record first-row delay, temporary-device use, open unlinked bytes, time and exact export. |
+| [Review ordering](../../crates/oeis-core/src/discovery/review.rs) compares maximum rank to the last row ID for a full cut. Sparse ordinals or partial cuts can rerun ranking for each page. | Bind cached order to the verified cut, mode, count and ranking rules. Exclude reusable events **before** ranking the qualification queue. Compare a bounded per-cut order with repeated sorting. | Seek 1, 10 and 100 pages on skewed sparse ordinals. Check rank order and restart, count full sorts, writes and peak scratch. |
+| [Donor lookup](../../crates/oeis-core/src/discovery/learning.rs) builds the entry's projection to locate one structure. [Membership](../../crates/oeis-core/src/discovery/membership.rs) can restrict verification to verdict IDs. | Resolve the current entry and structure first, then verify just the relevant verdicts and their support. Preserve narrow metadata reads through [listing](../../src/oeis_learn/listing.py) and batch the per-evaluation queries in [related](../../src/oeis_learn/related.py). | Hold the requested program fixed with 1, 100 and 10,000 alternatives for that same entry. Check first supplier, revocations, stale generations, output order and p95. |
+| [Save rotation and opening](../../src/oeis_learn/state.py) can verify multiple images. Step verification walks prior receipts. | Measure full verification per image before trying bounded batched resolution or authenticated reuse of immutable history. Retain independent verification of each pair. | Hold new work constant, grow prior history, corrupt an older step and its support independently. Compare full and optimized verification including the cold open. |
+
+These are candidates for isolated experiments. Their relative contribution
+on the workstation remains unmeasured.

@@ -23,6 +23,24 @@ requests, original ordinal watermarks and every retained generation.
 Activation reassesses old evidence under a new epoch. Neither operation
 changes the original save. Mixing source formats is an error.
 
+## Check whether activation can proceed
+
+Before expensive reconstruction, use a pure read of the authenticated
+source. For a current run report definite activation blockers such as
+outstanding requests, queued or sent review, unretired work, visible
+deliveries and outstanding visible order. Keep the existing reason names.
+A format-6 source has different checks. Defer prompt compatibility and
+other checks requiring the target to their authoritative phase.
+
+`--estimate` reports this information without creating a stage or calling
+the mutating pending-work transfer. A blocked estimate advises how to
+drain or cancel through existing controls. A new activation preview with
+a definite blocker should return an actionable blocked report before
+rebuilding, with no approval digest. Retain the existing preview behavior
+on the legacy path. Recheck at the definitive transfer and at apply, even
+after an earlier clear estimate. `--repack` preserves these queues and
+does not use activation-only drain conditions.
+
 ## Capacity and progress
 
 - Account for actual mounted devices, grouping paths that share one.
@@ -57,6 +75,24 @@ changes the original save. Mixing source formats is an error.
   sidecars. Provide phase ETA only after rate stability. Reset on phase or
   mix changes. Separate measured work from extrapolation. Timings, free
   space samples and paths used only for scratch cannot alter logical roots.
+
+### Space after installation
+
+Return distinct assessments for the immediate conversion, next routine
+save and continued training. Show the assumed duration, initially 24 hours.
+For each device start at the installed state, include any retained stage,
+and project growth from comparable completed training intervals. Use
+observed bytes per active hour and per event at the expected rate. Include
+step changes at each scheduled save, archive retirement, temporary work
+and the worst observed burst without double-counting retained growth.
+Subtract the reserve once. Report the first predicted crossing and the
+category responsible. A nonpositive or uncertain growth estimate cannot
+justify unlimited runtime. With no representative training evidence,
+report that horizon as unknown and allow a separately qualified import.
+
+Test three cases on a held-out trace. Include a successful conversion whose
+next save would fail, a later cumulative overrun and an unmeasured horizon.
+Never infer training growth from historical import bytes per event.
 
 ## Trust and restart
 

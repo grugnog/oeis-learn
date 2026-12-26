@@ -13,6 +13,8 @@ to its verified store. Index and cache contents are never authority for proof.
 | `Capacity.scope` | Identify run, build, storage and policy versions, devices, measured phase, time window, inputs, sample strata, counts and excluded data. |
 | `Capacity.bytes` | Per device and phase, record logical, allocated, reclaimable, reserved, temporary, retained and extra peak bytes with bounds and confidence limitations. Unknown remains explicit. |
 | `Capacity.work` | Record attempts by fit and origin, unique evaluations, screens, recipients resolved or reused, pending work, pairs, updates, saves, active and wall time. Use consistent start and end cuts. |
+| `Capacity.horizon` | Report immediate conversion, next save and continued training separately. Record duration, observed growth, overhead at rotation, reserve, first limiting volume and uncertainty. An unsupported forecast stays unknown. |
+| `Capacity.blockers` | Give the requested operation, definite early blockers and checks deferred to authenticated inputs. Queue drain requirements apply to policy activation. Repacking must carry that work unchanged. |
 
 ## Object
 
@@ -89,6 +91,20 @@ end, at least 20 consecutive published pairs and one held-out pair are necessary
 for credit. A limited source, old cap, interrupted execution or unresolved
 extension cannot satisfy this test. Only the visible projection reaches edits.
 
+## Step
+
+| Field | Invariant |
+| --- | --- |
+| `Step.boundary` | One authenticated snapshot and epoch per covered history. No step may refer across that boundary. Preserve the old baseline and the first and last covered step. |
+| `Step.receipt` | Preserve step, input and output versions, generation, ordered draw sizes and the exact 8-byte support IDs in their original order. Reconstruct each logical row before extending the original chain. Never synthesize missing early steps. |
+
+## ReviewOrder
+
+| Field | Invariant |
+| --- | --- |
+| `ReviewOrder.cut` | Snapshot, epoch, immutable source root, exclusive start, inclusive end, count, ranking version and mode must match before reusing a rank. An ordinal gap is valid. |
+| `ReviewOrder.page` | Retain the position-to-event mapping and cursor separately for all and qualification-only reviews. Rebuild a missing derived order from the verified cut. No reusable event consumes a turn in qualification-only mode. |
+
 ## Stage
 
 | Field | Invariant |
@@ -113,3 +129,16 @@ See [storage contract](contracts/storage.md).
 While retained, every generation remains reconstructible without walking a
 chain of mutable parents. Same-policy repacking preserves exact chronological
 state. Policy activation deliberately creates a new epoch after reassessment.
+
+## Comparison
+
+| Field | Invariant |
+| --- | --- |
+| `Comparison.design` | Freeze workload and starting-state identity, host, builds, settings, units, repetition count, required metrics and margins before candidate timing. Identify pair, arm and actual order uniquely. |
+| `Comparison.work` | Keep each run's inputs, offered and completed work, queue balance, outcomes, learning steps, save identities, maintenance and final reconciliation. Record mismatches before computing ratios. |
+| `Comparison.samples` | Preserve raw positive monotonic durations per operation, wall and CPU clocks, counter deltas and cache state with their parent run. Missing, reset or non-finite values cannot be treated as zero. A measured zero completion count remains visible. |
+| `Comparison.decision` | Per workload and metric retain direction, paired estimate, order medians, confidence bound, sample size, exclusions and disposition from the [decision rules](contracts/measurement.md#decision-rules). No pooling across machines or workload classes. |
+
+The sequence is design locked → calibrated → collected → reconciled →
+evaluated. An invalid comparison is held with an explanation. A semantic
+discrepancy rejects the change even if its measured time improves.
