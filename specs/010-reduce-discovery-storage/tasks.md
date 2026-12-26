@@ -85,13 +85,12 @@ processes, two routine checkpoints and fixed-time drain have synthetic
 coverage. These checks establish harness behavior only.
 
 **Reference investigation.** Follow the [operator decision](validation.md#operator-decision).
-The [first HIP reference probe](validation.md#hip-reference-observations)
-exhausted two burst traces. T022 remains open for the
-[longer paired rate control](validation.md#paired-hip-rate-calibration)
-and full calibration. Keep the reference active and the existing
-thresholds. Keep the private evidence and previous inconclusive
-checkpoint controls. No HIP or production performance claim follows
-from the synthetic comparison.
+The [paired HIP control](validation.md#hip-calibration-results) resolved
+empty windows and exhausted demand. Twelve of 24 rate measurements
+remain inconclusive across the six workloads. Keep T022 open and pause
+for operator direction under the [threshold procedure](contracts/measurement.md#unresolved-thresholds).
+Preserve the reference, the original thresholds, the raw observations
+and the earlier inconclusive checkpoint results.
 
 **Checkpoint** The estimator must reject deliberately mismatched work,
 hold noisy comparisons and detect controlled gains and slowdowns. Use this

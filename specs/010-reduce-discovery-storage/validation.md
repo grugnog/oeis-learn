@@ -192,7 +192,8 @@ change in training capacity.
 
 ### Paired HIP rate calibration
 
-Run the longer control next on the idle workstation.
+The following command launched the longer control. A new campaign
+awaits the [operator decision](#hip-calibration-results).
 
 ```bash
 bash scripts/pilot-storage.sh --hip-calibrate
@@ -221,6 +222,102 @@ raw records with `python3 -B -m scripts.compare_storage "$work/trial"`.
 Keep `trial/preflight/`, `trial/design.json`, `trial/raw.jsonl` and
 `pilot.log` together. A stable rate diagnostic still leaves elapsed,
 CPU, latency, cold-read, stopped-copy and endurance checks open.
+
+### HIP calibration results
+
+**T022 remains open.** On `536ec91`, the longer run fixed demand
+exhaustion and empty thirds. Nine of twelve whole-window metrics and
+three of twelve final-third metrics met the calibration rule. Each
+workload had at least one inconclusive metric. Both arms used the same
+reference build. The results cannot establish a candidate regression
+or speedup.
+
+All nine driver digests matched. The six preflight summaries agreed
+with the log. Their separate raw files were unavailable for this review.
+The reducer reproduced all 24 decisions from the 72 paired records,
+including the slowest trial. The independent [timing probe](timing_probe.py)
+agreed on the ratios, order medians and upper bounds. Every trial had
+continuing demand, reconciled its drain and reproduced its own roots.
+The full traces, including drain, completed 32,832 offers, 525,312 fresh
+checks and 50,112 updates. Each trial saved twice, saved at shutdown
+and reopened independently.
+
+Each row has six adjacent pairs. Whole covers 36 seconds and late
+covers the last 12 seconds. A and B are median rates per hour. The
+ratio uses paired log differences. Bounds are the 5th and 95th
+percentiles of 10,000 resamples within order, using seed 10. Both
+bounds and both order medians must fall in [0.97, 1/0.97]. Decisions
+use unrounded values.
+
+| Workload | Metric | A / B per hour | B/A | Bounds | AB / BA | Calibration |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| Paced fresh | Whole steps | 52,200 / 52,100 | 0.9473 | 0.8980–0.9987 | 0.9962 / 1.0000 | Inconclusive |
+| Paced fresh | Whole checks | 419,200 / 417,600 | 0.9474 | 0.8982–0.9987 | 0.9962 / 1.0000 | Inconclusive |
+| Paced fresh | Late steps | 43,200 / 43,200 | 0.8296 | 0.6883–1.0000 | 1.0000 / 1.0000 | Inconclusive |
+| Paced fresh | Late checks | 345,600 / 345,600 | 0.8306 | 0.6883–0.9977 | 1.0000 / 0.9863 | Inconclusive |
+| Paced 1× | Whole steps | 51,000 / 51,000 | 1.0023 | 0.9993–1.0056 | 1.0000 / 1.0000 | Met |
+| Paced 1× | Whole checks | 409,600 / 409,600 | 1.0020 | 0.9993–1.0053 | 1.0000 / 1.0000 | Met |
+| Paced 1× | Late steps | 40,800 / 40,200 | 0.9840 | 0.9707–0.9951 | 0.9853 / 1.0000 | Met |
+| Paced 1× | Late checks | 326,400 / 326,400 | 0.9853 | 0.9661–1.0025 | 1.0000 / 1.0000 | Inconclusive |
+| Paced 10× | Whole steps | 45,200 / 45,200 | 1.0083 | 0.9985–1.0190 | 1.0044 / 1.0000 | Met |
+| Paced 10× | Whole checks | 361,600 / 362,400 | 1.0075 | 0.9978–1.0189 | 1.0044 / 1.0000 | Met |
+| Paced 10× | Late steps | 34,200 / 34,200 | 0.9862 | 0.9534–1.0144 | 1.0175 / 1.0000 | Inconclusive |
+| Paced 10× | Late checks | 273,600 / 273,600 | 0.9835 | 0.9478–1.0147 | 1.0179 / 1.0000 | Inconclusive |
+| Burst fresh | Whole steps | 48,000 / 48,000 | 1.0053 | 0.9958–1.0148 | 1.0146 / 0.9958 | Met |
+| Burst fresh | Whole checks | 616,000 / 616,000 | 1.0048 | 0.9958–1.0136 | 1.0208 / 1.0000 | Met |
+| Burst fresh | Late steps | 31,500 / 30,450 | 1.0013 | 0.9728–1.0308 | 0.9714 / 1.0000 | Met |
+| Burst fresh | Late checks | 396,000 / 391,200 | 1.0160 | 0.9858–1.0491 | 1.0000 / 1.0000 | Inconclusive |
+| Burst 1× | Whole steps | 47,000 / 46,500 | 0.9876 | 0.9788–0.9965 | 0.9684 / 0.9894 | Inconclusive |
+| Burst 1× | Whole checks | 603,200 / 596,000 | 0.9916 | 0.9833–1.0014 | 0.9789 / 0.9920 | Met |
+| Burst 1× | Late steps | 31,500 / 30,750 | 0.9870 | 0.9546–1.0172 | 1.0000 / 1.0000 | Inconclusive |
+| Burst 1× | Late checks | 386,400 / 388,800 | 1.0191 | 0.9915–1.0479 | 1.0000 / 1.0247 | Inconclusive |
+| Burst 10× | Whole steps | 40,200 / 39,750 | 0.9904 | 0.9785–1.0008 | 0.9875 / 1.0025 | Met |
+| Burst 10× | Whole checks | 516,000 / 515,200 | 0.9932 | 0.9809–1.0046 | 0.9877 / 1.0000 | Met |
+| Burst 10× | Late steps | 29,850 / 28,650 | 0.9746 | 0.9647–0.9846 | 0.9500 / 1.0000 | Inconclusive |
+| Burst 10× | Late checks | 369,600 / 372,000 | 1.0042 | 0.9956–1.0129 | 1.0000 / 1.0132 | Met |
+
+#### What varied
+
+- **Fresh paced stalls.** Trial seven completed 48 late steps against a
+  median of 144. The four longest admission-to-completion intervals
+  starting between seconds 20 and 36 took 9.36 seconds combined. No
+  routine save overlapped the final third. The full trace took 68.47 s
+  against a median of 52.52 s, with 39.29 s of process CPU against
+  39.18 s. No trial recorded cgroup CPU throttling. The counters cannot
+  distinguish device, storage, worker and scheduling delays.
+- **Growing work per offer.** Across all fresh paced trials, median
+  admission-to-completion time rose from 55 ms for offers 21–60 to
+  178 ms for offers 261–300. Fresh four-offer bursts rose from 102 ms
+  to 422 ms per group over the same ranges. These diagnostics include
+  the drain. The fixture adds structures to the same 16 entries.
+  [Refreshing changed entries](../../src/oeis_learn/training_snapshot.py)
+  rebuilds their examples. Profile this work separately before
+  attributing the slowdown to it or extrapolating to production.
+- **Timing boundaries.** At 10× history, all burst trials applied 720
+  steps across 144 groups through drain. In two of the three AB pairs,
+  A completed 100 steps in the last 12 seconds and B completed 95.
+  Five steps, the average per group, already exceed the 3% tolerance
+  at that scale. The AB median ratio was 0.95 and the BA median 1.00.
+- **Checkpoint position.** In fresh bursts the second routine save
+  finished before the cutoff eight times, crossed it once and started
+  afterwards three times. It started after the cutoff in all 24
+  populated burst trials. Retain the independent fixed-work comparison
+  through the last save. The timed rates alone cannot qualify save cost.
+- **Campaign cost.** The parent sampling spans alone totaled 211 minutes
+  for the paired trials. Post-stop processing used 5,791 process CPU
+  seconds, including verification and [independent replay](../../tests/fixtures/storage_replay.py).
+  Replay constructs a training view for each learning ticket. This
+  affects turnaround outside the measured rate window.
+
+**Decision pending.** Keep the reference, the original tolerances and
+all observations. The earlier checkpoint p95 controls remain inconclusive.
+The proposed next step is a focused diagnostic on fresh paced and mature
+burst workloads. Time worker waits, publication, training view refresh,
+learner updates and saves separately, with process CPU and wall time.
+Measure post-stop replay separately. Check checkpoint placement and
+completion granularity before freezing a new balanced calibration.
+Follow the [operator procedure](contracts/measurement.md#unresolved-thresholds)
+before another campaign or candidate timing.
 
 ## Method
 
@@ -376,7 +473,7 @@ observations. Any warm-up must be specified before collecting data.
 
 ### Operator decision
 
-Continue investigating with priority on training throughput. Retain the
+The earlier decision prioritized training throughput. Retain the
 [existing thresholds](contracts/measurement.md#unresolved-thresholds)
 and keep the reference active until the comparison is qualified.
 
