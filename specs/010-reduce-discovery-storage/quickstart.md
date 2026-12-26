@@ -49,8 +49,8 @@ entire archive.
 
 ## Validate the candidate after implementation
 
-The following options are **planned**. Do not run them on the current
-release. Set `OLD` and `CATALOG` to a stopped disposable source and its
+The [read-only estimate](capacity.md) is available on this branch.
+The later **resume** and **repack** examples remain planned. Set `OLD` and `CATALOG` to a stopped disposable source and its
 authenticated catalog. Set `WORK` to a private directory with ample space.
 Use the same shell for subsequent steps.
 

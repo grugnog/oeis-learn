@@ -18,7 +18,7 @@ DOMAIN = "migration/staged/v1"
 MARKER = "preview.json"
 
 
-def location(path, source, catalog, destination, *, creating):
+def location(path, source, catalog, destination, *, creating, inspect_only=False):
     stage = Path(path).absolute()
     if stage.resolve() != stage or stage.is_symlink():
         raise ValueError("indirect migration stage")
@@ -30,11 +30,15 @@ def location(path, source, catalog, destination, *, creating):
         raise ValueError("migration stage already exists, choose a fresh directory")
     if not creating and not stage.is_dir():
         raise ValueError("missing migration stage")
-    stage.parent.mkdir(parents=True, exist_ok=True)
+    if not inspect_only:
+        stage.parent.mkdir(parents=True, exist_ok=True)
+    stage_parent = stage.parent
+    while not stage_parent.exists():
+        stage_parent = stage_parent.parent
     parent = destination.parent
     while not parent.exists():
         parent = parent.parent
-    if stage.parent.stat().st_dev != parent.stat().st_dev:
+    if stage_parent.stat().st_dev != parent.stat().st_dev:
         raise ValueError("migration stage and destination need the same filesystem")
     return stage
 

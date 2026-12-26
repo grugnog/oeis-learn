@@ -1254,3 +1254,138 @@ def kineto(path, window):
         updates.append(u)
     result["training"] = dict(stats, memory=memory, updates=updates, partial=window["partial"])
     return result
+
+
+def storage_category(role, parts):
+    """Assign one owner to each file. Keep the cheap HIP time series separate."""
+    first, name = parts[0], parts[-1]
+    if role != "state":
+        return role
+    if first in {"recovery", "history", "cold", "models", "prompts", "visible-index",
+                 "operations", "progress", "records", "rollback", "stage"}:
+        return first
+    if name.endswith(("-wal", "-shm", "-journal")):
+        return "sidecars"
+    if name in {"current.sqlite", "archive.sqlite"}:
+        return "discovery"
+    if name in {"executions.sqlite", "tested.sqlite", "requests.sqlite", "cache.sqlite"}:
+        return name.removesuffix(".sqlite")
+    if name.endswith(".pt"):
+        return "models"
+    if name.endswith((".jsonl", ".log")):
+        return "progress"
+    return "residual"
+
+
+def storage_cut(roots, work=None):
+    """Full stopped cut. First declared owner wins across overlapping roots."""
+    seen, volumes = set(), {}
+    aliases = links = vanished = allocated = logical = 0
+
+    def fail(error):
+        nonlocal vanished
+        if isinstance(error, FileNotFoundError):
+            vanished += 1
+            return
+        raise error
+
+    for role, root in roots.items():
+        root = Path(root)
+        if root.is_symlink() or not root.is_dir():
+            raise ValueError(f"missing or indirect {role} directory")
+        for base, dirs, files in os.walk(root, onerror=fail):
+            for subdir in dirs.copy():
+                if (Path(base) / subdir).is_symlink():
+                    dirs.remove(subdir)
+                    links += 1
+            for name in sorted(files):
+                path = Path(base) / name
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    vanished += 1
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    links += int(stat.S_ISLNK(info.st_mode))
+                    continue
+                identity = info.st_dev, info.st_ino
+                if identity in seen:
+                    aliases += 1
+                    continue
+                seen.add(identity)
+                device = str(info.st_dev)
+                if device not in volumes:
+                    fs = os.statvfs(base)
+                    volumes[device] = dict(categories={}, free=fs.f_bavail * fs.f_frsize,
+                                           logical=0, allocated=0, files=0)
+                volume = volumes[device]
+                category = storage_category(role, path.relative_to(root).parts)
+                group = volume["categories"].setdefault(category, dict(logical=0, allocated=0, files=0))
+                for row in (group, volume):
+                    row["files"] += 1
+                    row["allocated"] += info.st_blocks * 512
+                    row["logical"] += info.st_size
+                allocated += info.st_blocks * 512
+                logical += info.st_size
+    return dict(allocated=allocated, logical=logical, volumes=volumes, aliases=aliases,
+                symlinks=links, vanished=vanished, work=work or {},
+                per_unit={k: allocated/n if n and n > 0 else None for k, n in (work or {}).items()},
+                limitations=["directory metadata", "extent sharing", "open unlinked files", "filesystem compression"])
+
+
+def storage_interval(before, after, peaks):
+    """Complete, matched save-to-save cuts. Peaks include the transient rotation."""
+    keys = ("run", "build", "policy")
+    if (any(before[k] != after[k] for k in keys) or before["end_ns"] >= after["end_ns"]
+            or before["volumes"].keys() != after["volumes"].keys()
+            or before["work"].keys() != after["work"].keys() or before["vanished"] or after["vanished"]):
+        raise ValueError("incompatible or incomplete storage cut")
+    work = {k: n - before["work"][k] for k, n in after["work"].items()}
+    if any(not math.isfinite(n) or n < 0 for n in work.values()) or not work.get("saves"):
+        raise ValueError("reset clock, work counter or missing save")
+    work["active_hours"] = work.pop("active_seconds") / 3600
+    result = dict(start=before["end_ns"], end=after["end_ns"], work=work, volumes={},
+                  **{k: before[k] for k in keys})
+    for device, last in after["volumes"].items():
+        first = before["volumes"][device]
+        growth = last["allocated"] - first["allocated"]
+        transient = peaks[device] - max(last["allocated"], first["allocated"])
+        if transient < 0:
+            raise ValueError("missed observed peak")
+        def sizes(cut):
+            return Counter({k: v["allocated"] for k, v in cut["categories"].items()})
+        delta = sizes(last)
+        delta.subtract(sizes(first))
+        disposable = delta["tested"] + delta["executions"] + delta["cache"]
+        result["volumes"][device] = dict(growth=growth, categories=dict(delta), transient=transient,
+                                         reclaimable=disposable, retained=growth-disposable,
+                                         free=last["free"], residual=first["free"]-last["free"]-growth,
+                                         per_unit={k: growth/n if n else None for k, n in work.items()})
+    return result
+
+
+def growth_forecast(intervals, reserves, hours=24):
+    """Protect the largest measured rotation once, above conservative retained growth."""
+    if len(intervals) < 2:
+        return dict(status="unknown", reason="need two complete comparable save intervals")
+    last = intervals[-1]
+    if any(any(a[k] != b[k] for k in ("run", "policy", "build")) or a["end"] != b["start"]
+           or a["volumes"].keys() != b["volumes"].keys() for a, b in zip(intervals, intervals[1:])):
+        raise ValueError("incompatible storage intervals")
+    if not math.isfinite(hours) or hours <= 0:
+        raise ValueError("invalid horizon")
+    forecasts = {}
+    for device, end in last["volumes"].items():
+        data = [i["volumes"][device] for i in intervals]
+        rates = [r["per_unit"]["active_hours"] for r in data]
+        if any(n is None or n <= 0 for n in rates):
+            return dict(status="unknown", reason=f"unresolved growth on {device}")
+        rotation = max(r["transient"] for r in data)
+        margin = end["free"] - reserves[device] - rotation
+        forecasts[device] = dict(crossing_hours=max(0, margin)/max(rates), hourly=max(rates),
+                                 rotation=rotation, next_save_margin=margin-max(r["growth"] for r in data),
+                                 dominant=max(end["categories"], key=end["categories"].get, default=None))
+    limiting = min(forecasts, key=lambda d: forecasts[d]["crossing_hours"])
+    stop = forecasts[limiting]["crossing_hours"]
+    return dict(status="fit" if stop >= hours else "insufficient", hours=hours,
+                limiting=limiting, crossing_hours=stop, volumes=forecasts)

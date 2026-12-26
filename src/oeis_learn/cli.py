@@ -127,6 +127,9 @@ def main(argv=None):
     migrate.add_argument("--archive-transfer", action=argparse.BooleanOptionalAction,
                          help="explicitly change donor availability for the new epoch")
     mode = migrate.add_mutually_exclusive_group(required=True)
+    migrate.add_argument("--reserve-bytes", type=positive_integer, default=0,
+                         help="minimum additional free bytes to protect on each device")
+    mode.add_argument("--estimate", action="store_true", help="assess stopped storage without staging or approval")
     mode.add_argument("--preview", action="store_true")
     mode.add_argument("--apply", metavar="DIGEST")
     reports = commands.add_parser("list", help="browse solutions from a completed save")

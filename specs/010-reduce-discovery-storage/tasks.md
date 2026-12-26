@@ -35,13 +35,13 @@ It does not prevent work on the read-only capacity diagnostic.
 a long rebuild. **Independent test** Compare a normal, a skewed and a
 space-limited fixture to actual per-volume peaks (FR-001–002, FR-012, SC-001).
 
-- [ ] T008 [P] [US1] Test inode sharing, sparse files, residuals, sidecars, external roots, distinct volumes and real allocation in `tests/test_profile_accounting.py`.
-- [ ] T009 [P] [US1] Test skewed samples, uncertain estimates, reserve crossings, low space during sorting or restore, cancellation, early blockers, a next-save overrun and unknown training duration in `tests/test_migration_capacity.py`.
-- [ ] T010 [US1] Extend `scripts/profile_report.py` and `scripts/profile_capture.py` for device, category and work cuts following [data-model.md](data-model.md#capacity) `Capacity.scope`, `Capacity.bytes` and `Capacity.work`.
-- [ ] T011 [US1] Add stopped table, index, free-page and repeated-field analysis with a fallback when dbstat is unavailable in `scripts/profile_storage.py`.
-- [ ] T012 [US1] Implement stratified sampling, upper scenarios, path coexistence, per-device reserves and bounded step checks in `src/oeis_learn/migration_capacity.py`. Add next-save and continued growth estimates per [data-model.md](data-model.md#capacity) `Capacity.horizon`.
-- [ ] T013 [US1] Wire `--estimate`, capacity checks, counters, phase resets and actionable pressure exits through `src/oeis_learn/cli.py`, `src/oeis_learn/migration.py` and `src/oeis_learn/migration_io.py`. Check [data-model.md](data-model.md#capacity) `Capacity.blockers` before any rebuild. Verify no source mutation, stage creation or transfer.
-- [ ] T014 [US1] Reconcile measured and forecast peaks, attribute the largest growth and publish a redacted baseline breakdown in `specs/010-reduce-discovery-storage/capacity.md`.
+- [X] T008 [P] [US1] Test inode sharing, sparse files, residuals, sidecars, external roots, distinct volumes and real allocation in `tests/test_profile_accounting.py`.
+- [X] T009 [P] [US1] Test skewed samples, uncertain estimates, reserve crossings, low space during sorting or restore, cancellation, early blockers, a next-save overrun and unknown training duration in `tests/test_migration_capacity.py`.
+- [X] T010 [US1] Extend `scripts/profile_report.py` and `scripts/profile_capture.py` for device, category and work cuts following [data-model.md](data-model.md#capacity) `Capacity.scope`, `Capacity.bytes` and `Capacity.work`.
+- [X] T011 [US1] Add stopped table, index, free-page and repeated-field analysis with a fallback when dbstat is unavailable in `scripts/profile_storage.py`.
+- [X] T012 [US1] Implement stratified sampling, upper scenarios, path coexistence, per-device reserves and bounded step checks in `src/oeis_learn/migration_capacity.py`. Add next-save and continued growth estimates per [data-model.md](data-model.md#capacity) `Capacity.horizon`.
+- [X] T013 [US1] Wire `--estimate`, capacity checks, counters, phase resets and actionable pressure exits through `src/oeis_learn/cli.py`, `src/oeis_learn/migration.py` and `src/oeis_learn/migration_io.py`. Check [data-model.md](data-model.md#capacity) `Capacity.blockers` before any rebuild. Verify no source mutation, stage creation or transfer.
+- [X] T014 [US1] Reconcile measured and forecast peaks, attribute the largest growth and publish a redacted baseline breakdown in `specs/010-reduce-discovery-storage/capacity.md`.
 
 **Checkpoint** Ship this diagnostic independently. An uncertain forecast
 must identify which measurement is missing.

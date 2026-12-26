@@ -17,7 +17,7 @@ import torch
 
 from . import (
     _native, archive_reader, attribution, checkpoint_pages, compact, evidence, format6, learning,
-    matching, migration_stage, novelty, publication, qualification, rewrite_failures, state,
+    matching, migration_capacity, migration_stage, novelty, publication, qualification, rewrite_failures, state,
 )
 from .evaluation import CurrentArchive
 from .migration_checks import ordered
@@ -383,10 +383,14 @@ def _rebuild(source, target, reader, *, workers=None, progress=None):
         writer.flush()
         if total is not None and total != history["events"]:
             raise ValueError("unreconciled format-6 event count")
-        progress.begin("audit_indexes")
+        for_sort = migration_capacity.image_size(db)
+        progress.check("audit_indexes", for_sort, sort=2*for_sort)
+        progress.begin("audit_indexes", last_committed_ordinal=0)
         _history_indexes(db)
         from .review import index_history
 
+        for_sort = migration_capacity.image_size(db)
+        progress.check("audit_order", for_sort, sort=2*for_sort)
         progress.begin("audit_order")
         index_history(db)
         return history
@@ -399,6 +403,8 @@ def _write(records, target, writer, progress, total):
     for count, (key, data, result, prepared) in enumerate(records, 1):
         start = time.monotonic()
         identity, _, entry, _ = key
+        if count % 64 == 1:
+            progress.check("rebuild")
         previous = data["qualification"]
         reused_pairs += result["prefix"]
         status, reason = result["status"], result["reason"]
@@ -424,12 +430,14 @@ def _write(records, target, writer, progress, total):
             for field in _ORIGINAL:
                 data.pop(field, None)
         fields = (*key, status, reason, result["prefix"], previous["matched"], encode(data).decode(), verdict)
+        if 4*len(fields[-2]) > migration_capacity.CHUNK:
+            progress.check("rebuild", 4*len(fields[-2]))
         writer.add(fields, link)
         decisions.update(encode(fields))
         reasons[reason] += 1
         statuses[status] += 1
         progress.timings["publication"] += time.monotonic() - start
-        progress.update(count, total, reusable=statuses["reusable"], pending=statuses["pending"],
+        progress.update(count, total, last_committed_ordinal=0, reusable=statuses["reusable"], pending=statuses["pending"],
                         prefix_pairs=reused_pairs)
     progress.update(statuses.total(), total, final=True, reusable=statuses["reusable"],
                     pending=statuses["pending"], prefix_pairs=reused_pairs)
@@ -462,24 +470,7 @@ def _pending(source, target):
         else:
             prompt["revision"] = target.snapshot["revision"]
 
-    if source.publisher:
-        if source.receipt.get("outstanding_requests"):
-            blockers["drain_or_cancel_requests"] = source.receipt["outstanding_requests"]
-        if _has(source.db, "review_items"):
-            active, = source.db.execute(
-                "SELECT count(*) FROM review_items WHERE state IN ('sent','queued')").fetchone()
-            if active:
-                blockers["drain_or_cancel_review"] = active
-        for table in ("work_items", "visible_delivery", "visible_order"):
-            if not _has(source.db, table):
-                continue
-            count, = source.db.execute(f"SELECT count(*) FROM {table}").fetchone()
-            if count:
-                blockers[f"drain_{table}"] = count
-    loops = (bundle.get("loop_pool") or {}).get("records", ())
-    for row in loops:
-        if row[-1] or row[-2] is not None:
-            blockers["drain_loop_probes"] += 1
+    blockers.update(migration_capacity.blockers(source))
     jobs = []
     fits = search.setdefault("ready_fits", [])
     previous = len(fits)
@@ -713,6 +704,7 @@ def _verify(catalog, root, expected):
 
 def _retained(source, stage, progress):
     total = sum((source.root / name).stat().st_size for name in source.assets)
+    progress.check("rollback_copy", total)
     progress.begin("rollback_copy", total_bytes=total)
     copied = 0
     for relative, expected in source.assets.items():
@@ -720,6 +712,7 @@ def _retained(source, stage, progress):
         dest.parent.mkdir(parents=True, exist_ok=True)
         with (source.root / relative).open("rb") as src, dest.open("xb") as out:
             while chunk := src.read(1 << 20):
+                progress.check("rollback_copy", len(chunk))
                 out.write(chunk)
                 copied += len(chunk)
                 progress.update(copied, total, unit="bytes")
@@ -767,6 +760,8 @@ def _install(source, catalog, staged, destination, report, progress):
             state.fsync_directory(staged)
             staged.rename(partial)
             os.fsync(directory)
+        size = (partial / "current.sqlite").stat().st_size
+        progress.check("fresh_restore", size, sort=size)
         progress.begin("fresh_restore")
         verified = _verify(catalog, partial, report["expected"])
         partial.rename(destination)
@@ -803,7 +798,7 @@ def _predecessor(source, supplied, destination):
 
 
 def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_transfer=None,
-            previous_catalog=None, workers=None, progress=False, stage=None):
+            previous_catalog=None, workers=None, progress=False, stage=None, estimate=False, reserve_bytes=0):
     if workers is not None and (type(workers) is not int or workers < 1):
         raise ValueError("expected a positive migration worker count")
     progress = Progress(progress)
@@ -816,10 +811,36 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
     for pinned in (root, catalog):
         if destination.is_relative_to(pinned) or pinned.is_relative_to(destination):
             raise ValueError("migration destination overlaps pinned inputs")
+    if estimate and digest is not None:
+        raise ValueError("an estimate cannot install a migration")
+    planned = Path(stage).absolute() if stage is not None else None
+    guard = migration_capacity.guard_for(root, catalog, destination, planned, reserve_bytes)
+    progress.guard = guard
+    progress.role = "work" if digest is not None else "preview"
     with _read(root, progress) as source, ExitStack() as stack:
         _predecessor(source, previous_catalog, destination)
         if stage is not None:
-            stage = migration_stage.location(stage, source, catalog, destination, creating=digest is None)
+            stage = migration_stage.location(stage, source, catalog, destination,
+                                             creating=digest is None, inspect_only=True)
+        if estimate:
+            progress.begin("estimate")
+            return migration_capacity.assess(source, catalog, guard, staged=stage is not None)
+        early = migration_capacity.blockers(source)
+        if early and source.publisher and digest is None:
+            return dict(operation="activate", status="blocked", pending=dict(blockers=early),
+                        rollback=dict(assets=source.assets),
+                        advice="drain work or cancel pending requests, save and preview again")
+        if digest is None or stage is None:
+            rollback = sum((root / name).stat().st_size for name in source.assets)
+            required = Counter(work=rollback)
+            required[progress.role] += migration_capacity.CHUNK
+            guard.check("preparation", required)
+            if stage is not None:
+                forecast = migration_capacity.assess(source, catalog, guard, staged=True)
+                progress.begin("capacity", forecast=forecast)
+                if forecast["conversion"] == "insufficient":
+                    raise ValueError("insufficient space for staged conversion, run --estimate for device limits")
+                stage.parent.mkdir(parents=True, exist_ok=True)
         if digest is not None:
             destination.parent.mkdir(parents=True, exist_ok=True)
         reuse = stage is not None and digest is not None
@@ -840,6 +861,8 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
         progress.root = work
         progress.begin("catalog_projection")
         if reuse:
+            rollback = sum((root / name).stat().st_size for name in source.assets)
+            progress.check("restore_stage", report["stage"]["bytes"] + rollback)
             migration_stage.copy_prompts(stage, work, report)
         with CurrentArchive(catalog, work, epoch=source.receipt["epoch"] + 1) as target:
             if reuse:
@@ -852,14 +875,17 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
                                            workers=workers, progress=progress)
             if digest is not None:
                 _check_approval(report, digest)
+                progress.check("publish", migration_capacity.image_size(target.db) + migration_capacity.CHUNK)
                 progress.begin("publish")
                 target.publish(source.bundle, summary, lambda: summary["elapsed_seconds"])
         if digest is None:
             if stage:
                 if catalogs != migration_stage.pins(source, catalog, progress):
                     raise ValueError("changed inputs during staged preview")
+                progress.check("seal", migration_capacity.CHUNK + sum(
+                    (root / name).stat().st_size for name in source.assets if name.endswith(".pt")))
                 migration_stage.seal(stage, work, source, summary, report, catalogs, progress)
-            progress.begin("preview_complete")
+            progress.begin("preview_complete", last_committed_ordinal=report["historical"]["events"] if stage else 0)
             return report
         report["reconciled"] = _install(source, catalog, work, destination, report, progress)
         progress.begin("installed")
@@ -876,7 +902,7 @@ def _check_approval(report, digest):
 def command(args):
     result = migrate(args.state, args.catalog, args.destination, args.apply, archive_transfer=args.archive_transfer,
                      previous_catalog=args.previous_catalog, workers=args.workers, progress=args.progress,
-                     stage=args.stage)
+                     stage=args.stage, estimate=args.estimate, reserve_bytes=args.reserve_bytes)
     print(json.dumps(result, sort_keys=True))
     return 0
 
