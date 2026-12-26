@@ -35,7 +35,7 @@ gives `n/a`. Reused checks receive no credit as fresh work.
 Read optimizer steps and fresh verdicts per active hour first. Both
 include recorded save stalls. Compare the whole interval and the late
 window. Save stalls as a percentage of active time measure the direct
-pause cost. For scale, 36 seconds per active hour is 1%. The per-save
+pause cost. The per-save
 figure divides accumulated stall time by the increase in save generation.
 A period with no saves cannot establish their cost. The final row
 divides the same steps by active hours after subtracting recorded stalls.
@@ -199,162 +199,50 @@ score compensates for a failed stratum.
 
 ## Local decision
 
-**Hold candidate timing and retain the reference.** These were CPU controls
-on the same revision in [baseline.md](baseline.md), with synthetic
-inputs on real disk. Each pilot had six pairs. Across 60 executions all
-runs agreed on the 1,098 recipient verdicts, 2,004 reuses, 823 eligible
-entries, three updates, 99 releases and zero pending. Compare times only
-within a row. A and B seconds are medians of the arm totals. Lower and
-upper values are one-sided 95% bounds on B/A.
-
-| Pilot | Blocks per arm | Metric | A seconds | B seconds | AB median | BA median | Lower | Upper |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Shared | 1 | Wall | 13.138 | 12.164 | 0.990 | 0.782 | 0.836 | 0.965 |
-| Shared | 1 | Coordinator CPU | 3.523 | 3.369 | 1.090 | 0.778 | 0.853 | 0.996 |
-| Affinity | 2 | Wall | 22.387 | 24.525 | 0.971 | 1.044 | 0.948 | 1.046 |
-| Affinity | 2 | Coordinator CPU | 6.450 | 6.926 | 0.979 | 1.051 | 0.924 | 1.030 |
-| Quieter host | 2 | Wall | 20.471 | 19.627 | 0.954 | 0.938 | 0.918 | 1.002 |
-| Quieter host | 2 | Coordinator CPU | 5.858 | 5.621 | 0.962 | 0.949 | 0.912 | 0.994 |
-
-The first pilot showed a pronounced run-order effect. We doubled fixed
-work and pinned the replay to CPUs 3–8. Other tests were confined to
-CPUs 0–2 but still shared storage. The last pilot retained that affinity
-and block size and stopped competing local test suites. There was no
-exclusive host reservation. Neither the 1/1.03 to 1.03 elapsed range
-nor the 1/1.05 to 1.05 CPU range held in both directions. No runs were
-discarded. Per-arm save and restore counts were 6, 12 and 12 in the
-three independent trials. None reaches 100. Pooling the trials would
-hide changes in conditions.
-
-Separate instrumented checks covered a fresh paced replay and a burst
-after reopening ten prior misses. Both matched their own replayed roots
-and applied two updates after the routine save. The five-second burst
-sample completed 1,097 checks and two updates before the cut. It had
-zero updates in the last third. The drain completed one further check
-and update. This tests reconciliation and illustrates why the rate
-window needs longer, continuing reference demand before acceptance.
-The 64-item donor and point probes exercised cold opens and warm repeats.
-Their latency bounds remain unqualified.
-
-Controlled timing fixtures include a resolved miss, a persistent miss,
-a 6% slowdown, a faster case, crossed orders, unequal work and missing
-tails. The short pilot uses the archived driver pinned in the baseline.
-The extended driver adds separate delivery replay and work accounting.
-Recalibrate the actual instrumented driver before comparing binaries.
-No HIP, operator archive, full matrix or candidate measurement was made.
-The raw pilot and capacity JSONL files are retained privately with
-the operator. There is no operator waiver.
+**Retain the reference.** The same-build replay controls reconciled
+their logical work. Longer trials, CPU affinity and isolation did not
+resolve every timing check. Preserve the complete measurements and
+exclusion history privately. The controlled tests cover both resolved
+and persistent misses as well as changes in work and execution order.
 
 ## Workstation pilot
 
-The operator supplied a summary of the short paced CPU pilot. The two
-arms ran the same build. The table reports median seconds for each
-two-replay arm and B/A ratios over six pairs. Both execution orders
-and both one-sided 95% bounds passed for each metric on this host.
-
-| Metric | A seconds | B seconds | Ratio | AB median | BA median | Lower | Upper | Allowed |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Wall | 13.7234 | 13.9335 | 1.0133 | 1.0031 | 1.0151 | 1.0037 | 1.0240 | 1/1.03 to 1.03 |
-| Coordinator CPU | 2.6397 | 2.6385 | 1.0018 | 1.0045 | 1.0021 | 0.9954 | 1.0075 | 1/1.05 to 1.05 |
-
-The short design gave 12 routine saves and 12 restores per arm. Both
-p95 results were inconclusive below the minimum of 100. Keep the short
-observations separate from the longer pilot.
+Keep calibration runs separate from comparisons between builds. The
+short pilot tests the stability of wall time and CPU measurements.
+The longer control probes checkpoint latency.
 
 ### Workstation latency retest
 
-The operator supplied a second same-build summary from the [longer paced
-CPU pilot](#workstation-with-podman). Increasing the number of replays
-from two to 17 per arm in each of six pairs gave 204 runs. Each arm now
-has 102 observations of each operation. Time and CPU still use six paired
-totals. The table gives medians of those totals in seconds and operation
-p95s in milliseconds. Order and bound columns are B/A ratios.
-
-| Metric | A | B | Ratio | AB | BA | Lower | Upper | Calibration |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Wall (s) | 120.3884 | 120.6432 | 1.0072 | 1.0051 | 0.9842 | 0.9908 | 1.0248 | Within 3% |
-| Coordinator CPU (s) | 22.4959 | 22.5911 | 1.0053 | 1.0044 | 1.0033 | 1.0012 | 1.0099 | Within 5% |
-| Routine save p95 (ms) | 92.64 | 84.76 | 0.9150 | 1.2504 | 0.8307 | 0.8307 | 1.5219 | Inconclusive |
-| Restore p95 (ms) | 246.52 | 259.29 | 1.0518 | 1.0285 | 1.0306 | 0.9718 | 1.0893 | Inconclusive |
-
-Both orders and both one-sided 95% bounds must fall between 1/1.05
-and 1.05 for each latency. Save p95 was higher in the second position
-in both orders, by 25.0% for AB and 20.4% for BA (the reciprocal of the
-BA ratio). Restore p95 differed by 12.77 ms. Both restore order ratios
-were in range, but the upper bound exceeded 1.05. The pooled p95 ratio
-uses both full samples and can differ from both order ratios.
-
-Each order has three pairs and 51 observations per arm. Nearest-rank
-p95 selects the third slowest value within each order and the sixth
-slowest overall. Resampling keeps the paired blocks intact. The summary
-alone cannot distinguish a few isolated stalls from a consistent position
-effect. Neither pilot measures a storage change or HIP training.
+Checkpoint calibration remains inconclusive. An adequate sample count
+alone cannot resolve order effects or broad uncertainty. Keep all
+observations. Any warm-up must be specified before collecting data.
 
 ### Operator decision
 
-After reviewing the inconclusive latency retest, the operator chose to
-continue investigating and give training throughput higher priority than
-checkpoint latency. Retain [the existing thresholds](contracts/measurement.md#unresolved-thresholds)
-and the baseline. Keep every observation. Mature reads, burst arrivals
-and sustained learning in the final interval still require instrumented
-calibration before candidate timing.
+Continue investigating with priority on training throughput. Retain the
+[existing thresholds](contracts/measurement.md#unresolved-thresholds)
+and keep the reference active until the comparison is qualified.
 
-### Workstation training and checkpoint findings
+### Interpreting training changes
 
-The operator provided a read-only summary of 4,899 live reports. Six
-routine saves took 1,578.166 seconds of 26,175.610 active seconds. The
-earlier interval below comes from subtracting the late interval's time,
-stall seconds, saves and implied step count from the whole observation.
-Rates are rounded. Fresh verdict counts were unavailable throughout.
+Use the [training report](#training-throughput) locally. Compare primary
+rates across disjoint intervals first. Excluding recorded stalls provides
+a sensitivity check. A residual difference needs matched workload data.
+Keep private training totals, timings and raw results off the branch.
 
-| Measurement | Whole | Earlier | Late |
-| --- | ---: | ---: | ---: |
-| Active seconds | 26,175.61 | 17,453.36 | 8,722.25 |
-| Optimizer steps per active hour | 44,082 | 44,621 | 43,001 |
-| Routine saves | 6 | 4 | 2 |
-| Mean recorded seconds per save | 263.03 | 256.67 | 275.75 |
-| Recorded stall share | 6.03% | 5.88% | 6.32% |
-| Steps per hour excluding recorded stalls, diagnostic only | 46,910 | 47,410 | 45,904 |
-
-Late throughput was 3.63% below the earlier interval. Subtracting the
-recorded pauses leaves a 3.18% difference. The change in stall share
-alone would reduce throughput by about 0.47% at equal work rates outside
-saves. The remaining variation needs matched demand and workload data.
-This single run cannot establish a regression or pass the 97% comparison
-floor. It contains no matched candidate and no fresh verdict rate.
-
-At unchanged work and time outside saves, halving these stalls would
-recover about 13 minutes per observed run and raise throughput by 3.11%.
-This is a sensitivity calculation. The log does not identify the time
-spent on backup, hashing, verification, prior-image rotation or model
-serialization. Measure them separately on matched mature states. Maintain
-the hourly schedule, both independent recovery points and full checks.
-
-The CPU pilot spent 0.85% of replay time saving and 2.21% in final stop.
-Save medians by chronological position were 55.58 and 56.31 ms. The
-corresponding p95s were 87.30 and 108.48 ms. Pair one accounted for
-9 of 12 saves and 10 of 12 restores at or above their respective arm's
-p95. The other slow saves were in pair six and restores in pair four.
-This concentration limits any inference about order or startup. Keep
-all six pairs. Any future warm-up must be specified prospectively.
+Separate database backup, hashing, verification, prior-image rotation
+and model serialization on matched mature states. Maintain the hourly
+schedule, both independent recovery points and full checks.
 
 ### Replay measurement checks
 
-The instrumented replay now reads the indexed `new_verdicts` counter and
-the learner's `optimizer_steps` relative to their opening values. On
-restore it reconciles both against the trace, verdict rows and model
-progress. The previous per-publication row count scanned a covering
-index. In a local SQLite 3.55.0 in-memory probe, the median cost of that
-query grew from 1.44 µs at 1,098 verdicts to 503 µs at 300,000. The indexed
-counter took 1.13 and 1.57 µs respectively. Each median used 12 alternating
-blocks of 200 reads per query. This isolates measurement overhead.
-The workstation training loop and the 204-replay pilot did not use this
-instrumentation. Freeze the revised driver for a new instrumented study.
+Read the indexed fresh verdict counter and the optimizer step counter
+relative to their opening values. Reconcile both against the trace and
+restored work. This avoids scanning the growing verdict table on every
+publication. Freeze the driver again after any instrumentation change.
 
 The physical inventory digest participates in the catalog snapshot and
-membership root. SQLite 3.46.1 and 3.55.0 produced different inventory
-bytes for the same ordered logical fixture rows in a local check. The
-serial controls check all 1,098 recipient IDs and 823 eligible IDs across
-hosts and preserve the pinned root assertion for the original inventory.
-Every run must still reproduce its full roots under exact delivery replay.
-Matched arms must still agree on snapshot and membership.
+membership root. SQLite writers can encode identical fixture rows
+differently. Verify exact recipient and eligible IDs across hosts, and
+the pinned root for its original inventory. Every run must reproduce its
+full roots under delivery replay. Matched arms must agree on membership.
