@@ -9,6 +9,75 @@ from oeis_learn import _native, format6, retained
 from oeis_learn.timing import CoordinatorTiming
 
 
+def test_shared_step_history_matches_every_prefix_and_point(catalog, tmp_path):
+    from random import Random
+    from fixtures.publication import SHORT, evaluated
+    from oeis_learn import compact, publication, training_snapshot as history
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    batch = publication.prepare(*evaluate())
+
+    def replay(shared):
+        path = tmp_path / ("shared" if shared else "original")
+        with closing(_native.Store(path)) as db:
+            owner = publication.Publisher(db, snapshot)
+            ids = owner.publish(batch)
+            view = owner.training()
+            # An aggregate-only predecessor can have no known first-use step.
+            view.sample_batch(Random(1), (2,), 0)
+            db.execute("UPDATE learning_state SET step=1,version=1,used=2")
+            db.execute("UPDATE learning_entries SET used=1")
+            db.execute("UPDATE discovery_totals SET uses=2")
+            db.execute("UPDATE learning_use SET used=1,applied_generation=?,step=1,model_version=1",
+                       (view.generation,))
+            if shared:
+                compact.enable_live_trial(db, steps=True)
+            markers = []
+            for version in range(1, 6):
+                if version == 4:
+                    owner.publish(withdraw=[ids[SHORT]])
+                    view = owner.training()
+                sizes = (2, 2) if version < 4 else (1,)
+                ticket, _ = view.sample_batch(Random(version), sizes, version)
+                assert view.apply(ticket, version, lambda: None)
+                markers.append(history.step_coverage(db))
+            assert markers[0]["first"] == 2
+            columns = {r[1] for r in db.execute("PRAGMA table_info(learning_steps)").fetchall()}
+            assert ("snapshot" in columns, "epoch" in columns) == (not shared, not shared)
+        with closing(_native.Store(path)) as db:
+            for marker in markers[:-1]:
+                history.verify_steps(db, {"step_history": markers[-1]}, {"step_history": marker})
+            points = [history.learning_step(db, i) for i in (1, 6, 3, 5, 2, 4, 7)]
+            assert points[0] is points[-1] is None
+            assert all(points[1:-1])
+            if shared:
+                with pytest.raises(ValueError, match="nonempty"):
+                    compact.enable_live_trial(db, steps=True)
+                for damage in ("UPDATE learning_boundary_v1 SET epoch=epoch+1",
+                               "UPDATE learning_boundary_v1 SET snapshot='other'",
+                               "DELETE FROM learning_boundary_v1"):
+                    db.execute("SAVEPOINT damage")
+                    db.execute(damage)
+                    with pytest.raises(ValueError, match="history"):
+                        history.step_coverage(db)
+                    with pytest.raises(ValueError, match="history"):
+                        history.learning_step(db, 2)
+                    db.execute("ROLLBACK TO damage")
+                    db.execute("RELEASE damage")
+                # Renumber both the support and its uses. Logical verdicts
+                # still resolve, but the ordered bytes in the old chain differ.
+                db.execute("UPDATE learning_supports SET id=id+100")
+                for number, refs in db.execute("SELECT step,refs FROM learning_steps").fetchall():
+                    shifted = b"".join((int.from_bytes(refs[i:i+8], "big")+100).to_bytes(8, "big")
+                                       for i in range(0, len(refs), 8))
+                    db.execute("UPDATE learning_steps SET refs=? WHERE step=?", (shifted, number))
+                with pytest.raises(ValueError, match="history"):
+                    history.verify_steps(db, {"step_history": markers[-1]}, {"step_history": markers[0]})
+            return markers, points
+
+    assert replay(False) == replay(True)
+
+
 def test_inline_parent_rows_preserve_aliases_and_integer_keys():
     parent = dict(structure="x", assignment=["0"], score={"exact": 1, "errors": [0.0, 0.1]})
     search = dict(parents={"a": (parent, {8: parent, 2: parent.copy()})}, tied_parents={"a": [parent]})

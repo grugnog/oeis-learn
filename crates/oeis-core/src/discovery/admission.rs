@@ -68,12 +68,25 @@ mod bindings {
                         "admission requires writer transaction",
                     ));
                 }
-                let mut seen = db
-                    .prepare_cached("SELECT digest,failed FROM proposals_seen WHERE id=?")
+                // The trial changes only the physical spelling. Keep the v1
+                // delivery check (including compression) for both layouts.
+                // Decode after validating the caller's exact lowercase ID.
+                let binary = db
+                    .column_exists(None, "proposals_seen", "ordinal")
                     .map_err(sqlite_error)?;
-                let mut add = db
-                    .prepare_cached("INSERT INTO proposals_seen VALUES(?,?,?)")
-                    .map_err(sqlite_error)?;
+                let (lookup, insert) = if binary {
+                    (
+                        "SELECT lower(hex(digest)),failed FROM proposals_seen WHERE id=unhex(?)",
+                        "INSERT INTO proposals_seen(id,digest,failed) VALUES(unhex(?),unhex(?),?)",
+                    )
+                } else {
+                    (
+                        "SELECT digest,failed FROM proposals_seen WHERE id=?",
+                        "INSERT INTO proposals_seen VALUES(?,?,?)",
+                    )
+                };
+                let mut seen = db.prepare_cached(lookup).map_err(sqlite_error)?;
+                let mut add = db.prepare_cached(insert).map_err(sqlite_error)?;
                 inputs
                     .into_iter()
                     .map(|(id, canonical)| {
