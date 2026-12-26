@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import time
 
 
@@ -202,14 +203,15 @@ def execute(base, mode="paced", *, depth=0, duration=None, audit=False):
         t = time.monotonic()
     stop, used = time.monotonic(), time.process_time()
     if audit:
-        stats["cleanup"] = stop-t
+        stats["startup_cpu"] = cpu
+        stats["cleanup"] = stats["stop"] = stop-t
         stats["first_update"] = next(when-start for when, _, version in trace.points if version)
         stats["clock_resolution"] = time.get_clock_info("monotonic").resolution
         stats["duration"] = duration
         stats["demand"] = [r["cursor"] for r in requests]
         stats["thirds"] = windows(trace.points, start, stop-start, duration)
         stats["demand_exhausted"] = bool(duration and trace.points[-1][0] < start+duration)
-    stats.update(wall=stop-start, cpu=used-cpu, final=stop-t, queue=queue)
+    stats.update(wall=stop-start, cpu=used-cpu, final=run.shutdown_timing["publication_seconds"], queue=queue)
     stats.update(options=options, mode=mode, depth=depth, offered_ids=offered, releases=releases)
     t = time.monotonic()
     resumed = Run(root, state, "cpu", **options)
@@ -252,6 +254,8 @@ def execute(base, mode="paced", *, depth=0, duration=None, audit=False):
         stats["replay"] = trace.replay()
         if stats["roots"] != stats["replay"]:
             raise ValueError(f"delivery replay mismatch {stats['roots']} {stats['replay']}")
+    if audit:
+        stats["cpu_stop"] = used
     return stats
 
 
@@ -347,20 +351,56 @@ def live_trial(base, variant, repeats, updates):
                 checkpoint_phases=[s["phases"] for s in saves])
 
 
+def donor_program(number):
+    """Distinct grammar-compatible structures returning the index on this cut."""
+    if not 0 <= number < 2**16:
+        raise ValueError("structure outside fixture range")
+    terms = [f"(int {bit})" for bit in f"{number:016b}"]
+    while len(terms) > 1:
+        terms = [f"(sub {a} {b})" for a, b in zip(terms[::2], terms[1::2])]
+    return f"(program (return (select (lt $index (int 0)) {terms[0]} $index)))"
+
+
+def grow_entry(base, extra):
+    """Build once per arm and size, outside the measured read processes."""
+    from fixtures.admission import proposal
+    from fixtures.catalog import fixture_catalog
+    from fixtures.drivers import drain_run
+    from oeis_learn.run import Run
+
+    entry = "A000002"
+    root = fixture_catalog(base)({"A000001": [(i, -i) for i in range(24)],
+                                  entry: [(i, i) for i in range(24)]})
+    keys = [(entry, donor_program(i)) for i in range(64)]
+    with Run(root, base / "state", "cpu", seed=8181, fast_workers=1, solver_workers=1, check_workers=2) as run:
+        for start in range(0, 64 + extra, 16):
+            run.archive.enqueue([proposal(i+1, donor_program(i)) for i in range(start, min(start+16, 64+extra))])
+            run.advance_evaluation([])
+            drain_run(run, learn=False)
+        support = run.archive.view.support
+        if len(support) != 64 + extra or not all(key in support for key in keys) or run.worker_failures:
+            raise ValueError("same-entry donor population changed")
+        roots = run.archive.publisher.verify()
+        generation = run.archive.generation + 1
+    return dict(read_keys=keys, fanout=len(support), roots=roots, save_ids=[generation])
+
+
 def read_block(base, operation, repeats):
     """One cold process, followed by warm requests. Leave the OS cache alone."""
     from oeis_learn.run import Run
 
-    keys = [tuple(x) for x in json.loads((base / "report").read_text())["read_keys"]]
+    report = json.loads((base / "report").read_text())
+    keys = [tuple(x) for x in report["read_keys"]]
     start = time.monotonic_ns()
     run = Run(base / "catalog", base / "state", "cpu", seed=8181,
               fast_workers=1, solver_workers=1, check_workers=2)
     try:
+        restore = time.monotonic_ns() - start
         archive = run.archive
-        if len(keys) != 64:
-            raise ValueError("need 64 donor keys")
 
         def read():
+            if operation == "restore":
+                return archive.generation
             if operation == "point":
                 return archive.publisher.verdict(archive.view.support[keys[0]])
             if operation == "donor":
@@ -369,6 +409,14 @@ def read_block(base, operation, repeats):
 
         value = read()
         cold = time.monotonic_ns()-start
+        if (archive.generation != report["save_ids"][-1] or archive.rejected
+                or archive.publisher.verify() != report["roots"]):
+            raise ValueError("independent restore lost the durable cut")
+        if operation != "restore" and (len(keys) != 64 or len(set(keys)) != 64):
+            raise ValueError("need 64 distinct donor keys")
+        if "fanout" in report and (len({entry for entry, _ in keys}) != 1
+                                  or len(archive.view.support) != report["fanout"]):
+            raise ValueError("changed donor cut")
         root = _digest(value)
         warm = []
         for _ in range(repeats):
@@ -377,7 +425,8 @@ def read_block(base, operation, repeats):
             warm.append(time.monotonic_ns()-before)
             if value != answer:
                 raise ValueError("changed warm read")
-        return dict(cold=cold, warm=warm, keys=_digest(keys), result=root)
+        return dict(cold=cold, warm=warm, restore=restore, pid=os.getpid(),
+                    keys=_digest(keys), result=root, fanout=len(archive.view.support))
     finally:
         run.close()
 
@@ -392,10 +441,18 @@ if __name__ == "__main__":
     if sys.argv[2] == "read":
         (base / "read.json").write_text(json.dumps(read_block(base, **settings)))
         sys.exit(0)
-    report = live_trial(base, **settings) if sys.argv[2] == "live" else execute(base, sys.argv[2], **settings)
+    if sys.argv[2] == "grow":
+        report = grow_entry(base, **settings)
+    elif sys.argv[2] == "live":
+        report = live_trial(base, **settings)
+    else:
+        report = execute(base, sys.argv[2], **settings)
     report['revision'] = _native.build_revision()
     child = resource.getrusage(resource.RUSAGE_CHILDREN)
+    process = time.process_time()
+    if "cpu_stop" in report:
+        report["after_cpu"] = process - report.pop("cpu_stop")
     report.update(children=child.ru_utime + child.ru_stime,
-                  child_peak_kib=child.ru_maxrss, process=time.process_time(),
+                  child_peak_kib=child.ru_maxrss, process=process, pid=os.getpid(),
                   peak_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     (base / "report").write_text(json.dumps(report))

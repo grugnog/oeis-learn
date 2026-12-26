@@ -157,12 +157,18 @@ def _metrics(spec, blocks):
         return rates
     result = dict(wall=wall, cpu=1000*whole_cpu/sum(row["resolved"] for row in blocks),
                   cpu_per_attempt=1000*whole_cpu/sum(len(row["offered_ids"]) for row in blocks),
-                  save=[row["routine"] for row in blocks], restore=[row["restore"] for row in blocks])
+                  save=[t for row in blocks for t in row["saves"][:-1]], restore=[row["restore"] for row in blocks])
     if spec["reads"]:
-        for operation in ("point", "donor"):
-            samples = [r["reads"][operation] for r in blocks]
-            result[operation+"_cold"] = [r["cold"] for r in samples]
-            result[operation+"_warm"] = [value for r in samples for value in r["warm"]]
+        result.update(_read_metrics(blocks))
+    return result
+
+
+def _read_metrics(blocks):
+    result = {}
+    for operation in ("point", "donor"):
+        samples = [r["reads"][operation] for r in blocks]
+        result[operation+"_cold"] = [r["cold"] for r in samples]
+        result[operation+"_warm"] = [value for r in samples for value in r["warm"]]
     return result
 
 
@@ -187,6 +193,26 @@ def _valid_thirds(row):
     return True
 
 
+def _reader_error(row, reference, extra):
+    resolution = row["clock_resolution"]
+    if row["extra"] != extra or not math.isfinite(resolution) or resolution <= 0:
+        return held("wrong read workload or clock")
+    if not row["start"] or row["start"] != reference["start"]:
+        return held("changed starting cut")
+    for kind in ("point", "donor"):
+        read = row["reads"][kind]
+        if (read["fanout"] != 64 + extra or len(read["warm"]) != 8 or not read["keys"] or not read["result"]
+                or any(type(t) is not int or t * .05 <= 1e9 * resolution
+                       for t in [read["cold"], read["restore"], *read["warm"]])
+                or read["restore"] >= read["cold"]):
+            return held("incomplete read block")
+        for key in ("result", "keys"):
+            if read[key] != reference["reads"][kind][key]:
+                return dict(decision="regression", reason=f"different {kind} read {key}")
+    if row["reads"]["point"]["keys"] != row["reads"]["donor"]["keys"]:
+        return held("different requested page")
+
+
 def reduce_stratum(rows, spec, *, count, repeat, calibration):
     from scripts.profile_report import storage_mismatches
     observations = {}
@@ -200,43 +226,49 @@ def reduce_stratum(rows, spec, *, count, repeat, calibration):
             if (row["pair"], row["position"], row["block"], row["arm"]) != (
                     pair, position, block, position ^ (pair % 2)):
                 return held("missing, duplicated or out-of-order block")
-            if (row["duration"] != spec["duration"] or row["mode"] != spec["mode"]
-                    or row.get("depth", 0) != spec.get("depth", 0)):
-                return held("wrong workload")
-            starts.add((row["start"], row["schedule"], row["device"]))
-            if len(starts) != 1:
-                return held("changed starting cut, trace or device")
-            resolution = row["clock_resolution"]
-            if not math.isfinite(resolution) or resolution <= 0:
-                return held("missing monotonic resolution")
-            readings = row["saves"] + [row["restore"]]
-            if spec["reads"]:
-                for kind in ("point", "donor"):
-                    read = row["reads"][kind]
-                    if not read["keys"] or not read["result"] or len(read["warm"]) != 8:
-                        return held("incomplete read block")
-                    readings.extend(t / 1e9 for t in [read["cold"], *read["warm"]])
-            if any(t*0.05 <= resolution for t in readings):
-                return held("clock cannot resolve the 5% tail margin")
-            if row["final_steps"] < 1:
-                return held("no applied update after routine save")
-            if not _valid_thirds(row):
-                return held("invalid time or work thirds")
-            if position:
-                a, b = rows[index-repeat], row
-                errors = storage_mismatches(a, b)
-                if errors:
-                    failure = any(token in reason for token in ("replay", "verdicts", "membership", "release",
-                                  "offered_ids", "undrained", "missing durable") for reason in errors)
-                    return dict(decision="regression" if failure else "inconclusive", reason=", ".join(errors))
+            if "extra" in spec:
+                error = _reader_error(row, rows[0], spec["extra"])
+                if error:
+                    return error
+            else:
+                if (row["duration"] != spec["duration"] or row["mode"] != spec["mode"]
+                        or row.get("depth", 0) != spec.get("depth", 0)):
+                    return held("wrong workload")
+                starts.add((row["start"], row["schedule"], row["device"]))
+                if len(starts) != 1:
+                    return held("changed starting cut, trace or device")
+                resolution = row["clock_resolution"]
+                if not math.isfinite(resolution) or resolution <= 0:
+                    return held("missing monotonic resolution")
+                readings = row["saves"] + [row["restore"]]
                 if spec["reads"]:
-                    for op in ("point", "donor"):
-                        for key in ("result", "keys"):
-                            if a["reads"][op][key] != b["reads"][op][key]:
-                                return dict(decision="regression", reason=f"different {op} read {key}")
+                    for kind in ("point", "donor"):
+                        read = row["reads"][kind]
+                        if not read["keys"] or not read["result"] or len(read["warm"]) != 8:
+                            return held("incomplete read block")
+                        readings.extend(t / 1e9 for t in [read["cold"], *read["warm"]])
+                if any(t*0.05 <= resolution for t in readings):
+                    return held("clock cannot resolve the 5% tail margin")
+                if row["final_steps"] < 1:
+                    return held("no applied update after routine save")
+                if not _valid_thirds(row):
+                    return held("invalid time or work thirds")
+                if position:
+                    a, b = rows[index-repeat], row
+                    errors = storage_mismatches(a, b)
+                    if errors:
+                        failure = any(token in reason for token in ("replay", "verdicts", "membership", "release",
+                                      "offered_ids", "undrained", "missing durable") for reason in errors)
+                        return dict(decision="regression" if failure else "inconclusive", reason=", ".join(errors))
+                    if spec["reads"]:
+                        for op in ("point", "donor"):
+                            for key in ("result", "keys"):
+                                if a["reads"][op][key] != b["reads"][op][key]:
+                                    return dict(decision="regression", reason=f"different {op} read {key}")
             if block == repeat-1:
                 group = rows[index-repeat+1:index+1]
-                for metric, value in _metrics(spec, group).items():
+                values = _read_metrics(group) if "extra" in spec else _metrics(spec, group)
+                for metric, value in values.items():
                     observations.setdefault(metric, []).append(dict(
                         pair=pair, arm=row["arm"], position=position, stratum=row["stratum"],
                         value=value, build=row["build"]))

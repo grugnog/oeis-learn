@@ -302,7 +302,14 @@ def capacity_control(directory, length):
 
 def measure(python, directory, mode, *, settings=None, env=None):
     """Use a fresh process per arm. Sample outside its charged CPU clocks."""
+    import resource
+
+    def reaped():
+        children = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return children.ru_utime + children.ru_stime
+
     samples = []
+    before = reaped()
     start = time.monotonic_ns()
     with (directory / "log").open("xb") as log, subprocess.Popen(
             [python, "-m", "fixtures.storage_replay", str(directory), mode, json.dumps(settings or {})], env=env,
@@ -328,11 +335,13 @@ def measure(python, directory, mode, *, settings=None, env=None):
             raise
     if proc.returncode:
         raise ValueError((directory / "log").read_text()[-2000:])
+    independent = reaped() - before
     row = json.loads((directory / "report").read_text())
     if mode == "live":
         row["space"] = live_space(directory / "state")
-    saves = [ns / 1e9 for ns in row["save_ns"]] if mode == "live" else [row["routine"], row["final"]]
-    row.update(tree_cpu=row["process"] + row["children"], samples=samples,
+    saves = [ns / 1e9 for ns in row["save_ns"]] if "save_ns" in row else [row["routine"], row["final"]]
+    tree = row["process"] + row["children"]
+    row.update(tree_cpu=tree, independent_cpu=independent, exit_cpu=independent-tree, samples=samples,
                peak_bytes=max(s[1] for s in samples), minimum_free=min(s[2] for s in samples),
                device=directory.stat().st_dev, saves=saves)
     return row
@@ -401,6 +410,7 @@ def freeze(output, python, candidate, seconds, repeat, pairs, *, env):
             raise ValueError(f"unmatched {field}")
     tests = Path(__file__).resolve().parents[1] / "tests"
     scripts = [Path(__file__), Path(__file__).with_name("compare_storage.py"),
+               Path(__file__).with_name("profile_workload.py"), Path(__file__).with_name("profile_report.py"),
                *[tests / "fixtures" / (name+".py") for name in ("storage_replay", "drivers", "catalog", "admission")]]
     strata = {}
     for mode in ("paced", "burst"):
@@ -409,7 +419,8 @@ def freeze(output, python, candidate, seconds, repeat, pairs, *, env):
                 key = f"{mode}/{depth}/{window}"
                 strata[key] = dict(mode=mode, depth=depth, duration=seconds if window == "time" else None,
                                    reads=bool(depth and window == "work"))
-    return dict(version=1, arms=[a, b], machine=fingerprint(platform.uname()._asdict()),
+    strata.update({f"read/{extra}": dict(extra=extra) for extra in (1, 100, 10000)})
+    return dict(version=2, arms=[a, b], machine=fingerprint(platform.uname()._asdict()),
                 cpus=sorted(os.sched_getaffinity(0)), device=output.parent.stat().st_dev,
                 cache="cold application process, unmanaged OS page cache", strata=strata,
                 repeat=repeat, pairs=pairs, seed=8181, order="alternating AB BA", draws=10000,
@@ -474,19 +485,45 @@ def throttle():
         return None
 
 
+def reader_cut(python, directory, extra, env):
+    """Prepare one immutable logical cut per fan-out and build."""
+    with (directory / "log").open("xb") as log:
+        subprocess.run([python, "-m", "fixtures.storage_replay", str(directory), "grow",
+                        json.dumps(dict(extra=extra))], check=True, env=env, stdout=log, stderr=log)
+
+
+def _reader(python, directory, operation, env):
+    params = json.dumps(dict(operation=operation, repeats=0 if operation == "restore" else 8))
+    with (directory / "log").open("ab") as log:
+        subprocess.run([python, "-m", "fixtures.storage_replay", str(directory), "read", params],
+                       check=True, env=env, stdout=log, stderr=log)
+    return json.loads((directory / "read.json").read_text())
+
+
+def reader_observation(python, directory, extra, env):
+    before = throttle()
+    cut = json.loads((directory / "report").read_text())
+    if cut["fanout"] != 64 + extra:
+        raise ValueError("wrong number of unrelated donors")
+    reads = {kind: _reader(python, directory, kind, env) for kind in ("point", "donor")}
+    return dict(reads=reads, extra=extra, start=fingerprint(cut["roots"]), revision=cut["revision"],
+                device=directory.stat().st_dev, clock_resolution=time.get_clock_info("monotonic").resolution,
+                throttle_before=before, throttle_after=throttle())
+
+
 def observe(python, directory, spec, env):
     """Run one fixed cut. A cold point and a cold page require distinct processes."""
     before = throttle()
     row = measure(python, directory, spec["mode"], env=env,
                   settings=dict(audit=True, depth=spec["depth"], duration=spec["duration"]))
     row.update(throttle_before=before, throttle_after=throttle(), reads={})
+    reopened = _reader(python, directory, "restore", env)
+    row["in_process_restore"] = row["restore"]
+    row["restore"] = reopened["restore"] / 1e9
+    row["independent_restore"] = reopened["pid"]
     if spec["reads"]:
         for kind in ("point", "donor"):
-            params = json.dumps(dict(operation=kind, repeats=8))
-            with (directory / "log").open("ab") as log:
-                subprocess.run([python, "-m", "fixtures.storage_replay", str(directory), "read", params],
-                               check=True, env=env, stdout=log, stderr=log)
-            row["reads"][kind] = json.loads((directory / "read.json").read_text())
+            row["reads"][kind] = _reader(python, directory, kind, env)
     return row
 
 
@@ -504,7 +541,7 @@ def matrix(output, candidate, seconds, repeat, pairs, calibration):
             raise ValueError("unresolved calibration, keep the reference and investigate")
     output.mkdir(mode=0o700)
     (output / "design.json").write_text(json.dumps(design, sort_keys=True))
-    with (output / "raw.jsonl").open("x") as out:
+    with (output / "raw.jsonl").open("x") as out, tempfile.TemporaryDirectory(dir=output) as cuts:
         for stratum, spec in design["strata"].items():
             for pair in range(pairs if calibration else 6):
                 for position in range(2):
@@ -515,8 +552,15 @@ def matrix(output, candidate, seconds, repeat, pairs, calibration):
                                    stratum=stratum, design=fingerprint(design),
                                    build=fingerprint(design["arms"][index]), calibration=not bool(calibration))
                         try:
-                            with tempfile.TemporaryDirectory(dir=output) as directory:
-                                row = observe(interpreters[index], Path(directory), spec, env)
+                            if "extra" in spec:
+                                cut = Path(cuts) / f"{index}-{spec['extra']}"
+                                if not cut.exists():
+                                    cut.mkdir()
+                                    reader_cut(interpreters[index], cut, spec["extra"], env)
+                                row = reader_observation(interpreters[index], cut, spec["extra"], env)
+                            else:
+                                with tempfile.TemporaryDirectory(dir=output) as directory:
+                                    row = observe(interpreters[index], Path(directory), spec, env)
                             if row["revision"] != design["arms"][index]["revision"]:
                                 raise ValueError("running a different wheel")
                         except BaseException as exc:

@@ -902,8 +902,20 @@ def storage_work_errors(row):
         errors.append("missing or reset clock")
     if row["cpu"] > row["process"] or abs(row["process"] + row["children"] - row["tree_cpu"]) > 1e-6:
         errors.append("unreconciled tree cpu")
-    if row["cleanup"] > row["wall"] or row["cleanup"] > row["saves"][-1]:
+    if row["cleanup"] > row["wall"] or row["cleanup"] > row.get("stop", row["saves"][-1]):
         errors.append("cleanup missing from final save or clock")
+    if "independent_cpu" in row:
+        # The parent reaps the *whole* tree including interpreter shutdown.
+        # getrusage reports microseconds, process_time can have finer resolution.
+        extra = [row.get(k) for k in ("startup_cpu", "after_cpu", "independent_cpu", "exit_cpu")]
+        if (any(type(v) not in (int, float) or not isfinite(v) or v < 0 for v in extra)
+                or abs(row["startup_cpu"] + row["cpu"] + row["after_cpu"] - row["process"]) > 1e-6
+                or abs(row["tree_cpu"] + row["exit_cpu"] - row["independent_cpu"]) > 1e-5):
+            errors.append("independent CPU accounting mismatch")
+        if (not row.get("independent_restore") or row["independent_restore"] == row.get("pid")
+                or row.get("routine") != row["saves"][0] or row.get("final") != row["saves"][-1]
+                or not isfinite(row["stop"]) or not row["final"] <= row["stop"] <= row["wall"]):
+            errors.append("missing independent restore or invalid save clock")
     if row["duration"] is not None and (row.get("demand_exhausted", True)
                                          or row["duration"] <= 0 or row["duration"] > row["wall"]):
         errors.append("insufficient continuing demand")

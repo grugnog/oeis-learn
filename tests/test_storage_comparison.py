@@ -106,6 +106,66 @@ def test_trial_rate_window_and_own_order_replay():
     assert "replay" in assess()["reason"]
 
 
+def test_process_accounting_and_real_save_samples():
+    from scripts.compare_storage import _metrics
+    from scripts.profile_workload import storage_work_errors
+
+    row = dict(observation(0, 0, timed=False), independent_cpu=1.1, exit_cpu=.2, startup_cpu=.1,
+               after_cpu=.2, stop=.25, independent_restore=99, save_ids=[1, 2, 3],
+               saves=[.1, .08, .12], cleanup=.25, final=.12)
+    assert not storage_work_errors(row)
+    assert _metrics(dict(duration=None, reads=False), [row])["save"] == [.1, .08]
+    for change in (dict(cpu=.6), dict(tree_cpu=1.), dict(independent_cpu=.89), dict(after_cpu=None),
+                   dict(children=math.nan), dict(exit_cpu=-.01), dict(final=.25), dict(stop=.1),
+                   dict(saves=[.1, .08, math.inf]), dict(independent_restore=None)):
+        assert storage_work_errors(dict(row, **change)), change
+
+
+def test_same_entry_probe_uses_a_fixed_page_and_distinct_distractors():
+    from fixtures.storage_replay import donor_program
+    programs = [donor_program(i) for i in range(10064)]
+    assert len(set(programs)) == 10064
+    for extra in (1, 100, 10000):
+        assert [donor_program(i) for i in range(64 + extra)][:64] == programs[:64]
+
+
+def test_read_blocks_cannot_mix_sizes_or_pool_warm_and_cold():
+    from scripts.compare_storage import reduce_stratum
+    spec = {"extra": 100}
+    rows = [dict(pair=pair, position=pos, arm=pos ^ (pair % 2), block=0, stratum="read/100",
+                 extra=100, start="same", build="same", clock_resolution=1e-9,
+                 reads={key: dict(keys="k", result=key, cold=500, restore=400, fanout=164, warm=[100]*8)
+                        for key in ("point", "donor")}) for pair in range(6) for pos in range(2)]
+    def reduce():
+        return reduce_stratum(rows, spec, count=12, repeat=1, calibration=True)
+    result = reduce()
+    assert not result["pass"]
+    assert result["metrics"]["point_cold"]["samples_per_arm"] == 6
+    assert result["metrics"]["donor_warm"]["samples_per_arm"] == 48
+    read = rows[-1]["reads"]["donor"]
+    for key, change in (("warm", [0]*8), ("fanout", 163), ("cold", math.nan), ("restore", 501)):
+        before = read[key]
+        read[key] = change
+        assert reduce()["decision"] == "inconclusive"
+        read[key] = before
+    read["result"] = "different"
+    assert reduce()["decision"] == "regression"
+
+
+@pytest.mark.serial
+def test_cold_readers_reopen_the_same_entry_and_its_real_checkpoint(tmp_path):
+    import sys
+    from scripts.profile_storage import live_env, reader_cut, reader_observation
+
+    env = live_env()
+    reader_cut(sys.executable, tmp_path, 1, env)
+    sample = reader_observation(sys.executable, tmp_path, 1, env)
+    for record in sample["reads"].values():
+        assert record["fanout"] == 65
+        assert record["restore"] > 0 and record["cold"] > record["restore"]
+        assert len(record["warm"]) == 8 and min(record["warm"]) > 0
+
+
 def test_incomplete_tails_block_good_scalars():
     from scripts.compare_storage import reduce_stratum
     rows = [observation(i, pair, timed=False) for pair in range(12) for i in range(2)]
@@ -307,6 +367,10 @@ def test_end_to_end_cpu_control(tmp_path, depth, mode, duration):
     assert row["maint_done"] and row["cleanup"] > 0
     assert row["retained_saves"] == int(bool(depth))
     assert row["tree_cpu"] > row["cpu"] > 0
+    assert row["independent_restore"] and row["independent_cpu"] >= row["tree_cpu"] - .00001
+    assert row["stop"] >= row["final"] > 0
+    from scripts.profile_workload import storage_work_errors
+    assert not [e for e in storage_work_errors(row) if "demand" not in e]
     if duration:
         assert sum(t["seconds"] for t in row["thirds"]) == pytest.approx(duration)
     else:
