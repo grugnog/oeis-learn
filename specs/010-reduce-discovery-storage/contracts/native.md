@@ -143,6 +143,16 @@ version, register range, persisted length and checksum. Verify the same
 result in the oracle and the native path. The [calibration](../research.md#estimator-calibration)
 motivates this candidate. SC-010 governs selection.
 
+The experimental codec encodes the seven bytes `hll-v1\0`, precision
+byte 15, a two-byte big-endian UTF-8 period length, the nonempty period,
+32,768 register bytes and the 32-byte SHA-256 of all preceding bytes.
+Reject extra bytes, ranks above 50 or a different period. Sum the dense
+denominator in integer units of 2⁻⁵⁰ before converting to binary64.
+Multiply the correction factor by m² and divide by that denominator.
+The observer also charges both metadata copies to the 64 KiB budget.
+Only disposable trials can create this state until staged conversion
+and recovery are qualified.
+
 The owner updates the estimate once per observed draw. Snapshot it
 with the exact sample, counters and RNG at the same frozen cut. In
 estimated mode bypass both [per-key admission and promotion](../../../crates/oeis-core/src/discovery/admission.rs).

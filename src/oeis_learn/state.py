@@ -504,7 +504,8 @@ class RecoveryPoints:
                     if "retry_seed" in bundle:
                         restore_retry_seed(bundle, rng["search"])
                     restore_allocation(bundle, summary, rng["search"])
-                    novelty.Novelty(bundle.get("random_proposals")).attach(probe.archive)
+                    novelty.Novelty.restore(bundle.get("random_proposals"),
+                                            summary.get("random_proposals")).attach(probe.archive)
                     probe.restore(bundle, summary, probe)
                 else:
                     # A historical scoring bundle can omit search state.

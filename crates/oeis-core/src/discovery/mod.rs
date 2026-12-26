@@ -24,6 +24,7 @@ pub mod schedule;
 pub mod session;
 #[cfg(feature = "pyo3")]
 pub(crate) mod store;
+pub mod variety;
 pub mod workers;
 #[cfg(feature = "pyo3")]
 use pyo3::prelude::*;

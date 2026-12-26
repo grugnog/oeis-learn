@@ -1163,8 +1163,19 @@ class CurrentArchive(_ArchiveSession):
     def publish(self, bundle, progress, elapsed, *, reuse_learner=False):
         records = self.points._records()
         n = int(records[0].name[:16]) + 1 if records else 1
-        with publication_transaction(self.db):
-            _native.promote_templates(self.db, n)
+        observer = bundle.get("random_proposals") or {}
+        if "template_method" in observer or "template_variety" in observer:
+            # The owner just froze both the snapshot and the summary. Do
+            # not rebuild its potentially large context heap on every save.
+            from .novelty import ESTIMATOR
+            metadata = progress.get("random_proposals", {}).get("variety", {})
+            if (observer.get("template_method") != ESTIMATOR or metadata.get("method") != ESTIMATOR
+                    or metadata.get("period") != observer.get("template_period")
+                    or not isinstance(observer.get("template_variety"), bytes)):
+                raise ValueError("incompatible template reporting snapshot")
+        else:
+            with publication_transaction(self.db):
+                _native.promote_templates(self.db, n)
         summary = dict(progress, save_generation=n, elapsed_seconds=elapsed(),
                        catalog_reference=str(self.catalog.resolve()))
         with publication_transaction(self.db):

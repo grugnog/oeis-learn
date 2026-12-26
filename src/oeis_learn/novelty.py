@@ -11,6 +11,7 @@ from . import _native
 from .tested import encode
 
 POLICY_VERSION = "random-novelty/v3"
+ESTIMATOR = "hll-v1"
 # Frozen pre-fit normalization for v3 keys. Changes to discovery or its
 # revocations must never change how a saved draw is recognized.
 LOOP_RULES = ("compact", "commute")
@@ -19,6 +20,21 @@ SIZE_BUDGET = {"min": 4, "max": 128, "exponential_mean": 16}
 MAX_ENTRIES = 8192
 MAX_BYTES = 8 << 20
 TEMPLATE_KEY = re.compile("[0-9a-f]{64}")
+
+
+def estimate_metadata(period):
+    return dict(method=ESTIMATOR, period=period, estimated=True,
+                scope="independent pre-fit templates",
+                validation="experimental, no per-run error guarantee")
+
+
+def check_estimate_size(period, blob):
+    # Include both metadata copies and reserve the largest possible u128
+    # representation for the bounded value. The context sample is unchanged.
+    metadata = dict(template_method=ESTIMATOR, template_period=period,
+                    variety=estimate_metadata(period), estimated_canonical_submissions=2**128-1)
+    if len(blob) + len(encode(metadata)) > 65536:
+        raise ValueError("template estimate and metadata exceed 64 KiB")
 
 
 def template_term(period, key):
@@ -32,6 +48,8 @@ def commitment(period, count, value):
 
 
 def verify_templates(saved, db, generation):
+    if "template_method" in saved or "template_variety" in saved:
+        raise ValueError("estimated template history requires a compatible staged reader")
     period = saved["template_period"]
     # Only lowercase hex keys can take this path. Keep the exact JSON bytes
     # through the opening quote and use the ordinary encoder for other keys.
@@ -68,19 +86,50 @@ class Novelty:
         self.template_count = 0
         self.template_sum = 0
         self.saved_membership = {k: v for k, v in saved.items() if k.startswith("template_")}
+        self.variety = None
+        if "template_method" in saved or "template_variety" in saved:
+            if (saved.get("template_method") != ESTIMATOR
+                    or set(self.saved_membership) != {"template_period", "template_method", "template_variety"}
+                    or not isinstance(saved["template_variety"], bytes)
+                    or not isinstance(saved["template_period"], str) or not saved["template_period"]):
+                raise ValueError("unsupported or mixed template reporting method")
+            check_estimate_size(self.period, saved["template_variety"])
+            self.variety = _native.TemplateVariety(self.period, saved["template_variety"])
         for key in saved.get("history", ()):
             self.remember(key, self.fingerprint(key))
+
+    @classmethod
+    def experimental_estimate(cls, period):
+        """Fresh disposable comparisons only. No implicit change of an existing period."""
+        observer = cls()
+        observer.period = period
+        observer.variety = _native.TemplateVariety(period)
+        check_estimate_size(period, observer.variety.snapshot())
+        return observer
+
+    @classmethod
+    def restore(cls, saved, report):
+        observer = cls(saved)
+        if observer.variety is not None:
+            if observer.report() != report:
+                raise ValueError("estimated proposal summary differs from its checkpoint")
+        elif report and ("estimated_canonical_submissions" in report or "variety" in report):
+            raise ValueError("missing estimated proposal checkpoint")
+        return observer
 
     def attach(self, archive):
         self.archive = archive
         # Future and incomplete generations are still on disk during validation.
-        if archive.generation:
+        if archive.generation and self.variety is None:
             if not {"template_count", "template_digest", "template_period"} <= self.saved_membership.keys():
                 raise ValueError("missing proposal template commitment")
             self.template_count, self.template_sum = verify_templates(
                 self.saved_membership, archive.db, archive.generation)
 
     def record_template(self, digest):
+        if self.variety is not None:
+            self.variety.observe(digest)
+            return
         if _native.record_template(self.archive.db, self.period, digest, self.archive.generation):
             self.template_count += 1
             self.template_sum += template_term(self.period, digest)
@@ -133,26 +182,35 @@ class Novelty:
         self.record_template(sha256(canonical.encode()).hexdigest())
 
     def snapshot(self):
-        return dict(
+        saved = dict(
             policy="observe",
             version=POLICY_VERSION,
             counts=dict(self.counts),
             template_period=self.period,
-            template_count=self.template_count,
-            template_digest=commitment(self.period, self.template_count, self.template_sum),
-            history=[key for _, _, key in self.order],
         )
+        if self.variety is None:
+            saved.update(template_count=self.template_count,
+                         template_digest=commitment(self.period, self.template_count, self.template_sum))
+        else:
+            saved.update(template_method=ESTIMATOR, template_variety=self.variety.snapshot())
+        saved["history"] = [key for _, _, key in self.order]
+        return saved
 
     def report(self):
-        return dict(
+        report = dict(
             policy="observe",
             version=POLICY_VERSION,
             size_budget=SIZE_BUDGET,
             retained_contexts=len(self.order),
             draws_outside_sample=self.counts["outside_sample"],
-            distinct_canonical_submissions=self.template_count,
             **{
                 key: self.counts[key]
                 for key in ("raw_draws", "exact_repeats")
             },
         )
+        if self.variety is None:
+            report["distinct_canonical_submissions"] = self.template_count
+        else:
+            report.update(estimated_canonical_submissions=self.variety.estimate(),
+                          variety=estimate_metadata(self.period))
+        return report

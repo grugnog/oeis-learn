@@ -71,7 +71,8 @@ pub use bindings::register;
 mod bindings {
     use super::*;
     use crate::discovery::store::{sqlite_error, Store};
-    use pyo3::{exceptions::PyValueError, prelude::*};
+    use crate::discovery::variety::Variety;
+    use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
     use rusqlite::{
         params,
         types::{ToSqlOutput::Borrowed, ValueRef},
@@ -149,6 +150,39 @@ mod bindings {
             })
         })
     }
+    // The reporting observer never opens the exact admission tables.
+    #[pyclass]
+    pub struct TemplateVariety(Variety);
+
+    #[pymethods]
+    impl TemplateVariety {
+        #[new]
+        #[pyo3(signature = (period, state=None))]
+        fn new(period: &str, state: Option<&[u8]>) -> PyResult<Self> {
+            let value = match state {
+                Some(bytes) => Variety::decode(period, bytes),
+                None => Variety::new(period),
+            };
+            value.map(Self).map_err(PyValueError::new_err)
+        }
+
+        fn observe(&mut self, key: &str) {
+            self.0.observe(key);
+        }
+
+        fn estimate(&self) -> u128 {
+            self.0.estimate()
+        }
+
+        fn merge(&mut self, state: &[u8]) -> PyResult<()> {
+            self.0.merge(state).map_err(PyValueError::new_err)
+        }
+
+        fn snapshot<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+            PyBytes::new(py, &self.0.encode())
+        }
+    }
+
     #[pyfunction]
     fn record_template(
         py: Python<'_>,
@@ -220,6 +254,7 @@ mod bindings {
         }
     }
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_class::<TemplateVariety>()?;
         m.add_function(wrap_pyfunction!(record_template, m)?)?;
         m.add_function(wrap_pyfunction!(promote_templates, m)?)?;
         m.add_function(wrap_pyfunction!(fit_action, m)?)?;

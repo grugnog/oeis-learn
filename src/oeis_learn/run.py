@@ -217,7 +217,8 @@ class Run:
                     or summary["sequences_solved"] != len(self.archive.entry_ids)):
             raise ValueError("inconsistent saved learner and publication")
         recovered("select_checkpoint")
-        self.novelty = Novelty((bundle or {}).get("random_proposals"))
+        self.novelty = Novelty.restore((bundle or {}).get("random_proposals"),
+                                       (summary or {}).get("random_proposals"))
         self.solver_work_limit = _native.solver_work_limit()
         self.worker_failure_causes = (summary or {}).get("worker_failure_causes") or dict(
             from_generation=gen + 1, solver_wall_timeout=0, worker_loss=0, handler_error=0)

@@ -50,3 +50,46 @@ def test_oracle_rejects_biased_oversized_or_incomplete_results():
     zeros = {k: (0, 32768) for k in SEEDS}
     assert evaluate_cell(zeros, 0)["pass"]
     assert not evaluate_cell({**zeros, SEEDS[-1]: (1, 32768)}, 0)["pass"]
+
+
+def test_native_variety_cross_reader_and_malformed_states():
+    import hashlib
+    import pytest
+    from fixtures.storage_variety import LEGACY, registers, estimate
+    from oeis_learn import _native
+
+    keys = [*LEGACY, "0"*64, "f"*64]
+    def encode(state):
+        head = b"hll-v1\0\x0f\0\x06period"+state
+        return head + hashlib.sha256(head).digest()
+    live = _native.TemplateVariety("period")
+    assert live.snapshot() == encode(bytes(32768))
+    assert live.estimate() == 0
+    second = _native.TemplateVariety("period")
+    for key in keys[::2]:
+        live.observe(key)
+    restored = _native.TemplateVariety("period", live.snapshot())
+    for key in keys[1::2]:
+        restored.observe(key)
+        second.observe(key)
+    live.merge(second.snapshot())
+    expected = registers(keys)
+    assert restored.snapshot() == live.snapshot() == encode(expected)
+    assert live.estimate() == estimate(expected)
+    assert live.snapshot()[-32:].hex() == "f15c980729609c1f714e10d7724662b66eeb5d14e60de5690d37782c06401e60"
+    assert len(live.snapshot()) < 65536
+    for v in (1025, 1024, 1023, 0):
+        state = bytes(v) + bytes([1])*(32768-v)
+        assert _native.TemplateVariety("period", encode(state)).estimate() == estimate(state)
+    blob = live.snapshot()
+    other = _native.TemplateVariety("other").snapshot()
+    for bad in (b"", blob[1:], blob[:-1], blob+b"x", other, b"?" + blob[1:],
+                encode(bytes([51])+bytes(32767)), encode(expected[:-1]), encode(expected+b"x")):
+        with pytest.raises(ValueError):
+            _native.TemplateVariety("period", bad)
+        with pytest.raises(ValueError):
+            live.merge(bad)
+        assert live.snapshot() == blob
+    for bad in (b"key", 1, None):
+        with pytest.raises(TypeError):
+            live.observe(bad)
