@@ -10,13 +10,13 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 
 LIVE_VARIANTS = ("original", "receipts", "steps", "combined", "combined-parallel")
 
 
 def live_space(state, *, fallback=False):
     """Account for the disposable state after the replay process has stopped."""
-    from collections import Counter
     from contextlib import closing
     import re
     import sqlite3
@@ -85,14 +85,138 @@ def live_space(state, *, fallback=False):
     return result
 
 
+def _identifier(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _sample_keys(db, table, columns, count, limit):
+    """Bounded B-tree seeks. Return distinct keys, never large OFFSETs or a random sort."""
+    name = _identifier(table)
+    indexed = set()
+    for index, in db.execute("SELECT name FROM pragma_index_list(?) WHERE NOT partial", (table,)):
+        indexed.add(db.execute("SELECT name FROM pragma_index_info(?) WHERE seqno=0",
+                               (index,)).fetchone()[0])
+    without, = db.execute("SELECT wr FROM pragma_table_list WHERE schema='main' AND name=?",
+                          (table,)).fetchone()
+    if without:
+        keys = [_identifier(c) for c, in db.execute(
+            "SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk", (table,))]
+    else:
+        shadowed = {c.lower() for c in columns}
+        keys = [next((k for k in ("rowid", "_rowid_", "oid") if k not in shadowed), None)]
+        if not keys[0]:
+            raise ValueError("no addressable rowid for sampling")
+    fields = ",".join(keys)
+    rows = {}
+    strata = sorted(indexed & {"entry", "generation", "period"})
+
+    def take(where, params, order, n):
+        sql = f"SELECT {fields} FROM {name} {where} {order} LIMIT ?"
+        for row in db.execute(sql, (*params, min(n, limit - len(rows)))):
+            rows[row] = None
+
+    if count <= limit:
+        take("", (), "", limit)
+    else:
+        width = max(1, limit // 12)
+        # Read from both ends, even when the primary key mixes ASC and DESC.
+        if without:
+            pk, = db.execute("SELECT name FROM pragma_index_list(?) WHERE origin='pk'", (table,)).fetchone()
+            directions = [rev for rev, in db.execute(
+                'SELECT "desc" FROM pragma_index_xinfo(?) WHERE key ORDER BY seqno', (pk,))]
+            for reverse in (False, True):
+                order = ",".join(k + (" DESC" if rev ^ reverse else " ASC")
+                                 for k, rev in zip(keys, directions, strict=True))
+                take("", (), "ORDER BY " + order, width)
+        else:
+            low, = db.execute(f"SELECT {fields} FROM {name} ORDER BY {fields} LIMIT 1").fetchone()
+            high, = db.execute(f"SELECT {fields} FROM {name} ORDER BY {fields} DESC LIMIT 1").fetchone()
+            take("", (), f"ORDER BY {fields}", width)
+            take("", (), f"ORDER BY {fields} DESC", width)
+        # Jump over entire dense groups. Never scan an unindexed column
+        # simply to discover more strata. Keep labels and keys private.
+        for col in strata:
+            field = _identifier(col)
+            for op, order in ((">", "ASC"), ("<", "DESC")):
+                predicate, params = f"{field} IS NOT NULL", ()
+                for _ in range(min(16, max(1, limit // (6*len(strata))))):
+                    if len(rows) >= limit:
+                        break
+                    found = db.execute(f"SELECT {field},{fields} FROM {name} WHERE {predicate} "
+                                       f"ORDER BY {field} {order} LIMIT 1", params).fetchone()
+                    if found is None:
+                        break
+                    rows[found[1:]] = None
+                    predicate, params = f"{field} {op} ?", (found[0],)
+        if not without:
+            for i in range(1, 9):
+                pivot = low + (high - low) * i // 9
+                take(f"WHERE {fields}>=?", (pivot,), f"ORDER BY {fields}", width)
+        # Fill gaps left by overlapping windows, including sparse rowids.
+        if len(rows) < limit:
+            for row in db.execute(f"SELECT {fields} FROM {name} LIMIT ?", (limit,)):
+                rows[row] = None
+                if len(rows) == limit:
+                    break
+    return keys, rows, strata
+
+
+def _field_stats(values):
+    freq = Counter((type(v), v) for v in values if v is not None)
+    sizes = [(len(v if isinstance(v, bytes) else str(v).encode()), n) for (_, v), n in freq.items()]
+    return dict(values=freq.total(), unique=len(freq), bytes=sum(size*n for size, n in sizes),
+                largest=max((size for size, _ in sizes), default=0), max_fanout=max(freq.values(), default=0))
+
+
+def _sample_table(db, table, limit):
+    name = _identifier(table)
+    columns = [col[0] for col in db.execute(f"SELECT * FROM {name} LIMIT 0").description]
+    count, = db.execute(f"SELECT count(*) FROM {name}").fetchone()
+    keys, selected, strata = _sample_keys(db, table, columns, count, limit)
+    # Avoid materializing an oversized payload in Python. Do not count a
+    # truncated value as a duplicate. Report missing coverage explicitly.
+    cap = min(1 << 20, (64 << 20) // (max(1, len(selected)) * len(columns)))
+    query = []
+    for col in map(_identifier, columns):
+        large = f"length(CAST({col} AS BLOB))>{cap}"
+        query.append(f"CASE WHEN {large} THEN NULL ELSE {col} END, {large}")
+    where = " AND ".join(f"{k}=?" for k in keys)
+    sql = f"SELECT {','.join(query)} FROM {name} WHERE {where}"
+    rows, omitted, invalid, nested = [], Counter(), Counter(), {}
+    for key in selected:
+        cells = db.execute(sql, key).fetchone()
+        rows.append(cells[::2])
+        for col, value, large in zip(columns, cells[::2], cells[1::2]):
+            if large:
+                omitted[col] += 1
+            if col not in ("extra", "data") or not isinstance(value, (str, bytes)):
+                continue
+            try:
+                payload = json.loads(value)
+                if isinstance(payload, dict):
+                    for field in ("origin", "attempt", "rewrite", "history", "binding", "prompt",
+                                  "qualification", "assignment", "coverage", "checkpoint", "target"):
+                        if field in payload:
+                            encoded = json.dumps(payload[field], sort_keys=True, separators=(",", ":")).encode()
+                            nested.setdefault(f"{col}.{field}", []).append(encoded)
+            except (ValueError, RecursionError):
+                invalid[col] += 1
+    basis = "all rows" if len(rows) == count else "stratified sample"
+    result = dict(rows=count, sampled=len(rows),
+                  sampling=dict(basis=basis, indexed_strata=strata, omitted=dict(omitted),
+                                invalid_json=dict(invalid), max_cell_bytes=cap),
+                  fields={col: _field_stats(r[i] for r in rows) for i, col in enumerate(columns)},
+                  nested={col: _field_stats(values) for col, values in nested.items()})
+    return result, rows
+
+
 def database_cut(path, *, limit=256, fallback=False):
     """Inspect a disposable, stopped copy in an independent Python process."""
-    from collections import Counter
     from contextlib import closing
     import sqlite3
 
     path = Path(path).absolute()
-    if limit <= 0 or path.is_symlink() or any(
+    if type(limit) is not int or limit <= 0 or path.is_symlink() or any(
             side.exists() and side.stat().st_size for side in
             (path.with_name(path.name + suffix) for suffix in ("-wal", "-journal"))):
         raise ValueError("need a standalone stopped copy and a positive sample size")
@@ -109,22 +233,13 @@ def database_cut(path, *, limit=256, fallback=False):
             except sqlite3.OperationalError as exc:
                 if "no such table" not in str(exc):
                     raise
-        out.update(pages=pages, tables={}, sqlite=sqlite3.sqlite_version,
+        owners = dict(db.execute("SELECT name,tbl_name FROM sqlite_schema WHERE type='index'"))
+        residual = None if pages is None else out["page_count"] * out["page_size"] - sum(pages.values())
+        out.update(pages=pages, tables={}, index_owners=owners, unassigned=residual, sqlite=sqlite3.sqlite_version,
                    compile_options=[row[0] for row in db.execute("PRAGMA compile_options")])
         for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
-            table = '"' + name.replace('"', '""') + '"'
-            sample = db.execute(f"SELECT * FROM {table} LIMIT ?", (limit,))
-            rows = sample.fetchall()
-            fields = {}
-            for i, (column, *_) in enumerate(sample.description):
-                freq = Counter((type(r[i]), r[i]) for r in rows if r[i] is not None)
-                sizes = [len(v if isinstance(v, bytes) else str(v).encode()) * n
-                         for (_, v), n in freq.items()]
-                fields[column] = dict(values=freq.total(), unique=len(freq), bytes=sum(sizes),
-                                      largest=max((s // n for s, n in zip(sizes, freq.values())), default=0),
-                                      max_fanout=max(freq.values(), default=0))
-            result = dict(rows=db.execute(f"SELECT count(*) FROM {table}").fetchone()[0],
-                          sampled=len(rows), fields=fields)
+            result, rows = _sample_table(db, name, limit)
+            fields = result["fields"]
             if pages is None and rows:
                 with closing(sqlite3.connect(":memory:")) as rebuilt:
                     rebuilt.execute(f"PRAGMA page_size={out['page_size']}")

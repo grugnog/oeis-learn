@@ -89,6 +89,14 @@ compression ratio, tail bound or training horizon.
   burst observations. An unknown result does not authorize conversion.
 - In a separate process, use `python -m scripts.profile_storage --database
   "$COPY"` on a standalone, stopped SQLite copy. This reports page and
-  index totals, free pages, sampled value sizes and fan-out. Without
+  index totals, free pages, sampled value sizes and fan-out. The exact
+  row counts and page census may read the entire file. The field sample
+  uses at most 256 rows per table, including both ends, interior rowid
+  windows and indexed entry, generation or period groups where available.
+  These are diagnostic samples. They cannot establish whole-table reuse.
+  `index_owners` assigns indexes to tables and `unassigned` includes free
+  pages. Nested sizes describe canonical JSON encodings of selected fields.
+  They overlap the parent and must never be added to page totals. Check
+  `sampling.omitted` and `invalid_json` for gaps. Without
   dbstat the independent sample rebuild excludes indexes. Compression,
   shared extents and open deleted files require device-level reconciliation.

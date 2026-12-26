@@ -211,7 +211,7 @@ separately from fitted-shape consolidation. Neither may change search.
 
 ## Phase 9 — Integration and rollout
 
-- [ ] T079 [P] Extend `scripts/profile_storage.py` and `tests/test_profile_accounting.py` with bounded stratified sampling across generations and entries, nested event fields, index owners, fan-out and template periods. Test a biased prefix, absent page statistics and a late outlier. Keep measured totals distinct from estimates.
+- [X] T079 [P] Extend `scripts/profile_storage.py` and `tests/test_profile_accounting.py` with bounded stratified sampling across generations and entries, nested event fields, index owners, fan-out and template periods. Test a biased prefix, absent page statistics and a late outlier. Keep measured totals distinct from estimates.
 - [ ] T080 Update `src/oeis_learn/migration_capacity.py`, `scripts/profile_report.py` and `tests/test_migration_capacity.py` per [data-model.md](data-model.md#retention) `Retention.accounting`. Charge exact or estimated reporting, both history replicas, stages, pins and maintenance. Test held-out peaks, unlinked scratch, next-save pressure and unknown horizons.
 
 - [ ] T081 Run all CPU, serial and applicable workstation groups in `tests/README.md`. Compare combined release, baseline and rollback on real disk. Apply US5 to held-out trials including paced CPU and HIP confirmation with learning after a save. Publish only redacted metrics in `specs/010-reduce-discovery-storage/results.md`.

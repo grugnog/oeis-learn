@@ -472,6 +472,70 @@ def test_table_budget_without_dbstat(tmp_path):
     assert path.read_bytes() == before
 
 
+def test_database_cut_samples_generations_entries_and_periods(tmp_path):
+    import json
+    import sqlite3
+    from contextlib import closing
+    from scripts.profile_storage import database_cut
+
+    path = tmp_path / "legacy.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE clean_events(generation,entry,result,extra);
+            CREATE INDEX by_entry ON clean_events(entry);
+            CREATE INDEX by_generation ON clean_events(generation);
+            CREATE TABLE proposal_templates(period,digest,generation,
+                PRIMARY KEY(period,digest)) WITHOUT ROWID;
+        """)
+        for i in range(1000):
+            # A prefix has no coverage of the other entries or late history.
+            entry = "early" if i < 600 else "rare" if i == 613 else "late"
+            extra = json.dumps({"origin": {"private": "same"}, "rewrite":
+                                "last" * 1000 if i == 999 else str(i), "untrusted-key": i})
+            db.execute("INSERT INTO clean_events(rowid,generation,entry,result,extra) VALUES(?,?,?,?,?)",
+                       (2*i-500, i//200, entry, i%2, extra))
+            db.execute("INSERT INTO proposal_templates VALUES(?,?,?)", (f"private-{i//250}", i, 1))
+    before = path.read_bytes()
+    for fallback in (False, True):
+        out = database_cut(path, limit=64, fallback=fallback)
+        events = out["tables"]["clean_events"]
+        assert events["rows"] == 1000 and 5 <= events["sampled"] <= 64
+        assert events["fields"]["entry"]["unique"] == 3
+        assert events["fields"]["generation"]["unique"] == 5
+        assert events["fields"]["result"]["max_fanout"] > 1
+        assert events["nested"]["extra.origin"]["max_fanout"] == events["sampled"]
+        assert events["nested"]["extra.rewrite"]["largest"] >= 4000
+        assert out["tables"]["proposal_templates"]["fields"]["period"]["unique"] == 4
+        assert out["index_owners"]["by_entry"] == "clean_events"
+        assert events["sampling"]["basis"] == "stratified sample"
+        assert "private" not in json.dumps(out) and "untrusted-key" not in json.dumps(out)
+        if out["pages"] is None:
+            assert "sample only" in events["estimate_basis"]
+        else:
+            assert out["page_count"] * out["page_size"] == sum(out["pages"].values()) + out["unassigned"]
+    assert path.read_bytes() == before
+
+
+def test_database_cut_handles_sparse_rows_and_large_fields(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from scripts.profile_storage import database_cut
+
+    path = tmp_path / "copy.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute('CREATE TABLE "odd""name"(id INTEGER PRIMARY KEY, data)')
+        db.executemany('INSERT INTO "odd""name" VALUES(?,?)',
+                       [(-19, None), (5, b"{invalid"), (2**62, b"x" * (2 << 20))])
+        db.execute("CREATE TABLE empty(x)")
+    snap = database_cut(path, fallback=True)
+    cut = snap["tables"]['odd"name']
+    assert cut["sampled"] == 3
+    assert cut["sampling"]["omitted"] == {"data": 1}
+    assert cut["sampling"]["invalid_json"] == {"data": 1}
+    assert snap["tables"]["empty"]["sampled"] == 0
+    assert database_cut(path, limit=1)["tables"]['odd"name']["sampled"] == 1
+
+
 def test_interval_growth_uses_deltas_and_one_reserve():
     from scripts.profile_report import storage_interval, growth_forecast
 
