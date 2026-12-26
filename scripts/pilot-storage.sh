@@ -7,8 +7,9 @@ runtime=()
 devices=()
 if (( $# == 0 )); then
     repeat=2
-elif (( $# == 1 )) && [[ $1 == --hip-throughput ]]; then
+elif (( $# == 1 )) && [[ $1 == --hip-throughput || $1 == --hip-calibrate ]]; then
     mode=hip
+    if [[ $1 == --hip-calibrate ]]; then mode=hip-calibrate; fi
     repeat=1
     runtime=(--runtime=crun)
     devices=(--group-add=keep-groups --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}")
@@ -18,7 +19,7 @@ elif (( $# == 1 )) && [[ $1 == --live ]]; then
 elif (( $# == 1 )) && [[ $1 == --latency ]]; then
     repeat=17  # Six pairs give 102 routine saves and restores per arm.
 else
-    printf 'Usage: %s [--latency | --live | --hip-throughput]\n' "$0" >&2
+    printf 'Usage: %s [--latency | --live | --hip-throughput | --hip-calibrate]\n' "$0" >&2
     exit 2
 fi
 
@@ -58,6 +59,10 @@ podman "${runtime[@]}" run --rm --init --network=none --userns=keep-id "${device
     -e RAYON_NUM_THREADS=1 -e PYTHONHASHSEED=0 \
     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=sha256:$image" \
     --entrypoint /bin/bash "$image" -ec '
+        if [[ $2 == hip-calibrate ]]; then
+            exec python3 -m scripts.profile_storage /out/trial --rate-calibration --accelerator hip \
+                --seconds 36 --waves 336 --burst-waves 576
+        fi
         if [[ $2 == hip ]]; then
             exec python3 -m scripts.profile_storage /out/trial --throughput --accelerator hip
         fi

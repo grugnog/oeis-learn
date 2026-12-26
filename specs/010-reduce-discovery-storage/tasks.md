@@ -85,8 +85,10 @@ processes, two routine checkpoints and fixed-time drain have synthetic
 coverage. These checks establish harness behavior only.
 
 **Reference investigation.** Follow the [operator decision](validation.md#operator-decision).
-T022 remains open for workstation [duration selection](validation.md#select-the-duration-on-the-workstation)
-and qualified calibration. Keep the reference active and the existing
+The [first HIP reference probe](validation.md#hip-reference-observations)
+exhausted two burst traces. T022 remains open for the
+[longer paired rate control](validation.md#paired-hip-rate-calibration)
+and full calibration. Keep the reference active and the existing
 thresholds. Keep the private evidence and previous inconclusive
 checkpoint controls. No HIP or production performance claim follows
 from the synthetic comparison.
@@ -140,9 +142,9 @@ data. **Independent test** Replay repeated, unique and mixed cursors with
 cold caches and failures through training and restore (FR-006–008,
 FR-010–011, FR-014, FR-018–019, SC-003–005, SC-007–009, SC-011).
 
-- [ ] T044 [P] [US3] Add zero-hit, incomplete screen, hidden failure, missing origin scores, changed inputs, eviction and cold restart cases in `tests/test_evaluation_recovery.py`.
+- [X] T044 [P] [US3] Add zero-hit, incomplete screen, hidden failure, missing origin scores, changed inputs, eviction and cold restart cases in `tests/test_evaluation_recovery.py`.
 - [X] T045 [P] [US3] Test legacy compressed retry digests, failed fits, changed delivery, distinct original bindings and stable proposal order in `tests/test_proposal_receipts.py`.
-- [ ] T046 [P] [US3] Exercise origin and binding sharing, independent support, no Cartesian expansion, withdrawal and repair in `tests/test_publication.py` and `tests/test_rewrite_failures.py`. Extend `tests/test_proposal_receipts.py` for cold failed redelivery, altered bytes, codec, outcome and missing history after relocation.
+- [X] T046 [P] [US3] Exercise origin and binding sharing, independent support, no Cartesian expansion, withdrawal and repair in `tests/test_publication.py` and `tests/test_rewrite_failures.py`. Extend `tests/test_proposal_receipts.py` for cold failed redelivery, altered bytes, codec, outcome and missing history after relocation.
 - [ ] T047 [P] [US3] Add counted metadata and batched detail reads, random replay, donor ordering and changed-key cache invalidation in `tests/test_storage_loading.py`. Scale to 10,000 structures on the requested entry, revoke the first and last supplier and check stale generation rejection.
 - [X] T048 [P] [US3] Test step lookup and prefix replay with changed boundaries, renumbered support, withdrawn evidence and sparse earlier coverage in `tests/test_training_snapshot.py` and `tests/test_learning.py`.
 - [ ] T049 [US3] Preserve sparse visible coverage, stable hit order and gap ownership in `crates/oeis-core/src/matching/evaluation.rs` and `crates/oeis-core/src/matching/ranges.rs` per [data-model.md](data-model.md#screen) `Screen.key`, `Screen.coverage` and `Screen.survivors`.
@@ -155,6 +157,11 @@ FR-010–011, FR-014, FR-018–019, SC-003–005, SC-007–009, SC-011).
 - [ ] T056 [US3] Qualify the shared history boundary trial in `crates/oeis-core/src/discovery/history.rs` and `src/oeis_learn/training_snapshot.py` per [data-model.md](data-model.md#step) `Step.boundary` and `Step.receipt`. Verify original chains, exact ordered IDs, older baselines and direct reads across repack and growing history.
 - [ ] T057 [US3] Extend `tests/test_tested_cache.py` and `tests/test_shared_execution.py` for pin overage, restart, eviction, ownership transfer and settlement rollback. In `src/oeis_learn/tested.py`, `src/oeis_learn/evaluation.py` and `crates/oeis-core/src/discovery/work.sql` bound reclaimable data per [data-model.md](data-model.md#retention) `Retention.retirement`. Preserve existing retirement triggers. Count recomputation, journal, request and log growth.
 - [ ] T058 [US3] Use `scripts/profile_storage.py` for individual and combined live, pressure, load and endurance comparisons. Isolate borrowed SQLite reads and contiguous tensor hashing by build with byte parity, including the bounded tensor fallback. Record whole and late rates, save costs and dispositions in `specs/010-reduce-discovery-storage/live.md`.
+
+The T047 baseline counts scalar donor queries, checks random receipts,
+revokes both suppliers and exercises a 10,000-structure metadata
+projection. Keep the task open for the compact batch reader, distinct
+payload counts and changed-key cache checks.
 
 **Live and checkpoint investigation.** The [five-save experiment](live.md)
 compares binary delivery receipts, a shared step boundary and concurrent
@@ -205,8 +212,8 @@ SC-007–010).
 - [ ] T073 [US6] Implement explicit versioned conversion and preflight in `src/oeis_learn/cli.py`, `src/oeis_learn/migration.py` and `src/oeis_learn/migration_stage.py` per [data-model.md](data-model.md#variety) `Variety.transition`. Stream and verify the exact source once, bind the observer separately from optimizer continuation and reject incompatible approvals.
 - [ ] T074 [US6] Validate the observer on save, restore, rollback and export in `src/oeis_learn/state.py` and `src/oeis_learn/novelty.py`. Publish explicit fields in `src/oeis_learn/run.py` and the first migrated summary in `src/oeis_learn/migration.py` per [data-model.md](data-model.md#variety) `Variety.report`. Check old and new status output.
 - [ ] T075 [US6] Maintain transactional first-use accounting on the shared structure in `crates/oeis-core/src/discovery/storage.sql` and `src/oeis_learn/publication.py` per [data-model.md](data-model.md#object) `Object.shape`. Reconcile `src/oeis_learn/attribution.py` before removing the candidate's duplicate fitted-shape set.
-- [ ] T076 [US6] Extend `tests/fixtures/storage_oracle.py` and `tests/test_storage_parity.py` to validate only the approved reporting difference against its own oracle. Mutate sample, draws, retry outcome, credit, pending state and learner separately to verify rejection.
-- [ ] T077 [US6] Add exact, compact exact and estimated arms in `scripts/profile_storage.py` and `tests/fixtures/storage_replay.py`. Test a single primary tree, binary keys with lossless legacy fallback and shared periods in the disposable exact arm. Exercise actual pre-fit independent draws including failures. Time seeding, probes, promotion, training, checkpoint and restore separately. Verify bounded estimated storage.
+- [X] T076 [US6] Extend `tests/fixtures/storage_oracle.py` and `tests/test_storage_parity.py` to validate only the approved reporting difference against its own oracle. Mutate sample, draws, retry outcome, credit, pending state and learner separately to verify rejection.
+- [X] T077 [US6] Add exact, compact exact and estimated arms in `scripts/profile_storage.py` and `tests/fixtures/storage_replay.py`. Test a single primary tree, binary keys with lossless legacy fallback and shared periods in the disposable exact arm. Exercise actual pre-fit independent draws including failures. Time seeding, probes, promotion, training, checkpoint and restore separately. Verify bounded estimated storage.
 - [ ] T078 [US6] Evaluate held-out accuracy, persisted size, repeated streams, real draw replay and speed in `scripts/compare_storage.py`. Record each cell, controls, end-to-end cost and fallback decision in `specs/010-reduce-discovery-storage/validation.md`. Keep private observations off the branch.
 
 **Checkpoint** Preserve exact mode on uncertainty. Test the observer

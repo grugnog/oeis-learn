@@ -146,8 +146,8 @@ bash scripts/pilot-storage.sh --hip-throughput || printf 'HIP probe failed (stat
 ```
 
 This uses the installed wheel, the training accelerator and disposable
-synthetic state. It passes through the render node and KFD only for this
-mode. It does not mount the training save. The six cases cover paced
+synthetic state. Only the two HIP modes pass through the render node
+and KFD. Neither mounts the training save. The six cases cover paced
 and burst arrivals at fresh, 1× and 10× history. The initial five-second
 cut and 64 waves are exploratory. Each trial finishes the common suffix
 and reopens the checkpoint in a separate process. Keep the raw records
@@ -163,6 +163,65 @@ addressing the cause, then freeze the design. This probe cannot qualify
 a candidate, replace paired measurements, or substitute for the separate
 uninterrupted workstation endurance test.
 
+### HIP reference observations
+
+On `bb619ca`, all six records reproduced the original summaries from
+the recorded design and nine matching driver files. The common suffix
+drained to 1,024 fresh verdicts per case. Starting cuts and final
+verdict digests matched across arrival patterns at each age. Each
+trial reproduced its own publication and learning roots. The table
+counts only work completed in five seconds. The last third spans
+1.67 seconds. Save times include both full routine calls, even if one
+fell after the cutoff.
+
+| Arrivals | History | Offers left | Checks / steps | Last third checks / steps | Last completion (s) | Routine saves (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Paced | Fresh | 24 | 640 / 80 | 208 / 26 | 8.07 | 58, 61 |
+| Paced | 1× | 24 | 640 / 80 | 208 / 26 | 7.94 | 59, 238 |
+| Paced | 10× | 24 | 640 / 80 | 240 / 30 | 8.28 | 84, 608 |
+| Burst | Fresh | 0 | 1,024 / 82 | 288 / 23 | 4.00 | 57, 61 |
+| Burst | 1× | 0 | 1,024 / 82 | 160 / 13 | 3.88 | 58, 241 |
+| Burst | 10× | 10 | 864 / 69 | 208 / 22 | 5.69 | 82, 608 |
+
+Two burst trials exhausted demand. The first fresh paced update arrived
+at 1.670 s, just after the first third ended. All paced trials kept up
+with the 40 offers due, so their equal rates only establish delivery at
+the offered pace. The longer second save at 10× warrants investigation.
+One observation per case cannot establish a latency percentile or a
+change in training capacity.
+
+### Paired HIP rate calibration
+
+Run the longer control next on the idle workstation.
+
+```bash
+bash scripts/pilot-storage.sh --hip-calibrate
+```
+
+The launcher locks 36 seconds, 336 paced offers and 576 burst offers.
+Each third now spans 12 seconds. At eight paced offers per second,
+96 are due per third and 48 remain in reserve at the deadline. Bursts
+have additional queued work. Each arm finishes its own identical
+suffix after the cutoff. The input lengths are fixed across ages
+within each arrival pattern.
+
+Six unpaired trials check the revised windows first. Empty thirds,
+exhausted demand or accounting errors hold the run before pairing.
+The launcher estimates remaining time by case from these measurements,
+including setup, drain, verification and independent restore. The 72
+subsequent observations form six adjacent alternating AB/BA pairs in
+each of six cases. The preflight contributes no paired samples.
+
+Inspect `trial/summary.json` in the printed output directory. The
+`routine_in_window` field counts only the seconds that routine saves
+overlapped the timed interval. Check whole and final-third steps and
+fresh checks per hour separately. Both order medians and both bounds
+must be between 0.97 and 1/0.97. Recompute the summary from both sets of
+raw records with `python3 -B -m scripts.compare_storage "$work/trial"`.
+Keep `trial/preflight/`, `trial/design.json`, `trial/raw.jsonl` and
+`pilot.log` together. A stable rate diagnostic still leaves elapsed,
+CPU, latency, cold-read, stopped-copy and endurance checks open.
+
 ## Method
 
 Use two installed environments on the same device for the full study.
@@ -171,7 +230,7 @@ probe. Choose the pair count prospectively from measured noise. Use
 `--accelerator hip` in both commands for a separate HIP study.
 
 ```bash
-common=(--matrix --candidate-python "$OTHER_PYTHON" --pairs 48 --repeat 17 --seconds 5 --waves 64)
+common=(--matrix --candidate-python "$OTHER_PYTHON" --pairs 48 --repeat 17 --seconds 36 --waves 336 --burst-waves 576)
 python -m scripts.profile_storage "$work/aa" "${common[@]}"
 python -m scripts.compare_storage "$work/aa"
 # Continue only with qualified A/A measurements.
@@ -186,8 +245,9 @@ incomplete and changed designs cannot qualify. Retain every excluded
 trial with its reason. Replace a failed pair together in a new campaign.
 Never pool different hosts, builds, ages, devices or arrival patterns.
 
-For a separate stopped-copy study add `--stopped "$cuts"` to the common
-arguments. Provide disjoint `control/` and `held-out/` directories,
+For a separate stopped-copy study replace `--burst-waves 576` with
+`--stopped "$cuts"` and choose one sufficient `--waves` count for both
+arrival patterns. Provide disjoint `control/` and `held-out/` directories,
 each containing a drained disposable `state/`, its matching `catalog/`
 and `fits.json` with one successful proposal per wave in
 [enqueue format](../../tests/fixtures/admission.py). Use distinct new

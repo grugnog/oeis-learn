@@ -1,0 +1,95 @@
+"""Count reference reads independently from the proposed compact reader."""
+
+from contextlib import closing
+from random import Random
+
+import pytest
+
+from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
+from fixtures.storage_replay import donor_program
+from oeis_learn import _native, publication
+
+
+def counted(db, action):
+    db.trace(True)
+    try:
+        result = action()
+    finally:
+        queries = [" ".join(sql.lower().split()) for sql in db.trace(False)]
+    metadata = sum("from current_examples c" in sql for sql in queries)
+    details = sum("select e.binding,p.data from fitted_proposals" in sql for sql in queries)
+    return result, metadata, details
+
+
+def test_random_receipts_and_donors_follow_supplier_changes(catalog, tmp_path):
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        first = publication.prepare(*evaluate())
+        second = publication.prepare(*evaluate(2, origin=LONG))
+        ids = publisher.publish(first)
+        assert publisher.publish(second) == ids
+        view, scans, loads = counted(db, publisher.training)
+        assert scans == 1 and loads == 0
+        assert view.entry_ids == [SHORT, LONG]
+        receipts = {entry: publisher.verdict(identity) for entry, identity in ids.items()}
+        order = Random(10).choices(sorted(ids), k=64)
+        assert [publisher.verdict(ids[e]) for e in order] == [receipts[e] for e in order]
+
+        # Record the cost of the scalar control on a page with repeated keys.
+        page = Random(10).choices([SHORT, LONG], k=64)
+        rows, scans, loads = counted(db, lambda: [view.donor(e, IDENTITY) for e in page])
+        assert rows == [(first["binding"], first["proposals"][0])] * len(page)
+        assert 0 < loads <= len(page) and scans <= len(page)
+        generation = view.generation
+        db.execute("CREATE TABLE revoked_proposals(proposal TEXT PRIMARY KEY, witness TEXT)")
+        db.execute("INSERT INTO revoked_proposals VALUES(?,'first')", (first["proposals"][0]["id"],))
+        # Revoking a supplier alone need not advance the membership generation.
+        publisher.advance_training(view)
+        assert view.generation == generation
+        for e in (SHORT, LONG):
+            assert view.donor(e, IDENTITY) == (second["binding"], second["proposals"][0])
+            assert view.origins[e, IDENTITY] == second["proposals"][0]["id"]
+            assert publisher.verdict(ids[e], surviving_only=True)["proposals"] == second["proposals"]
+        db.execute("INSERT INTO revoked_proposals VALUES(?,'last')", (second["proposals"][0]["id"],))
+        with pytest.raises(ValueError, match="no surviving"):
+            view.donor(SHORT, IDENTITY)
+        publisher.publish(withdraw=[ids[SHORT], ids[LONG]])
+        with pytest.raises(ValueError, match="stale donor"):
+            view.donor(SHORT, IDENTITY)
+        publisher.advance_training(view)
+        assert not view.entry_ids and not view.support and not view.origins
+        with pytest.raises(ValueError, match="withdrawn donor"):
+            view.donor(LONG, IDENTITY)
+
+
+def test_ten_thousand_same_entry_structures_keep_order_and_counted_point_reads(catalog, tmp_path):
+    # Projection-only stress fixture. Reuse a checked source and eligibility
+    # result. Full executable verification belongs to the real reader trials.
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        ids = publisher.publish(publication.prepare(*evaluate()))
+        structures = {donor_program(i): str(i) for i in range(9999)}
+        db.execute("CREATE TEMP TABLE page_keys(structure TEXT, k TEXT PRIMARY KEY)")
+        db.executemany("INSERT INTO page_keys VALUES(?,?)", list(structures.items()))
+        db.execute("""INSERT INTO fitted_evaluations(id,revision,policy,rules,binding,target)
+            SELECT k,revision,policy,rules,json_object('structure',p.structure),'[]'
+            FROM page_keys p JOIN fitted_evaluations e ON e.id=(
+                SELECT evaluation FROM recipient_verdicts WHERE id=?)""", (ids[SHORT],))
+        db.executescript("""
+            INSERT INTO fitted_proposals SELECT k,k,json_object('id',k) FROM page_keys;
+            INSERT INTO origin_summary SELECT k,'fast','A000001','{}',0 FROM page_keys;
+        """)
+        db.execute("""INSERT INTO recipient_verdicts
+            SELECT k,k,v.entry,k,v.result,k FROM page_keys JOIN recipient_verdicts v ON v.id=?""", (ids[SHORT],))
+        db.execute("INSERT INTO current_examples SELECT ?,structure,k FROM page_keys", (SHORT,))
+        db.execute("INSERT INTO learning_use(verdict,offered_generation) SELECT k,1 FROM page_keys")
+        view, scans, loads = counted(db, publisher.training)
+        assert scans == 1 and loads == 0
+        assert list(view.examples[SHORT]) == sorted([IDENTITY, *structures])
+        keys = sorted(structures)
+        for key in (keys[0], Random(10).choice(keys), keys[-1]):
+            row, scans, loads = counted(db, lambda: view.donor(SHORT, key))
+            assert row == ({"structure": key}, {"id": structures[key]})
+            assert scans <= 1 and loads == 1

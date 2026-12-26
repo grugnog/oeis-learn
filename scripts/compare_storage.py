@@ -77,7 +77,7 @@ def paired(rows, metric, *, calibration=False, count=12):
     """Estimate one preselected metric in one stratum after work reconciliation."""
     if metric not in COSTS and metric not in RATES:
         raise ValueError("unknown storage metric")
-    if count not in (12, 24, 48):
+    if count not in (12, 24, 48) and not (calibration and count == 6):
         raise ValueError("invalid preselected count")
     expected = 6 if calibration else count
     tail = metric in TAILS
@@ -215,6 +215,15 @@ def _valid_flow(row, waves):
         left = row["drain_"+key]
         if type(left) is not int or left < 0 or sum(p[key] for p in row["thirds"]) + left != row[total]:
             return False
+    if "routine_windows" in row:
+        windows = row["routine_windows"]
+        if len(windows) != 2 or len(row["saves"]) != 3:
+            return False
+        for i, (start, end) in enumerate(windows):
+            cut = (i+1)*waves//3
+            if (not flow[cut-1][3] <= start < end <= flow[cut][2]
+                    or not math.isclose(end-start, row["saves"][i], rel_tol=0, abs_tol=1e-9)):
+                return False
     if duration is None:
         return row["cutoff"] is None and 0 <= row["drain"] <= row["wall"]
     due, entered, completed = (sum(item[i] < duration for item in flow) for i in (1, 2, 3))
@@ -322,11 +331,50 @@ def reduce_stratum(rows, spec, *, count, repeat, calibration):
         return held(f"incomplete observation {exc}")
 
 
+def assess_rates(directory, design):
+    """A rate-only A/A result can never authorize a candidate comparison."""
+    from scripts.profile_storage import throughput_result, workloads
+    report = dict(diagnostic=True, rates_stable=False)
+    try:
+        cases = workloads(design["seconds"], design["waves"], stopped=False, burst_waves=design["burst_waves"])
+        timed = {name: spec for name, spec in cases.items() if spec.get("duration")}
+        if (design["version"] != 3 or design["purpose"] != "reference rates" or design["strata"] != timed
+                or not 6 <= design["waves"] <= 8192 or not math.isfinite(design["seconds"])
+                or design["seconds"] <= 0 or design["pairs"] != 6 or design["repeat"] != 1
+                or design["stopped"] or design["draws"] != DRAWS or len(design["arms"]) != 2
+                or design["arms"][0] != design["arms"][1]):
+            return dict(report, reason="incomplete reference rate design")
+        probe = directory / "preflight"
+        if json.loads((probe / "design.json").read_text()) != dict(design, purpose="duration diagnostic", pairs=0):
+            return dict(report, reason="changed preflight")
+        rows = [json.loads(line) for line in (probe / "raw.jsonl").read_text().splitlines()]
+        if [r["stratum"] for r in rows] != list(timed):
+            return dict(report, reason="missing or out-of-order preflight")
+        diagnostics = []
+        for row in rows:
+            spec = timed[row["stratum"]]
+            if ("routine_windows" not in row or row["revision"] != design["arms"][0]["revision"]
+                    or row["device"] != design["device"]
+                    or row["accelerator"] != design["accelerator"] or row["held_out"]
+                    or any(row[key] != spec[key] for key in ("duration", "mode", "depth"))):
+                return dict(report, reason="unmatched preflight")
+            diagnostics.append(throughput_result(row, spec["waves"]))
+        report["preflight"] = diagnostics
+        if any(r["issues"] for r in diagnostics):
+            return dict(report, reason="incomplete preflight")
+        verdict = _assess_rows(directory, design, calibration=True)
+    except (KeyError, IndexError, OSError, TypeError, ValueError, ZeroDivisionError) as exc:
+        return dict(report, reason=f"incomplete reference rates {exc}")
+    report["rates_stable"] = verdict.pop("pass")
+    return dict(report, **verdict)
+
+
 def assess_matrix(directory, design, *, calibration):
-    from scripts.profile_storage import fingerprint, workloads
+    from scripts.profile_storage import workloads
     try:
         if (design.get("version") != 3 or design["strata"] != workloads(
-                design["seconds"], design["waves"], stopped=bool(design["stopped"]))):
+                design["seconds"], design["waves"], stopped=bool(design["stopped"]),
+                burst_waves=design.get("burst_waves"))):
             return {"pass": False, "reason": "obsolete or incomplete workload strata"}
         if (not 6 <= design["waves"] <= 8192 or not math.isfinite(design["seconds"])
                 or design["seconds"] <= 0 or design["pairs"] not in (12, 24, 48)
@@ -334,6 +382,11 @@ def assess_matrix(directory, design, *, calibration):
             return {"pass": False, "reason": "invalid workload design"}
     except (KeyError, TypeError, ValueError):
         return {"pass": False, "reason": "incomplete workload strata or settings"}
+    return _assess_rows(directory, design, calibration=calibration)
+
+
+def _assess_rows(directory, design, *, calibration):
+    from scripts.profile_storage import fingerprint
     grouped = {k: [] for k in design["strata"]}
     if not grouped or design["repeat"] <= 0:
         return {"pass": False, "reason": "no strata"}
@@ -343,6 +396,7 @@ def assess_matrix(directory, design, *, calibration):
                 row = json.loads(line)
                 arm = 0 if calibration else row["arm"]
                 if ("excluded" in row or row["calibration"] != calibration
+                        or (design.get("purpose") == "reference rates" and "routine_windows" not in row)
                         or row["design"] != fingerprint(design)
                         or row["accelerator"] != design["accelerator"]
                         or ("extra" not in row and row["held_out"] != (not calibration))
@@ -410,5 +464,8 @@ if __name__ == "__main__":
             frozen = json.loads((args.calibration / "design.json").read_text())
             if frozen != design or not assess_matrix(args.calibration, design, calibration=True)["pass"]:
                 parser.error("unmatched or unresolved reference calibration")
-        report = assess_matrix(args.directory, design, calibration=args.calibration is None)
+        if design.get("purpose") == "reference rates":
+            report = assess_rates(args.directory, design)
+        else:
+            report = assess_matrix(args.directory, design, calibration=args.calibration is None)
     print(json.dumps(report, indent=2, sort_keys=True))

@@ -582,6 +582,7 @@ def sustained(base, mode, depth, duration, waves, held_out, accelerator):
     saves_at = [waves//3, 2*waves//3]
     trace = Trace()
     flow, queue, pauses, save_ids = [], [], [], []
+    routine_windows = []
     start_open = time.monotonic()
     with Run(root, state, accelerator, **options) as run:
         archive = run.archive
@@ -629,7 +630,9 @@ def sustained(base, mode, depth, duration, waves, held_out, accelerator):
             if n in saves_at:
                 before = time.monotonic()
                 run.save()
-                pauses.append(time.monotonic() - before)
+                after = time.monotonic()
+                routine_windows.append([before-start, after-start])
+                pauses.append(after-before)
                 save_ids.append(archive.generation)
                 routine_version = run.writer.version
         final_start = time.monotonic()
@@ -681,7 +684,7 @@ def sustained(base, mode, depth, duration, waves, held_out, accelerator):
                 save_ns=[round(p*1e9) for p in pauses], routine=round(pauses[0]*1e9)/1e9,
                 final=round(pauses[-1]*1e9)/1e9, cleanup=stop-final_start, stop=stop-final_start,
                 restore=restore, clock_resolution=time.get_clock_info("monotonic").resolution,
-                queue=queue, duration=duration, thirds=parts, cutoff=at_cut,
+                queue=queue, duration=duration, thirds=parts, cutoff=at_cut, routine_windows=routine_windows,
                 demand_exhausted=bool(duration and at_cut["completed"] == waves),
                 drain=wall-duration if duration else shutdown["drain_seconds"],
                 drain_checks=checks-sum(p["checks"] for p in parts),

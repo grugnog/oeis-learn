@@ -224,6 +224,68 @@ def test_throughput_scout_never_passes_a_gate():
     assert result["save_samples"] == 2 and result["remaining_at_cutoff"] == 1
     assert throughput_result(dict(row, demand_exhausted=True), 2)["issues"]
     assert throughput_result(dict(row, pending=1), 2)["issues"]
+    row["thirds"][0]["steps"] = 0
+    row["thirds"][1]["steps"] += 1
+    assert throughput_result(row, 2)["issues"] == ["empty reference window"]
+
+
+def test_reference_rates_preflight_pairs_and_reduction(tmp_path):
+    import json
+    from unittest.mock import patch
+    from scripts import profile_storage as profile
+    from scripts.compare_storage import assess_rates, assess_matrix
+
+    def record(python, path, spec, env):
+        n = spec["waves"]
+        calls.append((spec["mode"], spec["depth"], n))
+        ids = list(range(n))
+        paced = spec["mode"] == "paced"
+        row = dict(observation(0, 0, timed=True), mode=spec["mode"], depth=spec["depth"],
+                   device=tmp_path.stat().st_dev, revision="control", accelerator="hip", held_out=False,
+                   demand=ids, offered_ids=ids, work_added=n, work_removed=n, resolved=16*n, checked=16*n,
+                   reused=0, first_update=.6, steps=n, learning="l", rng="r", pid=3, independent_restore=4,
+                   flow=[[i, .125*i if paced else 0., .4*i, .4*i+.25] for i in ids],
+                   routine_windows=[[.4*k-.14, .4*k-.04] for k in (n//3, 2*n//3)],
+                   cutoff=dict(due=n, entered=8, completed=7, owned=1, waiting=n-8, future=0),
+                   wall=n*.4+1, drain=n*.4-2, drain_steps=n-7, drain_checks=(n-7)*16,
+                   thirds=[dict(seconds=1, checks=16*k, steps=k) for k in (2, 3, 2)],
+                   saves=[.1, .1, .2], save_ids=[1, 2, 3], final=.2, stop=.2, exit_cpu=.1,
+                   independent_cpu=1., startup_cpu=.1, after_cpu=.2, helper_start_ns=10, helper_stop_ns=20,
+                   coordination=dict(charged_cpu_ns=500000010, process_cpu_ns=500000000, shifted_cpu_ns=10),
+                   start_counts=dict(new_verdicts=spec["depth"]*128), retained_saves=int(bool(spec["depth"])))
+        if broken and spec["depth"] == 10:
+            row["demand_exhausted"] = True
+        return row
+
+    calls = []
+    out = tmp_path / "rates"
+    build = dict.fromkeys(("guest", "python", "torch", "z3", "sqlite", "options", "hardware", "revision"), "control")
+    with patch.object(profile, "build", return_value=build), patch.object(profile, "observe", record):
+        broken = True
+        stopped = profile.probe_rates(tmp_path / "bad", 3., 9, "hip", 12, paired=True)
+        assert len(calls) == 6 and stopped["reason"] == "incomplete preflight"
+        assert not (tmp_path / "bad" / "raw.jsonl").exists()
+        calls.clear()
+        broken = False
+        report = profile.probe_rates(out, 3., 9, "hip", 12, paired=True)
+    assert calls[:6] == [(mode, d, n) for mode, n in (("paced", 9), ("burst", 12)) for d in (0, 1, 10)]
+    assert calls[6:] == [case for case in calls[:6] for _ in range(12)]
+    assert report["diagnostic"] and report["rates_stable"] and "pass" not in report
+    assert len(report["strata"]) == 6 and len(report["preflight"]) == 6
+    for result in report["preflight"]:
+        assert math.isclose(result["routine_in_window"], .2 if result["mode"] == "paced" else .1)
+    assert all(m["pairs"] == 6 and m["orders"] == [1., 1.]
+               for case in report["strata"].values() for m in case["metrics"].values())
+    design = json.loads((out / "design.json").read_text())
+    assert not assess_matrix(out, design, calibration=True)["pass"]
+    assert assess_rates(out, design) == report
+    assert not assess_rates(out, dict(design, burst_waves=9))["rates_stable"]
+    raw = out / "raw.jsonl"
+    rows = raw.read_text().splitlines()
+    raw.write_text("\n".join(rows[:-1]))
+    assert not assess_rates(out, design)["rates_stable"]
+    (out / "preflight" / "raw.jsonl").write_text("")
+    assert "preflight" in assess_rates(out, design)["reason"]
 
 
 @pytest.mark.serial
@@ -238,6 +300,7 @@ def test_sustained_control_reopens_genuine_history_and_reconciles_the_tail(tmp_p
     assert row["start_counts"]["new_verdicts"] == 8 * 16
     assert row["resolved"] == 6 * 16 and row["steps"] >= 6
     assert row["cutoff"]["completed"] < 6 and _valid_flow(row, 6)
+    assert not _valid_flow(dict(row, routine_windows=row["routine_windows"][::-1]), 6)
     assert row["roots"] == row["replay"] and len(row["save_ids"]) == 3
     assert row["coordination"]["charged_cpu_ns"] > row["cpu"] * 1e9
     assert not storage_work_errors(row)
@@ -537,7 +600,8 @@ def test_legacy_pilot_requires_same_mode_throughout(tmp_path):
     assert report()["decision"] == "inconclusive"
 
 
-@pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure", "latency", "live", "hip", "invalid", "extra"])
+@pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure", "latency", "live", "hip", "hip-calibrate",
+                                  "invalid", "extra"])
 def test_podman_cpu_pilot(tmp_path, case):
     import os
     import subprocess
@@ -590,7 +654,8 @@ fi
 """)
     for tool in (python, podman):
         tool.chmod(0o755)
-    args = {"latency": ["--latency"], "live": ["--live"], "hip": ["--hip-throughput"], "invalid": ["--typo"],
+    args = {"latency": ["--latency"], "live": ["--live"], "hip": ["--hip-throughput"],
+            "hip-calibrate": ["--hip-calibrate"], "invalid": ["--typo"],
             "extra": ["--latency", "extra"]}.get(case, [])
     proc = subprocess.run(["bash", str(repo / "scripts/pilot-storage.sh"), *args], cwd=tmp_path,
                           capture_output=True, text=True, env=env, timeout=15)
@@ -603,15 +668,17 @@ fi
         return
     assert ("build --build-arg OEIS_CODE_REVISION=" + revision in calls) == (case == "build")
     assert "--userns=keep-id" in calls and "dst=/state" not in calls
-    assert ("--device" in calls) == (case == "hip")
+    assert ("--device" in calls) == case.startswith("hip")
     for name in ("scripts", "tests"):
         assert f"src={repo}/{name},dst=/opt/oeis-learn/{name},readonly" in calls
     assert "PYTHONPATH=/opt/oeis-learn/tests" in calls
-    if case == "hip":
+    if case.startswith("hip"):
         assert proc.returncode == 0, proc.stderr
         assert "--runtime=crun run" in calls and "--device /dev/kfd" in calls and "--group-add=keep-groups" in calls
-        work, = tmp_path.glob("oeis-storage-hip.*")
-        assert f"-m scripts.profile_storage {work}/trial --throughput --accelerator hip" in calls.splitlines()
+        work, = tmp_path.glob(f"oeis-storage-{case}.*")
+        flags = ("--throughput --accelerator hip" if case == "hip" else
+                 "--rate-calibration --accelerator hip --seconds 36 --waves 336 --burst-waves 576")
+        assert f"-m scripts.profile_storage {work}/trial {flags}" in calls.splitlines()
         return
     if case == "live":
         assert proc.returncode == 0, proc.stderr
