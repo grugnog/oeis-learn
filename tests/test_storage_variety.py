@@ -52,6 +52,28 @@ def test_oracle_rejects_biased_oversized_or_incomplete_results():
     assert not evaluate_cell({**zeros, SEEDS[-1]: (1, 32768)}, 0)["pass"]
 
 
+def test_compact_trial_keeps_typed_keys_and_periods_in_one_primary_tree():
+    import sqlite3
+    from contextlib import closing
+    from fixtures.storage_variety import compact_trial_schema, LEGACY, storage_key
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE proposal_templates(period, digest, generation)")
+        compact_trial_schema(db)
+        keys = (*LEGACY, "a"*64+"\0hidden", "a"*64)
+        for period in ("one", "two"):
+            for generation in (1, 2):
+                db.executemany("INSERT OR IGNORE INTO proposal_templates VALUES(?,?,?)",
+                               ((period, key, generation) for key in keys))
+        assert db.execute("SELECT count(*) FROM trial_periods").fetchone() == (2,)
+        assert set(db.execute("SELECT * FROM proposal_templates")) == {
+            (period, key, 1) for period in ("one", "two") for key in keys}
+        assert dict(db.execute("SELECT typeof(key), count(*) FROM trial_members GROUP BY 1")) == {
+            "blob": 2, "text": (len(LEGACY)+1)*2}
+        assert list(db.execute("SELECT 1 FROM trial_members WHERE period=1 AND key=?", (storage_key("a"*64),)))
+        assert sum(1 for _ in db.execute("PRAGMA index_list(trial_members)")) == 1
+
+
 def test_native_variety_cross_reader_and_malformed_states():
     import hashlib
     import pytest

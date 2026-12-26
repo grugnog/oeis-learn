@@ -379,6 +379,153 @@ def live_trial(base, variant, repeats, updates):
                 checkpoint_phases=[s["phases"] for s in saves])
 
 
+def variety_trial(base, variant, count, history):
+    """Time the observer on actual independent submissions. Never use operator state."""
+    from unittest.mock import patch
+    from fixtures.catalog import fixture_catalog
+    from fixtures.drivers import drain_run
+    from fixtures.storage_oracle import digest
+    from fixtures.storage_variety import LEGACY, compact_trial_schema, draws, estimate, registers, storage_key
+    from oeis_learn import _native, novelty
+    from oeis_learn.run import Run
+
+    if variant not in ("exact", "compact", "estimated") or count < 2 or history < 0:
+        raise ValueError("invalid observer trial")
+    root = fixture_catalog(base)({"A000001": [(i, i) for i in range(24)],
+                                  "A000002": [(i, i*i + 11*(i % 3)) for i in range(24)]})
+    state = base / "state"
+    options = dict(seed=8181, fast_workers=1, solver_workers=1, check_workers=1)
+    period = "trial-period"
+    initial = [*LEGACY, *draws(history, 30001, "unique")]
+    timings = dict(promotion=0, probe=0, normalization=0)
+    offered, fits, keys, pauses = [], [], [], []
+
+    def timed(name, fn, *args):
+        before = time.monotonic_ns()
+        value = fn(*args)
+        timings[name] += time.monotonic_ns()-before
+        return value
+
+    promote = _native.promote_templates
+
+    def measure_promotion(*args):
+        return timed("promotion", promote, *args)
+
+    with patch.object(_native, "promote_templates", measure_promotion), Run(root, state, "cpu", **options) as run:
+        run.run_id = "00000000000000000000000000008181"
+        db = run.archive.db
+        if variant == "compact":
+            compact_trial_schema(db)
+        observer = run.novelty
+        observer.period = period
+        if variant == "estimated":
+            observer = run.novelty = novelty.Novelty.experimental_estimate(period)
+            observer.attach(run.archive)
+
+        def compact_probe(key):
+            # Only this disposable arm has an indexed binary key. Promotion
+            # still uses the real writer and its uncommitted staging table.
+            if db.execute("""SELECT 1 FROM trial_members WHERE
+                         period=(SELECT id FROM trial_periods WHERE name=?) AND key=? AND generation<=?""",
+                          (period, storage_key(key), run.archive.generation)).fetchone():
+                return
+            if db.execute("INSERT OR IGNORE INTO templates VALUES(?,?)", (period, key)).rowcount:
+                observer.template_count += 1
+                observer.template_sum += novelty.template_term(period, key)
+
+        record = compact_probe if variant == "compact" else observer.record_template
+        before = time.monotonic_ns()
+        for key in initial:
+            record(key)
+        seed_ns = time.monotonic_ns()-before
+        run.save()
+        seed_promotion = timings["promotion"]
+        timings["promotion"] = 0
+        observe, fit = observer.observe, run._fit_result
+
+        def track(key):
+            keys.append(key)
+            timed("probe", record, key)
+
+        def receipt(stage, job, result):
+            if job.get("proposal_source") == "independent":
+                fits.append((job["cursor"], stage, job["structure"], job["subset"], result["outcome"],
+                             result.get("assignment")))
+            return fit(stage, job, result)
+
+        observer.record_template = track
+        observer.observe = lambda *args: timed("normalization", observe, *args)
+        run._fit_result = receipt
+        # Freeze the companion model tree and isolate independent opportunities.
+        # The regular release path still generates all raw draws and handles fitting.
+        run.edit_proposals = lambda prompts, rows: {}
+        run.budget = lambda: 8
+        propose = run.propose
+
+        def submission(prompt, tree, *args, **kwargs):
+            if kwargs.get("source") == "independent":
+                offered.append((prompt, tree, kwargs["tags"]))
+            return propose(prompt, tree, *args, **kwargs)
+
+        run.propose = submission
+        prompt = next(p for p in run.catalog_pages(1)[0] if p["entry"] == "A000002")
+        start = time.monotonic_ns()
+        for i in range(1, count+1):
+            run.decoded_pages.append([(prompt, "(program (return $index))")])
+            run.release_page()
+            drain_run(run)
+            if i in (count//2, count):
+                run.update_learner(8, 8)
+            if i == count//2:
+                t = time.monotonic_ns()
+                run.save()
+                pauses.append(time.monotonic_ns()-t)
+    end = time.monotonic_ns()
+    pauses.append(round(run.shutdown_timing["publication_seconds"]*1e9))
+    t = time.monotonic_ns()
+    resumed = Run(root, state, "cpu", **options)
+    try:
+        restore = time.monotonic_ns()-t
+        a = resumed.archive
+        stats = a.stats()
+        saved, report = resumed.novelty.snapshot(), resumed.novelty.report()
+        members = set(initial).union(keys)
+        persisted = {key for key, in a.db.execute("SELECT digest FROM proposal_templates WHERE period=?", (period,))}
+        failures = sum(item[4] not in ("fitted", "needs_solver") for item in fits)
+        steps = resumed.training_metrics["optimizer_steps"]
+        if (a.rejected or a.generation != 3 or resumed.ready_fits or resumed.worker_failures
+                or stats["pending"] or stats["pending_visible"] or len(offered) != count or len(keys) != count
+                or steps < 2 or not failures or saved != observer.snapshot()):
+            raise ValueError("incomplete independent draw, failure, save or recovery control")
+        observer_bytes = None
+        if variant == "estimated":
+            blob = saved["template_variety"]
+            raw = registers(members)
+            metadata = dict(template_period=period, template_method=saved["template_method"],
+                            variety=report["variety"],
+                            estimated_canonical_submissions=report["estimated_canonical_submissions"])
+            observer_bytes = len(blob) + len(novelty.encode(metadata))
+            if (persisted or blob[-32768-32:-32] != raw or report["estimated_canonical_submissions"] != estimate(raw)
+                    or observer_bytes > 65536 or timings["promotion"] or seed_promotion):
+                raise ValueError("unbounded or incorrect observer")
+        else:
+            if persisted != members or saved["template_count"] != len(members):
+                raise ValueError("changed exact diagnostic membership")
+        behavior = digest([offered, fits, keys, saved["history"], saved["counts"], resumed.rng.getstate(),
+                           resumed.learning_rng.getstate(), resumed.learner.capture(), a.publisher.verify(),
+                           stats["new_verdicts"], stats["learning_step"]])
+        image = (a.points.root / a.points.head["work"]).stat().st_size
+        return dict(variant=variant, behavior=behavior, submitted=len(offered), failures=failures, steps=steps,
+                    retained_keys=len(persisted), distinct=len(members), observer_bytes=observer_bytes,
+                    probe_ns=timings["probe"], normalization_ns=timings["normalization"],
+                    seed_ns=seed_ns, seed_promotion_ns=seed_promotion, promotion_ns=timings["promotion"],
+                    elapsed_ns=end-start, training_ns=end-start-sum(pauses),
+                    checkpoint_ns=sum(pauses), restore_ns=restore, save_ns=pauses,
+                    image_bytes=image)
+    finally:
+        resumed.close()
+
+
 def donor_program(number):
     """Distinct grammar-compatible structures returning the index on this cut."""
     if not 0 <= number < 2**16:
@@ -623,6 +770,8 @@ if __name__ == "__main__":
         sys.exit(0)
     if sys.argv[2] == "grow":
         report = grow_entry(base, **settings)
+    elif sys.argv[2] == "variety":
+        report = variety_trial(base, **settings)
     elif sys.argv[2] == "live":
         report = live_trial(base, **settings)
     else:

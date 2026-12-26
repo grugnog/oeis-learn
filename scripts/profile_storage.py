@@ -15,7 +15,7 @@ from collections import Counter
 LIVE_VARIANTS = ("original", "receipts", "steps", "combined", "combined-parallel")
 
 
-def live_space(state, *, fallback=False):
+def live_space(state, *, fallback=False, generations=5):
     """Account for the disposable state after the replay process has stopped."""
     from contextlib import closing
     import re
@@ -25,10 +25,10 @@ def live_space(state, *, fallback=False):
     if state.is_symlink() or root.is_symlink():
         raise ValueError("indirect trial state")
     markers = sorted(root.glob("*.commit"))
-    if len(markers) != 5 or any(p.is_symlink() for p in markers):
-        raise ValueError("expected five direct checkpoint markers")
+    if len(markers) != generations or any(p.is_symlink() for p in markers):
+        raise ValueError(f"expected {generations} direct checkpoint markers")
     rows = [json.loads(p.read_bytes()) for p in markers]
-    if ([r["generation"] for r in rows] != list(range(1, 6))
+    if ([r["generation"] for r in rows] != list(range(1, generations+1))
             or any(not re.fullmatch("[0-9a-f]{64}", r[k]) for r in rows for k in ("work", "learner"))):
         raise ValueError("unexpected trial image inventory")
     images = {root / r["work"] for r in rows}
@@ -368,8 +368,8 @@ def measure(python, directory, mode, *, settings=None, env=None):
         raise ValueError((directory / "log").read_text()[-2000:])
     independent = reaped() - before
     row = json.loads((directory / "report").read_text())
-    if mode == "live":
-        row["space"] = live_space(directory / "state")
+    if mode in ("live", "variety"):
+        row["space"] = live_space(directory / "state", generations=5 if mode == "live" else 3)
     saves = [ns / 1e9 for ns in row["save_ns"]] if "save_ns" in row else [row["routine"], row["final"]]
     tree = row["process"] + row["children"]
     if "helper_start_ns" in row:
@@ -567,6 +567,39 @@ def live_trials(output, rounds, repeats, updates):
                 print(json.dumps(dict(variant=variant, iteration=iteration, diagnostic=result)), flush=True)
 
 
+def variety_trials(output, rounds, count, history):
+    """Isolated diagnostics. All arms must reproduce the same workload and learner."""
+    if rounds < 1 or count < 2 or history < 0:
+        raise ValueError("need positive rounds, at least two draws and a nonnegative history")
+    env = live_env()
+    output.mkdir(mode=0o700)
+    variants = ("exact", "compact", "estimated")
+    results = []
+    with (output / "variety.jsonl").open("x") as out:
+        for iteration in range(rounds):
+            for variant in (variants[::-1] if iteration % 2 else variants):
+                settings = dict(variant=variant, count=count, history=history)
+                row = {}
+                try:
+                    with tempfile.TemporaryDirectory(dir=output) as temp:
+                        row = measure(sys.executable, Path(temp), "variety", settings=settings, env=env)
+                    if results and any(row[k] != results[0][k] for k in
+                                       ("behavior", "revision", "device", "submitted", "failures", "steps", "distinct")):
+                        raise ValueError("changed draw, retry, delivery or learner in observer trial")
+                except BaseException as exc:
+                    print(json.dumps(dict(row, iteration=iteration, settings=settings, excluded=str(exc))),
+                          file=out, flush=True)
+                    raise
+                print(json.dumps(dict(row, iteration=iteration, settings=settings), allow_nan=False),
+                      file=out, flush=True)
+                os.fsync(out.fileno())
+                print(json.dumps({k: row[k] for k in ("variant", "submitted", "failures", "distinct",
+                                                       "retained_keys", "observer_bytes", "training_ns", "probe_ns",
+                                                       "promotion_ns", "checkpoint_ns", "restore_ns")}), flush=True)
+                results.append(row)
+    return results
+
+
 def throttle():
     try:
         return {k: int(v) for k, v in (r.split() for r in Path("/sys/fs/cgroup/cpu.stat").read_text().splitlines())}
@@ -731,6 +764,9 @@ if __name__ == "__main__":
     operation.add_argument("--matrix", action="store_true", help="record all strata on two installed builds")
     operation.add_argument("--throughput", action="store_true", help="check timed demand in six reference cases")
     operation.add_argument("--live-trial", action="store_true", help="diagnose live layouts across five saves")
+    operation.add_argument("--variety-trial", action="store_true", help="compare independent-draw diagnostics")
+    parser.add_argument("--draw-count", type=int, default=32)
+    parser.add_argument("--history-keys", type=int, default=1024)
     parser.add_argument("--copies", type=int, choices=range(1, 5), default=2, help="live trial cursors per fit")
     parser.add_argument("--updates", type=int, default=4, help="extra optimizer updates per live trial save")
     parser.add_argument("--repeat", type=int, help="independent blocks per arm (pilot 1, matrix 17)")
@@ -756,6 +792,8 @@ if __name__ == "__main__":
         print(json.dumps(database_cut(args.output), sort_keys=True))
     elif args.live_trial:
         live_trials(args.output.resolve(), args.repeat, args.copies, args.updates)
+    elif args.variety_trial:
+        variety_trials(args.output.resolve(), args.repeat, args.draw_count, args.history_keys)
     elif args.throughput:
         throughput(args.output.resolve(), args.seconds, args.waves, args.accelerator)
     elif args.matrix:

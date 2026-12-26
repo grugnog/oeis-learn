@@ -36,6 +36,37 @@ def exact(stream):
     return len(set(stream))
 
 
+def storage_key(text):
+    if not isinstance(text, str):
+        raise TypeError("expected template text")
+    return bytes.fromhex(text) if re.fullmatch("[a-f0-9]{64}", text) else text
+
+
+def compact_trial_schema(db):
+    """Experiment only. Keep the exact writer's staging and committed reader contract."""
+    if db.execute("SELECT 1 FROM proposal_templates LIMIT 1").fetchone():
+        raise ValueError("need an empty trial archive")
+    db.executescript("""
+        DROP TABLE proposal_templates;
+        CREATE TABLE trial_periods(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+        CREATE TABLE trial_members(
+            period INTEGER REFERENCES trial_periods, key ANY NOT NULL,
+            generation INTEGER NOT NULL, PRIMARY KEY(period,key)
+        ) WITHOUT ROWID, STRICT;
+        CREATE VIEW proposal_templates(period,digest,generation) AS
+            SELECT p.name, CASE typeof(m.key) WHEN 'blob' THEN lower(hex(m.key)) ELSE m.key END, m.generation
+              FROM trial_members m JOIN trial_periods p ON p.id=m.period;
+        CREATE TRIGGER trial_promote INSTEAD OF INSERT ON proposal_templates BEGIN
+            INSERT OR IGNORE INTO trial_periods(name) VALUES(NEW.period);
+            INSERT OR IGNORE INTO trial_members
+              SELECT id, CASE WHEN length(CAST(NEW.digest AS BLOB))=64 AND length(NEW.digest)=64
+                              AND NEW.digest NOT GLOB '*[^0-9a-f]*'
+                              THEN unhex(NEW.digest) ELSE NEW.digest END, NEW.generation
+                FROM trial_periods WHERE name=NEW.period;
+        END;
+    """)
+
+
 def bucket(text):
     """Independent mapping from the authenticated legacy key, including escaped text."""
     if not isinstance(text, str):

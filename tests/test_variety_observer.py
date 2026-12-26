@@ -1,9 +1,28 @@
 """Only disposable experiments can create the candidate observer."""
 
+import pytest
+
+
+@pytest.mark.serial
+def test_disposable_observer_arms_drive_real_draws_and_checkpoint(tmp_path):
+    from scripts.profile_storage import variety_trials
+    results = variety_trials(tmp_path / "arms", 1, 8, 32)
+    assert {row["variant"] for row in results} == {"exact", "compact", "estimated"}
+    for row in results:
+        assert row["failures"] and row["submitted"] == 8 and row["steps"] >= 2
+        assert row["probe_ns"] > 0 and row["training_ns"] > row["probe_ns"]
+        assert row["checkpoint_ns"] > 0 and row["restore_ns"] > 0
+        assert row["training_ns"] + row["checkpoint_ns"] == row["elapsed_ns"]
+        assert row["space"]["allocated"]["images"] > 0
+        if row["variant"] == "estimated":
+            assert row["promotion_ns"] == row["retained_keys"] == 0
+            assert 32768 < row["observer_bytes"] <= 65536
+        else:
+            assert row["promotion_ns"] > 0 and row["retained_keys"] >= 32
+
 
 def test_bounded_observer_skips_database_and_replays_exact_contexts():
     import hashlib
-    import pytest
     from types import SimpleNamespace
     from fixtures.storage_variety import registers, estimate
     from oeis_learn.novelty import Novelty

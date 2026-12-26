@@ -263,6 +263,37 @@ missing strata, wrong ages, exhausted demand, altered donor results,
 inconsistent CPU totals and truncated tails. The private campaign files
 remain in each operator-selected output directory.
 
+## Isolate proposal variety costs
+
+Use a disposable directory with the installed CPU wheel for the comparison.
+
+```bash
+python -m scripts.profile_storage "$work/variety" --variety-trial --repeat 2 --draw-count 32 --history-keys 1024
+```
+
+The three isolated arms run forward and then in reverse order. Each seeds
+the same prior distinct keys including escaped legacy text, commits that
+cut and runs independent draws through the usual release, fitting and
+learning path. Freeze the companion model tree and draw budget and
+disable edits for this diagnostic. Include unsuccessful fits. Compare
+draws, retries, assignments, sample bytes, counters, RNG, learner and
+publication results before evaluating costs.
+
+The exact control uses the installed writer. The experimental compact
+control uses one retained primary tree with an integer period reference,
+32-byte keys and a text fallback. Its staging table and save-time view
+adapter are part of the measured cost. The estimated control uses the
+[bounded codec](contracts/native.md#variety-accounting). It has no
+per-key membership records. Measure normalization and probes inside
+training, promotion inside checkpoints and the initial seeding separately.
+The two timed pauses and non-checkpoint work partition elapsed time.
+Reopen after stop and account for retained SQLite tables, indexes,
+recovery and observer bytes. Leave unavailable figures unknown.
+
+Keep the complete `variety.jsonl` private. This is an isolation experiment.
+Neither the small fixture nor the reference-oracle tests qualify the
+estimator or authorize changing the reporting method on an existing run.
+
 ## Local decision
 
 **Retain the reference.** The same-build replay controls reconciled
