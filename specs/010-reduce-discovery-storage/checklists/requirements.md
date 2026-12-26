@@ -53,13 +53,13 @@ checklist items after these revisions.
 | Requirements | Primary evidence | Tasks | Outcomes |
 | --- | --- | --- | --- |
 | FR-001, FR-002 | Device reconciliation, held-out peaks and forced pressure | T008–T014 | SC-001 |
-| FR-003, FR-004 | Complete canonical export, reassessment, ordering, old seals and direct comparison | T004–T005, T015, T018–T027, T032–T033 | SC-002, SC-004 |
-| FR-005 | Resume, changed pins, v1 isolation, activation, repack and rollback | T016–T017, T028–T033, T048, T055 | SC-001, SC-002, SC-004 |
-| FR-006 | Empty, unresolved, changed inputs, cache eviction and cold replay | T034, T038–T039 | SC-003, SC-004 |
-| FR-007, FR-008 | Delivery, support, edits, scoring, credit, review and repair | T035–T036, T040–T046 | SC-003, SC-004 |
-| FR-009 | Damage, independent recovery, pins and reclamation | T047–T053 | SC-004, SC-006 |
-| FR-010 | Matched baseline, performance gates and combined release | T001–T007, T033, T046, T049, T053–T056 | SC-001–SC-006 |
-| FR-011 | Binary equality, binding identity and bounded reads | T015, T019–T025, T037, T041–T044 | SC-002–SC-005, SC-008 |
-| FR-012 | Next save, available time and unknown growth | US1 scenario 4 | SC-001 |
-| FR-013 | Conversion repeated without policy change versus reassessment | US2 scenarios 4–5 | SC-004 |
-| FR-014, FR-015 | Matched work, sustained rates and honest release decision | US5 scenarios 1–4 | SC-005, SC-007, SC-008, SC-009 |
+| FR-003, FR-004 | Complete canonical export, reassessment, ordering, old seals and direct comparison | T004–T005, T023, T026–T036, T041–T043 | SC-002, SC-004 |
+| FR-005 | Resume, changed pins, v1 isolation, activation, repack and rollback | T024–T025, T037–T043, T060, T068 | SC-001, SC-002, SC-004 |
+| FR-006 | Empty, unresolved, changed inputs, cache eviction and cold replay | T044, T049–T050 | SC-003, SC-004 |
+| FR-007, FR-008 | Delivery, support, edits, scoring, credit, review and repair | T045–T048, T051–T058 | SC-003, SC-004 |
+| FR-009 | Damage, independent recovery, pins and reclamation | T059–T066 | SC-004, SC-006 |
+| FR-010 | Matched baseline, performance gates and combined release | T001–T007, T015–T022, T043, T058, T061, T066–T069 | SC-001–SC-009 |
+| FR-011 | Binary equality, binding identity and bounded reads | T023, T028–T034, T047, T052–T055 | SC-002–SC-005, SC-008 |
+| FR-012 | Next save, available time and unknown growth | T009, T012–T014, T068 | SC-001 |
+| FR-013 | Conversion repeated without policy change versus reassessment | T025, T039–T043, T060 | SC-004 |
+| FR-014, FR-015 | Matched work, sustained rates and honest release decision | T015–T022, T043, T058, T066–T068 | SC-005, SC-007, SC-008, SC-009 |
