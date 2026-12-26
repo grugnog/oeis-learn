@@ -4,6 +4,7 @@ from contextlib import closing
 
 import pytest
 
+from fixtures.drivers import drain_checks
 from oeis_learn.workers import Workers
 from oeis_learn import _native
 from worker_fixture import handle
@@ -64,14 +65,13 @@ def test_evaluation_spool_crosses_socket_limit_and_lost_callback_can_retry(tmp_p
     lease = SimpleNamespace(queue="check", work_id="binding", owner="worker", epoch=3, attempt=1, cursor=6)
     path = tmp_path / "advance"
     payload = b"position" * (native_workers.MAX // 8 + 1)
-    frames = native_workers.frame_advance(lease, payload)
-    assert len(frames) > 2
     assert native_workers.frame_advance(lease, payload, staging=path) is None
+    frames = native_workers.read_frames(path)
+    first, second = next(frames), next(frames)
     with pytest.raises(ValueError):
-        native_workers.receive_advance(lease, [frames[1], frames[0], *frames[2:]], pytest.fail)
-    # An owner executing locally can exceed the socket limit without a spill.
-    assert native_workers.receive_advance(lease, frames, lambda data, checksum: checksum if data == payload else None)
-    frames.clear()
+        native_workers.receive_advance(lease, iter((second, first)), pytest.fail)
+    frames.close()
+
     def publish(data, checksum):
         assert data == payload
         raise OSError("publish interrupted")
@@ -89,7 +89,7 @@ def test_preparation_preserves_poll_prefix_through_owner_close(catalog, tmp_path
     """A full batch can finish while the learner is busy. Claims stay ordered."""
     import json
     import time
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
     from fixtures.admission import proposal
 
     root = catalog({"A000001": [(n, n) for n in range(44)]})
@@ -108,7 +108,7 @@ def test_preparation_preserves_poll_prefix_through_owner_close(catalog, tmp_path
             assert not any(error for _, _, _, error in rows)
             assert live.ledger.stats()["leased"] == 8
             live.complete_batch([(job, result) for _, job, result, _ in rows])
-        live.drain()
+        drain_checks(live)
         assert not live.ledger.pending()
         # Only the zero offset fits the identity catalog.
         ((entry, result),) = live.db.execute("SELECT entry,result FROM recipient_verdicts").fetchall()

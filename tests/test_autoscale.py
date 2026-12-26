@@ -1,5 +1,6 @@
 import pytest
 
+from fixtures.drivers import drain_run, next_page
 from oeis_learn.autoscale import StartupScaler
 
 
@@ -154,7 +155,7 @@ def test_growth_and_pending_work_across_restart(tmp_path, catalog, monkeypatch):
         assert run.worker_scaler.split == (2, 3, 3)
         initial = list(run.workers.slots)
         m = run.timing.handoffs
-        p = run.page()[0]
+        p = next_page(run)[0]
         run.submit(p, "(program (return $index))")
         pending = run.workers.pending()
         def tick(solver, check):
@@ -179,7 +180,7 @@ def test_growth_and_pending_work_across_restart(tmp_path, catalog, monkeypatch):
     with closing(Run(root, dest, "cpu", auto_workers=True)) as run:
         assert run.worker_scaler.split == (2, 3, 3)
         assert not run.worker_scaler.settled and run.workers.depth("fast") == 1
-        run.drain()
+        drain_run(run)
         assert run.worker_failures == 0 and run.archive.short == 1
         run.save()
     with closing(Run(root, dest, "cpu", check_workers=3)) as run:
@@ -265,9 +266,9 @@ def test_current_writer_restores_policy_across_worker_modes(catalog, tmp_path, m
                     "A000002": [(i, i) for i in range(35)]})
     state = tmp_path / "state"
     with closing(Run(root, state, "cpu", seed=1, fast_workers=1, solver_workers=1, check_workers=1)) as run:
-        first, other = run.page()
+        first, other = next_page(run)
         run.submit(first, "(program (return $index))")
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         assert run.archive.entry_ids == [other["entry"]]
         run.update_learner(1)
         assert run.writer.version > 0

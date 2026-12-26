@@ -28,20 +28,28 @@ pub(super) fn exists(db: &Connection, table: &str) -> Result<bool> {
 
 // Re-attestations apply to one recipient only. Other fits apply to the
 // entire evaluation. Older work images predate the explicit link table.
-pub(super) fn linked(db: &Connection) -> Result<&'static str> {
-    if exists(db, "attested_links")? {
-        Ok(
-            "(a.solver!='reattest' OR EXISTS(SELECT 1 FROM attested_links l
-             WHERE l.verdict=v.id AND l.proposal=p.id))",
-        )
+pub(super) fn linked(db: &Connection) -> Result<String> {
+    proposal_link(db, "a.solver", "v.id")
+}
+
+// The same relation is used when a receipt is looked up by parameter
+// and when a joined history or support row supplies the verdict.
+pub(super) fn proposal_link(
+    db: &Connection,
+    solver: &'static str,
+    verdict: &'static str,
+) -> Result<String> {
+    let link = if exists(db, "attested_links")? {
+        format!("SELECT 1 FROM attested_links l WHERE l.verdict={verdict} AND l.proposal=p.id")
     } else if exists(db, "historical_audits")? {
-        Ok(
-            "(a.solver!='reattest' OR EXISTS(SELECT 1 FROM historical_audits h
-             WHERE h.verdict=v.id AND h.id=json_extract(p.data,'$.rng_ref')))",
+        format!(
+            "SELECT 1 FROM historical_audits h WHERE h.verdict={verdict}
+                  AND h.id=json_extract(p.data,'$.rng_ref')"
         )
     } else {
-        Ok("1")
-    }
+        return Ok("1".to_owned());
+    };
+    Ok(format!("({solver}!='reattest' OR EXISTS({link}))"))
 }
 
 pub(super) fn proof_weight(raw: &str, source: &str, entry: &str, revision: &str) -> Result<i64> {
@@ -71,7 +79,7 @@ pub(super) fn proof_weight(raw: &str, source: &str, entry: &str, revision: &str)
     {
         return Err(bad());
     }
-    let exact = (h as f64 / (h + 80) as f64).to_bits();
+    let exact = crate::score::evidence_weight(h).to_bits();
     // Use the original JSON spelling. The SQLite decimal parser is not the
     // authority for exact support weight bits.
     let stored: f64 = v["weight"].to_string().parse().map_err(|_| bad())?;

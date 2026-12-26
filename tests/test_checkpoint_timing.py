@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from fixtures.drivers import drain_run, next_page
 from oeis_learn.attribution import origin
 from oeis_learn.evaluation import CurrentArchive
 from oeis_learn.run import Run
@@ -100,7 +101,7 @@ def test_run_deadline_and_hourly_save_share_one_generation(catalog, tmp_path, mo
 
     def batch(run):
         completed.append([job["cursor"] for _, job in run.workers.pending()])
-        run.submit(run.page()[0], "(program (return $index))")
+        run.submit(next_page(run)[0], "(program (return $index))")
         clock.advance(3600 if len(completed) == 1 else 5)
 
     publish = CurrentArchive.publish
@@ -140,7 +141,7 @@ def test_clean_stop_persists_timeout_collected_after_hourly_save(catalog, tmp_pa
     active = []
 
     def batch(run):
-        prompt, = run.page()
+        prompt, = next_page(run)
         run.ordinal = 1
         run.workers.submit("solver", dict(
             cursor=1, prompt=prompt, origin=origin("model"), model_version=0, structure="(program (return (param.get p0)))",
@@ -195,7 +196,7 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(
     expected_timer = [10, 10, "cancel"] if entrypoint == "cli" else []
 
     def batch(run):
-        for cursor, prompt in enumerate(run.page(), 1):
+        for cursor, prompt in enumerate(next_page(run), 1):
             run.ordinal = cursor
             run.workers.submit("solver", dict(cursor=cursor, prompt=prompt, subset=[0], origin=origin("model"), model_version=0,
                 structure="(program (return (param.get p0)))",
@@ -247,7 +248,7 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(
     with closing(Run(root, dest, "cpu", solver_workers=1, check_workers=1)) as resumed:
         assert [(stage, job["cursor"]) for stage, job in resumed.workers.pending()] == [
             ("solver", 2), ("solver", 3)]
-        resumed.drain()
+        drain_run(resumed)
         assert resumed.archive.entry_ids == ["A000016", "A000025"]
         assert resumed.worker_failures == 1
 
@@ -296,7 +297,7 @@ def test_version_zero_restore(catalog, tmp_path, hourly):
     clock = Clock()
     with Run(root, dest, "cpu", seed=71, clock=clock) as r:
         initial = copy.deepcopy(r.encoder.state_dict())
-        prompt = r.page()[0]
+        prompt = next_page(r)[0]
         r.counts.update([(prompt["entry"], 3)])
         from oeis_learn.retained import Parents
 
@@ -350,9 +351,9 @@ def test_elapsed_includes_both_durable_writes_once(catalog, tmp_path, monkeypatc
 
         patch.setattr(RecoveryPoints, "_install", delayed_install)
         with Run(root, dest, "cpu", clock=clock) as r:
-            prompt = r.page()[0]
+            prompt = next_page(r)[0]
             r.submit(prompt, "(program (return $index))")
-            r.drain()
+            drain_run(r)
             clock.advance(50)
     for _ in range(2):
         clock.advance(9000)
@@ -379,7 +380,7 @@ def test_periodic_current_save_restores_last_step_after_uncommitted_update(catal
     try:
         prompt = json.loads(run.reader.prompt("A000001"))
         run.submit(prompt, "(program (return $index))")
-        run.drain()
+        drain_run(run)
         clock.advance(3601)
         assert run.maybe_save()
         assert saved_status(state)["sequences_solved"] == 1

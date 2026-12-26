@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from fixtures.drivers import drain_run, next_page
 from fixtures.queues import take_job
 from oeis_learn.run import Run
 
@@ -28,7 +29,7 @@ def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp
     state = tmp_path / "state"
     source = "(program (return (mul (param.get p0) (param.get p0))))"
     with Run(root, state, "cpu", solver_workers=1, check_workers=1, seed=2) as run:
-        for cursor, prompt in enumerate(run.page(), 1):
+        for cursor, prompt in enumerate(next_page(run), 1):
             run.submit(prompt, source, subset=[0])
             job = take_job(run.workers, "fast")
             job["stop_at"] = stop_at if cursor == 1 else None
@@ -62,11 +63,11 @@ def test_solver_deadline_runs_without_coordinator_and_resumes_peers(catalog, tmp
             assert [job["cursor"] for _, job in run.workers.pending()] == [2, 3, 4]
     assert saved_status(state)["timeout_receipts"] == [receipt]
     with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
-        run.drain()
+        drain_run(run)
         assert run.worker_failures == 1 and not run.timeout_receipts
         assert run.archive.entry_ids == ["A000010", "A000011", "A000012"]
         run.submit(json.loads(run.reader.prompt("A000009")), source)
-        run.drain()
+        drain_run(run)
         assert sorted(run.archive.entry_ids) == [f"A{i:06}" for i in range(9, 13)]
     assert saved_status(state)["save_generation"] == 3
     assert "timeout_receipts" not in saved_status(state)
@@ -81,10 +82,10 @@ def test_worker_exception_without_a_message_is_a_failed_solver_attempt(catalog, 
     dest = tmp_path / "state"
     monkeypatch.setattr(workers, "worker", solver_empty_error_worker)
     with Run(root, dest, "cpu", solver_workers=1, check_workers=1) as run:
-        for prompt in run.page():
+        for prompt in next_page(run):
             run.submit(prompt, "(program (return (param.get p0)))", subset=[0])
             run.workers.submit("solver", take_job(run.workers, "fast"))
-        run.drain()
+        drain_run(run)
         assert run.archive.entry_ids == ["A000016"]
 
     durable = saved_status(dest)
@@ -266,7 +267,7 @@ def test_blocked_transport_preserves_owner_and_pending_cursor(catalog, tmp_path)
     dest = tmp_path / "large"
     identity = "(program (return $index))"
     with Run(root, dest, "cpu", seed=5) as run:
-        slow, healthy = run.page()
+        slow, healthy = next_page(run)
         slot = next(s for s in run.workers.slots if s.lane == "solver")
         pid = slot.process.pid
         os.kill(pid, signal.SIGSTOP)

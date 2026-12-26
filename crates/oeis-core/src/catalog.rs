@@ -17,7 +17,12 @@ use std::{
 };
 
 mod published;
-pub use published::{ChunkReceipt, PublishedSource, SourceReceipt};
+#[cfg(feature = "pyo3")]
+pub(crate) use published::PARSER as SOURCE_PARSER;
+pub use published::{PublishedSource, SourceReceipt};
+
+#[cfg(feature = "pyo3")]
+pub(crate) const VISIBLE_SPLIT: &str = "visible-first-half-up-to-20/v1";
 
 pub type Terms = Vec<(String, String)>;
 

@@ -7,6 +7,7 @@ import tempfile
 import time
 from unittest.mock import patch
 
+from fixtures.drivers import next_page
 from oeis_learn import _native, workers
 
 
@@ -41,7 +42,7 @@ def exercise(root, state, interrupt):
         completed.extend(job["cursor"] for stage, job, result, error in replies if stage == "fast" and not error)
         owner.accept_results(replies)
     with run:
-        prompt = run.page()[0]
+        prompt = next_page(run)[0]
         for expr in ("$index", "(add $index (int 0))", "(sub $index (int 0))", "(mul $index (int 1))"):
             run.submit(prompt, f"(program (return {expr}))")
         fast = next(slot for slot in run.workers.slots if slot.lane == "fast")

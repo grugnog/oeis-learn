@@ -60,6 +60,10 @@ def review_identity(config, epoch, operation):
     return address(encode([config["snapshot"], epoch, config, operation]))
 
 
+def _scope_digest(record, identity, through):
+    return address(encode([record["work"], record["generation"], identity, through]))
+
+
 def preview(state, catalog, operation):
     if operation not in OPERATIONS:
         raise ValueError("unknown review operation")
@@ -91,7 +95,7 @@ def preview(state, catalog, operation):
         return dict(recovery_warnings=warnings, operation=operation, snapshot=snapshot["snapshot"], generation=saved["generation"],
                     cursor=None, through=through, stale=available, unavailable=unavailable,
                     eligible=db.execute("SELECT count(DISTINCT entry) FROM current_examples").fetchone()[0],
-                    digest=address(encode([saved["work"], saved["generation"], identity, through])))
+                    digest=_scope_digest(saved, identity, through))
 
 
 def request(db, identity, root, snapshot, operation, scope, workers, budget, *, inputs=None):
@@ -114,7 +118,7 @@ def _scope_available(session, identity, generation, digest, through):
     points = session.points
     try:
         pin, _ = points.record(generation, require_learner=False)
-        if digest != address(encode([pin["work"], generation, identity, through])):
+        if digest != _scope_digest(pin, identity, through):
             return False
         # A mailbox digest is reproducible by any writer of that database.
         # Bind the entire requested cut to the actual rows of the sealed image.
@@ -383,13 +387,9 @@ class Service:
             raise ValueError("review belongs to an older policy epoch")
         return identity, prior
 
-    def enroll(self, row, draining=False):
+    def _enrollment_scope(self, row, identity):
+        """Bind an external request once. A follow scan advances its own cut."""
         job = row["id"]
-        identity, prior = self._check_request(row)
-        if not prior:
-            self.db.execute("INSERT INTO review_jobs VALUES(?,?,'running')", (job, identity))
-        if row["requested"] != "running":
-            return
         scan = self.db.execute("SELECT generation,digest,through FROM review_scans WHERE id=?",
                                (job,)).fetchone()
         pin = None
@@ -405,17 +405,27 @@ class Service:
                         VALUES(?,?,?,?,'generation') ON CONFLICT(id) DO UPDATE SET waiting='generation'""",
                         (job, generation, digest, through))
                     self.db.execute("DELETE FROM review_runnable WHERE id=?", (job,))
-                    return
+                    return None
             self.bound.add(job)
         if scan or pin:
             generation, digest, through = scan or pin
-            through = tuple(json.loads(through))
-        else:
-            generation, through = self.session.generation, watermark(self.db)
-            digest = address(encode([generation, identity, through]))
+            return generation, digest, tuple(json.loads(through))
+        generation, through = self.session.generation, watermark(self.db)
+        return generation, address(encode([generation, identity, through])), through
+
+    def enroll(self, row, draining=False):
+        job = row["id"]
+        identity, prior = self._check_request(row)
+        if not prior:
+            self.db.execute("INSERT INTO review_jobs VALUES(?,?,'running')", (job, identity))
+        if row["requested"] != "running":
+            return
+        scope = self._enrollment_scope(row, identity)
+        if scope is None:
+            return
         follow = row["scope"] == "follow" and (not draining or job not in self.drained or job == REPAIRS)
         if _native.review_enroll(self.db, job, row["operation"], identity,
-                                 (generation, digest, through), follow, ENROLL_PAGE):
+                                 scope, follow, ENROLL_PAGE):
             self.scanning.add(job)
         elif draining:
             self.drained.add(job)
@@ -452,11 +462,12 @@ class Service:
             history = attempt["rewrite"]
             return dict(binding=history["original"], history=history, attempt=attempt)
         if source.startswith("current/"):
-            if source.count("/") != 2:
-                # A pre-upgrade verdict-only lease cannot identify its
-                # selected original. Enrollment now emits individual links.
+            # Earlier verdict-only leases cannot identify an original.
+            # Never substitute whichever proposal happens to be current.
+            parts = source.split("/")
+            if len(parts) != 3:
                 return None
-            _, verdict, proposal = source.split("/")
+            _, verdict, proposal = parts
             saved = self.db.execute("""SELECT e.binding,p.data,s.history FROM current_support c
                 JOIN recipient_verdicts v ON v.id=c.verdict
                 JOIN fitted_evaluations e ON e.id=v.evaluation
@@ -510,7 +521,7 @@ class Service:
         proposal = batch.register(run=f"review/{row['id']}/{receipt}/{dependency}", cursor=number, entry=attempted,
                       origin=origin, model_version=version, solver="review", policy=op, rng_ref=receipt,
                       structure=original["structure"], assignment=original["assignment"], executable=original["executable"])
-        group, = batch.start(prepare=False)
+        group, = batch.start()
         if op == "simplify" and group.binding == original:
             self.finish(row["id"], number, dict(staged=group.binding), "done")
             return True

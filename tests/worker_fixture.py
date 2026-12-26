@@ -9,7 +9,7 @@ import time
 from unittest.mock import patch
 
 from oeis_learn import _native
-from oeis_learn.workers import Workers
+from oeis_learn.workers import Workers, fit_inputs
 
 # Only the deliberately stalled solver invokes this symbol. Intercepting both
 # would require forwarding the check through the exact Z3 loaded by the wheel.
@@ -48,15 +48,9 @@ def handle(reader, stage, items):
     for job in items:
         if job["block"]:
             if stage == "solver":
-                _native.fit_batch(
-                    [
-                        (
-                            "(program (return (mul (param.get p0) (param.get p0))))",
-                            [("0", "81")],
-                        )
-                    ],
-                    True,
-                )
+                request = dict(structure="(program (return (mul (param.get p0) (param.get p0))))",
+                               prompt={"terms": [("0", "81")]}, subset=[0])
+                _native.fit_batch(fit_inputs([request]), True)
             else:
                 ctypes.CDLL(os.environ["OEIS_TEST_COMPILER"]).blocked_candidate()
     return [x["cursor"] for x in items]

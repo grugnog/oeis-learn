@@ -9,6 +9,7 @@ from math import isqrt
 import pytest
 
 from fixtures.admission import fitted, indexed, proposal
+from fixtures.drivers import drain_checks, drain_run, next_page
 from fixtures.parents import parent_choices
 from fixtures.queues import take_job
 from oeis_learn import _native, qualification
@@ -141,8 +142,8 @@ def test_short_listings_and_signed_successors_survive_save_and_replay(catalog, t
     root = catalog({ENTRY: [(n, n) for n in range(19)], "A000002": [(n, n) for n in range(-234, 0)]})
     state = tmp_path / "state"
     with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
-        run.submit(run.page()[0], IDENTITY)
-        run.drain(learn=False)
+        run.submit(next_page(run)[0], IDENTITY)
+        drain_run(run, learn=False)
         assert run.archive.entry_ids == ["A000002"]
         assert run.progress()["possible_extensions"] == 2
         for entry, expected in [(ENTRY, "19"), ("A000002", "0")]:
@@ -177,10 +178,10 @@ def test_live_shortcuts_remain_reportable_and_untrained(catalog, tmp_path):
                     for entry, (term, _, _, _) in candidates.items()})
     state = tmp_path / "state"
     with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
-        for prompt in run.page():
+        for prompt in next_page(run):
             _, structure, assignment, _ = candidates[prompt["entry"]]
             submit_fit(run, prompt, structure, assignment)
-        run.drain()
+        drain_run(run)
         assert not run.archive.entry_ids and run.writer.version == 0
     for entry, (_, _, _, count) in candidates.items():
         status = saved_status(state, entry)
@@ -194,14 +195,14 @@ def test_live_shortcuts_remain_reportable_and_untrained(catalog, tmp_path):
 
 
 def test_retry_missing_source_after_saved_suspension(catalog, tmp_path):
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
 
     pairs = [(n, n) for n in range(131)]
     root = catalog({ENTRY: pairs}, source="missing")
     destination = tmp_path / "state"
     with FittedReplay(root, destination) as session:
         session.enqueue([proposal()])
-        session.drain()
+        drain_checks(session)
         assert not session.publisher.training().entry_ids
         assert session.stats()["missing_source"] > 0 and session.ledger.pending()
         assert not session.db.execute("SELECT 1 FROM recipient_verdicts").fetchone()
@@ -212,7 +213,7 @@ def test_retry_missing_source_after_saved_suspension(catalog, tmp_path):
     original.write_bytes(raw)
     with FittedReplay(root, destination, restore=True) as session:
         session.retry()
-        session.drain()
+        drain_checks(session)
         assert session.publisher.training().entry_ids == [ENTRY]
         assert not session.ledger.pending()
         verdict, = session.db.execute("SELECT id FROM recipient_verdicts").fetchone()
@@ -228,22 +229,22 @@ def test_equivalent_bindings_keep_one_deterministic_representative(catalog, tmp_
     root = catalog({"A000001": [(n, n) for n in range(24)]})
     destination = tmp_path / "state"
     with Run(root, destination, "cpu", solver_workers=1, check_workers=1) as run:
-        prompt = run.page()[0]
+        prompt = next_page(run)[0]
         for n in ("9", "2", "2"):
             submit_fit(run, prompt, structure, [n])
-            run.drain(learn=False)
+            drain_run(run, learn=False)
             if n == "9":
                 run.save()
         verdict = run.archive.view.support[ENTRY, structure]
         assert run.archive.publisher.verdict(verdict)["binding"]["assignment"] == ["2"]
-        assert len(run.archive.training_rows["A000001"]) == 1
+        assert len(run.archive.examples["A000001"]) == 1
     status = saved_status(destination, "A000001")
     assert len(status["qualifications"]) == 2
     assert [a["assignment"] for a in status["qualifications"] if a["representative"]] == [["2"]]
     with Run(root, destination, "cpu", solver_workers=1, check_workers=1) as run:
         verdict = run.archive.view.support[ENTRY, structure]
         assert run.archive.publisher.verdict(verdict)["binding"]["assignment"] == ["2"]
-        assert len(run.archive.training_rows["A000001"]) == 1
+        assert len(run.archive.examples["A000001"]) == 1
 
 
 def test_hidden_failure_position_does_not_change_correction(catalog, tmp_path):
@@ -256,9 +257,9 @@ def test_hidden_failure_position_does_not_change_correction(catalog, tmp_path):
                        name=f"corpus-{failure}")
         destination = tmp_path / f"state-{failure}"
         with Run(root, destination, "cpu", solver_workers=1, check_workers=1, seed=8) as run:
-            prompt, = run.page()
+            prompt, = next_page(run)
             run.submit(prompt, "(program (return $index))")
-            run.drain(learn=False)
+            drain_run(run, learn=False)
             winner_and_edit.append((parent_choices(run.parents["A000001"])[0], run.edit_proposals([prompt], [0])))
             assert not run.archive.entry_ids
         audit, = saved_status(destination, "A000001")["qualifications"]
@@ -321,10 +322,10 @@ def test_two_perfect_visible_parents_survive_resume(catalog, tmp_path):
         state = tmp_path / f"s{failure}"
         structures = [IDENTITY, "(program (return (select (lt $index (int 0)) (int 1) $index)))"]
         with Run(root, state, "cpu", seed=9) as run:
-            prompt, = run.page()
+            prompt, = next_page(run)
             for source in structures:
                 run.submit(prompt, source)
-                run.drain(learn=False)
+                drain_run(run, learn=False)
         with Run(root, state, "cpu") as run:
             assert [p["structure"] for p in parent_choices(run.parents[prompt["entry"]])] == structures
             edits = [run.edit_proposals([prompt], [0])[0] for _ in range(32)]
@@ -399,11 +400,11 @@ def test_full_keyword_requires_bfile_for_eligibility(catalog, tmp_path, source):
     from oeis_learn.state import saved_status
     state = tmp_path / "state"
     with Run(root, state, "cpu", archive_transfer=True) as run:
-        prompt, = run.page()
+        prompt, = next_page(run)
         run.submit(prompt, "(program (return $index))")
-        run.drain()
+        drain_run(run)
         assert bool(run.archive.entry_ids) == (source == "bfile")
-        assert bool(run.archive.training_rows) == (source == "bfile")
+        assert bool(run.archive.examples) == (source == "bfile")
         assert run.progress()["possible_extensions"] == 0
     audit, = saved_status(state, "A000001")["qualifications"]
     assert audit["qualification"]["stop_reason"] == ("source_end" if source == "bfile" else "source_limited")
@@ -419,13 +420,13 @@ def test_long_references_through_live_worker_save_and_replay(catalog, tmp_path):
     state = tmp_path / "state"
     bindings = {}
     with Run(root, state, "cpu", solver_workers=1, check_workers=1, archive_transfer=True) as run:
-        for prompt in run.page():
+        for prompt in next_page(run):
             entry = prompt["entry"]
             reference = "(program (return $index))" if entry == "A000001" else reference_program(entry)
             structure, slots = binding(reference)
             submit_fit(run, prompt, structure, slots)
             bindings[entry] = (structure, slots)
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         assert set(run.archive.entry_ids) == set(cases)
     assert saved_status(state)["qualified_entries_by_band"]["10000-99999"] == 3
     with Run(root, state, "cpu", archive_transfer=True) as run:
@@ -435,7 +436,7 @@ def test_long_references_through_live_worker_save_and_replay(catalog, tmp_path):
             verdict = run.archive.view.support[entry, normalized["structure"]]
             record = run.archive.publisher.verdict(verdict)
             assert record["binding"]["assignment"] == normalized["assignment"]
-            assert len(run.archive.training_rows[entry]) == 1
+            assert len(run.archive.examples[entry]) == 1
             assert run.archive.donor_parent(entry, normalized["structure"])["reference"]["entry"] == entry
             replayed, = replay(root, state, entry)
             assert replayed["outcome"] == "pass"

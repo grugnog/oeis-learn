@@ -442,18 +442,23 @@ impl Store {
         py.detach(|| self.with_db(|db| db.execute_batch(sql).map_err(sqlite_error)))
     }
 
-    fn rollback(&self, py: Python<'_>) -> PyResult<()> {
-        if self.in_transaction()? {
-            self.executescript(py, "ROLLBACK")?;
-        }
-        Ok(())
+    fn initialize_work(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.with_db(recovery::initialize_work))
     }
 
-    fn commit(&self, py: Python<'_>) -> PyResult<()> {
-        if self.in_transaction()? {
-            self.executescript(py, "COMMIT")?;
-        }
-        Ok(())
+    #[pyo3(signature = (*, bound=false))]
+    fn proposal_link(&self, py: Python<'_>, bound: bool) -> PyResult<String> {
+        let verdict = if bound { ":verdict" } else { "v.id" };
+        py.detach(|| {
+            self.with_db(|db| {
+                super::membership::proposal_link(
+                    db,
+                    "(SELECT solver FROM origin_summary WHERE proposal=p.id)",
+                    verdict,
+                )
+                .map_err(Into::into)
+            })
+        })
     }
 
     fn verify_ledger(&self, py: Python<'_>) -> PyResult<()> {

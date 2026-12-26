@@ -30,7 +30,7 @@ class Checker:
         proposal = batch.register(run=f"reattest/{owner}/{attempted}", cursor=0, entry=attempted, origin=origin,
                                   model_version=version, solver="reattest", policy="reattest/v1",
                                   rng_ref=owner, **data["binding"])
-        group, = batch.start(prepare=False)
+        group, = batch.start()
         if group.binding != data["binding"]:
             raise ValueError("attestation would change the selected executable")
         group.recipients = (entry,)

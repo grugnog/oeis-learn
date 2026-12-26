@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from fixtures.drivers import drain_run, next_page
 from oeis_learn.workers import Workers
 from worker_fixture import handle, run_jobs
 
@@ -83,12 +84,12 @@ def test_worker_recovery_and_continuation(catalog, tmp_path):
     root = catalog({"A000001": [(i, i) for i in range(40)]})
     state = tmp_path / "state"
     with Run(root, state, "cpu", seed=5) as run:
-        run.submit(run.page()[0], "(program (return $index))")
+        run.submit(next_page(run)[0], "(program (return $index))")
     with Run(root, state, "cpu") as run:
         assert run.workers.pending()
-        run.drain()
+        drain_run(run)
         run.batch()
-        run.drain()
+        drain_run(run)
         version = run.writer.version
     assert saved_status(state)["save_generation"] == 2
     with closing(Run(root, state, "cpu")) as restored:
@@ -100,7 +101,7 @@ def test_worker_recovery_and_continuation(catalog, tmp_path):
 @pytest.mark.parametrize("mode", ["0", "summary", "1"])
 def test_execution_pages_survive_worker_replacement(catalog, tmp_path, monkeypatch, mode):
     from fixtures.admission import proposal
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
     from oeis_learn.timing import CoordinatorTiming
 
     monkeypatch.setenv("OEIS_PHASE_TIMING", mode)

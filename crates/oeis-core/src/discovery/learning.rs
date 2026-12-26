@@ -379,7 +379,7 @@ mod bindings {
             store: &Store,
             rng: &Bound<'_, PyAny>,
             sizes: Vec<usize>,
-            version: Option<i64>,
+            version: i64,
         ) -> PyResult<(TrainingBatch, Vec<Selection>)> {
             let py = rng.py();
             store.learning.ready()?;
@@ -424,14 +424,13 @@ mod bindings {
             let batch = py.detach(|| {
                 store.with_db(|db| {
                     let boundary = Boundary::read(db)?;
-                    let consumed = version.or(boundary.version).unwrap_or(0);
                     if self.snapshot != boundary.snapshot
                         || self.epoch != boundary.epoch
                         || self.generation != boundary.generation
-                        || boundary.version.is_some_and(|v| v != consumed)
-                        || !(0..i64::MAX).contains(&consumed)
+                        || boundary.version.is_some_and(|v| v != version)
+                        || !(0..i64::MAX).contains(&version)
                         || !(0..i64::MAX).contains(&boundary.step)
-                        || version.is_some() && !db.is_autocommit()
+                        || !db.is_autocommit()
                     {
                         return Err(PyValueError::new_err(
                             "stale training snapshot or model version",
@@ -439,14 +438,13 @@ mod bindings {
                     }
                     let batch = Batch {
                         boundary,
-                        consumed,
+                        consumed: version,
                         draws,
                         ordered,
                     };
                     if !batch.valid(db)? {
                         return Err(PyValueError::new_err("stale training support"));
                     }
-                    // Read-only forecast tests may own a surrounding savepoint.
                     db.execute_batch("SAVEPOINT learning_sample")
                         .map_err(sqlite_error)?;
                     if let Err(e) = batch.charge(db, false) {
@@ -481,7 +479,7 @@ mod bindings {
                 .collect();
             let ticket = TrainingBatch {
                 writer: self.writer.clone(),
-                batch: version.map(|_| batch),
+                batch: Some(batch),
                 permit: None,
             };
             Ok((ticket, rows))

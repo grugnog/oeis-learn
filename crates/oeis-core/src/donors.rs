@@ -108,8 +108,13 @@ mod tests {
             live.insert(format!("A{n:06}"), terms()).unwrap();
             rebuilt.insert(format!("A{:06}", 25 - n), terms()).unwrap();
         }
+        // Fixed choices from the archived policy, including ties across the eight samples.
+        let expected = [2, 5, 2, 3, 3, 2, 3, 2, 8, 2, 4, 5, 8, 6, 3, 6];
         for seed in 0..32 {
             let chosen = live.select("A000001", terms(), seed).unwrap();
+            if let Some(id) = expected.get(seed as usize) {
+                assert_eq!(chosen, Some(format!("A{id:06}")));
+            }
             assert_ne!(chosen.as_deref(), Some("A000001"));
             assert_eq!(chosen, rebuilt.select("A000001", terms(), seed).unwrap());
         }
@@ -359,115 +364,4 @@ pub fn features(source: &str) -> Result<Features, String> {
         visitor.record("program", "program", format!("{ordered} (return {result})"));
     }
     Ok(features)
-}
-
-/// Indexed visible values and direction buckets bound the candidate pool before
-/// pairwise scoring. They never stand in for a visible match or a verdict.
-#[cfg(feature = "pyo3")]
-#[derive(Default)]
-pub(crate) struct VisibleIndex {
-    profiles: BTreeMap<String, Profile>,
-    buckets: [BTreeSet<String>; 4],
-    anchors: BTreeMap<(IBig, IBig), BTreeSet<String>>,
-}
-
-#[cfg(feature = "pyo3")]
-impl Profile {
-    fn anchors(&self) -> impl Iterator<Item = (IBig, IBig)> + '_ {
-        self.values
-            .iter()
-            .take(3)
-            .chain(
-                self.values
-                    .last_key_value()
-                    .filter(|_| self.values.len() > 3),
-            )
-            .map(|(i, v)| (i.clone(), v.clone()))
-    }
-}
-
-#[cfg(feature = "pyo3")]
-impl VisibleIndex {
-    pub fn remove(&mut self, id: &str) {
-        if let Some(profile) = self.profiles.remove(id) {
-            self.buckets[profile.bucket].remove(id);
-            for key in profile.anchors() {
-                if let Some(rows) = self.anchors.get_mut(&key) {
-                    rows.remove(id);
-                    if rows.is_empty() {
-                        self.anchors.remove(&key);
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn insert(&mut self, id: String, terms: Terms) -> Result<(), String> {
-        let profile = Profile::new(terms)?;
-        self.buckets[profile.bucket].insert(id.clone());
-        for key in profile.anchors() {
-            self.anchors.entry(key).or_default().insert(id.clone());
-        }
-        self.profiles.insert(id, profile);
-        Ok(())
-    }
-
-    pub fn neighbors<'a>(
-        &'a self,
-        entry: &str,
-        target: Terms,
-        limit: usize,
-    ) -> Result<Vec<&'a str>, String> {
-        let prompt = Profile::new(target)?;
-        let mut pool = BTreeSet::new();
-        for key in prompt.anchors() {
-            // Read up to k neighbors on either side of each visible value.
-            // Adjacent values distinguish long runs of same-shape programs
-            // when there is no shared exact term.
-            let left = self.anchors.range(..key.clone()).rev();
-            let right = self.anchors.range(key.clone()..);
-            let nearby = |row: &(&(IBig, IBig), &BTreeSet<String>)| row.0 .0 == key.0;
-            pool.extend(
-                left.take_while(nearby)
-                    .flat_map(|(_, rows)| rows)
-                    .filter(|id| *id != entry)
-                    .take(limit),
-            );
-            pool.extend(
-                right
-                    .take_while(nearby)
-                    .flat_map(|(_, rows)| rows)
-                    .filter(|id| *id != entry)
-                    .take(limit),
-            );
-        }
-        for bucket in &self.buckets {
-            pool.extend(bucket.iter().filter(|id| *id != entry).take(limit));
-        }
-        let mut ranked = pool
-            .into_iter()
-            .map(|id| {
-                let candidate = &self.profiles[id];
-                let score = (
-                    candidate.bucket == prompt.bucket,
-                    candidate.similarity(&prompt),
-                );
-                let distance = prompt
-                    .values
-                    .iter()
-                    .filter_map(|(i, a)| {
-                        let b = candidate.values.get(i)?;
-                        Some(a.max(b) - a.min(b))
-                    })
-                    .fold(IBig::ZERO, |sum, term| sum + term);
-                (std::cmp::Reverse(score), distance, id.as_str())
-            })
-            .collect::<Vec<_>>();
-        ranked.sort_unstable();
-        Ok(ranked
-            .into_iter()
-            .take(limit)
-            .map(|(_, _, id)| id)
-            .collect())
-    }
 }

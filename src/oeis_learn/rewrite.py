@@ -4,16 +4,7 @@ import hashlib
 import json
 
 from . import _native, qualification
-
-
-def rule_version(rules):
-    if any(rule not in _native.REWRITE_RULES for rule in rules):
-        if not set(rules).issubset(_native.DISCOVERY_REWRITE_RULES):
-            raise ValueError("unknown rewrite rule in " + repr(rules))
-        return _native.DISCOVERY_REWRITE_VERSION
-    if any(rule in _native.STRUCTURAL_REWRITE_RULES for rule in rules):
-        return _native.STRUCTURAL_REWRITE_VERSION
-    return _native.REWRITE_VERSION
+from ._native import rewrite_version as rule_version
 
 
 def select_bound(structure, assignment, executable, guest, *, rules):

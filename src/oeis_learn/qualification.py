@@ -72,7 +72,7 @@ class OriginalVerifier:
 
     def start(self, group, *, checkpoint=None, escalating=False, exclusive=False, allowance=0, probes=(), committed=None):
         """Ordered by default. Explicit probes consume the same slice allowance."""
-        from . import evidence, matching, tested
+        from . import _native, evidence, matching, tested
 
         self.validate()
         if group.snapshot != self.snapshot or group.recipients is None:
@@ -80,7 +80,7 @@ class OriginalVerifier:
         if type(allowance) is not int or not 0 <= allowance <= 3:
             raise ValueError("invalid verifier allowance")
         lineage = group.proposals[0]["rewrite"]
-        policy = [group.policy, "prefix-fuel/v1" if escalating else "ordinary/v1", allowance]
+        policy = [group.policy, _native.PREFIX_FUEL if escalating else "ordinary/v1", allowance]
         evaluation = evidence.identity_digest(group.identity)
 
         def validate(entry, check):

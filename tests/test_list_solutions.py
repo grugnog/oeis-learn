@@ -8,6 +8,7 @@ from contextlib import closing
 
 import pytest
 
+from fixtures.drivers import drain_checks
 from oeis_learn import qualification
 from oeis_learn.cli import main
 
@@ -86,7 +87,7 @@ def saved(catalog, tmp_path):
             archive.enqueue([dict(run="fixture", cursor=i, entry="A000001", solver="fast", model_version=1,
                                   policy="fixed", origin=attribution.origin("model"), rng_ref=str(i),
                                   structure=BRANCH, assignment=["0", value])])
-            archive.drain()
+            drain_checks(archive)
             archive.refresh()
             archive.publish({}, {}, lambda: 0)
     return state, root

@@ -4,6 +4,7 @@ import shutil
 import pytest
 import torch
 
+from fixtures.drivers import drain_run, next_page
 from fixtures.decoder import (
     ReplayDifference, check_device_shape, check_draws, compare_draws, observed_case, prepare, read_model,
     replay_difference, sample_case,
@@ -19,8 +20,8 @@ def test_read_model_rejects_a_valid_earlier_companion(catalog, tmp_path):
     with Run(root, tmp_path, "cpu", seed=953) as run:
         run.save()
         earlier = run.archive.generation
-        run.submit(run.page()[0], "(program (return $index))")
-        run.drain()
+        run.submit(next_page(run)[0], "(program (return $index))")
+        drain_run(run)
     points = RecoveryPoints(tmp_path)
     old = points.scoring_path(points.record(earlier)[0])
     head = points.scoring_path(points.record(earlier + 1)[0])
@@ -225,8 +226,8 @@ def test_pinned_model_replays_same_draws_without_recompilation(catalog, tmp_path
     root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in range(1, 257)})
     path = tmp_path / "state"
     with Run(root, path, "cpu", seed=953) as run:
-        run.submit(run.page()[0], "(program (return $index))")
-        run.drain()
+        run.submit(next_page(run)[0], "(program (return $index))")
+        drain_run(run)
     learner, cases = prepare(path, root, torch.device("cpu"))
     monkeypatch.setattr(learner.writer, "unsupported_device_batch", check_device_shape)
     assert learner.writer.version > 0
@@ -265,7 +266,7 @@ def test_buffered_page_and_grouped_singleton_replay(catalog, tmp_path, monkeypat
     state = tmp_path / "buffered"
     with closing(Run(root, state, "cpu", training_batch_size=16, seed=457)) as run:
         run.submit(json.loads(run.reader.prompt("A000001")), "(program (return $index))")
-        run.drain()
+        drain_run(run)
         probabilities = []
         run.writer.sample_observer = lambda a, i, s, m, p, c, cache: probabilities.append(
             (tuple(a), i, p.tolist(), c.tolist(), cache.version))
@@ -282,7 +283,7 @@ def test_buffered_page_and_grouped_singleton_replay(catalog, tmp_path, monkeypat
             rng.setstate(run.learning_rng.getstate())
             for _ in range(2):
                 for i in rng.sample(run.archive.entry_ids, 1):
-                    rng.choice(run.archive.training_rows[i])
+                    rng.choice(list(run.archive.examples[i].values()))
             run.update_learner(1, 1)
             assert run.learning_rng.getstate() == rng.getstate()
             assert run.writer.version == before + 1

@@ -1,6 +1,5 @@
 """Import a stopped discovery publication without running a search or a check."""
 
-import fcntl
 import hashlib
 import json
 import os
@@ -22,7 +21,7 @@ from . import (
 )
 from .evaluation import CurrentArchive
 from .migration_checks import ordered
-from .migration_io import AuditWriter, Progress
+from .migration_io import AuditWriter, Progress, locked_directory, write_marker
 from .tested import encode
 from .timing import CoordinatorTiming
 
@@ -87,7 +86,7 @@ def _format6(root, stack, progress=None):
     if membership != bundle["membership_digest"] or manifest != (bundle["qualification_membership"],):
         raise ValueError("incompatible saved discovery or qualification membership")
     if summary.get("training_seal"):
-        rows = _native.training_seal(db, "{}")
+        rows = _native.training_seal(db)
         seal = hashlib.sha256(f'{format6.TRAINING_VERSION}/{receipt["checkpoint_digest"]}/{rows}'.encode())
         if seal.hexdigest() != summary["training_seal"]:
             raise ValueError("changed training seal")
@@ -595,8 +594,7 @@ def _reconcile(target, bundle):
                     "SELECT count(*) FROM historical_audits").fetchone()[0])
 
 
-def _prepare(source, target, destination, archive_transfer, *, workers=None, progress=None):
-    progress = progress or Progress()
+def _prepare(source, target, destination, archive_transfer, *, workers, progress):
     revision = target.snapshot["revision"]
     db, bundle = target.db, source.bundle
     summary = source.summary.copy()
@@ -749,9 +747,7 @@ def _install(source, catalog, staged, destination, report, progress):
     # Keep recovery commits unreachable at NEW until the independent process
     # has validated the complete publication. The rename is the activation.
     partial = destination.with_name("." + destination.name + ".migrating")
-    directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with locked_directory(destination.parent) as directory:
         if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
             _compatible(destination, report)
             with _read(destination) as saved:
@@ -767,10 +763,7 @@ def _install(source, catalog, staged, destination, report, progress):
             return None
         else:
             _retained(source, staged, progress)
-            with (staged / "migration.json").open("xb") as out:
-                out.write(encode(report))
-                out.flush()
-                os.fsync(out.fileno())
+            write_marker(staged / "migration.json", report)
             state.fsync_directory(staged)
             staged.rename(partial)
             os.fsync(directory)
@@ -779,8 +772,6 @@ def _install(source, catalog, staged, destination, report, progress):
         partial.rename(destination)
         os.fsync(directory)
         return verified
-    finally:
-        os.close(directory)
 
 
 def _predecessor(source, supplied, destination):

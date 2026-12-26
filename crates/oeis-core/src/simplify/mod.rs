@@ -11,48 +11,52 @@ use crate::{
 use serde::Serialize;
 use std::collections::BTreeSet;
 
-pub const VERSION: &str = "typed-rewrite/v4";
-// The v4 path (including the five optional rules) remains replayable unchanged.
-pub const STRUCTURAL_VERSION: &str = "typed-rewrite/v5";
-
-/// Keep v4/v5 membership fixed for archived programs and old training saves.
-/// Only the additions below can enter a new discovery policy.
+// Rule names and their first versions are part of persisted proposal identities.
+// The empty selection (execute the original) also carries the v4 identifier.
+const V4_VERSION: &str = "typed-rewrite/v4";
+const V5_VERSION: &str = "typed-rewrite/v5";
 pub const DISCOVERY_VERSION: &str = "typed-rewrite/v6";
-pub const DISCOVERY_ADDITIONS: &[&str] = &[
-    "dominated-store",
-    "bound-conversion",
-    "unused-local",
-    "disjoint-literals",
-];
 
 pub fn discovery_rules() -> Vec<String> {
-    RULES
+    V5_RULES
         .iter()
         .chain(DISCOVERY_ADDITIONS)
         .map(|s| s.to_string())
         .collect()
 }
 
-fn known_rule(name: &str) -> bool {
-    RULES.contains(&name) || DISCOVERY_ADDITIONS.contains(&name)
+pub fn rule_version(names: &[String]) -> Result<&'static str, String> {
+    let mut version = V4_VERSION;
+    for name in names {
+        if DISCOVERY_ADDITIONS.contains(&name.as_str()) {
+            version = DISCOVERY_VERSION;
+        } else if !V5_RULES.contains(&name.as_str()) {
+            return Err(format!("unknown rewrite rule {name}"));
+        } else if version == V4_VERSION && STRUCTURAL_RULES.contains(&name.as_str()) {
+            version = V5_VERSION;
+        }
+    }
+    Ok(version)
 }
 
-fn discovery(names: &[String]) -> bool {
-    names
-        .iter()
-        .any(|s| DISCOVERY_ADDITIONS.contains(&s.as_str()))
-}
-// VERSION covers switch order and semantics. Keep the audit beside the switches
+// Each version covers rule order and semantics. Keep the audit beside the switches
 // so adding a family also requires describing its guard. Integer and range facts
 // derived from parameters expire on refit. Totality excludes language errors only:
 // changing operand order, literal loads or even local initialization can shift
 // the resource boundary. Compare the final bound pair under identical limits.
 macro_rules! reviewed_rules {
-    ($($name:literal => $guard:literal,)+ optional: $($optional:literal => $scope:literal,)+ structural: $($new:literal => $proof:literal,)+) => {
-        pub const DEFAULT_RULES: &[&str] = &[$($name),+];
-        pub const STRUCTURAL_RULES: &[&str] = &[$($new),+];
-        pub const RULES: &[&str] = &[$($name),+, $($optional),+, $($new),+];
-        pub const GUARDS: &[(&str, &str)] = &[$(($name, $guard)),+, $(($optional, $scope)),+, $(($new, $proof)),+];
+    ($($name:literal => $guard:literal,)+
+     optional: $($optional:literal => $scope:literal,)+
+     structural: $($new:literal => $proof:literal,)+
+     discovery: $($added:literal => $precondition:literal,)+) => {
+        pub const COST_BASELINE: &[&str] = &[$($name),+];
+        const STRUCTURAL_RULES: &[&str] = &[$($new),+];
+        pub const V5_RULES: &[&str] = &[$($name),+, $($optional),+, $($new),+];
+        pub const DISCOVERY_ADDITIONS: &[&str] = &[$($added),+];
+        pub const GUARDS: &[(&str, &str)] = &[
+            $(($name, $guard)),+, $(($optional, $scope)),+,
+            $(($new, $proof)),+, $(($added, $precondition)),+
+        ];
     };
 }
 
@@ -86,6 +90,11 @@ reviewed_rules! {
     "redundant-set" => "Remove only a total leaf assignment equal to the value known on every predecessor, including typed initialization.",
     "sink-once" => "Inline a total, non-self-referential definition into the sole immediately following straight-line use. Never duplicate work.",
     "strict-cost" => "Keep a structural rewrite only if the complete legal target beats the selected v4 defaults, including EOS.",
+    discovery:
+    "dominated-store" => "A dead target and a previous evaluation on every path with unchanged inputs.",
+    "bound-conversion" => "Prove both control bounds and all intermediate conversions again for each binding.",
+    "unused-local" => "Remove unmentioned native controls and booleans. Bigint initialization consumes fuel.",
+    "disjoint-literals" => "Skip the speculative literal pass only when control-literal already handles both terminals.",
 }
 
 #[derive(Serialize)]
@@ -104,7 +113,7 @@ pub struct Normalized {
 }
 
 pub(super) struct Pass<'a> {
-    rules: Vec<String>,
+    rules: &'a [String],
     binding: Option<&'a [String]>,
     has_loop: bool,
     slot_ranks: Vec<usize>,
@@ -260,22 +269,30 @@ fn body_slots(body: &mut [Statement], order: &mut Vec<usize>) {
     }
 }
 
+struct Policy {
+    version: &'static str,
+    rules: Vec<String>,
+}
+
+/// Apply exactly the selected rules. Discovery, pre-fit novelty and original
+/// execution all supply their own selection, including an explicit empty list.
 pub fn normalize(
     source: &str,
-    selected: Option<&[String]>,
+    selected: &[String],
     binding: Option<&[String]>,
 ) -> Result<Normalized, String> {
-    let Some(names) = selected.filter(|_| structural(selected)) else {
-        return stable(source, selected, binding);
-    };
-    if let Some(name) = names.iter().find(|s| !known_rule(s)) {
-        return Err(format!("unknown rewrite rule {name}"));
-    }
-    let defaults: Vec<_> = names
+    let version = rule_version(selected)?;
+    let rules = V5_RULES
         .iter()
-        .filter(|s| DEFAULT_RULES.contains(&s.as_str()))
-        .cloned()
+        .chain(DISCOVERY_ADDITIONS)
+        .filter(|r| selected.iter().any(|n| n == **r))
+        .map(|r| r.to_string())
         .collect();
+    let policy = Policy { version, rules };
+    if version == V4_VERSION {
+        return stable(source, &policy, binding);
+    }
+    let names = &policy.rules;
     // Establish the best target without the speculative literal first. A
     // rejected load must not veto independent improvements in other families.
     let disjoint = names.iter().any(|n| n == "disjoint-literals")
@@ -286,30 +303,28 @@ pub fn normalize(
             .filter(|n| *n != "literal-neutral")
             .cloned()
             .collect();
-        if !structural(Some(&prior)) {
+        if rule_version(&prior)? == V4_VERSION {
             prior.push("strict-cost".into());
         }
-        normalize(source, Some(&prior), binding)?
+        normalize(source, &prior, binding)?
     } else {
-        stable(source, Some(&defaults), binding)?
+        let baseline = Policy {
+            version: V4_VERSION,
+            rules: names
+                .iter()
+                .filter(|s| COST_BASELINE.contains(&s.as_str()))
+                .cloned()
+                .collect(),
+        };
+        stable(source, &baseline, binding)?
     };
-    best.version = if discovery(names) {
-        DISCOVERY_VERSION
-    } else {
-        STRUCTURAL_VERSION
-    };
-    best.rules = RULES
-        .iter()
-        .chain(DISCOVERY_ADDITIONS)
-        .filter(|r| names.iter().any(|n| n == **r))
-        .map(|r| r.to_string())
-        .collect();
+    best.version = version;
     let cost = |s: &str| -> Result<usize, String> { Ok(grammar::encode(&parse(s, true)?)?.len()) };
     let mut tokens = cost(&best.structure)?;
     // The cost is integral and strictly descending. Each pass starts at a valid
     // writer and can be discarded in its entirety, including speculative slots.
     loop {
-        let next = match stable(&best.structure, selected, best.assignment.as_deref()) {
+        let next = match stable(&best.structure, &policy, best.assignment.as_deref()) {
             Ok(next) => next,
             Err(reason) => {
                 best.declined = Some(if reason == "structural work limit" {
@@ -340,27 +355,20 @@ pub fn normalize(
         best.assignment = next.assignment;
         best.trace.extend(next.trace);
     }
+    best.rules = policy.rules;
     Ok(best)
 }
 
-fn structural(names: Option<&[String]>) -> bool {
-    names.is_some_and(|r| discovery(r) || r.iter().any(|s| STRUCTURAL_RULES.contains(&s.as_str())))
-}
-
-fn stable(
-    source: &str,
-    selected: Option<&[String]>,
-    binding: Option<&[String]>,
-) -> Result<Normalized, String> {
-    let mut result = normalize_once(source, selected, binding)?;
+fn stable(source: &str, policy: &Policy, binding: Option<&[String]>) -> Result<Normalized, String> {
+    let mut result = normalize_once(source, policy, binding)?;
     let mut renumbered = result.slot_map.windows(2).any(|p| p[0] > p[1]);
     let mut rounds = 0;
     while renumbered {
         rounds += 1;
-        if rounds > 32 && structural(selected) {
+        if rounds > 32 && policy.version != V4_VERSION {
             return Err("structural work limit".into());
         }
-        let next = normalize_once(&result.structure, selected, result.assignment.as_deref())?;
+        let next = normalize_once(&result.structure, policy, result.assignment.as_deref())?;
         if next.structure == result.structure {
             break;
         }
@@ -376,7 +384,7 @@ fn stable(
 
 fn normalize_once(
     source: &str,
-    selected: Option<&[String]>,
+    policy: &Policy,
     binding: Option<&[String]>,
 ) -> Result<Normalized, String> {
     let mut p: Program = parse(source, true)?;
@@ -384,24 +392,8 @@ fn normalize_once(
     if let Some(values) = binding {
         crate::score::grounded(&p.source, values)?;
     }
-    if let Some(names) = selected {
-        if let Some(name) = names.iter().find(|s| !known_rule(s)) {
-            return Err(format!("unknown rewrite rule {name}"));
-        }
-    }
-    let rules = RULES
-        .iter()
-        .chain(DISCOVERY_ADDITIONS)
-        .filter(|n| {
-            selected.map_or_else(
-                || DEFAULT_RULES.contains(n),
-                |ss| ss.iter().any(|s| s == **n),
-            )
-        })
-        .map(|n| n.to_string())
-        .collect();
     let mut pass = Pass {
-        rules,
+        rules: &policy.rules,
         binding,
         has_loop: false,
         slot_ranks: Vec::new(),
@@ -412,7 +404,7 @@ fn normalize_once(
     let mut rounds = 0;
     loop {
         rounds += 1;
-        if rounds > 64 && structural(selected) {
+        if rounds > 64 && policy.version != V4_VERSION {
             return Err("structural work limit".into());
         }
         // Recompute after branch and dead-loop pruning. Do not let a second
@@ -471,8 +463,8 @@ fn normalize_once(
     grammar::encode(&output)?;
     let assignment = binding.map(|values| slot_map.iter().map(|i| values[*i].clone()).collect());
     Ok(Normalized {
-        version: VERSION,
-        rules: pass.rules,
+        version: policy.version,
+        rules: policy.rules.clone(),
         trace: pass.trace,
         declined: pass.term_limit.then_some("term-limit"),
         structure: output.source,

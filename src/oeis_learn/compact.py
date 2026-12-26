@@ -3,8 +3,8 @@
 from contextlib import contextmanager
 
 
-# Fixed-input publication uses its own tables in the work ledger. These
-# statements must not implicitly commit the caller's transaction (executescript).
+# Publication can also be opened independently of the replay ledger.
+# Earlier columns are upgraded only by the verified native installer.
 CURRENT_SCHEMA = """
 CREATE TABLE discovery_epoch(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     snapshot TEXT NOT NULL, epoch INTEGER NOT NULL, generation INTEGER NOT NULL);
@@ -53,52 +53,12 @@ CREATE TABLE learning_use(verdict TEXT PRIMARY KEY REFERENCES recipient_verdicts
 
 def current_schema(db, snapshot, epoch):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='discovery_epoch'").fetchone():
-        for statement in CURRENT_SCHEMA.split(";"):
-            if statement.strip():
-                db.execute(statement)
+        # The native Store executes a batch within the publisher's savepoint.
+        db.executescript(CURRENT_SCHEMA)
         db.execute("INSERT INTO discovery_epoch VALUES(1,?,?,0)", (snapshot, epoch))
         db.execute("INSERT INTO learning_state(singleton,step) VALUES(1,0)")
     if db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone() != (snapshot, epoch):
         raise ValueError("incompatible publication snapshot or policy epoch")
-
-
-def refresh_example(db, entry, structure, generation):
-    """Pick a stable binding on visible information alone. Keep every other proof."""
-    key = entry, structure
-    # Verdict and evaluation IDs include hidden source digests. Within a
-    # snapshot the visible policy, rule set and frozen binding identify one
-    # evaluation, whose first surviving proposal supplies the refit premises.
-    winner = db.execute("""SELECT c.verdict FROM current_support c
-                         JOIN recipient_verdicts v ON v.id=c.verdict
-                         JOIN fitted_evaluations e ON e.id=v.evaluation
-                         WHERE c.entry=? AND c.structure=?
-                         ORDER BY c.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding LIMIT 1""", key).fetchone()
-    if winner is None:
-        db.execute("DELETE FROM current_examples WHERE entry=? AND structure=?", key)
-        return None
-    db.execute("""INSERT INTO current_examples VALUES(?,?,?)
-        ON CONFLICT(entry,structure) DO UPDATE SET verdict=excluded.verdict""", (*key, *winner))
-    if db.execute("INSERT OR IGNORE INTO learning_use(verdict,offered_generation) VALUES(?,?)",
-                  (*winner, generation)).rowcount:
-        db.execute("UPDATE learning_state SET offered=offered+1")
-        if db.execute("INSERT OR IGNORE INTO learning_entries(entry) VALUES(?)", (entry,)).rowcount:
-            db.execute("UPDATE discovery_totals SET offers=offers+1")
-    return winner[0]
-
-
-def withdraw(db, verdict, generation):
-    row = db.execute("""SELECT v.entry,e.structure,v.proposal,json_extract(v.result,'$.eligible')
-        FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id=v.evaluation
-        WHERE v.id=?""", (verdict,)).fetchone()
-    if row is None:
-        raise ValueError("unknown verdict for withdrawal")
-    entry, structure, proposal, eligible = row
-    if not eligible or not db.execute(
-            "INSERT OR IGNORE INTO membership_events VALUES(?,'withdrawal',?,?)",
-            (verdict, proposal, generation)).rowcount:
-        return False
-    refresh_example(db, entry, structure, generation)
-    return True
 
 
 @contextmanager

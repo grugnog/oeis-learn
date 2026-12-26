@@ -88,7 +88,7 @@ def worker(pipe, catalog, handler):
                 try:
                     _native.fit_batch(fit_inputs(jobs), False, report)
                     continue
-                except (ValueError, TypeError, KeyError, IndexError):
+                except (ValueError, TypeError, KeyError, IndexError, OverflowError):
                     # A malformed batch argument can fail conversion before Rust
                     # starts it. Isolate remaining inputs and preserve healthy peers.
                     jobs = jobs[completed:]

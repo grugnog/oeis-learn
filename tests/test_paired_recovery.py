@@ -7,9 +7,12 @@ from pathlib import Path
 
 import pytest
 
+from fixtures.drivers import drain_checks
 from oeis_learn import attribution, cli, matching, rewrite
 from oeis_learn.evaluation import CurrentArchive
 
+
+from fixtures.seals import current_roots
 
 ENTRY = "A000001"
 IDENTITY = "(program (return $index))"
@@ -27,7 +30,7 @@ def test_shared_selection_reports_and_replays_only_surviving_origins(catalog, tm
         branch = "(program (return (select (lt $index (param.get p0)) $index (param.get p1))))"
         session.enqueue([fit(1, PADDED, []), fit(2, IDENTITY, [], "independent"),
                          fit(3, branch, ["50", "0"]), fit(4, branch, ["60", "0"])])
-        session.drain()
+        drain_checks(session)
         session.refresh()
         verdict = session.view.support[ENTRY, IDENTITY]
         original = session.publisher.verdict(verdict)["supporting_proposal"]
@@ -218,7 +221,9 @@ def test_archived_readers_use_the_verified_image_once(catalog, tmp_path, monkeyp
     assert state.saved_status(path, ENTRY)["save_generation"] == 1
     with points.publication(1) as (record, owner):
         assert owner.generation == record["inputs"]["roots"]["generation"]
-    assert reads == [work, work]
+    assert cli.main(["related", "--state", str(path), "--catalog", str(root), "--generation", "1",
+                     "--entry", ENTRY, "--mode", "structure"]) == 0
+    assert reads == [work, work, work]
 
 
 def test_repeated_reviews_share_learner_and_recover_current_summary(catalog, tmp_path):
@@ -241,6 +246,32 @@ def test_repeated_reviews_share_learner_and_recover_current_summary(catalog, tmp
     with CurrentArchive(root, path) as session:
         assert session.saved["summary"]["save_generation"] == 3
         assert session.saved["bundle"]["pending_search"]["pending_training_examples"] == 0
+
+
+def test_first_review_detaches_embedded_summary_without_editing_the_source(catalog, tmp_path):
+    from oeis_learn import review
+    import torch
+
+    root = catalog({ENTRY: [(n, n) for n in range(30)]})
+    path = tmp_path / "embedded"
+    with CurrentArchive(root, path) as session:
+        summary = dict(save_generation=1, elapsed_seconds=15)
+        bundle = dict(pending_search={"pending_training_examples": 0})
+        session.db.execute("INSERT INTO training_status VALUES(?)", (json.dumps(summary),))
+        first = session.save(dict(bundle=bundle, summary=summary))
+        assert "summary" not in first
+        original = session.points.root / first["learner"]
+        data = original.read_bytes()
+    with CurrentArchive(root, path) as session:
+        assert session.saved == dict(bundle=bundle, summary=summary)
+        review.checkpoint(session)
+        second = session.points.record()[0]
+        assert second["summary"]["save_generation"] == 2 and second["learner"] != first["learner"]
+        assert torch.load(session.points.root / second["learner"], weights_only=True) == dict(bundle=bundle)
+        review.checkpoint(session)
+        assert session.points.record()[0]["learner"] == second["learner"]
+        assert session.points.record(1)[0] == first
+    assert original.read_bytes() == data
 
 
 def test_rotation_preserves_exact_historical_models(catalog, tmp_path, monkeypatch, capsys):
@@ -315,6 +346,27 @@ def test_range_pointer_is_durable_before_use_and_repairable(catalog, tmp_path, m
         assert resumed.generation == 1 and pointer.read_bytes() == prior
 
 
+def test_fresh_work_schema_joins_transaction_and_needs_no_upgrade():
+    from contextlib import closing
+    from oeis_learn import _native, publication
+    from oeis_learn.obligations import WorkLedger
+
+    with closing(_native.Store(":memory:")) as db:
+        db.trace(True)
+        db.execute("BEGIN")
+        WorkLedger(db)
+        publication.Publisher(db, "a" * 64)
+        statements = db.trace(False)
+        assert not any("ALTER TABLE" in sql.upper() for sql in statements)
+        assert db.in_transaction
+        for name, fields in (("visible_order", {"slot", "born"}),
+                             ("learning_use", {"first_step"}), ("work_load", {"extra"})):
+            assert fields <= {row[1] for row in db.execute(f"PRAGMA table_info({name})")}
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='visible_delivery'").fetchone()
+        db.execute("ROLLBACK")
+        assert not db.execute("SELECT name FROM sqlite_schema").fetchall()
+
+
 def test_live_database_uses_one_sqlite_build(catalog, tmp_path, monkeypatch):
     """Exercise both the writer and the in-process worker at a real WAL boundary."""
     import sqlite3
@@ -353,8 +405,7 @@ def test_live_database_uses_one_sqlite_build(catalog, tmp_path, monkeypatch):
         marker, _ = run.points.record()
         with closing(connect(run.points.root / marker["work"])) as cold:
             assert cold.execute("PRAGMA journal_mode").fetchone() == ("delete",)
-            for scope in ("evidence", "membership", "learning", "rebuild"):
-                assert _native.training_seal(cold, "{}", scope=scope) == _native.training_seal(db, "{}", scope=scope)
+            assert current_roots(cold) == marker["inputs"]["roots"] == run.publisher.verify()
     with CurrentArchive(root, directory) as restored:
         assert restored.generation == 1 and not restored.rejected
 
@@ -537,6 +588,14 @@ def test_older_ledger_rebuilds_only_on_private_copy(catalog, tmp_path, layout):
                 DROP TRIGGER forget_pages;
                 DROP TABLE work_pages;
                 DROP TABLE work_gaps;
+                DROP INDEX delivery_fifo;
+                DROP INDEX delivery_age;
+                DROP TRIGGER reserve_delivery;
+                DROP TRIGGER update_delivery;
+                DROP TRIGGER release_delivery;
+                DROP TABLE visible_load;
+                ALTER TABLE visible_order DROP COLUMN born;
+                ALTER TABLE visible_order DROP COLUMN slot;
             """)
             if layout == "pre_load":
                 db.executescript("DROP TRIGGER forget_load; DROP TABLE work_load;")
@@ -553,6 +612,15 @@ def test_older_ledger_rebuilds_only_on_private_copy(catalog, tmp_path, layout):
         assert restored.generation == 1 and not restored.rejected
         assert restored.db.execute("SELECT * FROM work_clock").fetchone() == clock
         assert restored.ledger.stats()["active_bytes"] == charge > 0
+        assert restored.db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert restored.db.execute("PRAGMA foreign_keys").fetchone() == (1,)
+        assert {name for name, in restored.db.execute(
+            "SELECT name FROM sqlite_schema WHERE tbl_name='visible_order'")} >= {
+                "delivery_fifo", "delivery_age", "reserve_delivery", "update_delivery", "release_delivery"}
+        assert restored.db.execute("SELECT slot,born FROM visible_order").fetchone() == (
+            None, clock[1] if layout == "pre_flow" else 0)
+        assert restored.db.execute("SELECT n,bytes FROM visible_load").fetchone() == (
+            1, restored.db.execute("SELECT length(request) FROM visible_order").fetchone()[0])
         restored.db.verify_ledger()
         assert restored.claim() is not None
     assert hashlib.sha256(image.read_bytes()).hexdigest() == row["work"]

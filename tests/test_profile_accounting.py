@@ -1,5 +1,7 @@
 import pytest
 
+from fixtures.drivers import advance_check, drain_checks
+
 
 def test_window_and_metrics(profile_cli):
     r = profile_cli.report
@@ -208,7 +210,7 @@ def test_portable_current_allocation_and_sparse_rates(profile_cli):
 
 def test_universal_solver_profile_tracks_direct_and_cross_publications(catalog, tmp_path):
     from oeis_learn import attribution
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
 
     root = catalog({f"A{n:06}": [(i, i) for i in range(24 if n == 1 else 135)] for n in (1, 2)})
     with FittedReplay(root, tmp_path / "profile", slice_limit=7) as run:
@@ -220,9 +222,9 @@ def test_universal_solver_profile_tracks_direct_and_cross_publications(catalog, 
                           structure="(program (return $index))", assignment=[])],
                     probes=[("A000002", 123)])
         while not run.stats()["checked"]:
-            assert run.step()
+            assert advance_check(run)
         assert 17 in profile.pending
-        run.drain()
+        drain_checks(run)
         assert not profile.pending and run.stats()["sparse"] == 1
         _, _, counts = profile.report()["rows"][0]
         assert counts["full_visible"] == 1
@@ -273,7 +275,7 @@ def test_worker_evaluation_cache_is_profiled_only_on_request(catalog, tmp_path, 
 
 def test_solver_tracking_retires_failed_worker_after_retry_across_reports(catalog, tmp_path):
     from oeis_learn import attribution
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
 
     root = catalog({"A000001": [(i, i) for i in range(33)]})
     with FittedReplay(root, tmp_path / "profile", slice_limit=1) as run:

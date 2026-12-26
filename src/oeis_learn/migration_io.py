@@ -1,13 +1,36 @@
-"""Bounded audit writes and optional operator diagnostics for stopped imports."""
+"""Durable installation, bounded audit writes and diagnostics for stopped imports."""
 
+import fcntl
 import json
+import os
 import resource
 import shutil
 import sqlite3
 import sys
 import time
 from collections import Counter, deque
+from contextlib import contextmanager
 from itertools import chain
+
+from .tested import encode
+
+
+@contextmanager
+def locked_directory(path):
+    """Keep the parent locked through the last rename and directory fsync."""
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def write_marker(path, report):
+    with path.open("xb") as out:
+        out.write(encode(report))
+        out.flush()
+        os.fsync(out.fileno())
 
 
 class Progress:

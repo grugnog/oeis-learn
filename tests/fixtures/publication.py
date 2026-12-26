@@ -2,10 +2,13 @@
 
 from contextlib import closing
 
-from oeis_learn import _native, attribution, matching, qualification
+from .admission import indexed
+from .drivers import open_groups
+from oeis_learn import attribution, matching, qualification
 from oeis_learn.tested import TestedStore
 
 from .catalog import CatalogEntry
+
 
 IDENTITY = "(program (return $index))"
 BRANCH = "(program (return (select (lt $index (param.get p0)) $index (param.get p1))))"
@@ -21,11 +24,7 @@ def evaluated(catalog, tmp_path):
         "A000005": CatalogEntry([(i, i) for i in range(20)], source="main"),
         "A000006": CatalogEntry([(i, i) for i in range(20)], source="missing"),
     })
-    store = tmp_path / "projection"
-    snapshot = matching.project_catalog(root, store)
-    receipt = matching.build_ranges(store, snapshot)
-    with matching.open_ranges(store, receipt) as path:
-        index = _native.CatalogIndex(path, receipt["digest"])
+    index, snapshot = indexed(root, tmp_path / "projection")
 
     def evaluate(cursor=1, *, assignment=None, origin="A000001", escalating=False):
         policy = "prefix-fuel/v1" if escalating else "ordinary/v1"
@@ -34,7 +33,7 @@ def evaluated(catalog, tmp_path):
                        model_version=4, solver="fast", policy="fixed", rng_ref="rng/0",
                        structure=IDENTITY if assignment is None else BRANCH,
                        assignment=assignment or [])
-        group, = batch.start()
+        group, = open_groups(batch)
         assert group.advance(100)["complete"]
         with closing(TestedStore(tmp_path / "reuse.sqlite")) as cache:
             verifier = qualification.OriginalVerifier(root, snapshot, cache)

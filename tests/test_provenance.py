@@ -133,18 +133,19 @@ def test_changing_catalog_aborts_before_projection_commit(catalog, tmp_path):
         read_projection(target)
 
 
+def frame(domain, *fields):
+    # Spell the wire format independently of Rust, including UTF-8 byte lengths.
+    tag = domain.encode()
+    return (b"oeis-id\x01" + len(tag).to_bytes(8) + tag + len(fields).to_bytes(8)
+            + b"".join(len(field).to_bytes(8) + field for field in fields))
+
+
 def test_visible_and_evaluation_identity_bytes():
     import hashlib
 
     import pytest
 
     from oeis_learn import _native, evidence
-
-    def frame(domain, *fields):
-        # Spell the wire format independently of Rust, including UTF-8 byte lengths.
-        tag = domain.encode()
-        return (b"oeis-id\x01" + len(tag).to_bytes(8) + tag + len(fields).to_bytes(8)
-                + b"".join(len(field).to_bytes(8) + field for field in fields))
 
     wide = str(-(1 << 800) + 7)
     terms = [("-4", wide), ("17", "0")]
@@ -175,3 +176,76 @@ def test_visible_and_evaluation_identity_bytes():
         evidence.binding_identity(source, ["+1"], _native.frozen_package(source, ["1"]), guest)
     with pytest.raises(ValueError):
         evidence.binding_identity(source, ["2"], package, guest)
+
+
+def test_verified_source_and_verdict_bytes_across_native_and_reopened_evidence(catalog, tmp_path):
+    import hashlib
+    import math
+    from contextlib import closing
+
+    import pytest
+
+    from fixtures.publication import LONG, SHORT, evaluated
+    from oeis_learn import _native, evidence, publication
+
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+    def digest(domain, *fields):
+        return hashlib.sha256(frame(domain, *fields)).hexdigest()
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    group, checks = evaluate(assignment=["100", "-1"], escalating=True)
+    split = "visible-first-half-up-to-20/v1"
+    policy = canonical([snapshot["snapshot"], "prefix-fuel/v1", [], split])
+    assert group.policy.encode() == policy
+    evaluation = digest("evaluation/v1", bytes(group.work.identity), snapshot["snapshot"].encode(), policy)
+    rules = ["typed-rewrite/v4", []]
+    fuel = group.binding["executable"]["rules"]["fuel"]
+    original = b"oeis-original-pairs/v4"
+
+    def visible(entry):
+        terms = group.index.prompt(entry)
+        return frame("prompt/v1", entry.encode(), split.encode(), *(v.encode() for pair in terms for v in pair))
+
+    def seal(entry, result):
+        ordered = {key: value for key, value in result.items() if key != "coverage_seal"}
+        return digest("verified-source/v1", evaluation.encode(), policy, original,
+                      visible(entry), canonical(fuel), canonical(ordered))
+
+    def reopen(entry, result):
+        return evidence.verdict_receipt(evaluation, rules, entry, group.index.prompt(entry), result,
+                                        policy=group.policy, revision=snapshot["revision"], fuel=fuel)
+
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        ids = publisher.publish(publication.prepare(group, checks))
+        assert set(ids) == {SHORT, LONG, "A000004", "A000005"}
+        for entry, actual in ids.items():
+            result = checks[entry]
+            assert result["coverage_seal"] == seal(entry, result)
+            claim = digest("verdict/v1", evaluation.encode(), canonical(rules), visible(entry),
+                           result["source_id"].encode(), original)
+            ordered = digest("ordered-coverage/v1", claim.encode(), canonical(result))
+            assert actual == claim and publisher.verdict(actual)["digest"] == ordered
+            assert reopen(entry, result) == (claim, ordered)
+            held_out = result["held_out"]
+            assert result["weight"] == (held_out / (held_out + 80) if entry in (SHORT, LONG) else 0)
+
+    # Recompute each transport seal. The evidence itself must still fail both
+    # the native pre-publication check and the independent archived-data reader.
+    good = checks[LONG]
+    contradiction = dict(ordinal=32, index="32", expected="32", actual="33", error=None, matched=False)
+    for bad in [
+        dict(good, first_unresolved=21),
+        dict(good, sparse=[contradiction]),
+        dict(good, coverage=dict(good["coverage"], prompt_start=1)),
+        dict(good, weight=math.nextafter(good["weight"], 1.0)),
+        dict(good, retries=[dict(start=19, end=20, attempts=[[fuel, "fuel_exhausted"], [fuel * 4, "value"]])]),
+    ]:
+        bad["coverage_seal"] = seal(LONG, bad)
+        with pytest.raises(ValueError):
+            reopen(LONG, bad)
+        row = (LONG, canonical(group.index.prompt(LONG)).decode(), canonical(bad).decode(), None)
+        with pytest.raises(ValueError):
+            _native.verify_page(evaluation, canonical(rules), group.policy, snapshot["revision"], fuel, [row])

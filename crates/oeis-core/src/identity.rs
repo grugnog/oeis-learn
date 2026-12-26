@@ -55,6 +55,53 @@ pub(crate) fn receipt(domain: &str, fields: &[&[u8]]) -> Result<String, String> 
     Ok(crate::catalog::hex_digest(&hash.finalize()))
 }
 
+// Both the worker and the publishing owner frame the same canonical bytes.
+// Leave the ordered JSON untouched, including the exact spelling of weights.
+#[cfg(feature = "pyo3")]
+pub(crate) fn coverage_seal(
+    evaluation: &str,
+    policy: &str,
+    visible: &[u8],
+    fuel: &[u8],
+    ordered: &[u8],
+) -> Result<String, String> {
+    receipt(
+        "verified-source/v1",
+        &[
+            evaluation.as_bytes(),
+            policy.as_bytes(),
+            score::checks::POLICY.as_bytes(),
+            visible,
+            fuel,
+            ordered,
+        ],
+    )
+}
+
+/// A second observation of the same execution and source has the same
+/// claim. Its complete ordered record still needs a separate digest.
+#[cfg(feature = "pyo3")]
+pub(crate) fn verdict_receipt(
+    evaluation: &str,
+    rules: &[u8],
+    visible: &[u8],
+    source: &str,
+    result: &[u8],
+) -> Result<(String, String), String> {
+    let claim = receipt(
+        "verdict/v1",
+        &[
+            evaluation.as_bytes(),
+            rules,
+            visible,
+            source.as_bytes(),
+            score::checks::POLICY.as_bytes(),
+        ],
+    )?;
+    let digest = receipt("ordered-coverage/v1", &[claim.as_bytes(), result])?;
+    Ok((claim, digest))
+}
+
 /// Check lengths against actual remaining bytes before allocating or slicing.
 pub fn decode<'a>(domain: &str, bytes: &'a [u8]) -> Result<Vec<&'a [u8]>, String> {
     fn size(input: &mut &[u8]) -> Result<usize, String> {

@@ -337,6 +337,20 @@ fn receipt(identity: &str, source: &str) -> Result<String> {
 
 type Pin = (i64, String, Cut);
 
+// Convert unfinished rowid positions when the ranked index is first
+// installed. The original receipt keys still deduplicate enrolled work.
+fn index_pending_scans(db: &Connection, through: Cut, cursor: &mut Option<Cursor>) -> Result<()> {
+    index_history(db, false)?;
+    db.execute("UPDATE review_scans SET cursor=json_set(cursor,'$[0]',0)
+                WHERE cursor IS NOT NULL AND json_extract(cursor,'$[0]')<json_extract(through,'$[0]')",[])?;
+    if let Some(current) = cursor {
+        if current[0] < through[0] {
+            current[0] = 0;
+        }
+    }
+    Ok(())
+}
+
 fn enroll(
     db: &Connection,
     job: &str,
@@ -393,16 +407,7 @@ fn enroll(
     };
 
     if job != REPAIRS && through[0] > 0 && !exists(db, "audit_order")? {
-        // Old scans stored rowids. Revisit the unfinished ranked range,
-        // deduplicating both committed and still-enrolled receipts.
-        index_history(db, false)?;
-        db.execute("UPDATE review_scans SET cursor=json_set(cursor,'$[0]',0)
-                WHERE cursor IS NOT NULL AND json_extract(cursor,'$[0]')<json_extract(through,'$[0]')",[])?;
-        if let Some(current) = &mut cursor {
-            if current[0] < through[0] {
-                current[0] = 0;
-            }
-        }
+        index_pending_scans(db, through, &mut cursor)?;
     }
     let (sources, next) = page(
         db,

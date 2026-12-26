@@ -2,9 +2,11 @@
 
 from dataclasses import dataclass
 
+from .drivers import open_groups
 from oeis_learn import _native, attribution, matching
 
 from .catalog import fixture_catalog
+
 
 _IDENTITY = "(program (return (add $index (int 0))))"
 _WIDE = "(program (return (add (mul $index (param.get p0)) (int 0))))"
@@ -57,7 +59,7 @@ def fitted(index, snapshot, *proposals, rules=None):
     batch = matching.FittedBatch(index, snapshot, rules=rules)
     for request in proposals:
         batch.register(**request)
-    group, = batch.start()
+    group, = open_groups(batch)
     return group
 
 

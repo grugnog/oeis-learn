@@ -404,10 +404,9 @@ def unpack_reply(payload, lease, *, max_bytes=None):
 
 
 def receive_advance(lease, frames, persist):
-    # A synchronous local evaluator can produce a list larger than an
-    # entire socket envelope. Give it the same bounded stream as a spill.
-    if (isinstance(frames, _native.PreparedAdvance) or
-            isinstance(frames, list) and sum(map(len, frames)) <= MAX):
+    # Measured replies and replies received under preparation pressure
+    # arrive inline. The native collector bounds the entire envelope.
+    if isinstance(frames, (list, _native.PreparedAdvance)):
         if isinstance(frames, list):
             data, checksum = _native.collect_advance(advance_context(lease), frames, _reply_limit(lease))
         else:

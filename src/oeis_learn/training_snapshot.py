@@ -30,8 +30,8 @@ class CurrentTraining:
         self._db, self._snapshot, self._epoch = db, snapshot, epoch
         self.generation = generation
         self.revision = None
-        self.examples, self.training_rows = {}, {}
-        self.support, self.origins, self._receipts = {}, {}, {}
+        self.examples = {}
+        self.support, self.origins = {}, {}
         self._index = _native.TrainingIndex(db, snapshot, epoch, generation) if index is None else index
         rows = self._index.refresh(db, generation, entries)
         for entry, structure, verdict, origin, revision, prompt, target, weight in rows:
@@ -40,10 +40,8 @@ class CurrentTraining:
             self.revision = revision
             row = tuple(map(tuple, json.loads(prompt))), tuple(json.loads(target)), weight
             self.examples.setdefault(entry, {})[structure] = row
-            self.training_rows.setdefault(entry, []).append(row)
             self.support[entry, structure] = verdict
             self.origins[entry, structure] = origin
-            self._receipts[entry, id(row)] = verdict
         self.entry_ids = list(self.examples)
 
     def refresh_donors(self, donors, entries=None):
@@ -64,14 +62,11 @@ class CurrentTraining:
         removed = {entry for entry in entries if entry in self.examples and entry not in changed.examples}
         added = [entry for entry in changed.entry_ids if entry not in self.examples]
         for entry in entries:
-            for structure, row in self.examples.pop(entry, {}).items():
-                del self.support[entry, structure], self.origins[entry, structure], self._receipts[entry, id(row)]
-            self.training_rows.pop(entry, None)
+            for structure in self.examples.pop(entry, {}):
+                del self.support[entry, structure], self.origins[entry, structure]
         self.examples.update(changed.examples)
-        self.training_rows.update(changed.training_rows)
         self.support.update(changed.support)
         self.origins.update(changed.origins)
-        self._receipts.update(changed._receipts)
         # Most updates only change the supported binding for a known entry.
         # Preserve the sampler's list reference and avoid sorting every entry.
         if len(added) + len(removed) > BLOCK_SIZE:
@@ -83,9 +78,6 @@ class CurrentTraining:
                 insort(self.entry_ids, entry)
         self.revision = changed.revision or self.revision
         self.generation = generation
-
-    def receipt(self, entry, row):
-        return self._receipts[entry, id(row)]
 
     def sample_batch(self, rng, sizes, version):
         """Publish RNG state only after the entire ordered sample commits."""
@@ -106,7 +98,7 @@ class CurrentTraining:
             # Reuse those objects after the owner rechecks the complete support.
             for entry, structure, verdict, origin, revision, weight in selected:
                 row = self.examples[entry][structure]
-                if (revision != self.revision or self.receipt(entry, row) != verdict
+                if (revision != self.revision or self.support[entry, structure] != verdict
                         or self.origins[entry, structure] != origin or row[2] != weight):
                     raise ValueError("changed training projection")
                 rows.append((entry, row))
@@ -114,11 +106,6 @@ class CurrentTraining:
         except BaseException:
             _native.uncertain_update(self._db)
             raise
-
-    def sample_examples(self, rng, limit):
-        if not self.entry_ids or not limit:
-            return iter(())
-        return iter(self.sample_batch(rng, (limit,), None)[1])
 
     def apply(self, sampled, version, optimizer_step):
         """The native permit excludes writes and saves until completion."""
@@ -171,31 +158,6 @@ def learning_step(db, number):
         raise ValueError("invalid step number")
     raw = _native.learning_step(db, number)
     return json.loads(raw) if raw is not None else None
-
-
-def learning_summary(db):
-    """One aggregate per supporting verdict, including its last successful use."""
-    from .attribution import recipient_route
-
-    step, version = db.execute("SELECT step,version FROM learning_state").fetchone()
-    records, offered, sampled, used = {}, set(), set(), set()
-    for row in db.execute("""SELECT v.entry,p.data,json_extract(v.result,'$.weight'),u.*
-            FROM learning_use u JOIN recipient_verdicts v ON v.id=u.verdict
-            JOIN fitted_proposals p ON p.id=v.proposal ORDER BY v.entry,v.id"""):
-        entry, proposal, weight, verdict, first, draws, last_draw, count, applied, last, model, *start = row
-        p = json.loads(proposal)
-        records[verdict] = dict(entry=entry, weight=weight, source=p["origin"]["operation"],
-                                route=recipient_route(p, entry), offered_generation=first,
-                                sampled=draws, sampled_generation=last_draw, used=count,
-                                applied_generation=applied, step=last, model_version=model,
-                                first_step=start[0] if start else None)
-        offered.add(entry)
-        if draws:
-            sampled.add(entry)
-        if count:
-            used.add(entry)
-    return dict(step=step, model_version=version, by_verdict=records,
-                offered=sorted(offered), sampled=sorted(sampled), used=sorted(used))
 
 
 def offer_usage(db, window):

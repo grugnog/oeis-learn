@@ -72,6 +72,87 @@ pub(super) fn open_writer(path: &Path) -> PyResult<Connection> {
     Ok(db)
 }
 
+/// Fresh tables include all current columns. No historical data is inspected
+/// during ordinary construction. The caller owns the encompassing transaction.
+pub(super) fn initialize_work(db: &Connection) -> PyResult<()> {
+    db.execute_batch(include_str!("work.sql"))
+        .map_err(sqlite_error)
+}
+
+/// Only a verified training pair goes through this path. Reader copies (in
+/// particular migration inventories) retain their original table layout.
+fn upgrade(db: &mut Connection) -> PyResult<()> {
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;")
+        .map_err(sqlite_error)?;
+    let tx = db.transaction().map_err(sqlite_error)?;
+    let has = |table: &str| tx.table_exists(None, table).map_err(sqlite_error);
+    let prior_flow = has("work_flow")?;
+    let prior_load = has("visible_load")?;
+    let legacy = has("visible_delivery")?;
+    for (table, column, definition) in [
+        ("visible_order", "slot", "INTEGER"),
+        ("visible_order", "born", "INTEGER DEFAULT 0"),
+        // Earlier aggregates have no recoverable first-use step.
+        ("learning_use", "first_step", "INTEGER"),
+        ("work_load", "extra", "INTEGER DEFAULT 0"),
+    ] {
+        if has(table)?
+            && !tx
+                .column_exists(None, table, column)
+                .map_err(sqlite_error)?
+        {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            ))
+            .map_err(sqlite_error)?;
+        }
+    }
+    if legacy {
+        // Rebuild the earlier index with the unreserved prefix ahead of
+        // every owner slot. Ties within a slot still use insertion order.
+        tx.execute_batch("DROP INDEX IF EXISTS delivery_fifo")
+            .map_err(sqlite_error)?;
+    }
+    initialize_work(&tx)?;
+    if !prior_flow {
+        super::ledger::backfill(&tx)?;
+        tx.execute_batch(
+            "UPDATE work_flow SET (active,charge)=(
+            SELECT count(*),coalesce(sum(bytes+extra),0)
+            FROM work_items JOIN work_load USING(id) WHERE state!='parked')",
+        )
+        .map_err(sqlite_error)?;
+    }
+    if !prior_load {
+        tx.execute_batch(
+            "UPDATE visible_load SET (n,bytes)=(
+            SELECT count(*),coalesce(sum(length(request)+coalesce(length(delta),0)),0)
+            FROM visible_order)",
+        )
+        .map_err(sqlite_error)?;
+    }
+    if legacy {
+        // Preserve the original sequence in slot and let SQLite allocate
+        // noncolliding row IDs. A NULL delta must remain a blocking head.
+        let expected: usize = tx
+            .query_row("SELECT count(*) FROM visible_delivery", [], |r| r.get(0))
+            .map_err(sqlite_error)?;
+        let moved = tx
+            .execute(
+                "INSERT INTO visible_order(request,delta,slot,born)
+            SELECT request,delta,seq,NULL FROM visible_delivery ORDER BY seq",
+                [],
+            )
+            .map_err(sqlite_error)?;
+        if moved != expected {
+            return Err(invalid("incomplete delivery upgrade"));
+        }
+        tx.execute_batch("DROP TABLE visible_delivery")
+            .map_err(sqlite_error)?;
+    }
+    tx.commit().map_err(sqlite_error)
+}
+
 // Called only after the caller takes publisher.lock and validates the entire
 // pair. Discard the reconstructible, possibly corrupt tail without ever
 // attaching it to a new SQLite connection.
@@ -81,7 +162,7 @@ pub(super) fn install(source: &Connection, path: &Path) -> PyResult<Connection> 
     }
     let staged = path.with_file_name(format!(".restoring-{:016x}", rand::random::<u64>()));
     let result = (|| -> PyResult<_> {
-        backup(source, &staged)?;
+        write_copy(source, &staged, upgrade)?;
         for suffix in ["-wal", "-shm", "-journal"] {
             let sidecar = path.with_file_name(format!("current.sqlite{suffix}"));
             match std::fs::remove_file(sidecar) {
@@ -127,6 +208,14 @@ fn copy(source: &Connection, dest: &mut Connection) -> PyResult<()> {
 }
 
 pub(super) fn backup(source: &Connection, path: &Path) -> PyResult<()> {
+    write_copy(source, path, |_| Ok(()))
+}
+
+fn write_copy(
+    source: &Connection,
+    path: &Path,
+    prepare: impl FnOnce(&mut Connection) -> PyResult<()>,
+) -> PyResult<()> {
     if !source.is_autocommit() {
         return Err(PyRuntimeError::new_err(
             "cannot checkpoint inside a transaction",
@@ -142,6 +231,7 @@ pub(super) fn backup(source: &Connection, path: &Path) -> PyResult<()> {
     if mode != "delete" {
         return Err(PyRuntimeError::new_err("work backup is not standalone"));
     }
+    prepare(&mut dest)?;
     dest.close().map_err(|(_, e)| sqlite_error(e))?;
     Ok(())
 }

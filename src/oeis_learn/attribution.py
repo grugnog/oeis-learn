@@ -196,31 +196,9 @@ class SolverProfile:
         return report
 
 
-def admission_events(*, historical, admitted, active, improved):
-    """Several facts may coincide, but only the first admission earns first credit."""
-    if not historical:
-        yield "first_historical"
-    if not admitted:
-        yield "first_current"
-    elif not active:
-        yield "restoration"
-    elif improved:
-        yield "improvement"
-    else:
-        yield "alternative"
-
-
 def recipient_route(proposal, entry):
     attempted = proposal["origin"].get("attempted_entry", proposal["prompt"]["entry"])
     return proposal["origin"]["route"] if attempted == entry else CROSS
-
-
-def related_origin(row, target, generation, parent, milestones):
-    tags = origin("transfer_refit", milestones.get(target), parent)
-    tags["retrieval"] = dict(source=row["entry"], target=target, binding=row["binding"],
-                             version=row["model_version"], generation=generation, rank=row["rank"],
-                             scores=row["scores"], channels=row["signals"], selection=row["selection"])
-    return tags
 
 
 class CurrentDiscovery:

@@ -3,6 +3,7 @@ import os
 
 import pytest
 
+from fixtures.drivers import drain_run, next_page
 from fixtures.learner import command
 
 from oeis_learn.run import Run
@@ -19,10 +20,10 @@ def test_live_readers_one_writer_and_distinct_counts(catalog, tmp_path):
             "run", "--catalog", root, "--state", dest, "--device", "cpu", ok=False
         )
         assert loser.returncode and "Resource temporarily unavailable" in loser.stderr
-        prompt = r.page()[0]
+        prompt = next_page(r)[0]
         for s in ["$index", "(add $index (int 0))", "$index"]:
             r.submit(prompt, f"(program (return {s}))")
-        r.drain()
+        drain_run(r)
         assert (
             json.loads(command("status", "--state", dest).stdout)["save_generation"]
             is None
@@ -39,8 +40,8 @@ def test_live_readers_one_writer_and_distinct_counts(catalog, tmp_path):
             summary["elapsed_seconds"] > 0 and summary["new_full_solves_per_hour"] > 0
         )
     with Run(root, dest, "cpu") as r:
-        r.submit(r.page()[0], "(program (return $index))")
-        r.drain()
+        r.submit(next_page(r)[0], "(program (return $index))")
+        drain_run(r)
     records = json.loads(
         command(
             "replay", "--catalog", root, "--state", dest, "--entry", "A000001"
@@ -69,8 +70,8 @@ def test_installed_run_resumes_and_replay_distinguishes_failures(catalog, tmp_pa
     root = catalog({"A000001": [(i, i + 1) for i in range(24)]})
     dest = tmp_path / "run"
     with Run(root, dest, "cpu", seed=7) as run:
-        run.submit(run.page()[0], "(program (return (add $index (param.get p0))))")
-        run.drain()
+        run.submit(next_page(run)[0], "(program (return (add $index (param.get p0))))")
+        drain_run(run)
     first = json.loads(command("status", "--state", dest).stdout)
     assert first["fast_workers"] == 1
     assert first["solver_workers"] == 2
@@ -200,8 +201,8 @@ def test_replay_rejects_damaged_publication_before_returning_any_alternative(cat
     dest = tmp_path / "run"
     with Run(root, dest, "cpu") as run:
         for expr in ["$index", "(to_bigint (to_control $index))"]:
-            run.submit(run.page()[0], f"(program (return {expr}))")
-        run.drain()
+            run.submit(next_page(run)[0], f"(program (return {expr}))")
+        drain_run(run)
     records = replay(root, dest, "A000001")
     assert len(records) == 2 and all(row["outcome"] == "pass" for row in records)
     points = RecoveryPoints(dest)
@@ -215,9 +216,9 @@ def test_first_verified_entry_and_later_proposal_survive_resume(catalog, tmp_pat
     root = catalog({f"A{i:06}": [(j, j) for j in range(24)] for i in range(1, 5)})
     dest = tmp_path / "state"
     with Run(root, dest, "cpu", seed=13) as run:
-        for prompt in reversed(run.page()):
+        for prompt in reversed(next_page(run)):
             run.submit(prompt, "(program (return $index))")
-        run.drain()
+        drain_run(run)
         first = run.archive.entry_ids[0]
         assert run.progress()["sequences_solved"] == 4
         assert run.progress()["first_verified_entry"] == first
@@ -243,21 +244,21 @@ def test_proposal_source_credit_survives_queued_work_and_resume(catalog, tmp_pat
     dest = tmp_path / "run"
     identity = "(program (return $index))"
     with Run(root, dest, "cpu") as run:
-        full, other, short = run.page()
+        full, other, short = next_page(run)
         run.propose(full, identity, source=None if unattributed else "model")
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         run.propose(other, identity, source=None if unattributed else "independent")
     before = saved_status(dest)
     assert (before["independent_draw_rate"], before["verified_structures"]) == (1.0, 3)
     with Run(root, dest, "cpu") as run:
         assert run.progress()["independent_draw_rate"] == 1.0
         assert run.progress()["decoder_steps"] == run.progress()["decoded_tokens"] == 0
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         # The second structure passes. Resubmitting the first binding adds no representative.
         run.propose(full, "(program (return (select (lt $index (int 0)) (int 0) $index)))", source="edit")
         run.propose(full, identity, source="independent")
         run.propose(short, identity, source="model")
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         progress = run.progress()
         assert progress["solved_full"] == 2 and progress["solved_short"] == 1
         assert len(run.archive.examples[full["entry"]]) == 2
@@ -478,9 +479,9 @@ def test_same_band_reports_completion_and_partial_separately(catalog, tmp_path):
     root = catalog({"A000001": pairs, "A000002": [*pairs, (100, -1)]})
     destination = tmp_path / "state"
     with Run(root, destination, "cpu", solver_workers=1, check_workers=1) as run:
-        for prompt in run.page():
+        for prompt in next_page(run):
             run.submit(prompt, "(program (return $index))")
-        run.drain()
+        drain_run(run)
         assert run.archive.entry_ids == ["A000001"]
     for entry, expected in [("A000001", "source_end"), ("A000002", "mismatch")]:
         item, = saved_status(destination, entry)["qualifications"]

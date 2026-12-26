@@ -80,11 +80,13 @@ stateful_input encode sample decode release_page worker_poll handle_results work
 worker_dispatch training_draw prepare_input upload_input forward_loss targets prediction loss clear_gradients
 backward optimizer optimizer_completion chunk_encoding sequence_encoding grammar_mask grammar_step decode_step prefill update_to_input
 sample_choice compact_rows deferred wait sampling apply_choice worker_wake worker_results
-related_refresh related_query review verification evaluation evaluation_enqueue evaluation_publish
+review verification evaluation evaluation_enqueue evaluation_publish
 sqlite_write sqlite_backup checkpoint_owner""".split())
 SOURCES = set("""archive_transfer independent edit model unattributed unknown transfer_refit cross original
-direct cross_target expression_mutation stateful_mutation constant_refit transfer_mutation requalification
-20-99 100-999 1000-10001 1000-9999 10000-99999 100000+""".split())
+direct cross_target expression_mutation stateful_mutation constant_refit transfer_mutation requalification""".split()) | set(workload.BANDS)
+# Older archives can still contain live query spans and a capped final band.
+PHASES.update(("related_refresh", "related_query"))
+SOURCES.add("1000-10001")
 WINDOW_FIELDS = (*RATES.values(), "active_seconds", "first_ids", "save_stalls", "wait_pct", "worker_failures",
                  "decoder_steps", "residual_ns", "input_gaps", "proposal_deferral_seconds")
 

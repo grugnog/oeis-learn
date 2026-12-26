@@ -2,8 +2,10 @@
 
 import json
 
+from fixtures.drivers import drain_checks, drain_run
 from oeis_learn import _native, attribution, migration, review
 from oeis_learn.evaluation import CurrentArchive
+
 
 PROGRAM = "(program (return $index))"
 
@@ -71,7 +73,7 @@ def test_live_limits_pause_cancel_and_superseded_lease(catalog, tmp_path):
         assert service.tick() == 1
         lease = session.claim()
         assert lease.queue == "maintenance"
-        frames = session.execute(lease)
+        frames = session.worker.advance(lease)
         review.command("cancel", state, identity=ident)
         service.tick()
         session.receive(lease, frames)
@@ -93,7 +95,6 @@ def test_simplify_only_stages_unverified_change(catalog, tmp_path):
         assert not session.entry_ids
         assert not session.stats()["guest_calls"]
         assert session.db.execute("SELECT count(*) FROM review_history").fetchone()[0] == 1
-
 
 
 def test_live_review_settings_and_controls_survive_exit(catalog, tmp_path, capsys):
@@ -140,9 +141,9 @@ def test_migrated_fit_drains_and_training_advances(stopped_publication, tmp_path
     with Run(old.catalog, new, "cpu", fast_workers=1, solver_workers=1, check_workers=1,
              training_batch_size=8) as run:
         version = run.writer.version
-        run.drain()
+        drain_run(run)
         run.batch()
-        run.drain()
+        drain_run(run)
         assert run.writer.version > version
     with Run(old.catalog, new, "cpu", fast_workers=1, solver_workers=1, check_workers=1) as resumed:
         assert resumed.writer.version > version
@@ -158,7 +159,7 @@ def test_follow_watermark_and_reduced_limit_preserve_ready_cursor(catalog, tmp_p
         save(run)
         ident = review.command("start", state, catalog=root, operation="qualify", scope="follow")["id"]
         service.tick()
-        run.drain()
+        drain_checks(run)
         service.tick()
         assert service.report(ident)["state"] == "following"
         run.db.execute("""INSERT INTO historical_audits SELECT 'p2',2,'A000002',representative,status,
@@ -172,8 +173,8 @@ def test_follow_watermark_and_reduced_limit_preserve_ready_cursor(catalog, tmp_p
         service.tick()
         lease = run.claim()
         assert lease.work_id == key
-        run.receive(lease, run.execute(lease))
-        run.drain()
+        run.receive(lease, run.worker.advance(lease))
+        drain_checks(run)
         service.tick()
         assert service.report(ident)["completed"] == 2
 
@@ -188,17 +189,17 @@ def test_review_survives_a_new_alternative_for_the_same_entry(catalog, tmp_path)
         ident = review.command("start", state, catalog=root, operation="both")["id"]
         service.tick()
         lease = run.claim()
-        late = run.execute(lease)
+        late = run.worker.advance(lease)
         run.enqueue([dict(run="new", cursor=1, entry="A000001", solver="fast", model_version=1,
                           policy="live", origin=attribution.origin("model"), rng_ref="new/1",
                           structure="(program (return (select (eq $index (param.get p0)) (int 0) $index)))", assignment=["40"])])
-        run.drain()
+        drain_checks(run)
         assert run.publisher.training().entry_ids == ["A000001"]
         newer = run.publisher.verify()
         run.receive(lease, late)
         service.tick()
         assert service.report(ident)["stale"] == 0
-        run.drain()
+        drain_checks(run)
         service.tick()
         assert service.report(ident)["completed"] == 1
         assert newer["generation"] + 1 == run.publisher.generation
@@ -238,11 +239,11 @@ def test_review_rotation_priority_and_per_job_cost(catalog, tmp_path):
         job = review.command("start", state, catalog=root, operation="qualify", workers=1)["id"]
         service.tick()
         lease = session.claim()
-        session.receive(lease, session.execute(lease))
+        session.receive(lease, session.worker.advance(lease))
         busy = service.report(job)
         assert busy["stage"] == "qualify"
         assert busy["cost"]["slices"] == 1 and busy["cost"]["guest_calls"] == len(session.index.prompt("A000003"))
-        session.drain()
+        drain_checks(session)
         service.tick()
         save(session)
     done = review.command("resume", state, identity=job)

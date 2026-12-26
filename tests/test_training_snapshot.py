@@ -2,6 +2,8 @@ import json
 from contextlib import closing
 import pytest
 
+from fixtures.drivers import drain_checks
+from fixtures.receipts import membership_events
 from fixtures.format6 import identity_check
 from oeis_learn import _native, format6, retained
 from oeis_learn.timing import CoordinatorTiming
@@ -58,7 +60,7 @@ def test_current_bindings_have_one_target_and_deterministic_fallback(catalog, tm
         active = publisher.training()
         assert active.support[SHORT, BRANCH] == original[SHORT]
         assert active.support[LONG, BRANCH] == replacement[LONG]
-        assert {e for e, _ in active.sample_examples(Random(42), 2)} == {SHORT, LONG}
+        assert {e for e, _ in active.sample_batch(Random(42), (2,), 0)[1]} == {SHORT, LONG}
         publisher.publish(withdraw=[original[SHORT]])
         assert publisher.publish(first) == original
         assert publisher.training().entry_ids == [LONG]
@@ -70,7 +72,7 @@ def test_current_bindings_have_one_target_and_deterministic_fallback(catalog, tm
         restored.publish(publication.prepare(*evaluate(3)))
         assert restored.training().entry_ids == [SHORT, LONG]
         assert {"first_historical", "first_current", "improvement", "alternative",
-                "withdrawal", "restoration"} <= {e["kind"] for e in restored.events()}
+                "withdrawal", "restoration"} <= {e["kind"] for e in membership_events(restored.db)}
         db.execute("DELETE FROM current_examples WHERE entry=?", (SHORT,))
         assert restored.roots()["membership"] != seals["membership"]
         with pytest.raises(ValueError, match="membership"):
@@ -88,24 +90,25 @@ def test_incremental_training_view_tracks_only_changed_entries(catalog, tmp_path
         group, checks = evaluate()
         publisher.publish(publication.prepare(group, {LONG: checks[LONG]}))
         assert publisher.changed_entries(current.generation) == [LONG]
-        assert publisher.refresh_training(current) is current
-        previous = current.training_rows[LONG][0]
+        changed, _ = publisher.advance_training(current)
+        assert changed == [LONG]
+        previous = next(iter(current.examples[LONG].values()))
         entry_ids = current.entry_ids
         ids = publisher.publish(publication.prepare(group, checks))
         assert publisher.changed_entries(current.generation) == [SHORT]
-        publisher.refresh_training(current)
+        publisher.advance_training(current)
         assert current.entry_ids is entry_ids
-        assert current.entry_ids == [SHORT, LONG] and current.training_rows[LONG][0] is previous
+        assert current.entry_ids == [SHORT, LONG] and next(iter(current.examples[LONG].values())) is previous
         assert current.support == publisher.training().support
         new, repeated = evaluate(2)
         publisher.publish(publication.prepare(new, repeated))
         assert not publisher.changed_entries(current.generation)
         publisher.publish(withdraw=[ids[LONG]])
         assert publisher.changed_entries(current.generation) == [LONG]
-        publisher.refresh_training(current)
+        publisher.advance_training(current)
         assert current.entry_ids == [SHORT]
         assert current.examples == publisher.training().examples
-        assert LONG not in current.training_rows and not any(k[0] == LONG for k in current.support)
+        assert LONG not in current.examples and not any(k[0] == LONG for k in current.support)
         with pytest.raises(ValueError, match="generation"):
             publisher.changed_entries(publisher.generation + 1)
 
@@ -159,15 +162,17 @@ def test_native_training_keeps_one_eligible_representative_and_tracks_surviving_
         db.execute("INSERT INTO revoked_proposals VALUES(?,'witness')", (original,))
         assert publisher.generation == before
         assert not view.apply(sampled, 0, lambda: pytest.fail("revoked origin"))
-        assert publisher.refresh_training(view) is view
+        assert not publisher.advance_training(view)[0]
         assert view.origins[SHORT, IDENTITY] == replacement
         assert view.support[SHORT, IDENTITY] == ids[SHORT]
         assert db.execute("SELECT offered,sampled,used FROM learning_state").fetchone() == (2, 2, 0)
         publisher.publish(withdraw=[ids[SHORT]])
-        assert publisher.refresh_training(view).entry_ids == [LONG]
+        publisher.advance_training(view)
+        assert view.entry_ids == [LONG]
         publisher.publish(publication.prepare(*evaluate(3, assignment=["80", "0"])))
-        assert publisher.refresh_training(view).entry_ids == [SHORT, LONG]
-        assert "restoration" in {event["kind"] for event in publisher.events()}
+        publisher.advance_training(view)
+        assert view.entry_ids == [SHORT, LONG]
+        assert "restoration" in {event["kind"] for event in membership_events(publisher.db)}
         assert db.execute("SELECT offered FROM learning_state").fetchone() == (4,)
 
 
@@ -188,30 +193,99 @@ def test_native_training_rejects_incomplete_or_inconsistent_support(catalog, tmp
             publisher.training()
 
 
-def test_native_delivery_acks_only_the_consumed_prefix(tmp_path):
-    with closing(_native.Store(str(tmp_path / "store"))) as db:
+def test_native_delivery_acks_only_the_consumed_prefix(catalog, tmp_path):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    from oeis_learn import migration
+    from oeis_learn.evaluation import CurrentArchive
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    path = tmp_path / "state"
+    with CurrentArchive(root, path) as session:
+        db, snapshot = session.db, session.snapshot
         db.executescript("""
-          CREATE TABLE visible_delivery(seq INTEGER PRIMARY KEY,request BLOB,delta BLOB);
-          CREATE TABLE visible_order(seq INTEGER PRIMARY KEY,slot INTEGER,request BLOB,delta BLOB);
-          INSERT INTO visible_delivery VALUES(42,x'ff',x'00');
-          INSERT INTO visible_order VALUES(2,1,x'01',NULL),(1,2,x'02',x'04');
+          CREATE TABLE IF NOT EXISTS visible_delivery(seq INTEGER PRIMARY KEY,request BLOB,delta BLOB);
+          INSERT INTO visible_delivery VALUES(42,x'ff',x'00'),(2,x'ff',x'00'),(1,x'aa',NULL);
+          INSERT INTO visible_order(seq,work,slot,request,delta) VALUES
+              (2,'head',-5,x'01',NULL),(1,'tail',NULL,x'02',x'04');
         """)
+        session.publish({}, dict(catalog_revision=snapshot["revision"]), lambda: 0)
+        image = session.points.root / session.points.head["work"]
+        original = image.read_bytes()
+
+    # The migration source is still an exact, unmodified inventory of both queues.
+    with ExitStack() as stack:
+        source = migration._current(path, stack)
+        source.bundle.update(pending_search=dict(jobs=[]), catalog_order_cursor=("", 0, 0))
+        pending = migration._pending(source, SimpleNamespace(snapshot=snapshot))
+        assert pending["blockers"] == dict(drain_visible_delivery=3, drain_visible_order=2)
+
+    with CurrentArchive(root, path) as session:
+        db = session.db
+        assert db.execute("SELECT count(*) FROM visible_order").fetchone() == (5,)
+        assert not session.feedback_ready() and _native.delivery_page(db, 64).next(db) is None
+        # Only owners with a reservation contribute to intake pressure and age.
+        assert session._visible_usage() == (2, 3, 0)
+        db.execute("UPDATE visible_order SET delta=x'0a' WHERE request=x'aa'")
+        assert session.feedback_ready()
         pending = _native.delivery_page(db, 64)
-        assert pending.next(db) == (b"\xff", b"\0")
-        assert _native.feedback_ready(db)
-        replay = _native.delivery_page(db, 64)
-        assert replay.next(db) == (b"\xff", b"\0")
-        assert replay.next(db) is None
-        with pytest.raises(ValueError, match="delivery"):
+        assert pending.next(db) == (b"\xaa", b"\x0a")
+        session.publish({}, {}, lambda: 0)  # Stop before acknowledging the first row.
+    assert image.read_bytes() == original
+
+    with CurrentArchive(root, path) as session:
+        db = session.db
+        with pytest.raises(ValueError, match="wrong writer"):
             pending.next(db)
-        assert not _native.feedback_ready(db)
-        db.execute("UPDATE visible_order SET delta=x'03' WHERE slot=1")
+        replay = _native.delivery_page(db, 64)
+        assert replay.next(db) == (b"\xaa", b"\x0a")
+        assert replay.next(db) == (b"\xff", b"\0")
+        stale = _native.delivery_page(db, 1)
+        assert stale.next(db) == (b"\xff", b"\0")
+        assert replay.next(db) == (b"\xff", b"\0")
+        with pytest.raises(ValueError, match="delivery"):
+            stale.next(db)  # Identical payload, different sequence.
+        session.publish({}, {}, lambda: 0)
+
+    with CurrentArchive(root, path) as session:
+        db = session.db
+        page = _native.delivery_page(db, 64)
+        assert page.next(db) == (b"\xff", b"\0") and page.next(db) is None
+        assert not session.feedback_ready() and session._visible_usage() == (2, 3, 0)
+        db.execute("UPDATE visible_order SET delta=x'03' WHERE work='head'")
+        assert session._visible_usage() == (2, 4, 0)
         page = _native.delivery_page(db, 1)
         assert page.next(db) == (b"\x01", b"\x03") and page.next(db) is None
-        assert _native.feedback_ready(db)
+        assert session.feedback_ready() and session._visible_usage() == (1, 2, 0)
         page = _native.delivery_page(db, 64)
         assert page.next(db) == (b"\x02", b"\x04") and page.next(db) is None
-        assert not _native.feedback_ready(db)
+        assert not session.feedback_ready() and session._visible_usage() == (0, 0, 0)
+        db.verify_ledger()
+
+
+def test_delivery_upgrade_failure_cannot_replace_working_copy(catalog, tmp_path):
+    import sqlite3
+    from oeis_learn.evaluation import CurrentArchive
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    path = tmp_path / "interrupted"
+    with CurrentArchive(root, path) as session:
+        session.db.executescript("""
+          CREATE TABLE IF NOT EXISTS visible_delivery(seq INTEGER PRIMARY KEY,request BLOB,delta BLOB);
+          INSERT INTO visible_delivery VALUES(1,x'01',x'00'),(2,x'02',x'ff');
+          CREATE TRIGGER interrupt_upgrade BEFORE INSERT ON visible_order WHEN new.delta=x'ff'
+            BEGIN SELECT RAISE(ABORT, 'interrupted upgrade'); END;
+        """)
+        session.publish({}, {}, lambda: 0)
+        image = session.points.root / session.points.head["work"]
+        original = image.read_bytes()
+    tail = path / "current.sqlite"
+    tail.write_bytes(b"uncommitted tail")
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted upgrade"):
+        CurrentArchive(root, path)
+    assert image.read_bytes() == original and tail.read_bytes() == b"uncommitted tail"
+    assert not list(path.glob(".restoring-*"))
 
 
 def test_native_donor_delta_matches_sorted_rebuild_after_withdrawal(catalog, tmp_path):
@@ -228,10 +302,12 @@ def test_native_donor_delta_matches_sorted_rebuild_after_withdrawal(catalog, tmp
         terms = view.examples[SHORT][IDENTITY][0]
         assert donors.choose(SHORT, terms, 17) == LONG
         publisher.publish(withdraw=[ids[LONG]])
-        publisher.refresh_training(view).refresh_donors(donors, [LONG])
+        publisher.advance_training(view)
+        view.refresh_donors(donors, [LONG])
         assert donors.choose(SHORT, terms, 17) is None
         publisher.publish(publication.prepare(*evaluate(2, assignment=["80", "0"])))
-        publisher.refresh_training(view).refresh_donors(donors, [SHORT, LONG])
+        publisher.advance_training(view)
+        view.refresh_donors(donors, [SHORT, LONG])
         rebuilt = _native.DonorIndex()
         publisher.training().refresh_donors(rebuilt)
         for seed in range(12):
@@ -242,7 +318,7 @@ def test_sampling_and_history_preserve_exact_weight_bits_on_decimal_roundtrip(ca
     from random import Random
 
     from fixtures.admission import proposal
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
     from oeis_learn.training_snapshot import learning_step
 
     # These two lengths have different visible splits but the same 15
@@ -252,7 +328,7 @@ def test_sampling_and_history_preserve_exact_weight_bits_on_decimal_roundtrip(ca
                     "A000002": [(n, n) for n in range(30)]})
     with FittedReplay(root, tmp_path / "live") as run:
         run.enqueue([proposal()])
-        run.drain()
+        drain_checks(run)
         view = run.publisher.training()
         ticket, draws = view.sample_batch(Random(1), (2,), 0)
         assert [row[-1].hex() for _, row in draws] == [(15 / 95).hex()] * 2
@@ -268,7 +344,7 @@ def test_archive_refresh_queries_changed_entries_once(catalog, tmp_path, monkeyp
     root = catalog({"A000001": [(n, n) for n in range(30)]})
     with CurrentArchive(root, tmp_path / "live") as archive:
         archive.enqueue([proposal()])
-        archive.drain()
+        drain_checks(archive)
         seen = []
         changes = archive.publisher.changed_entries
 

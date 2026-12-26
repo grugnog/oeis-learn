@@ -7,8 +7,10 @@ import random
 import pytest
 
 from fixtures.admission import proposal
+from fixtures.drivers import FittedReplay, advance_check, drain_checks, open_groups
+from fixtures.receipts import learning_summary, membership_events
 from oeis_learn import _native, attribution, matching, rewrite, state
-from oeis_learn.evaluation import CurrentArchive, FittedReplay, unpack
+from oeis_learn.evaluation import CurrentArchive, unpack
 from oeis_learn.obligations import WorkLedger, WorkPressure
 
 
@@ -25,7 +27,7 @@ def test_visible_choice_precedes_guard_even_on_reversed_delivery(catalog, tmp_pa
             session.enqueue([proposal(1, PADDED), proposal(2, "(program (return (int 1)))")])
             a, b = session.claim(), session.claim()
             for lease in ((b, a) if i else (a, b)):
-                session.receive(lease, session.execute(lease))
+                session.receive(lease, session.worker.advance(lease))
                 if i and lease == b:
                     assert not list(session.deliveries())
             deliveries = list(session.deliveries())
@@ -39,7 +41,7 @@ def test_visible_choice_precedes_guard_even_on_reversed_delivery(catalog, tmp_pa
                 def reject(*args, **kwargs):
                     return dict(compare(*args, **kwargs), accepted=False)
                 monkeypatch.setattr(rewrite, "advance_comparison", reject)
-            session.drain()
+            drain_checks(session)
             assert not list(session.deliveries())
             assert session.publisher.training().entry_ids == ([] if i else [ENTRY])
     assert results[0] == results[1]
@@ -51,9 +53,9 @@ def test_duplicate_mid_slice_and_after_cache_eviction(catalog, tmp_path):
     with CurrentArchive(root, path) as live:
         live.ledger.slice_limit = 6
         live.enqueue([proposal()])
-        assert live.step()
+        assert advance_check(live)
         live.enqueue([proposal(2)])
-        live.drain()
+        drain_checks(live)
         assert live.stats()["guest_calls"] == 50
         assert live.stats()["reused"] == 1
         live.publish({}, {}, lambda: 0)
@@ -61,11 +63,11 @@ def test_duplicate_mid_slice_and_after_cache_eviction(catalog, tmp_path):
         (path / name).unlink(missing_ok=True)
     with CurrentArchive(root, path) as resumed:
         resumed.enqueue([proposal(3)])
-        resumed.drain()
+        drain_checks(resumed)
         assert resumed.stats()["guest_calls"] <= 70
         assert resumed.stats()["reused"] == 2
         assert [p["cursor"] for rows, _ in resumed.deliveries() for p in rows] == [1, 2, 3]
-        assert sum(e["kind"] == "repeat" for e in resumed.publisher.events()) == 2
+        assert sum(e["kind"] == "repeat" for e in membership_events(resumed.publisher.db)) == 2
 
 
 def test_blocked_reserve_and_bounded_failure_retry(catalog, tmp_path):
@@ -79,12 +81,12 @@ def test_blocked_reserve_and_bounded_failure_retry(catalog, tmp_path):
             session.complete(session.job(lease), None, dict(cause="transport_timeout"))
         assert not session.claim() and not session.ledger.draining()
         session.enqueue([proposal(2, "(program (return (int 1)))")])
-        session.drain()
+        drain_checks(session)
         assert session.stats()["pending_interrupted"] == 1
         session.save({})
     with FittedReplay(root, path, max_pending=1, slice_limit=4, restore=True) as session:
         assert session.retry() == 1
-        session.drain()
+        drain_checks(session)
         assert not session.ledger.pending() and session.publisher.generation == 1
     with closing(_native.Store(":memory:")) as db:
         ledger = WorkLedger(db, max_pending=1, max_bytes=4096)
@@ -100,16 +102,16 @@ def test_growing_successor_rolls_back_to_acknowledged_cursor(catalog, tmp_path, 
     root = catalog({ENTRY: [(n, n) for n in range(40)]})
     with FittedReplay(root, tmp_path / "work", slice_limit=4) as session:
         session.enqueue([proposal()])
-        assert session.step()
+        assert advance_check(session)
         lease = session.claim()
         with monkeypatch.context() as m:
             def fail(*args, **kwargs):
                 raise WorkPressure("full")
             m.setattr(session.ledger, "yield_work", fail)
-            session.receive(lease, session.execute(lease))
+            session.receive(lease, session.worker.advance(lease))
         after = session.ledger.get(lease.work_id)
         assert after.cursor == lease.cursor and after.results == lease.results and after.limit == 2
-        session.drain()
+        drain_checks(session)
         assert session.publisher.generation == 1
 
 
@@ -121,20 +123,20 @@ def test_residuals_repair_after_save_and_source_recheck(catalog, tmp_path):
     original = source.read_bytes()
     with FittedReplay(root, path) as session:
         session.enqueue([proposal()])
-        session.step()
+        advance_check(session)
         lease = session.claim()
-        frames = session.execute(lease)
+        frames = session.worker.advance(lease)
         source.unlink()
         session.receive(lease, frames)
         assert not session.publisher.generation
-        session.drain()
+        drain_checks(session)
         assert session.publisher.training().entry_ids == [ENTRY]
         assert session.stats()["pending_checks"] == session.stats()["pending_unavailable"] == 1
         session.save({})
     source.write_bytes(original)
     with FittedReplay(root, path, restore=True) as resumed:
         assert resumed.retry() == 1
-        resumed.drain()
+        drain_checks(resumed)
         assert resumed.stats()["pending_checks"] == 0
         assert resumed.publisher.training().entry_ids == [ENTRY, other]
 
@@ -147,7 +149,7 @@ def test_visible_scope_and_numeric_probe_order(catalog, tmp_path):
     root = catalog({ENTRY: [(n, n + 1) for n in range(21)]})
     with FittedReplay(root, tmp_path / "work", slice_limit=6) as session:
         session.enqueue([proposal(1, PADDED)])
-        while session.step():
+        while advance_check(session):
             pass
         log, = session.db.execute("SELECT data FROM comparison_log").fetchone()
         report = unpack(log)
@@ -170,7 +172,7 @@ def test_settled_origin_and_repaired_visible_layout(catalog, tmp_path):
     path = tmp_path / "state"
     with CurrentArchive(root, path) as session:
         session.enqueue([proposal(1, count)])
-        session.drain()
+        drain_checks(session)
         assert session.stats()["parked"] == session.stats()["pending_layouts"] == 1
         assert session.db.execute("SELECT count(*) FROM visible_behaviors").fetchone()[0] == 1
         first, = session.deliveries()
@@ -178,7 +180,7 @@ def test_settled_origin_and_repaired_visible_layout(catalog, tmp_path):
         session.publish({}, {}, lambda: 0)
     with CurrentArchive(root, path) as resumed:
         assert resumed.retry(extra_tiers=1) == 1
-        resumed.drain()
+        drain_checks(resumed)
         assert not resumed.ledger.pending()
         delta, = resumed.deliveries()
         assert not delta[1]["origins"] and delta[1]["survivors"] == ["A000002"]
@@ -194,7 +196,7 @@ def test_source_limits_status_and_withdrawn_replay(catalog, tmp_path, capsys):
     path = tmp_path / "state"
     with CurrentArchive(root, path) as archive:
         archive.enqueue([proposal(1, PADDED)])
-        archive.drain()
+        drain_checks(archive)
         archive.refresh()
         archive.publish({}, {}, lambda: 0)
         assert state.saved_status(path, ENTRY)["first_solution"]["origin"]["operation"] == "model"
@@ -301,22 +303,22 @@ def test_stable_support_compact_repeats_and_learning(catalog, tmp_path):
             rows = [proposal(2), proposal(3)]
             for batch in ([rows] if grouped else [[r] for r in rows]):
                 arc.enqueue(batch)
-                arc.drain()
+                drain_checks(arc)
             arc.refresh()
             before = arc.donor_parent("A000009", IDENTITY)
             arc.enqueue([proposal(1, entry="A000009")])
-            arc.drain()
+            drain_checks(arc)
             assert arc.donor_parent("A000009", IDENTITY) == before
             assert before["origin"]["route"] == attribution.CROSS
             assert not arc.db.execute("SELECT 1 FROM membership_events WHERE kind='repeat'").fetchone()
-            assert sum(e["kind"] == "repeat" for e in arc.publisher.events()) == 18
+            assert sum(e["kind"] == "repeat" for e in membership_events(arc.publisher.db)) == 18
             monitor = attribution.CurrentDiscovery(arc.db)
             assert monitor.report()["repeat"] == 18
             assert monitor.report()["first_current"] == 9
             assert monitor.report()["by_route"][attribution.CROSS] == 8
             draws, _ = arc.view.sample_batch(random.Random(91), (3,), 0)
             assert arc.view.apply(draws, 0, lambda: None)
-            usage = arc.publisher.learning()
+            usage = learning_summary(arc.publisher.db)
             for key in ("offered", "sampled", "used"):
                 assert arc.stats()[key + "_entries"] == len(usage[key])
 
@@ -325,7 +327,7 @@ def test_review_catchup_is_never_fresh_credit(catalog, tmp_path):
     root = catalog({ENTRY: [(n, n) for n in range(21)]})
     with CurrentArchive(root, tmp_path / "state") as session:
         session.enqueue([proposal(solver="review")])
-        session.drain()
+        drain_checks(session)
         report = attribution.CurrentDiscovery(session.db).report()
         assert report["catch_up"] == 1 and report["first_current"] == 0
         assert not report["by_strategy"] and not report["by_route"]
@@ -347,13 +349,13 @@ def test_partial_comparison_replays_semantic_counterexample(catalog, tmp_path, m
     with FittedReplay(root, path, slice_limit=6) as session:
         session.enqueue([proposal(1, PADDED)])
         while session.stats()["comparison_positions"] < 24:
-            assert session.step()
+            assert advance_check(session)
         session.save({})
     with FittedReplay(root, path, restore=True, slice_limit=6) as resumed:
         def fail(*args, **kwargs):
             raise OSError("source moved")
         monkeypatch.setattr(rewrite, "_compare_slice", fail)
-        resumed.drain()
+        drain_checks(resumed)
         proof, = [receipt for data, in resumed.db.execute("SELECT data FROM comparison_log")
                   if (receipt := unpack(data))["scope"] == "published"]
         assert proof["status"] == "unavailable" and not proof["evidence"]["complete"]
@@ -373,7 +375,7 @@ def test_per_binding_guard_failure_and_group_fallback(catalog, tmp_path, monkeyp
     monkeypatch.setattr(rewrite, "_compare_slice", fail)
     with FittedReplay(root, tmp_path / "state", max_pending=1) as session:
         session.enqueue([proposal(1, PADDED), proposal(2, "(program (return (sub $index (int 0))))", entry=other)])
-        session.drain()
+        drain_checks(session)
         decisions = dict(session.db.execute("SELECT disposition,scopes FROM rewrite_decisions"))
         assert set(decisions) == {"group_fallback", "inconclusive"}
         assert "published_unavailable" in json.loads(decisions["inconclusive"])
@@ -429,7 +431,7 @@ def test_pending_draws_shrink_with_live_and_offline_withdrawals(catalog, tmp_pat
     with closing(Run(root, path, "cpu", seed=98, **workers)) as run:
         arc = run.archive
         arc.enqueue([proposal()])
-        arc.drain()
+        drain_checks(arc)
         list(arc.deliveries())
         arc.refresh()
         assert len(arc.entry_ids) == 3
@@ -462,7 +464,7 @@ def test_replay_regenerates_instructions_and_preserves_bound_limits(catalog, tmp
     executable["rules"]["fuel"] = 10_000_000
     with CurrentArchive(root, path) as session:
         session.enqueue([dict(proposal(1, PADDED), executable=executable)])
-        session.drain()
+        drain_checks(session)
         session.refresh()
         session.publish({}, {}, lambda: 0)
         verdict, = session.view.support.values()
@@ -485,13 +487,13 @@ def test_late_repair_preserves_feedback_behind_earlier_lease(catalog, tmp_path):
     with CurrentArchive(root, path) as arc:
         arc.enqueue([proposal(1, "(program (return (int 1)))"), proposal(2, count)])
         head = arc.claim()
-        arc.drain()
+        drain_checks(arc)
         assert arc.retry(extra_tiers=1) == 1
-        arc.drain()
+        drain_checks(arc)
         assert not list(arc.deliveries())
         arc.publish({}, {}, lambda: 0)
     with CurrentArchive(root, path) as arc:
-        arc.drain()
+        drain_checks(arc)
         deliveries = list(arc.deliveries())
         assert [p["cursor"] for proposals, _ in deliveries for p in proposals] == [1, 2]
         assert deliveries[1][1]["origins"][ENTRY]["exact"] == 12
@@ -507,7 +509,7 @@ def test_visible_queue_reserves_budget_until_consumed(catalog, tmp_path):
         arc.ledger.max_pending = 2
         arc.enqueue([proposal(), proposal(2, "(program (return (int 0)))")])
         head = arc.claim()
-        arc.drain()
+        drain_checks(arc)
         for i in range(3, 22):
             with pytest.raises(WorkPressure):
                 arc.enqueue([proposal(i)])
@@ -521,12 +523,12 @@ def test_visible_queue_reserves_budget_until_consumed(catalog, tmp_path):
         with pytest.raises(WorkPressure):
             arc.enqueue([proposal(3)])
         head = arc.claim()
-        arc.receive(head, arc.execute(head))
-        arc.drain()
+        arc.receive(head, arc.worker.advance(head))
+        drain_checks(arc)
         assert arc.stats()["visible_bytes"] > 0
         assert len(list(arc.deliveries(limit=1))) == 1
         assert arc.enqueue([proposal(3)]) == 1
-        arc.drain()
+        drain_checks(arc)
         assert len(list(arc.deliveries())) == 2
         assert arc.stats()["visible_bytes"] == 0
 
@@ -539,16 +541,16 @@ def test_split_fallback_parked_sibling_does_not_block_survivors(catalog, tmp_pat
     saved = src.read_bytes()
     with FittedReplay(root, path, max_pending=1) as arc:
         assert arc.enqueue([proposal(1, PADDED), proposal(2)]) == 1
-        arc.step()
+        advance_check(arc)
         src.unlink()
-        arc.drain()
+        drain_checks(arc)
         assert arc.stats()["pending_checks"] == 2
         assert len(arc.publisher.training().examples[other]) == 2
         arc.save({})
     src.write_bytes(saved)
     with FittedReplay(root, path, restore=True, max_pending=1) as arc:
         assert arc.retry() == 2
-        arc.drain()
+        drain_checks(arc)
         assert not arc.ledger.pending()
         assert arc.db.execute("SELECT count(*) FROM current_support").fetchone() == (4,)
 
@@ -567,7 +569,7 @@ def test_bad_visible_rewrite_cannot_change_origin_or_other_hits(catalog, tmp_pat
     with CurrentArchive(root, tmp_path / "state") as arc:
         arc.ledger.slice_limit = 3
         arc.enqueue([proposal(1, PADDED), proposal(2, "(program (return (int 1)))")])
-        arc.drain()
+        drain_checks(arc)
         first, second = arc.deliveries()
         assert first[0][0]["cursor"] == 1 and second[0][0]["cursor"] == 2
         assert first[0][0]["rewrite"]["selected"]["structure"] == PADDED
@@ -586,7 +588,7 @@ def test_one_unit_over_budget_suspends_and_restores_the_same_owner(catalog, tmp_
         # Retain exactly enough for the original request, too little for
         # even one new position and its execution checkpoint.
         arc.ledger.max_bytes = arc.ledger.stats()["bytes"]
-        arc.drain()
+        drain_checks(arc)
         suspended = arc.ledger.get(work)
         assert suspended.state == "parked" and suspended.reason == "storage_pressure"
         assert suspended.limit == 1 and suspended.results == initial.results
@@ -595,7 +597,7 @@ def test_one_unit_over_budget_suspends_and_restores_the_same_owner(catalog, tmp_
         arc.save({})
     with FittedReplay(root, path, restore=True) as resumed:
         assert resumed.retry() == 1
-        resumed.drain()
+        drain_checks(resumed)
         assert resumed.publisher.training().entry_ids == [ENTRY] and not resumed.ledger.pending()
         assert len(list(resumed.deliveries())) == 1
 
@@ -607,14 +609,14 @@ def test_small_budget_many_missing_sources_still_reaches_last(catalog, tmp_path)
     path = tmp_path / "resume"
     with FittedReplay(root, path, **opts) as arc:
         arc.enqueue([proposal()])
-        arc.step()
+        advance_check(arc)
         for source in (root / "git-bfiles").iterdir():
             if len(source.read_bytes().splitlines()) == 24:
                 source.unlink()
-        arc.step()
+        advance_check(arc)
         arc.save({})
     with FittedReplay(root, path, restore=True, **opts) as arc:
-        arc.drain()
+        drain_checks(arc)
         assert arc.publisher.training().entry_ids == [entries[-1]]
         assert arc.stats()["pending_checks"] == 129 and arc.stats()["pending_unavailable"] == 129
         assert arc.stats()["bytes"] <= 7000
@@ -639,12 +641,12 @@ def test_retry_comparison_resumes_only_new_survivors(catalog, tmp_path, monkeypa
         arc.enqueue([proposal(1, PADDED)])
         with monkeypatch.context() as m:
             m.setattr(matching.FittedGroup, "advance", interrupted)
-            arc.drain()
+            drain_checks(arc)
         assert arc.stats()["parked"] == 1
         arc.publish({}, {}, lambda: 0)
     with CurrentArchive(root, path) as arc:
         assert arc.retry() == 1
-        arc.drain()
+        drain_checks(arc)
         rows = [unpack(data) for data, in arc.db.execute("SELECT data FROM comparison_log")]
         assert [r["entry"] for r in rows if r["scope"] == "published"] == [ENTRY, other]
         assert arc.stats()["checked"] == 2 and arc.stats()["comparison_positions"] == 83
@@ -670,14 +672,14 @@ def test_current_counters_across_first_window_reuse_and_withdrawal(catalog, tmp_
     with CurrentArchive(root, path) as arc:
         before = report(arc, 0)
         arc.enqueue([proposal()], probes=[(ENTRY, 32)])
-        arc.drain()
+        drain_checks(arc)
         first = report(arc, 600)
         assert discovery_windows.verification_window(before, first)["pairs"] == 101
         assert discovery_windows.verification_window(first, first)["pairs"] == 0
         assert first["new_full_solves_per_hour"] == 6
         assert first["proposal_sources"]["model"]["first_full_solves"] == 1
         arc.enqueue([proposal(2)])
-        arc.drain()
+        drain_checks(arc)
         after = report(arc, 1200)
         assert after["verification"]["repeat"] == after["current_discovery"]["repeat"] == 1
         import profile_workload
@@ -694,7 +696,7 @@ def test_current_counters_across_first_window_reuse_and_withdrawal(catalog, tmp_
     assert discovery_windows.verification_window(after, summary)["repeat"] == 0
     with CurrentArchive(root, tmp_path / "inherited") as arc:
         arc.enqueue([proposal(solver="reattest")])
-        arc.drain()
+        drain_checks(arc)
         inherited = report(arc, 60)
         assert inherited["solved_full"] == 1
         assert inherited["new_full_solves_per_hour"] == 0
@@ -750,7 +752,7 @@ def test_long_rewrite_seeks_by_page_across_checkpoint(catalog, tmp_path):
     with FittedReplay(root, target, slice_limit=127) as arc:
         arc.enqueue([proposal(1, PADDED, entry=entries[-1])])
         while arc.stats()["comparison_positions"] < 1700:
-            assert arc.step()
+            assert advance_check(arc)
         key, = arc.db.execute("SELECT id FROM work_items").fetchone()
         progress = unpack(arc.ledger.get(key).results[1])
         assert progress["pair"]["cursor"][1] >= 64
@@ -759,7 +761,7 @@ def test_long_rewrite_seeks_by_page_across_checkpoint(catalog, tmp_path):
         assert arc.db.execute("SELECT count(*) FROM work_pages").fetchone() == (3,)
         arc.save({})
     with FittedReplay(root, target, slice_limit=127, restore=True) as arc:
-        arc.drain()
+        drain_checks(arc)
         assert arc.stats()["comparison_positions"] == 25 * 130
         assert arc.stats()["recipient_pages"] > 3 and arc.stats()["recipient_opens"] >= 130
         assert arc.publisher.training().entry_ids == entries
@@ -771,14 +773,14 @@ def test_execution_full_parks_once_without_shrinking_the_slice(catalog, tmp_path
     path = tmp_path / "state"
     with FittedReplay(root, path, slice_limit=25) as live:
         live.enqueue([proposal()])
-        assert live.step()
+        assert advance_check(live)
         original = live.worker._advance
 
         def full(*args, **kwargs):
             raise BufferError("execution page storage pressure")
 
         monkeypatch.setattr(live.worker, "_advance", full)
-        live.drain()
+        drain_checks(live)
         assert live.stats()["pressure_events"] == 1
         assert live.stats()["pending_storage_pressure"] == 1
         item, = live.db.execute("SELECT id FROM work_items").fetchone()
@@ -791,7 +793,7 @@ def test_execution_full_parks_once_without_shrinking_the_slice(catalog, tmp_path
         assert resumed.storage_blocked
         assert resumed.retry() == 1
         assert not resumed.storage_blocked
-        resumed.drain()
+        drain_checks(resumed)
         assert resumed.stats()["programs"] == 1
         assert resumed.publisher.training().entry_ids == [ENTRY]
 
@@ -824,7 +826,7 @@ def test_claim_and_reply_batches_do_not_expose_uncommitted_work(catalog, tmp_pat
         assert live.stats()["leased"] == 1 and live.stats()["ready"] == 2
         monkeypatch.setattr(Pool, "submit", lambda _, stage, job: jobs.append(job))
         live.dispatch(Pool(), 3)
-        answers = [(job, (live.execute(job["lease"]), 1, 1)) for job in jobs]
+        answers = [(job, (live.worker.advance(job["lease"]), 1, 1)) for job in jobs]
         complete = live.complete
 
         def fail_second(job, *args):
@@ -844,11 +846,11 @@ def test_claim_and_reply_batches_do_not_expose_uncommitted_work(catalog, tmp_pat
     with FittedReplay(root, state, restore=True, detailed=True) as live:
         jobs.clear()
         live.dispatch(Pool(), 3)
-        live.complete_batch([(job, (live.execute(job["lease"]), 1, 1)) for job in jobs])
+        live.complete_batch([(job, (live.worker.advance(job["lease"]), 1, 1)) for job in jobs])
         assert live.stats()["sql_reply_batches"] == 1
         assert live.stats()["sql_reply_items"] == live.stats()["slices"] == 3
         assert 0 < live.stats()["sql_reply_commit_ns"] <= live.stats()["sql_reply_ns"]
-        live.drain()
+        drain_checks(live)
         assert live.stats()["programs"] == 3 and not live.ledger.pending()
         assert live.stats()["work_removed"] == 3 and live.stats()["work_added"] == 3
     with FittedReplay(root, state, restore=True) as live:
@@ -884,7 +886,7 @@ def test_intake_counts_executable_bindings_and_refills_during_long_checks(catalo
     root = catalog({ENTRY: [(i, i) for i in range(400)]})
     with FittedReplay(root, tmp_path / "state", rules=[], execution_bytes=1024, slice_limit=32) as arc:
         arc.enqueue([proposal()])
-        assert arc.step()
+        assert advance_check(arc)
         owner = arc.claim()
         assert owner.queue == "check" and arc.stats()["execution_overage_bytes"] > 0
         for i in range(2, 102):
@@ -907,7 +909,7 @@ def test_refill_one_fresh_page_while_independent_audits_continue(catalog, tmp_pa
     with Run(root, tmp_path / "state", "cpu", fast_workers=1, solver_workers=1, check_workers=1) as run:
         live = run.archive
         live.enqueue([proposal()])
-        assert live.step()
+        assert advance_check(live)
         live.execution_target = 1
         assert live.ledger.ready_training() == 1
         assert not live.defer_intake(1, 1)
@@ -940,7 +942,7 @@ def test_original_is_useful_before_background_audit_finishes(catalog, tmp_path):
     with FittedReplay(root, state, **opts) as live:
         live.enqueue([proposal(1, PADDED)])
         while not live.publisher.training().entry_ids:
-            assert live.step()
+            assert advance_check(live)
         stats = live.stats()
         assert stats["pending_audits"] == stats["original_successors"] == 1
         assert stats["comparison_positions"] < 1046
@@ -950,11 +952,11 @@ def test_original_is_useful_before_background_audit_finishes(catalog, tmp_path):
         # Lose an in-flight reply with both membership and cursor already sealed.
         lease = live.claim()
         assert lease.queue == "rare"
-        live.execute(lease)
+        live.worker.advance(lease)
         live.save({})
     with FittedReplay(root, state, restore=True, **opts) as live:
         assert live.stats()["pending_audits"] == 1
-        live.drain()
+        drain_checks(live)
         stats = live.stats()
         assert stats["comparison_positions"] == 1046
         assert stats["programs"] == stats["replaced_groups"] == stats["original_successors"] == 1
@@ -964,7 +966,7 @@ def test_original_is_useful_before_background_audit_finishes(catalog, tmp_path):
         assert [x for x, in live.db.execute("SELECT disposition FROM rewrite_decisions")] == ["inconclusive"]
         assert live.db.execute("SELECT count(*) FROM comparison_log").fetchone() == (3,)
         live.enqueue([proposal(2, PADDED)])
-        live.drain()
+        drain_checks(live)
         # A fully compared main entry remains a veto even when its diagnostic
         # can be reused. No repeated guest calls or fresh training example.
         assert live.stats()["comparison_positions"] == 1046
@@ -978,9 +980,9 @@ def test_ordinary_partial_agreement_never_releases_original(catalog, tmp_path):
     with FittedReplay(root, tmp_path / "state", slice_limit=21) as live:
         live.enqueue([proposal(1, PADDED)])
         while live.stats()["comparison_positions"] < 42:
-            assert live.step()
+            assert advance_check(live)
             assert not live.stats()["original_successors"] and not live.stats()["offered"]
-        live.drain()
+        drain_checks(live)
         assert list(live.publisher.training().examples[ENTRY]) == [IDENTITY]
         assert not live.stats()["original_successors"]
 
@@ -1003,10 +1005,10 @@ def test_audit_split_rolls_back_original_on_interrupted_transition(catalog, tmp_
         with monkeypatch.context() as patch:
             patch.setattr(live.ledger, "yield_work", fail)
             with pytest.raises(RuntimeError, match="lost split"):
-                live.drain()
+                drain_checks(live)
         assert live.stats()["pending"] == 1 and not live.stats()["original_successors"]
         assert not live.stats()["pending_audits"]
-        live.drain()
+        drain_checks(live)
         assert live.stats()["original_successors"] == live.stats()["audits_finished"] == 1
         assert live.stats()["offered"] == 1
 
@@ -1032,7 +1034,7 @@ def test_reply_releases_replacement_leases_once_after_commit(catalog, tmp_path, 
             _native.Store(state / "current.sqlite", readonly=True)) as reader:
         live.enqueue([proposal()])
         lease = live.claim()
-        replies = [(live.job(lease), (live.execute(lease), 1, 1))]
+        replies = [(live.job(lease), (live.worker.advance(lease), 1, 1))]
         claim = live.claim
 
         def interrupted(*args):
@@ -1046,7 +1048,7 @@ def test_reply_releases_replacement_leases_once_after_commit(catalog, tmp_path, 
         assert not sent and not live.stats()["slices"]
         assert live.ledger.get(lease.work_id).state == "ready"
         lease = live.claim()
-        live.complete_batch([(live.job(lease), (live.execute(lease), 1, 1))], refill=(pool, 1))
+        live.complete_batch([(live.job(lease), (live.worker.advance(lease), 1, 1))], refill=(pool, 1))
         assert len(sent) == 1 and sent[0]["lease"].cursor == 1
         assert live.stats()["sql_reply_batches"] == live.stats()["sql_refill_items"] == 1
         assert not live.stats()["sql_claim_batches"]
@@ -1058,9 +1060,9 @@ def test_reply_releases_replacement_leases_once_after_commit(catalog, tmp_path, 
 
         pool.submit = fail_submit
         with pytest.raises(OSError, match="send failed"):
-            live.complete_batch([(sent[0], (live.execute(sent[0]["lease"]), 1, 1))], refill=(pool, 1))
+            live.complete_batch([(sent[0], (live.worker.advance(sent[0]["lease"]), 1, 1))], refill=(pool, 1))
         assert live.stats()["slices"] == 2 and live.stats()["ready"] == 1
-        live.drain()
+        drain_checks(live)
         assert live.stats()["checked"] == live.stats()["offered"] == 1
 
 
@@ -1075,11 +1077,11 @@ def test_first_optimizer_use_matches_the_offer_window_across_resume(catalog, tmp
     state = tmp_path / "state"
     with FittedReplay(root, state, rules=[]) as live:
         live.enqueue([proposal()])
-        live.drain()
+        drain_checks(live)
         opening = snapshot()
         old = live.publisher.training().support[ENTRY, IDENTITY]
         live.enqueue([proposal(2, PADDED)])
-        live.drain()
+        drain_checks(live)
         view = live.publisher.training()
         new = view.support[ENTRY, PADDED]
         def sample(view, version, *wanted):
@@ -1089,10 +1091,11 @@ def test_first_optimizer_use_matches_the_offer_window_across_resume(catalog, tmp
                 choices = []
                 for _ in wanted:
                     entry, = rng.sample(view.entry_ids, 1)
-                    choices.append(view.receipt(entry, rng.choice(view.training_rows[entry])))
+                    choices.append(view.support[entry, rng.choice(list(view.examples[entry]))])
                 if tuple(choices) == wanted:
                     batch, rows = view.sample_batch(random.Random(seed), (1,) * len(wanted), version)
-                    assert [view.receipt(*row) for row in rows] == choices
+                    assert [view.support[entry, key] for entry, row in rows
+                            for key, example in view.examples[entry].items() if row is example] == choices
                     return batch
             pytest.fail("no reproducible draw")
 
@@ -1134,7 +1137,7 @@ def test_first_optimizer_use_matches_the_offer_window_across_resume(catalog, tmp
         with pytest.raises(ValueError, match="first optimizer use"):
             profile_workload.validate_verification(corrupt)
         assert measure(closing, end)["offers_first_used"] == 0
-        assert live.publisher.learning()["by_verdict"][new]["first_step"] == 2
+        assert learning_summary(live.publisher.db)["by_verdict"][new]["first_step"] == 2
 
 
 def test_legacy_learning_use_keeps_unknown_first_step_after_new_draw(catalog, tmp_path):
@@ -1142,12 +1145,12 @@ def test_legacy_learning_use_keeps_unknown_first_step_after_new_draw(catalog, tm
     state = tmp_path / "state"
     with FittedReplay(root, state) as live:
         live.enqueue([proposal()])
-        live.drain()
+        drain_checks(live)
         view = live.publisher.training()
         support = view.support[ENTRY, IDENTITY]
         # Reconstruct the aggregate-only predecessor, which recorded neither
         # draw order nor the first successful step for this support.
-        list(view.sample_examples(random.Random(1), 1))
+        view.sample_batch(random.Random(1), (1,), 0)
         live.db.execute("UPDATE learning_state SET step=1,version=1,used=1")
         live.db.execute("UPDATE learning_entries SET used=1")
         live.db.execute("UPDATE discovery_totals SET uses=1")
@@ -1163,7 +1166,7 @@ def test_legacy_learning_use_keeps_unknown_first_step_after_new_draw(catalog, tm
         assert view.apply(batch, 1, lambda: None)
         assert training_snapshot.learning_step(live.db, 1) is None
         assert training_snapshot.step_coverage(live.db)["first"] == 2
-        used = live.publisher.learning()["by_verdict"][support]
+        used = learning_summary(live.publisher.db)["by_verdict"][support]
         assert used["used"] == used["step"] == 2 and used["first_step"] is None
 
 
@@ -1176,16 +1179,16 @@ def test_repair_pass_survives_save_and_never_spins_on_repeated_fuel_gaps(catalog
     with FittedReplay(root, path, max_pending=1) as arc:
         for i in range(5):
             arc.enqueue([proposal(i+1, count)])
-            arc.drain()
+            drain_checks(arc)
             list(arc.deliveries())
         assert arc.stats()["parked"] == 5 and not arc.defer_intake(0, 1)
         assert arc.retry() == 5 and arc.stats()["runnable"] == 1
-        assert arc.step()
+        assert advance_check(arc)
         arc.save({})
     with FittedReplay(root, path, max_pending=1, restore=True) as arc:
         for _ in range(50):
             assert arc.stats()["runnable"] <= 1
-            if not arc.step():
+            if not advance_check(arc):
                 break
             list(arc.deliveries())
         else:
@@ -1194,7 +1197,7 @@ def test_repair_pass_survives_save_and_never_spins_on_repeated_fuel_gaps(catalog
         assert stats["work_parked"] == 10 and stats["work_reactivated"] == 5
         assert stats["pending_repairs"] == 0 and stats["parked"] == 5
         assert arc.retry(extra_tiers=1) == 5
-        while arc.step():
+        while advance_check(arc):
             list(arc.deliveries())
         assert arc.stats()["work_reactivated"] == 10
         assert not arc.ledger.pending()
@@ -1230,16 +1233,16 @@ def test_busy_intake_waits_for_replacement_or_another_service_round(catalog, tmp
         for cursor in range(1, 6):
             arc.enqueue([proposal(cursor)])
             while arc.ledger.fresh_pending():
-                assert arc.step()
+                assert advance_check(arc)
         # No fresh fits remain but all five long bindings still need work.
         assert arc.defer_intake(1, 1, backlog=True)
         for _ in range(4):
-            assert arc.step()
+            assert advance_check(arc)
         assert not arc.defer_intake(1, 1, backlog=True)
         assert arc.stats()["pending"] == 5
         arc.enqueue([proposal(6, "(program (return (int 1)))")])
         while arc.stats()["pending"] > 5:
-            assert arc.step()
+            assert advance_check(arc)
         assert not arc.defer_intake(1, 1, backlog=True)
 
 
@@ -1280,12 +1283,12 @@ def test_parked_owners_repair_under_active_pressure_across_restarts(catalog, tmp
         for i in range(1, n + 1):
             assert not arc.defer_intake(0, 1)
             arc.enqueue([proposal(i, loop)])
-            arc.drain()
+            drain_checks(arc)
             consume(arc)
             if i in constants:
                 observe(arc)
                 arc.enqueue([constants[i]])
-                arc.drain()
+                drain_checks(arc)
                 consume(arc)
         observe(arc)
         assert arc.stats()['parked'] == n and not arc.ledger.draining()
@@ -1294,18 +1297,18 @@ def test_parked_owners_repair_under_active_pressure_across_restarts(catalog, tmp
         assert arc.claim()  # In flight at the checkpoint.
         arc.save({})
     with FittedReplay(root, state, restore=True, **options) as arc:
-        arc.drain()
+        drain_checks(arc)
         consume(arc)
         assert arc.publisher.training().entry_ids == [ENTRY]
         observe(arc)
         assert arc.retry(extra_tiers=1) == n
         for _ in range(n // 2):
-            assert arc.step()
+            assert advance_check(arc)
             consume(arc)
         observe(arc)
         arc.save({})
     with FittedReplay(root, state, restore=True, **options) as arc:
-        while arc.step():
+        while advance_check(arc):
             consume(arc)
         observe(arc)
         assert not arc.ledger.pending() and arc.stats()['work_reactivated'] == n
@@ -1332,9 +1335,9 @@ def test_parked_owners_repair_under_active_pressure_across_restarts(catalog, tmp
     with FittedReplay(root, tmp_path / "uninterrupted", **options) as control:
         for fits in ([proposal(1, loop)], list(constants.values()), [padded]):
             control.enqueue(fits)
-            control.drain()
+            drain_checks(control)
         assert control.retry(extra_tiers=1) == 1
-        control.drain()
+        drain_checks(control)
 
         # One loop owner suffices for the verdicts. Attach every other origin
         # directly in batches so the reference need not park 8,192 more jobs.
@@ -1343,6 +1346,6 @@ def test_parked_owners_repair_under_active_pressure_across_restarts(catalog, tmp
                                          policy=control.configuration["policy"])
             for cursor in cursors:
                 batch.register(**proposal(cursor, loop))
-            group, = batch.start()
+            group, = open_groups(batch)
             control.publisher.publish(publication.prepare(group, {}))
         assert recovered == control.publisher.verify()

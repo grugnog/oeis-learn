@@ -6,6 +6,8 @@ import runpy
 import subprocess
 import sys
 
+from fixtures.drivers import next_page
+
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
@@ -183,7 +185,7 @@ def test_live_progress_exposes_waiting_work_without_diagnostic_timing(catalog, t
 
     root = catalog({"A000001": [(i, i) for i in range(30)]})
     with closing(Run(root, tmp_path / "state", "cpu", fast_workers=1)) as run:
-        prompt = run.page()[0]
+        prompt = next_page(run)[0]
         for _ in range(10):
             run.submit(prompt, "(program (return $index))")
         run.workers.dispatch()
@@ -423,3 +425,20 @@ def test_coordinator_state_reports_blockers_and_delivery_without_tracing():
     assert coordinator_state(backlog, {"fast": 1}, False, False) == "working"
     backlog.update(pending=1)
     assert coordinator_state(backlog, {}, False, False) == "waiting for capacity"
+
+
+def test_detailed_worker_display_reads_current_and_historical_reports():
+    from types import SimpleNamespace
+
+    from oeis_learn.handoffs import Handoffs
+
+    render = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["worker_lines"]
+    pool = SimpleNamespace(slots=[], queue_depths=lambda: {})
+    report = Handoffs(detailed=True).snapshot(pool)
+    lines = render({"worker_handoffs": report})
+    assert lines[0] == "Workers 0/0/0"
+    for lane in report["pools"]:
+        assert any(line.startswith(f"{lane}   0 pending") for line in lines)
+    old = render({"worker_handoffs": dict(report, cap=4)})
+    assert old == [lines[0] + "   ·   cross cap 4", *lines[1:]]
+    assert not render({})

@@ -2,6 +2,8 @@
 
 import subprocess
 
+from .drivers import open_groups
+
 
 def command(*args, ok=True):
     proc = subprocess.run(
@@ -31,18 +33,22 @@ def sample_tokens(sample, memory, padding, budgets, labels):
 
 
 def training_signature(run):
-    """Observe actual upcoming draws without advancing the persisted stream."""
+    """Forecast through normal versioned samples on a private image."""
     import copy
+    from contextlib import closing
+
+    from oeis_learn import _native
+    from oeis_learn.training_snapshot import CurrentTraining
+
     rng = copy.deepcopy(run.learning_rng)
-    view = run.archive.view
-    db = run.archive.db
-    db.execute("SAVEPOINT next_draws")
-    try:
-        draws = [list(view.sample_examples(rng, 2)) for _ in range(6)]
-    finally:
-        db.execute("ROLLBACK TO next_draws")
-        db.execute("RELEASE next_draws")
-    return (list(view.entry_ids), copy.deepcopy(view.training_rows), view.support.copy(), draws, rng.getstate())
+    live = run.archive.view
+    with closing(_native.Store(":memory:")) as db:
+        db.restore_from(run.archive.db)
+        view = CurrentTraining(db, live._snapshot, live._epoch, live.generation)
+        assert view.support == live.support and view.entry_ids == live.entry_ids
+        assert view.examples == live.examples
+        draws = [view.sample_batch(rng, (2,), run.writer.version)[1] for _ in range(6)] if view.entry_ids else []
+    return (list(live.entry_ids), copy.deepcopy(live.examples), live.support.copy(), draws, rng.getstate())
 
 
 def admit_identity(run, aid):
@@ -57,7 +63,7 @@ def admit_identity(run, aid):
     batch.register(run="fixture/" + aid, cursor=1, entry=aid, origin=attribution.origin("model"),
                    model_version=run.writer.version, solver="fast", policy="fixed", rng_ref="fixture",
                    structure=IDENTITY, assignment=[])
-    group, = batch.start()
+    group, = open_groups(batch)
     assert group.advance(256)["complete"]
     assert aid in group.recipients
     group.recipients = (aid,)

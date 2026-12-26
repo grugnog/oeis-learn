@@ -3,11 +3,13 @@ import sqlite3
 
 import pytest
 
+from fixtures.drivers import drain_run, next_page
 from fixtures.learner import command, sample_tokens
 from fixtures.queues import take_job
 from fixtures.visible import visible_batch
 from oeis_learn import _native, matching, qualification
 from oeis_learn.run import Run
+from oeis_learn.workers import fit_inputs
 
 
 def frozen_value(source, assignment, index):
@@ -23,9 +25,9 @@ def test_edit_and_held_out_recurrence_control(catalog, tmp_path, discovery_yield
     root, state = catalog(rows), tmp_path / "state"
     parent = "(program (return (int 0)))"
     with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
-        witness, control = run.page()
+        witness, control = next_page(run)
         run.propose(witness, parent, source="model")
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         assert witness["entry"] not in run.archive.examples
         with monkeypatch.context() as patch:
             patch.setattr(run.allocation, "stateful", lambda: True)
@@ -33,9 +35,10 @@ def test_edit_and_held_out_recurrence_control(catalog, tmp_path, discovery_yield
             _, (source, subset), tags = run.edit_proposals([witness], [0])[0]
         assert subset == list(range(20)) and tags["operation"] == "stateful_mutation"
         run.propose(witness, source, subset, source="edit", tags=tags)
-        run.drain()
+        drain_run(run)
         assert run.archive.full == 1 and run.writer.version > 0
-        fit, = json.loads(_native.fit_batch([(source, witness["terms"])], True))
+        jobs = [dict(structure=source, prompt=witness, subset=subset)]
+        fit, = json.loads(_native.fit_batch(fit_inputs(jobs), True))
         # Keep the fitted initial state and loop bound, changing only the update.
         update = "(add (add (add (get $b0) (get $b0)) (get $b0)) (param.get p0))"
         assert update in source
@@ -62,7 +65,7 @@ def test_edit_and_held_out_recurrence_control(catalog, tmp_path, discovery_yield
                                   model_version=run.writer.version, policy=run.allocation.identity,
                                   origin=origin("independent"), rng_ref="reference",
                                   structure=candidate, assignment=binding)])
-        run.drain()
+        drain_run(run)
         assert run.archive.entry_ids == ["A003462"] and run.parents[control["entry"]].perfect
     passed, = json.loads(command("replay", "--catalog", root, "--state", state, "--entry", "A003462").stdout)
     assert passed["outcome"] == "pass" and passed["ordinals"] == [0, 100]
@@ -107,7 +110,7 @@ def test_discovery_and_replay(catalog, tmp_path, monkeypatch):
         assert not run.archive.examples
         for _ in range(2):
             run.batch()
-            run.drain()
+            drain_run(run)
         assert "A000003" not in run.archive.examples
     for aid, kind, count in [("A000001", "100-999", 100), ("A000002", "20-99", 24)]:
         rows = json.loads(
@@ -281,14 +284,14 @@ def test_row_error_is_local_and_empty_pass_reports_source(catalog, tmp_path):
     with sqlite3.connect(root / "inventory.sqlite") as db:
         db.execute("UPDATE entries SET metadata=NULL WHERE aid='A000001'")
     with Run(root, tmp_path / "mixed", "cpu") as run:
-        assert [p["entry"] for p in run.page()] == ["A000002"]
+        assert [p["entry"] for p in next_page(run)] == ["A000002"]
         assert run.progress()["source_errors"] == 1
     with sqlite3.connect(root / "inventory.sqlite") as db:
         db.execute("UPDATE entries SET metadata=NULL")
     with Run(root, tmp_path / "bad", "cpu") as run:
-        assert run.page() == []
+        assert next_page(run) == []
         with pytest.raises(ValueError, match="no usable prompts.*A000002"):
-            run.page()
+            next_page(run)
 
 def test_repeat_catalog_pass_reuses_prepared_original(catalog):
     import hashlib
@@ -314,7 +317,6 @@ def test_repeat_catalog_pass_reuses_prepared_original(catalog):
     assert "digest mismatch" in json.loads(retry.page("", 8))[0]["error"]
     raw.write_bytes(original)
     assert json.loads(retry.page("", 8)) == first
-
 
 
 def test_catalog_checks_authoritative_objects_on_both_read_paths(catalog):
@@ -373,7 +375,7 @@ def test_bad_keys_progress_across_pages_and_passes(catalog, tmp_path):
         assert len(set(errors)) == len(errors) == 5
     with Run(root, tmp_path / "run", "cpu") as run:
         while run.passes < 1:
-            run.page()
+            next_page(run)
         assert run.source_errors >= 5 and "key" in run.last_source_error
 
 
@@ -430,10 +432,10 @@ def test_refinement_uses_a_visible_miss_and_preserves_the_independent_control(ca
     root = catalog({"A000001": ys, "A000002": ys[:-1] + [(99, -1)]})
     dest = tmp_path / "state"
     with Run(root, dest, "cpu", seed=0, solver_workers=1) as run:
-        prompts = run.page()
+        prompts = next_page(run)
         for prompt in prompts:
             run.submit(prompt, parent, source="model")
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         assert not run.archive.entry_ids
         seed = next(i for i in range(64) if "(mul " in _native.edits([(parent, 20, i, False)], [0], [0])[0][0])
         monkeypatch.setattr(run.allocation, "stateful", lambda: True)
@@ -444,7 +446,7 @@ def test_refinement_uses_a_visible_miss_and_preserves_the_independent_control(ca
         pending = run.workers.pending()
     with Run(root, dest, "cpu", solver_workers=1) as run:
         assert run.workers.pending() == pending
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         assert run.archive.entry_ids == ["A000001"] and run.parents["A000002"].perfect
         # A failed full fit has exactly one retry at the saved visible miss.
         old = pending[0][1]

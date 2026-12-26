@@ -1,7 +1,5 @@
-//! Fingerprint the actual rows underlying a compact training pool. Logical rows
-//! survive a SQLite backup, checkpoint or different page layout. Only the
-//! writer can extend an already verified prefix, and recovery always starts at
-//! the first row. Keep a single block boundary per append-only table.
+//! Seal current logical rows on the owner's pinned native transaction.
+//! The stopped format-6 input uses its original rowid order and block boundaries.
 
 use crate::discovery::store::{sqlite_error, Store};
 use pyo3::{
@@ -10,7 +8,7 @@ use pyo3::{
     types::{PyBytes, PyFloat, PyString, PyTuple},
 };
 use rusqlite::{types::ValueRef, Connection};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -28,7 +26,7 @@ const TABLES: &[&str] = &[
 ];
 const BLOCK: usize = 16_384;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct Seal {
     through: i64,
     prefix: [u8; 32],
@@ -60,7 +58,7 @@ fn hash_cell(hash: &mut Sha256, value: ValueRef<'_>) {
     }
 }
 
-pub(crate) fn hash_row(hash: &mut Sha256, row: &Bound<'_, PyTuple>) -> PyResult<()> {
+fn hash_row(hash: &mut Sha256, row: &Bound<'_, PyTuple>) -> PyResult<()> {
     hash.update((row.len() as u64).to_le_bytes());
     for value in row.iter() {
         let cell = if value.is_none() {
@@ -79,7 +77,7 @@ pub(crate) fn hash_row(hash: &mut Sha256, row: &Bound<'_, PyTuple>) -> PyResult<
     Ok(())
 }
 
-pub(crate) fn sql_digest(db: &Connection, query: &str) -> rusqlite::Result<[u8; 32]> {
+fn sql_digest(db: &Connection, query: &str) -> rusqlite::Result<[u8; 32]> {
     let mut segment = Sha256::new();
     let mut stmt = db.prepare_cached(query)?;
     let columns = stmt.column_count();
@@ -93,22 +91,13 @@ pub(crate) fn sql_digest(db: &Connection, query: &str) -> rusqlite::Result<[u8; 
     Ok(segment.finalize().into())
 }
 
-// Use the caller's SQLite connection, including its exact pinned read transaction.
-// Opening the same WAL through a second copy of SQLite can break POSIX locks.
-fn scan(db: &Bound<'_, PyAny>, table: &str, prior: Option<&Seal>) -> PyResult<Seal> {
-    let mut through = prior.map_or(i64::MIN, |s| s.through);
-    let mut prefix = prior.map_or_else(|| Sha256::digest(table.as_bytes()).into(), |s| s.prefix);
-    let filter = if through == i64::MIN {
-        ""
-    } else {
-        " WHERE rowid>?"
-    };
-    let query = format!("SELECT rowid,* FROM {table} NOT INDEXED{filter} ORDER BY rowid");
-    let rows = if filter.is_empty() {
-        db.call_method1("execute", (query,))?
-    } else {
-        db.call_method1("execute", (query, (through,)))?
-    };
+// Format 6 always verifies the entire table, including its last partial block.
+// Keep the producer's exact JSON fields even when the final block is full.
+fn scan(db: &Bound<'_, PyAny>, table: &str) -> PyResult<Seal> {
+    let mut through = i64::MIN;
+    let mut prefix: [u8; 32] = Sha256::digest(table.as_bytes()).into();
+    let query = format!("SELECT rowid,* FROM {table} NOT INDEXED ORDER BY rowid");
+    let rows = db.call_method1("execute", (query,))?;
     let mut hash = Sha256::new();
     hash.update(prefix);
     let mut count = 0;
@@ -152,7 +141,7 @@ const REBUILD: &str = "WITH eligible AS (
         FROM eligible
     ) SELECT entry,structure,verdict FROM ranked WHERE preference=1 ORDER BY entry,structure";
 
-fn current_seal(db: &Bound<'_, PyAny>, scope: &str) -> PyResult<String> {
+fn current_seal(db: &Connection, scope: &str) -> PyResult<String> {
     let queries: &[&str] = match scope {
         "evidence" => &[
             "SELECT * FROM fitted_evaluations ORDER BY id",
@@ -190,77 +179,30 @@ fn current_seal(db: &Bound<'_, PyAny>, scope: &str) -> PyResult<String> {
             "SELECT * FROM verdict_supplements ORDER BY verdict,digest",
         ),
     ];
-    if let Ok(store) = db.cast::<Store>() {
-        let owner = store.get();
-        return db.py().detach(|| {
-            owner.with_db(|sql| {
-                for query in base {
-                    hash.update(sql_digest(sql, query).map_err(sqlite_error)?);
-                }
-                if scope == "evidence" {
-                    for (name, query) in SUPPLEMENTS {
-                        if sql.table_exists(None::<&str>, name).map_err(sqlite_error)? {
-                            hash.update(sql_digest(sql, query).map_err(sqlite_error)?);
-                        }
-                    }
-                }
-                Ok(crate::catalog::hex_digest(&hash.finalize()))
-            })
-        });
+    for query in base {
+        hash.update(sql_digest(db, query).map_err(sqlite_error)?);
     }
-    // Preserve historical access to closed images owned by Python.
-    let has = |table: &str| -> PyResult<bool> {
-        Ok(scope == "evidence"
-            && !db
-                .call_method1(
-                    "execute",
-                    (
-                        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?",
-                        (table,),
-                    ),
-                )?
-                .call_method0("fetchone")?
-                .is_none())
-    };
-    let mut ordered: Vec<_> = base.collect();
-    for (name, query) in SUPPLEMENTS {
-        if has(name)? {
-            ordered.push(query);
-        }
-    }
-    for query in ordered {
-        let rows = db.call_method1("execute", (query,))?;
-        let mut segment = Sha256::new();
-        for (i, row) in rows.try_iter()?.enumerate() {
-            hash_row(&mut segment, &row?.cast_into::<PyTuple>()?)?;
-            if i % BLOCK == 0 {
-                db.py().check_signals()?;
+    if scope == "evidence" {
+        for (name, query) in SUPPLEMENTS {
+            if db.table_exists(None::<&str>, name).map_err(sqlite_error)? {
+                hash.update(sql_digest(db, query).map_err(sqlite_error)?);
             }
         }
-        hash.update(segment.finalize());
     }
     Ok(crate::catalog::hex_digest(&hash.finalize()))
 }
 
-#[pyfunction(signature = (db, prior, *, scope=None))]
-pub(crate) fn training_seal(
-    db: &Bound<'_, PyAny>,
-    prior: &str,
-    scope: Option<&str>,
-) -> PyResult<String> {
+#[pyfunction(signature = (db, *, scope=None))]
+pub(crate) fn training_seal(db: &Bound<'_, PyAny>, scope: Option<&str>) -> PyResult<String> {
     if let Some(scope) = scope {
-        if prior != "{}" {
-            return Err(PyValueError::new_err(
-                "current training seal cannot use a prefix",
-            ));
-        }
-        return current_seal(db, scope);
+        let owner = db.cast::<Store>()?.get();
+        return db
+            .py()
+            .detach(|| owner.with_db(|sql| current_seal(sql, scope)));
     }
-    let previous: BTreeMap<String, Seal> =
-        serde_json::from_str(prior).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let mut result = BTreeMap::new();
     for &table in TABLES {
-        result.insert(table, scan(db, table, previous.get(table))?);
+        result.insert(table, scan(db, table)?);
     }
     serde_json::to_string(&result).map_err(|e| PyValueError::new_err(e.to_string()))
 }

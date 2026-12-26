@@ -2,7 +2,7 @@
 //! one file, then shares a sealed copy across workers. Nothing in this file
 //! depends on the existence, length or values of a reserved suffix.
 use super::Result;
-use crate::catalog::{hex_digest, Terms};
+use crate::catalog::{hex_digest, Terms, VISIBLE_SPLIT};
 use crate::identity;
 use dashu_int::IBig;
 use rustix::{
@@ -21,7 +21,6 @@ use std::{
 };
 
 const MAGIC: &[u8] = b"oeis-visible\x01";
-const SPLIT: &str = "visible-first-half-up-to-20/v1";
 
 #[derive(Serialize, Deserialize)]
 struct Layout {
@@ -140,7 +139,7 @@ pub(super) fn build(input: &Path, output: &Path) -> Result<()> {
             return Err("duplicate entry or invalid split".into());
         }
         let terms = indices.into_iter().zip(values).collect::<Terms>();
-        identity::prompt(&entry, SPLIT, &terms)?;
+        identity::prompt(&entry, VISIBLE_SPLIT, &terms)?;
         let mut positions = Vec::new();
         let mut row = Vec::new();
         for (i, v) in terms {
@@ -171,7 +170,7 @@ pub(super) fn build(input: &Path, output: &Path) -> Result<()> {
     let mut out = BufWriter::new(File::create_new(output)?);
     let header = Header {
         projection: hex_digest(&digest.finalize()),
-        split: SPLIT.into(),
+        split: VISIBLE_SPLIT.into(),
         width: 4,
         values: values.len(),
         layouts,
@@ -298,7 +297,7 @@ impl Ranges {
         let offsets = start + at(bytes, MAGIC.len()) as usize;
         let header: Header =
             serde_json::from_slice(bytes.get(start..offsets).ok_or("missing header")?)?;
-        if header.split != SPLIT || header.width != 4 || header.values > bytes.len() / 4 {
+        if header.split != VISIBLE_SPLIT || header.width != 4 || header.values > bytes.len() / 4 {
             return Err("incompatible visible index".into());
         }
         let strings = offsets + 4 * (header.values + 1);

@@ -42,6 +42,112 @@ enum Admission {
     Append,
 }
 
+// Use the complete current support for both ordinary admission and withdrawal.
+// The append-only importer can compare just the incumbent and its next challenger.
+fn winner_for(db: &Connection, entry: &str, structure: &str) -> rusqlite::Result<String> {
+    db.prepare_cached(
+        "SELECT c.verdict FROM current_support c
+        JOIN recipient_verdicts v ON v.id=c.verdict
+        JOIN fitted_evaluations e ON e.id=v.evaluation
+        WHERE c.entry=? AND c.structure=?
+        ORDER BY c.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding LIMIT 1",
+    )?
+    .query_row([entry, structure], |r| r.get(0))
+}
+
+fn offer(
+    db: &Connection,
+    entry: &str,
+    structure: &str,
+    winner: &str,
+    generation: i64,
+) -> PyResult<(bool, bool)> {
+    cached(db,"INSERT INTO current_examples VALUES(?,?,?) ON CONFLICT(entry,structure) DO UPDATE SET verdict=excluded.verdict")?
+        .execute([entry,structure,winner]).map_err(sqlite_error)?;
+    let offered = cached(
+        db,
+        "INSERT OR IGNORE INTO learning_use(verdict,offered_generation) VALUES(?,?)",
+    )?
+    .execute(params![winner, generation])
+    .map_err(sqlite_error)?
+        != 0;
+    let first_offer = offered
+        && cached(
+            db,
+            "INSERT OR IGNORE INTO learning_entries(entry) VALUES(?)",
+        )?
+        .execute([entry])
+        .map_err(sqlite_error)?
+            != 0;
+    Ok((offered, first_offer))
+}
+
+fn count_offers(db: &Connection, offers: i64, first_offers: i64) -> PyResult<()> {
+    if offers != 0 {
+        cached(db, "UPDATE learning_state SET offered=offered+?")?
+            .execute([offers])
+            .map_err(sqlite_error)?;
+    }
+    if first_offers != 0 {
+        cached(db, "UPDATE discovery_totals SET offers=offers+?")?
+            .execute([first_offers])
+            .map_err(sqlite_error)?;
+    }
+    Ok(())
+}
+
+// The caller owns the same outer transaction and band tracking as an
+// admission. Never expose a withdrawal without its replacement or deletion.
+#[pyfunction]
+fn withdraw_verdict(
+    py: Python<'_>,
+    store: &Store,
+    verdict: &str,
+    generation: i64,
+) -> PyResult<bool> {
+    py.detach(|| {
+        store.with_db(|db| {
+            let (entry, structure, proposal, eligible): (String, String, String, bool) = cached(
+                db,
+                "SELECT v.entry,e.structure,v.proposal,json_extract(v.result,'$.eligible')
+             FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id=v.evaluation WHERE v.id=?",
+            )?
+            .query_row([verdict], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()
+            .map_err(sqlite_error)?
+            .ok_or_else(|| PyValueError::new_err("unknown verdict for withdrawal"))?;
+            if !eligible
+                || cached(
+                    db,
+                    "INSERT OR IGNORE INTO membership_events VALUES(?,'withdrawal',?,?)",
+                )?
+                .execute(params![verdict, proposal, generation])
+                .map_err(sqlite_error)?
+                    == 0
+            {
+                return Ok(false);
+            }
+            if let Some(winner) = winner_for(db, &entry, &structure)
+                .optional()
+                .map_err(sqlite_error)?
+            {
+                let (offered, first) = offer(db, &entry, &structure, &winner, generation)?;
+                count_offers(db, i64::from(offered), i64::from(first))?;
+            } else {
+                cached(
+                    db,
+                    "DELETE FROM current_examples WHERE entry=? AND structure=?",
+                )?
+                .execute([entry, structure])
+                .map_err(sqlite_error)?;
+            }
+            Ok(true)
+        })
+    })
+}
+
 fn activate(
     db: &Connection,
     row: &Proof,
@@ -110,16 +216,7 @@ fn activate(
             None => row.id.clone(),
         }
     } else {
-        cached(
-            db,
-            "SELECT c.verdict FROM current_support c
-        JOIN recipient_verdicts v ON v.id=c.verdict
-        JOIN fitted_evaluations e ON e.id=v.evaluation
-        WHERE c.entry=? AND c.structure=?
-        ORDER BY c.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding LIMIT 1",
-        )?
-        .query_row([entry.as_str(), structure], |r| r.get(0))
-        .map_err(sqlite_error)?
+        winner_for(db, entry, structure).map_err(sqlite_error)?
     };
     if append && winner != row.id {
         cached(
@@ -130,23 +227,7 @@ fn activate(
         .map_err(sqlite_error)?;
         return Ok((false, false));
     }
-    cached(db,"INSERT INTO current_examples VALUES(?,?,?) ON CONFLICT(entry,structure) DO UPDATE SET verdict=excluded.verdict")?
-        .execute([entry.as_str(),structure,&winner]).map_err(sqlite_error)?;
-    let offered = cached(
-        db,
-        "INSERT OR IGNORE INTO learning_use(verdict,offered_generation) VALUES(?,?)",
-    )?
-    .execute(params![winner, generation])
-    .map_err(sqlite_error)?
-        != 0;
-    let first_offer = offered
-        && cached(
-            db,
-            "INSERT OR IGNORE INTO learning_entries(entry) VALUES(?)",
-        )?
-        .execute([entry])
-        .map_err(sqlite_error)?
-            != 0;
+    let offers = offer(db, entry, structure, &winner, generation)?;
     let mut event = cached(db, "INSERT INTO membership_events VALUES(?,?,?,?)")?;
     if !historical && matches!(admission, Admission::Ordinary { .. }) {
         event
@@ -165,7 +246,7 @@ fn activate(
     event
         .execute(params![row.id, kind, proposal, generation])
         .map_err(sqlite_error)?;
-    Ok((offered, first_offer))
+    Ok(offers)
 }
 
 // An unchanged delivery carrying an extension still needs an extension check.
@@ -304,16 +385,7 @@ impl Page {
         }
         // These totals are consumed only after the atomic page. Leave the
         // membership events and per-verdict offers in encounter order.
-        if offers != 0 {
-            cached(db, "UPDATE learning_state SET offered=offered+?")?
-                .execute([offers])
-                .map_err(sqlite_error)?;
-        }
-        if first_offers != 0 {
-            cached(db, "UPDATE discovery_totals SET offers=offers+?")?
-                .execute([first_offers])
-                .map_err(sqlite_error)?;
-        }
+        count_offers(db, offers, first_offers)?;
         if added != 0 {
             let n:i64=cached(db,"UPDATE evaluation_sizes SET verdicts=verdicts+? WHERE evaluation=? RETURNING proposals")?
                 .query_row(params![added,self.evaluation],|r|r.get(0)).map_err(sqlite_error)?;
@@ -344,5 +416,6 @@ impl VerifiedPage {
     }
 }
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(withdraw_verdict, m)?)?;
     m.add_function(wrap_pyfunction!(verify_page, m)?)
 }

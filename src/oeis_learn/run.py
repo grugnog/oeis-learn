@@ -26,11 +26,11 @@ from .archive_reader import require_current
 from .attribution import Attribution, CurrentDiscovery, origin, reference, validate, validate_history
 from .evaluation import CurrentArchive
 from .learning import Learner
-from .matching import visible_parents
+from .matching import completed_fit_inputs, visible_parents
 from .novelty import Novelty
 from .obligations import WorkPressure
 from .training_snapshot import pending_draws
-from .state import replay, reconcile_draws, restore_allocation, saved_status, timed_summary
+from .state import replay, reconcile_draws, restore_allocation, restore_retry_seed, saved_status, timed_summary
 from .timing import CoordinatorTiming, RecoveryTimer, Substeps, record_sample
 from .workers import RecoveryInterrupted, RecoveryWorker, Workers, validate_worker_count
 
@@ -241,14 +241,8 @@ class Run:
                                         totals=dict.fromkeys(self.ordinary_stages, 0), last=None)
         self.next_deferral_depth_sample = self.started
         self.run_id = prior.get("run_id") or uuid4().hex
-        # Derive an independent stream without consuming a model or search draw.
-        # Old saves establish their stream at the first restored RNG state.
         state = bundle["rng"]["search"] if bundle else self.rng.getstate()
-        self.retry_seed = (bundle or {}).get("retry_seed", hashlib.sha256(
-            json.dumps(state, separators=(",", ":")).encode()).hexdigest())
-        if not isinstance(self.retry_seed, str) or len(self.retry_seed) != 64:
-            raise ValueError("invalid subset retry seed")
-        bytes.fromhex(self.retry_seed)
+        self.retry_seed = restore_retry_seed(bundle, state)
         self.tags = Attribution(prior, gen)
         self.settings_history = list(prior.get("settings_history", []))
         self.allocation, self.archive_transfer = restore_allocation(
@@ -614,10 +608,6 @@ class Run:
         finally:
             self.archive.close()
 
-    def page(self, *, wrap=True):
-        pages = self.catalog_pages(1, wrap=wrap)
-        return pages[0] if pages else None
-
     def catalog_pages(self, count, *, wrap=True):
         pages = []
         while len(pages) < count:
@@ -664,35 +654,6 @@ class Run:
     def transfer_available(self, entry):
         return self.archive_transfer and (
             bool(self.transfer_ready) or len(self.archive.entry_ids) > int(entry in self.archive.examples))
-
-    def related_edit(self, prompt, proposals):
-        """Pin the donor and model at selection, then return an unbound refit."""
-        from . import related
-        from .attribution import related_origin
-
-        archive = self.archive
-        generation = archive.publisher.generation
-        version = self.writer.version if self.proposal_version is None else self.proposal_version
-        if version != self.writer.version:
-            raise ValueError("stale related writer proposal")
-        search = getattr(self, "related", None)
-        if search is None or search.generation != generation:
-            with self.timing.span("related_refresh"):
-                self.related = search = related.live_search(archive, self.learner, generation, search)
-        with self.timing.span("related_query"):
-            rows = search.live(prompt, proposals)["results"]
-            if not rows:
-                return None
-            row = rows[0]
-            if archive.publisher.generation != generation:
-                raise ValueError("membership changed during transfer")
-            donor = search.dispatch(row, prompt, related.live_membership(archive, generation),
-                                    self.learner, model_version=version)
-            proof = archive.publisher.verdict(search.receipts[donor.id], supporting_only=True)
-            parent = retained.donor_parent(proof, archive.db)
-            tags = related_origin(row, prompt["entry"], generation, parent, self.tags.milestones)
-            tags["retrieval"]["writer_proposals"] = list(proposals)
-            return retained.refit_request(parent, donor.structure, tags), tags
 
     def edit_proposals(self, prompts, rows):
         inputs, pending, edits = [], [], {}
@@ -785,12 +746,6 @@ class Run:
     def submit(self, prompt, structure, subset=None, retry_position=None, *, fast_only=False, source=None, tags=None):
         self.learner.ensure_ready()
         version = self.writer.version if self.proposal_version is None else self.proposal_version
-        if tags and tags["operation"] == "transfer_refit" and "retrieval" in tags:
-            retrieval = tags["retrieval"]
-            if (version != retrieval["version"] or version != self.writer.version
-                    or retrieval["target"] != prompt["entry"]
-                    or retrieval["generation"] != self.archive.publisher.generation):
-                raise ValueError("stale related submission")
         self.ordinal += 1
         self.submitted += 1
         if tags is None:
@@ -919,17 +874,7 @@ class Run:
             job = dict(job, origin=dict(job["origin"], retry=True), fit_retry=retry)
             self.workers.submit(stage, dict(job, subset=subset))
         else:
-            retry = job.get("fit_retry")
-            subset = job["subset"]
-            if retry is None and job["origin"].get("retry"):
-                # Pending jobs from earlier checkpoints carried the
-                # chosen positions, but no cause or random seed.
-                retry = dict(legacy=True, subset=subset, seed=None, stage=None, outcome=None)
-            initial = list(range(len(job["prompt"]["terms"]))) if retry else subset
-            inputs = dict(structure=job["structure"], initial_subset=initial, subset=subset,
-                          retry_position=job.get("retry_position"), retry=retry,
-                          fast_only=job.get("fast_only", False), solver_fit_seconds=self.solver_fit_seconds,
-                          solver_work_limit=self.solver_work_limit)
+            inputs = completed_fit_inputs(job, self.solver_fit_seconds, self.solver_work_limit)
             self.ready_fits.append(dict(
                 run=self.run_id, cursor=job["cursor"], entry=job["prompt"]["entry"], origin=job["origin"],
                 model_version=job["model_version"], solver=stage, policy=self.allocation.identity,
@@ -1185,19 +1130,6 @@ class Run:
         self.training_metrics["released_pages"] += 1
         if self.archive.examples:
             self.learn_due = True
-
-    def drain(self, learn=True):
-        """Finish submitted worker jobs without releasing another catalog page."""
-        self.accept_results([])
-        while self.workers.depth() or self.ready_fits or self.archive.feedback_ready():
-            if not self.workers.depth() and self.archive.feedback_ready():
-                self.accept_results([])
-                continue
-            if self.ready_fits and not self.workers.depth():
-                raise WorkPressure("intake suspended with no runnable workers")
-            self.poll_results(0.1)
-        if learn:
-            self.train_pending()
 
     def progress(self):
         sources = {source: counts.copy() for source, counts in self.proposal_sources.items()}

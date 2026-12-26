@@ -9,6 +9,7 @@ from contextlib import closing
 import pytest
 import torch
 
+from fixtures.drivers import next_page
 from fixtures.learner import admit_identity, same_checkpoint_value, training_signature
 from oeis_learn.run import Run
 from oeis_learn.state import RecoveryPoints, saved_status
@@ -139,7 +140,7 @@ def test_semantic_fallback_rebuilds_learner_and_search(catalog, tmp_path, fault)
         elif fault == "catalog_cursor":
             bad["catalog_order_cursor"] = ("A999999", 0, 1)
         elif fault == "invalid_subset":
-            prompt, _ = run.page()
+            prompt, _ = next_page(run)
             bad["catalog_order_cursor"] = (prompt["entry"], 0, 1)
             from oeis_learn.attribution import origin
             job = dict(cursor=1, prompt=prompt, subset=[999], model_version=2, origin=origin("model"),
@@ -195,13 +196,13 @@ def test_excluded_inventory_cursor_survives_fallback(catalog, tmp_path):
         assert excluded["error"] and cursor.startswith("!invalid/")
         run.cursor = cursor
         run.save()
-        assert run.page()[0]["entry"] == "A000001"
+        assert next_page(run)[0]["entry"] == "A000001"
     points = RecoveryPoints(dest)
     last, _ = points.record()
     (points.root / last["learner"]).write_bytes(b"torn")
     with closing(Run(root, dest, "cpu")) as resumed:
         assert resumed.cursor == cursor
-        assert [p["entry"] for p in resumed.page()] == ["A000001"]
+        assert [p["entry"] for p in next_page(resumed)] == ["A000001"]
 
 
 def test_incompatible_catalog_preserves_complete_publication(catalog, tmp_path):

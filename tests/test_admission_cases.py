@@ -6,6 +6,7 @@ import sqlite3
 from contextlib import closing
 
 from fixtures.admission import fitted, indexed, panel
+from fixtures.drivers import drain_checks
 from fixtures.catalog import CatalogEntry
 from fixtures.evaluation import evaluate
 from oeis_learn import _native, qualification
@@ -211,12 +212,12 @@ def test_cold_partial_and_reopened_admissions(tmp_path):
 
 
 def test_managed_admissions_match_serial_oracle(tmp_path):
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
 
     root, jobs = panel(tmp_path)
     with FittedReplay(root, tmp_path / "state", compare_rewrites=True, slice_limit=64) as session:
         session.enqueue(jobs)
-        session.drain(workers=2)
+        drain_checks(session, workers=2)
         assert not session.ledger.pending()
         seen = set()
         for identity, entry in session.db.execute("SELECT id,entry FROM recipient_verdicts"):

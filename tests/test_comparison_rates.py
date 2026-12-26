@@ -5,15 +5,14 @@ from contextlib import closing
 
 import pytest
 
+from fixtures.admission import indexed
+from fixtures.drivers import drain_run, open_groups
 from oeis_learn import _native, attribution, matching, qualification, rewrite
 from oeis_learn.tested import TestedStore as ResultsStore
 
 
 def bound_program(root, directory, entry="A000001"):
-    snapshot = matching.project_catalog(root, directory)
-    receipt = matching.build_ranges(directory, snapshot)
-    with matching.open_ranges(directory, receipt) as path:
-        index = _native.CatalogIndex(path, receipt["digest"])
+    index, snapshot = indexed(root, directory)
 
     def fit(structure, assignment=(), *, rules=None, fuel=_native.DEFAULT_FUEL):
         executable = json.loads(_native.frozen_package(structure, list(assignment)))
@@ -22,7 +21,7 @@ def bound_program(root, directory, entry="A000001"):
         batch.register(run="comparison", cursor=1, entry=entry, origin=attribution.origin("model"),
                        model_version=0, solver="fast", policy="fixed", rng_ref="seed",
                        structure=structure, assignment=list(assignment), executable=executable)
-        group, = batch.start()
+        group, = open_groups(batch)
         return group
 
     return fit, snapshot
@@ -39,7 +38,7 @@ def test_changed_matches_always_compared_and_optional_checks_include_misses(cata
     with Run(root, tmp_path / "state", "cpu", **options) as run:
         prompt = json.loads(run.reader.prompt("A000001"))
         run.submit(prompt, "(program (return (add $index (int 0))))")
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         flow = run.workers.flow
         assert flow["evaluation.entered"] == flow["evaluation.exited"] > 0
         assert run.timing.handoffs.snapshot(run.workers)["counts"]["evaluation.request_frames"] > 0
@@ -47,7 +46,7 @@ def test_changed_matches_always_compared_and_optional_checks_include_misses(cata
         assert metrics["comparisons"] == 2 and metrics["published"] == 80
         assert set(run.archive.entry_ids) == {"A000001", "A000002"}
         run.submit(prompt, "(program (return (add (int 0) (int 1))))")
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         final = run.progress()["rewrite_checks"]["training"]
         assert final["comparisons"] == (3 if compare else 2)
         assert final["published"] == (120 if compare else 80)
@@ -68,10 +67,35 @@ def test_unchecked_simplification_must_still_match_the_visible_terms(catalog, tm
     assert visible["origins"]["A000001"]["exact"] == 1
 
 
-def test_every_ordered_rule_has_an_audited_guard():
-    guards = dict(_native.REWRITE_GUARDS)
-    assert list(guards) == list(_native.REWRITE_RULES)
-    assert all(guards.values())
+@pytest.mark.parametrize("rules,version", [
+    ([], "typed-rewrite/v4"),
+    (["compact", "dead-store"], "typed-rewrite/v4"),
+    (["control-small", "dead-store"], "typed-rewrite/v5"),
+    (["control-small", "bound-conversion"], "typed-rewrite/v6"),
+])
+def test_rewrite_version_survives_refusal_and_empty_selection(rules, version, monkeypatch):
+    source = "(program (local $b0 bigint) (set $b0 (param.get p0)) (return (param.get p1)))"
+    values = ["-3", "7"]
+    executable = json.loads(_native.frozen_package(source, values))
+    guest = _native.guest_bytes()
+    selected, history = rewrite.select_bound(source, values, executable, guest, rules=rules)
+    assert rewrite.rule_version(rules) == history["version"] == version
+    if not rules:
+        assert selected == history["original"] and history["disposition"] == "identical"
+        assert history["trace"] == [] and history["slot_map"] == [0, 1]
+    if "compact" in rules:
+        assert history["rules"] == ["dead-store", "compact"]
+        assert history["slot_map"] == [1] and selected["assignment"] == ["7"]
+
+    def refuse(*args):
+        raise ValueError("unavailable rewrite")
+
+    monkeypatch.setattr(_native, "normalize", refuse)
+    original, history = rewrite.select_bound(source, values, executable, guest, rules=rules)
+    assert original == history["original"] and history["disposition"] == "inconclusive"
+    assert history["retry"] and history["version"] == version and history["rules"] == rules
+    with pytest.raises(ValueError, match="unknown rewrite rule"):
+        rewrite.select_bound(source, values, executable, guest, rules=[*rules, "unknown"])
 
 
 def test_known_compaction_loss_rejected_on_a_gapped_window(catalog, tmp_path, monkeypatch):
@@ -123,7 +147,7 @@ def test_supplemental_loss_never_affects_published_credit(catalog, tmp_path, mon
     reader = _native.CatalogReader(str(root))
     fit, snapshot = bound_program(root, tmp_path / "projection")
     source = "(program (return $index))"
-    norm = json.loads(_native.normalize(source, None, []))
+    norm = json.loads(_native.normalize(source, _native.DISCOVERY_REWRITE_RULES, []))
     norm.update(structure="(program (return (select (eq $index (param.get p0)) (int 0) $index)))",
                 assignment=["27"])
     with monkeypatch.context() as patch:
@@ -221,17 +245,6 @@ def test_literal_loading_in_lazy_statement_and_eager_select(catalog, tmp_path, b
         assert result["first_recovery"]["replacement"] == dict(index=str(index), value="0", outcome="value")
 
 
-def test_experiments_require_explicit_selection_and_do_not_change_default_order():
-    experiments = {"loop-liveness", "typed-default", "empty-loop", "empty-branch", "control-literal"}
-    defaults = list(_native.DEFAULT_REWRITE_RULES)
-    assert set(_native.REWRITE_RULES) - set(defaults) == experiments | set(_native.STRUCTURAL_REWRITE_RULES)
-    source = "(program (return (to_bigint (control 1))))"
-    assert json.loads(_native.normalize(source, None, []))["rules"] == defaults
-    arm = json.loads(_native.normalize(source, list(reversed(_native.REWRITE_RULES)), []))
-    assert arm["rules"] == list(_native.REWRITE_RULES)
-    assert arm["structure"] == "(program (return (int 1)))"
-
-
 def test_product_challenge_both_signs_positions_and_carried_reads():
     from itertools import product
 
@@ -263,7 +276,7 @@ def test_bound_differential_on_disjoint_generated_structures():
     # Split by the canonical structure before fitting. Keep both fits in that split.
     sources = _native.draws([(48, seed) for seed in range(4052, 4148)])
     guest = _native.guest_bytes()
-    rules = list(_native.REWRITE_RULES)
+    rules = list(_native.DISCOVERY_REWRITE_RULES)
     switches = [rules, *([r] for r in rules), *([r for r in rules if r != skip] for skip in rules)]
     seen = {"evaluation": set(), "held_back": set()}
     for seed, source in enumerate(sources, start=4052):
@@ -300,7 +313,7 @@ def test_full_comparison_restarts_with_the_same_pair_and_verified_source(catalog
     batch.register(run="test", cursor=7, entry=entry, origin=attribution.origin("model"),
                    model_version=0, solver="fast", policy="sample", rng_ref="seed/22",
                    structure="(program (return (add $index (int 0))))", assignment=[])
-    group, = batch.start()
+    group, = open_groups(batch)
     assert group.advance(20)["survivors"] == [entry]
     proposal, = group.proposals
     reader = _native.CatalogReader(str(root))

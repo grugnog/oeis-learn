@@ -1,12 +1,10 @@
 //! Immutable verification before a page can affect membership. Keep the
 //! canonical input bytes for identities (including Python float spellings).
-use crate::identity;
+use crate::{catalog, identity, runtime, score};
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 use std::collections::BTreeMap;
 
-const SPLIT: &str = "visible-first-half-up-to-20/v1";
-const POLICY: &[u8] = b"oeis-original-pairs/v4";
 const INVALID: &str = "inconsistent ordered source coverage";
 
 #[derive(Deserialize)]
@@ -100,7 +98,7 @@ impl Check {
         let eligible = exact && k >= 20 && h > 0;
         if c.entry != entry
             || c.revision != revision
-            || c.parser != "oeis-signed-pairs/v1"
+            || c.parser != catalog::SOURCE_PARSER
             || source != &c.source_id
             || (!limited && !sha(source))
             || c.verified_end == limited
@@ -120,7 +118,7 @@ impl Check {
             || !self.first_unresolved.is_null()
             || self.weight.get().parse::<f64>().map_err(|_| INVALID)?
                 != if eligible {
-                    h as f64 / (h + 80) as f64
+                    score::evidence_weight(h)
                 } else {
                     0.
                 }
@@ -209,10 +207,7 @@ impl Check {
         }
         for r in &self.retries {
             let extra = if tiers {
-                [20, 1000, 10000]
-                    .into_iter()
-                    .filter(|&t| r.start >= t)
-                    .count()
+                runtime::tiers(usize::try_from(r.start).unwrap_or(usize::MAX), 0)
             } else {
                 0
             };
@@ -269,7 +264,7 @@ pub(super) fn prepare(
     inputs: Vec<Input>,
 ) -> Result<Vec<Proof>, String> {
     let original: Value = serde_json::from_str(policy).map_err(|_| INVALID)?;
-    let tiers = original[1] == "prefix-fuel/v1";
+    let tiers = original[1] == score::checks::PREFIX_FUEL;
     let fuel_text = fuel.to_string();
     let mut rows = Vec::<Proof>::with_capacity(inputs.len());
     for (entry, prompt, data, observation) in inputs {
@@ -277,38 +272,25 @@ pub(super) fn prepare(
             return Err("duplicate or unordered entry".into());
         }
         let terms: Vec<(String, String)> = serde_json::from_str(&prompt).map_err(|_| INVALID)?;
-        let visible = identity::prompt(&entry, SPLIT, &terms)?;
+        let visible = identity::prompt(&entry, catalog::VISIBLE_SPLIT, &terms)?;
         let check: Check = serde_json::from_str(&data).map_err(|_| INVALID)?;
         check.validate(&entry, &terms, revision, fuel, tiers)?;
         let mut ordered: BTreeMap<String, &RawValue> =
             serde_json::from_str(&data).map_err(|_| INVALID)?;
         ordered.remove("coverage_seal");
         let bytes = serde_json::to_vec(&ordered).map_err(|_| INVALID)?;
-        if identity::receipt(
-            "verified-source/v1",
-            &[
-                evaluation.as_bytes(),
-                policy.as_bytes(),
-                POLICY,
-                &visible,
-                fuel_text.as_bytes(),
-                &bytes,
-            ],
-        )? != check.coverage_seal
+        if identity::coverage_seal(evaluation, policy, &visible, fuel_text.as_bytes(), &bytes)?
+            != check.coverage_seal
         {
             return Err("incompatible ordered coverage seal".into());
         }
-        let id = identity::receipt(
-            "verdict/v1",
-            &[
-                evaluation.as_bytes(),
-                rules,
-                &visible,
-                check.source_id.as_bytes(),
-                POLICY,
-            ],
+        let (id, digest) = identity::verdict_receipt(
+            evaluation,
+            rules,
+            &visible,
+            &check.source_id,
+            data.as_bytes(),
         )?;
-        let digest = identity::receipt("ordered-coverage/v1", &[id.as_bytes(), data.as_bytes()])?;
         rows.push(Proof {
             entry,
             prompt,

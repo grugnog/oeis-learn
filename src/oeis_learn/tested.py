@@ -207,6 +207,8 @@ class RecipientResults:
 
     def __init__(self, store, reader, revision, recipients, *, split, rules, policy, binding,
                  validate, lookup=True, committed=None):
+        from . import _native
+
         self.store = store
         self.reader = reader
         self.revision = revision
@@ -215,7 +217,7 @@ class RecipientResults:
         self._stamps = {}
         self.changed = {}
         self.validate = validate
-        context = [bytes(binding).hex(), revision, split, list(rules), policy, "oeis-original-pairs/v4"]
+        context = [bytes(binding).hex(), revision, split, list(rules), policy, _native.ORIGINAL_POLICY]
         for entry in sorted(set(recipients)):
             source = reader.reuse_identity(entry, revision)
             key = [context, entry, source]
@@ -246,6 +248,8 @@ class RecipientResults:
 
     @staticmethod
     def _settled(v):
+        from .learning import evidence_weight
+
         try:
             k, h, reason = v["matched"], v["held_out"], v["stop_reason"]
             if (v["first_unresolved"] is not None or not v["source_id"]
@@ -255,7 +259,7 @@ class RecipientResults:
             failure = v["first_failure"]
             eligible = k >= 20 and h > 0 and reason == "source_end"
             if (v["eligible"] is not eligible or v["source_end"] is not (reason == "source_end")
-                    or v["weight"] != (h / (h + 80) if eligible else 0)):
+                    or v["weight"] != (evidence_weight(h) if eligible else 0)):
                 return False
             if reason in ("source_end", "source_limited"):
                 return not failure and v["executed"] == k

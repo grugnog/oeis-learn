@@ -3,6 +3,8 @@ from zipfile import ZipFile
 
 import pytest
 
+from fixtures.drivers import advance_check, drain_checks
+
 
 def test_handoff_does_not_leak(profile_cli, tmp_path, monkeypatch):
     import profile_review as review
@@ -199,7 +201,7 @@ def test_solver_deadlines_follow_fits_across_reports(profile_cli, catalog, tmp_p
     from fixtures.admission import proposal
     from fixtures.profile import NS, live
     from oeis_learn.attribution import SolverProfile
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
     import profile_review as review
 
     profile = SolverProfile()
@@ -222,15 +224,15 @@ def test_solver_deadlines_follow_fits_across_reports(profile_cli, catalog, tmp_p
 
         fit(101, NS, "(program (return (select (lt $index (param.get p0)) $index (int 0))))", ["24"])
         rows[0]["profile_solver"] = profile.report()
-        run.drain()
+        drain_checks(run)
         fit(102, NS // 10, "(program (return (int 0)))")
-        run.drain()
+        drain_checks(run)
         profile.complete(103, NS // 10 + 1, "inconsistent")
         fit(104, 2 * NS, "(program (return $index))")
         while 104 not in profile.matched:
-            assert run.step()
+            assert advance_check(run)
         rows[1]["profile_solver"] = profile.report()
-        run.drain()
+        drain_checks(run)
         rows[2]["profile_solver"] = profile.report()
     assert not profile.pending
     for row in rows[1:]:

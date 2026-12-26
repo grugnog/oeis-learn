@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from fixtures.drivers import drain_run, next_page
 from fixtures.queues import waiting
 from oeis_learn.timing import CoordinatorTiming
 from oeis_learn.workers import Slot, Workers
@@ -285,14 +286,14 @@ def test_transport_timeout_saved_and_reopened(monkeypatch, tmp_path, catalog):
         patch.setattr(workers, "worker", stalled_transport)
         patch.setattr(workers, "TRANSPORT_SECONDS", 1)
         with Run(root, state, "cpu") as run:
-            run.submit(run.page()[0], "(program (return $index))")
+            run.submit(next_page(run)[0], "(program (return $index))")
             waiting(run.workers, "fast")[0]["stall"] = "partial"
-            run.drain(learn=False)
+            drain_run(run, learn=False)
             assert run.worker_failures == 1 and not run.workers.depth()
     with Run(root, state, "cpu") as run:
         assert run.worker_failure_causes["transport_timeout"] == 1
-        run.submit(run.page()[0], "(program (return $index))")
-        run.drain(learn=False)
+        run.submit(next_page(run)[0], "(program (return $index))")
+        drain_run(run, learn=False)
         assert run.archive.entry_ids == ["A000001"]
 
 

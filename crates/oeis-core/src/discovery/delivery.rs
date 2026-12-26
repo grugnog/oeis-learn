@@ -5,51 +5,48 @@ use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 use rusqlite::{Connection, OptionalExtension};
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
-enum Queue {
-    Legacy,
-    Current,
+// Keep readiness, delivery and acknowledgment pinned to the same indexed
+// head. A missing delta blocks the whole prefix, including a ready successor.
+macro_rules! head {
+    ($columns:literal) => {
+        concat!("SELECT ", $columns, " FROM visible_order
+                 ORDER BY (work IS NOT NULL OR born IS NOT NULL),coalesce(slot,seq),seq LIMIT 1")
+    };
 }
 
 struct Pending {
-    queue: Queue,
     seq: i64,
+    work: Option<String>,
     request: Vec<u8>,
     delta: Vec<u8>,
 }
 
 impl Pending {
     fn head(db: &Connection) -> rusqlite::Result<Option<Self>> {
-        for (queue, sql) in [
-            (Queue::Legacy, "SELECT seq,request,delta FROM visible_delivery ORDER BY seq LIMIT 1"),
-            (Queue::Current, "SELECT seq,request,delta FROM visible_order ORDER BY coalesce(slot,seq),seq LIMIT 1"),
-        ] {
-            let mut select=db.prepare_cached(sql)?;
-            let mut rows=select.query([])?;
-            if let Some(row)=rows.next()? {
-                let Some(delta)=row.get::<_,Option<Vec<u8>>>(2)? else { return Ok(None); };
-                return Ok(Some(Self { queue,seq:row.get(0)?,request:row.get(1)?,delta }));
-            }
-        }
-        Ok(None)
+        let mut select = db.prepare_cached(head!("seq,work,request,delta"))?;
+        let mut rows = select.query([])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let Some(delta) = row.get(3)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            seq: row.get(0)?,
+            work: row.get(1)?,
+            request: row.get(2)?,
+            delta,
+        }))
     }
 
     fn acknowledge(&self, db: &Connection) -> PyResult<()> {
-        let sql = match self.queue {
-            Queue::Legacy => {
-                "DELETE FROM visible_delivery WHERE seq=? AND request=? AND delta=?
-                AND seq=(SELECT min(seq) FROM visible_delivery)"
-            }
-            Queue::Current => {
-                "DELETE FROM visible_order WHERE seq=? AND request=? AND delta=?
-                AND seq=(SELECT seq FROM visible_order ORDER BY coalesce(slot,seq),seq LIMIT 1)
-                AND NOT EXISTS(SELECT 1 FROM visible_delivery)"
-            }
-        };
         let deleted = db
-            .prepare_cached(sql)
+            .prepare_cached(concat!(
+                "DELETE FROM visible_order WHERE seq=? AND work IS ? AND request=? AND delta=? AND seq=(",
+                head!("seq"), ")"
+            ))
             .map_err(sqlite_error)?
-            .execute((self.seq, &self.request, &self.delta))
+            .execute((self.seq, &self.work, &self.request, &self.delta))
             .map_err(sqlite_error)?;
         if deleted != 1 {
             return Err(PyValueError::new_err("stale visible delivery prefix"));
@@ -112,14 +109,12 @@ fn delivery_page(store: &Store, limit: usize) -> DeliveryPage {
 fn feedback_ready(py: Python<'_>, store: &Store) -> PyResult<bool> {
     py.detach(|| {
         store.with_db(|db| {
-            for sql in ["SELECT delta IS NOT NULL FROM visible_delivery ORDER BY seq LIMIT 1",
-            "SELECT delta IS NOT NULL FROM visible_order ORDER BY coalesce(slot,seq),seq LIMIT 1"] {
-            if let Some(ready) = db.prepare_cached(sql).map_err(sqlite_error)?
-                .query_row([],|r| r.get(0)).optional().map_err(sqlite_error)? {
-                return Ok(ready);
-            }
-        }
-            Ok(false)
+            db.prepare_cached(head!("delta IS NOT NULL"))
+                .map_err(sqlite_error)?
+                .query_row([], |r| r.get(0))
+                .optional()
+                .map(|ready| ready.unwrap_or(false))
+                .map_err(sqlite_error)
         })
     })
 }

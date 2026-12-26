@@ -100,7 +100,7 @@ def test_migration_resume_rebuild_and_activate(stopped_publication, tmp_path, mo
     before = _unchanged_files(publication.state)
     destination = tmp_path / "new"
     with closing(archive_reader.immutable_image(publication.state / "archive.sqlite")) as db:
-        receipt, _, filename = format6.publication(db)
+        receipt, prior, filename = format6.publication(db)
     old = format6.load_checkpoint(publication.state / filename, receipt["checkpoint_digest"])
     assert _migrate(publication, destination, "--preview") == 0
     preview = json.loads(capsys.readouterr().out)
@@ -135,6 +135,8 @@ def test_migration_resume_rebuild_and_activate(stopped_publication, tmp_path, mo
         assert "rewrite_metrics" in summary["historical"]
         assert summary["historical"]["cross_target_mode"] == "disabled"
         assert "cross_target_mode" not in summary
+        assert summary["historical"]["trial_allocations"] == prior["trial_allocations"]
+        assert "trial_allocations" not in summary
         assert summary["historical"]["qualified_entries_by_band"]["1000-10001"] == 0
         assert "1000-10001" not in summary["qualified_entries_by_band"]
         check_predictions(current.db)

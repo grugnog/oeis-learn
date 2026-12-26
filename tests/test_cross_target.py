@@ -1,5 +1,6 @@
 """End-to-end recipient discovery through the live search and recovery path."""
 
+from fixtures.drivers import drain_run, next_page
 from fixtures.parents import parent_choices
 from oeis_learn.attribution import origin
 from oeis_learn.run import Run
@@ -15,10 +16,10 @@ def test_source_miss_recipient_audits_and_recovery(catalog, tmp_path):
                     "A000003": rows[:-1] + [(191, 0)]})
     dest = tmp_path / "state"
     with Run(root, dest, "cpu") as run:
-        a, b, c = run.page()
+        a, b, c = next_page(run)
         for prompt in (b, c):
             run.submit(prompt, "(program (return (int 1)))", source="model")
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         assert not run.archive.examples
     with Run(root, dest, "cpu", check_workers=1) as run:
         run.submit(a, IDENTITY, source="independent")
@@ -26,7 +27,7 @@ def test_source_miss_recipient_audits_and_recovery(catalog, tmp_path):
         assert len(pending) == 1 and run.ordinal == run.submitted == 3
     with Run(root, dest, "cpu", check_workers=2) as run:
         assert run.workers.pending() == pending
-        run.drain()
+        drain_run(run)
         assert run.archive.entry_ids == [b["entry"]] and run.writer.version == 1
         assert run.tags.rows["independent"]["hits_20"] == 0
         counts = run.progress()["current_discovery"]
@@ -41,7 +42,7 @@ def test_source_miss_recipient_audits_and_recovery(catalog, tmp_path):
         assert tags["parents"] == ["cross_target", "independent"]
         run.submit(b, "(program (return (select (eq $index (int 0)) (int 1) $index)))",
                    source="edit", tags=tags)
-        run.drain()
+        drain_run(run)
     view = saved_status(dest, b["entry"])
     receipts = [view["first_solution"], *view["alternatives"]]
     donor, = [candidate["origin"] for candidate in receipts if candidate["structure"] == IDENTITY]
@@ -69,9 +70,9 @@ def test_equal_visible_prompts_keep_distinct_qualifications_across_restart(catal
     for cursor in (1, 2):
         with Run(root, state, "cpu", check_workers=cursor) as run:
             run.archive.enqueue([dict(proposal, cursor=cursor)])
-            run.drain(learn=False)
+            drain_run(run, learn=False)
             assert run.archive.entry_ids == expected
-            assert sum(map(len, run.archive.training_rows.values())) == len(expected)
+            assert sum(map(len, run.archive.examples.values())) == len(expected)
             counts = run.progress()["current_discovery"]
             assert counts["first_current"] == len(expected)
             assert counts["by_route"] == {"cross_target": len(expected)}

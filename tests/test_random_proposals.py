@@ -1,7 +1,30 @@
 import pickle
 
+from fixtures.drivers import next_page
 from oeis_learn import _native
 from oeis_learn.novelty import Novelty
+
+
+def test_novelty_reopens_exact_pre_fit_keys(monkeypatch):
+    from types import SimpleNamespace
+
+    prompt = {"entry": "A000001", "terms": [["-1", "-1"]]}
+    history = Novelty()
+    monkeypatch.setattr(history, "record_template", lambda digest: None)
+    history.record(prompt, 32, "(program (return (add $index (int 0))))",
+                   (5.0, 1000, False), allocation=SimpleNamespace(identity="fixed"))
+    saved = history.snapshot()
+    assert saved["history"] == [
+        b'[["random-novelty/v3","observe",{"entry":"A000001","terms":[["-1","-1"]]},'
+        b'[0],32,["trial",5.0,1000,false],"fixed"],"(program (return $index))",true]'
+    ]
+    restored = Novelty(saved)
+    monkeypatch.setattr(restored, "record_template", lambda digest: None)
+    restored.record(prompt, 32, "(program (return $index))",
+                    (5.0, 1000, False), allocation=SimpleNamespace(identity="fixed"))
+    assert restored.counts["exact_repeats"] == 1
+    loop = "(program (local $c0 control) (loop $c0 (control 0) ) (return (add $index (int 0))))"
+    assert restored.observe([], loop) == (False, loop)
 
 
 def test_resource_changing_loop_is_distinct_before_fitting():
@@ -36,7 +59,7 @@ def test_exact_distinct_count_survives_eviction_and_reopen(catalog, tmp_path, mo
         assert "templates" not in run.novelty.snapshot()
         assert len(run.novelty.snapshot()["history"]) <= 2
     with Run(root, state, "cpu") as run:
-        prompt, = run.page()
+        prompt, = next_page(run)
         draw(run, prompt)
     with Run(root, state, "cpu") as run:
         draw(run, prompt)
@@ -49,7 +72,7 @@ def test_same_count_substitution_blocks_restart(catalog, tmp_path):
     root = catalog({"A000001": [(n,n) for n in range(24)]})
     source = tmp_path/"source"
     with Run(root, source, "cpu") as run:
-        prompt, = run.page()
+        prompt, = next_page(run)
         run.novelty.record(prompt, 128, "(program (return $index))", (5., 1000, False), allocation=run.allocation)
         run.archive.db.execute("UPDATE templates SET digest=?", ("7"*64,))
     with pytest.raises(ValueError, match="checkpoint template membership differs"):
@@ -178,6 +201,10 @@ def test_allocation_rejects_corrupt_or_experimental_saves():
     saved = Allocation(123).snapshot()
     with pytest.raises(ValueError, match="checkpoint"):
         Allocation.restore(dict(saved, counts={"model_opportunities": 2, "independent": 1}))
+    for partial in (dict(transfer=saved["rng"]["transfer"]),
+                    dict(saved["rng"], seeds=None), dict(saved["rng"], unknown=None)):
+        with pytest.raises(ValueError, match="checkpoint"):
+            Allocation.restore(dict(saved, rng=partial))
     saved["policy"]["independent_floor"] = 0.25
     with pytest.raises(ValueError, match="identity"):
         Allocation.restore(saved)

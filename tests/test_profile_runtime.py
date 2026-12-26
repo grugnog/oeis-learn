@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from fixtures.drivers import drain_run, next_page
 from oeis_learn.run import Run
 
 
@@ -13,8 +14,8 @@ def stopped_profile(tmp_path, catalog):
     root = catalog({f"A{i:06}": [(j, j) for j in range(100)] for i in range(1, 10)})
     state = tmp_path / "state"
     with Run(root, state, "cpu", seed=11, archive_transfer=True) as run:
-        run.submit(run.page()[0], "(program (return $index))")
-        run.drain()
+        run.submit(next_page(run)[0], "(program (return $index))")
+        drain_run(run)
         run.decode_pages()
     return state, root
 
@@ -64,9 +65,9 @@ def test_live_timing_covers_update_to_next_batch_without_persisting(catalog, tmp
     root = catalog({"A000001": [(i, i) for i in range(24)]})
     monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
     with Run(root, tmp_path / "timed", "cpu", seed=7) as run:
-        prompt = run.page()[0]
+        prompt = next_page(run)[0]
         run.submit(prompt, "(program (return $index))")
-        run.drain()
+        drain_run(run)
         run.update_learner(1)
         run.decode_pages()
         run.save()
@@ -151,7 +152,7 @@ def test_profile_fixed_continuation(stopped_profile, tmp_path, monkeypatch):
             assert run.timing.enabled == (mode != "0")
             with patch.object(run, "propose", record):
                 run.release_page()
-                run.drain()
+                drain_run(run)
             for component in ("draws", "edits", "novelty", "submit"):
                 assert (run.timing.counters["proposal." + component + ".wall_ns"] > 0) == (mode == "1")
             run.update_learner(1)

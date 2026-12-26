@@ -6,6 +6,7 @@ from contextlib import closing
 
 import pytest
 
+from fixtures.drivers import advance_check, drain_checks, open_groups
 from fixtures.catalog import CatalogEntry
 from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
 from oeis_learn import _native, attribution, evidence, matching, publication, qualification
@@ -27,7 +28,7 @@ def group_for(root, tmp_path, entry, program=IDENTITY, assignment=()):
     batch.register(run="receipts", cursor=1, entry=entry, origin=attribution.origin("model"),
                    model_version=1, solver="fixed", policy="test", rng_ref="rng",
                    structure=program, assignment=list(assignment))
-    group, = batch.start()
+    group, = open_groups(batch)
     return group, manifest
 
 
@@ -202,7 +203,7 @@ def test_comparison_qualification_and_extension_share_one_execution_per_budget(c
         batch.register(run="guard", cursor=1, entry=SHORT, origin=attribution.origin("model"),
                        model_version=1, solver="fast", policy="fixed", rng_ref="rng",
                        structure=source, assignment=[])
-        group, = batch.start()
+        group, = open_groups(batch)
         group.work.share(schedule, work_id)
         return group
 
@@ -264,7 +265,7 @@ def test_raised_visible_fuel_advances_with_a_one_call_slice(catalog, tmp_path):
 
 def test_worker_replays_a_later_sparse_disproof_after_save(catalog, tmp_path):
     from oeis_learn import state
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
 
     rows = [(n, -n if i in (31, 72) else n) for i, n in enumerate(range(-20, 151, 2))]
     root = catalog({LONG: CatalogEntry(rows, offset=0)})
@@ -275,15 +276,15 @@ def test_worker_replays_a_later_sparse_disproof_after_save(catalog, tmp_path):
     with FittedReplay(root, save, slice_limit=7, rules=[]) as replay:
         assert replay.enqueue([fit], probes=[(LONG, 72)]) == 1
         while not replay.stats()["positions"]:
-            assert replay.step()
+            assert advance_check(replay)
         assert replay.stats()["checked"] == 0
         replay.save({})
     with FittedReplay(root, save, slice_limit=7, rules=[], restore=True) as replay:
-        replay.drain()
+        drain_checks(replay)
         assert not replay.publisher.training().entry_ids
         assert replay.stats()["sparse"] == 1
         assert replay.enqueue([dict(fit, cursor=2)], probes=[(LONG, 65)]) == 1
-        replay.drain()
+        drain_checks(replay)
         replay.save({})
     report, = state.replay(root, save, LONG, generation=2)
     assert report["outcome"] == "pass"
@@ -511,7 +512,8 @@ def test_concurrent_execution_pages_share_guest_calls_and_warm_reads_need_no_wri
 
 
 def test_live_pages_spill_and_survive_the_same_budget_restart(catalog, tmp_path):
-    from oeis_learn.evaluation import FittedReplay, unpack
+    from oeis_learn.evaluation import unpack
+    from fixtures.drivers import FittedReplay
 
     root = catalog({LONG: [(i, i) for i in range(300)]})
     state = tmp_path / "archive"
@@ -522,7 +524,7 @@ def test_live_pages_spill_and_survive_the_same_budget_restart(catalog, tmp_path)
     with FittedReplay(root, state, **options) as run:
         run.enqueue([proposal])
         while run.stats()["execution_bytes"] <= options["execution_bytes"]:
-            assert run.step()
+            assert advance_check(run)
         work, = run.db.execute("SELECT id FROM work_items").fetchone()
         saved = run.ledger.get(work)
         assert saved.cursor > 1 and unpack(saved.results[1])["remaining"] == 1
@@ -535,7 +537,7 @@ def test_live_pages_spill_and_survive_the_same_budget_restart(catalog, tmp_path)
         assert run.ledger.get(work).results == saved.results
         run.enqueue([dict(proposal, cursor=n, structure="(program (return (param.get p0)))",
                           assignment=[str(n)]) for n in range(2, 10)])
-        run.drain()
+        drain_checks(run)
         counts = run.stats()
         assert counts["programs"] == 9 and not counts["pending"]
         assert not counts["pressure_events"] and counts["reclaimed_bytes"] > 0
@@ -583,7 +585,7 @@ def test_trainer_resume_rebuilds_damaged_execution_bucket_and_keeps_neighbor(cat
     with closing(Run(root, state, "cpu", seed=21, **options)) as trainer:
         archive = trainer.archive
         archive.enqueue(arrivals(1))
-        archive.drain()
+        drain_checks(archive)
         archive.refresh()
         assert archive.entry_ids == [LONG]
         initial = archive.stats()["guest_calls"]
@@ -603,7 +605,7 @@ def test_trainer_resume_rebuilds_damaged_execution_bucket_and_keeps_neighbor(cat
     for _ in range(2):
         with closing(Run(root, state, "cpu", **options)) as trainer:
             archive = trainer.archive
-            archive.drain()
+            drain_checks(archive)
             archive.refresh()
             assert archive.entry_ids == [LONG] and archive.publisher.generation == 1
             assert archive.stats()["guest_calls"] == initial + 20
@@ -632,7 +634,8 @@ def test_ordinary_check_cannot_claim_automatic_prefix_retry(catalog, tmp_path):
 def test_live_recipient_windows_keep_only_visible_answers_while_layout_stalls(catalog, tmp_path, monkeypatch):
     """A stalled prompt cannot force the other 130 recipients' answers into every successor."""
     from oeis_learn import native_workers
-    from oeis_learn.evaluation import FittedReplay, unpack
+    from oeis_learn.evaluation import unpack
+    from fixtures.drivers import FittedReplay
 
     pairs = tuple((i, i) for i in range(384))
     entries = [f"A{i:06}" for i in range(1, 131)]

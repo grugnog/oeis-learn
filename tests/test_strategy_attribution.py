@@ -1,5 +1,6 @@
 import json
 
+from fixtures.drivers import drain_run, next_page
 from fixtures.learner import sample_tokens
 from fixtures.parents import parent_choices, position_parents
 from oeis_learn import _native
@@ -17,10 +18,10 @@ def test_history_at_decode_parent_handoff_and_duplicate_coverage(catalog, tmp_pa
     root = catalog({"A000001": terms, "A000002": [(i, i + int(i > 1)) for i, _ in terms]})
     dest = tmp_path / "state"
     with Run(root, dest, "cpu", seed=3) as run:
-        a, b = run.page()
+        a, b = next_page(run)
         run.submit(a, ZERO, source="independent")
         run.submit(b, ZERO, source="independent")
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         sample = run.writer.sample
         def known_program(memory, padding, budgets):
             labels = [json.loads(_native.tokens(IDENTITY))] * len(budgets)
@@ -33,19 +34,19 @@ def test_history_at_decode_parent_handoff_and_duplicate_coverage(catalog, tmp_pa
             parent = parent_choices(run.parents[prompt["entry"]])[0]
             run.submit(prompt, ONE, source="edit",
                        tags=run.child_origin("expression_mutation", prompt["entry"], parent))
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         assert run.tags.milestones[a["entry"]]["expression_mutation"]["milestone"] == "new_position"
         assert set(run.decoded_history[a["entry"]]) == {"independent"}
         run.submit(a, ONE, source="model")
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         assert "model" not in run.tags.milestones[a["entry"]]
         # A producer that consumes a selected prefix has an actual parent.
         parent = position_parents(run.parents[b["entry"]])[1]
         produced = "(program (return (select (le $index (int 1)) $index (add $index (int 1)))))"
         run.submit(b, produced, source="model", tags=run.child_origin("model", b["entry"], parent))
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         run.batch()
-        run.drain(learn=False)
+        drain_run(run, learn=False)
         donor_key = b["entry"], next(iter(run.archive.examples[b["entry"]]))
         donor = run.archive.donor_parent(*donor_key)
     first = saved_status(dest, a["entry"])["first_solution"]["origin"]
@@ -62,7 +63,7 @@ def test_history_at_decode_parent_handoff_and_duplicate_coverage(catalog, tmp_pa
         assert donor["origin"]["earlier"] == inherited["earlier"]
         run.submit(b, IDENTITY, source="independent")
         run.submit(b, "(program (return (add $index (int 0))))", source="independent")
-        run.drain()
+        drain_run(run)
         report = run.progress()
         counts = report["current_discovery"]
         assert counts["by_strategy"] == {"model": 2}
@@ -81,8 +82,8 @@ def test_first_event_survives_restart_and_requalification(catalog, tmp_path):
     state = tmp_path / "state"
     for visit in range(2):
         with Run(root, state, "cpu", seed=3) as run:
-            run.submit(run.page()[0], IDENTITY, source="model")
-            run.drain(learn=False)
+            run.submit(next_page(run)[0], IDENTITY, source="model")
+            drain_run(run, learn=False)
             current = run.progress()["current_discovery"]
             assert current["first_current"] == 1
             assert current["by_band"] == {"20-99": 1}

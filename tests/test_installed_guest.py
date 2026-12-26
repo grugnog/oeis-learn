@@ -16,6 +16,7 @@ def test_installed_guest():
         license_text = dist.read_text("licenses/LICENSE")
         assert license_text and "GNU GENERAL PUBLIC LICENSE" in license_text
         assert binary in {Path(dist.locate_file(f)).resolve() for f in dist.files}
+        assert all(not ({"tests", "fixtures", "specs"} & set(f.parts)) for f in dist.files)
         import sys
 
         assert binary.is_relative_to(Path(sys.prefix).resolve())
@@ -75,8 +76,10 @@ def installed_start_and_resume():
                 assert baked == expected, (baked, expected)
             with Run(root, root / "state", "cpu") as run:
                 assert provenance()["code_revision"] == baked
-                run.submit(run.page()[0], "(program (return (add $index (int 0))))")
-                run.drain()
+                run.submit(run.catalog_pages(1)[0][0], "(program (return (add $index (int 0))))")
+                while not run.drain_step():
+                    pass
+                run.train_pending()
                 run.report()
             state = ["--state", str(root / "state")]
             assert saved_status(root / "state")["solved_short"] == 1

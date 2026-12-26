@@ -25,7 +25,7 @@ def recipients(lease):
     return {i for start, end in lease.spans for i in range(start, end)}
 
 
-def test_coalescing_split_and_merge_preserve_union_and_pins(db):
+def test_coalescing_and_shared_execution_preserve_union_and_pins(db):
     ledger = WorkLedger(db)
     assert ledger.submit("a", VERSIONS, [(8, 10), (1, 4), (4, 6)], results=[RESULT])
     assert ledger.submit("a", VERSIONS, [(2, 7), (9, 12)], results=[RESULT])
@@ -35,42 +35,32 @@ def test_coalescing_split_and_merge_preserve_union_and_pins(db):
     with pytest.raises(ValueError, match="incompatible"):
         ledger.submit("a", VERSIONS + b"!", [(1, 7)])
     before = ledger.stats()["bytes"]
-    for bad in (0, 10, 100):
+    assert recipients(ledger.get("a")) == set(range(1, 12)) - {7}
+    for bad in ([(0, 0)], [(7, 3)]):
         with pytest.raises(ValueError):
-            ledger.split("a", "b", bad)
+            ledger.submit("b", VERSIONS, bad)
     assert ledger.get("b") is None
-    ledger.split("a", "b", 7)
-    a, b = ledger.get("a"), ledger.get("b")
-    assert len(recipients(a)) == 7 and len(recipients(b)) == 3
-    assert not recipients(a) & recipients(b)
-    assert recipients(a) | recipients(b) == set(range(1, 12)) - {7}
-    assert a.versions == b.versions == VERSIONS and a.results == b.results == (RESULT,)
+    ledger.submit("b", VERSIONS, [(0, 1)], results=[RESULT])
     assert before < ledger.stats()["bytes"] < before + len(RESULT)
-    ledger.merge("a", "b")
-    assert ledger.get("b") is None and ledger.stats()["bytes"] == before
-    assert ledger.get("a").spans == ((1, 7), (8, 12))
-    ledger.split("a", "b", 8)
     first = ledger.claim("worker-1")
+    assert first.work_id == "a" and first.results == (RESULT,)
     assert not ledger.submit("a", VERSIONS, [(1, 7), (8, 12)])
-    assert ledger.claim("worker-2") is None  # split work still shares a demand key
-    with pytest.raises(StaleLease):
-        ledger.merge("a", "b")
     ledger.finish(first)
-    assert not ledger.submit("a", VERSIONS, [(1, 7), (8, 12)])
     last = ledger.claim("worker-2")
     assert last.results == first.results
     ledger.finish(last)
     assert ledger.stats()["bytes"] == ledger.pending() == 0
 
 
-def test_mismatched_merge_preserves_both_cursors_and_all_references(db):
+def test_incompatible_extension_preserves_cursors_and_repeated_pins(db):
     ledger = WorkLedger(db)
-    ledger.submit("a", VERSIONS, [(0, 4)], results=[RESULT, b"other", RESULT])
-    ledger.split("a", "b", 1)
-    lease = ledger.claim("worker")
-    ledger.yield_work(lease, cursor=1, results=(b"first",))
+    for key in ("a", "b"):
+        ledger.submit(key, VERSIONS, [(0, 4)], results=[RESULT, b"other", RESULT], execution_key=b"same")
     with pytest.raises(ValueError, match="incompatible"):
-        ledger.merge("a", "b")
+        ledger.submit("a", VERSIONS, [(4, 6)], results=[b"other"], execution_key=b"same")
+    lease = ledger.claim("worker")
+    assert ledger.claim("sibling") is None
+    ledger.yield_work(lease, cursor=1, results=(b"first",))
     peer = ledger.claim("worker")
     assert peer.results == (RESULT, b"other", RESULT) and peer.cursor == 0
     ledger.finish(peer)
@@ -130,7 +120,7 @@ def test_no_commit_through_publisher_and_no_stale_assignment_alias(db):
     db.execute("CREATE TABLE published(id TEXT)")
     ledger = WorkLedger(db)
     ledger.submit("eval", VERSIONS, [(42, 43)])
-    db.rollback()
+    db.execute("ROLLBACK")
     assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='published'").fetchall()
     ledger = WorkLedger(db)
     assert ledger.pending() == 0
@@ -150,7 +140,7 @@ def test_no_commit_through_publisher_and_no_stale_assignment_alias(db):
     assert ledger.get("eval").state == "leased"
     db.execute("BEGIN")
     ledger.finish(newer)
-    db.rollback()
+    db.execute("ROLLBACK")
     ledger.finish(newer)
     ledger.submit("eval", VERSIONS, [(42, 43)])
     replacement = ledger.claim("old")
@@ -171,20 +161,22 @@ def test_escalate_then_park_without_polling_until_policy_changes(db):
     parked = ledger.get("eval")
     assert parked.state == "parked" and parked.reason == "exhausted"
     assert ledger.stats()["parked"] == ledger.pending() == 1
-    assert not ledger.activate("eval")
+    assert ledger.request_repair(0) == 1
     for _ in range(5):
         assert ledger.claim("idle") is None
     assert ledger.get("eval") == parked
     revised = WorkLedger(db, allowances=(1, 3, 12))
-    assert revised.activate("eval")
+    assert revised.request_repair(0) == 1
     again = revised.claim("three")
-    assert again.allowance == 12 and again.results == (b"prefix",) and again.cursor == 3
+    # A higher schedule makes the cursor retryable. Explicit repair
+    # with no extra tiers preserves its actual saved allowance.
+    assert again.allowance == 3 and again.results == (b"prefix",) and again.cursor == 3
     for reason in ("missing_source", "paused"):
         revised.yield_work(again, cursor=3, reason=reason)
         assert revised.claim("idle") is None and revised.get("eval").reason == reason
-        assert revised.activate("eval")
+        assert revised.request_repair(3) == 1
         again = revised.claim("next")
-        assert again.allowance == 12
+        assert again.allowance == 8 and again.results == (b"prefix",) and again.cursor == 3
     revised.finish(again)
 
 
@@ -350,7 +342,7 @@ def test_conflicting_bytes_at_the_same_address_cannot_coalesce_or_add_a_pin(db):
             ledger.submit(work_id, VERSIONS, [(0, 1)], results=(b"left",))
         assert ledger.pending() == 1
         assert db.execute("SELECT pins FROM work_objects WHERE payload=?", (b"right",)).fetchone() == (1,)
-    db.rollback()
+    db.execute("ROLLBACK")
     assert ledger.claim("worker").results == (b"left",)
 
 
@@ -377,13 +369,11 @@ def test_real_sqlite_full_preserves_lease_and_rollback(db):
     assert ledger.stats()["bytes"] == 0
 
 
-def test_late_extension_cannot_replay_a_finished_child(db):
+def test_late_extension_cannot_replay_a_finished_range(db):
     ledger = WorkLedger(db)
     ledger.submit("root", VERSIONS, [(0, 16)])
-    ledger.split("root", "child", 8)
-    child = ledger.claim("worker")
-    assert child.work_id == "child"
-    ledger.finish(child)
+    first = ledger.claim("worker")
+    ledger.yield_work(first, cursor=8, spans=[(0, 8)])
     assert not ledger.submit("root", VERSIONS, [(0, 16)])
     with pytest.raises(WorkPressure, match="drain"):
         ledger.submit("root", VERSIONS, [(0, 32)])
@@ -506,14 +496,15 @@ def test_claims_follow_committed_rotation_and_sibling_exclusion(db):
     for index, queue in enumerate(("rare", "group", "check", "fresh", "maintenance", "check", "fresh")):
         ledger.submit(str(index), VERSIONS, [(0, 10)], queue=queue, results=(RESULT, RESULT),
                       execution_key=b"same" if index in (0, 2, 5) else bytes([index]))
-    ledger.split("1", "split", 5)
+    ledger.submit("peer", VERSIONS, [(10, 15)], queue="group", results=(RESULT, RESULT),
+                  execution_key=bytes([1]))
     ledger.record_intake(3)
     assert ledger.awaiting_service() and ledger.fresh_pending() and ledger.ready_training() == 4
     while ledger.pending():
         expected = expected_claim(db)
         db.execute("BEGIN")
         first = ledger.claim("held")
-        db.rollback()
+        db.execute("ROLLBACK")
         held = ledger.claim("held")
         assert first == held and held.work_id == expected
         expected = expected_claim(db)
@@ -544,7 +535,7 @@ def test_review_selection_respects_pauses_and_check_birth_after_yield(db):
                 expected = expected_claim(db, review=True, only=only)
                 selected = ledger.claim("owner", review=True, only_review=only)
                 assert (selected.work_id if selected else None) == expected
-                db.rollback()
+                db.execute("ROLLBACK")
 
     compare()
     db.execute("INSERT INTO review_runnable VALUES('active','review')")
@@ -567,7 +558,7 @@ def test_fixed_slice_preserves_coverage_and_fuel_across_rollback_and_retry(db, s
     assert lease.limit == size
     db.execute("BEGIN")
     ledger.yield_work(lease, cursor=size, spans=[(size, 1025)])
-    db.rollback()
+    db.execute("ROLLBACK")
     assert ledger.get("long") == lease
     ledger.failed(lease, "interrupted")
     covered = []
@@ -584,20 +575,29 @@ def test_fixed_slice_preserves_coverage_and_fuel_across_rollback_and_retry(db, s
 
 
 @pytest.mark.parametrize("legacy", ["no_load", "no_extra"])
-def test_backfill_legacy_reservations_counts_each_distinct_object_once(db, legacy):
+def test_backfill_legacy_reservations_counts_each_distinct_object_once(db, legacy, tmp_path):
     ledger = WorkLedger(db)
     ledger.submit("work", VERSIONS, [(0, 1)], results=(RESULT, RESULT))
     expected = ledger.stats()["active_bytes"]
     for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='trigger'").fetchall():
         db.execute(f'DROP TRIGGER "{name}"')
     db.execute("DROP TABLE work_flow")
+    db.execute("DROP TABLE work_pages")
+    db.execute("DROP TABLE work_gaps")
     if legacy == "no_load":
         db.execute("DROP TABLE work_load")
     else:
         db.execute("ALTER TABLE work_load DROP COLUMN extra")
-    restored = WorkLedger(db)
-    assert restored.stats()["active_bytes"] == expected
-    lease = restored.claim("worker")
-    assert lease.results == (RESULT, RESULT)
-    restored.finish(lease)
-    assert restored.stats()["bytes"] == 0
+    db.verify_ledger()
+    with closing(_native.Store(tmp_path / "current.sqlite", restore=True)) as copy:
+        copy.restore_from(db)
+        restored = WorkLedger(copy)
+        copy.verify_ledger()
+        assert restored.stats()["active_bytes"] == expected
+        lease = restored.claim("worker")
+        assert lease.results == (RESULT, RESULT)
+        restored.finish(lease)
+        assert restored.stats()["bytes"] == 0
+        copy.verify_ledger()
+    assert db.execute("SELECT count(*) FROM work_items").fetchone() == (1,)
+    assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='work_flow'").fetchone()

@@ -99,7 +99,7 @@ def _rebuild_selection(proof):
 
 def _replay_check(verifier, group, entry, check):
     probes = [(entry, s["ordinal"]) for s in check.get("sparse", ())]
-    escalating = json.loads(group.policy)[1] == "prefix-fuel/v1"
+    escalating = json.loads(group.policy)[1] == _native.PREFIX_FUEL
     cursor = verifier.start(group, escalating=escalating, exclusive=True,
                             allowance=check.get("allowance", 0), probes=probes)
     while True:
@@ -413,23 +413,29 @@ class RecoveryPoints:
         with self.timing.span("deserialize_bundle") if restoring else nullcontext():
             # A status read can check the archive without copying every tensor.
             saved = torch.load(path, map_location="cpu", weights_only=True, mmap=not restoring)
+        return self._learner_publication(row, saved)
+
+    @staticmethod
+    def _learner_publication(row, saved):
+        """Read the summary from its authenticated marker or earlier learner segment."""
         if not isinstance(saved, dict):
             raise ValueError("invalid recovery bundle")
         if "summary" in row:
             if "summary" in saved or not isinstance(saved.get("bundle"), dict):
                 raise ValueError("inconsistent learner publication")
             saved["summary"] = dict(row["summary"])
-        if "summary" in saved:
-            summary, bundle = saved["summary"], saved["bundle"]
-            if (summary["save_generation"] != row["generation"]
-                    or "compact_weights_sha256" in row and "learner" not in bundle
-                    or "learner" in bundle and bundle["learner"]["version"] != summary["model_version"]):
-                raise ValueError("incompatible learner publication")
-            if "catalog_order_cursor" in bundle:
-                cursor, passes, ordinal, *rest = bundle["catalog_order_cursor"]
-                if (not re.fullmatch(r"(?:A[0-9]{6}|!invalid/-?[0-9]+)?", cursor)
-                        or len(rest) > 1 or min(passes, ordinal) < 0):
-                    raise ValueError("invalid catalog cursor")
+        elif "summary" not in saved:
+            return saved  # Work-only checkpoints carry no training summary.
+        summary, bundle = saved["summary"], saved["bundle"]
+        if (summary["save_generation"] != row["generation"]
+                or "compact_weights_sha256" in row and "learner" not in bundle
+                or "learner" in bundle and bundle["learner"]["version"] != summary["model_version"]):
+            raise ValueError("incompatible learner publication")
+        if "catalog_order_cursor" in bundle:
+            cursor, passes, ordinal, *rest = bundle["catalog_order_cursor"]
+            if (not re.fullmatch(r"(?:A[0-9]{6}|!invalid/-?[0-9]+)?", cursor)
+                    or len(rest) > 1 or min(passes, ordinal) < 0):
+                raise ValueError("invalid catalog cursor")
         return saved
 
     def _check_training(self, db, row, saved, projection=None):
@@ -488,8 +494,8 @@ class RecoveryPoints:
                 probe = SearchRestore(db, row["generation"], index, snapshot, entries)
                 if training:
                     rng = bundle["rng"]
-                    if "retry_seed" in bundle and not re.fullmatch("[0-9a-f]{64}", bundle["retry_seed"]):
-                        raise ValueError("invalid subset retry seed")
+                    if "retry_seed" in bundle:
+                        restore_retry_seed(bundle, rng["search"])
                     restore_allocation(bundle, summary, rng["search"])
                     novelty.Novelty(bundle.get("random_proposals")).attach(probe.archive)
                     probe.restore(bundle, summary, probe)
@@ -663,6 +669,20 @@ class RecoveryPoints:
             self.reconcile_clock(row, saved["summary"])
         self.head = row
         return row, saved, reasons
+
+
+def restore_retry_seed(bundle, seed_state):
+    """Start the stream for future retries without consuming a search draw.
+
+    A checkpoint predating this stream establishes it at the saved search
+    position. An earlier job's own retry receipt remains independent.
+    """
+    if bundle and "retry_seed" in bundle:
+        seed = bundle["retry_seed"]
+        if not isinstance(seed, str) or not re.fullmatch("[0-9a-f]{64}", seed):
+            raise ValueError("invalid subset retry seed")
+        return seed
+    return hashlib.sha256(json.dumps(seed_state, separators=(",", ":")).encode()).hexdigest()
 
 
 def restore_allocation(bundle, summary, seed_state, archive_transfer=None):

@@ -1,6 +1,6 @@
 //! Structural matches explain a computation. They are never executable evidence.
 use oeis_core::donors::features;
-use oeis_core::related::{Location, RelatedIndex};
+use oeis_core::related::RelatedIndex;
 
 const LOOP: &str = "(program (local $x bigint) (local $y bigint) (local $i control)     (set $x (int 1)) (loop $i (to_control $index)     (set $x (add (get $x) (int 3))) (set $y (mul (get $x) (int 3)))) (return (get $y)))";
 
@@ -34,10 +34,6 @@ fn preserve_typed_roles_repeated_holes_and_locations() {
     assert!(features("(program (return (control 1)))").is_err());
 }
 
-fn location(entry: &str, program: &str, binding: &str) -> Location {
-    (entry.into(), program.into(), binding.into())
-}
-
 #[test]
 fn distinguish_context_dependencies_and_nested_control() {
     let context = LOOP
@@ -48,15 +44,11 @@ fn distinguish_context_dependencies_and_nested_control() {
         "(set $y (mul (get $x) (int 3)))",
         "(if (true) (then (set $y (mul (get $x) (int 3)))) (else))",
     );
-    let index = RelatedIndex::build(
-        1,
-        "root".into(),
-        vec![
-            location("A000001", &context, "a"),
-            location("A000002", &dependency, "b"),
-            location("A000003", &nested, "c"),
-        ],
-    )
+    let index = RelatedIndex::build(vec![
+        vec![context.clone()],
+        vec![dependency.clone()],
+        vec![nested.clone()],
+    ])
     .unwrap();
     let score = index.compare(LOOP, &context).unwrap();
     assert_eq!(score.body, 1.0);
@@ -87,32 +79,47 @@ fn distinguish_context_dependencies_and_nested_control() {
 }
 
 #[test]
-fn exact_keys_distinguish_colliding_addresses_and_withdrawn_membership() {
-    // Deliberately use the same location token on distinct entries.
+fn count_distinct_entries_across_bindings_and_overlapping_structures() {
     let identity = "(program (return $index))";
-    let zero = "(program (return (int 0)))";
+    let other = "(program (return (add $index (int 1))))";
     let mut rows = vec![
-        location("A000002", identity, "same"),
-        location("A000001", identity, "same"),
-        location("A000001", identity, "other"),
-        location("A000001", zero, "different"),
+        vec![identity.to_owned()],
+        vec![identity.to_owned(), identity.to_owned(), other.to_owned()],
     ];
-    let index = RelatedIndex::build(5, "one".into(), rows.clone()).unwrap();
-    assert_eq!(index.locations().len(), 4);
+    let index = RelatedIndex::build(rows.clone()).unwrap();
+    // The repeated structure and the addition share a subtree within the same entry.
     for feature in features(identity).unwrap().keys() {
         assert_eq!(index.frequency(feature), 2);
-        assert_eq!(index.lookup(feature).count(), 3);
     }
-    assert!(index.compare(identity, zero).unwrap().weighted < 1.0);
+    assert!(index.compare(identity, other).unwrap().weighted < 1.0);
     rows.remove(0);
-    let new = RelatedIndex::build(6, "two".into(), rows).unwrap();
-    assert!(new.require(5, "one").is_err());
-    assert!(new.require(6, "one").is_err());
-    assert!(new.require(6, "two").is_ok());
-    assert_eq!(new.locations().len(), 3);
+    let new = RelatedIndex::build(rows).unwrap();
     for feature in features(identity).unwrap().keys() {
         assert_eq!(new.frequency(feature), 1);
     }
+}
+
+#[test]
+fn tied_structures_choose_the_same_query_and_explain_both_locations() {
+    let renamed = LOOP.replace("$x", "$acc");
+    let index = RelatedIndex::build(vec![vec![LOOP.to_owned()]]).unwrap();
+    for queries in [
+        [LOOP.to_owned(), renamed.clone()],
+        [renamed.clone(), LOOP.to_owned()],
+    ] {
+        let best = index.best(&queries, &[LOOP.to_owned()]).unwrap();
+        assert_eq!(best[0].1.weighted, 1.0);
+        assert_eq!(queries[best[0].0], renamed);
+    }
+    let witness = index.explain(&renamed, LOOP).unwrap();
+    let literal = witness["shared"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["key"]["value"] == "b:3")
+        .unwrap();
+    assert_eq!(literal["query"], literal["donor"]);
+    assert_eq!(literal["query"].as_array().unwrap().len(), 2);
 }
 
 #[test]
@@ -132,15 +139,8 @@ fn nested_counter_is_defined_even_when_the_body_never_runs() {
                 "(if (lt (to_bigint (get $i)) (int 1)) (then (loop $j",
             )
             .replace("(int 1)))", "(int 1)))) (else))");
-        let index = RelatedIndex::build(
-            1,
-            "root".into(),
-            vec![
-                location("A000001", &renamed, "a"),
-                location("A000002", &carried, "b"),
-            ],
-        )
-        .unwrap();
+        let index =
+            RelatedIndex::build(vec![vec![renamed.clone()], vec![carried.clone()]]).unwrap();
         assert_eq!(index.compare(&query, &renamed).unwrap().weighted, 1.);
         assert!(index.compare(&query, &carried).unwrap().weighted < 1.);
         let report = index.explain(&query, &carried).unwrap();

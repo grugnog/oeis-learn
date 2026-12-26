@@ -1,10 +1,11 @@
 """Original source verification across proposals, gaps, probe failures and restarts."""
 
+import hashlib
 import json
-import os
 
 import pytest
 
+from fixtures.drivers import advance_check, drain_checks
 from fixtures.catalog import CatalogEntry
 from fixtures.evaluation import evaluate
 from oeis_learn import _native, matching
@@ -156,34 +157,36 @@ def test_reject_changed_source_binding_or_cursor_on_restart(catalog, tmp_path):
     assert entry in delta["suspended"]
 
 
-# Private replay uses only the original five named witnesses. No archive is needed in CI.
-if "OEIS_LONG_REWRITES" in os.environ or "OEIS_LONG_EXPORT" in os.environ:
-    def test_five_pinned_historical_bindings(catalog, tmp_path):
-        from fixtures.long_controls import ORIGINALS, catalog_from_export, controls
-
-        root = catalog_from_export(os.environ["OEIS_LONG_EXPORT"], tmp_path, catalog)
-        index, revision = indexed(root, tmp_path / "index")
-        cases = controls(os.environ["OEIS_LONG_REWRITES"])
-        for case in cases:
-            entry = case["entry"]
-            assert index.prompt(entry) == list(map(tuple, case["prompt"]))
-            work = visible(index, entry, case["structure"], case["assignment"])
-            checks = work.check(str(root), revision, [entry], escalating=True)
-            before = json.loads(checks.advance(10001))
-            assert not before["checks"] and before["pending"] == {entry: 10001}
-            saved = checks.checkpoint()
-            del checks, work
-            work = visible(index, entry, case["structure"], case["assignment"])
-            checks = work.check(str(root), revision, [entry], checkpoint=saved, escalating=True)
-            result = json.loads(checks.advance(2000))
-            verdict = result["checks"][entry]
-            assert result["receipts"][entry]["count"] == ORIGINALS[entry][0]
-            assert verdict["source_id"] == "sha256:" + ORIGINALS[entry][1]
-            assert verdict["matched"] == 11361 and verdict["executed"] == 11362
-            assert verdict["held_out"] == 11341 and verdict["first_failure"]["index"] == "11362"
-            assert verdict["first_failure"]["ordinal"] == 11361
-            assert not verdict["weight"] and not verdict["eligible"] and not verdict["source_end"]
-            assert verdict["stop_reason"] == "mismatch"
+def test_late_divergence_after_reopening_a_signed_binding(catalog, tmp_path):
+    entry, count = "A000001", 245060
+    source = "(program (return (add $index (param.get p0))))"
+    assignment = ["-37"]
+    pairs = ((i, i - 37 + (i == 11362)) for i in range(1, count + 1))
+    root = catalog({entry: pairs})
+    with next((root / "git-bfiles").iterdir()).open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    index, revision = indexed(root, tmp_path / "index")
+    assert index.prompt(entry) == [(str(i), str(i - 37)) for i in range(1, 21)]
+    work = visible(index, entry, source, assignment)
+    checks = work.check(str(root), revision, [entry], escalating=True)
+    before = json.loads(checks.advance(10001))
+    assert not before["checks"] and before["pending"] == {entry: 10001}
+    saved = checks.checkpoint()
+    del checks, work
+    work = visible(index, entry, source, assignment)
+    checks = work.check(str(root), revision, [entry], checkpoint=saved, escalating=True)
+    prefix = json.loads(checks.advance(1360))
+    assert not prefix["checks"] and prefix["pending"] == {entry: 11361}
+    result = json.loads(checks.advance(2000))
+    assert result["positions"] == result["new_calls"] == 1
+    assert result["receipts"][entry]["count"] == count
+    verdict = result["checks"][entry]
+    assert verdict["source_id"] == "sha256:" + digest
+    assert verdict["matched"] == 11361 and verdict["executed"] == 11362
+    assert verdict["held_out"] == 11341 and verdict["stop_reason"] == "mismatch"
+    assert verdict["first_failure"] == dict(
+        ordinal=11361, index="11362", expected="11326", actual="11325", error=None)
+    assert not verdict["weight"] and not verdict["eligible"] and not verdict["source_end"]
 
 
 def test_resume_suspended_check_at_its_exact_ordinal(catalog, tmp_path):
@@ -251,53 +254,53 @@ def test_restart_after_the_shorter_source_finished(catalog, tmp_path):
         assert not last["pending"]
 
 
-if os.environ.get("OEIS_LONG_SCALE") == "1":
-    def test_replay_largest_generated_sources_in_bounded_slices(catalog, tmp_path):
-        """Scale control, with a fresh execution owner after every source boundary."""
-        short, long = "A000001", "A000002"
-        sizes = {short: 500001, long: 1578727}
-        root = catalog({e: ((i, i) for i in range(n)) for e, n in sizes.items()})
-        index, revision = indexed(root, tmp_path / "index")
-        entries = list(sizes)
-        work = visible(index, short, IDENTITY)
-        options = dict(escalating=True, release_completed=True)
-        checks = work.check(str(root), revision, entries, **options)
-        checks.probe(long, sizes[long] - 1)
-        calls = json.loads(work.stats())["calls"]
-        total = pairs = 0
-        for stop in (10001, 500000, 500001, 1500000, 1578727):
-            while total < stop:
-                # The first allowance includes one speculative tail position.
-                budget = min(stop - total, 16384) + int(total == 0)
-                delta = json.loads(checks.advance(budget))
-                total += delta["positions"] - int(total == 0)
-                calls += delta["new_calls"]
-                pairs += delta["pairs"]
-                assert delta["positions"] == budget
-                assert json.loads(work.stats())["pinned"] <= 21
-                for entry, verdict in delta["checks"].items():
-                    assert sizes[entry] == total == verdict["matched"]
-                    assert verdict["eligible"] and verdict["source_end"]
-                    assert verdict["held_out"] == total - 20
-                    assert verdict["weight"] == (total - 20) / (total + 60)
-                    assert delta["receipts"][entry]["count"] == total
-                    entries.remove(entry)
-                assert delta["pending"] == dict.fromkeys(entries, total)
-            if entries:
-                cursor, owner = checks.checkpoint(), work.snapshot()
-                assert len(cursor) < 8192 and len(owner) < 65536
-                del checks, work
-                work = index.start(IDENTITY, [], _native.frozen_package(IDENTITY, []), [entries[0]])
-                work.restore(owner)
-                assert json.loads(work.stats())["calls"] == 0
-                checks = work.check(str(root), revision, entries, checkpoint=cursor, **options)
-        assert not entries and calls == sizes[long]
-        assert pairs == sum(sizes.values()) + 1
+@pytest.mark.serial
+def test_replay_largest_generated_sources_in_bounded_slices(catalog, tmp_path):
+    """Scale control, with a fresh execution owner after every source boundary."""
+    short, long = "A000001", "A000002"
+    sizes = {short: 500001, long: 1578727}
+    root = catalog({e: ((i, i) for i in range(n)) for e, n in sizes.items()})
+    index, revision = indexed(root, tmp_path / "index")
+    entries = list(sizes)
+    work = visible(index, short, IDENTITY)
+    options = dict(escalating=True, release_completed=True)
+    checks = work.check(str(root), revision, entries, **options)
+    checks.probe(long, sizes[long] - 1)
+    calls = json.loads(work.stats())["calls"]
+    total = pairs = 0
+    for stop in (10001, 500000, 500001, 1500000, 1578727):
+        while total < stop:
+            # The first allowance includes one speculative tail position.
+            budget = min(stop - total, 16384) + int(total == 0)
+            delta = json.loads(checks.advance(budget))
+            total += delta["positions"] - int(total == 0)
+            calls += delta["new_calls"]
+            pairs += delta["pairs"]
+            assert delta["positions"] == budget
+            assert json.loads(work.stats())["pinned"] <= 21
+            for entry, verdict in delta["checks"].items():
+                assert sizes[entry] == total == verdict["matched"]
+                assert verdict["eligible"] and verdict["source_end"]
+                assert verdict["held_out"] == total - 20
+                assert verdict["weight"] == (total - 20) / (total + 60)
+                assert delta["receipts"][entry]["count"] == total
+                entries.remove(entry)
+            assert delta["pending"] == dict.fromkeys(entries, total)
+        if entries:
+            cursor, owner = checks.checkpoint(), work.snapshot()
+            assert len(cursor) < 8192 and len(owner) < 65536
+            del checks, work
+            work = index.start(IDENTITY, [], _native.frozen_package(IDENTITY, []), [entries[0]])
+            work.restore(owner)
+            assert json.loads(work.stats())["calls"] == 0
+            checks = work.check(str(root), revision, entries, checkpoint=cursor, **options)
+    assert not entries and calls == sizes[long]
+    assert pairs == sum(sizes.values()) + 1
 
 
 def test_reactivated_owner_resumes_last_unresolved_pair(catalog, tmp_path, monkeypatch):
     from oeis_learn import attribution, qualification
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
 
     root = catalog({"A000001": [(i, i) for i in range(32)] + [(50000, 50000)]})
     state = tmp_path / "work"
@@ -312,15 +315,14 @@ def test_reactivated_owner_resumes_last_unresolved_pair(catalog, tmp_path, monke
                              structure=COUNT, assignment=[])])
         with monkeypatch.context() as patch:
             patch.setattr(qualification.OriginalVerifier, "start", fixed)
-            replay.drain()
+            drain_checks(replay)
         assert not replay.publisher.training().entry_ids
         assert replay.stats()["parked"] == 1
         replay.save(dict(position=32))
     with FittedReplay(root, state, rules=[], restore=True, slice_limit=50) as replay:
-        work, = replay.db.execute("SELECT id FROM work_items").fetchone()
-        assert replay.ledger.activate(work)
+        assert replay.ledger.request_repair(0) == 1
         before = replay.stats()
-        replay.drain()
+        drain_checks(replay)
         assert replay.stats()["pairs"] - before["pairs"] == 1
         assert replay.stats()["guest_calls"] - before["guest_calls"] == 1
         assert replay.publisher.training().entry_ids == ["A000001"]
@@ -330,7 +332,7 @@ def test_reactivated_owner_resumes_last_unresolved_pair(catalog, tmp_path, monke
 def test_extension_projection_is_separate_reusable_and_uncapped(catalog, tmp_path, monkeypatch, capsys):
     import sqlite3
     from oeis_learn import attribution, cli, qualification
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
 
     rows = {"A000001": [(-i, -i) for i in range(10002, 0, -1)],
             "A000002": [(i, i) for i in range(-19, 0)],
@@ -353,11 +355,11 @@ def test_extension_projection_is_separate_reusable_and_uncapped(catalog, tmp_pat
                     structure=IDENTITY, assignment=[])
     with FittedReplay(root, state, rules=[], slice_limit=128) as session:
         session.enqueue([proposal])
-        assert session.step() and session.step()
+        assert advance_check(session) and advance_check(session)
         assert session.stats()["pending_checks"] > 0
         session.save({})
     with FittedReplay(root, state, rules=[], restore=True, slice_limit=128) as session:
-        session.drain()
+        drain_checks(session)
         counts = session.stats()
         # Both successor indices (0 and 6) were already mandatory inputs.
         assert counts["extension_calls"] == 0 and counts["extension_reused"] == 3
@@ -368,7 +370,7 @@ def test_extension_projection_is_separate_reusable_and_uncapped(catalog, tmp_pat
         assert session.publisher.verdict(ids["A000002"])["check"]["eligible"] is False
         first = session.publisher.roots()
         session.enqueue([dict(proposal, cursor=2)])
-        session.drain()
+        drain_checks(session)
         assert session.stats()["extension_calls"] == 0 and session.stats()["extension_reused"] == 6
         assert session.publisher.verify()["membership"] == first["membership"]
         session.save({})
@@ -399,7 +401,7 @@ def test_extension_projection_is_separate_reusable_and_uncapped(catalog, tmp_pat
 
 def test_failed_successor_observation_keeps_full_evidence(catalog, tmp_path):
     from oeis_learn import attribution, qualification
-    from oeis_learn.evaluation import FittedReplay
+    from fixtures.drivers import FittedReplay
 
     root = catalog({"A000001": [(n, -n) for n in range(-23, 1)]})
     program = "(program (return (to_bigint (to_control (sub (int 0) $index)))))"
@@ -407,7 +409,7 @@ def test_failed_successor_observation_keeps_full_evidence(catalog, tmp_path):
         session.enqueue([dict(run="observer", cursor=1, entry="A000001", solver="fast", model_version=0,
                               policy="fixed", origin=attribution.origin("model"), rng_ref="seed/0",
                               structure=program, assignment=[])])
-        session.drain()
+        drain_checks(session)
         stats = session.stats()
         assert stats["guest_calls"] == 24
         assert stats["extension_calls"] == stats["extension_failures"] == 1

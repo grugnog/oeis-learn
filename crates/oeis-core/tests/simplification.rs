@@ -1,9 +1,43 @@
-use oeis_core::{grammar, language::parse, simplify::normalize};
+use oeis_core::{
+    grammar,
+    language::parse,
+    simplify::{self, normalize},
+};
+use std::sync::LazyLock;
+
+// The structural cost guard compares against exactly the selected v4 core rules.
+static BASELINE: LazyLock<Vec<String>> = LazyLock::new(|| {
+    simplify::COST_BASELINE
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+});
+
+#[test]
+fn active_rules_have_ordered_guards_and_replayable_versions() {
+    let active = simplify::discovery_rules();
+    assert_eq!(active.len(), simplify::GUARDS.len());
+    for ((name, guard), actual) in simplify::GUARDS.iter().zip(&active) {
+        assert_eq!(*name, actual);
+        assert!(!guard.is_empty());
+    }
+    let source = "(program (return (to_bigint (control 1))))";
+    let mut reverse = active.clone();
+    reverse.reverse();
+    let current = normalize(source, &reverse, Some(&[])).unwrap();
+    assert_eq!(current.version, "typed-rewrite/v6");
+    assert_eq!(current.rules, active);
+    assert_eq!(current.structure, "(program (return (int 1)))");
+    let baseline = normalize(source, &BASELINE, Some(&[])).unwrap();
+    assert_eq!(baseline.version, "typed-rewrite/v4");
+    assert_eq!(baseline.rules, *BASELINE);
+    assert_eq!(baseline.structure, source);
+}
 
 fn result(expr: &str, rule: &str) -> String {
     normalize(
         &format!("(program (return {expr}))"),
-        Some(&[rule.to_string()]),
+        &[rule.to_string()],
         None,
     )
     .unwrap()
@@ -44,10 +78,10 @@ fn isolated_expressions_and_eager_boundaries() {
 #[test]
 fn compaction_preserves_shared_slots_and_is_idempotent() {
     let original = "(program (local $b0 bigint) (set $b0 (param.get p0)) (return (add (param.get p1) (param.get p1))))";
-    let n = normalize(original, None, Some(&["0".into(), "7".into()])).unwrap();
+    let n = normalize(original, &BASELINE, Some(&["0".into(), "7".into()])).unwrap();
     assert_eq!(n.slot_map, vec![1]);
     assert_eq!(n.assignment.as_ref().unwrap(), &["7"]);
-    let again = normalize(&n.structure, None, n.assignment.as_deref()).unwrap();
+    let again = normalize(&n.structure, &BASELINE, n.assignment.as_deref()).unwrap();
     assert_eq!(again.structure, n.structure);
     assert!(again.trace.is_empty());
     let p = parse(&n.structure, true).unwrap();
@@ -56,7 +90,7 @@ fn compaction_preserves_shared_slots_and_is_idempotent() {
         decoder.consume(t).unwrap();
     }
     assert_eq!(decoder.finish().unwrap(), n.structure);
-    let kept = normalize(original, Some(&[]), None).unwrap();
+    let kept = normalize(original, &[], None).unwrap();
     assert_eq!(kept.structure, original);
     assert!(kept.trace.is_empty());
 }
@@ -67,12 +101,12 @@ fn guard_dead_stores_and_loop_exit() {
         "(program (local $c0 control) (set $c0 (to_control $index)) (return $index))",
         "(program (local $c0 control) (loop $c0 (control 1) ) (return (to_bigint (get $c0))))",
     ] {
-        let out = normalize(source, None, None).unwrap();
+        let out = normalize(source, &BASELINE, None).unwrap();
         assert_eq!(out.structure, parse(source, true).unwrap().source);
     }
     let source =
         "(program (if (eq (int 0) (int 1)) (then ) (else )) (return (add $index (int 0))))";
-    let n = normalize(source, None, None).unwrap();
+    let n = normalize(source, &BASELINE, None).unwrap();
     assert_eq!(n.structure, "(program (return $index))");
     assert!(n.trace.len() >= 2);
 }
@@ -87,7 +121,7 @@ fn casts_at_both_control_bounds_and_frozen_bindings() {
         ("2147483648", false),
         ("-1", false),
     ] {
-        let n = normalize(source, Some(&rules), Some(&[value.to_string()])).unwrap();
+        let n = normalize(source, &rules, Some(&[value.to_string()])).unwrap();
         assert_eq!(n.structure == "(program (return (param.get p0)))", folded);
         assert_eq!(n.assignment.unwrap(), [value]);
     }
@@ -103,20 +137,20 @@ fn isolate_each_statement_rule_and_keep_loop_carried_reads() {
     ];
     for (rule, stmt) in cases {
         let s = format!("(program (local $b0 bigint) (local $c0 control) {stmt} (return $index))");
-        let n = normalize(&s, Some(&[rule.into()]), None).unwrap();
+        let n = normalize(&s, &[rule.into()], None).unwrap();
         assert_eq!(n.trace, [rule]);
         assert!(!n.structure.contains(stmt));
     }
     let looped="(program (local $b0 bigint) (local $b1 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (get $b1)) (set $b1 (add (get $b0) (int 1)))) (return (get $b0)))";
     assert_eq!(
-        normalize(looped, Some(&["dead-store".into()]), None)
+        normalize(looped, &["dead-store".into()], None)
             .unwrap()
             .structure,
         looped
     );
     let guarded="(program (return (select (eq (to_bigint (to_control $index)) (to_bigint (to_control $index))) (int 1) (int 0))))";
     assert_eq!(
-        normalize(guarded, Some(&["compare".into()]), None)
+        normalize(guarded, &["compare".into()], None)
             .unwrap()
             .structure,
         guarded
@@ -129,8 +163,8 @@ fn generated_normal_forms_are_stable() {
         let Ok(source) = grammar::draw(64, seed) else {
             continue;
         };
-        let n = normalize(&source, None, None).unwrap();
-        let again = normalize(&n.structure, None, None).unwrap();
+        let n = normalize(&source, &BASELINE, None).unwrap();
+        let again = normalize(&n.structure, &BASELINE, None).unwrap();
         assert_eq!(n.structure, again.structure, "{source}");
         assert!(again.trace.is_empty(), "{source}");
     }
@@ -141,17 +175,21 @@ fn shared_slots_survive_commutative_ordering() {
     let a = "(program (return (sub (param.get p0) (add (param.get p0) (param.get p1)))))";
     let b = "(program (return (sub (param.get p0) (add (param.get p1) (param.get p0)))))";
     let reordered = "(program (local $b0 bigint) (set $b0 (param.get p0)) (return (sub (param.get p1) (add (param.get p0) (param.get p1)))))";
-    let compacted = normalize(reordered, None, Some(&["2".into(), "3".into()])).unwrap();
+    let compacted = normalize(reordered, &BASELINE, Some(&["2".into(), "3".into()])).unwrap();
     assert_eq!(compacted.slot_map, [1, 0]);
     assert_eq!(
-        normalize(&compacted.structure, None, compacted.assignment.as_deref())
-            .unwrap()
-            .structure,
+        normalize(
+            &compacted.structure,
+            &BASELINE,
+            compacted.assignment.as_deref()
+        )
+        .unwrap()
+        .structure,
         compacted.structure
     );
     for binding in [["2".into(), "3".into()], ["5".into(), "7".into()]] {
-        let left = normalize(a, None, Some(&binding)).unwrap();
-        let right = normalize(b, None, Some(&binding)).unwrap();
+        let left = normalize(a, &BASELINE, Some(&binding)).unwrap();
+        let right = normalize(b, &BASELINE, Some(&binding)).unwrap();
         assert_eq!(
             (left.structure, left.assignment),
             (right.structure, right.assignment)
@@ -164,13 +202,13 @@ fn first_commutative_use_is_ordered_by_later_occurrences() {
     let expr = |name| {
         format!("(program (return (sub (add (param.get p0) (param.get p1)) (mul (param.get {name}) (param.get {name})))))")
     };
-    let left = normalize(&expr("p0"), None, Some(&["2".into(), "3".into()])).unwrap();
-    let right = normalize(&expr("p1"), None, Some(&["3".into(), "2".into()])).unwrap();
+    let left = normalize(&expr("p0"), &BASELINE, Some(&["2".into(), "3".into()])).unwrap();
+    let right = normalize(&expr("p1"), &BASELINE, Some(&["3".into(), "2".into()])).unwrap();
     assert_eq!(
         (&left.structure, &left.assignment),
         (&right.structure, &right.assignment)
     );
-    let again = normalize(&left.structure, None, left.assignment.as_deref()).unwrap();
+    let again = normalize(&left.structure, &BASELINE, left.assignment.as_deref()).unwrap();
     assert_eq!(
         (left.structure, left.assignment),
         (again.structure, again.assignment)
@@ -180,11 +218,11 @@ fn first_commutative_use_is_ordered_by_later_occurrences() {
 #[test]
 fn isolated_compare_compact_and_fallible_commute() {
     let s = "(program (return (select (eq (int 0) (int 1)) $index (int 0))))";
-    let n = normalize(s, Some(&["compare".into()]), None).unwrap();
+    let n = normalize(s, &["compare".into()], None).unwrap();
     assert_eq!(n.trace, ["compare"]);
     assert!(n.structure.contains("(false)"));
     let s = "(program (local $b0 bigint) (return (add (param.get p0) (param.get p0))))";
-    let n = normalize(s, Some(&["compact".into()]), Some(&["5".into()])).unwrap();
+    let n = normalize(s, &["compact".into()], Some(&["5".into()])).unwrap();
     assert_eq!(n.trace, ["compact"]);
     assert_eq!(n.slot_map, [0]);
     let s = "(add (to_bigint (to_control $index)) (int 1))";
@@ -193,23 +231,12 @@ fn isolated_compare_compact_and_fallible_commute() {
 
 #[test]
 fn seeded_switches_preserve_grammar_and_binding_provenance() {
-    use oeis_core::simplify::RULES;
-    let all: Vec<String> = RULES.iter().map(|s| s.to_string()).collect();
-    let mut sets = vec![all.clone()];
-    for name in &all {
+    let active = oeis_core::simplify::discovery_rules();
+    // Check every guard in isolation and under revocation from the active policy.
+    let mut sets = vec![active.clone()];
+    for name in &active {
         sets.push(vec![name.clone()]);
-        sets.push(all.iter().filter(|s| *s != name).cloned().collect());
-    }
-    // Run the exact study combination as well as the intentionally broad
-    // registry stress above. Keep the unrestricted literal switch quarantined.
-    let study: Vec<_> = all
-        .iter()
-        .filter(|s| !matches!(s.as_str(), "control-literal" | "strict-cost"))
-        .cloned()
-        .collect();
-    sets.push(study.clone());
-    for rule in &study[oeis_core::simplify::DEFAULT_RULES.len()..] {
-        sets.push(study.iter().filter(|s| *s != rule).cloned().collect());
+        sets.push(active.iter().filter(|s| *s != name).cloned().collect());
     }
     let mut checked = 0;
     for seed in 0..48 {
@@ -227,10 +254,10 @@ fn seeded_switches_preserve_grammar_and_binding_provenance() {
                 .map(|i| values[(i + start) % values.len()].to_owned())
                 .collect();
             for rules in &sets {
-                let n = normalize(&source, Some(rules), Some(&binding)).unwrap();
+                let n = normalize(&source, rules, Some(&binding)).unwrap();
                 let mapped: Vec<_> = n.slot_map.iter().map(|&i| binding[i].clone()).collect();
                 assert_eq!(n.assignment.as_ref().unwrap(), &mapped);
-                let again = normalize(&n.structure, Some(rules), Some(&mapped)).unwrap();
+                let again = normalize(&n.structure, rules, Some(&mapped)).unwrap();
                 assert_eq!(
                     again.structure, n.structure,
                     "seed {seed} {rules:?}: {source}"
@@ -256,12 +283,12 @@ fn fail_closed_on_fallible_bounds_and_eager_arms() {
         "(program (local $c0 control) (set $c0 (increment (to_control $index))) (return $index))",
         "(program (return (select (false) (to_bigint (increment (to_control $index))) $index)))",
     ] {
-        let n = normalize(program, None, None).unwrap();
+        let n = normalize(program, &BASELINE, None).unwrap();
         assert!(n.structure.contains("to_control"), "{program}");
     }
     let lazy = "(program (local $c0 control) (if (false) (then (set $c0 (to_control $index))) (else )) (return $index))";
     assert_eq!(
-        normalize(lazy, None, None).unwrap().structure,
+        normalize(lazy, &BASELINE, None).unwrap().structure,
         "(program (return $index))"
     );
 }
@@ -271,7 +298,7 @@ fn stateful_programs_keep_operand_order_and_local_layout() {
     for line in include_str!("g52-boundaries.jsonl").lines() {
         let w: serde_json::Value = serde_json::from_str(line).unwrap();
         let source = w["original"].as_str().unwrap();
-        let out = normalize(source, None, Some(&[])).unwrap();
+        let out = normalize(source, &BASELINE, Some(&[])).unwrap();
         assert!(
             out.trace
                 .iter()
@@ -284,14 +311,17 @@ fn stateful_programs_keep_operand_order_and_local_layout() {
         }
     }
     let nested = "(program (local $b0 bigint) (local $c0 control) (if (lt $index (int 1)) (then (loop $c0 (to_control $index) )) (else )) (return (add (int 1) $index)))";
-    assert_eq!(normalize(nested, None, None).unwrap().structure, nested);
+    assert_eq!(
+        normalize(nested, &BASELINE, None).unwrap().structure,
+        nested
+    );
     // If all loops are safely removed the remaining straight-line program
     // still gets the usual deterministic layout on the first normalization.
     let straight =
         "(program (local $c0 control) (loop $c0 (control 0) ) (return (add (int 1) $index)))";
-    let n = normalize(straight, None, None).unwrap();
+    let n = normalize(straight, &BASELINE, None).unwrap();
     assert_eq!(n.structure, "(program (return (add $index (int 1))))");
-    assert!(normalize(&n.structure, None, None)
+    assert!(normalize(&n.structure, &BASELINE, None)
         .unwrap()
         .trace
         .is_empty());
@@ -300,9 +330,9 @@ fn stateful_programs_keep_operand_order_and_local_layout() {
 #[test]
 fn loop_liveness_reaches_a_fixed_point_before_pruning() {
     let rules = ["loop-liveness".to_owned()];
-    let reduce = |s| normalize(s, Some(&rules), None).unwrap();
+    let reduce = |s| normalize(s, &rules, None).unwrap();
     let dead = "(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (add (get $b0) (int 1)))) (return $index))";
-    assert_eq!(normalize(dead, None, None).unwrap().structure, dead);
+    assert_eq!(normalize(dead, &BASELINE, None).unwrap().structure, dead);
     let out = reduce(dead);
     assert_eq!(out.trace, ["loop-liveness"]);
     assert!(!out.structure.contains("(set "));
@@ -331,23 +361,23 @@ fn nested_loop_back_edges_include_both_branches() {
         "(if (eq $index (int 1)) (then (set $b0 $index)) (else (set $b0 (int 1))))) ",
         "(return (get $b1)))"
     );
-    let result = normalize(source, Some(&["loop-liveness".into()]), None).unwrap();
+    let result = normalize(source, &["loop-liveness".into()], None).unwrap();
     assert_eq!(result.structure, source);
     let overwrite = "(program (local $b0 bigint) (local $c0 control) (set $b0 $index) (loop $c0 (control 1) (set $b0 (int 1))) (return (get $b0)))";
-    let result = normalize(overwrite, Some(&["loop-liveness".into()]), None).unwrap();
+    let result = normalize(overwrite, &["loop-liveness".into()], None).unwrap();
     assert!(!result.structure.contains("(set $b0 $index)"));
     assert!(result.structure.contains("(set $b0 (int 1))"));
 }
 
 #[test]
 fn empty_control_flow_preserves_conditions_bounds_and_counter_exit() {
-    let branch = |s| normalize(s, Some(&["empty-branch".into()]), None).unwrap();
+    let branch = |s| normalize(s, &["empty-branch".into()], None).unwrap();
     let good = "(program (if (lt $index (int 0)) (then ) (else )) (return $index))";
     assert_eq!(branch(good).structure, "(program (return $index))");
     let bad = "(program (if (control.lt (to_control $index) (control 0)) (then ) (else )) (return $index))";
     assert_eq!(branch(bad).structure, bad);
 
-    let empty = |s| normalize(s, Some(&["empty-loop".into()]), None).unwrap();
+    let empty = |s| normalize(s, &["empty-loop".into()], None).unwrap();
     let unused = "(program (local $c0 control) (loop $c0 (control 1) ) (return $index))";
     assert!(!empty(unused).structure.contains("(loop "));
     let fallible = "(program (local $c0 control) (loop $c0 (to_control $index) ) (return $index))";
@@ -366,7 +396,7 @@ fn empty_control_flow_preserves_conditions_bounds_and_counter_exit() {
 
 #[test]
 fn default_reads_require_proof_on_all_paths() {
-    let defaults = |s| normalize(s, Some(&["typed-default".into()]), None).unwrap();
+    let defaults = |s| normalize(s, &["typed-default".into()], None).unwrap();
     let initial = "(program (local $b0 bigint) (local $c0 control) (local $q0 bool) (return (select (get $q0) (get $b0) (to_bigint (get $c0)))))";
     let out = defaults(initial);
     assert_eq!(out.trace, ["typed-default"; 3]);
@@ -385,7 +415,7 @@ fn default_reads_require_proof_on_all_paths() {
     let out = defaults(bound);
     assert!(out.structure.contains("(increment (control 0))"));
     assert!(out.structure.ends_with("(return (to_bigint (get $c0))))"));
-    assert!(!normalize(initial, None, None)
+    assert!(!normalize(initial, &BASELINE, None)
         .unwrap()
         .trace
         .contains(&"typed-default".into()));
@@ -410,7 +440,7 @@ fn control_flow_rewrites_match_runtime_on_signed_indices() {
         "(program (local $b0 bigint) (if (eq (get $b0) $index) (then ) (else )) (return (get $b0)))",
         "(program (local $b0 bigint) (if (control.lt (to_control $index) (control 1)) (then ) (else )) (return (get $b0)))",
     ] {
-        let n = normalize(source, Some(&rules), None).unwrap();
+        let n = normalize(source, &rules, None).unwrap();
         let mut run = |s| {
             let program = lower(&parse(s, false).unwrap()).unwrap();
             serde_json::to_value(rt.run(&program, &indices).unwrap()).unwrap()
@@ -428,7 +458,10 @@ fn control_literal_fold_accepts_only_writer_zero_and_one() {
             format!("(program (return (int {v})))")
         );
         let source = format!("(program (return {expr}))");
-        assert_eq!(normalize(&source, None, None).unwrap().structure, source);
+        assert_eq!(
+            normalize(&source, &BASELINE, None).unwrap().structure,
+            source
+        );
     }
     for e in [
         "(to_bigint (increment (control 1)))",
@@ -446,7 +479,7 @@ fn control_literal_fold_accepts_only_writer_zero_and_one() {
         "(program (return (mul (to_bigint (control 0)) (to_bigint (to_control (param.get p0))))))";
     let rules = ["control-literal".into(), "multiply".into()];
     for (n, folded) in [("1", true), ("-1", false), ("2147483648", false)] {
-        let out = normalize(source, Some(&rules), Some(&[n.into()])).unwrap();
+        let out = normalize(source, &rules, Some(&[n.into()])).unwrap();
         assert_eq!(out.slot_map.is_empty(), folded);
         assert_eq!(out.structure == "(program (return (int 0)))", folded);
     }
@@ -457,7 +490,7 @@ fn control_literal_fold_accepts_only_writer_zero_and_one() {
 fn checked_target(source: &str, switches: &[&str], values: &[&str]) -> (String, usize, Vec<usize>) {
     let rules: Vec<String> = switches.iter().map(|s| s.to_string()).collect();
     let binding: Vec<String> = values.iter().map(|s| s.to_string()).collect();
-    let run = |s: &str, b: &[String]| normalize(s, Some(&rules), Some(b)).unwrap();
+    let run = |s: &str, b: &[String]| normalize(s, &rules, Some(b)).unwrap();
     let n = run(source, &binding);
     assert_eq!(
         serde_json::to_value(&n).unwrap(),
@@ -469,13 +502,15 @@ fn checked_target(source: &str, switches: &[&str], values: &[&str]) -> (String, 
     assert_eq!(again.structure, n.structure);
     assert!(again.trace.is_empty());
     assert_eq!(again.slot_map, (0..mapped.len()).collect::<Vec<_>>());
-    let bits = grammar::encode_bits(&n.structure, &mapped).unwrap();
-    assert_eq!(
-        grammar::decode_bits(&bits).unwrap(),
-        (n.structure.clone(), mapped)
-    );
-    let t = grammar::encode(&parse(&n.structure, true).unwrap()).unwrap();
-    assert_eq!(grammar::VOCAB[*t.last().unwrap() as usize], "eos");
+    let target = parse(&n.structure, true).unwrap();
+    assert_eq!(target.parameters.len(), mapped.len());
+    let t = grammar::encode(&target).unwrap();
+    assert_eq!(grammar::VOCAB[*t.last().unwrap()], "eos");
+    let mut writer = grammar::Prefix::new(t.len());
+    for &token in &t {
+        writer.consume(token).unwrap();
+    }
+    assert_eq!(writer.finish().unwrap(), n.structure);
     (n.structure, t.len(), n.slot_map)
 }
 
@@ -494,7 +529,7 @@ fn multiply_by_zero_preserves_parameter_origins() {
 fn strict_cost_preserves_the_v4_baseline_on_expansion() {
     // A016813 audit 905e4dedb6ac. Folding a literal can expose a longer form.
     let s = "(program (return (to_bigint (to_control (to_bigint (increment (to_control (mul (add $index $index) (to_bigint (increment (to_control (to_bigint (control 1)))))))))))))";
-    let mut names: Vec<_> = oeis_core::simplify::DEFAULT_RULES.to_vec();
+    let mut names: Vec<_> = oeis_core::simplify::COST_BASELINE.to_vec();
     let old = checked_target(s, &names, &[]);
     names.push("control-literal");
     assert!(checked_target(s, &names, &[]).1 > old.1);
@@ -517,7 +552,7 @@ fn archived_rewrites_reduce_writer_costs() {
     }
     for line in include_str!("simplifier-writers.jsonl").lines() {
         let case: Case = serde_json::from_str(line).unwrap();
-        let mut names = oeis_core::simplify::DEFAULT_RULES.to_vec();
+        let mut names = oeis_core::simplify::COST_BASELINE.to_vec();
         names.extend(["strict-cost", &case.rule]);
         let values: Vec<_> = case.binding.iter().map(String::as_str).collect();
         let (target, tokens, slots) = checked_target(&case.before, &names, &values);
@@ -630,7 +665,7 @@ fn every_literal_occurrence_costs_setup_even_in_a_lazy_arm() {
         "(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (add (get $b0) (to_bigint (control 0))))) (return (get $b0)))",
     ] {
         assert_eq!(checked_target(s,&names,&[]).0,s);
-        let result = normalize(s, Some(&["literal-neutral".into()]), None).unwrap();
+        let result = normalize(s, &["literal-neutral".into()], None).unwrap();
         assert_eq!(result.declined, Some("literal-load"));
         assert!(result.trace.is_empty());
     }
@@ -706,7 +741,7 @@ fn matching_only_removes_total_structural_duplicates() {
 fn bounded_terms_preserve_provenance_and_stop_at_the_ninth_term() {
     let s = "(program (return (sub (add (add (param.get p0) (param.get p1)) $index) (add (param.get p0) (param.get p2)))))";
     let values = ["5", "4", "2"];
-    let base = oeis_core::simplify::DEFAULT_RULES;
+    let base = oeis_core::simplify::COST_BASELINE;
     let mut rules = base.to_vec();
     rules.push("bounded-terms");
     let (_, n, map) = checked_target(s, &rules, &values);
@@ -722,7 +757,7 @@ fn bounded_terms_preserve_provenance_and_stop_at_the_ninth_term() {
         }
         let src = format!("(program (return (add {e} (int 1))))");
         assert_eq!(checked_target(&src, &rules, &[]).0 == src, n > 8);
-        let run = normalize(&src, Some(&["bounded-terms".into()]), None).unwrap();
+        let run = normalize(&src, &["bounded-terms".into()], None).unwrap();
         assert_eq!(run.declined, (n > 8).then_some("term-limit"));
     }
 }
@@ -980,27 +1015,27 @@ fn reduced_control_witnesses_preserve_both_invalid_boundaries() {
 
 #[test]
 fn disjoint_literal_dispatch_retains_old_policy_and_guard() {
-    use oeis_core::simplify::{DISCOVERY_ADDITIONS, DISCOVERY_VERSION, RULES};
+    use oeis_core::simplify::{DISCOVERY_ADDITIONS, DISCOVERY_VERSION, V5_RULES};
     let source = "(program (return (add (param.get p0) (to_bigint (control 1)))))";
     let binding = ["7".to_string()];
     let run = |names: &[&str]| {
         let names: Vec<_> = names.iter().map(|n| n.to_string()).collect();
-        normalize(source, Some(&names), Some(&binding)).unwrap()
+        normalize(source, &names, Some(&binding)).unwrap()
     };
     let baseline = run(&["control-literal", "literal-neutral"]);
-    let trial = run(&["control-literal", "literal-neutral", "disjoint-literals"]);
-    assert_eq!(baseline.structure, trial.structure);
-    assert_eq!(baseline.assignment, trial.assignment);
-    assert_eq!(baseline.slot_map, trial.slot_map);
-    assert_eq!(baseline.trace, trial.trace);
-    assert_eq!(trial.version, DISCOVERY_VERSION);
-    assert_eq!(trial.trace, ["control-literal"]);
+    let active = run(&["control-literal", "literal-neutral", "disjoint-literals"]);
+    assert_eq!(baseline.structure, active.structure);
+    assert_eq!(baseline.assignment, active.assignment);
+    assert_eq!(baseline.slot_map, active.slot_map);
+    assert_eq!(baseline.trace, active.trace);
+    assert_eq!(active.version, DISCOVERY_VERSION);
+    assert_eq!(active.trace, ["control-literal"]);
     assert_eq!(
         run(&["literal-neutral", "disjoint-literals"]).structure,
         source
     );
     assert_eq!(run(&["disjoint-literals"]).structure, source);
-    assert!(DISCOVERY_ADDITIONS.iter().all(|r| !RULES.contains(r)));
+    assert!(DISCOVERY_ADDITIONS.iter().all(|r| !V5_RULES.contains(r)));
 }
 
 #[test]
@@ -1012,25 +1047,19 @@ fn literal_dispatch_and_native_locals_use_real_lowering_and_guest_fuel() {
         exe.rules.fuel = 10_000_000;
         let owner = rt.owner(s, &[], &exe).unwrap();
         let answer = owner.execute(n);
-        (
-            answer,
-            owner.stats().fuel_used,
-            exe.wasm.len(),
-            exe.literals.len(),
-        )
+        (answer, owner.stats().fuel_used, exe.literals.len())
     };
     let source = "(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (add (get $b0) (to_bigint (control 1))))) (return (get $b0)))";
     let (literal, _, _) = checked_target(source, &["control-literal"], &[]);
     let mut deltas = Vec::new();
     for i in ["0", "1", "32"] {
-        let (left, before, bytes, constants) = run(source, i);
-        let (right, after, size, count) = run(&literal, i);
+        let (left, before, constants) = run(source, i);
+        let (right, after, count) = run(&literal, i);
         assert_eq!(left, right);
         assert_eq!(count, constants + 1);
         deltas.push(i128::from(after) - i128::from(before));
-        eprintln!("literal index={i} before={before} after={after} wasm={bytes}/{size}");
     }
-    assert_ne!(deltas[0], deltas[2]);
+    assert!(deltas[0] > 0 && deltas[1] > 0 && deltas[2] < 0);
     let archived = include_str!("g52-boundaries.jsonl")
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
@@ -1041,14 +1070,16 @@ fn literal_dispatch_and_native_locals_use_real_lowering_and_guest_fuel() {
     let (guarded, _, _) = checked_target(original, &["unused-local"], &[]);
     assert!(guarded.contains("$b1") && !guarded.contains("$c1"));
     for i in ["0", "844"] {
-        let (old, fuel, bytes, _) = run(original, i);
-        let (trial, after, size, _) = run(&guarded, i);
-        let (bad, unsafe_cost, _, _) = run(rejected, i);
-        assert_eq!(old, trial);
+        let (old, _, _) = run(original, i);
+        let (active, _, _) = run(&guarded, i);
+        let (bad, _, _) = run(rejected, i);
+        assert_eq!(old.outcome, "value");
+        assert_eq!(old, active);
         if i == "844" {
             assert_eq!(bad.outcome, "fuel_exhausted");
+        } else {
+            assert_eq!(bad, old);
         }
-        eprintln!("A096053 index={i} original={fuel} native={after} unsafe={unsafe_cost} wasm={bytes}/{size}");
     }
 }
 
@@ -1057,7 +1088,7 @@ fn discovery_rules_preserve_previous_selection_and_apply_proven_reductions() {
     use oeis_core::simplify::{discovery_rules, normalize, DISCOVERY_VERSION};
     let rules = discovery_rules();
     let src = "(program (local $b0 bigint) (local $c0 control) (local $c1 control) (loop $c0 (to_control $index) (set $b0 (add (get $b0) $index))) (set $c1 (to_control $index)) (return (get $b0)))";
-    let target = normalize(src, Some(&rules), Some(&[])).unwrap();
+    let target = normalize(src, &rules, Some(&[])).unwrap();
     assert_eq!(target.version, DISCOVERY_VERSION);
     assert_eq!(target.rules, rules);
     assert!(target.trace.iter().any(|s| s == "dominated-store"));
@@ -1065,7 +1096,7 @@ fn discovery_rules_preserve_previous_selection_and_apply_proven_reductions() {
     assert!(!target.structure.contains("$c1"));
     assert!(target.structure.contains("(to_control $index)"));
     assert_eq!(
-        normalize(&target.structure, Some(&rules), Some(&[]))
+        normalize(&target.structure, &rules, Some(&[]))
             .unwrap()
             .structure,
         target.structure

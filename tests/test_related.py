@@ -5,9 +5,10 @@ from pathlib import Path
 
 import pytest
 
+from fixtures.drivers import FittedReplay, drain_checks
 from oeis_learn import attribution
 from oeis_learn.cli import main
-from oeis_learn.evaluation import FittedReplay
+
 
 IDENTITY = "(program (return $index))"
 BRANCH = "(program (return (select (lt $index (param.get p0)) $index (param.get p1))))"
@@ -31,7 +32,7 @@ def search(catalog, tmp_path):
                          for i, (structure, assignment) in enumerate((
                              (IDENTITY, []), (BRANCH, ["80", "1"]), (BRANCH, ["90", "2"])
                          ), 1)])
-        session.drain()
+        drain_checks(session)
         assert session.publisher.training().entry_ids == ["A000002", "A000003"]
         session.save({})  # fixed-input replay without a learner
         with torch.random.fork_rng():
@@ -64,24 +65,40 @@ def test_generation_frozen_results_ties_alternatives_and_evidence(search, capsys
     assert got["available_signals"] == ["structure"]
     assert got["catalog"]["snapshot"] and got["feature_policy"] and got["rank_policy"]
     assert got["scope"]["distinct_structures"] == 2 and got["scope"]["exhaustive"]
+    assert got["scope"]["shortlist"] is None and got["scope"]["bindings"] == 6
     assert got["scope"]["fewer_than_requested"]
     assert [r["entry"] for r in got["results"]] == ["A000002", "A000003"]
     assert len(got["evidence"]) == 2
     for rank, row in enumerate(got["results"], 1):
         assert row["rank"] == rank and row["tied"] and "evidence" not in row
+        assert row["signals"] == ["structure"] and row["model_version"] is None
         assert {"constants", "ground", "structure", "scores", "binding", "witness"} <= row.keys()
         assert {"shared", "differences"} <= row["witness"].keys()
         assert got["evidence"][row["id"]]["held_out"] == 20
     programs = run_query(search, capsys, group="program")
     assert len(programs["results"]) == len(programs["evidence"]) == 6
-    assert len({r["id"] for r in programs["results"]}) == 6
+    rows = programs["results"]
+    assert len({r["id"] for r in rows}) == 6
+    # Two equivalent bindings per entry share one rank. Ties use entry then binding.
+    assert [(r["structure"], r["entry"], r["ranks"]["structure"]) for r in rows] == [
+        (BRANCH, "A000002", 1), (BRANCH, "A000002", 1),
+        (BRANCH, "A000003", 1), (BRANCH, "A000003", 1),
+        (IDENTITY, "A000002", 2), (IDENTITY, "A000003", 2)]
+    assert [r["binding"] for r in rows[:2]] == [r["binding"] for r in rows[2:4]]
+    assert rows[0]["binding"] < rows[1]["binding"] and rows[2]["binding"] < rows[3]["binding"]
+    assert rows[0]["score"] == pytest.approx(0.10260061026398004)
+    assert rows[-1]["score"] == pytest.approx(0.06063155730276945)
     first = run_query(search, capsys, limit=1)
     assert first["results"] == got["results"][:1]
     assert not first["scope"]["fewer_than_requested"]
     text = run_query(search, capsys, fmt="text")
     assert text.index("A000002") < text.index("A000003")
     assert all(r["binding"] in text and r["ground"] in text for r in got["results"])
-    assert len(run_query(search, capsys, generation=3)["results"]) == 1
+    newer = run_query(search, capsys, generation=3)
+    assert [r["entry"] for r in newer["results"]] == ["A000003"]
+    assert newer["scope"]["membership"] != got["scope"]["membership"]
+    assert newer["scope"]["membership_generation"] > got["scope"]["membership_generation"]
+    assert run_query(search, capsys, generation=1) == got
 
 
 def test_saved_entry_self_unsolved_and_unavailable_signals(search, capsys):
@@ -107,6 +124,8 @@ def test_pinned_weights_and_fused_channels(search, capsys):
         assert len(got["results"]) == 2
         channels = ["structure", "encoder", "writer"] if mode == "combined" else [mode]
         assert got["available_signals"] == channels
+        assert got["scope"]["exhaustive"] and got["scope"]["shortlist"] is None
+        assert all(r["signals"] == channels and r["model_version"] == 0 for r in got["results"])
         assert all(c in got["results"][0]["scores"] for c in channels)
         if mode == "combined":
             assert got["results"][0]["score"] == pytest.approx(sum(
@@ -176,32 +195,26 @@ def test_learned_explanations_are_independent_of_ranking(search, capsys, mode):
     assert "no structure for query" in absent["omissions"] and absent["results"]
 
 
-def test_live_refresh_updates_only_changed_entries_and_evicts_old_postings():
-    from oeis_learn.related import Donor, RelatedSearch
+def test_saved_query_rejects_a_model_change_during_scoring(search, monkeypatch, capsys):
+    from oeis_learn import learning
 
-    target = dict(entry="A000100", revision="fixture", terms=[("0", "0")])
-    prompts = {"A%06d" % i: dict(entry="A%06d" % i, revision="fixture", terms=[("0", str(i))])
-               for i in range(1, 100)}
-    donors = [Donor(name, IDENTITY, "b") for name in prompts]
-    search = RelatedSearch(1, "first", donors, prompts)
-    result = search.live(target, [IDENTITY], limit=2)
-    assert result["scope"]["shortlist"] <= 6
-    old = result["results"][0]
-    changed = {"A000001", "A000099"}
-    replacement = Donor("A000099", QUERY, "slot", ("0",))
-    search.refresh(2, "second", changed, [replacement], {"A000099": prompts["A000099"]})
-    with pytest.raises(ValueError, match="stale"):
-        search.dispatch(old, target, "first", None)
-    expected = RelatedSearch(2, "second", donors[1:-1] + [replacement],
-                             {e: p for e, p in prompts.items() if e != "A000001"})
-    assert search.live(target, [QUERY], limit=2) == expected.live(target, [QUERY], limit=2)
-    assert search.query(program=QUERY) == expected.query(program=QUERY)
-    assert "A000099" in [row["entry"] for row in search.live(target, [QUERY], limit=2)["results"]]
+    score = learning.related_log_probabilities
+
+    def change_version(learner, prompt, rows):
+        values = score(learner, prompt, rows)
+        learner.invalidate()
+        return values
+
+    monkeypatch.setattr(learning, "related_log_probabilities", change_version)
+    code = main(["related", "--state", search["state"], "--catalog", search["catalog"],
+                 "--generation", "2", "--mode", "combined", "--entry", "A000002", "--format", "json"])
+    captured = capsys.readouterr()
+    assert code == 2 and "stale related model" in captured.err and not captured.out
 
 
 @pytest.mark.parametrize("withdraw_primary", [False, True])
 def test_same_binding_multiple_proofs_keeps_one_donor(search, tmp_path, capsys, withdraw_primary):
-    from oeis_learn.related import _archive_donors, live_search
+    from oeis_learn.related import _archive_donors
 
     state = tmp_path / "multiple"
     args = dict(search, state=str(state))
@@ -211,30 +224,51 @@ def test_same_binding_multiple_proofs_keeps_one_donor(search, tmp_path, capsys, 
             session.enqueue([dict(run="multiple", cursor=i, entry="A000001", solver="fast",
                                   model_version=0, policy="fixed", origin=attribution.origin("model"),
                                   rng_ref=f"seed/{i}", structure=IDENTITY, assignment=[])])
-            session.drain()
+            drain_checks(session)
         proofs = [row[0] for row in session.db.execute(
             "SELECT verdict FROM current_support WHERE entry='A000002' ORDER BY verdict")]
         assert len(proofs) == 2
         view = session.publisher.training()
-        assert len(view.training_rows["A000002"]) == 1
-        donors, prompts, receipts = _archive_donors(session.db, session.snapshot)
+        assert len(view.examples["A000002"]) == 1
+        donors, _, receipts = _archive_donors(session.db, session.snapshot)
         item, = [d for d in donors if d.entry == "A000002"]
         assert receipts[item.id] == view.support["A000002", IDENTITY]
-        index = live_search(session, None, session.publisher.generation)
-        assert index.receipts[item.id] == receipts[item.id]
-        before = index.live(prompts["A000003"], [IDENTITY])
         session.save({})
         victim = next(v for v in proofs if (v == receipts[item.id]) == withdraw_primary)
         session.publisher.publish(withdraw=[victim])
         session.save({})
-        session.publisher.refresh_training(view)
-        assert len(view.training_rows["A000002"]) == 1
+        session.publisher.advance_training(view)
+        assert len(view.examples["A000002"]) == 1
         assert view.support["A000002", IDENTITY] == next(v for v in proofs if v != victim)
-        updated = live_search(session, None, session.publisher.generation, index)
-        assert updated is index and index.receipts[item.id] == view.support["A000002", IDENTITY]
-        after = index.live(prompts["A000003"], [IDENTITY])
-        assert [row["id"] for row in before["results"]] == [row["id"] for row in after["results"]] == [item.id]
+        surviving = view.support["A000002", IDENTITY]
     first = run_query(args, capsys, generation=1)
     second = run_query(args, capsys, generation=2)
     assert first["results"] == second["results"]
-    assert second["evidence"][item.id]["verdict"] != victim
+    assert [row["id"] for row in first["results"] if row["entry"] == "A000002"] == [item.id]
+    assert first["evidence"][item.id]["verdict"] == receipts[item.id]
+    assert second["evidence"][item.id]["verdict"] == surviving != victim
+
+
+def test_saved_query_refuses_sidecars_and_indirect_work_images(search, capsys):
+    recovery = Path(search["state"]) / "recovery"
+    marker, = recovery.glob("0000000000000003-*.commit")
+    work = recovery / json.loads(marker.read_bytes())["work"]
+    args = ["related", "--state", search["state"], "--catalog", search["catalog"],
+            "--generation", "3", "--program", search["program"], "--mode", "structure"]
+
+    def rejected(reason):
+        assert main(args) == 2
+        result = capsys.readouterr()
+        assert not result.out and reason in result.err
+
+    for suffix in ("-wal", "-journal"):
+        sidecar = recovery / (work.name + suffix)
+        sidecar.write_bytes(b"unfinished")
+        rejected("sidecar")
+        sidecar.unlink()
+        sidecar.symlink_to(recovery / "missing")
+        rejected("sidecar")
+        sidecar.unlink()
+    original = work.rename(recovery / "original")
+    work.symlink_to(original)
+    rejected("indirect recovery image")

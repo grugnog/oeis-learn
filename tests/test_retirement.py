@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from fixtures.drivers import drain_run, next_page
 from oeis_learn.cli import main
 from oeis_learn.run import Run
 
@@ -27,8 +28,8 @@ def test_saved_public_commands(catalog, tmp_path, capsys):
     root = catalog({"A000001": [(i, i) for i in range(41)]})
     directory = tmp_path / "state"
     with Run(root, directory, "cpu", fast_workers=1, solver_workers=1, check_workers=1) as run:
-        run.submit(run.page()[0], "(program (return $index))")
-        run.drain()
+        run.submit(next_page(run)[0], "(program (return $index))")
+        drain_run(run)
         run.save()
     state = ["--state", str(directory)]
     capsys.readouterr()

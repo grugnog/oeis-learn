@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from fixtures.drivers import drain_run, next_page
 from fixtures.profile import inventory
 
 
@@ -121,8 +122,8 @@ def test_stopped_cpu_profile_retains_success_on_missing_spy(profile_cli, tmp_pat
     root = catalog({"A000001": [(i, i) for i in range(100)]})
     state, out = tmp_path / "source", tmp_path / "benchmark"
     with Run(root, state, "cpu", seed=11, archive_transfer=True) as run:
-        run.submit(run.page()[0], "(program (return $index))")
-        run.drain()
+        run.submit(next_page(run)[0], "(program (return $index))")
+        drain_run(run)
 
     before = inventory(state)
     monkeypatch.setattr(sys, "argv", [profile_cli.__file__, "--state", str(state), "--catalog", str(root),

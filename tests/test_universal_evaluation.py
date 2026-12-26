@@ -4,9 +4,10 @@ import json
 
 import pytest
 
+from fixtures.drivers import FittedReplay, advance_check, drain_checks, drain_run, open_groups
+from fixtures.receipts import learning_summary
 from fixtures.evaluation import evaluate, shared_recipients
 from oeis_learn import _native, attribution, matching, qualification, rewrite
-from oeis_learn.evaluation import FittedReplay
 from oeis_learn.tested import RecipientResults, TestedStore as ResultsStore
 
 IDENTITY = "(program (return $index))"
@@ -27,7 +28,7 @@ def fitted(index, snapshot, cursor, program=IDENTITY):
     batch.register(run="fixture", cursor=cursor, entry="A000001", origin=attribution.origin("model"),
                    model_version=1, solver="fast", policy="uniform", rng_ref="seed/8",
                    structure=program, assignment=[])
-    group, = batch.start()
+    group, = open_groups(batch)
     return group
 
 
@@ -226,7 +227,7 @@ def test_successful_routes_share_selection_not_attribution(catalog, tmp_path, mo
     with pytest.raises(ValueError, match="proposal"):
         batch.register(**dict(requests[1], model_version=7))
     assert len(batch.failed) == 1
-    group, = batch.start()
+    group, = open_groups(batch)
     assert calls == [structure]
     assert len(group.proposals) == len(requests)
     assert {p["origin"]["operation"] for p in group.proposals} == set(attribution.OPERATIONS) - {"unknown"}
@@ -331,7 +332,7 @@ def test_rebinding_and_visible_parent_coverage(catalog, tmp_path):
         batch.register(run="local", cursor=n, entry="A000001", origin=attribution.origin("constant_refit"),
                        model_version=4, solver="z3", policy="fixed", rng_ref=f"proposal/{n}",
                        structure="(program (return (param.get p0)))", assignment=[str(n)])
-    groups = list(batch.start())
+    groups = list(open_groups(batch))
     assert len(groups) == 2 and groups[0].identity != groups[1].identity
     parents = {}
     for n, group in enumerate(groups):
@@ -534,20 +535,20 @@ def test_durable_evaluation_requeues_only_unacknowledged_slices(catalog, tmp_pat
             session.enqueue([dict(rows[0], model_version=99)])
         assert session.ledger.pending() == 1
         first = session.claim()
-        reply = session.execute(first)
+        reply = session.worker.advance(first)
         session.receive(first, reply)
         assert session.stats()["guest_calls"] == 7
         stale = session.claim()
-        late = session.execute(stale)
+        late = session.worker.advance(stale)
     with FittedReplay(root, state, slice_limit=7) as session:
         with pytest.raises(ValueError):
             session.receive(stale, late)
         while session.stats()["guest_calls"] < 25:
-            session.step()
+            advance_check(session)
         assert session.ledger.pending() == 1
         committed_calls = session.stats()["guest_calls"]
         session.save(dict(order=[8], policy="fixed"))
-        session.drain()
+        drain_checks(session)
         assert session.ledger.pending() == 0
         one = session.publisher.verify()
         # The seven calls from the interrupted handoff are already in the
@@ -557,7 +558,7 @@ def test_durable_evaluation_requeues_only_unacknowledged_slices(catalog, tmp_pat
     with FittedReplay(root, state, slice_limit=7, restore=True) as session:
         assert session.saved == dict(order=[8], policy="fixed")
         assert session.ledger.pending() == 1
-        session.drain()
+        drain_checks(session)
         assert session.stats()["guest_calls"] == committed_calls
         assert session.publisher.verify() == one
         assert session.enqueue(rows) == 0
@@ -568,14 +569,14 @@ def test_authenticated_slices_cannot_skip_or_publish_bad_frames(catalog, tmp_pat
     with FittedReplay(root, tmp_path / "out", slice_limit=64) as session:
         session.enqueue(replay_fits())
         job = session.claim()
-        reply = session.execute(job)
+        reply = session.worker.advance(job)
         before = session.publisher.roots()
         with pytest.raises(ValueError):
             session.receive(job, reply[:-1])
         assert session.publisher.roots() == before
         assert session.ledger.pending() == 1
         session.receive(job, reply)
-        session.drain()
+        drain_checks(session)
         assert len(session.publisher.training().entry_ids) == 1
 
 
@@ -586,10 +587,10 @@ def test_short_match_is_published_while_a_late_contradiction_is_pending(catalog,
     with FittedReplay(root, tmp_path / "run", slice_limit=256) as session:
         session.enqueue([proposal()])
         while not session.db.execute("SELECT 1 FROM recipient_verdicts").fetchone():
-            assert session.step()
+            assert advance_check(session)
         assert session.publisher.training().entry_ids == ["A000002"]
         assert session.ledger.pending()
-        session.drain()
+        drain_checks(session)
         late, = session.db.execute(
             "SELECT result FROM recipient_verdicts WHERE entry='A000003'").fetchone()
         outcome = json.loads(late)
@@ -607,7 +608,7 @@ def test_process_pool_publishes_every_earned_binding(catalog, tmp_path, workers)
     fits.append(dict(fits[0], structure="(program (return (int 1)))", cursor=100))
     with FittedReplay(root, tmp_path / "run", slice_limit=7) as session:
         session.enqueue(fits)
-        session.drain(workers=workers)
+        drain_checks(session, workers=workers)
         assert len(session.publisher.training().entry_ids) == 1000
         assert session.stats()["guest_calls"] == 24 + 12
         assert session.ledger.pending() == 0
@@ -627,13 +628,13 @@ def test_current_run_real_fits_optimizer_order_and_pending_recovery(catalog, tmp
             if op != "unknown":
                 source = "(program (return (add $index (int 0))))" if op == "model" else IDENTITY
                 run.submit(prompt, source, tags=attribution.origin(op))
-        run.drain()
+        drain_run(run)
         checks = run.progress()["rewrite_checks"]
         assert checks["training"]["comparisons"] == 3  # Origin and both recipients.
         assert checks["maintenance"]["comparisons"] == 0
         assert set(run.archive.entry_ids) == {"A000002", "A000003"}
         assert run.counts.get("A000001") == 19
-        assert run.archive.publisher.learning()["used"] == ["A000002","A000003"]
+        assert learning_summary(run.archive.publisher.db)["used"] == ["A000002","A000003"]
         assert run.writer.version == 1
         run.submit(prompt, "(program (return (int 1)))")
         rng, trained = run.rng.getstate(), run.learning_rng.getstate()
@@ -643,11 +644,11 @@ def test_current_run_real_fits_optimizer_order_and_pending_recovery(catalog, tmp
         assert run.progress()["rewrite_checks"] == checks
         assert run.rng.getstate() == rng and run.learning_rng.getstate() == trained
         assert set(run.archive.entry_ids) == {"A000002", "A000003"}
-        run.drain()
+        drain_run(run)
         assert not run.archive.ledger.pending()
         assert run.archive.generation >= 1
         run.batch()
-        run.drain()
+        drain_run(run)
         assert run.writer.version >= 2
 
 
@@ -656,16 +657,16 @@ def test_corrupt_newest_work_generation_uses_exact_predecessor(catalog, tmp_path
     path = tmp_path / "state"
     with FittedReplay(root, path, slice_limit=8) as replay:
         replay.enqueue(replay_fits())
-        assert replay.step()
+        assert advance_check(replay)
         replay.save(dict(position=1))
         initial = replay.stats()["guest_calls"]
-        replay.drain()
+        drain_checks(replay)
         generation = replay.save(dict(position=2))
         (replay.points.root / generation["work"]).write_bytes(b"torn")
     with FittedReplay(root, path, restore=True, slice_limit=8) as replay:
         assert replay.saved["position"] == 1 and replay.rejected
         assert replay.stats()["guest_calls"] == initial
-        replay.drain()
+        drain_checks(replay)
         # The exact successful proof remains reusable outside the torn learner generation.
         # The indexed calls already made by the saved owner survive loss of the newest learner.
         assert replay.stats()["guest_calls"] == initial and replay.stats()["reused"] == 1
@@ -695,13 +696,13 @@ def test_evaluator_backpressure_and_staged_arguments(catalog, tmp_path, monkeypa
         assert job["lease"].attempt >= attempt
         replay.complete(job, worker_slice(replay.worker, job), None)
         assert not list(replay.spool.iterdir())
-        replay.drain()
+        drain_checks(replay)
         # Retiring work does not free the delivery slot until consumption.
         with pytest.raises(WorkPressure):
             replay.enqueue(more)
         assert sum(len(rows) for rows, _ in replay.deliveries()) == len(fits)
         assert replay.enqueue(more) == 1
-        replay.drain()
+        drain_checks(replay)
         assert not replay.ledger.pending()
 
 
@@ -722,11 +723,11 @@ def test_compare_each_recipient_before_publication(catalog, tmp_path, monkeypatc
     with FittedReplay(root, state, slice_limit=8, compare_rewrites=True) as replay:
         replay.enqueue([dict(next(replay_fits()), structure=program)])
         for _ in range(5):
-            assert replay.step()
+            assert advance_check(replay)
         assert not replay.publisher.training().entry_ids
         replay.save(dict(version=1))
     with FittedReplay(root, state, restore=True, slice_limit=8, compare_rewrites=True) as replay:
-        replay.drain()
+        drain_checks(replay)
         assert replay.db.execute("SELECT count(*) FROM comparison_log").fetchone()[0] == 2
         assert replay.stats()["visible_comparison_positions"] == len(replay.index.prompt("A000001"))
         assert replay.rewrite_report()["training"]["visible_events"] == 0
@@ -744,7 +745,7 @@ def test_evaluation_progress_is_per_session_and_replay_safe(catalog, tmp_path, d
         replay.enqueue(fits)
         assert replay.stats()["arrivals"] == len(fits)
         assert replay.stats()["groups"] == 1
-        replay.drain(workers=1)
+        drain_checks(replay, workers=1)
         counts = replay.stats()
         assert counts["programs"] == counts["offered"] == 1
         assert counts["visible_recipients"] == counts["checked"] == 2
@@ -804,7 +805,7 @@ def test_crash_before_first_save_quarantines_unsaved_work(catalog, tmp_path):
     state = tmp_path / "training"
     with CurrentArchive(root, state) as archive:
         archive.enqueue([next(replay_fits())])
-        archive.drain()
+        drain_checks(archive)
         assert archive.publisher.training().entry_ids == ["A000001"]
         with pytest.raises(BlockingIOError):
             CurrentArchive(root, state)
@@ -823,7 +824,7 @@ def test_regular_monitor_uses_incremental_aggregates(catalog, tmp_path):
     options = dict(fast_workers=1, solver_workers=1, check_workers=1)
     with Run(root, state, "cpu", seed=8, **options) as run:
         run.submit(json.loads(run.reader.prompt("A000001")), IDENTITY)
-        run.drain()
+        drain_run(run)
         run.progress()
         archive = run.archive
         expected = qualification.current_progress(archive.db, archive.stats())
@@ -857,7 +858,7 @@ def test_replay_current_generation_reruns_frozen_recipient_without_training_cach
     state = tmp_path / "training"
     with CurrentArchive(root, state) as archive:
         archive.enqueue([next(replay_fits())])
-        archive.drain()
+        drain_checks(archive)
         archive.publish(dict(model_version=0), {}, lambda: 0)
         archive.publish(dict(model_version=1), {}, lambda: 1)
     before = {p: p.stat().st_mtime_ns for p in state.rglob("*") if p.is_file()}
@@ -894,7 +895,7 @@ def test_prefetched_check_batch_replays_once_across_save(catalog, tmp_path):
         assert run.deferral_depths["last"]["evaluation"] == 10
         run.save()
     with Run(root, state, "cpu", **opts) as run:
-        run.drain()
+        drain_run(run)
         counts = run.archive.stats()
         assert counts["pending"] == 0
         assert counts["checked"] == counts["programs"] == counts["arrivals"] == 10
@@ -902,7 +903,8 @@ def test_prefetched_check_batch_replays_once_across_save(catalog, tmp_path):
 
 
 def test_incarnation_fences_identical_saved_ticks_and_completed_timing(catalog, tmp_path):
-    from oeis_learn.evaluation import FittedReplay, worker_slice
+    from oeis_learn.evaluation import worker_slice
+    from fixtures.drivers import FittedReplay
 
     root = catalog({"A000001": [(i, i) for i in range(30)]})
     state = tmp_path / "state"
@@ -924,7 +926,7 @@ def test_incarnation_fences_identical_saved_ticks_and_completed_timing(catalog, 
         stage = current["lease"].queue
         for key in ("owner_cpu_ns", "completion_to_commit_ns", "release_ns"):
             assert s.profile[stage + "." + key]["count"] == 1
-        s.drain()
+        drain_checks(s)
         assert s.stats()["new_verdicts"] == s.stats()["new_eligible"] == 1
         assert s.stats()["service_" + stage] >= 1
 

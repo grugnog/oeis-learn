@@ -13,12 +13,14 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from .drivers import drain_run
 from oeis_learn import _native
 from oeis_learn.device_grammar import DeviceGrammar, supported
 from oeis_learn.learning import Learner, compact_model, compact_weights_digest
 from oeis_learn.state import RecoveryPoints, saved_status
 from oeis_learn.writer import VOCAB
 from oeis_learn.writer_variants import DEFAULT_VARIANT
+
 
 FORBIDDEN = (
     ("pad", 4, (), "pad"),
@@ -458,7 +460,7 @@ def save_reference(catalog, work, device, entry, program):
     base = work / "sealed"
     with closing(open_replay_run(catalog, base, device, "reference")) as run:
         run.submit(json.loads(run.reader.prompt(entry)), program)
-        run.drain()
+        drain_run(run)
         run.save()
         seals = evidence_seals(run)
         assert seals, "recovery fixture has no sealed discovery"
@@ -526,7 +528,7 @@ def check_resume(catalog, work, device, *, entry, program, variant=DEFAULT_VARIA
                 first_decode = record_decode(run)
                 buffered_version = run.proposal_version
                 first_pages, page = release(run, first=True)
-                run.drain()
+                drain_run(run)
                 if run.writer.version != buffered_version + 1 or not run.decoded_pages:
                     raise ValueError("replay needs one optimizer update with remaining buffered pages")
                 buffered_sha256 = digest(list(run.decoded_pages))
@@ -807,7 +809,7 @@ def check_run_faults(catalog, work, device, *, entry, program, variant=DEFAULT_V
         # Exercise the actual verification workers with duplicate input from the
         # sealed publication. Its existing evidence and first-ID credit must persist.
         run.submit(json.loads(run.reader.prompt(entry)), program)
-        run.drain()
+        drain_run(run)
         verify_prior(run)
         return dict(start=start, end=run_state(run), verification_submissions=len(jobs),
                     verification_sha256=digest(jobs), buffered_sha256=digest(list(run.decoded_pages)),

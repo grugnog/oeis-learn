@@ -544,6 +544,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reactivation_needs_a_higher_limit_after_exhaustion() {
+        let parked = ("parked".to_owned(), "exhausted".to_owned(), 6, 2, 3);
+        assert_eq!(
+            work_transition(parked.clone(), "activate", 7, &[1, 3]).unwrap(),
+            parked
+        );
+        assert_eq!(
+            work_transition(parked, "activate", 7, &[1, 3, 12]).unwrap(),
+            ("ready".to_owned(), "activate".to_owned(), 7, 2, 12)
+        );
+    }
+
+    #[test]
     fn delayed_poller_reads_complete_frames_before_expiry() {
         for complete in [false, true] {
             for offset in [-1_i64, 0, 1] {

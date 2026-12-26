@@ -301,20 +301,6 @@ def affected_selection(db, proposals):
                for p in proposals for rule in p["rewrite"]["trace"]) if disabled else False
 
 
-def affected_records(db):
-    """Enumerate each original once, preserving every recipient and prior verdict."""
-    from .publication import linked_proposal
-
-    query = f"""SELECT r.proposal,r.data,r.witness, json_group_array(v.id) FILTER(WHERE v.id IS NOT NULL)
-        FROM original_rechecks r LEFT JOIN fitted_proposals p ON p.id=r.proposal
-        LEFT JOIN recipient_verdicts v ON v.evaluation=p.evaluation AND {linked_proposal(db)}
-        GROUP BY r.proposal ORDER BY r.proposal"""
-    for proposal, data, witness, verdicts in db.execute(query):
-        saved = json.loads(data)
-        yield dict(proposal=proposal, witness=witness, entry=saved["prompt"]["entry"],
-                   original=saved["rewrite"]["original"], verdicts=sorted(json.loads(verdicts)))
-
-
 def revoke_on_difference(session, row):
     """Quarantine observed rule dependencies, leaving unrelated support intact.
 
@@ -365,13 +351,11 @@ def revoke_on_difference(session, row):
                    (row["key"], version, json.dumps(trace)))
         # Another proposal can support exactly the same selected executable
         # independently. In that case retain its independently verified claim.
-        from .publication import linked_proposal
-
         withdrawn = [verdict for verdict, in db.execute(f"""
             SELECT c.verdict FROM current_support c JOIN recipient_verdicts v ON v.id=c.verdict
             WHERE NOT EXISTS(SELECT 1 FROM fitted_proposals p LEFT JOIN revoked_proposals r
                 ON p.id=r.proposal WHERE p.evaluation=v.evaluation AND r.proposal IS NULL
-                AND {linked_proposal(db)})""")]
+                AND {db.proposal_link()})""")]
         if withdrawn:
             session.publisher.publish(withdraw=withdrawn)
         restore_revocations(session)

@@ -15,6 +15,7 @@ use std::{
 };
 
 pub const POLICY: &str = "oeis-original-pairs/v4";
+pub const PREFIX_FUEL: &str = "prefix-fuel/v1";
 
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]

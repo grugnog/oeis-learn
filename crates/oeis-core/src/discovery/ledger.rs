@@ -336,11 +336,16 @@ impl Ledger<'_> {
         Ok(delta)
     }
 
-    fn resize(&self, id: &str, size: i64, keys: Keys<'_>, values: &Objects) -> Result<()> {
+    fn resize(
+        db: &Connection,
+        id: &str,
+        size: i64,
+        keys: Keys<'_>,
+        values: &Objects,
+    ) -> Result<()> {
         let mut charge = size;
-        let mut lengths = self
-            .db
-            .prepare_cached("SELECT length(payload) FROM work_objects WHERE digest=?")?;
+        let mut lengths =
+            db.prepare_cached("SELECT length(payload) FROM work_objects WHERE digest=?")?;
         for key in keys {
             // Supplied bytes were just inserted or compared by pins(). Only
             // inherited references and legacy backfill need a length lookup.
@@ -355,12 +360,11 @@ impl Ledger<'_> {
                 .checked_add(32 + n)
                 .ok_or("obligation charge overflow")?;
         }
-        self.db
-            .prepare_cached(
-                "INSERT INTO work_load(id,bytes) VALUES(?,?)
+        db.prepare_cached(
+            "INSERT INTO work_load(id,bytes) VALUES(?,?)
              ON CONFLICT(id) DO UPDATE SET bytes=excluded.bytes",
-            )?
-            .execute(params![id, charge])?;
+        )?
+        .execute(params![id, charge])?;
         Ok(())
     }
 
@@ -406,7 +410,7 @@ impl Ledger<'_> {
                 ])?;
             if old.is_none_or(|prev| prev.size != raw.len() as i64 || prev.manifest.refs != m.refs)
             {
-                self.resize(&m.id, raw.len() as i64, keys, values)?;
+                Self::resize(self.db, &m.id, raw.len() as i64, keys, values)?;
             }
         } else if let Some(item) = old {
             self.db
@@ -697,7 +701,7 @@ impl Ledger<'_> {
         })
     }
 
-    pub fn activate(&self, id: &str, extra_tiers: Option<u8>) -> Result<bool> {
+    fn activate(&self, id: &str, tiers: u8) -> Result<bool> {
         atomic(self.db, || {
             let Some(mut item) = self.item(id)? else {
                 return Ok(false);
@@ -710,12 +714,10 @@ impl Ledger<'_> {
             if item.state == "parked" {
                 return Ok(false);
             }
-            if let Some(tiers) = extra_tiers {
-                if tiers > 3 {
-                    return Err("invalid extra fuel tiers".into());
-                }
-                item.allowance = allowance.max(1 << tiers);
+            if tiers > 3 {
+                return Err("invalid extra fuel tiers".into());
             }
+            item.allowance = allowance.max(1 << tiers);
             self.change_state(&item, "parked")?;
             Ok(true)
         })
@@ -766,7 +768,7 @@ impl Ledger<'_> {
                     self.db.execute("DELETE FROM work_repair", [])?;
                     return Ok(None);
                 };
-                let activated = match self.activate(&id, Some(tiers)) {
+                let activated = match self.activate(&id, tiers) {
                     Ok(active) => active,
                     Err(Error::Pressure(_)) => {
                         if schedule::active(self.db)?.0 > 0 {
@@ -784,58 +786,6 @@ impl Ledger<'_> {
                 }
             }
             Ok(None)
-        })
-    }
-
-    fn ready(&self, id: &str) -> Result<Item> {
-        self.item(id)?
-            .filter(|item| item.state == "ready")
-            .ok_or_else(|| Error::Stale(format!("obligation {id:?} is not ready")))
-    }
-
-    pub fn split(&self, id: &str, child: &str, count: u64) -> Result<()> {
-        atomic(self.db, || {
-            let item = self.ready(id)?;
-            if self.item(child)?.is_some() || self.demand(child)?.is_some() {
-                return Err("work ID already in use".into());
-            }
-            if schedule::active(self.db)?.0 >= self.limits.max_pending {
-                return Err(Error::Pressure("drain work before splitting"));
-            }
-            let (left, right) = item.manifest.split(child.into(), count)?;
-            self.store(
-                Some(&item),
-                Some(&Item {
-                    manifest: left,
-                    ..item.clone()
-                }),
-                &Objects::new(),
-            )?;
-            self.store(
-                None,
-                Some(&Item {
-                    manifest: right,
-                    ..item
-                }),
-                &Objects::new(),
-            )
-        })
-    }
-
-    pub fn merge(&self, id: &str, peer: &str) -> Result<()> {
-        atomic(self.db, || {
-            let item = self.ready(id)?;
-            let other = self.ready(peer)?;
-            if id == peer || item.attempt != other.attempt || item.allowance != other.allowance {
-                return Err("incompatible obligation attempts".into());
-            }
-            let next = Item {
-                manifest: item.manifest.merge(&other.manifest)?,
-                waiting: item.waiting.min(other.waiting),
-                ..item.clone()
-            };
-            self.store(Some(&other), None, &Objects::new())?;
-            self.store(Some(&item), Some(&next), &Objects::new())
         })
     }
 
@@ -893,6 +843,8 @@ impl Ledger<'_> {
 }
 
 #[cfg(feature = "pyo3")]
+pub(super) use binding::backfill;
+#[cfg(feature = "pyo3")]
 pub use binding::register;
 
 #[cfg(feature = "pyo3")]
@@ -914,6 +866,26 @@ mod binding {
             Error::Pressure(msg) => WorkPressure::new_err(msg),
             Error::Stale(msg) => StaleLease::new_err(msg),
         }
+    }
+
+    /// This runs once on a verified private copy, before the first flow baseline.
+    /// Use the same per-manifest accounting as a live submission.
+    pub(crate) fn backfill(db: &Connection) -> PyResult<()> {
+        let mut missing = db
+            .prepare(
+                "SELECT id,manifest FROM work_items WHERE NOT EXISTS(
+             SELECT 1 FROM work_load WHERE id=work_items.id)",
+            )
+            .map_err(sqlite_error)?;
+        let mut rows = missing.query([]).map_err(sqlite_error)?;
+        while let Some(row) = rows.next().map_err(sqlite_error)? {
+            let id: String = row.get(0).map_err(sqlite_error)?;
+            let raw: Vec<u8> = row.get(1).map_err(sqlite_error)?;
+            let item = Obligation::decode(&raw).map_err(PyValueError::new_err)?;
+            let keys = item.refs.iter().map(Vec::as_slice).collect();
+            Ledger::resize(db, &id, raw.len() as i64, keys, &Objects::new()).map_err(failure)?;
+        }
+        Ok(())
     }
 
     type Snapshot = (
@@ -986,23 +958,6 @@ mod binding {
             }))
         }
 
-        /// Pre-accounting ledgers need one reservation per manifest. The
-        /// migration runs inside schema installation, before flow triggers.
-        fn backfill(&self, py: Python<'_>, store: &Store) -> PyResult<()> {
-            self.run(py, store, |ledger| {
-                let mut missing = ledger.db.prepare(
-                    "SELECT id FROM work_items WHERE NOT EXISTS(
-                        SELECT 1 FROM work_load WHERE id=work_items.id)",
-                )?;
-                let mut rows = missing.query([])?;
-                while let Some(row) = rows.next()? {
-                    let id = row.get::<_, String>(0)?;
-                    let item = ledger.item(&id)?.ok_or("missing work reservation")?;
-                    ledger.resize(&id, item.size, item.keys(), &Objects::new())?;
-                }
-                Ok(())
-            })
-        }
         fn get(&self, py: Python<'_>, store: &Store, id: &str) -> PyResult<Option<Snapshot>> {
             self.run(py, store, |ledger| Ok(ledger.get(id)?.map(snapshot)))
         }
@@ -1117,15 +1072,6 @@ mod binding {
         fn recover(&self, py: Python<'_>, store: &Store) -> PyResult<Vec<String>> {
             self.run(py, store, |l| l.recover())
         }
-        fn activate(
-            &self,
-            py: Python<'_>,
-            store: &Store,
-            id: &str,
-            extra_tiers: Option<u8>,
-        ) -> PyResult<bool> {
-            self.run(py, store, |l| l.activate(id, extra_tiers))
-        }
         fn request_repair(
             &self,
             py: Python<'_>,
@@ -1136,19 +1082,6 @@ mod binding {
         }
         fn refill_repair(&self, py: Python<'_>, store: &Store) -> PyResult<Option<String>> {
             self.run(py, store, |l| l.refill_repair())
-        }
-        fn split(
-            &self,
-            py: Python<'_>,
-            store: &Store,
-            id: &str,
-            child: &str,
-            count: u64,
-        ) -> PyResult<()> {
-            self.run(py, store, |l| l.split(id, child, count))
-        }
-        fn merge(&self, py: Python<'_>, store: &Store, id: &str, other: &str) -> PyResult<()> {
-            self.run(py, store, |l| l.merge(id, other))
         }
         #[allow(clippy::too_many_arguments)]
         fn update_load(

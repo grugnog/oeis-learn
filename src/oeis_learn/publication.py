@@ -17,10 +17,10 @@ def prepare(group, checks, *, epoch=1):
     if group.work is None and all(p["solver"] == "reattest" for p in group.proposals):
         # Migration only authenticates retained evidence. It needs the
         # frozen binding identity, never an executing guest per recipient.
-        bound = _binding(group.binding, _native.guest_bytes())
+        bound = evidence.frozen_binding(group.binding, _native.guest_bytes())
     else:
         bound = group.work.identity
-    if group.identity != bytes(_native.evaluation_identity(bound, group.snapshot, group.policy)):
+    if group.identity != bytes(evidence.evaluation_identity(bound, group.snapshot, group.policy)):
         raise ValueError("incompatible frozen evaluation")
     settled = {entry: check for entry, check in checks.items() if check["first_unresolved"] is None}
     batch = dict(epoch=epoch, snapshot=group.snapshot, policy=group.policy,
@@ -30,11 +30,6 @@ def prepare(group, checks, *, epoch=1):
                  prompts={entry: group.index.prompt(entry) for entry in settled})
     raw = encode(batch)
     return dict(json.loads(raw), seal=evidence.receipt_key("publication/v1", raw))
-
-
-def _binding(binding, guest):
-    return bytes(evidence.binding_identity(binding["structure"], binding["assignment"],
-                                           binding["executable"], guest))
 
 
 def _validate(batch, snapshot, epoch):
@@ -50,7 +45,7 @@ def _validate(batch, snapshot, epoch):
         raise ValueError("incompatible visible policy")
     guest = _native.guest_bytes()
     binding = batch["binding"]
-    key = _binding(binding, guest)
+    key = evidence.frozen_binding(binding, guest)
     evaluation = bytes(evidence.evaluation_identity(key, snapshot, batch["policy"]))
     if evidence.identity_digest(evaluation) != batch["evaluation"]:
         raise ValueError("incompatible selected binding")
@@ -67,7 +62,7 @@ def _validate(batch, snapshot, epoch):
         original = history["original"]
         frozen = encode(original)
         if frozen not in originals:
-            originals[frozen] = evidence.identity_digest(_binding(original, guest))
+            originals[frozen] = evidence.identity_digest(evidence.frozen_binding(original, guest))
         if (identity != proposal["id"] or revision != proposal["prompt"]["revision"]
                 or history["selected"] != binding or history["guest_sha256"] != guest_id
                 or history["rules"] != rules or history["version"] != version
@@ -124,19 +119,6 @@ def _supplements(db, verdict):
                      AND name='verdict_supplements'""").fetchone():
         yield from db.execute("""SELECT digest,result FROM verdict_supplements
             WHERE verdict=? ORDER BY digest""", (verdict,))
-
-
-def linked_proposal(db, verdict="v.id"):
-    """SQL for proposal p. Only fresh fits apply to an entire evaluation."""
-    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='attested_links'").fetchone():
-        link = f"SELECT 1 FROM attested_links l WHERE l.verdict={verdict} AND l.proposal=p.id"
-    elif db.execute("SELECT 1 FROM sqlite_schema WHERE name='historical_audits'").fetchone():
-        # Earlier epochs recorded one attestation per individual audit.
-        link = f"""SELECT 1 FROM historical_audits h WHERE h.verdict={verdict}
-                   AND h.id=json_extract(p.data,'$.rng_ref')"""
-    else:
-        return "1"
-    return f"""((SELECT solver FROM origin_summary WHERE proposal=p.id)!='reattest' OR EXISTS({link}))"""
 
 
 class Publisher:
@@ -218,7 +200,7 @@ class Publisher:
         if db.execute("SELECT result FROM verdict_conflicts WHERE verdict=? AND digest=?",
                       (verdict, digest)).fetchone() != (data,):
             raise ValueError("conflicting quarantine digest")
-        return compact.withdraw(db, verdict, generation)
+        return _native.withdraw_verdict(db, verdict, generation)
 
     def publish(self, batch=None, *, withdraw=()):
         """Return stable semantic receipts. Redelivery cannot undo withdrawal."""
@@ -236,7 +218,7 @@ class Publisher:
                 generation, changed = self.generation + 1, False
                 receipts = {}
                 for verdict in withdrawals:
-                    changed |= compact.withdraw(self.db, verdict, generation)
+                    changed |= _native.withdraw_verdict(self.db, verdict, generation)
                 if batch is not None:
                     proposal, page = self._link(batch, generation - 1)
                     if page is not None:
@@ -292,7 +274,7 @@ class Publisher:
         evaluation, entry = record["evaluation"], record["entry"]
         # Historical receipts keep all the original paths. Current provenance
         # and replay must never depend on a revoked path to the same execution.
-        linked = linked_proposal(self.db, ":verdict")
+        linked = self.db.proposal_link(bound=True)
         query = f"FROM fitted_proposals p WHERE p.evaluation=:evaluation AND {linked}"
         params = dict(evaluation=evaluation, verdict=identity)
         survivors = ""
@@ -344,18 +326,6 @@ class Publisher:
             decisions.append(row)
         return decisions
 
-    def events(self):
-        for generation, entry, verdict, kind, proposal in self.db.execute("""
-            SELECT m.generation,v.entry,m.verdict,m.kind,m.proposal FROM membership_events m
-            JOIN recipient_verdicts v ON v.id=m.verdict
-            UNION ALL SELECT max(a.generation,coalesce((SELECT min(generation) FROM membership_events
-                WHERE verdict=v.id),0)),v.entry,v.id,'repeat',p.id
-                FROM fitted_proposals p JOIN origin_summary a ON a.proposal=p.id
-                JOIN recipient_verdicts v ON p.evaluation=v.evaluation AND p.id!=v.proposal
-                WHERE a.solver!='reattest'
-            ORDER BY 1,2,4,3,5"""):
-            yield dict(generation=generation, entry=entry, verdict=verdict, kind=kind, proposal=proposal)
-
     def training(self):
         with publication_transaction(self.db):
             return training_snapshot.CurrentTraining(self.db, self.snapshot, self.epoch, self.generation)
@@ -384,18 +354,10 @@ class Publisher:
             view.refresh(entries, generation)
             return changed, prior
 
-    def refresh_training(self, view):
-        self.advance_training(view)
-        return view
-
-    def learning(self):
-        with publication_transaction(self.db):
-            return training_snapshot.learning_summary(self.db)
-
     def roots(self):
         with publication_transaction(self.db):
             return dict(generation=self.generation, **{
-                key: _native.training_seal(self.db, "{}", scope=key)
+                key: _native.training_seal(self.db, scope=key)
                 for key in ("evidence", "membership", "learning")})
 
     def verify(self):
@@ -403,6 +365,6 @@ class Publisher:
             roots = self.roots()
             if self.db.execute("PRAGMA foreign_key_check").fetchone():
                 raise ValueError("broken publication reference")
-            if roots["membership"] != _native.training_seal(self.db, "{}", scope="rebuild"):
+            if roots["membership"] != _native.training_seal(self.db, scope="rebuild"):
                 raise ValueError("current membership differs from rebuilt evidence")
             return roots
