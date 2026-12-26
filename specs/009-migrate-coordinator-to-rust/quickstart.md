@@ -64,6 +64,11 @@ Build and test before starting the timer.
 
 ## Check the existing contracts
 
+Run all [CPU test groups](../../tests/README.md#cpu) against the installed
+wheel. The focused checks below are useful when changing delivery, repairs
+or publication. The in-process test drivers live in [fixtures](../../tests/fixtures/drivers.py).
+Use `oeis-learn run --drain` to exercise the operator path.
+
 ```bash
 python -m pytest -q -n 0 \
   tests/test_universal_evaluation.py::test_process_pool_publishes_every_earned_binding \
@@ -78,13 +83,19 @@ python -m pytest -q -n 0 \
   tests/test_recovery.py::test_interrupted_publication_preserves_exact_next_draws \
   tests/test_recovery.py::test_semantic_fallback_rebuilds_learner_and_search \
   tests/test_recovery.py::test_transient_allocation_failure_does_not_rewind_a_healthy_head \
-  tests/test_profile_collection.py::test_managed_current_profile_copies_verified_fallback_pages
+  tests/test_profile_collection.py::test_managed_current_profile_copies_verified_fallback_pages \
+  tests/test_training_snapshot.py::test_native_delivery_acks_only_the_consumed_prefix \
+  tests/test_training_snapshot.py::test_delivery_upgrade_failure_cannot_replace_working_copy \
+  tests/test_publication.py::test_append_and_full_projection_agree_after_every_offer_and_withdrawal \
+  tests/test_progress_monitor.py::test_detailed_worker_display_reads_current_and_historical_reports \
+  tests/test_training_seal.py
 ```
 
 Expect no uncommitted effects, duplicate lease releases or unsupported
 updates. Recovery must preserve draws and use a valid fallback only for
-a damaged head. The reference produced 26 passing cases including parameter
-variants. Case count can change as coverage expands.
+a damaged head. Exercise older pending rows
+and first-use history on disposable copies. An interrupted upgrade must
+leave the original save and the last installed working image intact.
 
 ## Start, stop, resume and drain
 

@@ -379,8 +379,8 @@ participant. Inspect the replay before deciding which rule needs a fix.
 
 ### Reproducing the follow-up
 
-Use the study environment from the [quickstart](quickstart.md) with the
-same private files as the original confirmation. Keep the frozen registration
+Use the [archived study and its bindings](https://github.com/grugnog/oeis-learn/tree/245386b04a1d011b78bbe9e54faa7c2d012cf84d)
+with the same private files as the original confirmation. Keep the frozen registration
 unchanged. With the index and sources open as in `study/rewrites.py`, use
 this per panel. Set `path` to a new private log, `name` to `representative`
 or `reserved`, `data` to the export and `split` to the decoded panel file.

@@ -2,10 +2,12 @@
 
 [Phase 10 checklist](tasks.md#phase-10--remove-superseded-discovery-code-without-changing-behavior) · [Spec 008 decisions](../008-expand-program-discovery/retirement.md) · [Spec 009 decision](results.md#current-selection) · [File inventory](#file-inventory)
 
-**Status** Planning only. The inventory describes the tree at
+**Status** [Phase 10 reconciliation](#phase-10-reconciliation) covers the
+implementation and follow-up documentation. The original findings and
+inventory describe the tree at
 [`a79b97b2`](https://github.com/grugnog/oeis-learn/tree/a79b97b2254d546cd0ae96b9a8d3121388f1fc45).
-No deletion or change of behavior is approved by a name match. Phase 10
-requires caller checks and replacement coverage before each removal.
+Read those findings as the pre-cleanup review. The [results](results.md#phase-10-cleanup)
+describe the surviving callers, transferred checks and monitor correction.
 
 ## Coverage
 
@@ -170,6 +172,39 @@ Avoid coupling a redesign or a new persisted format to Phase 10.
 | Review service | Separate inbox and CLI operations from enrollment and completion in `review.py` and `discovery/review.rs`. Give each transition one owner. | Test cancel, restart, re-enrollment, per-recipient links, reservations and ongoing required audits. |
 | Monitoring | Define one source of units and counter names for `discovery_windows.py`, `profile_workload.py` and the monitor. Keep strict reader allowlists. | Compare old and current profiles, sparse reports, signed gauges, unavailable intervals and sanitized output. |
 | Regression suites | Split the longest recovery and evaluation test files by invariant. Share setup, leaving independent expected results and deliberate corruption local. | Map assertions before and after, compare collection and run isolation-sensitive or timed tests alone. |
+
+## Phase 10 reconciliation
+
+The original audit and the start of cleanup at [`3cccc56f`](https://github.com/grugnog/oeis-learn/tree/3cccc56f936b6553451ab5e524324a1badbf6d08)
+differ only in the two task lists and this audit. Each inventory path was
+checked against all three original PR ranges and the Phase 10 diff from
+`git diff --no-renames --name-status 3cccc56f HEAD`. The inventory keeps
+the original line counts for reproduction.
+
+| Original paths | Updated | Unchanged | Removed in Phase 10 | Already absent |
+| --- | ---: | ---: | ---: | ---: |
+| Root, CI and build inputs | 1 | 6 | 0 | 0 |
+| Rust and Rust tests | 32 | 27 | 4 | 2 |
+| Python package | 25 | 12 | 0 | 0 |
+| Scripts | 2 | 7 | 0 | 0 |
+| Python tests and fixtures | 58 | 12 | 1 | 1 |
+| Specs | 11 | 31 | 0 | 0 |
+| **232 paths** | **129** | **95** | **5** | **3** |
+
+The former arithmetic panel and its three support modules (T140) and
+`long_controls.py` (T141) account for the five removals. The retired
+`retained_loops.rs`, `shared_execution.rs` and `test_retained_loops.py`
+remain absent. The following seven paths complete the diff.
+
+| Additional path | Disposition |
+| --- | --- |
+| `crates/oeis-core/src/discovery/work.sql` | T154. Embed one current schema in the native library for initialization and verified upgrades. |
+| `tests/fixtures/drivers.py` | T147–T149. Drive the real session, dispatch and frozen groups synchronously on disposable inputs. |
+| `tests/fixtures/receipts.py` | T146, T156. Inspect persisted events, affected records and use without a live reporting API. |
+| `tests/fixtures/seals.py` | T160. Independently encode typed cells, winners, format-6 rows and block hashes. |
+| `tests/test_training_seal.py` | T160. Check current and earlier inputs against those encodings. |
+| `tests/worker_interrupt.py` | T147, T150. The worker-loss subprocess uses the catalog page fixture. |
+| `specs/009-migrate-coordinator-to-rust/cleanup-audit.md` | T135, T169. Preserve the source audit and record the final comparison. |
 
 ## File inventory
 

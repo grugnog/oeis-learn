@@ -20,11 +20,115 @@ different build. The new result is local to the CPU workload.
 | Operation (FR-016, FR-020–021, SC-007) | Keep CPU and the three accelerator variants, operator commands, sparse ordinary counters, detailed opt-in profiling and review recovery. Physical HIP performance remains unknown. |
 | Measurement and cleanup (FR-017–019, FR-022, SC-005–006, SC-008) | The [new evidence](phase-9.md) supports the combined change. Keep one production path. The study drivers remain in history. No new allocator, profiling hook or alternative compiler profile is required to train. |
 
-All implementation changes were tested at
+The Phase 9 measurements apply to
 [`f44ce759`](https://github.com/grugnog/oeis-learn/tree/f44ce75914c618a1c0f4333cc46b1706e513de83).
-See the [current operator checks](quickstart.md). The remainder of this
-file records phases 1–8 as measured, including the superseded selection
-and the reasons for reopening it.
+For the shipped commands see the [current operator checks](quickstart.md).
+
+## Phase 10 cleanup
+
+Compared the [starting tree](https://github.com/grugnog/oeis-learn/tree/3cccc56f936b6553451ab5e524324a1badbf6d08)
+with the [cleaned implementation](https://github.com/grugnog/oeis-learn/tree/91d323c5025b21071e6be82a926e919df5a1565c).
+The [audit](cleanup-audit.md#phase-10-reconciliation) covers the 232 original
+paths and seven additional paths. The [checklist](tasks.md#phase-10--remove-superseded-discovery-code-without-changing-behavior)
+traces each change to its checks. This phase makes no new speed or yield claim.
+
+### What changed
+
+| Area | Removal or consolidation | Surviving contract and checks |
+| --- | --- | --- |
+| Retrieval | Retired the live shortlist, its mutable indexes and the alternate edit dispatch. | Saved `related` queries rank exhaustively with all four modes, ties, explanations and pins. Live transfer still selects an eligible donor, checks support and refits constants for the new target. |
+| Evaluation | Removed the rejected arithmetic filter, private panels, obsolete bit codec, timing prints and unscoped fitter. | Signed, loop, trap, alias and fuel cases exercise the selected evaluator. Generated cases cover the mismatch at index 11,362 and long sources. The decoder checks canonical tokens and costs. Scoped fitting retains fast fitting and Z3. |
+| Test boundary | Moved synchronous driving, frozen-group setup and queries used only for assertions into [fixtures](../../tests/fixtures/). Removed manual queue surgery and redundant inspection bindings. | Fixtures call the real worker and transaction owner. Native tests check chunk reads, demand and repair. Production still handles measured, inline, saturated and spilled replies, interruption and stale acknowledgments. |
+| Persistence | Fresh work uses [one schema](../../crates/oeis-core/src/discovery/work.sql). Native recovery upgrades a verified private copy before installation. Only one ordered delivery queue is live. | Earlier deliveries retain their precedence, including blocked heads and repeated payloads. The tests check byte charges, partial consumption, rollback, restart and the original image. Migration inventories pending input before conversion. |
+| Learning and evidence | Removed the second training list, row-identity map, unversioned sampling and duplicate winner, offer and recipient-link decisions. Native code owns current seals. | Versioned draws retain the same RNG, support, origin and update permit. Admission and withdrawal agree with full recomputation after each operation. Independent typed encodings check missing and empty tables, block boundaries and every digest byte. |
+| Operation | Shared migration locks and durable marker writes. Confined older scan, parent, seed, summary and policy inputs to their readers. Removed study output selectors and reused the profile band definitions. | Direct and staged migration, proof scope, cancellation, follow, required audits, replay, ordinary metrics and opt-in profiling keep their existing boundaries. |
+
+**Monitor correction.** The new test reproduced `KeyError: 'cap'` against
+the original monitor using a real detailed handoff snapshot. Current reports
+now show the worker split without requiring that retired field. A report that
+supplies the historical cap still shows it. Scheduling, limits and the
+producer are unchanged.
+
+### Why some boundaries remain
+
+- The format-6 verifier authenticates a different table order and block
+  layout. Earlier attestation links, saved policy bytes, aggregate-only
+  histories and missing first-use data are needed for migration, historical
+  queries and replay. Inputs with unknown history stay unknown.
+- Independent projection and evidence checks still detect damaged input.
+  The decoder oracle uses `GrammarBatch.minimums`, page pressure tests use
+  `ExecutionPages.resident_bytes`, and visible-span checks use
+  `CatalogIndex.residual`. SQL tracing verifies transaction order.
+  Migration queries `Store.getlimit`. The standalone guest check and replay
+  still need direct execution. Offline feedback analysis uses `offer_cohort`
+  and `compare_feedback`.
+- The [larger refactors](cleanup-audit.md#larger-refactors) remain separate.
+  Splitting session lifetimes, training control, the ledger and review
+  service would touch recovery and scheduling. Further work on typed SQL,
+  shared inspection, reporting and test layout needs its own review.
+
+### Local controls
+
+Used separate installed release wheels, private catalogs and save directories.
+The deterministic replay submitted three fitted programs for four entries,
+interrupted the second claim, restored, finished the queue, applied one
+three-draw update, then saved and restored again. With a fixed event order,
+all 19 comparisons agreed, including 48 claims, two visible delivery groups,
+proposals, verdicts, offers, training support and origins, RNG state, guest
+bytes and all three logical roots. Independent live worker completion order
+can vary.
+
+The two wheels agreed on 1,350 normalization results (75 inputs, nine
+rule selections, with and without bindings), 64 novelty keys and 36 fitted
+requests, including 12 reuses. The release distribution contained all
+44 Python modules byte-for-byte, the native extension and distribution
+metadata including license notices. No fixture, study or test was installed.
+The standalone check ran outside the checkout with the loader override
+unset. The SQL schema is embedded at build time. No new package, Cargo
+feature, command or runtime selector was needed.
+
+Seven saved `related` queries over the same three generations agreed across
+the two wheels, including structure, encoder, writer and combined scores.
+In a 513-entry donor bucket, all 512 seeded choices matched, including
+self-exclusion and repeated insertions. They selected 153 distinct entries.
+The compared CLI and launcher help output matched byte-for-byte. The
+focused control set passed 26 cases on each build. The broader checks
+for proposals, learning, reporting, retrieval and migration passed 118
+before cleanup and 124 after the added coverage.
+
+The first parallel pass caught a test that inferred guest compilation
+from a retired argument. The [corrected check](https://github.com/grugnog/oeis-learn/commit/65be44f6a9c630b38f8a59442cdece4724e45255)
+fails on an actual `CatalogIndex.start` call during either activation.
+It passed in isolation and in the full parallel rerun. The repair tests
+also distinguish resuming at the recorded limit from granting a higher
+tier. These fixture changes leave the production limits in place.
+
+The final local runs passed all 133 locked Rust tests and all 1,004
+CPU pytest cases. The installed wheel ran 962 cases with four workers,
+36 serially, one offline AMD compilation check and five interpreted
+kernel cases. The focused controls above overlap these groups. Subsequent
+edits affected tests and documentation only.
+
+The serial group included 8,193 parked jobs under pressure with interrupted
+recovery (242 seconds) and generated sources totaling 2,078,728 terms
+with bounded reads and restores (64 seconds). The CPU operator rehearsal
+covered startup, save, restart, drain, verification retry, review preview,
+follow, cancellation and status. It ended with no pending work or worker
+failures. CPU tests also covered direct and staged migration, profile
+capture, interrupted collection, offline review, regrouping and redaction.
+Both host scripts and every profile module loaded without an installed
+training package. Launcher checks used simulated devices.
+
+The changed Rust sources passed formatting checks. Workspace-wide
+`cargo fmt --all -- --check` reports six untouched files that also fail
+on the starting revision. Physical HIP, container deployment and ROCm
+trace capture were outside this local check. The two hardware-only
+tests remain for a workstation.
+
+## Earlier measurements
+
+The rest of this file records Phases 1–8 as measured, including the
+superseded selection and the reasons for reopening it.
 
 ## Before candidate measurements
 
@@ -52,7 +156,7 @@ integrity or safety problem. Never stop solely for an estimated duration.
 
 | Caller | Authoritative effect | Candidate owner |
 | --- | --- | --- |
-| `evaluation.FittedReplay`, `CurrentArchive` | Open live work under `publisher.lock`, WAL/NORMAL, configuration, proposals, counters, comparisons, decisions, source stamps, templates, training summary and ordered deliveries. The reserve, update and release triggers maintain `visible_load`. | Bundled SQLite through `Store` |
+| `evaluation._ArchiveSession`, `CurrentArchive` | Open live work under `publisher.lock`, WAL/NORMAL, configuration, proposals, counters, comparisons, decisions, source stamps, templates, training summary and ordered deliveries. The reserve, update and release triggers maintain `visible_load`. | Bundled SQLite through `Store` |
 | `EvaluationWorker._reader` | Same-process replay and child workers read committed pages, gaps, pins, live cache owners, verdicts, withdrawal and source stamps. | Read-only `Store`, including children |
 | `obligations.WorkLedger` | Claims, clock, repair, items, pinned objects, load, pages and gaps. Forget, admit, retire, suspend, open, resize and page/gap charge triggers maintain active load and durable bytes. | Same writer transaction |
 | `publication`, `compact`, `qualification`, `rewrite_metrics`, `rewrite_failures` | Bindings, provenance, results, conflicts, extensions, withdrawals, support, rewrite review, fallback and mandatory rechecks. | Same writer transaction |

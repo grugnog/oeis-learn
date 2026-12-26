@@ -45,7 +45,7 @@ reply counts. Per-reply throughput alone would have misidentified the cost.
   Use model origin, A000001, run `replay`, cursor i starting at 1, solver
   `fast`, model version 12, policy `standard`, random reference `seed/8/i`
   with the numeric cursor substituted. Enqueue once.
-- Use [FittedReplay](../../src/oeis_learn/evaluation.py) with summary batch
+- Use [FittedReplay](../../tests/fixtures/drivers.py) with summary batch
   timing enabled, ordinary limits, and no detailed profiling. Claim up to
   eight leases with owner `check` inside one claim batch. Call `job` and
   `worker_slice` locally in order and retain the lease and frames. Apply

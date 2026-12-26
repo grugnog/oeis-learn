@@ -76,7 +76,7 @@ a model callback while holding a database transaction, worker lock or GIL.
    provenance. Derive the validated verdict and digest once. Check every
    successor and every referenced page. A checksum alone cannot establish
    a correct result.
-2. **Order** adjacent successes as in [Run.accept_results](../../../src/oeis_learn/run.py#L837).
+2. **Order** adjacent successes as in [Run.accept_results](../../../src/oeis_learn/run.py#L780).
    Preserve fit, failure, operator, learner and save boundaries. Preserve
    fast-only capacity decisions, solver escalation and the single seeded
    proper-subset retry. Do not delay a complete group waiting for more

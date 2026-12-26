@@ -93,7 +93,9 @@ schedules isolated workers and checks their replies in order. Python
 drives search, PyTorch training and operator commands. The learner
 checks its examples against current evidence before each update and
 records the examples used with the resulting model version. Older saves
-keep their aggregate counts.
+keep their aggregate counts. On resume, the coordinator verifies the saved
+generation before upgrading a private copy. Pending results from earlier
+queues stay ahead of newer work. Keep the original save for rollback.
 
 Use Linux with `/proc`, `pidfd_open` and `memfd_create`. Source builds
 also need the zlib development files (`zlib1g-dev` on Debian and Ubuntu).
@@ -406,8 +408,10 @@ included keyword and none of the excluded ones.
 
 Use [related](specs/008-expand-program-discovery/quickstart.md#4-inspect-relatives-and-test-transfer)
 to find related entries or programs using structure, encoder and writer
-signals. Rankings explain possible starting points for edits. Every fitted
-child goes through the ordinary independent checks.
+signals. The command ranks the eligible donors in a saved generation.
+During training, archive transfer selects a live donor and refits its
+constants for the new prompt. Every fitted child goes through the ordinary
+independent checks.
 
 ## Track and replay simplifier failures
 

@@ -3,7 +3,13 @@
 These are archived experiments. Reproduce each run at its recorded revision.
 The [driver inventory](retirement.md) identifies the final research checkout.
 
-**Experimental, off in production.** The claim for one selected binding and
+The [research checkout](https://github.com/grugnog/oeis-learn/tree/245386b04a1d011b78bbe9e54faa7c2d012cf84d) contains both the arithmetic
+producer and the independent checker used by the commands below. The
+last [test-only version](https://github.com/grugnog/oeis-learn/tree/f52c0b4b1f2f5342b75ecb7fb5872c0ff03bcdc5/crates/oeis-core/tests/support)
+also contains the relocated producer. Current coverage lives in
+[qualification tests](../../crates/oeis-core/tests/qualification.rs).
+
+**Archived experiment.** The claim for one selected binding and
 one required visible pair (i, y) of another recipient is that **if** the
 pinned guest returns an integer at i, the integer differs from y. A witness
 never says whether the guest returns. Origin scoring, verification, fitting,
@@ -67,7 +73,7 @@ with zero trips. Safety also requires a trusted visible prompt and the
 full origin set. Certificate mismatches, parser or lowering changes, and
 incomplete evidence all require ordinary execution.
 
-The [test checker](../../crates/oeis-core/tests/support/exclusion.rs)
+The [test checker](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/crates/oeis-core/tests/support/exclusion.rs)
 shares the parser and frozen identity check. It replays witnesses with
 arbitrary-precision integers and direct iteration, independent of the
 producer's arithmetic helpers and cycle search. No proof policy has been
@@ -105,7 +111,7 @@ The exploratory proof search admits at most 16,384 ground source bytes,
 64 locals, 4,096 distinct states per loop and 65,536 direct body steps
 plus stores across loops. These limits only decline a proof.
 
-The [driver](../../crates/oeis-core/tests/support/proofs.rs) replays the first 64 distinct loop bindings
+The [driver](https://github.com/grugnog/oeis-learn/blob/245386b04a1d011b78bbe9e54faa7c2d012cf84d/crates/oeis-core/tests/support/proofs.rs) replays the first 64 distinct loop bindings
 in the [historical exploration order](measurements.md#cpu-probes-and-controls).
 Every arm begins in a fresh process and checks all 1,280 visible origin
 pairs. Each demands the same 92 endpoint probes per binding. Only the

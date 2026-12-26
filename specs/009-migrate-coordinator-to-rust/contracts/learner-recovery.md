@@ -26,7 +26,7 @@ chains. Exclude hidden terms, raw tensors and private payloads from reports.
 
 ## Observable decisions
 
-1. Preserve [the existing poll order](../../../src/oeis_learn/run.py#L946).
+1. Preserve [the existing poll order](../../../src/oeis_learn/run.py#L886).
    Fold up to 64 visible deliveries in committed order, including old
    sequence-only rows and current slot order. Preserve visible-parent
    updates and mutation opportunities, refresh supported entries and donors,
@@ -49,7 +49,7 @@ chains. Exclude hidden terms, raw tensors and private payloads from reports.
    uncertain state requires recovery.
 4. Respect intake deferral, page grouping, allocation opportunities, budgets,
    independently sampled draws, edits, novelty and retry subsets. Preserve
-   [page release](../../../src/oeis_learn/run.py#L1146) in model, independent,
+   [page release](../../../src/oeis_learn/run.py#L1079) in model, independent,
    edit order per entry, with transfer at its existing position. Supply
    bounded read-only inputs from Rust to the Python policy. Evaluate any
    capacity-dependent decision at the same logical member, including the
@@ -117,7 +117,7 @@ before switching writers.
    Collect the allowed completion prefix, freeze publication and capture
    remaining jobs and committed positions. Late results cannot enter one
    half of the pair. Snapshot counters, deliveries, pending learning,
-   review, mandatory audits, repair and all [current bundle fields](../../../src/oeis_learn/run.py#L467).
+   review, mandatory audits, repair and all [current bundle fields](../../../src/oeis_learn/run.py#L446).
    Include catalog read-ahead, partially released pages, novelty, parents,
    allocation, model, optimizer, search and device RNGs. Keep any saved HIP
    stream on a CPU-only resume.
