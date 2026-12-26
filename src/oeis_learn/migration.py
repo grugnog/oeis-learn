@@ -559,8 +559,9 @@ def _continuation(bundle):
     """Bind optimizer state, continuation seeds and the exact pending order."""
     def encode_tensor(tensor):
         if isinstance(tensor, torch.Tensor):
-            octets = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
-            return [str(tensor.dtype), list(tensor.shape), hashlib.sha256(bytes(octets.tolist())).hexdigest()]
+            digest = hashlib.sha256()
+            learning.update_tensor_digest(digest, tensor)
+            return [str(tensor.dtype), list(tensor.shape), digest.hexdigest()]
         if isinstance(tensor, bytes):
             return {"bytes": hashlib.sha256(tensor).hexdigest()}
         raise TypeError("unrecognized learner continuation")

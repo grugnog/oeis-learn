@@ -27,14 +27,29 @@ def compact_model(saved, publication):
                    for name in ("encoder", "writer")})
 
 
+def update_tensor_digest(digest, tensor):
+    """Feed exactly the logical CPU bytes of a frozen tensor to the digest."""
+    octets = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+    # A uint8 view handles every saved dtype, including bfloat16. Keep
+    # storage offsets and omit unused capacity in a sliced tensor.
+    try:
+        buffer = octets.numpy()
+    except RuntimeError:
+        # PyTorch also runs without its optional NumPy bridge. Bound the
+        # temporary list even for a large optimizer tensor in an old save.
+        for start in range(0, octets.numel(), 65536):
+            digest.update(bytes(octets[start:start + 65536].tolist()))
+    else:
+        digest.update(buffer)
+
+
 def compact_weights_digest(model):
     digest = hashlib.sha256()
     for module in ("encoder", "writer"):
         for name, tensor in sorted(model[module].items()):
             metadata = json.dumps((module, name, str(tensor.dtype), tuple(tensor.shape)))
             digest.update(metadata.encode() + b"\0")
-            octets = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
-            digest.update(bytes(octets.tolist()))
+            update_tensor_digest(digest, tensor)
     return digest.hexdigest()
 
 

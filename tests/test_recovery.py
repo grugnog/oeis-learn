@@ -1,5 +1,6 @@
 """Check complete publication boundaries, fallback and recovery before dispatch."""
 
+import hashlib
 import json
 import os
 import signal
@@ -13,6 +14,70 @@ from fixtures.drivers import next_page
 from fixtures.learner import admit_identity, same_checkpoint_value, training_signature
 from oeis_learn.run import Run
 from oeis_learn.state import RecoveryPoints, saved_status
+
+
+def test_checkpoint_and_migration_digest_keep_original_tensor_bytes(monkeypatch):
+    from oeis_learn import learning, migration
+
+    # An offset view must not include the surrounding storage. A transposed
+    # view must hash in logical order, including the original floating bits.
+    backing = torch.tensor([7., -0., 0., 1., -2., 9.])
+    model = dict(encoder={"offset": backing[1:5], "bf16": backing.to(torch.bfloat16)},
+                 writer={"transpose": torch.arange(18).reshape(3, 6).T, "scalar": torch.tensor(3.),
+                         "empty": torch.empty((0, 3)), "flag": torch.tensor([True, False])})
+
+    def original_bytes(value):
+        return bytes(value.detach().cpu().contiguous().reshape(-1).view(torch.uint8).tolist())
+
+    original = hashlib.sha256()
+    for group in ("encoder", "writer"):
+        for key, value in sorted(model[group].items()):
+            original.update(json.dumps((group, key, str(value.dtype), tuple(value.shape))).encode() + b"\0")
+            original.update(original_bytes(value))
+    bundle = dict(learner=dict(optimizer=model), rng={}, catalog_order_cursor=[0], pending_search={})
+    raw = json.dumps([model, {}, [0], {}, None], separators=(",", ":"),
+                     default=lambda t: [str(t.dtype), list(t.shape), hashlib.sha256(original_bytes(t)).hexdigest()])
+    continuation = hashlib.sha256(raw.encode()).hexdigest()
+    for fallback in (False, True):
+        with monkeypatch.context() as patch:
+            if fallback:
+                def unavailable(self):
+                    raise RuntimeError("NumPy unavailable")
+                patch.setattr(torch.Tensor, "numpy", unavailable)
+            else:
+                def unexpected_copy(self):
+                    pytest.fail("materialized a Python list despite the available CPU buffer")
+                patch.setattr(torch.Tensor, "tolist", unexpected_copy)
+            assert learning.compact_weights_digest(model) == original.hexdigest()
+            assert migration._continuation(bundle) == continuation
+    backing[0] = -8
+    assert learning.compact_weights_digest(model) == original.hexdigest()
+    backing[1] = 0.
+    assert learning.compact_weights_digest(model) != original.hexdigest()
+    assert migration._continuation(bundle) != continuation
+
+
+def test_tensor_digest_fallback_bounds_python_allocations(monkeypatch):
+    from oeis_learn import learning
+
+    value = torch.arange(131073, dtype=torch.int32)
+    expected = hashlib.sha256(bytes(value.view(torch.uint8).tolist())).hexdigest()
+    tolist = torch.Tensor.tolist
+    sizes = []
+
+    def unavailable(self):
+        raise RuntimeError("NumPy unavailable")
+
+    def record(self):
+        sizes.append(self.numel())
+        return tolist(self)
+
+    monkeypatch.setattr(torch.Tensor, "numpy", unavailable)
+    monkeypatch.setattr(torch.Tensor, "tolist", record)
+    digest = hashlib.sha256()
+    learning.update_tensor_digest(digest, value)
+    assert digest.hexdigest() == expected
+    assert sum(sizes) == value.numel() * value.element_size() and max(sizes) <= 65536
 
 
 def test_reference_resume_and_unsupported_batch_preserve_existing_publication(catalog, tmp_path, monkeypatch):
