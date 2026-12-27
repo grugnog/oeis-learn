@@ -144,8 +144,9 @@ bash scripts/pilot-storage.sh --compare-format6
 This uses the same comparison image without GPU devices. Upload the new
 `$HOME/oeis-storage-compare-format6.*/review.zip`. A successful retry has
 `storage_exit` zero, `trace_exit` null and `matched` true. Compare the
-publication and sampled row digests with the original attempt. Retryable
-catalog errors include the entry and cause in `comparison/error.json`.
+publication and sampled row digests with the original attempt. For missing
+original entries or rejected b-file paths, `comparison/error.json` includes
+the entry and path. The full traceback stays in the local `comparison.log`.
 
 ## Check individual training operations
 

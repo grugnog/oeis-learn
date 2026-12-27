@@ -12,7 +12,7 @@ import subprocess
 
 import torch
 
-from oeis_learn import _native, archive_reader, format6, learning, novelty
+from oeis_learn import _native, archive_reader, catalog_build, format6, learning, novelty
 from .format6 import _SAMPLE_SCHEMA, _train, _write_bundle, digest, encode, template_sample_size
 from .publication import IDENTITY
 from .seals import format6_rows
@@ -177,6 +177,20 @@ def _original_entries(catalog, db, root):
     return len(rows)
 
 
+def _valid_bfile_path(relative, bfile):
+    if relative.is_absolute() or ".." in relative.parts or len(relative.parts) < 2:
+        return False
+    if relative.parts[0] != "oeisdata.git":
+        return True
+    # Git LFS shares the bare repository with the recovered main entries.
+    # Only the declared object's exact path may be written inside that store.
+    if not isinstance(bfile, dict) or bfile.get("storage") != "lfs":
+        return False
+    oid = bfile.get("oid")
+    return (isinstance(oid, str) and re.fullmatch("[0-9a-f]{64}", oid) is not None
+            and relative == catalog_build.object_path(Path("oeisdata.git/lfs/objects"), oid))
+
+
 def _catalog(catalog, inventory, root, entries):
     """Preserve visible, original and attempted-entry inputs, including object pinning."""
     root.mkdir()
@@ -197,14 +211,14 @@ def _catalog(catalog, inventory, root, entries):
             db.execute("CREATE TABLE objects(path TEXT PRIMARY KEY,oid,storage,error)")
             _copy(inventory, db, "objects", "path,oid,storage,error", "path",
                   (f"files/{a[:4]}/b{a[1:]}.txt" for a in entries), required=False)
-        for row, in db.execute("SELECT result FROM processed WHERE result IS NOT NULL"):
-            raw = json.loads(row).get("raw_path")
+        for aid, row in db.execute("SELECT aid,result FROM processed WHERE result IS NOT NULL"):
+            result = json.loads(row)
+            raw = result.get("raw_path")
             if not raw:
                 continue
             relative = Path(raw)
-            if (relative.is_absolute() or ".." in relative.parts or len(relative.parts) < 2
-                    or relative.parts[0] == "oeisdata.git"):
-                raise ValueError("invalid sampled b-file path")
+            if not _valid_bfile_path(relative, result.get("bfile")):
+                raise ValueError(f"invalid sampled b-file path for {aid}: {raw!r}")
             old, new = catalog/relative, root/relative
             stamp = _stamp(old)
             if stamp is None or new.exists():

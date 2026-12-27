@@ -69,20 +69,32 @@ def test_sample_keeps_catalog_pins_and_rejects_substituted_inputs(stopped_public
     with closing(archive_reader.immutable_image(root/"5/catalog/inventory.sqlite")) as db:
         assert db.execute("SELECT oid FROM objects").fetchone() == (item["bfile"]["oid"],)
     assert (root/"5/catalog"/item["raw_path"]).read_bytes() == (old.catalog/item["raw_path"]).read_bytes()
-    for n, path in enumerate(("../source/archive.sqlite", "oeisdata.git/config")):
+    oid = item["bfile"]["oid"]
+    lfs = f"oeisdata.git/lfs/objects/{oid[:2]}/{oid[2:4]}/{oid}"
+    for n, (storage, path) in enumerate((
+        ("git", "../source/archive.sqlite"), ("git", "oeisdata.git/config"), ("git", lfs),
+        ("lfs", "oeisdata.git/config"), ("lfs", lfs.replace(oid, "0"*64)),
+        ("lfs", f"oeisdata.git/lfs/objects/{oid}"),
+    )):
         with closing(sqlite3.connect(old.catalog/"inventory.sqlite")) as db, db:
+            item["bfile"]["storage"] = storage
             item["raw_path"] = path
             db.execute("UPDATE processed SET result=?", (json.dumps(item),))
-        with pytest.raises(ValueError, match="b-file path"):
+        with pytest.raises(ValueError, match="b-file path for A000001"):
             format6_cut.capture(old.state, old.catalog, tmp_path/f"escape-{n}")
 
 
-def test_missing_main_entry_identifies_dependency_in_storage_only_review(stopped_publication, tmp_path):
+@pytest.mark.parametrize("bad_path", [None, "oeisdata.git/lfs/objects/wrong"])
+def test_failed_catalog_sample_identifies_dependency_in_storage_only_review(stopped_publication, tmp_path, bad_path):
     pytest.importorskip("pyarrow.parquet")
     old = stopped_publication
     with closing(sqlite3.connect(old.catalog/"inventory.sqlite")) as db, db:
-        db.execute("UPDATE entries SET entry_oid=?, error='malformed explicit offset'", ("a"*40,))
-    with pytest.raises(ValueError, match="retryable catalog read for A000001"):
+        if bad_path:
+            db.execute("UPDATE processed SET result=json_set(result,'$.raw_path',?)", (bad_path,))
+        else:
+            db.execute("UPDATE entries SET entry_oid=?, error='malformed explicit offset'", ("a"*40,))
+    reason = "invalid sampled b-file path" if bad_path else "retryable catalog read"
+    with pytest.raises(ValueError, match=f"{reason} for A000001"):
         storage_workstation.compare(tmp_path/"comparison", old.state, old.catalog)
     (tmp_path/"trial").mkdir()
     (tmp_path/"trial/raw.jsonl").write_text("unrelated")
@@ -91,7 +103,7 @@ def test_missing_main_entry_identifies_dependency_in_storage_only_review(stopped
         assert set(archive.namelist()) == {"status.json", "comparison/error.json"}
         assert json.loads(archive.read("status.json")) == dict(storage_exit=1, trace_exit=None)
         error = json.loads(archive.read("comparison/error.json"))
-        assert "A000001" in error["reason"] and "oeisdata.git" in error["reason"]
+        assert "A000001" in error["reason"] and (bad_path or "oeisdata.git") in error["reason"]
 
 
 def test_stopped_cut_refuses_active_mixed_or_changed_sources(stopped_publication, tmp_path):

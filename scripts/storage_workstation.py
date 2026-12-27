@@ -113,7 +113,8 @@ def compare(output, state, catalog, *, size=256):
         # can contain raw source values and stay in the local log.
         error = dict(error=type(exc).__name__, frames=[
             [f.filename, f.name, f.lineno] for f in traceback.extract_tb(exc.__traceback__)])
-        if isinstance(exc, ValueError) and str(exc).startswith("retryable catalog read for "):
+        if isinstance(exc, ValueError) and str(exc).startswith(
+                ("retryable catalog read for ", "invalid sampled b-file path for ")):
             error["reason"] = str(exc)
         _write(output/"error.json", error)
         raise

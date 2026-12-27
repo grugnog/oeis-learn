@@ -655,8 +655,20 @@ The temporary catalog lacked the Git object for A102609. Projection
 failed before either layout ran. The catalog sampler now carries the
 required original records. A local, isolated test using three packed
 main-entry blobs and both recovery paths matched the original visible
-projection, passed both installed layouts at 256 and 478 events and
-left the input unchanged. It took 80 seconds. Use the
+projection and passed both installed layouts at 256 and 478 events.
+
+The first storage-only retry stopped during capture. The sampler rejected
+all paths inside the bare repository, including Git LFS b-files. The
+earlier fixture had used only inline Git b-files. A local Git LFS catalog
+reproduced the failure. The sampler now accepts only the declared LFS
+object's exact path inside the repository. A disconnected sample recovered
+the same visible terms from a single-offset entry and its LFS b-file.
+
+Repeating the local comparison with a mixed catalog (963 LFS and 106
+inline b-file entries) took 80 seconds. Both layouts passed save, restore
+and replay on the same 256 and 478 events. The source archive and catalog
+remained byte-for-byte unchanged. Both workstation attempts stopped before
+the layout measurements. Use the
 [storage-only retry](quickstart.md#compare-real-format-6-samples-and-trace-hip)
 to measure the actual stopped samples.
 
