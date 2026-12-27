@@ -36,6 +36,8 @@ CREATE TABLE evidence_occurrences(
     proof INTEGER NOT NULL REFERENCES evidence_objects,
     -- One live attempt can qualify several recipients in a later epoch.
     proposal BLOB, evaluation BLOB,
+    -- Indexed when selection is a shared object. A donor already has the binding.
+    selection INTEGER REFERENCES evidence_objects,
     UNIQUE(proposal,entry),
     CHECK ((proposal IS NULL) = (evaluation IS NULL)),
     CHECK ((proposal IS NULL) = (status!='reusable'))

@@ -21,7 +21,7 @@ from .migration_checks import ordered
 from .migration_io import Progress, locked_directory, write_marker
 from .tested import encode
 
-DOMAIN = "ordered-evidence/v4"
+DOMAIN = "ordered-evidence/v5"
 SHARD_GROUPS = 8
 LAYOUTS = ("inline", "shared", "sqlite", "parquet")
 INDEX = "index.sqlite"
@@ -177,7 +177,7 @@ def _projection(record, refs):
     return (bytes.fromhex(identity), generation, entry, representative, result["status"], result["reason"],
             result["prefix"], data["qualification"]["matched"], refs["binding"], refs["proof"],
             bytes.fromhex(prepared[1]) if prepared else None,
-            bytes.fromhex(prepared[0]["evaluation"]) if prepared else None)
+            bytes.fromhex(prepared[0]["evaluation"]) if prepared else None, refs.get("selection"))
 
 
 def _commit(db, root, layout, number, first, chain, groups, fault, *, shard, sink=None):
@@ -220,7 +220,7 @@ def _commit(db, root, layout, number, first, chain, groups, fault, *, shard, sin
                 location = None, None, None
             db.execute("INSERT INTO evidence_blocks VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                        (*info, digest, end, payload, *location))
-            db.executemany("INSERT INTO evidence_occurrences VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", index)
+            db.executemany("INSERT INTO evidence_occurrences VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", index)
         if sink is not None:
             sink.commit(first-1, chain)
         fault("indexed")
@@ -249,7 +249,7 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
     if any(i < 0 or i >= n for i in slots):
         raise ValueError("wrong evidence slot")
     entries = db.execute("""SELECT ordinal,identity,generation,entry,representative,status,reason,prefix,matched,
-                         binding,proof,proposal,evaluation,slot FROM evidence_occurrences
+                         binding,proof,proposal,evaluation,selection,slot FROM evidence_occurrences
                          WHERE ordinal BETWEEN ? AND ? AND block=? ORDER BY ordinal""",
                          (first, first+n-1, number)).fetchall()
     if len(entries) != n:
@@ -590,6 +590,19 @@ class Reader:
     def originals(self):
         for (key, data, _, _), guest, extra in self.envelopes():
             yield key, data, guest, extra
+
+    def selection(self, ordinal, proposal, binding):
+        """Use the binding already resolved for this donor and its exact selection."""
+        if type(ordinal) is not int or not 1 <= ordinal <= self.report["events"]:
+            raise ValueError("missing selection ordinal")
+        row = self.db.execute("""SELECT selection FROM evidence_occurrences
+                                 WHERE ordinal=? AND proposal=?""", (ordinal, bytes.fromhex(proposal))).fetchone()
+        if not row or row[0] is None:
+            raise ValueError("wrong installed selection identity")
+        (kind, value), = _native.read_evidence(self.db, [row[0]], LIMIT)
+        if kind != "selection":
+            raise ValueError("wrong selection object")
+        return _restore(json.loads(_unpack(value, LIMIT)), binding)
 
     def page(self, ordinals, *, budget=LIMIT):
         if type(budget) is not int or budget < 0:

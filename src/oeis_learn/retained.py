@@ -35,11 +35,13 @@ def with_lineage(binding, proposal):
     return dict(binding, refit=_read_refit(binding, proposal, original))
 
 
-def selection_history(raw, proposal, reader):
+def selection_history(raw, proposal, reader, *, binding=None):
     history = json.loads(raw)
     if history and "evidence_ordinal" in history:
         if reader is None:
             raise ValueError("missing installed selection reader")
+        if binding is not None and reader.layout == "sqlite":
+            return reader.selection(history["evidence_ordinal"], proposal, binding)
         record, = reader.page([history["evidence_ordinal"]])
         if not record[3] or record[3][1] != proposal:
             raise ValueError("wrong installed selection identity")
@@ -65,7 +67,8 @@ def donor_parent(row, db, reader=None):
         prior = db.execute("SELECT history FROM selection_history WHERE proposal=?",
                            (proposal["id"],)).fetchone()
         if prior and prior[0]:
-            proposal = dict(proposal, rewrite=selection_history(prior[0], proposal["id"], reader) or proposal["rewrite"])
+            history = selection_history(prior[0], proposal["id"], reader, binding=row["binding"])
+            proposal = dict(proposal, rewrite=history or proposal["rewrite"])
     selected = with_lineage(row["binding"], proposal)
     return dict(origin=proposal["origin"], proposal=proposal["id"],
                 reference=reference(row["entry"], selected["structure"], selected["assignment"]),

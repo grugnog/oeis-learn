@@ -47,6 +47,8 @@ def opening(old, path):
             for key in run.archive.view.support:
                 reads.reset_mock()
                 inputs.append(run.archive.donor_parent(*key))
+                if run.archive.points.evidence and run.archive.points.evidence.layout == "sqlite":
+                    assert not reads.called
                 assert reads.call_count <= 1
                 if reads.called:
                     assert len(reads.call_args.kwargs["slots"]) == 1
@@ -224,6 +226,25 @@ def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch, layout)
     assert frozen == inventory(old.state) and sealed == inventory(stage)
     with migration._read(old.state) as source, migration._read(args[-1]) as installed:
         verify_format6_import(capture(source), export(installed))
+
+    if layout == "sqlite":
+        with migration._read(args[-1]) as source:
+            record = next(source.evidence.records())
+            proposal = record[3][1]
+            binding = record[1]["binding"]
+            select = source.evidence.selection
+            assert select(1, proposal, binding) == record[1]["history"]
+            with pytest.raises(ValueError, match="selection"):
+                select(1, "0"*64, binding)
+            source.db.execute("BEGIN IMMEDIATE")
+            try:
+                source.db.execute("UPDATE evidence_occurrences SET selection=proof WHERE ordinal=1")
+                with pytest.raises(ValueError, match="selection"):
+                    select(1, proposal, binding)
+                with pytest.raises(ValueError, match="projection"):
+                    source.evidence.verify()
+            finally:
+                source.db.execute("ROLLBACK")
 
     entry = "A000001"
     padded = "(program (return (add $index (int 0))))"

@@ -360,16 +360,17 @@ mod bindings {
                         .ok_or_else(|| PyValueError::new_err("withdrawn donor support"))?;
                     let (bindings, offers, _) =
                         crate::discovery::active::tables(db).map_err(sqlite_error)?;
-                    db.query_row(
-                        &format!(
-                            "SELECT e.binding,p.data FROM {offers} p
-                    JOIN {bindings} e ON e.id=p.evaluation
-                    JOIN recipient_verdicts v ON v.evaluation=e.id
-                    WHERE p.id=? AND v.id=?"
-                        ),
-                        (&row.proposal, &row.verdict),
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
+                    db.prepare_cached(&format!(
+                        "SELECT e.binding,p.data FROM {offers} p
+                         JOIN {bindings} e ON e.id=p.evaluation
+                         JOIN recipient_verdicts v ON v.evaluation=e.id
+                         WHERE p.id=? AND v.id=?"
+                    ))
+                    .and_then(|mut stmt| {
+                        stmt.query_row((&row.proposal, &row.verdict), |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                    })
                     .map_err(sqlite_error)
                 })
             })

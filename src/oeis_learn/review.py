@@ -483,8 +483,9 @@ class Service:
             from .retained import selection_history
 
             reader = getattr(getattr(self.session, "points", None), "evidence", None)
-            history = selection_history(saved[2], proposal, reader) if saved[2] else attempt["rewrite"]
-            return dict(binding=json.loads(saved[0]), history=history, attempt=attempt, verdict=verdict)
+            binding = json.loads(saved[0])
+            history = selection_history(saved[2], proposal, reader, binding=binding) if saved[2] else attempt["rewrite"]
+            return dict(binding=binding, history=history, attempt=attempt, verdict=verdict)
         saved = self.db.execute("""SELECT data,verdict,reason FROM historical_audits
                                    WHERE id=?""", (source,)).fetchone()
         if not saved or saved[2] == "revoked_proof":
