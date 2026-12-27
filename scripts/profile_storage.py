@@ -558,6 +558,21 @@ def attempt_state(output, phase, durable, **context):
     temp.replace(output / "attempt.json")
 
 
+def open_deleted(proc, roots, seen):
+    """Account each anonymous temporary file once across names and descriptors."""
+    for fd in (proc/"fd").iterdir():
+        try:
+            target = os.readlink(fd)
+            if not target.endswith(" (deleted)") or not any(Path(target).is_relative_to(r) for r in roots):
+                continue
+            info = fd.stat()
+        except FileNotFoundError:
+            continue
+        if not info.st_nlink and (info.st_dev, info.st_ino) not in seen:
+            seen.add((info.st_dev, info.st_ino))
+            yield info
+
+
 def sample_state(state, pid, immutable):
     """Poll the writable state only. Sealed subtrees have no in-place writes."""
     import stat
@@ -594,17 +609,7 @@ def sample_state(state, pid, immutable):
     proc = Path("/proc") / str(pid)
     written = None
     try:
-        for fd in (proc / "fd").iterdir():
-            try:
-                target = os.readlink(fd)
-                if not target.endswith(" (deleted)") or not Path(target).is_relative_to(state):
-                    continue
-                info = fd.stat()
-            except OSError:
-                continue
-            if (info.st_dev, info.st_ino) not in seen and not info.st_nlink:
-                seen.add((info.st_dev, info.st_ino))
-                unlinked += info.st_blocks * 512
+        unlinked = sum(info.st_blocks * 512 for info in open_deleted(proc, (state,), seen))
         written = int(dict(line.split(": ", 1) for line in (proc/"io").read_text().splitlines())["write_bytes"])
     except (KeyError, OSError):
         pass

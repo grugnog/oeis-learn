@@ -1277,9 +1277,9 @@ def storage_category(role, parts):
     return "residual"
 
 
-def storage_cut(roots, work=None):
+def storage_cut(roots, work=None, *, seen=None):
     """Full stopped cut. First declared owner wins across overlapping roots."""
-    seen, volumes = set(), {}
+    seen, volumes = set() if seen is None else seen, {}
     aliases = links = vanished = allocated = logical = 0
 
     def fail(error):
@@ -1315,7 +1315,11 @@ def storage_cut(roots, work=None):
                 seen.add(identity)
                 device = str(info.st_dev)
                 if device not in volumes:
-                    fs = os.statvfs(base)
+                    try:
+                        fs = os.statvfs(base)
+                    except FileNotFoundError:
+                        vanished += 1
+                        continue
                     volumes[device] = dict(categories={}, free=fs.f_bavail * fs.f_frsize,
                                            logical=0, allocated=0, files=0)
                 volume = volumes[device]

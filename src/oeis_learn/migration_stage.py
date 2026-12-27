@@ -24,7 +24,7 @@ def storage_settings(layout, rows, shard_groups):
     from .evidence_store import DOMAIN as evidence_format, LIMIT
 
     settings = dict(layout=layout, rows=rows, shard_groups=shard_groups, bytes_per_group=LIMIT,
-                    build=_native.build_revision(), engine="ordered-publication/v2",
+                    build=_native.build_revision(), engine="ordered-publication/v3",
                     evidence_format=evidence_format, zlib=zlib.ZLIB_RUNTIME_VERSION)
     if layout == "parquet":
         import pyarrow
@@ -208,7 +208,7 @@ def approved(stage, source, catalog, destination, digest, archive_transfer, prog
     if "storage" in report:
         storage = report["storage"]
         actual = {k: v for k, v in storage.items() if k != "inventory"}
-        if (source.publisher or storage["layout"] != storage["inventory"]["layout"]
+        if (source.publisher and source.evidence is None or storage["layout"] != storage["inventory"]["layout"]
                 or actual != storage_settings(storage["layout"], storage["rows"], storage["shard_groups"])):
             raise ValueError("incompatible migration build or source")
     if (details["format"] != (2 if "storage" in report else 1)

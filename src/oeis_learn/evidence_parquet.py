@@ -129,7 +129,7 @@ def _row(entry, indexed):
         if entry[field] is not None:
             data[field] = entry[field]
     detail = {k: json.loads(entry[k]) for k in COLUMNS if entry[k] is not None}
-    return [key, data, json.loads(entry["extra"]), detail, {k: entry[k] for k in REFS}]
+    return [key, data, json.loads(entry["extra"]), detail, {k: entry[k] for k in REFS if entry[k] is not None}]
 
 
 class Groups:

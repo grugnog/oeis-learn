@@ -34,7 +34,9 @@ CREATE TABLE evidence_occurrences(
     block INTEGER NOT NULL REFERENCES evidence_blocks, slot INTEGER NOT NULL,
     binding INTEGER NOT NULL REFERENCES evidence_objects,
     proof INTEGER NOT NULL REFERENCES evidence_objects,
-    proposal BLOB UNIQUE, evaluation BLOB,
+    -- One live attempt can qualify several recipients in a later epoch.
+    proposal BLOB, evaluation BLOB,
+    UNIQUE(proposal,entry),
     CHECK ((proposal IS NULL) = (evaluation IS NULL)),
     CHECK ((proposal IS NULL) = (status!='reusable'))
 ) STRICT;

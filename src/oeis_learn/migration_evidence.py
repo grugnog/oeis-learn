@@ -1,4 +1,4 @@
-"""Publish a stopped format-6 cut directly into a resumable, private work image."""
+"""Publish a stopped cut directly into a resumable, private work image."""
 
 from contextlib import closing
 import hashlib
@@ -25,9 +25,14 @@ def _selection(history, ordinal):
 
 
 def projection(data, ordinal):
-    return dict(evidence_ordinal=ordinal, revoked=data["revoked"],
-                history=_selection(data["history"], ordinal),
-                coverage=dict(count=(data["coverage"] or {}).get("count")))
+    result = dict(evidence_ordinal=ordinal, revoked=data["revoked"],
+                  history=_selection(data.get("history"), ordinal),
+                  coverage=dict(count=(data["coverage"] or {}).get("count")))
+    if "original_ref" in data:
+        # Review and quarantine resolve the original selection through
+        # this link even when the recipient itself is still supported.
+        result["original_ref"] = data["original_ref"]
+    return result
 
 
 def _project(fields, ordinal):
@@ -39,9 +44,11 @@ class Publication(AuditWriter):
     """Keep review positions and publication links in the evidence transaction."""
 
     def __init__(self, db, target, progress):
-        super().__init__(db, append=True, progress=progress)
+        self.activation = target.publisher.epoch > 1
+        super().__init__(db, append=not self.activation, progress=progress)
         self.limit = min(self.limit, db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) // 12)
-        self.publisher = publication.Publisher(db, target.snapshot, epoch=1, count=partial(count_evaluations, db))
+        self.publisher = publication.Publisher(db, target.snapshot, epoch=target.publisher.epoch,
+                                               count=partial(count_evaluations, db))
         self.totals = migration.AuditTotals()
         self.through = self.generation = self.commits = 0
         self.previous = ""
@@ -53,7 +60,13 @@ class Publication(AuditWriter):
             ordinal INTEGER PRIMARY KEY, chain BLOB, decisions TEXT, generation INTEGER,
             appending INTEGER CHECK(appending IN (0,1)), counters BLOB, seal TEXT) STRICT""")
 
-    def selection(self, history):
+    def selection(self, history, proposal):
+        # All recipients of a live origin share its selection. The first
+        # *reusable* recipient owns it, even when the first audit was revoked.
+        if self.activation:
+            row = self.db.execute("SELECT history FROM selection_history WHERE proposal=?", (proposal,)).fetchone()
+            if row:
+                return _selection(history, json.loads(row[0])["evidence_ordinal"])
         return _selection(history, self.totals.count+1)
 
     def add(self, fields, link):
@@ -112,8 +125,12 @@ class Publication(AuditWriter):
                 receipt, _ = self.publisher.verified_receipt(saved[9])
             except ValueError as exc:
                 raise ValueError(f"invalid active publication at occurrence {ordinal}") from exc
+            first = ordinal
+            if self.activation:
+                first, = self.db.execute("SELECT min(ordinal) FROM evidence_occurrences WHERE proposal=?",
+                                         (bytes.fromhex(proposal),)).fetchone()
             if link != (saved[9], proposal, batch["evaluation"], encode(batch["proposals"][0]).decode(),
-                        encode(self.selection(data["history"])).decode()):
+                        encode(_selection(data["history"], first)).decode()):
                 raise ValueError("changed committed attestation")
             if (receipt["entry"] != key[2] or receipt["evaluation"] != batch["evaluation"]
                     or encode(receipt["binding"]) != encode(batch["binding"])):
@@ -126,8 +143,12 @@ class Publication(AuditWriter):
                 or ordinal and self.db.execute("SELECT counters FROM migration_cut WHERE ordinal=?",
                                                (ordinal,)).fetchone() != (self._counters(),)):
             raise ValueError("changed publication cut")
-        for table in ("historical_audits", "attested_links", "fitted_proposals", "selection_history"):
-            expected = ordinal if table == "historical_audits" else self.totals.statuses["reusable"]
+        links = offers = self.totals.statuses["reusable"]
+        if self.activation:
+            offers, = self.db.execute("""SELECT count(DISTINCT proposal) FROM evidence_occurrences
+                                        WHERE proposal IS NOT NULL""").fetchone()
+        for table, expected in (("historical_audits", ordinal), ("attested_links", links),
+                                ("fitted_proposals", offers), ("selection_history", offers)):
             if self.db.execute(f"SELECT count(*) FROM {table}").fetchone() != (expected,):
                 raise ValueError("unexpected committed publication rows")
         self.publisher.verify()

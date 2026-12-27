@@ -7,14 +7,9 @@ import pytest
 
 from fixtures.admission import proposal
 from fixtures.drivers import drain_run
-from fixtures.storage_oracle import capture, compare
+from fixtures.storage_oracle import capture, compare, inventory
 from oeis_learn import migration
 from oeis_learn.run import Run
-
-
-def inventory(root):
-    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in root.rglob("*") if p.is_file()}
 
 
 def test_resume_sealed_import_is_idempotent(stopped_publication, tmp_path):
@@ -129,11 +124,10 @@ def test_source_pages_stop_before_decoding_the_next_page(monkeypatch):
 @pytest.mark.parametrize("layout", [None, "sqlite", "parquet"])
 def test_logical_opening_survives_two_physical_rewrites(stopped_publication, tmp_path, layout):
     """Change SQLite page layout on copies, without re-attesting a single occurrence."""
-    import json
-    import shutil
     import sqlite3
     from contextlib import closing
     from fixtures.storage_oracle import opening_digest
+    from oeis_learn.repack import repack
     from oeis_learn.evaluation import CurrentArchive
     from oeis_learn.state import RecoveryPoints
 
@@ -151,22 +145,17 @@ def test_logical_opening_survives_two_physical_rewrites(stopped_publication, tmp
         expected = capture(source)
     work = state
     for page_size in (8192, 16384):
-        work = shutil.copytree(work, tmp_path/f"copy-{page_size}")
+        previous, work = work, tmp_path/f"copy-{page_size}"
+        before = inventory(previous)
+        with patch.object(migration, "_prepare", side_effect=AssertionError("reassessed evidence")):
+            repack(previous, work, page_size=page_size)
+        assert before == inventory(previous)
         points = RecoveryPoints(work)
-        marker, = points._records()
-        row = points._marker(marker)
+        row, _ = points.record()
+        assert row["work"] != RecoveryPoints(previous).record()[0]["work"]
         image = points.root / row["work"]
-        with closing(sqlite3.connect(image)) as db:
-            db.execute("PRAGMA journal_mode=DELETE")
-            db.execute(f"PRAGMA page_size={page_size}")
-            db.execute("VACUUM")
+        with closing(sqlite3.connect(f"{image.as_uri()}?immutable=1", uri=True)) as db:
             assert db.execute("PRAGMA page_size").fetchone() == (page_size,)
-        changed = points.digest(image)
-        assert changed != row["work"]
-        image.rename(points.root/changed)
-        raw = json.dumps(dict(row, work=changed), sort_keys=True).encode()
-        marker.write_bytes(raw)
-        marker.rename(points.root / f'0000000000000001-{points.digest(marker)}.commit')
         with CurrentArchive(old.catalog, work) as session:
             assert opening_digest(session) == earlier
             session.db.execute("UPDATE learning_state SET step=step+1")
@@ -393,3 +382,152 @@ def test_evidence_snapshot_rotates_private_files_and_pins_readers(stopped_public
     newest.write_bytes(b"{}")
     with snapshots.restore(moved) as (generation, reader):
         assert generation == 3 and reader.page([1])[0] == records[0]
+
+
+def test_shared_live_origins_survive_two_compact_activations(catalog, tmp_path, monkeypatch):
+    from fixtures.format6 import stopped
+    from oeis_learn import review
+    from oeis_learn.migration_capacity import _sample
+
+    monkeypatch.setattr(migration, "_READ_PAGE", 2)
+    entries = {f"A{n:06d}": [(i, i) for i in range(32)] for n in range(1, 5)}
+    old = stopped(lambda rows: catalog(entries), tmp_path)
+    installed = tmp_path/"installed"
+    stage = tmp_path/"preview"
+    first = migration.migrate(old.state, old.catalog, installed, stage=stage, layout="sqlite")
+    migration.migrate(old.state, old.catalog, installed, first["digest"], stage=stage)
+    with Run(old.catalog, installed, "cpu", fast_workers=1, check_workers=1, solver_workers=1) as run:
+        for cursor in (8, 129, 251):
+            run.archive.enqueue([proposal(cursor)])
+            run.advance_evaluation([])
+            drain_run(run)
+        run.update_learner(8, 8)
+        # The original recipient of an attempt can be the one that lost
+        # support. Other recipients must still resolve its selection.
+        verdict, = run.archive.db.execute("""SELECT v.id FROM recipient_verdicts v
+            JOIN fitted_proposals p USING(evaluation) JOIN origin_summary a ON a.proposal=p.id
+            WHERE v.entry='A000001' AND a.solver!='reattest'
+            GROUP BY v.id ORDER BY count(*) DESC LIMIT 1""").fetchone()
+        run.archive.publisher.publish(withdraw=[verdict])
+        run.archive.refresh()
+    expected = order = None
+    for n in range(3):
+        with migration._read(installed) as source:
+            events = list(migration._active_events(source))
+            actual = [(k, d.get("comparison_owner")) for k, d, *_ in events]
+            if not n:
+                expected = actual
+                live = [(k[2], d["attempt"]["cursor"]) for k, d, *_ in events if "comparison_owner" in d]
+                assert all((entry, cursor) in live for entry in entries for cursor in (8, 129, 251))
+            assert actual == expected
+            sample = _sample(source)
+            assert sample["events"] == len(actual)
+            assert sample["live_origin_recipient_links"] == (0 if n else len(live))
+            if n:
+                assert source.evidence.report["events"] == len(expected)
+                review_order = list(review.sources(source.db, "both"))
+                if order is not None:
+                    assert order == review_order
+                order = review_order
+                # Equal lengths and no cap in this cut. Independently rank
+                # representatives, then IDs, and interleave the recipients.
+                groups = {e: sorted(((-k[3], k[0]) for k, _ in actual if k[2] == e)) for e in entries}
+                assert [(key, e) for key, e, _ in order] == [
+                    (groups[e][i][1], e) for i in range(max(map(len, groups.values())))
+                    for e in sorted(entries) if i < len(groups[e])]
+                status = {key: s for key, _, s in order}
+                for key, data, *_ in events:
+                    if "comparison_owner" in data and data["attempt"]["cursor"] in (8, 129, 251):
+                        assert status[key[0]] == ("unavailable" if key[2] == "A000001" else "reusable")
+                for key, _, *_ in events:
+                    raw, = source.db.execute("SELECT data FROM historical_audits WHERE id=?", key[:1]).fetchone()
+                    migration.audit_data(source.db, raw, identity=key[0], reader=source.evidence)
+            if n == 2:
+                break
+        dest = tmp_path/f"activated-{n}"
+        stage = tmp_path/f"stage-{n}"
+        reference = migration.migrate(installed, old.catalog, tmp_path/f"expanded-{n}")
+        opts = dict(stage=stage, layout="sqlite", rows=2, shard_groups=1)
+        report = migration.migrate(installed, old.catalog, dest, **opts)
+        assert report["historical"] == reference["historical"]
+        assert report["expected"] == reference["expected"]
+        migration.migrate(installed, old.catalog, dest, report["digest"], stage=stage)
+        installed = dest
+
+
+def test_repack_preserves_rollback_and_fails_closed(tmp_path, stopped_publication):
+    from oeis_learn import state
+    from oeis_learn.repack import repack
+
+    old = stopped_publication
+    src, stage, dest = tmp_path/"new", tmp_path/"stage", tmp_path/"repacked"
+    preview = migration.migrate(old.state, old.catalog, src, stage=stage, layout="sqlite")
+    migration.migrate(old.state, old.catalog, src, preview["digest"], stage=stage)
+    with migration.CurrentArchive(old.catalog, src) as session:
+        for _ in range(2):
+            summary = session.saved["summary"]
+            session.publish(session.saved["bundle"], summary, lambda: summary["elapsed_seconds"])
+    points = state.RecoveryPoints(src)
+    history = state.replay(old.catalog, src, "A000001", generation=1)
+    assert history
+    before = inventory(src)
+    for phase in ("image", "verified"):
+        def interrupt(point):
+            if point == phase:
+                raise InterruptedError
+
+        with pytest.raises(InterruptedError):
+            repack(src, dest, fault=interrupt)
+        assert not dest.exists() and inventory(src) == before
+    with pytest.raises(ValueError, match="independent destination"):
+        repack(src, src/"inside")
+    with patch("oeis_learn.migration_capacity.available", return_value=1):
+        with pytest.raises(ValueError, match="insufficient"):
+            repack(src, dest)
+    with patch("oeis_learn.repack._digest", side_effect=[b"original", b"changed"]):
+        with pytest.raises(ValueError, match="cursor positions"):
+            repack(src, dest)
+    assert not dest.exists() and inventory(src) == before
+
+    repack(src, dest, page_size=8192)
+    final = tmp_path/"twice"
+    repack(dest, final, page_size=4096)
+    saved = state.RecoveryPoints(final)
+    assert inventory(src) == before
+    for generation in (1, 2, 3):
+        initial, _ = points.record(generation, require_learner=generation > 1)
+        after, _ = saved.record(generation, require_learner=generation > 1)
+        assert dict(after, work=initial["work"], parent=initial["parent"]) == initial
+        assert saved.scoring_model(after)[1] == initial["compact_weights_sha256"]
+    assert state.replay(old.catalog, final, "A000001", generation=1) == history
+    (saved.root/after["work"]).write_bytes(b"broken")
+    assert saved.record()[0]["generation"] == 2
+    with pytest.raises(ValueError, match="valid recovery"):
+        repack(final, tmp_path/"bad")
+    assert not (tmp_path/"bad").exists()
+
+
+def test_repack_preserves_a_review_pinned_to_older_work(stopped_publication, tmp_path):
+    from oeis_learn import review, state
+    from oeis_learn.repack import repack
+
+    old = stopped_publication
+    src, stage, dest = tmp_path/"installed", tmp_path/"stage", tmp_path/"repacked"
+    args = old.state, old.catalog, src
+    approved = migration.migrate(*args, stage=stage, layout="sqlite")
+    migration.migrate(*args, approved["digest"], stage=stage)
+    with migration.CurrentArchive(old.catalog, src) as session:
+        pinned = session.points.head["work"]
+        job = review.command("start", src, catalog=old.catalog, operation="qualify")["id"]
+        # Outstanding requests block catalog changes, but remain usable after maintenance.
+        summary = session.saved["summary"]
+        session.publish(session.saved["bundle"], summary, lambda: summary["elapsed_seconds"])
+        head = session.points.head["work"]
+    repack(src, dest, page_size=8192)
+    points = state.RecoveryPoints(dest)
+    assert points.record(1)[0]["work"] == pinned and points.record(2)[0]["work"] != head
+    assert (src/"requests.sqlite").read_bytes() == (dest/"requests.sqlite").read_bytes()
+    with migration.CurrentArchive(old.catalog, dest) as session:
+        service = review.Service(session)
+        assert service.tick(only=job) > 0
+        assert service.report(job)["state"] != "unavailable"

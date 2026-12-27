@@ -44,6 +44,14 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         migration::chunk::publication_chunk,
         module
     )?)?;
+    module.add_function(wrap_pyfunction!(
+        migration::current::live_occurrences,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        migration::current::maintenance_digest,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(objects::create_evidence_store, module)?)?;
     module.add_function(wrap_pyfunction!(objects::intern_evidence, module)?)?;
     module.add_function(wrap_pyfunction!(objects::read_evidence, module)?)?;

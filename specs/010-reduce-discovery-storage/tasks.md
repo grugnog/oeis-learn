@@ -457,6 +457,16 @@ control. The live release, scale and workstation gates stay separate.
 - [X] T140 [US4] Exercise missing, misdirected and damaged references, transaction rollback, restart, physical rewrite, recovery and revocation. Check both readers and checkpoint evidence against the original importer. Run the full local CPU suites.
 - [X] T141 [US1] Repeat the counterbalanced integrated CPU comparison using `scripts/profile_storage.py` and `scripts/compare_storage.py`. Include donor, review and replay, charge shared objects once, and document the new costs, uncertainty and outstanding gates in `import.md` and `results.md`.
 
+### Repack and reactivate the installed publication
+
+Continue on disposable CPU copies with compact SQLite leading. Retain the
+sharded comparison for parity. The T022 and T089 holds still apply.
+
+- [X] T142 [US2] Replace the test-only rewrite with verified, copy-out maintenance of installed saves. Exercise two repacks, pending work, changed pages, interrupted publication, both resumable saves, older replay and source immutability in `tests/test_storage_conversion.py`.
+- [X] T143 [US2] Activate a changed catalog directly from an installed compact save through the staged writer and resolver. Check shared proposals, live and historical recipients, revoked rewrites, prefix restart and two successive epochs against the control in `tests/test_installed_evidence.py` and `tests/test_storage_conversion.py`.
+- [ ] T144 [US1] Observe allocated space across direct preview, apply, cold verification, next save, repacks and later activation on private CPU cuts. Count overlapping inputs, retained assets, private scratch, deleted files and recovery images by device. Check first-page work and distinguish sampled peaks from operational bounds.
+- [ ] T145 [US1] Run installed CPU validation and record the measured peaks, residual risks, reproducible commands and remaining acceptance work in `import.md` and `results.md`. Keep release and workstation decisions separate.
+
 ### Scale and forecast
 
 - [ ] T127 [US2] Drive T123 and T124 independently from the same format-6 source in `scripts/profile_storage.py`. Check export, order, target decisions and next learner step, then reconcile retained and peak bytes on the 401,000-event fixture and held-out cuts. After authorization, measure import, point and page reads, aggregate scans, review, save and restore under the [comparison protocol](contracts/measurement.md#sqlite-and-parquet). Charge indexes, temporary and small files, replicas and spill. Preserve any rejected layout's evidence.

@@ -71,11 +71,12 @@ def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, si
     guest = bytes(_native.guest_bytes())
     db.execute("INSERT OR IGNORE INTO guests VALUES(?,?)", (digest(guest), guest))
     binding, lineage, passed = identity_check(prompt, length if occurrence is None else list(occurrence.pairs()))
-    passed.update(possible_extension={"index": str(length), "value": str(length)})
+    if passed["source_end"] and passed["matched"] < 10_001:
+        passed.update(possible_extension={"index": str(length), "value": str(length)})
     failed = dict(passed, eligible=False, matched=1, executed=2, held_out=0, band=None,
                   stop_reason="mismatch", source_end=False, checked_indices=["0", "1"],
                   first_failure=dict(index="1", expected="1", actual="0", error=None))
-    del failed["possible_extension"]
+    failed.pop("possible_extension", None)
     cutoff = str(max(40, length + 1))
     rows = [(1, BRANCH, [cutoff, "2"], passed, 1), (1, IDENTITY, [], passed, 1),
             (1, "(program (return (int 0)))", [], failed, 0),
@@ -83,7 +84,7 @@ def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, si
             (2, BRANCH, [cutoff, "1"], passed, 0)]
     rows.extend((2, BRANCH, [cutoff, str(i+3)], passed, 0) for i in range(additional))
     if occurrence is not None:
-        del passed["possible_extension"]
+        passed.pop("possible_extension", None)
         rows = [(1, BRANCH, occurrence.offered()["assignment"], passed, int(occurrence.cursor <= 64))]
     entry, revision = prompt["entry"], prompt["revision"]
     terms = encode(prompt["terms"])

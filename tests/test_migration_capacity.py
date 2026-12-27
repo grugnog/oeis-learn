@@ -203,6 +203,10 @@ def test_device_ceiling_includes_simultaneous_images_on_each_device():
     devices = dict(stage="main", work="main", preview="main", temp="sort", python_temp="scratch")
     budgets = capacity.event_budgets(devices, dict(main=6100, sort=1000, scratch=1100), 10, 100, 0, 0, True)
     assert budgets["main"]["next_save"] == dict(fixed_bytes=100, copies=6, bytes_per_event=100)
+    # A compact preview retains the resumable database while independently
+    # rebuilding and indexing a copy. Sealing renames the copy into the stage.
+    assert budgets["main"]["index"]["copies"] == 4
+    assert budgets["main"]["seal"]["copies"] == 2
     assert budgets["sort"]["index"]["bytes_per_event"] == 50
     assert budgets["scratch"]["restore"]["bytes_per_event"] == 110
 
@@ -235,3 +239,45 @@ def test_migration_forecast_charges_late_work_fixed_phases_and_real_peaks():
     progress = Progress()
     progress.forecast = report
     assert progress.forecast_fields(9999)["estimate_overrun_s"] > 0
+
+
+def test_peak_charges_open_scratch_once_and_keeps_simultaneous_totals(tmp_path):
+    import os
+    from scripts.storage_peak import capture, observe
+
+    if not os.path.isdir("/proc/self/fd"):
+        pytest.skip("Linux scratch observer")
+    key = str(tmp_path.stat().st_dev)
+    old, scratch = tmp_path/"source", tmp_path/"scratch"
+    old.mkdir()
+    scratch.mkdir()
+    image = old/"archive.sqlite"
+    image.write_bytes(b"a" * 16384)
+    alias = old/"second"
+    alias.hardlink_to(image)
+    cost = image.stat().st_blocks * 512
+    root = dict(source=old, scratch=scratch)
+    with (scratch/"journal").open("wb") as fd:
+        fd.seek(131072)
+        fd.write(b"x")
+        fd.flush()
+        allocated = os.fstat(fd.fileno()).st_blocks * 512
+        before = capture(root, os.getpid())[key]
+        assert before["allocated"] == cost + allocated
+        assert before["logical"] == 16384 + 131073
+        (scratch/"journal").unlink()
+        with os.fdopen(os.dup(fd.fileno()), "wb"):
+            removed = capture(root, os.getpid())[key]
+            assert removed["deleted"] == allocated
+            assert removed["allocated"] == before["allocated"]
+            assert removed["logical"] == before["logical"]
+    assert capture(root, os.getpid())[key]["deleted"] == 0
+    with observe(root) as (mark, result):
+        mark("copy")
+        current = scratch/"partial"
+        current.write_bytes(b"b" * 16384)
+        mark("restore")
+        current.unlink()
+    assert result["copy"][key]["peak"]["allocated"] == cost*2
+    assert result["restore"][key]["additional"] == 0
+    assert result["restore"][key]["last"]["allocated"] == cost

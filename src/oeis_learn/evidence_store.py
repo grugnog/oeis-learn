@@ -71,9 +71,12 @@ def _split(record, guest, extra, layout):
     binding = data.pop("binding")
     wasm, meta = _wire(binding)
     qualification = data.pop("qualification").copy()
-    positions = encode(qualification.pop("checked_indices"))
-    if layout != "inline":
-        positions = _native.pack_positions(positions)
+    # Current checks carry sealed coverage. A missing position list and
+    # an explicit empty format-6 list have different meanings.
+    positions = {}
+    if "checked_indices" in qualification:
+        raw = encode(qualification.pop("checked_indices"))
+        positions["layout"] = raw if layout == "inline" else _native.pack_positions(raw)
     history = data.pop("history")
     prompt = data.pop("prompt")
     envelope = json.loads(extra)
@@ -83,7 +86,7 @@ def _split(record, guest, extra, layout):
         for k in names:
             del envelope[k]
         extra = [envelope, names]
-    shared = dict(wasm=wasm, guest=guest, binding=meta, layout=positions, qualification=encode(qualification),
+    shared = dict(wasm=wasm, guest=guest, binding=meta, **positions, qualification=encode(qualification),
                   prompt=encode(prompt), proof=encode(result))
     detail = dict(selection=_factor(history, binding))
     if "origin" in data:
@@ -95,9 +98,10 @@ def _split(record, guest, extra, layout):
             raise ValueError("changed publication binding")
         offer, = body.pop("proposals")
         offer = offer.copy()
-        if proposal != offer["id"] or offer["rng_ref"] != key[0]:
+        owner = data.get("comparison_owner", key[0])
+        if proposal != offer["id"] or offer["rng_ref"] != owner:
             raise ValueError("changed attestation owner")
-        if offer.pop("run") != f"reattest/{key[0]}/{offer['prompt']['entry']}":
+        if offer.pop("run") != f"reattest/{owner}/{offer['prompt']['entry']}":
             raise ValueError("invalid attestation run identity")
         del offer["id"], offer["rng_ref"], body["seal"], body["evaluation"]
         if "rewrite" in offer:
@@ -112,7 +116,8 @@ def _split(record, guest, extra, layout):
             evidence_parquet.factor(detail, key[2], prompt, result)
     elif layout == "inline":
         for field in ("layout", "qualification", "prompt"):
-            detail[field] = json.loads(shared.pop(field))
+            if field in shared:
+                detail[field] = json.loads(shared.pop(field))
     else:
         shared.update({k: encode(v) for k, v in detail.items()})
         detail = {}
@@ -136,8 +141,9 @@ def _join(row, objects, proposal, evaluation):
     binding = decoded("binding")
     binding["executable"]["wasm"] = list(raw("wasm"))
     check = decoded("qualification")
-    check["checked_indices"] = (inline["layout"] if "layout" in inline else
-                                json.loads(_native.unpack_positions(raw("layout"))))
+    if "layout" in inline or "layout" in refs:
+        check["checked_indices"] = (inline["layout"] if "layout" in inline else
+                                    json.loads(_native.unpack_positions(raw("layout"))))
     data = dict(data, binding=binding, qualification=check, prompt=decoded("prompt"),
                 history=_restore(decoded("selection"), binding))
     decision = decoded("proof")
@@ -148,7 +154,8 @@ def _join(row, objects, proposal, evaluation):
         if isinstance(inline.get("proposal"), list):
             evidence_parquet.expand(inline, key[2], data["prompt"], decision)
         offer = decoded("proposal")
-        offer.update(id=proposal.hex(), run=f"reattest/{key[0]}/{offer['prompt']['entry']}", rng_ref=key[0])
+        owner = data.get("comparison_owner", key[0])
+        offer.update(id=proposal.hex(), run=f"reattest/{owner}/{offer['prompt']['entry']}", rng_ref=owner)
         if "rewrite" in offer:
             offer["rewrite"] = _restore(offer["rewrite"], binding)
         batch = dict(decoded("publication"), evaluation=evaluation.hex(), proposals=[offer], binding=binding)
@@ -292,18 +299,19 @@ def _validate(record, target):
         batch, proposal = prepared
         offer, = batch["proposals"]
         if (data["revoked"] or batch["binding"] != data["binding"] or offer["id"] != proposal
-                or offer["rng_ref"] != identity or list(batch["checks"]) != [entry] or offer["solver"] != "reattest"):
+                or offer["rng_ref"] != data.get("comparison_owner", identity)
+                or list(batch["checks"]) != [entry] or offer["solver"] != "reattest"):
             raise ValueError("invalid prepared attestation")
         publication._validate(batch, target.publisher.snapshot, target.publisher.epoch)
 
 
-def _verify(db, root, layout, pins, shard_groups, *, inputs=None, target=None, sink=None):
+def _verify(db, root, layout, pins, shard_groups, *, inputs=None, target=None, sink=None, pinned=None):
     if db.execute("PRAGMA foreign_key_check").fetchone() or db.execute("PRAGMA quick_check").fetchone() != ("ok",):
         raise ValueError("broken evidence references")
     chain = sha256(pins).digest()
     total = 0
     count, = db.execute("SELECT count(*) FROM evidence_blocks").fetchone()
-    with closing(evidence_parquet.Groups(root)) as groups:
+    with (nullcontext(pinned) if pinned is not None else closing(evidence_parquet.Groups(root))) as groups:
         for number in range(1, count+1):
             records, expected = _read_block(db, root, number, layout, first_expected=total+1,
                                             groups=groups, shard_groups=shard_groups, blocks=count)
@@ -348,6 +356,10 @@ def _paths(layout, count):
 
 def _inputs(source, target):
     current = bytes(_native.guest_bytes())
+    if source.publisher:
+        for event in migration._active_events(source):
+            yield migration._task(event, target, current), event[2], "{}"
+        return
     pages = _native.MigrationReader(source.db, source.receipt["generation"], source.receipt["catalog_revision"],
                                     source.bundle["admission_order"])
     try:
@@ -406,8 +418,11 @@ def _build(db, root, source, target, pins, layout, rows, shard_groups, fault, re
           or db.execute("SELECT domain,pins,layout FROM evidence_session").fetchone() != (DOMAIN, pins, layout)):
         raise ValueError("changed evidence pins")
     tasks = _inputs(source, target)
-    expected, = source.db.execute("SELECT count(*) FROM clean_events WHERE generation<=?",
-                                  (source.receipt["generation"],)).fetchone()
+    if source.publisher:
+        expected = source.evidence.report["events"] + _native.live_occurrences(source.db)
+    else:
+        expected, = source.db.execute("SELECT count(*) FROM clean_events WHERE generation<=?",
+                                      (source.receipt["generation"],)).fetchone()
     progress.begin("checking_committed_blocks")
     committed, number, chain = _verify(db, root, layout, pins, shard_groups, inputs=tasks, target=target, sink=sink)
     if sink is not None:
@@ -551,7 +566,15 @@ class Reader:
         return _read_block(self.db, self.root, number, self.layout, groups=self.groups,
                            blocks=self.report["blocks"], shard_groups=self.report["shard_groups"], **kwargs)
 
-    def _stream(self):
+    def verify(self):
+        """Recompute every ordered block on the pinned installed replica."""
+        pins, = self.db.execute("SELECT pins FROM evidence_session").fetchone()
+        total, blocks, chain = _verify(self.db, self.root, self.layout, pins, self.report["shard_groups"],
+                                       pinned=self.groups)
+        if (total, blocks, chain.hex()) != (self.report["events"], self.report["blocks"], self.report["chain"]):
+            raise ValueError("changed installed evidence chain")
+
+    def envelopes(self):
         first = 1
         for i in range(1, self.report["blocks"]+1):
             rows, _ = self._block(i, first_expected=first)
@@ -561,11 +584,11 @@ class Reader:
             raise ValueError("wrong sealed occurrence count")
 
     def records(self):
-        for record, _, _ in self._stream():
+        for record, _, _ in self.envelopes():
             yield record
 
     def originals(self):
-        for (key, data, _, _), guest, extra in self._stream():
+        for (key, data, _, _), guest, extra in self.envelopes():
             yield key, data, guest, extra
 
     def page(self, ordinals, *, budget=LIMIT):

@@ -244,13 +244,9 @@ def _sample(source, width=32, *, scratch_dir=None):
             if table == "historical_audits":
                 total += db.execute("SELECT count(*) FROM historical_audits").fetchone()[0]
             else:
-                # Re-attestations already have a historical occurrence. Count
-                # the remaining origins times their recipients without
-                # materializing the cross product or repeating a large payload.
-                live_links, = db.execute("""SELECT coalesce(sum((SELECT count(*) FROM recipient_verdicts v
-                        WHERE v.evaluation=f.evaluation)),0)
-                    FROM origin_summary a JOIN fitted_proposals f ON f.id=a.proposal
-                    WHERE a.solver!='reattest'""").fetchone()
+                from . import _native
+
+                live_links = _native.live_occurrences(db)
                 total += live_links
             for key in window_ids(db, table, width):
                 if table == "recipient_verdicts" and not db.execute("""SELECT 1 FROM recipient_verdicts v
@@ -356,10 +352,13 @@ def _phases(image, assets, learner, prompts, staged, *, journal=0):
     """Additional bytes relative to OLD. A rename never needs a second copy."""
     stage = image + learner + prompts if staged else 0
     installed = 2*image + learner + prompts + assets
+    # Keep the last resumable image until the independent working copy
+    # has become the durable stage. The rename incurs no third image.
+    private = image if staged else 0
     steps = {
-        "rebuild": dict(preview=image+prompts+journal, temp=image),
-        "index": dict(preview=image+prompts+journal, temp=2*image),
-        "seal": dict(stage=stage),
+        "rebuild": dict(preview=private+image+prompts+journal, temp=image),
+        "index": dict(preview=private+image+prompts+journal, temp=2*image),
+        "seal": dict(preview=private, stage=stage),
         "backup": dict(stage=stage, work=2*image+learner+prompts+journal),
         "rollback_copy": dict(stage=stage, work=installed),
         "restore": dict(stage=stage, work=installed+image, temp=image, python_temp=image),

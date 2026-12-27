@@ -9,8 +9,9 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 
 import torch
@@ -179,6 +180,52 @@ def _current(root, stack, progress=None):
     return source
 
 
+def _installed_assets(source, *, verify):
+    """Keep the predecessor replayable even after a second catalog activation."""
+    root = source.root
+    record = _asset(source, "migration.json").read_bytes()
+    report = json.loads(record)
+    digest = report.pop("digest")
+    if (evidence.receipt_key(migration_stage._domain(report), encode(report)) != digest
+            or encode(dict(report, digest=digest)) != record
+            or report["storage"]["inventory"] != source.evidence.report
+            or report["target"]["epoch"] != source.receipt["epoch"]):
+        raise ValueError("inconsistent predecessor migration receipt")
+    _asset(source, "publisher.lock")
+    previous = Path("history") / f'epoch-{report["source"]["epoch"]}'
+    pinned = {previous/name: value for name, value in report["rollback"]["assets"].items()}
+    pinned.update({Path(name): value for name, value in report["stage"]["files"].items()
+                   if name.startswith("prompts/")})
+    for path, expected in pinned.items():
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError("invalid predecessor asset path")
+        _asset(source, path)
+        if source.assets[str(path)] != expected:
+            raise ValueError("changed retained predecessor asset")
+
+    points = state.RecoveryPoints(root)
+    for i, marker in enumerate(points._records()):
+        generation = int(marker.name[:16])
+        if generation == source.receipt["generation"]:
+            continue  # The authenticated head has already been pinned by _current.
+        if verify:
+            with points._select(generation, require_learner=i < 2) as (row, publisher, _, _):
+                publisher.evidence.verify()
+        else:
+            row = points._marker(marker)
+        work = points.root/row["work"]
+        images = [work] if work.is_file() else checkpoint_pages.segments(work)
+        score = points.scoring_path(row)
+        if verify and score != points.learner_path(row):
+            points._read_compact(row, score)
+        elif verify and i >= 2:
+            points._load_learner(row)
+        for path in chain((marker, score), points.evidence_paths(row), images):
+            relative = path.relative_to(root)
+            if str(relative) not in source.assets:
+                _asset(source, relative)
+
+
 @contextmanager
 def _read(root, progress=None):
     current = (root / "recovery").is_dir()
@@ -259,14 +306,14 @@ _ORIGINAL = ("attempt", "binding", "history", "origin", "model_version", "rule",
              "guest_sha256", "decision", "comparisons")
 
 
-def audit_data(db, raw, *, reader=None, identity=None, records=None):
+def audit_data(db, raw, *, reader=None, identity=None, occurrence=None):
     data = json.loads(raw)
     if "evidence_ordinal" in data:
         if reader is None:
             raise ValueError("missing installed evidence reader")
         ordinal = data["evidence_ordinal"]
-        if records is not None:
-            position, record = next(records, (None, None))
+        if occurrence is not None:
+            position, record = occurrence
         else:
             position, record = ordinal, reader.page([ordinal])[0]
         if position != ordinal or record is None or record[0][0] != identity:
@@ -275,8 +322,20 @@ def audit_data(db, raw, *, reader=None, identity=None, records=None):
         from .migration_evidence import projection
 
         restored = dict(original, checkpoint=result.get("checkpoint"), coverage=result["coverage"])
-        if data != projection(restored, ordinal):
+        owner = restored.get("comparison_owner", identity)
+        indexed = restored if identity == owner else dict(restored, history=None, original_ref=owner)
+        if data != projection(indexed, ordinal):
             raise ValueError("changed installed audit projection")
+        if identity != owner and occurrence is None:
+            # Point review needs the owner's comparisons. An ordered activation
+            # already emits them with the owner, once per origin.
+            saved = db.execute("SELECT ordinal FROM historical_audits WHERE id=?", (owner,)).fetchone()
+            if not saved:
+                raise ValueError("missing historical original")
+            original, = reader.page([saved[0]])
+            if original[0][0] != owner or original[1].get("comparison_owner") != owner:
+                raise ValueError("invalid historical original")
+            restored.update({key: original[1][key] for key in _ORIGINAL if key in original[1]})
         return restored
     if owner := data.pop("original_ref", None):
         row = db.execute("SELECT data FROM historical_audits WHERE id=?", (owner,)).fetchone()
@@ -329,10 +388,17 @@ def _active_events(source):
     if previous:
         last = None
         reader = getattr(source, "evidence", None)
-        records = enumerate(reader.records(), 1) if reader is not None else None
+        records = enumerate(reader.envelopes(), 1) if reader is not None else None
         for row in _source_rows(db, """SELECT rowid,id,generation,entry,representative,data,verdict
                 FROM historical_audits WHERE rowid>=? ORDER BY rowid LIMIT ?"""):
-            data = audit_data(db, row[4], reader=reader, identity=row[0], records=records)
+            occurrence = None
+            if records is not None:
+                position, envelope = next(records, (None, None))
+                if envelope is None:
+                    raise ValueError("missing installed occurrence")
+                audit, original_guest, _ = envelope
+                occurrence = position, audit
+            data = audit_data(db, row[4], reader=reader, identity=row[0], occurrence=occurrence)
             prior = row[5]
             if prior:
                 if prior != last:
@@ -344,7 +410,9 @@ def _active_events(source):
                     raise ValueError("incompatible historical attestation")
                 data.update(qualification=check, prompt=record["prompt"],
                             revoked=revoked or data.get("revoked", False))
-            yield row[:4], data, guest if data["guest_sha256"] == guest_id else b"", data.get("revoked", False)
+            if records is None:
+                original_guest = guest if data["guest_sha256"] == guest_id else b""
+            yield row[:4], data, original_guest, data.get("revoked", False)
         if records is not None and next(records, None) is not None:
             raise ValueError("missing historical audit")
     _, offers, _ = db.publication_tables()
@@ -541,7 +609,7 @@ def _write(records, publisher, writer, progress, total, *, totals=None, proofs=N
                     or batch["proposals"][0]["rng_ref"] != data.get("comparison_owner", identity)
                     or batch["proposals"][0]["solver"] != "reattest"):
                 raise ValueError("incompatible prepared attestation")
-            history = encode(writer.selection(data["history"]) if integrated else data["history"])
+            history = encode(writer.selection(data["history"], proposal) if integrated else data["history"])
             progress.check("selection", migration_capacity.write_budget(len(history) + len(encode(batch))))
             publication._insert(writer.db, "selection_history",
                                 dict(proposal=proposal, history=history.decode()))
@@ -726,9 +794,9 @@ def _prepare(source, target, destination, archive_transfer, *, workers, progress
                    independent_draw_rate=report["rate"],
                    archive_transfer=transfer if archive_transfer is None else archive_transfer)
     with compact.publication_transaction(db):
-        if source.publisher:
-            rewrite_failures.inherit_quarantine(source, target)
         if history is None:
+            if source.publisher:
+                rewrite_failures.inherit_quarantine(source, target)
             history = _rebuild(source, target, _native.CatalogReader(str(target.catalog)),
                                workers=workers, progress=progress)
         else:
@@ -959,13 +1027,15 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
     progress.guard = guard
     progress.role = "work" if digest is not None else "preview"
     with _read(root, progress) as source, ExitStack() as stack:
-        if layout and source.publisher:
-            raise ValueError("expected a stopped format-6 publication")
+        if layout and source.publisher and source.evidence is None:
+            raise ValueError("expected a stopped format-6 publication or installed evidence")
         _predecessor(source, previous_catalog, destination)
         migration_capacity.scratch_paths(source.previous_root)
         if stage is not None:
             stage = migration_stage.location(stage, source, catalog, destination,
                                              creating=digest is None, inspect_only=True)
+        if source.evidence is not None and estimate:
+            _installed_assets(source, verify=False)
         if estimate:
             progress.begin("estimate")
             return migration_capacity.assess(source, catalog, guard, staged=stage is not None)
@@ -974,6 +1044,9 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
             return dict(operation="activate", status="blocked", pending=dict(blockers=early),
                         rollback=dict(assets=source.assets),
                         advice="drain work or cancel pending requests, save and preview again")
+        if source.evidence is not None and stage:
+            source.evidence.verify()
+            _installed_assets(source, verify=True)
         if digest is None or stage is None:
             rollback = sum((root / name).stat().st_size for name in source.assets)
             required = Counter(work=rollback)
@@ -1028,12 +1101,18 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
                     settings = migration_stage.storage_settings(layout, rows or 128, shard_groups or SHARD_GROUPS)
                     context = dict(destination=str(destination), stage=str(stage), catalogs=catalogs,
                                    archive_transfer=archive_transfer, state=str(source.root))
-                    with archive_reader.native_source(source) as native:
+                    if source.publisher:
+                        # Check every resumed occurrence against the inherited block list.
+                        with compact.publication_transaction(target.db):
+                            rewrite_failures.inherit_quarantine(source, target)
+                    owner = nullcontext(source) if source.publisher else archive_reader.native_source(source)
+                    with owner as native:
                         history, inventory, scratch = migration_evidence.build(
                             native, target, stage, context, settings, progress, workers, resume, fault, stack)
                     # The native cursor owns a materialized result. Hand the
                     # template stream back only after its source handles close.
-                    source.db = stack.enter_context(closing(archive_reader.immutable_image(root/"archive.sqlite")))
+                    if not source.publisher:
+                        source.db = stack.enter_context(closing(archive_reader.immutable_image(root/"archive.sqlite")))
                 report, summary = _prepare(source, target, destination, archive_transfer,
                                            workers=workers, progress=progress, history=history)
                 if layout:
