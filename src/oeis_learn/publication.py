@@ -373,12 +373,18 @@ class Publisher:
         with publication_transaction(self.db):
             return training_snapshot.CurrentTraining(self.db, self.snapshot, self.epoch, self.generation)
 
-    def changed_entries(self, since):
-        if type(since) is not int or not 0 <= since <= self.generation:
+    def _changed_keys(self, since, generation):
+        if type(since) is not int or not 0 <= since <= generation:
             raise ValueError("invalid membership generation")
-        return [entry for entry, in self.db.execute("""SELECT DISTINCT v.entry
-            FROM membership_events m JOIN recipient_verdicts v ON v.id=m.verdict
-            WHERE m.generation>? AND m.kind!='repeat' ORDER BY v.entry""", (since,))]
+        # Start with the generation index even when a large catalog would
+        # otherwise tempt SQLite to scan in entry order for DISTINCT.
+        return self.db.execute("""SELECT DISTINCT v.entry,e.structure
+            FROM membership_events m CROSS JOIN recipient_verdicts v ON v.id=m.verdict
+            CROSS JOIN fitted_evaluations e ON e.id=v.evaluation
+            WHERE m.generation>? AND m.kind!='repeat' ORDER BY v.entry,e.structure""", (since,)).fetchall()
+
+    def changed_entries(self, since):
+        return list(dict.fromkeys(entry for entry, _ in self._changed_keys(since, self.generation)))
 
     def advance_training(self, view):
         """Refresh once between draws and return the affected entries and prior members."""
@@ -391,10 +397,11 @@ class Publisher:
         with publication_transaction(self.db):
             # An origin-only change invalidates outstanding decisions but
             # does not create another opportunity to train.
-            changed = self.changed_entries(view.generation) if generation != view.generation else ()
+            keys = self._changed_keys(view.generation, generation) if generation != view.generation else []
+            changed = list(dict.fromkeys(entry for entry, _ in keys)) if keys else ()
             prior = view.examples.keys() & changed
-            entries = sorted(set(changed).union(lineage)) if lineage else changed
-            view.refresh(entries, generation)
+            keys.extend(lineage)
+            view.refresh(keys, generation)
             return changed, prior
 
     def roots(self):

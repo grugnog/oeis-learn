@@ -169,6 +169,7 @@ pub(crate) use bindings::{register, Gate};
 mod bindings {
     use super::super::{
         history,
+        membership::Key,
         store::{sqlite_error, Store},
     };
     use super::*;
@@ -271,13 +272,13 @@ mod bindings {
             }
         }
 
-        #[pyo3(signature=(store,generation,entries=None))]
+        #[pyo3(signature=(store,generation,keys=None))]
         fn refresh(
             &mut self,
             py: Python<'_>,
             store: &Store,
             generation: i64,
-            entries: Option<Vec<String>>,
+            mut keys: Option<Vec<Key>>,
         ) -> PyResult<Vec<Example>> {
             py.detach(|| {
                 store.with_db(|db| {
@@ -289,10 +290,14 @@ mod bindings {
                     {
                         return Err(PyValueError::new_err("stale training snapshot"));
                     }
-                    let delta = Projection::read(db, entries.as_deref())?;
+                    if let Some(keys) = &mut keys {
+                        keys.sort_unstable();
+                        keys.dedup();
+                    }
+                    let delta = Projection::read(db, keys.as_deref())?;
                     let result = delta.by_entry.values().flatten().map(example).collect();
-                    if let Some(entries) = entries {
-                        self.rows.replace(&entries, delta)?;
+                    if let Some(keys) = keys {
+                        self.rows.replace(&keys, delta)?;
                     } else {
                         self.rows = delta;
                     }
@@ -302,7 +307,7 @@ mod bindings {
             })
         }
 
-        fn lineage_changes(&mut self, py: Python<'_>, store: &Store) -> PyResult<Vec<String>> {
+        fn lineage_changes(&mut self, py: Python<'_>, store: &Store) -> PyResult<Vec<Key>> {
             py.detach(|| store.with_db(|db| Ok(self.rows.lineage_changes(db)?)))
         }
 

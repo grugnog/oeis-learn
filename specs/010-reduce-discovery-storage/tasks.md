@@ -20,11 +20,10 @@ tasks cover their original scope only. The [five-save comparisons](live.md)
 and [calibration](validation.md) provide diagnostic evidence. They do
 not qualify a candidate. Keep the format-6 source and its producing reader.
 
-**Next work.** Start with [Phase 12](#phase-12--retention-and-archive-layout).
-It revises the retention policy for future writes and extends the
-Phase 11 pilots. It leaves prior checkmarks scoped to their original tests.
-Implement the overlapping tasks together and check off each only after
-its own tests pass.
+**Current work.** [Phase 13](#phase-13--sharded-history-and-incremental-training)
+builds on the Phase 12 retention policy and installed Phase 11 pilots.
+Earlier checkmarks remain scoped to their own evidence. The outstanding
+workstation and acceptance tasks below are separate.
 
 **Revised 2026-12-27.** Production still runs Spec 007 format 6.
 The only incoming migration is **format 6 directly to Spec 010**.
@@ -638,3 +637,26 @@ The remaining conditions are separate from local parity.
   authorized workstation conversion, cold restore and rollback.
 - T083 and T175 follow acceptance. Keep the working producer, existing
   readers and experimental controls separate until then.
+
+## Phase 13 — Sharded history and incremental training
+
+**Scope.** Develop SQLite with sharded Parquet on disposable copies, using
+compact SQLite as the control. Keep one live writer and the same publication,
+credit, proposal, training, recovery and authorization rules. This is local
+implementation and diagnosis under T089. T022 and the release gates remain
+open. No production conversion, workstation run or new default in this phase.
+
+**Independent tests.** Start with T176. T177–T180 may then proceed in
+parallel on disjoint files, each starting with its own failing or differential
+test. T181 uses only the frozen analysis process. T182–T184 combine the
+changes. Do not run timed trials alongside builds, other tests or agents.
+
+- [X] T176 [US5] Check the matched format-6 evidence, last HIP trace and earlier CPU prototypes against the [plan](plan.md), [contracts](contracts/measurement.md#sqlite-and-parquet) and [retention decisions](contracts/retention.md). Freeze the control, cases, measurement boundaries and work comparisons before timing.
+- [X] T177 [P] [US2] In `tests/test_storage_loading.py` and `tests/test_installed_evidence.py` cover exact donor refits, wrong owners, stale segments and eviction. In `evidence_store.py`, `evidence_parquet.py` and `retained.py` resolve just the authenticated selection for an already bound donor, reuse bounded open shard readers, and retain full verification for repair, export and restart. Never copy hidden outcomes into edits.
+- [X] T178 [P] [US3] In `tests/test_training_snapshot.py` compare incremental and complete projections across competing suppliers, rollback, withdrawals, restoration and origin-only changes. Patch only affected entry and structure keys in `discovery/membership.rs`, `discovery/learning.rs`, `training_snapshot.py` and `publication.py`. Preserve sorted choices, validation, draw order, RNG, step receipts and the next update.
+- [X] T179 [P] [US3] In `tests/test_qualification_totals.py` and monitor tests compare independent maxima and all band transitions against current support. In `qualification.py` and `evaluation.py` maintain exact transaction-local changes across all eligible alternatives, withdrawal, conflict, rollback and reopen. Rebuild derived state without adding permanent history.
+- [X] T180 [P] [US3] In `tests/test_publication.py` trace work on a new structure for a previously solved entry. In `discovery/publication.rs` avoid the competition query only when the exact key has no incumbent. Exercise normal competition, re-attestation, withdrawal, re-entry and counters.
+- [ ] T181 [P] [US5] Extend the existing private `scripts/evidence_queries.py` and storage comparison tests for exact Parquet summary columns, duplicate or stale rows and indexed SQLite parity. Keep DuckDB and its local extension optional and isolated. Record the ClickHouse, larger row group, sort order and aggregate alternatives.
+- [ ] T182 [US5] Exercise `operation_probe.py` on installed compact and hybrid saves with selectable group and shard sizes. Preserve the expanded comparison. Check work, reordered trials, learner proof, independent restore and allocation. Check that the diagnostic trace counts actual rows refreshed.
+- [ ] T183 [US5] Compare the integrated changes with the pinned build on isolated CPU fixtures including first support, sparse and concentrated winners, bursts and redelivery. Repeat close results in both orders, investigate regressions, and separate donor, active, summary and historical costs. Record limitations in `results.md`.
+- [ ] T184 [US4] Run the installed CPU suites in `tests/README.md`, native checks, recovery, analytical joins, CLI and offline kernels. Update the plan and quickstart, remove temporary code and document remaining rollout conditions.

@@ -173,12 +173,31 @@ copy opens for every arm. Pair zero is a warm-up and each subsequent
 pair reverses the order. The default is eight measured pairs per case.
 Run more pairs with `--pairs` and an even count.
 
+For the hybrid comparison, install the optional `test-storage` dependencies
+and use fresh paths for each group size. Both arms use compact active
+tables. Only the hybrid uses Parquet for immutable detail.
+
+```bash
+for rows in 64 256; do
+  PYTHONPATH="$PWD/tests:$PWD${PYTHONPATH:+:$PYTHONPATH}" \
+    python specs/010-reduce-discovery-storage/operation_probe.py \
+      "$fresh_directory-$rows" --sharded --rows "$rows" --shard-groups 2 --pairs 2
+done
+```
+
+This short run covers both orders. Use more pairs for close timings.
+The byte limit on each group still applies. Check `copies`, `segments`,
+`discovery_bytes` and `installed_bytes` after the second save. These are
+local allocated bytes, excluding the original source and staging directory.
+The separate optional DuckDB analysis requires the local SQLite scanner
+and works only on sealed, explicitly listed files. Training uses neither.
+
 Each result file contains the two work digests and individual wall and
 process CPU nanoseconds in `wall_cpu_ns`. Check for the complete set of
 pairs. Compare each operation within each fixture, reporting both orders
 and the tail. Historical review and donor selection exercise different
 reads. Keep them separate. The additional `history_miss` timing repeats
-the same review requests with the reader's split-block cache cleared
+the same review requests with the split-block and shard reader caches cleared
 outside the measured calls. It checks every review result against its
 first digest. The OS page cache and decimal strings stay warm. Use
 `--pairs 16` for the latest comparison. The probe excludes solver and worker time
@@ -223,7 +242,9 @@ Run the [layout comparison](contracts/measurement.md#sqlite-and-parquet)
 on two fresh disposable copies. Set `OLD` to a stopped format-6 fixture and
 `CATALOG` to the authenticated target catalog. Supply the original catalog
 when required by the pinned migration options. Set `WORK` to a private directory with ample space.
-Use the same shell for subsequent steps.
+Use the same shell for subsequent steps. For the second copy, repeat
+with a fresh scratch directory and `--layout parquet` in place of
+`--layout sqlite`. Keep the stage and destination distinct for each arm.
 
 ```bash
 : "${OLD:?}" "${CATALOG:?}" "${WORK:?}"

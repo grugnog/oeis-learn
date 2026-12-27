@@ -305,24 +305,28 @@ def test_original_bands_measure_complete_sources_across_all_boundaries():
 
 
 def test_track_actual_entry_transitions_once_even_with_alternatives():
-    import sqlite3
     from contextlib import closing
-    from oeis_learn import qualification
+    from oeis_learn import _native, compact, qualification
 
-    with closing(sqlite3.connect(":memory:")) as db:
+    with closing(_native.Store(":memory:")) as db:
+        db.executescript(compact.CURRENT_SCHEMA)
         db.executescript("""
-            CREATE TABLE current_support(entry TEXT, verdict TEXT);
-            CREATE TABLE recipient_verdicts(id TEXT, result TEXT);
-            CREATE TABLE qualification_changes(key TEXT PRIMARY KEY, n INTEGER NOT NULL CHECK(n>=0));
-            INSERT INTO current_support VALUES('A','a'), ('A','b'), ('B','c');
-            INSERT INTO recipient_verdicts VALUES('a','{"matched":10000}'),('b','{"matched":99}'),
-                                                  ('c','{"matched":100000}');
+            INSERT INTO recipient_sources VALUES('A','[]','{}'),('B','[]','{}');
+            INSERT INTO fitted_evaluations VALUES('a','v','p','r','{}','t'),('b','v','p','r','{}','t'),
+                                                  ('c','v','p','r','{}','t');
+            INSERT INTO fitted_proposals SELECT id,id,'{}' FROM fitted_evaluations;
+            INSERT INTO recipient_verdicts VALUES
+                ('a','a','A','a','{"matched":10000,"held_out":1,"eligible":true}','d'),
+                ('b','b','A','b','{"matched":99,"held_out":1,"eligible":true}','d'),
+                ('c','c','B','c','{"matched":100000,"held_out":1,"eligible":true}','d');
+            INSERT INTO current_examples VALUES('A','s','b'),('B','s','c');
         """)
-        with qualification.track_bands(db, ["A", "A", "B"]):
-            db.execute("DELETE FROM current_support WHERE verdict!='b'")
+        with compact.publication_transaction(db), qualification.track_bands(db, ["A", "A", "B"]):
+            db.execute("INSERT INTO membership_events VALUES('a','withdrawal','a',1),('c','withdrawal','c',1)")
+            db.execute("DELETE FROM current_examples WHERE entry='B'")
         assert dict(db.execute("SELECT * FROM qualification_changes")) == dict(losses=1, reclassifications=1)
-        with qualification.track_bands(db, ["A"]):
-            db.execute("INSERT INTO current_support VALUES('A','b')")
+        with compact.publication_transaction(db), qualification.track_bands(db, ["A"]):
+            db.execute("INSERT OR IGNORE INTO recipient_verdicts SELECT * FROM recipient_verdicts WHERE id='b'")
         assert dict(db.execute("SELECT * FROM qualification_changes")) == dict(losses=1, reclassifications=1)
 
 

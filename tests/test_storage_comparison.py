@@ -988,6 +988,9 @@ def test_trace_disposable_real_run_and_reject_drift(tmp_path):
     groups = trace["diagnostics"]["groups"]
     assert all(g["phases"]["native_projection"][0] > 0 for g in groups)
     assert groups[-1]["supports"] == 20*16
+    # Each new structure contributes 16 rows. The existing eight structures
+    # and earlier groups must not be read back at the next training draw.
+    assert [g["counters"]["refreshed_rows"] for g in groups] == [4*16]*3
     for key in ("replay", "demand", "save_ids", "completions", "learner_replay"):
         with pytest.raises(ValueError):
             trace_summary(control, dict(trace, **{key: None}))
@@ -1447,11 +1450,13 @@ def test_analytical_join_rejects_duplicate_and_missing_occurrences(tmp_path):
             db.execute("INSERT INTO evidence_occurrences VALUES(?,?,1,'A',1,'reusable',?,10,?,?)",
                        (n, bytes([n]), 2**54+n, bytes([n]), b"binding"))
 
-    def run(ordinals):
+    def run(ordinals, **changes):
         segment = tmp_path/"part.parquet"
-        pq.write_table(pa.table(dict(ordinal=ordinals, identity=[bytes([n]) for n in ordinals],
-                                     generation=[1]*len(ordinals), entry=["A"]*len(ordinals),
-                                     representative=[1]*len(ordinals))), segment)
+        columns = dict(ordinal=ordinals, identity=[bytes([n]) for n in ordinals],
+                       generation=[1]*len(ordinals), entry=["A"]*len(ordinals),
+                       representative=[1]*len(ordinals), status=["reusable"]*len(ordinals),
+                       matched=[2**54+n for n in ordinals], prefix=[10]*len(ordinals))
+        pq.write_table(pa.table(columns | changes), segment)
         return subprocess.run([sys.executable, "-m", "scripts.evidence_queries"], capture_output=True,
                               text=True, input=json.dumps(dict(database=str(path), files=[str(segment)])))
 
@@ -1462,6 +1467,11 @@ def test_analytical_join_rejects_duplicate_and_missing_occurrences(tmp_path):
     assert json.loads(ok.stdout) == [[1, "reusable", 2, 2**55+3, 20, 2, 1, 1]]
     assert "duplicate evidence" in run([1, 1]).stderr
     assert "unmatched detail" in run([1]).stderr
+    # These swaps preserve the aggregate and identities. Validate each
+    # projected field before trusting a summary from the external files.
+    for changes in (dict(matched=[2**54+2, 2**54+1]), dict(prefix=[9, 11]),
+                    dict(status=["pending", "reusable"]), dict(matched=[None, 2**54+2])):
+        assert "unmatched detail" in run([1, 2], **changes).stderr
 
 
 def test_isolated_evidence_pilot_requires_exact_work_and_measures_both_layouts(tmp_path, stopped_publication):

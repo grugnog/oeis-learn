@@ -182,6 +182,123 @@ def test_incremental_training_view_tracks_only_changed_entries(catalog, tmp_path
             publisher.changed_entries(publisher.generation + 1)
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+def test_training_delta_keeps_other_structures_and_matches_rebuilt_draws(catalog, tmp_path, indexed):
+    from random import Random
+
+    from fixtures.publication import BRANCH, IDENTITY, LONG, SHORT, evaluated
+    from oeis_learn import compact, publication, training_snapshot
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        if indexed:
+            with compact.publication_transaction(db):
+                _native.create_evidence_store(db)
+                db.execute("CREATE TABLE selection_history(proposal TEXT PRIMARY KEY,history TEXT)")
+                compact.enable_active(db)
+                _native.install_occurrences(db)
+        db.execute("CREATE TABLE revoked_proposals(proposal TEXT PRIMARY KEY,witness TEXT)")
+        first = publication.prepare(*evaluate())
+        original = publisher.publish(first)
+        view = publisher.training()
+        entries = view.entry_ids
+        untouched = view.examples[SHORT][IDENTITY]
+
+        # Coalesce several events for the same key, including a winner change.
+        candidate = publication.prepare(*evaluate(2, assignment=["80", "2"]))
+        db.execute("BEGIN")
+        publisher.publish(candidate)
+        db.execute("ROLLBACK")
+        assert publisher.advance_training(view) == ((), ())
+        assert view.support == publisher.training().support
+        fallback = publisher.publish(candidate)
+        winner = publisher.publish(publication.prepare(*evaluate(3, assignment=["80", "1"])))
+        assert publisher.advance_training(view) == ([SHORT, LONG], {SHORT, LONG})
+        assert view.examples[SHORT][IDENTITY] is untouched
+        assert view.support[SHORT, BRANCH] == winner[SHORT]
+        assert list(view.examples[SHORT]) == sorted([IDENTITY, BRANCH])
+
+        # A withdrawal can either reveal another support or remove just one choice.
+        publisher.publish(withdraw=[winner[SHORT], winner[LONG], fallback[LONG]])
+        assert publisher.advance_training(view) == ([SHORT, LONG], {SHORT, LONG})
+        assert view.support[SHORT, BRANCH] == fallback[SHORT]
+        assert list(view.examples[LONG]) == [IDENTITY]
+        assert view.examples[SHORT][IDENTITY] is untouched
+        branch = view.examples[SHORT][BRANCH]
+
+        # Replacing an origin alone grants no new training opportunity.
+        other = publication.prepare(*evaluate(4, origin=LONG))
+        assert publisher.publish(other) == original
+        db.execute("INSERT INTO revoked_proposals VALUES(?,'revoked')", (first["proposals"][0]["id"],))
+        assert publisher.advance_training(view) == ((), set())
+        assert view.examples[SHORT][BRANCH] is branch
+        assert view.origins[SHORT, IDENTITY] == other["proposals"][0]["id"]
+        rebuilt = publisher.training()
+        assert view.entry_ids is entries and entries == rebuilt.entry_ids
+        assert view.generation == rebuilt.generation
+        assert view.examples == rebuilt.examples
+        assert view.support == rebuilt.support and view.origins == rebuilt.origins
+
+        rng, control = Random(7), Random(7)
+        sizes = (8, 8, 8, 8)
+        _, expected = rebuilt.sample_batch(control, sizes, 0)
+        ticket, rows = view.sample_batch(rng, sizes, 0)
+        assert rows == expected and rng.getstate() == control.getstate()
+        assert view.apply(ticket, 0, lambda: None)
+        receipt = training_snapshot.learning_step(db, 1)
+        keys = [(entry, next(k for k, v in rebuilt.examples[entry].items() if v is row))
+                for entry, row in expected]
+        assert [(s["verdict"], s["proposal"]) for s in receipt["supports"]] == [
+            (rebuilt.support[k], rebuilt.origins[k]) for k in keys]
+
+        publisher.publish(withdraw=view.support.values())
+        assert publisher.advance_training(view) == ([SHORT, LONG], {SHORT, LONG})
+        assert not entries and not view.support and not view.examples and not view.origins
+        publisher.publish(publication.prepare(*evaluate(5, assignment=["80", "0"])))
+        assert publisher.advance_training(view) == ([SHORT, LONG], set())
+        assert entries == [SHORT, LONG] and view.support == publisher.training().support
+
+
+def test_training_delta_reads_only_changed_proofs_and_rejects_damage(catalog, tmp_path):
+    from random import Random
+
+    from fixtures.publication import BRANCH, IDENTITY, LONG, SHORT, evaluated
+    from oeis_learn import publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        original = publisher.publish(publication.prepare(*evaluate(1, assignment=["80", "2"])))
+        view = publisher.training()
+        cursor = view.generation
+        ids = publisher.publish(publication.prepare(*evaluate(2)))
+        # Fail the last changed row. No earlier replacement may become visible.
+        db.execute("SAVEPOINT damage")
+        db.execute("UPDATE recipient_verdicts SET result='{}' WHERE id=?", (ids[LONG],))
+        with pytest.raises(ValueError, match="support"):
+            publisher.advance_training(view)
+        assert view.generation == cursor and (SHORT, IDENTITY) not in view.support
+        db.execute("ROLLBACK TO damage")
+        db.execute("RELEASE damage")
+
+        # An unrelated proof is read only at its own check or a full rebuild.
+        db.execute("UPDATE recipient_verdicts SET result='{}' WHERE id=?", (original[LONG],))
+        assert publisher.advance_training(view) == ([SHORT, LONG], {SHORT, LONG})
+        assert view.support[LONG, IDENTITY] == ids[LONG]
+        assert list(view.examples[LONG]) == [IDENTITY, BRANCH]
+        rng = Random(7)  # The first draw selects LONG's branch.
+        before = rng.getstate()
+        with pytest.raises(ValueError, match="support"):
+            view.sample_batch(rng, (2,), 0)
+        assert rng.getstate() == before
+        assert db.execute("SELECT sampled FROM learning_state").fetchone() == (0,)
+        with pytest.raises(ValueError, match="support"):
+            view.donor(LONG, BRANCH)
+        with pytest.raises(ValueError, match="support"):
+            publisher.training()
+
+
 def test_capped_and_authenticated_ends_need_distinct_reassessment(catalog):
     from oeis_learn import evidence
 
@@ -406,7 +523,7 @@ def test_sampling_and_history_preserve_exact_weight_bits_on_decimal_roundtrip(ca
         assert [s["weight"].hex() for s in step["supports"]] == [(15 / 95).hex()] * 2
 
 
-def test_archive_refresh_queries_changed_entries_once(catalog, tmp_path, monkeypatch):
+def test_archive_refresh_queries_changed_entries_once(catalog, tmp_path):
     from fixtures.admission import proposal
     from oeis_learn.evaluation import CurrentArchive
 
@@ -414,14 +531,8 @@ def test_archive_refresh_queries_changed_entries_once(catalog, tmp_path, monkeyp
     with CurrentArchive(root, tmp_path / "live") as archive:
         archive.enqueue([proposal()])
         drain_checks(archive)
-        seen = []
-        changes = archive.publisher.changed_entries
-
-        def observed(generation):
-            seen.append(generation)
-            return changes(generation)
-
-        monkeypatch.setattr(archive.publisher, "changed_entries", observed)
+        archive.db.trace(True)
         assert archive.refresh() == (["A000001"], set())
         assert archive.refresh() == ((), ())
-        assert seen == [0]
+        queries = ["".join(sql.lower().split()) for sql in archive.db.trace(False)]
+        assert sum("frommembership_eventsm" in sql and "m.generation>" in sql for sql in queries) == 1

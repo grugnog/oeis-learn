@@ -389,6 +389,36 @@ def test_pinned_bytes_and_typed_order_survive_backup(tmp_path):
         assert image.execute(columns).fetchall() == expected
 
 
+def test_only_competing_structures_need_a_winner_search(catalog, tmp_path):
+    from fixtures.publication import BRANCH
+    from oeis_learn import publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        publisher.publish(publication.prepare(*evaluate()))
+
+        def publish(cursor, constant, *, competing):
+            batch = publication.prepare(*evaluate(cursor, assignment=["80", constant]))
+            db.trace(True)
+            receipts = publisher.publish(batch)
+            searches = [sql for sql in db.trace(False) if "ORDER BY c.assignment" in sql]
+            assert len(searches) == (2 if competing else 0)
+            return receipts
+
+        first = publish(2, "5", competing=False)
+        replacement = publish(3, "2", competing=True)
+        for receipts in (replacement, first):
+            support = publisher.training().support
+            for entry in (SHORT, LONG):
+                assert support[entry, BRANCH] == receipts[entry]
+                assert (entry, IDENTITY) in support
+            publisher.publish(withdraw=receipts.values())
+        restored = publish(4, "7", competing=False)
+        assert publisher.training().support[LONG, BRANCH] == restored[LONG]
+        publisher.verify()
+
+
 def test_append_and_full_projection_agree_after_every_offer_and_withdrawal(catalog, tmp_path):
     from oeis_learn import publication
 

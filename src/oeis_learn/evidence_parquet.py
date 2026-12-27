@@ -1,14 +1,18 @@
 """Optional columnar storage for ordered evidence. A shard is one durable commit."""
 
+from collections import OrderedDict
 from contextlib import contextmanager
+from hashlib import file_digest
 import json
 import os
+from stat import S_ISREG
 
 from . import state
 from .tested import encode
 
 COLUMNS = ("origin", "selection", "publication", "proposal")
 REFS = ("wasm", "guest", "binding", "layout", "qualification", "prompt", "proof")
+OPEN_SHARDS = 8
 
 
 def name(number):
@@ -132,51 +136,91 @@ def _row(entry, indexed):
     return [key, data, json.loads(entry["extra"]), detail, {k: entry[k] for k in REFS if entry[k] is not None}]
 
 
+def stamp(info):
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+
+
+def _open(path, expected, digest, verified):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    # Authenticate the descriptor that Arrow will actually use. Resume has no
+    # sealed inventory. A replaced file also needs a fresh digest.
+    stream = pa.OSFile(os.fspath(path), "rb")
+    try:
+        if stamp(os.fstat(stream.fileno())) != expected:
+            raise ValueError("substituted segment")
+        if not verified:
+            if file_digest(stream, "sha256").digest() != digest:
+                raise ValueError("changed shard digest")
+            stream.seek(0)
+        image = pq.ParquetFile(stream, page_checksum_verification=True, pre_buffer=False)
+        if image.schema_arrow != _schema():
+            raise ValueError("inconsistent shard schema")
+        return image
+    except BaseException:
+        stream.close()
+        raise
+
+
 class Groups:
-    """Keep just the current footer open. Authenticate before passing a file to Arrow."""
+    """Keep a bounded set of authenticated footers per reader, never decoded rows."""
 
     def __init__(self, root, files=None):
         self.root = root
         self.files = files
-        self.image = self.opened = None
+        self.opened = OrderedDict()
+
+    def _discard(self, shard):
+        if item := self.opened.pop(shard, None):
+            item[1].close(force=True)  # The underlying OSFile is ours.
 
     def close(self):
-        if self.image is not None:
-            self.image.close()
-            self.image = self.opened = None
+        for shard in list(self.opened):
+            self._discard(shard)
 
-    def read(self, shard, group, expected_groups, size, digest, entries, slots, budget, compressed):
-        import pyarrow.parquet as pq
-
+    def _image(self, shard, size, digest):
         filename = name(shard)
-        path = self.root/filename if self.files is None else self.files[filename][0]
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("missing or substituted segment")
-        stat = path.stat()
-        if stat.st_size != size or stat.st_nlink != 1:
+        pinned = self.files.get(filename) if self.files is not None else None
+        if self.files is not None and (not pinned or pinned[1] != digest.hex()):
+            raise ValueError("changed shard digest")
+        path = pinned[0] if pinned else self.root/filename
+        try:
+            info = path.lstat()
+        except FileNotFoundError as exc:
+            raise ValueError("missing segment") from exc
+        if not S_ISREG(info.st_mode) or info.st_size != size or info.st_nlink != 1:
             raise ValueError("invalid shard size or link")
-        identity = shard, stat.st_dev, stat.st_ino, stat.st_ctime_ns, size, digest
-        if identity != self.opened:
-            self.close()
-            # A sealed reader has already hashed the inventory. Resume and direct
-            # block verification have no inventory and must hash each new file.
-            if self.files is None or self.files[filename][2] != stat.st_ctime_ns:
-                actual = state.RecoveryPoints.digest(path)
-            else:
-                actual = self.files[filename][1]
-            if actual != digest.hex():
-                raise ValueError("changed shard digest")
-            self.image = pq.ParquetFile(path, page_checksum_verification=True)
-            self.opened = identity
-        if (self.image.num_row_groups != expected_groups or not 0 <= group < expected_groups
-                or self.image.schema_arrow != _schema()):
-            raise ValueError("inconsistent shard location or schema")
-        info = self.image.metadata.row_group(group)
-        if info.num_rows != len(entries) or not 0 < info.total_byte_size <= budget:
+        current = stamp(info)
+        key = current, digest
+        if item := self.opened.get(shard):
+            if item[0] == key:
+                self.opened.move_to_end(shard)
+                return item[1]
+            self._discard(shard)
+        if len(self.opened) >= (OPEN_SHARDS if pinned else 1):
+            self._discard(next(iter(self.opened)))
+        image = _open(path, current, digest, pinned and pinned[2] == current)
+        self.opened[shard] = key, image
+        return image
+
+    def table(self, shard, group, expected_groups, size, digest, records, budget, compressed, *, columns=None):
+        try:
+            image = self._image(shard, size, digest)
+        except BaseException:
+            self._discard(shard)
+            raise
+        if image.num_row_groups != expected_groups or not 0 <= group < expected_groups:
+            raise ValueError("inconsistent shard location")
+        info = image.metadata.row_group(group)
+        if info.num_rows != records or not 0 < info.total_byte_size <= budget:
             raise ValueError("inconsistent row group or budget")
         if sum(info.column(i).total_compressed_size for i in range(info.num_columns)) != compressed:
             raise ValueError("wrong row group length")
-        table = self.image.read_row_group(group, use_threads=False)
+        return image.read_row_group(group, columns=columns, use_threads=False)
+
+    def read(self, shard, group, expected_groups, size, digest, entries, slots, budget, compressed):
+        table = self.table(shard, group, expected_groups, size, digest, len(entries), budget, compressed)
         if len(slots) == 1:
             # A point lookup can use a zero-copy view and skip Arrow's gather kernel.
             table = table.slice(slots[0], 1)

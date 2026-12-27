@@ -42,8 +42,8 @@ enum Admission {
     Append,
 }
 
-// Use the complete current support for both ordinary admission and withdrawal.
-// The append-only importer can compare just the incumbent and its next challenger.
+// Ordinary competition and withdrawal use the same ordering over all live
+// alternatives. Neither origin order nor a hidden digest may break a tie.
 fn winner_for(db: &Connection, entry: &str, structure: &str) -> rusqlite::Result<String> {
     // Keep the point lookups prepared across recipients on STAT4 builds.
     // Unary plus applies to the parameter, leaving the index usable.
@@ -200,28 +200,24 @@ fn activate(
         .exists([entry])
         .map_err(sqlite_error)?;
     }
-    // Tie breaking uses only the assignment, policy and frozen binding.
-    // A hidden source digest must never steer a refit or a future draw.
-    let winner: String = if fresh_source {
-        row.id.clone()
-    } else if append {
-        // Compare each new candidate with the prefix winner. Preserve every
-        // intermediate training offer, using the full projection's ordering.
-        match &incumbent {
-            Some(previous) => db
-                .prepare_cached(&format!(
-                    "SELECT v.id FROM recipient_verdicts v
+    // Offer and withdrawal maintain one current example per supported
+    // (entry, structure) in this transaction. Other structures for the same
+    // entry cannot compete, even after the last support was withdrawn.
+    let winner = match &incumbent {
+        None => row.id.clone(),
+        // The append-only importer has no withdrawals. Its prefix winner
+        // and the challenger suffice to preserve every intermediate offer.
+        Some(previous) if append => db
+            .prepare_cached(&format!(
+                "SELECT v.id FROM recipient_verdicts v
                 JOIN {} e ON e.id=v.evaluation WHERE v.id IN (+?,+?)
                 ORDER BY e.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding LIMIT 1",
-                    super::active::tables(db).map_err(sqlite_error)?.0
-                ))
-                .map_err(sqlite_error)?
-                .query_row([previous, &row.id], |r| r.get(0))
-                .map_err(sqlite_error)?,
-            None => row.id.clone(),
-        }
-    } else {
-        winner_for(db, entry, structure).map_err(sqlite_error)?
+                super::active::tables(db).map_err(sqlite_error)?.0
+            ))
+            .map_err(sqlite_error)?
+            .query_row([previous, &row.id], |r| r.get(0))
+            .map_err(sqlite_error)?,
+        Some(_) => winner_for(db, entry, structure).map_err(sqlite_error)?,
     };
     if append && winner != row.id {
         cached(

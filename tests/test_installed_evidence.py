@@ -42,20 +42,11 @@ def opening(old, path):
         inputs = [service._input(key) for key, *_ in order]
         for verdict, proposal in run.archive.db.execute("SELECT verdict,proposal FROM attested_links ORDER BY audit"):
             inputs.append(service._input(f"current/{verdict}/{proposal}"))
-        # Imported donors need just their own selection, even on a hybrid save.
-        with patch.object(evidence_store, "_read_block", wraps=evidence_store._read_block) as reads:
-            for key in run.archive.view.support:
-                reads.reset_mock()
-                inputs.append(run.archive.donor_parent(*key))
-                if run.archive.points.evidence and run.archive.points.evidence.layout == "sqlite":
-                    assert not reads.called
-                assert reads.call_count <= 1
-                if reads.called:
-                    assert len(reads.call_args.kwargs["slots"]) == 1
         options = SimpleNamespace(category="qualified", tier=None, catalog=None,
                                   include_keyword=None, exclude_keyword=None)
         # Keep offline verification out of the live read, update and save path.
         with patch.object(evidence_store, "_read_block", side_effect=AssertionError("decoded historical block")):
+            inputs.extend(run.archive.donor_parent(*key) for key in run.archive.view.support)
             db = run.archive.db
             inputs.append(list(listing.program_rows(db, run.archive.publisher.generation, options, None)))
             inputs.append(related._archive_donors(db, run.archive.snapshot))
@@ -257,7 +248,9 @@ def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch, layout)
                 migration.migrate(*args, report["digest"], stage=stage)
     assert frozen == inventory(old.state) and sealed == inventory(stage)
     with migration._read(old.state) as source, migration._read(args[-1]) as installed:
-        verify_format6_import(capture(source), export(installed))
+        original = capture(source)
+        verify_format6_import(original, export(installed))
+        history = next(row["history"] for row in original["events"] if row["binding"]["structure"] == IDENTITY)
 
     if layout == "sqlite":
         with migration._read(args[-1]) as source:
@@ -291,7 +284,10 @@ def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch, layout)
     with Run(old.catalog, args[-1], "cpu", fast_workers=1, solver_workers=1, check_workers=1) as run:
         session = run.archive
         parent = session.donor_parent(entry, IDENTITY)
-        assert parent["refit"]["structure"] == padded
+        assert parent["refit"] == dict(proposal=parent["proposal"], structure=padded,
+                                       selected=dict(structure=IDENTITY, assignment=[]),
+                                       slot_map=history["slot_map"], preconditions=dict(assignment=[]),
+                                       trace=history["trace"], version=history["version"])
         with monkeypatch.context() as patcher:
             patcher.setattr(_native, "normalize", faulty)
             session.enqueue([dict(run="new", cursor=13, entry=entry, origin=attribution.origin("model"),

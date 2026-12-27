@@ -258,3 +258,130 @@ def test_shard_locations_and_bounded_reads(stopped_publication, tmp_path, monkey
     for groups in (0, True, -1):
         with pytest.raises(ValueError):
             store.prepare(old.state, old.catalog, tmp_path/"invalid", layout="parquet", shard_groups=groups)
+
+
+def test_parquet_donor_reads_only_the_matching_selection(stopped_publication, tmp_path, monkeypatch):
+    pq = pytest.importorskip("pyarrow.parquet")
+    from oeis_learn import evidence_store as store, retained
+    from oeis_learn.tested import encode
+
+    old = stopped_publication
+    root = tmp_path/"columnar"
+    report = store.prepare(old.state, old.catalog, root, layout="parquet", rows=2, shard_groups=2)
+    with store.Reader(root, report["digest"]) as reader:
+        records = list(reader.records())
+        reads = []
+        read = pq.ParquetFile.read_row_group
+
+        def observe(image, group, *, columns=None, use_threads):
+            reads.append((group, columns))
+            return read(image, group, columns=columns, use_threads=use_threads)
+
+        with monkeypatch.context() as m:
+            m.setattr(pq.ParquetFile, "read_row_group", observe)
+            m.setattr(_native, "read_evidence", lambda *args: pytest.fail("expanded an unrelated object"))
+            for ordinal in (2, 5, 4, 1, 2):
+                _, data, _, (_, proposal) = records[ordinal-1]
+                raw = encode(dict(evidence_ordinal=ordinal))
+                history = retained.selection_history(raw, proposal, reader, binding=data["binding"])
+                assert history == data["history"] and history["original"] is data["binding"]
+                history["trace"].append("caller mutation")
+            assert reads == [(g, ["ordinal", "identity", "selection"]) for g in (0, 0, 1, 0, 0)]
+
+        # Repair without a bound donor and verification still use the complete record.
+        assert retained.selection_history(raw, proposal, reader) == data["history"]
+        reader.verify()
+
+    with closing(_native.Store(root/store.INDEX)) as db, store.Reader.bind(db, reader) as live:
+        def select(n):
+            return live.selection(n, proposal, data["binding"])
+
+        for invalid in (True, 0, 6, 1, 3):
+            with pytest.raises(ValueError, match="selection"):
+                select(invalid)
+        with pytest.raises(ValueError, match="selection"):
+            live.selection(2, proposal.upper(), data["binding"])
+        for change in (
+            "UPDATE evidence_occurrences SET identity=zeroblob(32) WHERE ordinal=2",
+            "UPDATE evidence_occurrences SET selection=proof WHERE ordinal=2",
+            "UPDATE evidence_occurrences SET slot=-1 WHERE ordinal=2",
+            "UPDATE evidence_occurrences SET slot=0 WHERE ordinal=2",
+            "UPDATE evidence_occurrences SET slot=2 WHERE ordinal=2",
+            "UPDATE evidence_blocks SET first_ordinal=0 WHERE id=1",
+            "UPDATE evidence_blocks SET group_no=1 WHERE id=1",
+            "UPDATE evidence_blocks SET records=3 WHERE id=1",
+            "UPDATE evidence_blocks SET digest=zeroblob(32) WHERE id=1",
+            "UPDATE evidence_blocks SET shard_bytes=shard_bytes+1 WHERE id=1",
+            "UPDATE evidence_blocks SET stored_bytes=stored_bytes+1 WHERE id=1",
+            "UPDATE evidence_blocks SET payload_bytes=1 WHERE id=1",
+            "UPDATE evidence_blocks SET payload_bytes=99999999999 WHERE id=1",
+        ):
+            assert select(2) == data["history"]
+            db.execute("BEGIN")
+            db.execute(change)
+            with pytest.raises(ValueError):
+                select(2)
+            db.execute("ROLLBACK")
+
+        # A malformed factor must never silently overwrite the original or drop its binding.
+        def damaged(image, *args, **kwargs):
+            import pyarrow as pa
+
+            table = read(image, *args, **kwargs)
+            return table.set_column(2, "selection", pa.array([b"", encoded]))
+
+        monkeypatch.setattr(pq.ParquetFile, "read_row_group", damaged)
+        for encoded in (None, b"{}", b"[1,[]]", b"[{},null]", b'[{},["guest"]]',
+                        b'[{},["original","original"]]', b'[{"original":null},["original"]]'):
+            with pytest.raises(ValueError):
+                select(2)
+
+
+def test_parquet_donor_reuses_only_recent_unchanged_shards(stopped_publication, tmp_path, monkeypatch):
+    pq = pytest.importorskip("pyarrow.parquet")
+    from oeis_learn import evidence_parquet, evidence_store as store
+
+    old = stopped_publication
+    root = tmp_path/"columnar"
+    report = store.prepare(old.state, old.catalog, root, layout="parquet", rows=1, shard_groups=1)
+    monkeypatch.setattr(evidence_parquet, "OPEN_SHARDS", 2)
+    with store.Reader(root, report["digest"]) as reader:
+        records = list(reader.records())
+        images = []
+        read = pq.ParquetFile.read_row_group
+
+        def observe(image, *args, **kwargs):
+            images.append(image)
+            return read(image, *args, **kwargs)
+
+        monkeypatch.setattr(pq.ParquetFile, "read_row_group", observe)
+
+        def select(ordinal, source=reader):
+            _, data, _, (_, proposal) = records[ordinal-1]
+            assert source.selection(ordinal, proposal, data["binding"]) == data["history"]
+
+        for ordinal in (1, 2, 1, 4):
+            select(ordinal)
+        first, second, again, fourth = images
+        assert first is again and second.closed and not first.closed and not fourth.closed
+        with store.Reader.bind(reader.db, reader) as rebound:
+            select(1, rebound)
+            assert images[-1] is not first
+        assert images[-1].closed and not first.closed
+        path = root/evidence_parquet.name(1)
+        original = path.read_bytes()
+        replacement = tmp_path/"replacement"
+        replacement.write_bytes(b"!" + original[1:])
+        replacement.replace(path)
+        with pytest.raises(ValueError):
+            select(1)
+        assert first.closed
+        path.write_bytes(original)
+        select(1)
+        assert images[-1] is not first
+        other = path.rename(tmp_path/"other")
+        path.symlink_to(other)
+        with pytest.raises(ValueError):
+            select(1)
+        assert images[-1].closed
+    assert all(image.closed for image in images)

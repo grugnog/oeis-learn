@@ -26,14 +26,14 @@ def unpack(blocks):
 class CurrentTraining:
     """Stable entry and structure order for a current membership generation."""
 
-    def __init__(self, db, snapshot, epoch, generation, entries=None, *, index=None):
+    def __init__(self, db, snapshot, epoch, generation, keys=None, *, index=None):
         self._db, self._snapshot, self._epoch = db, snapshot, epoch
         self.generation = generation
         self.revision = None
         self.examples = {}
         self.support, self.origins = {}, {}
         self._index = _native.TrainingIndex(db, snapshot, epoch, generation) if index is None else index
-        rows = self._index.refresh(db, generation, entries)
+        rows = self._index.refresh(db, generation, keys)
         for entry, structure, verdict, origin, revision, prompt, target, weight in rows:
             if self.revision is not None and self.revision != revision:
                 raise ValueError("mixed revisions in current training generation")
@@ -54,17 +54,33 @@ class CurrentTraining:
     def lineage_changes(self):
         return self._index.lineage_changes(self._db)
 
-    def refresh(self, entries, generation):
+    def refresh(self, keys, generation):
         # Read a complete delta before changing references held by the learner.
         from bisect import bisect_left, insort
 
-        changed = CurrentTraining(self._db, self._snapshot, self._epoch, generation, entries, index=self._index)
-        removed = {entry for entry in entries if entry in self.examples and entry not in changed.examples}
-        added = [entry for entry in changed.entry_ids if entry not in self.examples]
-        for entry in entries:
-            for structure in self.examples.pop(entry, {}):
-                del self.support[entry, structure], self.origins[entry, structure]
-        self.examples.update(changed.examples)
+        changed = CurrentTraining(self._db, self._snapshot, self._epoch, generation, keys, index=self._index)
+        added, removed = [], []
+        for key in keys:
+            if key in changed.support or key not in self.support:
+                continue
+            entry, structure = key
+            del self.support[key], self.origins[key], self.examples[entry][structure]
+            if not self.examples[entry] and entry not in changed.examples:
+                del self.examples[entry]
+                removed.append(entry)
+        for entry, rows in changed.examples.items():
+            choices = self.examples.get(entry)
+            if choices is None:
+                added.append(entry)
+                self.examples[entry] = rows
+            else:
+                # A replacement keeps its position. Only a new structure
+                # inserted before the tail can disturb iteration order.
+                tail = next(reversed(choices), None)
+                reorder = tail is not None and any(k < tail and k not in choices for k in rows)
+                choices.update(rows)
+                if reorder:
+                    self.examples[entry] = dict(sorted(choices.items()))
         self.support.update(changed.support)
         self.origins.update(changed.origins)
         # Most updates only change the supported binding for a known entry.

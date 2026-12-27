@@ -21,10 +21,10 @@ semantics. Compare these decisions and training outcomes to the pinned
 release. Measure storage against the actual [format-6 source](baseline.md#production-source-and-comparison-roles).
 The earlier 75% reduction goal against expanded output is superseded.
 
-**Next, separate working state and permanent evidence.** The
-[installed results](capacity.md#marginal-cost-of-another-occurrence)
-put repeated relationships first. Follow [Phase 12](tasks.md#phase-12--retention-and-archive-layout)
-on the installed CPU fixtures before scaling Phase 11. Use the
+**Keep working state and permanent evidence separate.** Extend the
+[retention work](tasks.md#phase-12--retention-and-archive-layout)
+with [sharded history and incremental training](#phase-13--sharded-history-and-incremental-training).
+Compare compact SQLite and the hybrid on installed CPU copies. Use the
 [retention policy](contracts/retention.md) to determine what must
 remain queryable. Expiring optional diagnostics affects future live
 growth only. Keep the separate [variety experiment](#phase-2b--bound-variety-reporting)
@@ -53,6 +53,39 @@ Follow the [direct import tasks](tasks.md#phase-11--direct-format-6-migration)
 alongside Phase 1. The existing controls below remain usable for their
 stated purpose. Recheck any decision that used the expanded archive as
 a storage baseline.
+
+## Phase 13 — Sharded history and incremental training
+
+Keep mutable support, training, exact occurrence keys and checkpoint control
+in SQLite. Put immutable detail in authenticated Parquet shards. Start from
+the stopped format-6 source in both arms. No background server or dual
+writer. Preserve the operator hold on adoption and full migration.
+
+* For a donor with a known binding, locate its exact proposal and ordinal.
+  Check the segment and slot, then read identity and selection columns only.
+  Retain a small per-reader set of authenticated file handles. Full checks
+  and unbound reads still need complete evidence.
+* Apply membership deltas to (entry, structure) choices in draw order,
+  including origins changed by revocations. Maintain both qualification
+  maxima over **all** live supports on the writer. Recompute on loss,
+  replacement of the database or a cold read. Keep these summaries out of
+  the save. Avoid a winner search only when that key has no incumbent.
+* Compare the optional, isolated DuckDB join against indexed SQLite totals.
+  Require row identity and each summary field to agree. Examine ordering,
+  grouping and alternative aggregate stores separately from training.
+
+Use the implementation at `2db350cf` as the pre-change CPU control. Run
+isolated identical publications to 16 recipients after 0, 1, 8, 80 and
+240 prior structures. Include one and four arrivals per refresh and
+redelivery. Reverse process order, retain CPU and wall times, compare
+receipts, origins, supports, bands and learner evidence, and check noisy
+or adverse cases. Keep preparation and rollback outside the measured
+publication and refresh. Compare installed compact and sharded arms
+within the new build in both orders, starting at 64 and 256 rows per
+group and two groups per shard. Measure random donor and full review
+separately, including reader eviction. Record allocated bytes after a
+second save. These synthetic CPU studies cannot settle T022, representative
+storage or sustained HIP throughput.
 
 ## Implementation status
 

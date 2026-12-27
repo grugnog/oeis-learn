@@ -12,6 +12,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import zlib
@@ -28,6 +29,7 @@ LAYOUTS = ("inline", "shared", "sqlite", "parquet")
 INDEX = "index.sqlite"
 SEAL = "inventory.json"
 LIMIT = _native.EVIDENCE_BYTES
+_BINDING_FIELDS = ("original", "proposed", "selected")
 
 
 def _wire(binding):
@@ -41,7 +43,7 @@ def _factor(item, binding):
         return item, []
     fields = item.copy()
     names = []
-    for name in ("original", "proposed", "selected"):
+    for name in _BINDING_FIELDS:
         if name in fields and encode(fields[name]) == encode(binding):
             names.append(name)
             del fields[name]
@@ -49,10 +51,19 @@ def _factor(item, binding):
 
 
 def _restore(pair, binding):
+    if not isinstance(pair, (list, tuple)) or len(pair) != 2 or not isinstance(pair[1], list):
+        raise ValueError("invalid selection encoding")
     fields, names = pair
-    if any(k not in ("original", "proposed", "selected") for k in names):
+    if not names:
+        return fields
+    if not isinstance(fields, dict):
         raise ValueError("unexpected binding substitution")
-    return dict(fields, **dict.fromkeys(names, binding)) if names else fields
+    result = fields.copy()
+    for name in names:
+        if name not in _BINDING_FIELDS or name in result:
+            raise ValueError("unexpected binding substitution")
+        result[name] = binding
+    return result
 
 
 def _unpack(value, budget):
@@ -274,6 +285,18 @@ def _review_input(item, entry, objects, ordinal, slot, budget, source_bytes):
     return record
 
 
+def _check_budget(n, length, size):
+    if not 0 < length <= LIMIT or not 0 < n <= LIMIT or not 0 < size <= 2*LIMIT:
+        raise ValueError("invalid block budget")
+
+
+def _group_count(number, blocks, shard_groups, shard, group):
+    expected_shard, offset = divmod(number-1, shard_groups)
+    if not 1 <= number <= blocks or (shard, group) != (expected_shard+1, offset):
+        raise ValueError("wrong shard location")
+    return min(shard_groups, blocks - expected_shard*shard_groups)
+
+
 def _read_block(db, root, number, layout, *, first_expected=None, slots=None, groups=None,
                 shard_groups=SHARD_GROUPS, blocks=1, decode_guest=None, sizes=None,
                 split=None, audit=None, budget=LIMIT):
@@ -288,8 +311,7 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
         raise ValueError("wrong first ordinal")
     if (stored is None) != (layout == "parquet"):
         raise ValueError("wrong block location")
-    if not 0 < length <= LIMIT or not 0 < n <= LIMIT or not 0 < size <= 2*LIMIT:
-        raise ValueError("invalid block budget")
+    _check_budget(n, length, size)
     full = slots is None
     if full:
         slots = range(n)
@@ -306,10 +328,7 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
     if len(entries) != hi-lo+1:
         raise ValueError("missing indexed occurrence")
     if layout == "parquet":
-        expected_shard, offset = divmod(number-1, shard_groups)
-        count = min(shard_groups, blocks - expected_shard*shard_groups)
-        if (shard, group) != (expected_shard+1, offset):
-            raise ValueError("wrong shard location")
+        count = _group_count(number, blocks, shard_groups, shard, group)
         with (nullcontext(groups) if groups else closing(evidence_parquet.Groups(root))) as source:
             rows = source.read(shard, group, count, shard_bytes, digest, entries, slots, 2*LIMIT, size)
         if full and len(encode(rows)) != length:
@@ -406,7 +425,7 @@ def _inventory(root, names, *, authenticated=None, paths=None):
         stat = path.stat()
         files[name] = [stat.st_size, state.RecoveryPoints.digest(path)]
         if authenticated is not None:
-            authenticated[name] = (path, files[name][1], stat.st_ctime_ns)
+            authenticated[name] = (path, files[name][1], evidence_parquet.stamp(stat))
     return files
 
 
@@ -665,18 +684,50 @@ class Reader:
         for (key, data, _, _), guest, extra in self.envelopes():
             yield key, data, guest, extra
 
-    def selection(self, ordinal, proposal, binding):
-        """Use the binding already resolved for this donor and its exact selection."""
-        if type(ordinal) is not int or not 1 <= ordinal <= self.report["events"]:
-            raise ValueError("missing selection ordinal")
+    def _shard_selection(self, ordinal, proposal):
+        row = self.db.execute("""SELECT o.identity,o.slot,b.id,b.first_ordinal,b.records,b.payload_bytes,
+                                    b.stored_bytes,b.digest,b.shard,b.group_no,b.shard_bytes
+                                 FROM evidence_occurrences o JOIN evidence_blocks b ON b.id=o.block
+                                 WHERE o.ordinal=? AND o.proposal=? AND o.selection IS NULL AND b.payload IS NULL""",
+                              (ordinal, proposal)).fetchone()
+        if not row:
+            raise ValueError("wrong installed selection identity")
+        identity, slot, number, first, n, length, size, digest, shard, group, shard_bytes = row
+        _check_budget(n, length, size)
+        if not 0 <= slot < n or first+slot != ordinal or first < 1 or first+n-1 > self.report["events"]:
+            raise ValueError("wrong selection slot")
+        count = _group_count(number, self.report["blocks"], self.report["shard_groups"], shard, group)
+        table = self.groups.table(shard, group, count, shard_bytes, digest, n, 2*LIMIT, size,
+                                  columns=["ordinal", "identity", "selection"])
+        if table["ordinal"][slot].as_py() != ordinal or table["identity"][slot].as_py() != identity:
+            raise ValueError("wrong installed selection identity")
+        raw = table["selection"][slot].as_py()
+        if not raw or len(raw) > length:
+            raise ValueError("missing or oversized selection")
+        return raw
+
+    def _object_selection(self, ordinal, proposal):
         row = self.db.execute("""SELECT selection FROM evidence_occurrences
-                                 WHERE ordinal=? AND proposal=?""", (ordinal, bytes.fromhex(proposal))).fetchone()
+                                 WHERE ordinal=? AND proposal=?""", (ordinal, proposal)).fetchone()
         if not row or row[0] is None:
             raise ValueError("wrong installed selection identity")
         (kind, value), = _native.read_evidence(self.db, [row[0]], LIMIT)
         if kind != "selection":
             raise ValueError("wrong selection object")
-        return _restore(json.loads(_unpack(value, LIMIT)), binding)
+        return _unpack(value, LIMIT)
+
+    def selection(self, ordinal, proposal, binding):
+        """Use the binding already resolved for this donor and its exact selection."""
+        if type(ordinal) is not int or not 1 <= ordinal <= self.report["events"]:
+            raise ValueError("missing selection ordinal")
+        if (not isinstance(binding, dict) or not isinstance(proposal, str)
+                or not re.fullmatch("[0-9a-f]{64}", proposal)):
+            raise ValueError("invalid installed selection")
+        lookup = self._shard_selection if self.layout == "parquet" else self._object_selection
+        history = _restore(json.loads(lookup(ordinal, bytes.fromhex(proposal))), binding)
+        if history is not None and not isinstance(history, dict):
+            raise ValueError("invalid installed selection")
+        return history
 
     def audit(self, ordinal, *, budget=LIMIT):
         """Recover the review dependency. Publication and guest belong to full verification."""

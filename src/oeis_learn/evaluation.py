@@ -1161,10 +1161,7 @@ class CurrentArchive(_ArchiveSession):
                 self.bands[qualification.current_band(matched)] -= 1
             self.full -= matched >= 100
             self.reserved -= held
-        for entry, matched, held in self.db.execute("""
-                SELECT c.entry,max(json_extract(v.result,'$.matched')),max(json_extract(v.result,'$.held_out'))
-                FROM current_support c JOIN recipient_verdicts v ON v.id=c.verdict
-                WHERE c.entry IN (SELECT value FROM json_each(?)) GROUP BY c.entry""",(json.dumps(changed),)):
+        for entry, matched, held in qualification.current_lengths(self.db, changed):
             self.lengths[entry] = matched, held
             self.bands[qualification.current_band(matched)] += 1
             self.full += matched >= 100

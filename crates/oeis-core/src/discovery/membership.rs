@@ -4,6 +4,8 @@ use super::learning::{Error, Result};
 use rusqlite::Connection;
 use std::collections::BTreeMap;
 
+pub(super) type Key = (String, String);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Support {
     pub entry: String,
@@ -109,7 +111,7 @@ pub(super) struct Projection {
 }
 
 impl Projection {
-    pub fn lineage_changes(&mut self, db: &Connection) -> Result<Vec<String>> {
+    pub fn lineage_changes(&mut self, db: &Connection) -> Result<Vec<Key>> {
         let cursor = revocation_cursor(db)?;
         if cursor == self.revoked {
             return Ok(Vec::new());
@@ -119,12 +121,17 @@ impl Projection {
             return Ok(Vec::new());
         }
         if cursor < self.revoked {
-            return Ok(self.entries.clone());
+            return Ok(self
+                .by_entry
+                .values()
+                .flatten()
+                .map(|s| (s.entry.clone(), s.structure.clone()))
+                .collect());
         }
-        let mut stmt = db.prepare_cached("SELECT DISTINCT v.entry FROM revoked_proposals r
+        let mut stmt = db.prepare_cached("SELECT DISTINCT c.entry,c.structure FROM revoked_proposals r
             JOIN fitted_proposals p ON p.id=r.proposal JOIN recipient_verdicts v ON v.evaluation=p.evaluation
-            JOIN current_examples c ON c.verdict=v.id WHERE r.rowid>? ORDER BY v.entry")?;
-        let rows = stmt.query_map([self.revoked], |row| row.get(0))?;
+            JOIN current_examples c ON c.verdict=v.id WHERE r.rowid>? ORDER BY c.entry,c.structure")?;
+        let rows = stmt.query_map([self.revoked], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let affected = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         if affected.is_empty() {
             // No refresh will follow for this prefix. Otherwise replace()
@@ -134,9 +141,19 @@ impl Projection {
         Ok(affected)
     }
 
-    pub fn read(db: &Connection, entries: Option<&[String]>) -> Result<Self> {
-        let keys = entries.map(|e| serde_json::to_string(e).expect("strings encode as JSON"));
-        Self::select(db, "c.entry IN (SELECT value FROM json_each(?1))", keys)
+    pub fn read(db: &Connection, keys: Option<&[Key]>) -> Result<Self> {
+        if let Some([(entry, structure)]) = keys {
+            return Self::donor(db, entry, structure);
+        }
+        // Use both columns of the current_examples primary key. A popular
+        // entry can have thousands of other, unrelated structures.
+        let keys = keys.map(|k| serde_json::to_string(k).expect("strings encode as JSON"));
+        Self::select(
+            db,
+            "(c.entry,c.structure) IN (
+            SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?1))",
+            keys,
+        )
     }
 
     pub fn donor(db: &Connection, entry: &str, structure: &str) -> Result<Self> {
@@ -232,7 +249,7 @@ impl Projection {
         Ok(result)
     }
 
-    pub fn replace(&mut self, entries: &[String], delta: Self) -> Result<()> {
+    pub fn replace(&mut self, keys: &[Key], mut delta: Self) -> Result<()> {
         if self.revision.is_some() && delta.revision.is_some() && self.revision != delta.revision {
             return Err(Error::Invalid(
                 "mixed revisions in current training generation",
@@ -242,23 +259,46 @@ impl Projection {
         if delta.revision.is_some() {
             self.revision = delta.revision;
         }
-        let rebuild = entries.len() > 512;
-        for entry in entries {
+        // Both inputs are ordered and unique. A requested key with no
+        // surviving row is a deletion. Preserve every other draw position.
+        let rebuild = keys.len() > 512;
+        for group in keys.chunk_by(|a, b| a.0 == b.0) {
+            let entry = &group[0].0;
+            let rows = delta.by_entry.remove(entry).unwrap_or_default();
+            if let Some(choices) = self.by_entry.get_mut(entry) {
+                let mut fresh = rows.into_iter().peekable();
+                for (_, structure) in group {
+                    let row = fresh.next_if(|s| &s.structure == structure);
+                    match (
+                        choices.binary_search_by(|s| s.structure.cmp(structure)),
+                        row,
+                    ) {
+                        (Ok(at), Some(row)) => choices[at] = row,
+                        (Err(at), Some(row)) => choices.insert(at, row),
+                        (Ok(at), None) => {
+                            choices.remove(at);
+                        }
+                        (Err(_), None) => {}
+                    }
+                }
+                if !choices.is_empty() {
+                    continue;
+                }
+                self.by_entry.remove(entry);
+            } else if !rows.is_empty() {
+                self.by_entry.insert(entry.clone(), rows);
+            } else {
+                continue;
+            }
             if !rebuild {
-                match (
-                    self.entries.binary_search(entry),
-                    delta.by_entry.contains_key(entry),
-                ) {
-                    (Ok(at), false) => {
+                match self.entries.binary_search(entry) {
+                    Ok(at) => {
                         self.entries.remove(at);
                     }
-                    (Err(at), true) => self.entries.insert(at, entry.clone()),
-                    _ => {}
+                    Err(at) => self.entries.insert(at, entry.clone()),
                 }
             }
-            self.by_entry.remove(entry);
         }
-        self.by_entry.extend(delta.by_entry);
         if rebuild {
             self.entries = self.by_entry.keys().cloned().collect();
         }

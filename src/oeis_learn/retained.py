@@ -40,7 +40,7 @@ def selection_history(raw, proposal, reader, *, binding=None):
     if history and "evidence_ordinal" in history:
         if reader is None:
             raise ValueError("missing installed selection reader")
-        if binding is not None and reader.layout == "sqlite":
+        if binding is not None and reader.layout in ("sqlite", "parquet"):
             return reader.selection(history["evidence_ordinal"], proposal, binding)
         record, = reader.page([history["evidence_ordinal"]])
         if not record[3] or record[3][1] != proposal:

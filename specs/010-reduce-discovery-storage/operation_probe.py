@@ -23,21 +23,20 @@ from fixtures.storage_replay import learner_proof
 from oeis_learn import _native, attribution, migration, review
 from oeis_learn.learning import Learner
 from oeis_learn.tested import encode
+from scripts.evidence_pilot import _checkpoint_bytes
 
 
-ARMS = ("reference", "compact")
-
-
-def install(root, case):
+def install(root, case, arms, settings):
     options = dict(shared=640) if case == "repeated" else dict(length=40, additional=296)
     old = stopped(fixture_catalog(root), root, **options)
     expected = None
-    for arm in ARMS:
+    for arm in arms:
         args = old.state, old.catalog, root/arm
-        settings = dict(layout="sqlite", rows=64, shard_groups=2) if arm == "compact" else {}
+        layout = {"compact": "sqlite", "parquet": "parquet"}.get(arm)
+        options = dict(settings, layout=layout) if layout else {}
         with TemporaryDirectory(dir=root) as folder:
             stage = Path(folder)/"stage"
-            report = migration.migrate(*args, stage=stage, workers=1, **settings)
+            report = migration.migrate(*args, stage=stage, workers=1, **options)
             saved = migration.migrate(*args, report["digest"], stage=stage)
         identity = report["historical"], report["expected"]
         if saved["reconciled"] != identity[1] or expected is not None and expected != identity:
@@ -64,10 +63,11 @@ def trial(session, case, seed, timed):
         lookups.update(encode([receipt, parent, item]))
     work["lookups"] = lookups.hexdigest()
     # Model a larger working set without dropping the host's page cache.
-    # Reset only the compact block cache and repeat the identical review requests.
+    # Reset each layout's reader cache. The OS cache remains warm.
     for source, expected in requests:
         if session.points.evidence:
             session.points.evidence._split.cache_clear()
+            session.points.evidence.groups.close()
         item = timed("history_miss", service._input, source)
         if sha256(encode(item)).digest() != expected:
             raise ValueError("changed review dependency after eviction")
@@ -126,14 +126,28 @@ def measure(root, case, catalog, arm, pair):
         gc.collect()
         with closing(timed("open", migration.CurrentArchive, catalog, path)) as session:
             work = trial(session, case, 150+pair, timed)
-    return dict(arm=arm, work=work, wall_cpu_ns=timings)
+            head = session.points.head
+        result = dict(arm=arm, work=work, wall_cpu_ns=timings)
+        if arm != "reference":
+            cut = _checkpoint_bytes(path, None, head)
+            result.update(discovery_bytes=cut["discovery_bytes"], installed_bytes=cut["installed"]["allocated"],
+                          copies=len(cut["copies"]), segments=cut["segment_count"])
+        return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--pairs", type=int, default=8)
+    parser.add_argument("--sharded", action="store_true",
+                        help="compare compact SQLite with SQLite + Parquet on the same stopped cut")
+    parser.add_argument("--rows", type=int, default=64, help="maximum rows per byte-bounded group")
+    parser.add_argument("--shard-groups", type=int, default=2, help="groups committed in each Parquet shard")
     args = parser.parse_args()
+    if min(args.rows, args.shard_groups) < 1:
+        parser.error("group and shard sizes must be positive")
+    arms = ("compact", "parquet") if args.sharded else ("reference", "compact")
+    settings = dict(rows=args.rows, shard_groups=args.shard_groups)
     if args.pairs < 2 or args.pairs % 2:
         parser.error("use an even number of pairs for equal order counts")
     args.output.mkdir(parents=True, mode=0o700)
@@ -141,14 +155,14 @@ def main():
     for case in ("distinct", "repeated"):
         with TemporaryDirectory(dir=args.output) as folder:
             root = Path(folder)
-            catalog = install(root, case)
+            catalog = install(root, case, arms, settings)
             for pair in range(args.pairs+1):
-                order = ARMS if pair % 2 else ARMS[::-1]
+                order = arms if pair % 2 else arms[::-1]
                 samples = [measure(root, case, catalog, arm, pair) for arm in order]
                 if samples[0]["work"] != samples[1]["work"]:
                     raise ValueError("unequal component work")
                 result = dict(revision=_native.build_revision(), case=case, pair=pair,
-                              warmup=pair == 0, samples=samples)
+                              warmup=pair == 0, settings=settings, samples=samples)
                 (args.output/f"{case}-{pair}.json").write_text(json.dumps(result))
                 print(f"{case} pair {pair} verified", flush=True)
 
