@@ -7,6 +7,7 @@ from pathlib import Path
 import random
 from statistics import fmean, median
 
+INVALID = (KeyError, ValueError, IndexError, TypeError, ZeroDivisionError, OverflowError, AttributeError, OSError)
 DRAWS = 10_000
 SEED = 10
 MIN_TAIL_SAMPLES = 100
@@ -132,15 +133,20 @@ def paired(rows, metric, *, calibration=False, count=12):
                         metric=metric, calibration=calibration, pairs=expected,
                         samples_per_arm=samples, required_samples_per_arm=MIN_TAIL_SAMPLES)
         point, orders, draws = _bounds(groups, tail)
-    except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError) as exc:
-        return held(f"invalid paired samples {exc}")
+        if not all(math.isfinite(n) and n > 0 for n in (point, *orders, *draws)):
+            return held("non-finite or underflowed paired ratio")
+    except INVALID:
+        return held("invalid paired samples")
     lower, upper = _quantile(draws, .05), _quantile(draws, .95)
     decision = _classify(metric, lower, upper, orders, calibration)
     def absolute(arm):
         values = [pair[arm] for group in groups for pair in group]
         return _quantile([v for block in values for v in block], .95) if tail else median(values)
+    reference, observed = absolute(0), absolute(1)
+    if not (math.isfinite(reference) and math.isfinite(observed)):
+        return held("non-finite sample statistic")
     return dict(decision=decision, metric=metric, direction="higher" if metric in RATES else "lower",
-                reference=absolute(0), observed=absolute(1),
+                reference=reference, observed=observed,
                 pairs=expected, samples_per_arm=samples, ratio=point, orders=orders, lower=lower, upper=upper,
                 seed=SEED, draws=DRAWS, calibration=calibration)
 
@@ -160,9 +166,11 @@ def _metrics(spec, blocks):
                   cpu_per_attempt=1000*whole_cpu/sum(len(row["offered_ids"]) for row in blocks),
                   save=[t for row in blocks for t in row["saves"][:-1]], restore=[row["restore"] for row in blocks])
     if "waves" in spec:
-        charged = sum(row["coordination"]["charged_cpu_ns"] for row in blocks) / 1e9
-        result["inclusive_cpu"] = 1000*charged/sum(row["resolved"] for row in blocks)
-        result["inclusive_cpu_per_attempt"] = 1000*charged/sum(len(row["offered_ids"]) for row in blocks)
+        for prefix, key in (("", "charged_cpu_ns"), ("inclusive_", "inclusive_cpu_ns")):
+            charged = sum(row["coordination"].get(key, row["coordination"]["charged_cpu_ns"])
+                          for row in blocks) / 1e9
+            result[prefix+"cpu"] = 1000*charged/sum(row["resolved"] for row in blocks)
+            result[prefix+"cpu_per_attempt"] = 1000*charged/sum(len(row["offered_ids"]) for row in blocks)
     if spec["reads"]:
         result.update(_read_metrics(blocks))
     return result
@@ -198,6 +206,47 @@ def _valid_thirds(row):
     return True
 
 
+def completion_error(row):
+    """Rebuild the three bins and drain independently of the driver's cumulative counters."""
+    events, duration = row["completions"], row["duration"]
+    if not isinstance(events, list) or not events:
+        return "missing completion receipts"
+    wall_ns = round(row["wall"] * 1e9)
+    edges = [duration/3, duration*2/3, duration] if duration is not None else []
+    bins = [[0, 0] for _ in range(4)]
+    last, applied, checks = 0, None, 0
+    for ns, fresh, steps in events:
+        if (any(type(n) is not int or n < 0 for n in (ns, fresh, steps))
+                or ns < last or ns > wall_ns or steps > 1 or not (fresh or steps)):
+            return "invalid completion receipt"
+        if steps and applied is None:
+            applied = ns
+        checks += fresh
+        if duration is None:
+            while len(edges) < 2 and checks*3 >= (len(edges)+1)*row["resolved"]:
+                edges.append(ns/1e9)
+            index = sum(ns/1e9 > edge for edge in edges)
+        else:
+            index = sum(ns/1e9 >= edge for edge in edges)
+        bins[index][0] += fresh
+        bins[index][1] += steps
+        last = ns
+    if applied is None or applied != round(row["first_update"]*1e9):
+        return "wrong first update"
+    if duration is None:
+        edges.append(row["wall"])
+    if len(edges) != 3 or len(row["thirds"]) != 3:
+        return "missing third"
+    for i, part in enumerate(row["thirds"]):
+        width = edges[i] - (edges[i-1] if i else 0)
+        if ([part["checks"], part["steps"]] != bins[i]
+                or not math.isclose(width, part["seconds"], abs_tol=1e-9, rel_tol=0)):
+            return f"completion mismatch in third {i+1}"
+    if (bins[3] != [row["drain_checks"], row["drain_steps"]] or checks != row["resolved"]
+            or sum(b[1] for b in bins) != row["steps"]):
+        return "completion mismatch in drain or total"
+
+
 def _valid_flow(row, waves):
     """Reconstruct the cutoff independently from raw receipts in offer order."""
     flow, duration = row["flow"], row["duration"]
@@ -206,7 +255,8 @@ def _valid_flow(row, waves):
         return False
     prior = None
     for i, (_, due, entered, completed) in enumerate(flow):
-        if (due != (i * .125 if row["mode"] == "paced" else 0.)
+        if (any(type(t) not in (int, float) or not math.isfinite(t) for t in (due, entered, completed))
+                or due != (i * .125 if row["mode"] == "paced" else 0.)
                 or not due <= entered < completed <= row["wall"]
                 or (prior and prior != (entered, completed) and entered < prior[1])):
             return False
@@ -224,8 +274,13 @@ def _valid_flow(row, waves):
             if (not flow[cut-1][3] <= start < end <= flow[cut][2]
                     or not math.isclose(end-start, row["saves"][i], rel_tol=0, abs_tol=1e-9)):
                 return False
+    if type(row["drain"]) not in (int, float) or not 0 <= row["drain"] <= row["wall"]:
+        return False
     if duration is None:
-        return row["cutoff"] is None and 0 <= row["drain"] <= row["wall"]
+        return row["cutoff"] is None
+    if (not isinstance(row["cutoff"], dict) or any(type(v) is not int for v in row["cutoff"].values())
+            or type(row["demand_exhausted"]) is not bool):
+        return False
     due, entered, completed = (sum(item[i] < duration for item in flow) for i in (1, 2, 3))
     return (completed < waves and not row["demand_exhausted"] and 0 < entered <= due
             and math.isclose(duration + row["drain"], row["wall"])
@@ -235,7 +290,7 @@ def _valid_flow(row, waves):
 
 def _reader_error(row, reference, extra):
     resolution = row["clock_resolution"]
-    if row["extra"] != extra or not math.isfinite(resolution) or resolution <= 0:
+    if row["extra"] != extra or type(resolution) not in (int, float) or not math.isfinite(resolution) or resolution <= 0:
         return held("wrong read workload or clock")
     if not row["start"] or row["start"] != reference["start"]:
         return held("changed starting cut")
@@ -253,70 +308,130 @@ def _reader_error(row, reference, extra):
         return held("different requested page")
 
 
+def location(row, pair, arm, block):
+    import re
+    label = row.get("stratum") if isinstance(row, dict) else None
+    valid = r"(?:(?:burst|paced)/(?:0|1|10|stopped)/(?:work|time)|read/(?:1|100|10000))"
+    return dict(stratum=label if isinstance(label, str) and re.fullmatch(valid, label) else "unknown",
+                pair=pair, arm=arm, block=block)
+
+
+def sustained_error(row):
+    """The preflight and the paired reduction must establish the same work."""
+    from scripts.profile_workload import (learner_error, ownership_error, durable_error, natural,
+                                          finite_seconds, is_digest)
+    if not finite_seconds(row["clock_resolution"]):
+        return "invalid clock_resolution"
+    for name in ("roots", "replay"):
+        roots = row[name]
+        if (not natural(roots.get("generation"))
+                or not all(is_digest(roots.get(k)) for k in ("membership", "learning", "evidence"))):
+            return f"invalid {name}"
+    return learner_error(row) or durable_error(row) or ownership_error(row) or completion_error(row)
+
+
 def reduce_stratum(rows, spec, *, count, repeat, calibration):
     from scripts.profile_report import storage_mismatches
+    from scripts.profile_workload import finite_seconds, LEARNER_DIGESTS
+    where = {}
+    field = "matrix"
+    def reject(reason, mismatch=False):
+        return dict(decision="regression" if mismatch else "inconclusive", reason=reason, where=where)
+
     observations = {}
     try:
         if len(rows) != (6 if calibration else count)*2*repeat:
-            return held("incomplete matrix or missing matched blocks")
+            return reject("incomplete matrix or missing matched blocks")
         starts = set()
         for index, row in enumerate(rows):
             pair, rest = divmod(index, 2*repeat)
             position, block = divmod(rest, repeat)
+            where = location(row, pair, position ^ (pair % 2), block)
+            field = "execution order"
+            if any(type(row[k]) is not int for k in ("pair", "position", "block", "arm")):
+                return reject("invalid pair position")
             if (row["pair"], row["position"], row["block"], row["arm"]) != (
                     pair, position, block, position ^ (pair % 2)):
-                return held("missing, duplicated or out-of-order block")
+                return reject("missing, duplicated or out-of-order block")
             if "extra" in spec:
+                field = "reads"
                 error = _reader_error(row, rows[0], spec["extra"])
                 if error:
-                    return error
+                    return dict(error, where=where)
             else:
                 if (row["duration"] != spec["duration"] or row["mode"] != spec["mode"]
                         or row.get("depth", 0) != spec.get("depth", 0)):
-                    return held("wrong workload")
+                    return reject("wrong workload")
+                field = "start"
+                for key in ("start", "schedule", "verdicts"):
+                    if not isinstance(row[key], str) or not row[key]:
+                        return reject(f"missing {key}")
+                field = "roots"
+                for name in ("roots", "replay"):
+                    for key in ("membership", "learning"):
+                        if not isinstance(row[name][key], str) or not row[name][key]:
+                            return reject(f"invalid {name} {key}")
+                for key in ("resolved", "steps", "work_added", "work_removed", "checked", "reused", "final_steps"):
+                    if type(row[key]) is not int or row[key] < 0:
+                        return reject(f"invalid {key}")
                 starts.add((row["start"], row["schedule"], row["device"]))
                 if len(starts) != 1:
-                    return held("changed starting cut, trace or device")
+                    return reject("changed starting cut, trace or device")
                 resolution = row["clock_resolution"]
-                if not math.isfinite(resolution) or resolution <= 0:
-                    return held("missing monotonic resolution")
+                if not finite_seconds(resolution):
+                    return reject("invalid clock_resolution")
+                field = "restore"
+                if not finite_seconds(row["restore"]):
+                    return reject("invalid restore")
+                field = "saves"
+                if not all(map(finite_seconds, row["saves"])):
+                    return reject("invalid saves")
                 readings = row["saves"] + [row["restore"]]
                 if spec["reads"]:
                     for kind in ("point", "donor"):
                         read = row["reads"][kind]
                         if not read["keys"] or not read["result"] or len(read["warm"]) != 8:
-                            return held("incomplete read block")
+                            return reject("incomplete read block")
                         readings.extend(t / 1e9 for t in [read["cold"], *read["warm"]])
                 if any(t*0.05 <= resolution for t in readings):
-                    return held("clock cannot resolve the 5% tail margin")
+                    return reject("clock cannot resolve the 5% tail margin")
                 if row["final_steps"] < 1:
-                    return held("no applied update after routine save")
+                    return reject("no applied update after routine save")
+                field = "thirds"
                 if not _valid_thirds(row):
-                    return held("invalid time or work thirds")
+                    return reject("invalid time or work thirds")
                 if "waves" in spec:
+                    field = "worker CPU"
+                    if not {"inclusive_cpu_ns", "worker_cpu_ns"} <= row["coordination"].keys():
+                        return reject("missing worker CPU")
+                    field = "sustained proof"
+                    if error := sustained_error(row):
+                        return reject(error, any(s in error for s in (
+                            "learner replay changed", "release", "visible delivery", "undrained",
+                            "changed synthetic verification work", "stage transition")))
                     if (not _valid_flow(row, spec["waves"]) or len(row["saves"]) != 3
                             or "independent_cpu" not in row or "coordination" not in row
                             or row["retained_saves"] < int(bool(spec["depth"]))):
-                        return held("incomplete sustained demand, CPU, history or drain")
+                        return reject("incomplete sustained demand, CPU, history or drain")
                     if spec["depth"] != "stopped" and (
                             row["start_counts"]["new_verdicts"] != spec["depth"]*128
                             or row["resolved"] != spec["waves"]*16):
-                        return held("incorrect age or incomplete suffix")
+                        return reject("incorrect age or incomplete suffix")
                 if position:
                     a, b = rows[index-repeat], row
                     errors = storage_mismatches(a, b)
                     if errors:
                         failure = any(token in reason for token in ("replay", "verdicts", "membership", "release",
                                       "offered_ids", "undrained", "missing durable") for reason in errors)
-                        return dict(decision="regression" if failure else "inconclusive", reason=", ".join(errors))
-                    if ("waves" in spec and spec["mode"] == "paced"
-                            and any(a[k] != b[k] for k in ("learning", "rng", "roots"))):
-                        return dict(decision="regression", reason="deterministic learning or delivery changed")
+                        return reject(errors[0], failure)
+                    if ("waves" in spec and (spec["mode"] == "paced" or a["delivery_order"] == b["delivery_order"])
+                            and any(a[k] != b[k] for k in (*LEARNER_DIGESTS, "version", "roots", "delivery_order"))):
+                        return reject("deterministic learning or delivery changed", True)
                     if spec["reads"]:
                         for op in ("point", "donor"):
                             for key in ("result", "keys"):
                                 if a["reads"][op][key] != b["reads"][op][key]:
-                                    return dict(decision="regression", reason=f"different {op} read {key}")
+                                    return reject(f"different {op} read {key}", True)
             if block == repeat-1:
                 group = rows[index-repeat+1:index+1]
                 values = _read_metrics(group) if "extra" in spec else _metrics(spec, group)
@@ -327,8 +442,67 @@ def reduce_stratum(rows, spec, *, count, repeat, calibration):
         metrics = {k: paired(v, k, count=count, calibration=calibration) for k, v in observations.items()}
         return {"pass": bool(metrics) and all(v["decision"] in {"within margin", "improved"}
                                               for v in metrics.values()), "metrics": metrics}
-    except (KeyError, ValueError, IndexError, TypeError, ZeroDivisionError) as exc:
-        return held(f"incomplete observation {exc}")
+    except INVALID:
+        return reject(f"incomplete observation in {field}")
+
+
+REFERENCE = "14ddde5e363f8194d209e4d03cd57ccc47c42614"
+HOST_KEYS = ("machine", "cpus", "device", "cache", "driver", "thread_settings", "hash_seed", "timing")
+
+
+def design_error(design, *, candidate):
+    """A diagnostic may use the current wheel. A deployment claim needs the frozen release."""
+    from scripts.profile_storage import THREADS, DRIVER_FILES, FIXTURES, CACHE_MODE
+    from scripts.profile_workload import is_digest, natural
+    try:
+        if (design["version"] != 4 or design["accelerator"] not in ("cpu", "hip")
+                or any(not natural(design[k]) for k in ("waves", "pairs", "repeat", "draws"))
+                or type(design["seconds"]) not in (int, float) or not 0 < design["seconds"] < math.inf
+                or not is_digest(design["machine"]) or not natural(design["device"])
+                or not design["cpus"] or not all(map(natural, design["cpus"]))
+                or design["cpus"] != sorted(set(design["cpus"])) or design["timing"] is not None
+                or design["cache"] != CACHE_MODE or design["thread_settings"] != dict.fromkeys(THREADS, "1")
+                or design["seed"] != 8181 or design["hash_seed"] != "0" or design["workers"] != [1,1,2]
+                or design["order"] != "alternating AB BA"):
+            return "incomplete workload strata or host settings"
+        if (set(design["driver"]) != {f"{name}.py" for name in (*DRIVER_FILES, *FIXTURES)}
+                or not all(map(is_digest, design["driver"].values()))):
+            return "incomplete driver or fixture pins"
+        a, b = design["arms"]
+        for arm in (a, b):
+            hw = arm["hardware"]
+            if (hw["accelerator"] != design["accelerator"]
+                    or hw["accelerator"] == "hip" and (not natural(hw["memory"]) or not hw["memory"]
+                    or not all(isinstance(hw[k], str) and hw[k] for k in ("hip", "name", "architecture")))):
+                return "incomplete hardware"
+            if (not all(is_digest(arm[k]) for k in ("guest", "record", "native"))
+                    or not isinstance(arm["revision"], str) or len(arm["revision"]) != 40
+                    or any(c not in "0123456789abcdef" for c in arm["revision"])
+                    or not {"__init__.py", "learning.py", "run.py", "state.py", "evaluation.py"} <= arm["modules"].keys()
+                    or not all(map(is_digest, arm["modules"].values()))
+                    or not isinstance(arm["options"], list) or not arm["options"]
+                    or not all(isinstance(k, str) and k for k in arm["options"])
+                    or not all(isinstance(arm[k], str) and arm[k] for k in ("python", "sqlite", "z3", "torch"))):
+                return "incomplete installed build"
+        if any(a[k] != b[k] for k in ("guest", "hardware", "python", "torch", "sqlite", "z3", "options")):
+            return "changed runtime"
+        if candidate and (a["revision"] != REFERENCE or a["revision"] == b["revision"]
+                          or a["record"] == b["record"] or a["native"] == b["native"]):
+            return "need the approved release and a distinct candidate"
+    except (KeyError, ValueError, AttributeError, TypeError):
+        return "incomplete workload strata or build manifest"
+
+
+def observation_error(row, design, index):
+    from scripts.profile_storage import fingerprint
+    expected = {k: design[k] for k in HOST_KEYS}
+    expected["build"] = fingerprint(design["arms"][index])
+    if row.get("observed") != expected:
+        return "unmatched execution host, driver or wheel"
+    if "extra" not in row and row.get("restored_install") != expected:
+        return "unmatched restore host, driver or wheel"
+    if any(r.get("observed") != expected for r in row["reads"].values()):
+        return "unmatched reader host, driver or wheel"
 
 
 def assess_rates(directory, design):
@@ -338,7 +512,7 @@ def assess_rates(directory, design):
     try:
         cases = workloads(design["seconds"], design["waves"], stopped=False, burst_waves=design["burst_waves"])
         timed = {name: spec for name, spec in cases.items() if spec.get("duration")}
-        if (design["version"] != 3 or design["purpose"] != "reference rates" or design["strata"] != timed
+        if (design_error(design, candidate=False) or design["purpose"] != "reference rates" or design["strata"] != timed
                 or not 6 <= design["waves"] <= 8192 or not math.isfinite(design["seconds"])
                 or design["seconds"] <= 0 or design["pairs"] != 6 or design["repeat"] != 1
                 or design["stopped"] or design["draws"] != DRAWS or len(design["arms"]) != 2
@@ -353,7 +527,7 @@ def assess_rates(directory, design):
         diagnostics = []
         for row in rows:
             spec = timed[row["stratum"]]
-            if ("routine_windows" not in row or row["revision"] != design["arms"][0]["revision"]
+            if (observation_error(row, design, 0) or "routine_windows" not in row or row["revision"] != design["arms"][0]["revision"]
                     or row["device"] != design["device"]
                     or row["accelerator"] != design["accelerator"] or row["held_out"]
                     or any(row[key] != spec[key] for key in ("duration", "mode", "depth"))):
@@ -363,8 +537,8 @@ def assess_rates(directory, design):
         if any(r["issues"] for r in diagnostics):
             return dict(report, reason="incomplete preflight")
         verdict = _assess_rows(directory, design, calibration=True)
-    except (KeyError, IndexError, OSError, TypeError, ValueError, ZeroDivisionError) as exc:
-        return dict(report, reason=f"incomplete reference rates {exc}")
+    except INVALID:
+        return dict(report, reason="incomplete reference rates or missing preflight")
     report["rates_stable"] = verdict.pop("pass")
     return dict(report, **verdict)
 
@@ -372,7 +546,9 @@ def assess_rates(directory, design):
 def assess_matrix(directory, design, *, calibration):
     from scripts.profile_storage import workloads
     try:
-        if (design.get("version") != 3 or design["strata"] != workloads(
+        if error := design_error(design, candidate=not calibration):
+            return {"pass": False, "reason": error}
+        if (design["strata"] != workloads(
                 design["seconds"], design["waves"], stopped=bool(design["stopped"]),
                 burst_waves=design.get("burst_waves"))):
             return {"pass": False, "reason": "obsolete or incomplete workload strata"}
@@ -380,9 +556,9 @@ def assess_matrix(directory, design, *, calibration):
                 or design["seconds"] <= 0 or design["pairs"] not in (12, 24, 48)
                 or len(design["arms"]) != 2 or design["draws"] != DRAWS or design["repeat"] < 1):
             return {"pass": False, "reason": "invalid workload design"}
-    except (KeyError, TypeError, ValueError):
-        return {"pass": False, "reason": "incomplete workload strata or settings"}
-    return _assess_rows(directory, design, calibration=calibration)
+        return _assess_rows(directory, design, calibration=calibration)
+    except INVALID:
+        return {"pass": False, "reason": "incomplete workload strata, settings or data"}
 
 
 def _assess_rows(directory, design, *, calibration):
@@ -392,10 +568,20 @@ def _assess_rows(directory, design, *, calibration):
         return {"pass": False, "reason": "no strata"}
     with (directory / "raw.jsonl").open() as stream:
         for line in stream:
+            where = {}
             try:
                 row = json.loads(line)
+                label = row["stratum"]
+                length = 1 if design["strata"][label].get("duration") else design["repeat"]
+                pair, index = divmod(len(grouped[label]), 2*length)
+                position, block = divmod(index, length)
+                where = location(row, pair, position ^ (pair%2), block)
                 arm = 0 if calibration else row["arm"]
-                if ("excluded" in row or row["calibration"] != calibration
+                if "excluded" in row:
+                    return {"pass": False, "reason": "excluded observation", "where": where}
+                if error := observation_error(row, design, arm):
+                    return {"pass": False, "reason": error, "where": where}
+                if (row["calibration"] is not calibration
                         or (design.get("purpose") == "reference rates" and "routine_windows" not in row)
                         or row["design"] != fingerprint(design)
                         or row["accelerator"] != design["accelerator"]
@@ -403,10 +589,10 @@ def _assess_rows(directory, design, *, calibration):
                         or row["device"] != design["device"]
                         or row["build"] != fingerprint(design["arms"][arm])
                         or row["revision"] != design["arms"][arm]["revision"]):
-                    return {"pass": False, "reason": row.get("excluded", "unmatched design, device or binary")}
-                grouped[row["stratum"]].append(row)
-            except (KeyError, ValueError, IndexError, TypeError) as exc:
-                return {"pass": False, "reason": f"incomplete raw data {exc}"}
+                    return {"pass": False, "reason": "unmatched design, device or binary", "where": where}
+                grouped[label].append(row)
+            except INVALID:
+                return {"pass": False, "reason": "incomplete raw observation", "where": where}
     results = {name: reduce_stratum(group, design["strata"][name], count=design["pairs"],
                                     repeat=1 if design["strata"][name].get("duration") else design["repeat"],
                                     calibration=calibration)
@@ -415,33 +601,113 @@ def _assess_rows(directory, design, *, calibration):
             "calibration": calibration}
 
 
+def paired_only(directory):
+    """Recover the historical scalar A/A ratios without inventing unavailable observations."""
+    from scripts.profile_storage import fingerprint, workloads
+    from scripts.profile_report import storage_mismatches
+
+    try:
+        design = json.loads((directory/"design.json").read_text())
+        strata = workloads(design["seconds"], design["waves"], stopped=False, burst_waves=design["burst_waves"])
+        timed = {name: spec for name, spec in strata.items() if spec.get("duration")}
+        arm, other = design["arms"]
+        if (arm != other or design["version"] not in (3, 4) or design["purpose"] != "reference rates"
+                or design["pairs"] != 6 or design["repeat"] != 1 or design["strata"] != timed
+                or design["stopped"] or design["draws"] != DRAWS):
+            return held("not a reference rate diagnostic")
+        if design["version"] == 4:
+            if reason := design_error(design, candidate=False):
+                return held(reason)
+            report = _assess_rows(directory, design, calibration=True)
+            if "strata" not in report or any("metrics" not in r for r in report["strata"].values()):
+                return held("unmatched or incomplete paired rate evidence")
+            return dict(diagnostic=True, paired_only=True, preflight_verified=False, version=4,
+                        strata={name: r["metrics"] for name, r in report["strata"].items()})
+        rows = [json.loads(line) for line in (directory/"raw.jsonl").read_text().splitlines()]
+        if len(rows) != len(timed)*12:
+            return held("incomplete paired data")
+        results = {}
+        for case, (name, spec) in enumerate(timed.items()):
+            metrics = {metric: [] for metric in RATES}
+            for n, row in enumerate(rows[case*12:case*12+12]):
+                pair, pos = divmod(n, 2)
+                side = pos ^ (pair % 2)
+                if (row["stratum"] != name or row["pair"] != pair or row["arm"] != side
+                        or row["position"] != pos or row["block"] != 0 or not row["calibration"]
+                        or row["held_out"] or row["design"] != fingerprint(design)
+                        or row["build"] != fingerprint(arm) or row["revision"] != arm["revision"]
+                        or any(row[k] != design[k] for k in ("device", "accelerator"))
+                        or any(row[k] != spec[k] for k in ("mode", "depth", "duration"))
+                        or "excluded" in row or not _valid_thirds(row) or not _valid_flow(row, spec["waves"])
+                        or pos and storage_mismatches(rows[case*12+n-1], row)):
+                    return dict(held("unmatched historical rate observation"), where=location(row, pair, side, 0))
+                for metric, value in _metrics(spec, [row]).items():
+                    metrics[metric].append(dict(pair=pair, position=pos, arm=side, stratum=name,
+                                                build=row["build"], value=value))
+            results[name] = {key: paired(values, key, calibration=True) for key, values in metrics.items()}
+        return dict(diagnostic=True, paired_only=True, preflight_verified=False, version=design["version"],
+                    strata=results)
+    except INVALID:
+        return held("paired rate files unavailable or incomplete")
+
+
 def pilot_report(directory):
     """Exploratory A/A timing only. No promotion from a short reference pilot."""
-    with (directory / "raw.jsonl").open() as stream:
-        return summarize_pilot([json.loads(line) for line in stream])
+    try:
+        with (directory / "raw.jsonl").open() as stream:
+            return summarize_pilot([json.loads(line) for line in stream])
+    except INVALID:
+        return held("pilot unavailable")
 
 
 def summarize_pilot(rows):
     """Check the same trial ordering and work before reporting or diagnosing it."""
+    try:
+        return _pilot_blocks(rows)
+    except INVALID:
+        return held("invalid pilot fields")
+
+
+def _pilot_blocks(rows):
+    from scripts.profile_workload import finite_seconds, natural
     if not rows or len(rows) % 12:
         return held("incomplete pilot")
     n = len(rows)//12
     # Earlier pilots recorded only the block index, without the planned length.
-    if any("repeat" in row for row in rows) and any(row.get("repeat") != n for row in rows):
-        return held("incomplete pilot")
+    numbered = "repeat" in rows[0]
     blocks = []
     for offset in range(0, len(rows), n):
         group = rows[offset:offset+n]
         first = group[0]
         pair, position = divmod(offset//n, 2)
         for i, row in enumerate(group):
-            if ((row["pair"], row["position"], row["arm"], row.get("block", 0)) !=
-                    (pair, position, position ^ (pair % 2), i) or not row["calibration"]
-                    or row["roots"]["membership"] != rows[0]["roots"]["membership"]
-                    or any(row[k] != rows[0][k] for k in ("driver", "mode", "schedule", "options", "revision", "device",
-                                                         "offered_ids", "work_removed", "verdicts", "version",
-                                                         "resolved", "reused", "pending", "eligible"))):
-                return held("unmatched pilot block")
+            arm = position ^ (pair % 2)
+            mode = rows[0].get("mode")
+            where = dict(stratum=mode if mode in ("burst", "paced") else "unknown", pair=pair, arm=arm, block=i)
+            field = "order"
+            try:
+                if ("repeat" in row) != numbered or (numbered and (not natural(row["repeat"]) or row["repeat"] != n)):
+                    return dict(held("incomplete pilot"), where=where)
+                if (not all(natural(v) for v in (row["pair"], row["position"], row["arm"], row.get("block", 0)))
+                        or (row["pair"], row["position"], row["arm"], row.get("block", 0)) != (pair, position, arm, i)
+                        or row["calibration"] is not True or where["stratum"] == "unknown"):
+                    return dict(held("invalid pilot order"), where=where)
+                for field in ("wall", "cpu", "routine", "restore"):
+                    if not finite_seconds(row[field]):
+                        return dict(held(f"invalid pilot {field}"), where=where)
+                for field in ("work_removed", "version", "resolved", "reused", "pending", "eligible"):
+                    if not natural(row[field]):
+                        return dict(held(f"invalid pilot {field}"), where=where)
+                field = "membership"
+                root = row["roots"]["membership"]
+                if not isinstance(root, str) or not root or root != rows[0]["roots"]["membership"]:
+                    return dict(held("invalid pilot membership"), where=where)
+                for field in ("driver", "mode", "schedule", "options", "revision", "device", "offered_ids",
+                              "work_removed", "verdicts", "version", "resolved", "reused", "pending", "eligible"):
+                    if row[field] != rows[0][field]:
+                        return dict(held(f"unmatched pilot {field}"), where=where)
+            except INVALID:
+                return dict(held(f"invalid pilot {field}"), where=where)
         blocks.append(dict(pair=pair, position=position, arm=first["arm"], build=first["revision"],
                            stratum=first["mode"], wall=sum(r["wall"] for r in group),
                            cpu=sum(r["cpu"] for r in group), save=[r["routine"] for r in group],
@@ -450,22 +716,129 @@ def summarize_pilot(rows):
             for key in ("wall", "cpu", "save", "restore")}
 
 
+def required_gates(scope, component):
+    """Reviewed component and integration evidence. The matrix covers only part of this set."""
+    gates = {"peak", "parity", "equal_work", "cpu", "save_restore", "mature_reads", "live_rates",
+             "endurance", "portable_recovery", "rollback", "calibration"}
+    selected = set(scope["builds"]) if component == "combined" else {component}
+    if "importer" in selected:
+        gates.update(("legacy_slope", "install_time", "verified_install"))
+    if "live" in selected or "observer" in selected:
+        gates.add("live_slopes")
+    if "observer" in selected:
+        gates.update(("accuracy", "reporting_approval"))
+    if "backup" in selected:
+        gates.add("backup_peak")
+    return sorted(gates)
+
+
+def release_record(directory):
+    """Check the private review ledger. No individual observation can authorize a change."""
+    import hashlib
+    import re
+    from scripts.profile_workload import is_digest
+
+    hold = dict(keep_reference=True, reason="incomplete release review")
+    try:
+        ledger = json.loads((directory / "release.json").read_bytes())
+        scope, history = ledger["scope"], ledger["history"]
+        builds, targets = scope["builds"], scope["targets"]
+        if (ledger["version"] != 1 or scope["reference"] != REFERENCE
+                or set(targets) != {"cpu", "hip"} or not all(map(is_digest, targets.values()))
+                or targets["cpu"] == targets["hip"] or not isinstance(ledger["findings"], list)
+                or "combined" not in builds or len(builds) < 2
+                or not set(builds) <= {"combined", "importer", "live", "backup", "observer"}
+                or any(not re.fullmatch("[0-9a-f]{40}", rev) or rev == REFERENCE for rev in builds.values())
+                or type(scope["native_import"]) is not bool or scope["native_import"] and "importer" not in builds):
+            return hold
+
+        def review(component, target, gate, attempts):
+            if not isinstance(attempts, list) or not attempts:
+                return "missing"
+            for number, attempt in enumerate(attempts):
+                key = attempt["report"]
+                if not is_digest(key):
+                    return "invalid evidence"
+                path = directory / (key + ".json")
+                if path.is_symlink() or not path.is_file():
+                    return "missing evidence"
+                raw = path.read_bytes()
+                if hashlib.sha256(raw).hexdigest() != key:
+                    return "changed evidence"
+                report = json.loads(raw)
+                if (report["scope"] != scope or report["component"] != component or report["target"] != target
+                        or report["gate"] != gate or not report["measurements"]
+                        or not isinstance(report["measurements"], dict)):
+                    return "unmatched evidence"
+                decision = report["decision"]
+                if decision not in ("improved", "within margin", "regression", "inconclusive"):
+                    return "invalid decision"
+                if not all(isinstance(attempt[k], str) and (not number or attempt[k].strip())
+                           for k in ("fix", "response")):
+                    return "unexplained retest"
+                if gate == "install_time":
+                    result = report["measurements"]
+                    orders = result["orders"]
+                    if (result["calibration"] is not False or result["metric"] != "import"
+                            or result["pairs"] not in (12, 24, 48) or result["draws"] != DRAWS
+                            or result["seed"] != SEED or len(orders) != 2
+                            or not all(type(v) in (int, float) and 0 < v < math.inf
+                                       for v in (result["lower"], result["upper"], *orders))
+                            or result["lower"] > result["upper"]
+                            or _classify("import", result["lower"], result["upper"], orders, False) != decision):
+                        return "invalid install comparison"
+            if decision not in ("within margin", "improved"):
+                return decision
+            if gate == "install_time" and scope["native_import"] and decision != "improved":
+                return "no strict engine win"
+
+        components, expected = {}, set()
+        for component in builds:
+            problems = {}
+            for target in targets:
+                for gate in required_gates(scope, component):
+                    key = f"{component}/{target}/{gate}"
+                    expected.add(key)
+                    try:
+                        issue = review(component, target, gate, history.get(key))
+                    except INVALID:
+                        issue = "invalid evidence"
+                    if issue:
+                        problems[f"{target}/{gate}"] = issue
+            components[component] = dict(ready=not problems, issues=problems)
+        pending = bool(ledger["findings"] or set(history) - expected)
+        return dict(components=components, unresolved=pending,
+                    keep_reference=pending or any(not v["ready"] for v in components.values()))
+    except INVALID:
+        return hold
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--pilot", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pilot", action="store_true")
+    mode.add_argument("--release", action="store_true", help="check a private release evidence ledger")
+    mode.add_argument("--paired-only", action="store_true", help="reconstruct diagnostic ratios only")
     parser.add_argument("--calibration", type=Path, help="required to evaluate a candidate comparison")
     args = parser.parse_args()
-    if args.pilot:
+    if args.release:
+        report = release_record(args.directory)
+    elif args.paired_only:
+        report = paired_only(args.directory)
+    elif args.pilot:
         report = pilot_report(args.directory)
     else:
-        design = json.loads((args.directory / "design.json").read_text())
-        if args.calibration:
-            frozen = json.loads((args.calibration / "design.json").read_text())
-            if frozen != design or not assess_matrix(args.calibration, design, calibration=True)["pass"]:
-                parser.error("unmatched or unresolved reference calibration")
-        if design.get("purpose") == "reference rates":
-            report = assess_rates(args.directory, design)
-        else:
-            report = assess_matrix(args.directory, design, calibration=args.calibration is None)
-    print(json.dumps(report, indent=2, sort_keys=True))
+        try:
+            design = json.loads((args.directory / "design.json").read_text())
+            if args.calibration:
+                frozen = json.loads((args.calibration / "design.json").read_text())
+                if frozen != design or not assess_matrix(args.calibration, design, calibration=True)["pass"]:
+                    parser.error("unmatched or unresolved reference calibration")
+            if design.get("purpose") == "reference rates":
+                report = assess_rates(args.directory, design)
+            else:
+                report = assess_matrix(args.directory, design, calibration=args.calibration is None)
+        except INVALID:
+            report = held("unavailable design or observation")
+    print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))

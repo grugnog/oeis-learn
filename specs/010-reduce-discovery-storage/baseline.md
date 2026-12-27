@@ -1,9 +1,18 @@
 # Reference freeze
 
+## Original CPU control, 2026-12-25
+
+T001–T007 at `66e4d8e8` and the subsequent calibration recorded the
+following historical fixture and pilot. The source baseline, the CI
+merge wheel and the later workstation builds have distinct identities.
+For new deployment comparisons use an installed release built directly
+at the pinned revision, with matching guest and runtime on both sides.
+A wheel from the merge or the development branch can support diagnosis.
+
 Use main `14ddde5e363f8194d209e4d03cd57ccc47c42614`. There is no
 difference in src, crates or tests at the pre-implementation branch
-`ba37d86cbf3a0c1ac5e916b8d54349f68b865aea`. For calibration both arms
-use its [Linux CPU workflow](https://github.com/grugnog/oeis-learn/actions/runs/51894913336)
+`ba37d86cbf3a0c1ac5e916b8d54349f68b865aea`. Both arms of that calibration
+used its [Linux CPU workflow](https://github.com/grugnog/oeis-learn/actions/runs/51894913336)
 wheel, `oeis_learn-0.1.0-cp312-abi3-linux_x86_64.whl`, SHA-256
 `2dd81cac39b728205042ec032f3b561935a473f0759e464df6cb94e30f578d1b`.
 The native module reports merge `eb138f6e397df31997d89c473fd265e55b4058fe`.
@@ -68,6 +77,20 @@ All twelve observations had the counts and stable roots above.
 Use the paired estimator with 10,000 draws and seed 10. The order effect
 fails calibration. One routine save and restore per arm is insufficient
 for p95. Keep this as a pilot only. Retest with restricted CPU affinity
-and two independent blocks per arm. Preselect 48 balanced pairs for any
-subsequent comparison on a host that passes calibration. Recalibrate
-bursts, mature cuts, timed rates, tails and HIP individually.
+and two independent blocks per arm. The original proposal of 48 pairs
+predates the longer HIP control. Follow the [sizing review](validation.md#sizing-a-new-study)
+before preselecting any new count. Qualify bursts, mature cuts, timed
+rates, tails and HIP individually.
+
+## Changes since the freeze
+
+| Date | Evidence | Scope |
+| --- | --- | --- |
+| 2026-12-25 | T011 at `c65c4d19` | Initial table sample used a prefix. Treat the observed values as local to that range. |
+| 2026-12-26 | T079 at `24720e72` and [field coverage](capacity.md) | Indexed groups and field samples supplement page counts. Coverage limits still apply. |
+| 2026-12-26 | T071–T072 at `bb619cab` and T077 at `67962793` | Disposable variety observer and isolated trials. Exact reporting remains active. |
+| 2026-12-26 | T021 at `c3b9dd4b`, T022 at `536ec91b` | The 36-second paired HIP diagnostic supersedes the five-second sizing probe. Calibration remains open. |
+| 2026-12-26 | `cad7e1bd` | Consecutive learner tickets can share a replay view until another publication. This reduces post-stop work only. |
+
+Keep the original build with each result. Rebuild all comparison pins
+after changing a driver, fixture, installer or shared optimization.

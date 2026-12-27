@@ -92,12 +92,18 @@ def enable_live_trial(db, *, receipts=False, steps=False):
                 raise ValueError("nonempty delivery history")
             db.execute("DROP TABLE proposals_seen")
             db.execute(BINARY_RECEIPTS)
+        if not receipts and not steps:
+            raise ValueError("empty trial layout")
+        db.execute("""CREATE TABLE storage_trial(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL,
+            receipts INTEGER NOT NULL, steps INTEGER NOT NULL) STRICT""")
+        db.execute("INSERT INTO storage_trial VALUES(1,1,?,?)", (int(receipts), int(steps)))
 
 
 def proposal_seen(db, identity):
-    """Probe the unique key for either physical encoding during recovery."""
-    return db.execute("SELECT 1 FROM proposals_seen WHERE id IN (?,?)",
-                      (identity, bytes.fromhex(identity))).fetchone() is not None
+    """Use the declared layout of the verified recovery image."""
+    key = bytes.fromhex(identity) if db.storage_layout()[0] else identity
+    return db.execute("SELECT 1 FROM proposals_seen WHERE id=?", (key,)).fetchone() is not None
 
 
 @contextmanager

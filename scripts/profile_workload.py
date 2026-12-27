@@ -72,6 +72,15 @@ def coordination(window):
     return c
 
 
+def replay_charge(process_ns, worker_ns, shifted_ns, resolved):
+    """Use the production charge. Also bound it with the entire worker pool."""
+    if not all(map(natural, (process_ns, worker_ns, shifted_ns))) or shifted_ns > worker_ns:
+        raise ValueError("invalid worker CPU attribution")
+    result = coordination(dict(coordination=dict(process_cpu_ns=process_ns, shifted_cpu_ns=shifted_ns),
+                               verification=dict(counters=dict(new_verdicts=resolved))))
+    return dict(result, worker_cpu_ns=worker_ns, inclusive_cpu_ns=process_ns+worker_ns)
+
+
 def validate(window):
     if "coordination" in window:
         c = window["coordination"]
@@ -878,9 +887,161 @@ def verification_lines(q):
     return lines
 
 
+def work_cut(row):
+    """Replay ledger transitions in observed order. The acquisition clock starts at admission."""
+    due = row["duration"] if row["duration"] is not None else row["wall"]
+    active = {cursor: ["intake", round(t*1e9)] for cursor, _, t, _ in row["flow"] if t < due}
+    visible = set(active)
+    for ns, cursor, stage in row["ownership"]:
+        if ns/1e9 >= due:
+            break
+        if stage == "visible":
+            visible.discard(cursor)
+        elif stage == "release":
+            active.pop(cursor, None)
+        elif cursor in active:
+            active[cursor][0] = stage
+    draws, learn = [], False
+    for ns, queue, flag in row["training_queue"]:
+        if ns/1e9 >= due:
+            break
+        draws, learn = queue, flag
+    return dict(active=[[k, stage, round(due*1e9)-at] for k, (stage, at) in sorted(active.items())],
+                visible=sorted(visible), pending_training=draws, learn_due=learn)
+
+
+def ownership_error(row):
+    """Each synthetic work ID has one owner, one visible result and one retirement."""
+    intervals = {cursor: (round(start*1e9), round(end*1e9)) for cursor, _, start, end in row["flow"]}
+    if list(intervals) != row["demand"] or len(intervals) != len(row["flow"]):
+        return "changed ownership demand"
+    groups = Counter(intervals.values())
+    if row["queue"] != list(groups.values()) or any(not natural(n) for n in row["queue"]):
+        return "queue differs from admissions"
+    active, visible, retired = set(), set(), set()
+    last = 0
+    for ns, cursor, stage in row["ownership"]:
+        if (not natural(ns) or ns < last or not natural(cursor) or cursor not in intervals
+                or not intervals[cursor][0] <= ns <= intervals[cursor][1]):
+            return "invalid release clock or owner"
+        last = ns
+        if stage == "visible":
+            if cursor in visible or cursor not in active and cursor not in retired:
+                return "duplicate or unowned visible delivery"
+            visible.add(cursor)
+        elif stage == "release":
+            if cursor not in active:
+                return "duplicate or unowned release"
+            active.remove(cursor)
+            retired.add(cursor)
+        elif stage == "fresh" and cursor not in active and cursor not in retired:
+            active.add(cursor)
+        elif cursor not in active or stage not in ("group", "check", "rare", "maintenance"):
+            return "invalid stage transition"
+    if active or visible != set(intervals) or retired != set(intervals):
+        return "missing release or visible delivery"
+    closing = row["closing_work"]
+    if (set(closing) != {"ready", "leased", "parked", "pending_checks", "pending_layouts", "pending_visible",
+                         "pending_audits", "pending_repairs", "oldest_age", "inflight", "ready_fits"}
+            or any(not natural(n) or n for n in closing.values())):
+        return "undrained closing obligations"
+    last = 0
+    for ns, draws, due in row["training_queue"]:
+        if (not natural(ns) or ns < last or ns > round(row["wall"]*1e9) or type(due) is not bool
+                or not isinstance(draws, list) or any(not natural(n) or not 1 <= n <= 8 for n in draws)):
+            return "invalid training obligation"
+        last = ns
+    if (not row["training_queue"] or row["training_queue"][0][0] != 0
+            or row["pending_training"] != [] or row["learn_due"] is not False
+            or row["training_queue"][-1][1:] != [row["pending_training"], row["learn_due"]]):
+        return "undrained training obligation"
+    if row["owned_cut"] != work_cut(row):
+        return "changed work at cutoff"
+
+
+LEARNER_DIGESTS = ("learning", "optimizer", "rng", "draws", "next_step", "torch_rng")
+
+
+def is_digest(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def learner_error(row):
+    replay = row.get("learner_replay")
+    if not isinstance(replay, dict) or not is_digest(row.get("delivery_order")):
+        return "missing learner replay or delivery order"
+    for name in (*LEARNER_DIGESTS, "version"):
+        for source in (row, replay):
+            value = source.get(name)
+            if not (natural(value) if name == "version" else is_digest(value)):
+                return f"invalid learner {name}"
+        if replay[name] != row[name]:
+            return f"learner replay changed {name}"
+
+
+def finite_seconds(value):
+    return type(value) in (int, float) and 0 < value < 2**63 and isfinite(value)
+
+
+def durable_error(row):
+    """Validate each side on its own, even when both arms are wrong in exactly the same way."""
+    try:
+        initial = row["start_counts"]
+        for key in ("generation", "version", "learning_step", "new_verdicts"):
+            if not natural(initial[key]):
+                return "invalid opening " + key
+        generation = initial["generation"]
+        if (row["save_ids"] != [generation+i for i in (1, 2, 3)]
+                or not all(map(natural, row["save_ids"]))):
+            return "missing successive durable save"
+        for key in ("version", "steps", "final_steps", "eligible", "guest_calls", "pairs", "programs",
+                    "resolved", "execution_target", "resident_hits", "positions", "fuel", "reused"):
+            if not natural(row[key]):
+                return "invalid " + key
+        if not row["execution_target"] or not is_digest(row["limits"]):
+            return "invalid execution limits"
+        if row["depth"] != "stopped" and (row["eligible"] != 16 or row["pairs"] != 24 * row["resolved"]
+                                          or row["programs"] * 16 != row["resolved"] or row["reused"]
+                                          or row["guest_calls"] != 24 * row["programs"]):
+            return "changed synthetic verification work"
+        if (not finite_seconds(row["restore"]) or not natural(row["restore_ns"])
+                or row["restore_ns"]/1e9 != row["restore"]
+                or not is_digest(row["final_cut"]) or row["restored"] != row["final_cut"]):
+            return "changed independent restore or clock"
+        if (len(row["save_ns"]) != 3 or len(row["saves"]) != 3
+                or not all(natural(ns) and ns for ns in row["save_ns"])
+                or any(not finite_seconds(v) for v in row["saves"])
+                or [ns/1e9 for ns in row["save_ns"]] != row["saves"]):
+            return "invalid save_ns"
+        intervals = row["routine_windows"]
+        if (len(intervals) != 2 or not finite_seconds(row["wall"]) or not finite_seconds(row["stop"])
+                or not row["saves"][-1] <= row["stop"] < row["wall"]):
+            return "invalid save windows"
+        prior = 0
+        for i, (start, end) in enumerate(intervals):
+            if (not finite_seconds(start) or not finite_seconds(end)
+                    or not prior < start < end <= row["wall"]-row["stop"]
+                    or abs((end-start)*1e9-row["save_ns"][i]) > 1):
+                return "invalid routine window"
+            prior = end
+        if row["version"] != initial["version"] + row["steps"]:
+            return "unreconciled version"
+        if not row["final_steps"] or row["final_steps"] != sum(
+                step for ns, _, step in row["completions"] if ns/1e9 >= prior):
+            return "wrong post-save updates"
+    except KeyError as exc:
+        return f"missing durable field {exc}"
+    except (ValueError, TypeError, OverflowError, IndexError):
+        return "invalid durable evidence"
+
+
 def storage_work_errors(row):
     """Reject lost work before considering any speed ratio."""
     errors = []
+    for key in ("backlog", "work_added", "work_removed", "pending", "resolved", "reused",
+                "checked", "parked", "pending_visible", "failed", "steps"):
+        if key in row and not natural(row[key]):
+            return [f"invalid {key}"]
     if row["backlog"] + row["work_added"] != row["work_removed"] + row["pending"]:
         errors.append("unbalanced work release")
     if row["work_added"] != len(row["offered_ids"]) or row["demand"] != row["offered_ids"]:
@@ -898,7 +1059,7 @@ def storage_work_errors(row):
             or any(left >= right for left, right in zip(row["save_ids"], row["save_ids"][1:]))):
         errors.append("missing durable save")
     clocks = [row[k] for k in ("wall", "cpu", "tree_cpu", "process", "children", "cleanup", "restore")]
-    if any(not isfinite(x) or x <= 0 for x in clocks + row["saves"]):
+    if not all(map(finite_seconds, clocks + row["saves"])):
         errors.append("missing or reset clock")
     if row["cpu"] > row["process"] or abs(row["process"] + row["children"] - row["tree_cpu"]) > 1e-6:
         errors.append("unreconciled tree cpu")
@@ -909,8 +1070,10 @@ def storage_work_errors(row):
                                          c["charged_cpu_ns"]))
                 or c["process_cpu_ns"] != round(row["cpu"]*1e9)
                 or not opening < end <= round(row["children"] * 1e9) + 2000
-                or c["shifted_cpu_ns"] != end-opening
-                or c["charged_cpu_ns"] != c["process_cpu_ns"] + c["shifted_cpu_ns"]):
+                or c.get("worker_cpu_ns", c["shifted_cpu_ns"]) != end-opening
+                or c["shifted_cpu_ns"] > end-opening
+                or c["charged_cpu_ns"] != c["process_cpu_ns"] + c["shifted_cpu_ns"]
+                or "worker_cpu_ns" in c and c.get("inclusive_cpu_ns") != c["process_cpu_ns"] + end-opening):
             errors.append("unreconciled CPU charge")
     if row["cleanup"] > row["wall"] or row["cleanup"] > row.get("stop", row["saves"][-1]):
         errors.append("cleanup missing from final save or clock")

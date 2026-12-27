@@ -98,9 +98,7 @@ mod bindings {
                 }
                 // Keep the v1 delivery check for both layouts. Bind bytes
                 // directly to avoid re-decoding digests in every SQL call.
-                let binary = db
-                    .column_exists(None, "proposals_seen", "ordinal")
-                    .map_err(sqlite_error)?;
+                let (binary, _) = crate::discovery::recovery::layout(db).map_err(sqlite_error)?;
                 let mut seen = db
                     .prepare_cached("SELECT digest,failed FROM proposals_seen WHERE id=?")
                     .map_err(sqlite_error)?;

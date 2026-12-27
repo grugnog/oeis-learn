@@ -1335,13 +1335,15 @@ def storage_cut(roots, work=None):
 
 def storage_interval(before, after, peaks):
     """Complete, matched save-to-save cuts. Peaks include the transient rotation."""
-    keys = ("run", "build", "policy")
-    if (any(before[k] != after[k] for k in keys) or before["end_ns"] >= after["end_ns"]
+    keys = ("run", "build", "policy", "catalog", "layout", "mix")
+    if (any(not before.get(k) or before[k] != after.get(k) for k in keys)
+            or any(cut.get("phase") != "retired" or cut.get("symlinks") for cut in (before, after)) or before["end_ns"] >= after["end_ns"]
             or before["volumes"].keys() != after["volumes"].keys()
             or before["work"].keys() != after["work"].keys() or before["vanished"] or after["vanished"]):
         raise ValueError("incompatible or incomplete storage cut")
     work = {k: n - before["work"][k] for k, n in after["work"].items()}
-    if any(not math.isfinite(n) or n < 0 for n in work.values()) or not work.get("saves"):
+    if (any(not math.isfinite(n) or n < 0 for n in work.values()) or work.get("saves") != 1
+            or not work.get("active_seconds")):
         raise ValueError("reset clock, work counter or missing save")
     work["active_hours"] = work.pop("active_seconds") / 3600
     result = dict(start=before["end_ns"], end=after["end_ns"], work=work, volumes={},
@@ -1357,8 +1359,10 @@ def storage_interval(before, after, peaks):
         delta = sizes(last)
         delta.subtract(sizes(first))
         disposable = delta["tested"] + delta["executions"] + delta["cache"]
+        # Cache growth does not imply returned blocks. Charge all retained
+        # bytes until an actual retirement or eviction is observed.
         result["volumes"][device] = dict(growth=growth, categories=dict(delta), transient=transient,
-                                         reclaimable=disposable, retained=growth-disposable,
+                                         cache_growth=disposable, reclaimable=None, retained=growth,
                                          free=last["free"], residual=first["free"]-last["free"]-growth,
                                          per_unit={k: growth/n if n else None for k, n in work.items()})
     return result
@@ -1369,7 +1373,8 @@ def growth_forecast(intervals, reserves, hours=24):
     if len(intervals) < 2:
         return dict(status="unknown", reason="need two complete comparable save intervals")
     last = intervals[-1]
-    if any(any(a[k] != b[k] for k in ("run", "policy", "build")) or a["end"] != b["start"]
+    if any(any(a[k] != b[k] for k in ("run", "policy", "build", "catalog", "layout", "mix"))
+           or a["end"] != b["start"]
            or a["volumes"].keys() != b["volumes"].keys() for a, b in zip(intervals, intervals[1:])):
         raise ValueError("incompatible storage intervals")
     if not math.isfinite(hours) or hours <= 0:
@@ -1378,17 +1383,45 @@ def growth_forecast(intervals, reserves, hours=24):
     for device, end in last["volumes"].items():
         data = [i["volumes"][device] for i in intervals]
         rates = [r["per_unit"]["active_hours"] for r in data]
-        if any(n is None or n <= 0 for n in rates):
-            return dict(status="unknown", reason=f"unresolved growth on {device}")
+        hourly = max(rates) if all(n and math.isfinite(n) and n > 0 for n in rates) else None
         rotation = max(r["transient"] for r in data)
         margin = end["free"] - reserves[device] - rotation
-        forecasts[device] = dict(crossing_hours=max(0, margin)/max(rates), hourly=max(rates),
-                                 rotation=rotation, next_save_margin=margin-max(r["growth"] for r in data),
+        next_save = margin - max(0, max(r["growth"] for r in data))
+        crossing = 0 if next_save < 0 else margin / hourly if hourly else None
+        status = "unknown" if crossing is None else "insufficient" if crossing < hours else "fit"
+        forecasts[device] = dict(status=status, crossing_hours=crossing, hourly=hourly,
+                                 rotation=rotation, next_save_margin=next_save,
+                                 per_unit=end["per_unit"], residual=end["residual"],
                                  dominant=max(end["categories"], key=end["categories"].get, default=None))
-    limiting = min(forecasts, key=lambda d: forecasts[d]["crossing_hours"])
-    stop = forecasts[limiting]["crossing_hours"]
-    return dict(status="fit" if stop >= hours else "insufficient", hours=hours,
-                limiting=limiting, crossing_hours=stop, volumes=forecasts)
+    known = [d for d, row in forecasts.items() if row["crossing_hours"] is not None]
+    limiting = min(known, key=lambda d: forecasts[d]["crossing_hours"], default=None)
+    status = next((s for s in ("insufficient", "unknown") if any(
+        r["status"] == s for r in forecasts.values())), "fit" if forecasts else "unknown")
+    return dict(status=status, hours=hours, limiting=limiting,
+                crossing_hours=forecasts[limiting]["crossing_hours"] if limiting else None, volumes=forecasts)
+
+
+def stopped_growth(estimate, observations):
+    """Join a stopped estimate to equal-policy, post-install training cuts."""
+    try:
+        cuts = observations["cuts"]
+        peaks = observations["peaks"]
+        if len(cuts) < 3 or len(peaks) != len(cuts)-1:
+            raise ValueError("missing complete intervals")
+        expected = dict(run=estimate["source"]["run_id"], build=estimate["build"],
+                        catalog=estimate["target_revision"], policy=estimate["policy"],
+                        layout=estimate["layout"], mix=observations["mix"])
+        if any(cuts[0].get(k) != value for k, value in expected.items()):
+            raise ValueError("unmatched stopped estimate")
+        intervals = [storage_interval(a, b, peak)
+                     for a, b, peak in zip(cuts[:-1], cuts[1:], peaks, strict=True)]
+        reserves = {d: volume["reserve"] for d, volume in estimate["volumes"].items()
+                    if "work" in volume["roles"] or d in cuts[0]["volumes"]}
+        if set(reserves) != set(cuts[0]["volumes"]):
+            raise ValueError("unmatched work devices")
+        return dict(growth_forecast(intervals, reserves, observations["hours"]), intervals=intervals)
+    except (TypeError, KeyError, ValueError, OverflowError, IndexError, AttributeError):
+        return dict(status="unknown", reason="need comparable retired saves and peaks for every device")
 
 
 def storage_mismatches(a, b):
@@ -1401,6 +1434,17 @@ def storage_mismatches(a, b):
                     "checked", "reused", "resolved", "steps", "save_ids", "verdicts", "backlog"):
             if a[key] != b[key]:
                 errors.append(f"unequal {key}")
+        if "ownership" in a or "ownership" in b:
+            for key in ("closing_work", "pending_training", "learn_due", "eligible", "version",
+                        "start_counts", "execution_target", "limits", "pairs", "positions", "programs"):
+                if a[key] != b[key]:
+                    errors.append(f"unequal {key}")
+            if a["training_queue"][0] != b["training_queue"][0]:
+                errors.append("unequal opening training queue")
+            # Resident hits count pages, not terms. A hit cannot by itself prove that
+            # one missing guest call was served from cache.
+            if a["guest_calls"] != b["guest_calls"] or a["fuel"] != b["fuel"]:
+                errors.append("unexplained execution difference, check cache reuse")
         if a["roots"]["membership"] != b["roots"]["membership"]:
             errors.append("unequal membership")
     except (KeyError, ValueError, TypeError) as exc:

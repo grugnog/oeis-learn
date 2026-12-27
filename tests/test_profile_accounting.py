@@ -576,7 +576,8 @@ def test_interval_growth_uses_deltas_and_one_reserve():
 
     def cut(n, free):
         categories = {"discovery": {"allocated": n*90}, "tested": {"allocated": 10*n}}
-        return dict(run="r", policy="p", build="a", vanished=0, end_ns=n*10**9,
+        return dict(run="r", policy="p", build="a", catalog="c", layout="migration/v1", mix="m",
+                    phase="retired", vanished=0, end_ns=n*10**9,
                     volumes={"disk": dict(allocated=n*100, categories=categories, free=free)},
                     work=dict(attempts=n*10, resolved=n*5, saves=n, active_seconds=n*3600))
 
@@ -585,11 +586,27 @@ def test_interval_growth_uses_deltas_and_one_reserve():
     second = storage_interval(b, c, {"disk": 320})
     data = first["volumes"]["disk"]
     assert data["per_unit"] == dict(attempts=10, resolved=20, saves=100, active_hours=100)
-    assert data["reclaimable"] == 10 and data["retained"] == 90 and data["transient"] == 60
+    assert data["cache_growth"] == 10 and data["reclaimable"] is None
+    assert data["retained"] == 100 and data["transient"] == 60
     report = growth_forecast([first, second], {"disk": 100}, hours=12)
     assert report["crossing_hours"] == 6.4 and report["limiting"] == "disk"
     assert report["status"] == "insufficient"
     assert growth_forecast([second], {"disk": 100})["status"] == "unknown"
+    from scripts.profile_report import stopped_growth
+    estimate = dict(source=dict(run_id="r"), build="a", policy="p", layout="migration/v1", target_revision="c",
+                    volumes={"disk": dict(roles=["work"], reserve=100)})
+    observations = dict(mix="m", cuts=[a, b, c], peaks=[{"disk": 260}, {"disk": 320}], hours=1)
+    assert stopped_growth(estimate, observations)["status"] == "fit"
+    for field in ("catalog", "mix", "run", "layout", "policy", "build", "phase"):
+        changed = dict(b, **{field: "wrong"})
+        assert stopped_growth(estimate, dict(observations, cuts=[a, changed, c]))["status"] == "unknown"
+    for segment in (first, second):
+        row = segment["volumes"]["disk"]
+        segment["volumes"]["other"] = dict(row, per_unit=dict(active_hours=None))
+    short = growth_forecast([first, second], {"disk": 700, "other": 0}, hours=.1)
+    assert short["status"] == "insufficient" and short["limiting"] == "disk"
+    assert short["volumes"]["disk"]["next_save_margin"] == -60
+    assert short["volumes"]["other"]["status"] == "unknown"
     with pytest.raises(ValueError, match="cut"):
         storage_interval(b, a, {"disk": 320})
 
@@ -611,3 +628,76 @@ def test_storage_work_matches_through_final_cleanup():
         ("replay", {"learning": "b"}, "replay"), ("offered_ids", [2, 1], "offered_ids"),
     ):
         assert expected in " ".join(storage_mismatches(row, dict(row, **{key: value})))
+
+
+def test_database_cut_interior_keys_omissions_and_sparse_strata(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from scripts.profile_storage import database_cut
+
+    path = tmp_path / "fields.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE snapshots(period TEXT, key INTEGER, value,
+                PRIMARY KEY(period, key DESC)) WITHOUT ROWID;
+            CREATE TABLE sparse(period INTEGER, part INTEGER, value,
+                PRIMARY KEY(period DESC, part)) WITHOUT ROWID;
+            CREATE TABLE big_keys(id BLOB PRIMARY KEY, payload) WITHOUT ROWID;
+            CREATE TABLE text_ids(id TEXT PRIMARY KEY, payload) WITHOUT ROWID;
+        """)
+        db.executemany("INSERT INTO snapshots VALUES('private',?,?)", (
+            (i, b'i'*4000 if 125 <= i <= 374 else b'e'*2000 if i == 0 else None) for i in range(500)))
+        db.executemany("INSERT INTO sparse VALUES(9,?,?)", (
+            (i*10**9, b'x'*300 if 2200 <= i <= 2800 else b'e') for i in range(5001)))
+        db.execute("INSERT INTO big_keys VALUES(zeroblob(2000000),1),(X'AA', NULL),(X'BB',zeroblob(2000000))")
+        db.executemany("INSERT INTO text_ids VALUES(?,0)", ((str(i),) for i in range(5001)))
+    for fallback in (False, True):
+        tables = database_cut(path, limit=64, fallback=fallback)["tables"]
+        indexed = tables["snapshots"]
+        assert indexed["fields"]["value"]["largest"] == 4000
+        assert indexed["fields"]["value"]["unique"] == 2
+        assert indexed["sampling"]["interior"] == "rank windows"
+        assert indexed["sampling"]["unsampled_rows"] == 500-indexed["sampled"]
+        assert tables["sparse"]["fields"]["value"]["largest"] == 300
+        assert tables["sparse"]["sampling"]["interior"] == "numeric key ranges"
+        cut = tables["big_keys"]
+        assert cut["sampled"] == 2 and cut["sampling"]["oversized_key_seeks"] == 1
+        assert cut["sampling"]["omitted"] == {"payload": 1}
+        assert cut["sampling"]["nulls"] == {"payload": 1}
+        assert "rebuilt_bytes" not in cut
+        assert tables["text_ids"]["sampling"]["interior"] == "unverified"
+        assert "private" not in repr(tables)
+
+
+def test_checked_layout_sample_follows_results_and_reports_only_counts(tmp_path):
+    import json
+    import sqlite3
+    from contextlib import closing
+    from scripts import profile_storage
+
+    path = tmp_path / "archive.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE clean_events(generation,entry,result);
+            CREATE TABLE clean_results(id INTEGER PRIMARY KEY,verdict);
+            CREATE TABLE clean_objects(id INTEGER PRIMARY KEY,value);
+        """)
+        values = [["-2", "-1", "0"], ["-2", "0"], ["1", "10000000"], ["00"], ["-2", "-1", "0"]]
+        blobs = [json.dumps(dict(checked_indices=v)) for v in values] + ["invalid", "x"*(1 << 21)]
+        for n, blob in enumerate(blobs, 1):
+            db.execute("INSERT INTO clean_objects VALUES (?,?)", (n, blob))
+            db.execute("INSERT INTO clean_results VALUES (?,?)", (10*n, n))
+            db.execute("INSERT INTO clean_events(rowid,generation,entry,result) VALUES(?,?,?,?)",
+                       (n*n, 1+n%2, "private", 10*n))
+    before = path.read_bytes()
+    result = profile_storage.stopped_databases(tmp_path, layouts=True)["archive.sqlite"]
+    assert result["entries"] == 1 and result["generations"] == 2 and result["sampled"] == 7
+    assert result["events"] == dict(contiguous=2, gapped=1, wide=1, other=1,
+                                    missing_or_oversized=1, unreadable=1)
+    assert result["distinct_layouts"] == 4
+    assert result["position_json_bytes"]["all"] - result["position_json_bytes"]["distinct"] == len(
+        json.dumps(values[0], separators=(",", ":")))
+    assert "private" not in str(result) and path.read_bytes() == before
+    (tmp_path / "archive.sqlite-wal").write_bytes(b"pending")
+    with pytest.raises(ValueError, match="standalone"):
+        profile_storage.stopped_databases(tmp_path, layouts=True)

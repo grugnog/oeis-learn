@@ -156,7 +156,9 @@ Further reductions in backup size are optional and require separate proof.
 
 **Independent Test** Save five generations with mostly unchanged history, inject
 failure during save and reclamation, damage a new component, move the complete
-save away from its source and resume from each retained generation.
+save away from its source and resume from each of the two most recent
+usable checkpoints independently. Inspect, replay and score every historical
+generation exactly. Older checkpoints need no optimizer state for restart.
 
 **Acceptance Scenarios**
 
@@ -285,8 +287,10 @@ from before the change and compare all search and training decisions.
   withdrawal and replay. Retain all visible origin feedback after mismatches
   and the boundary shielding reserved evidence.
 - **FR-009** Keep checkpoint publication atomic and the latest two complete
-  pairs independently recoverable. Preserve historical access, portable copies
-  and the existing restart action. Reclaim only demonstrably unreachable data.
+  pairs independently recoverable, including their learner bytes when
+  unchanged. Preserve exact historical inspection, evidence replay and
+  scoring across all generations, portable copies and the existing restart
+  action. Reclaim only demonstrably unreachable data.
 - **FR-010** Evaluate each storage change against the unchanged baseline at equal
   work including backlog drain, durable saves and maintenance. Keep a safe
   fallback for changes that fail the performance or recovery criteria.

@@ -12,6 +12,7 @@ from collections import Counter, deque
 from contextlib import contextmanager
 from itertools import chain
 
+from .migration_capacity import write_budget
 from .tested import encode
 
 
@@ -120,7 +121,8 @@ class Progress:
 class AuditWriter:
     """Keep audit rowids in source order and links behind their parent rows."""
 
-    def __init__(self, db, *, append, limit=64, budget=4 << 20):
+    def __init__(self, db, *, append, limit=64, budget=4 << 20, progress=None):
+        self.progress = progress
         self.db = db
         self.append = append and not db.execute("SELECT 1 FROM recipient_verdicts LIMIT 1").fetchone()
         self.limit = min(limit, db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) // 10)
@@ -156,7 +158,7 @@ class AuditWriter:
         return publisher.publish(prepared)[entry]
 
     def add(self, fields, link):
-        size = sum(len(v) for v in fields if isinstance(v, str))
+        size = sum(len(v.encode()) if isinstance(v, str) else 8 for v in (*fields, *(link or ())))
         if self.size + size > self.budget:
             self.flush()
         self.rows.append(fields)
@@ -167,6 +169,8 @@ class AuditWriter:
             self.flush()
 
     def flush(self):
+        if self.rows and self.progress:
+            self.progress.check("audit_rows", write_budget(self.size, len(self.rows)))
         for table, rows in (("historical_audits", self.rows), ("attested_links", self.links)):
             if rows:
                 params = "(" + ",".join("?" * len(rows[0])) + ")"

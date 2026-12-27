@@ -12,10 +12,25 @@ class Occurrence:
     length: int
     outcome: str
 
+    @property
+    def name(self):
+        return f"A{self.entry+1:06d}"
+
     def pairs(self):
-        offset = self.length // 2
-        for index in range(-offset, self.length - offset):
-            yield index, index + self.binding + (self.outcome == "miss" and index == -offset)
+        """Immutable target, even for a failed fit. Each entry has its own signed domain."""
+        start = -self.length // 2 - self.entry
+        for index in range(start, start + self.length):
+            yield index, index
+
+    def offered(self):
+        from fixtures.admission import proposal
+        from fixtures.publication import BRANCH
+        if self.binding is None:
+            return None
+        # Distinct bindings implement identity over every positive fixture.
+        # Misses take the other branch even at the first visible position.
+        cutoff = -(1 << 20) if self.outcome == "miss" else 1 << 20
+        return proposal(self.cursor, BRANCH, [str(cutoff), str(self.binding)], self.name)
 
 
 def expected(case, count=None):
@@ -55,4 +70,5 @@ def occurrences(case, count=None, *, length=40, seed=10):
                 outcome = "pending"
         if case == "skewed" and (i % 257 == 0 or i >= total * 99 // 100):
             binding, n = i, 10001
-        yield Occurrence(i + 1, i % 64, binding, n, outcome)
+        entry = i % 64 + (64 if case == "skewed" and n != length else 0)
+        yield Occurrence(i + 1, entry, binding, n, outcome)

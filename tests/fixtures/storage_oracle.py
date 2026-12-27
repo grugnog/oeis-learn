@@ -6,14 +6,28 @@ import json
 
 def digest(value):
     def encode(item):
+        if item is None or type(item) in (str, bool, int, float):
+            return item
+        if isinstance(item, (list, tuple)):
+            return ["tuple" if isinstance(item, tuple) else "list", [encode(v) for v in item]]
+        if isinstance(item, dict):
+            return ["map", sorted(((encode(k), encode(v)) for k, v in item.items()),
+                                  key=lambda pair: json.dumps(pair[0]))]
         if isinstance(item, bytes):
             return ["binary", item.hex()]
         import torch
         if isinstance(item, torch.Tensor):
             raw = item.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
-            return ["tensor", str(item.dtype), list(item.shape), hashlib.sha256(bytes(raw.tolist())).hexdigest()]
+            # Chunk the independent byte projection even on hosts without NumPy.
+            h = hashlib.sha256()
+            for chunk in raw.split(65536):
+                try:
+                    h.update(chunk.numpy())
+                except RuntimeError:
+                    h.update(bytes(chunk.tolist()))
+            return ["tensor", str(item.dtype), list(item.shape), h.hexdigest()]
         raise TypeError(type(item))
-    wire = json.dumps(value, default=encode, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    wire = json.dumps(encode(value), separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(wire.encode()).hexdigest()
 
 
@@ -43,7 +57,11 @@ def legacy(source):
             if key in seen:
                 raise ValueError("cyclic history")
             seen.add(key)
-            raw, = source.history.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone()
+            rewrite = source.history and source.history.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone()
+            if not rewrite:
+                history = None
+                break
+            raw, = rewrite
             assert hashlib.sha256(raw).hexdigest() == key
             history = json.loads(raw)
         yield dict(key=row[:4], binding=binding, payload=data, history=history, guest=row[14],
@@ -52,8 +70,7 @@ def legacy(source):
 
 def capture(source):
     db, bundle = source.db, source.bundle
-    continuation = {k: digest(bundle[k]) for k in ("learner", "rng", "catalog_order_cursor", "pending_search",
-                                                   "allocation", "random_proposals") if k in bundle}
+    continuation = {k: digest(value) for k, value in bundle.items()}
     result = dict(continuation=continuation, scope=source.receipt, summary=source.summary,
                   observer=bundle.get("random_proposals"))
     if source.publisher is None:
@@ -61,7 +78,8 @@ def capture(source):
                       roots=list(db.execute("SELECT * FROM discovery_members ORDER BY rowid")))
     else:
         names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        result.update(events=list(db.execute("SELECT * FROM historical_audits ORDER BY rowid"))
+        result.update(events=list(db.execute("""SELECT id,generation,entry,representative,status,reason,
+                              prefix,matched,data,verdict FROM historical_audits ORDER BY rowid"""))
                       if "historical_audits" in names else [],
                       credit=list(db.execute("SELECT * FROM learning_use ORDER BY verdict")),
                       roots=source.publisher.verify(),
@@ -70,9 +88,24 @@ def capture(source):
                      "current_examples", "learning_entries", "learning_state", "attested_links",
                      "selection_history", "work_items", "work_flow", "work_load", "work_gaps",
                      "work_repair", "review_items", "review_jobs", "visible_order", "visible_delivery",
-                     "verdict_conflicts", "qualification_changes", "original_rechecks", "verdict_supplements"):
+                     "verdict_conflicts", "qualification_changes", "original_rechecks", "verdict_supplements",
+                     "work_clock", "work_intake", "work_pages", "work_objects", "visible_load", "replay_inputs",
+                     "learning_baseline", "learning_supports", "learning_coverage", "origin_summary", "review_queue",
+                     "revoked_proposals", "comparison_log", "rewrite_decisions", "proposal_templates"):
             if name in names:
-                result[name] = sorted(db.execute(f"SELECT * FROM {name}"), key=digest)
+                columns = [col[1] for col in db.execute(f"PRAGMA table_info({name})")]
+                order = "rowid" if name in ("fitted_proposals", "membership_events") else ",".join(columns)
+                result[name] = [dict(zip(columns, row, strict=True)) for row in db.execute(
+                    f"SELECT {','.join(columns)} FROM {name} ORDER BY {order}")]
+        if "proposals_seen" in names:
+            # The ordinal is logical. The legacy table uses insertion order.
+            result["receipts"] = [(ordinal, *[k.hex() if isinstance(k, bytes) else k for k in (key, stamp)], failure)
+                                  for ordinal, (key, stamp, failure) in enumerate(db.execute(
+                                      "SELECT id,digest,failed FROM proposals_seen ORDER BY rowid"), 1)]
+        if "learning_steps" in names:
+            header = "learning_boundary_v1 CROSS JOIN " if "learning_boundary_v1" in names else ""
+            result["steps"] = list(db.execute(f"""SELECT step,consumed,produced,snapshot,epoch,generation,draws,refs
+                                                  FROM {header}learning_steps ORDER BY step"""))
     return result
 
 
@@ -93,8 +126,10 @@ def compare_reporting(reference, candidate, keys, *, period, generation, method,
     assert "template_method" not in saved and "template_variety" not in saved
     members = set(keys)
     assert saved["template_count"] == len(members)
-    total = sum(int(digest([period, k]), 16) for k in members)
-    assert saved["template_digest"] == commitment == digest([period, len(members), total % 2**256])
+    def protocol(values):
+        return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+    total = sum(int(protocol([period, k]), 16) for k in members)
+    assert saved["template_digest"] == commitment == protocol([period, len(members), total % 2**256])
 
     # Build the expected bytes from the independent oracle, never the native reader.
     data = registers(members)
@@ -114,3 +149,90 @@ def compare_reporting(reference, candidate, keys, *, period, generation, method,
                     continuation=dict(reference["continuation"], random_proposals=digest(state)),
                     summary=dict(reference["summary"], random_proposals=report))
     compare(expected, candidate)
+
+
+def observer_cut(points, generation, keys, *, method, period):
+    """Project an actual saved observer onto exact membership for cross-arm comparison."""
+    marker, reasons = points.record(generation)
+    assert not reasons
+    saved = points._load_learner(marker)
+    bundle = saved["bundle"]
+    report = saved["summary"]["random_proposals"]
+    actual = bundle["random_proposals"]
+    assert actual["template_period"] == period
+    members = set(keys)
+    def term(value):
+        return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
+    total = sum(int(term([period, k]), 16) for k in members)
+    commitment = term([period, len(members), total % 2**256])
+    exact = {k: v for k, v in actual.items() if k not in ("template_method", "template_variety")}
+    exact.update(template_count=len(members), template_digest=commitment)
+    counts = {k: v for k, v in report.items() if k not in ("variety", "estimated_canonical_submissions")}
+    counts["distinct_canonical_submissions"] = len(members)
+
+    def cut(observer, summary):
+        fields = ("learner", "rng", "catalog_order_cursor", "pending_search", "allocation", "best_visible")
+        continuation = {k: digest(bundle[k]) for k in fields}
+        continuation["random_proposals"] = digest(observer)
+        return dict(scope=dict(generation=generation), continuation=continuation,
+                    summary=dict(random_proposals=summary), observer=observer)
+
+    base, candidate = cut(exact, counts), cut(actual, report)
+    if method == "estimated":
+        compare_reporting(base, candidate, members, period=period, generation=generation,
+                          method="hll-v1", commitment=commitment)
+    else:
+        compare(base, candidate)
+    return digest(base)
+
+
+def opening_digest(archive):
+    """Stream durable continuation tables in logical order on a stopped writer copy."""
+    db = archive.db
+    names = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    roots = {}
+    for name in ("work_clock", "work_items", "work_load", "work_pages", "work_gaps", "work_objects",
+                 "work_flow", "work_intake", "work_repair", "review_jobs", "review_items", "visible_order",
+                 "visible_delivery", "discovery_epoch", "learning_entries", "learning_use", "learning_state",
+                 "original_rechecks", "revoked_proposals", "replay_inputs"):
+        if name not in names:
+            continue
+        columns = list(db.execute(f"PRAGMA table_info({name})"))
+        primary = sorted((column[5], column[1]) for column in columns if column[5])
+        order = ",".join(key for _, key in primary) or "rowid"
+        h = hashlib.sha256()
+        for row in db.execute(f"SELECT * FROM {name} ORDER BY {order}"):
+            h.update(bytes.fromhex(digest(row)))
+        roots[name] = h.hexdigest()
+    saved = archive.points._load_learner(archive.points.head)
+    return digest([saved["bundle"], archive.points.head["inputs"], roots])
+
+
+def verify_format6_import(before, after):
+    """Independent projection of the unchanged facts for the matched-catalog fixture."""
+    for field in ("learner", "rng", "catalog_order_cursor", "random_proposals", "best_visible"):
+        assert before["continuation"][field] == after["continuation"][field], field
+    links = {row["audit"]: (row["verdict"], row["proposal"]) for row in after["attested_links"]}
+    verdicts = {row[0]: row for row in after["verdicts"]}
+    proposals = {row["id"]: json.loads(row["data"]) for row in after["fitted_proposals"]}
+    assert len(before["events"]) == len(after["events"])
+    for old, row in zip(before["events"], after["events"], strict=True):
+        assert row[:4] == old["key"], "occurrence order"
+        audit, _, entry, _ = old["key"]
+        original = old["payload"]
+        saved = json.loads(row[8])
+        assert saved["binding"] == old["binding"]
+        assert saved["history"] == old["history"]
+        assert saved["guest_sha256"] == hashlib.sha256(old["guest"]).hexdigest()
+        assert saved["rule"] == old["rule"]
+        for field in ("qualification", "origin", "prompt"):
+            assert saved[field] == original[field], field
+        assert row[7] == original["qualification"]["matched"]
+        if original["qualification"]["eligible"]:
+            assert row[4] == "reusable"
+            verdict, supplier = links.pop(audit)
+            assert row[9] == verdict and verdicts[verdict][2] == entry
+            assert proposals[supplier]["rng_ref"] == audit
+        else:
+            assert row[4] == "pending" and row[9] is None and audit not in links
+    assert not links

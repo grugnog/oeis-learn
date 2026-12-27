@@ -470,3 +470,21 @@ def test_delivery_round_trip_and_conflicts(tmp_path, binary):
         db.execute("UPDATE proposals_seen SET failed=x'00' WHERE failed IS NOT NULL")
         with pytest.raises(ValueError, match="conflicting proposal"):
             submit(db, [third], True)
+
+
+@pytest.mark.parametrize("change", [
+    "DROP TABLE storage_trial",
+    "UPDATE storage_trial SET version=17",
+    "UPDATE storage_trial SET receipts=0,steps=1",
+    "DELETE FROM storage_trial",
+    "ALTER TABLE proposals_seen DROP COLUMN failed",
+])
+def test_damaged_layout_is_rejected_at_open(tmp_path, change):
+    path = tmp_path / "work"
+    with closing(_native.Store(path)) as db:
+        db.initialize_work()
+        compact.enable_live_trial(db, receipts=True)
+        db.execute(change)
+    with closing(_native.Store(path)) as db:
+        with pytest.raises(ValueError, match="layout"):
+            db.initialize_work()

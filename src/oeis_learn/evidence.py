@@ -93,7 +93,7 @@ def _score_model(state, generation):
     if status.get("catalog_snapshot") != record["inputs"]["configuration"]["snapshot"]:
         raise ValueError("inconsistent model catalog snapshot")
     path = points.scoring_path(record)
-    digest = record["learner"] if path.name == record["learner"] else points.digest(path)
+    digest = record["learner"] if path == points.learner_path(record) else points.digest(path)
     return dict(generation=record["generation"], checkpoint_digest=record["work"],
                 catalog_revision=status["catalog_revision"], run_id=status["run_id"],
                 source_revision=status.get("source_revision"), model_version=learner.writer.version,

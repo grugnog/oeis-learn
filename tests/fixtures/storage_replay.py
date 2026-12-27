@@ -39,6 +39,33 @@ def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def torch_state(device):
+    import torch
+    return torch.get_rng_state(), (torch.cuda.get_rng_state(device) if torch.device(device).type == "cuda" else None)
+
+
+def learner_proof(learner, rng, view, first, last):
+    """On a private, disposable writer only. Never publish the look-ahead step."""
+    from fixtures.storage_oracle import digest
+    from oeis_learn.training_snapshot import learning_step
+
+    chain = hashlib.sha256()
+    for n in range(first, last+1):
+        step = learning_step(view._db, n)
+        if not step or step["step"] != n:
+            raise ValueError("missing ordered support receipt")
+        chain.update(bytes.fromhex(digest(step)))
+    saved = learner.capture()
+    result = dict(learning=digest(saved), optimizer=digest(saved["optimizer"]),
+                  rng=digest(rng.getstate()), version=saved["version"], draws=chain.hexdigest(),
+                  torch_rng=digest(torch_state(learner.device)))
+    if not learner.update(view, rng, (8, 8)):
+        raise ValueError("missing next deterministic update")
+    result["next_step"] = digest([learning_step(view._db, last+1), learner.capture(),
+                                  rng.getstate(), torch_state(learner.device)])
+    return result
+
+
 class Trace:
     """Record ordered publications and learner permits, then replay outside the window."""
 
@@ -46,6 +73,14 @@ class Trace:
         self.actions = []
         self.points = []
         self.epoch = 1  # Standalone traces can replay an initial publisher without a Run.
+
+    def pin(self, learner, rng, step):
+        from copy import deepcopy
+        self.initial = deepcopy(learner.capture())
+        self.device = learner.device
+        self.initial_rng = rng.getstate()
+        self.initial_torch = torch_state(self.device)
+        self.first = step+1
 
     def attach(self, run):
         publisher = run.archive.publisher
@@ -60,6 +95,9 @@ class Trace:
             return (0 if row is None else row[0]), run.training_metrics["optimizer_steps"]
 
         opening_checks, opening_steps = counters()
+        if hasattr(run, "learner") and not hasattr(self, "initial"):
+            self.pin(run.learner, run.learning_rng,
+                     run.archive.db.execute("SELECT step FROM learning_state").fetchone()[0])
 
         def point():
             when = time.monotonic()
@@ -87,13 +125,39 @@ class Trace:
 
         publisher.publish, run.update_learner = record, learn
 
-    def replay(self, image=""):
+    def verify_learner(self, resumed, image=""):
+        """Check the actual saved optimizer and prefix against a fresh ordered replay."""
+        from scripts.profile_workload import learner_error
+
+        a = resumed.archive
+        step, = a.db.execute("SELECT step FROM learning_state").fetchone()
+        proof = learner_proof(resumed.learner, resumed.learning_rng, a.view, self.first, step)
+        roots = self.replay(image, verify_step=step)
+        order = [(act[0], act[1] and act[1]["seal"], act[2]) if act[0] == "publish"
+                 else (act[0], act[2], act[3]) for act in self.actions]
+        result = dict(proof, replay=roots, learner_replay=self.proof, delivery_order=_digest(order))
+        if error := learner_error(result):
+            raise ValueError(error)
+        return result
+
+    def replay(self, image="", *, verify_step=None):
         from contextlib import closing
         from random import Random
+        import torch
         from oeis_learn import _native, publication
+        from oeis_learn.learning import Learner
 
-        with closing(_native.Store(image)) as db:
+        device = torch.device(getattr(self, "device", "cpu"))
+        with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []), closing(_native.Store(image)) as db:
             owner = publication.Publisher(db, self.snapshot, self.epoch)
+            if hasattr(self, "initial"):
+                learner = Learner(device)
+                learner.restore(self.initial, trained=bool(self.initial["optimizer"]["state"]))
+                rng = Random(0)
+                rng.setstate(self.initial_rng)
+                torch.set_rng_state(self.initial_torch[0])
+                if device.type == "cuda":
+                    torch.cuda.set_rng_state(self.initial_torch[1], device)
             view = None
             for action in self.actions:
                 if action[0] == "publish":
@@ -104,14 +168,16 @@ class Trace:
                     owner.publish(action[1], withdraw=action[2])
                 else:
                     _, state, sizes, version = action
-                    rng = Random(0)
-                    rng.setstate(state)
+                    if state != rng.getstate() or version != learner.writer.version:
+                        raise ValueError("learner replay RNG or input version mismatch")
                     if view is None:
                         view = owner.training()
-                    ticket, _ = view.sample_batch(rng, sizes, version)
-                    if not view.apply(ticket, version, lambda: None):
+                    if not learner.update(view, rng, sizes):
                         raise ValueError("replay lost a learner permit")
-            return owner.verify()
+            roots = owner.verify()
+            if verify_step is not None:
+                self.proof = learner_proof(learner, rng, view or owner.training(), self.first, verify_step)
+            return roots
 
 
 def prepare_cut(root, state, options, depth, trace):
@@ -130,19 +196,33 @@ def prepare_cut(root, state, options, depth, trace):
     trace.points.clear()
 
 
+def completions(points, start):
+    """Offsets in nanoseconds and increments from the opening cut, excluding idle polls."""
+    events = []
+    checks = steps = 0
+    for when, settled, applied in points:
+        if (settled, applied) != (checks, steps):
+            events.append([round((when-start)*1e9), settled-checks, applied-steps])
+            checks, steps = settled, applied
+    return events
+
+
 def windows(points, start, wall, duration):
     """Keep all thirds, with late and whole selected in advance."""
     end = duration or wall
+    # Fixed work includes the publication that crosses each count boundary.
+    # Timed windows are half open, including at the transition to drain.
+    samples = [(round((t-start)*1e9)/1e9, n, s) for t, n, s in points]
     result = []
     previous = (0, 0, 0)
     for i in range(1, 4):
         if duration:
-            elapsed = end*i/3
+            elapsed = end*i/3 if i < 3 else end
         elif i < 3:
-            elapsed = next(t-start for t, done, _ in points if done*3 >= points[-1][1]*i)
+            elapsed = next(t for t, done, _ in samples if done*3 >= points[-1][1]*i)
         else:
             elapsed = wall
-        values = [(t, n, version) for t, n, version in points if t-start <= elapsed]
+        values = [row for row in samples if (row[0] < elapsed if duration else row[0] <= elapsed)]
         _, n, version = values[-1] if values else (0, 0, 0)
         result.append(dict(seconds=elapsed-previous[0], checks=n-previous[1], steps=version-previous[2]))
         previous = elapsed, n, version
@@ -170,12 +250,12 @@ def helper_clock(slots=()):
 
 
 def execute(base, mode="paced", *, depth=0, duration=None, audit=False, waves=None, held_out=False,
-            accelerator="cpu"):
+            accelerator="cpu", diagnostic=False):
     from fixtures.drivers import drain_run
     from oeis_learn.run import Run
 
     if waves is not None:
-        return sustained(base, mode, depth, duration, waves, held_out, accelerator)
+        return sustained(base, mode, depth, duration, waves, held_out, accelerator, diagnostic)
     root, requests = coordinator_inputs(base, "mixed")
     state = base / "state"
     schedule = [(0, 8), (.5, 16), (1., 24), (1.5, 32), (2., 64), (2., 88), (2.01, 97),
@@ -282,10 +362,11 @@ def execute(base, mode="paced", *, depth=0, duration=None, audit=False, waves=No
         bad = {k: stats[k] for k in expected if stats[k] != expected[k]}
         if bad or stats["routine_version"] >= stats["version"]:
             raise ValueError(f"unexpected replay endpoint {bad} or no learning after save")
+        if audit:
+            stats.update(trace.verify_learner(resumed))
     finally:
         resumed.close()
     if audit:
-        stats["replay"] = trace.replay()
         if stats["roots"] != stats["replay"]:
             raise ValueError(f"delivery replay mismatch {stats['roots']} {stats['replay']}")
     if audit:
@@ -371,10 +452,11 @@ def live_trial(base, variant, repeats, updates):
             cuts.append((marker["inputs"]["roots"], marker["step_history"]))
         first = training_snapshot.learning_step(archive.db, 1)
         last = training_snapshot.learning_step(archive.db, steps)
-        if not first or not last or cuts[-1][0] != trace.replay():
+        proof = trace.verify_learner(resumed)
+        if not first or not last or cuts[-1][0] != proof["replay"]:
             raise ValueError("live replay changed a root or dropped a step")
         training = dict(steps=steps, fresh=fresh, attempts=attempts, chain=digest([cuts, first, last]),
-                        learner=digest(resumed.learner.capture()), rng=digest(resumed.learning_rng.getstate()))
+                        learner=proof["learning"], rng=proof["rng"])
         image_bytes = (points.root / points.head["work"]).stat().st_size
         recovery_bytes = sum(p.stat().st_blocks * 512 for p in points.root.rglob("*") if p.is_file())
     finally:
@@ -517,11 +599,19 @@ def variety_trial(base, variant, count, history):
         else:
             if persisted != members or saved["template_count"] != len(members):
                 raise ValueError("changed exact diagnostic membership")
+        from fixtures.storage_oracle import observer_cut
+        checkpoints = [observer_cut(a.points, g, initial + keys[:n], method=variant, period=period)
+                       for g, n in ((2, count//2), (3, count))]
+        failed_receipts = list(a.db.execute("SELECT id,digest,failed FROM proposals_seen WHERE failed IS NOT NULL ORDER BY rowid"))
         behavior = digest([offered, fits, keys, saved["history"], saved["counts"], resumed.rng.getstate(),
                            resumed.learning_rng.getstate(), resumed.learner.capture(), a.publisher.verify(),
                            stats["new_verdicts"], stats["learning_step"]])
         image = (a.points.root / a.points.head["work"]).stat().st_size
+        # The private writer is discarded below. Check its next real draw
+        # and optimizer permit only after measuring and freezing the cut.
+        next_update = learner_proof(resumed.learner, resumed.learning_rng, a.view, steps, steps)
         return dict(variant=variant, behavior=behavior, submitted=len(offered), failures=failures, steps=steps,
+                    checkpoints=checkpoints, failed_receipts=digest(failed_receipts), next_update=next_update,
                     retained_keys=len(persisted), distinct=len(members), observer_bytes=observer_bytes,
                     probe_ns=timings["probe"], normalization_ns=timings["normalization"],
                     seed_ns=seed_ns, seed_promotion_ns=seed_promotion, promotion_ns=timings["promotion"],
@@ -576,12 +666,79 @@ def sustained_inputs(base, options, depth, waves, held_out, accelerator):
     return root, [proposal(1000+i, donor_program(offset+1000+i)) for i in range(waves)]
 
 
-def sustained(base, mode, depth, duration, waves, held_out, accelerator):
+class Ownership:
+    """Observe accepted leases and their actual releases, independently of offers."""
+
+    def __init__(self, run):
+        from oeis_learn.evaluation import unpack
+
+        self.events, self.training = [], []
+        owners = {}
+        ledger = run.archive.ledger
+        submit, finish, advance = ledger.submit, ledger.finish, ledger.yield_work
+        deliveries = run.archive.deliveries
+
+        def admit(key, *args, **kwargs):
+            accepted = submit(key, *args, **kwargs)
+            if accepted:
+                # The controlled workload prescribes one distinct fit per group.
+                proposal, = unpack(kwargs["results"][0])["proposals"]
+                cursor = owners[key] = proposal["cursor"]
+                self.events.append((time.monotonic(), cursor, "fresh"))
+            return accepted
+
+        def move(lease, **kwargs):
+            advance(lease, **kwargs)
+            self.events.append((time.monotonic(), owners[lease.work_id], kwargs.get("queue") or lease.queue))
+
+        def release(lease):
+            finish(lease)
+            self.events.append((time.monotonic(), owners.pop(lease.work_id), "release"))
+
+        def observed(*args, **kwargs):
+            for proposals, delta in deliveries(*args, **kwargs):
+                yield proposals, delta
+                for proposal in proposals:
+                    self.events.append((time.monotonic(), proposal["cursor"], "visible"))
+
+        ledger.submit, ledger.finish, ledger.yield_work = admit, release, move
+        run.archive.deliveries = observed
+        self.training.append((None, list(run.pending_training_draws), run.learn_due))
+
+        def track(fn):
+            def wrapper(*args, **kwargs):
+                result = fn(*args, **kwargs)
+                state = list(run.pending_training_draws), run.learn_due
+                if self.training[-1][1:] != state:
+                    self.training.append((time.monotonic(), *state))
+                return result
+            return wrapper
+        run.advance_evaluation = track(run.advance_evaluation)
+        run.train_pending = track(run.train_pending)
+
+    def report(self, start, resumed, stats):
+        closing = {k: stats[k] for k in ("ready", "leased", "parked", "pending_checks", "pending_layouts",
+                                         "pending_visible", "pending_audits", "pending_repairs", "oldest_age")}
+        closing.update(ready_fits=len(resumed.ready_fits), inflight=resumed.workers.depth())
+        return dict(ownership=[[round((t-start)*1e9), cursor, op] for t, cursor, op in self.events],
+                    training_queue=[[round((t-start)*1e9) if t else 0, draws, due] for t, draws, due in self.training],
+                    pending_training=list(resumed.pending_training_draws), learn_due=resumed.learn_due,
+                    closing_work=closing, maint_done=not any(closing.values()))
+
+
+def restore_identity(run):
+    a = run.archive
+    return _digest([a.generation, a.points.head["work"], a.points.head["learner"],
+                    run.writer.version, a.publisher.verify(), run.learning_rng.getstate()])
+
+
+def sustained(base, mode, depth, duration, waves, held_out, accelerator, diagnostic):
     from fixtures.drivers import drain_run
     from fixtures.storage_oracle import digest
     from oeis_learn.run import Run
 
     options = dict(seed=8181, fast_workers=1, solver_workers=1, check_workers=2)
+    preparation = time.monotonic_ns()
     root, fits = sustained_inputs(base, options, depth, waves, held_out, accelerator)
     state, oracle = base / "state", base / "oracle.sqlite"
     due = [i * .125 if mode == "paced" else 0. for i in range(waves)]
@@ -589,6 +746,7 @@ def sustained(base, mode, depth, duration, waves, held_out, accelerator):
     trace = Trace()
     flow, queue, pauses, save_ids = [], [], [], []
     routine_windows = []
+    prepare_ns = time.monotonic_ns()-preparation
     start_open = time.monotonic()
     with Run(root, state, accelerator, **options) as run:
         archive = run.archive
@@ -600,47 +758,72 @@ def sustained(base, mode, depth, duration, waves, held_out, accelerator):
         trace.attach(run)
         steps0, version0 = run.training_metrics["optimizer_steps"], run.writer.version
         counts = {k: baseline[k] for k in ("new_verdicts", "work_removed", "pending", "programs", "learning_step")}
+        counts.update(generation=archive.generation, version=version0)
         roots = archive.publisher.verify()
         opening = digest([roots, counts, archive.generation, run.learner.capture(), run.learning_rng.getstate()])
+        if depth == "stopped":
+            from oeis_learn import compact, evidence
+            for item in fits:
+                key = evidence.receipt_key("proposal/v1", item["run"].encode(), str(item["cursor"]).encode())
+                if compact.proposal_seen(archive.db, key):
+                    raise ValueError("stopped trace reuses a completed cursor")
+            # Compare the saved continuation, including parked ownership,
+            # epoch and review cursors, before starting either timed writer.
+            from fixtures.storage_oracle import opening_digest
+            opening = digest([opening, opening_digest(archive), archive.configuration])
         archive.db.backup_to(oracle)
         initial_bytes = sum(p.stat().st_blocks*512 for p in state.rglob("*") if p.is_file())
         retained = len(archive.points._records())
         target = archive.execution_target
+        limits = _digest([archive.configuration, archive.ledger.allowances, archive.ledger.slice_limit,
+                          archive.ledger.max_bytes, archive.ledger.max_pending])
         failed = run.worker_failures
         # The full arrival trace is locked before the clock. A burst is
         # continuously backlogged. Paced demand uses absolute deadlines.
-        worker_start = helper_clock(run.workers.slots)
-        cpu, start = time.process_time(), time.monotonic()
-        n = 0
-        while n < waves:
-            release = due[n]
-            # Submit multiple independent groups to both check workers in
-            # burst mode. Preserve the same exact checkpoint boundaries.
-            limit = next(k for k in [*saves_at, waves] if k > n)
-            batch = fits[n:min(n + (4 if mode == "burst" else 1), limit)]
-            remaining = start + release - time.monotonic()
-            if remaining > 0:
-                time.sleep(remaining)
-            admitted = time.monotonic() - start
-            archive.enqueue(batch)
-            n += len(batch)
-            run.advance_evaluation([])
-            queue.append(archive.ledger.pending())
-            drain_run(run)
-            completed = time.monotonic() - start
-            flow.extend([request["cursor"], release, admitted, completed] for request in batch)
-            # A deterministic opportunity per wave even when membership
-            # already existed at the starting cut.
-            for _ in batch:
-                run.update_learner(8, 8)
-            if n in saves_at:
-                before = time.monotonic()
-                run.save()
-                after = time.monotonic()
-                routine_windows.append([before-start, after-start])
-                pauses.append(after-before)
-                save_ids.append(archive.generation)
-                routine_version = run.writer.version
+        owners = Ownership(run)
+        from contextlib import nullcontext
+        timing = nullcontext()
+        if diagnostic:
+            from fixtures.storage_trace import GroupTrace
+            timing = GroupTrace(run)
+        with timing as detail:
+            worker_start = helper_clock(run.workers.slots)
+            cpu, start = time.process_time(), time.monotonic()
+            n = 0
+            while n < waves:
+                if detail:
+                    detail.begin(n)
+                release = due[n]
+                # Submit multiple independent groups to both check workers in
+                # burst mode. Preserve the same exact checkpoint boundaries.
+                limit = next(k for k in [*saves_at, waves] if k > n)
+                batch = fits[n:min(n + (4 if mode == "burst" else 1), limit)]
+                remaining = start + release - time.monotonic()
+                if remaining > 0:
+                    with run.timing.span("scheduled_wait"):
+                        time.sleep(remaining)
+                admitted = time.monotonic() - start
+                archive.enqueue(batch)
+                n += len(batch)
+                run.advance_evaluation([])
+                queue.append(archive.ledger.pending())
+                drain_run(run)
+                completed = time.monotonic() - start
+                flow.extend([request["cursor"], release, admitted, completed] for request in batch)
+                # A deterministic opportunity per wave even when membership
+                # already existed at the starting cut.
+                for _ in batch:
+                    run.update_learner(8, 8)
+                if detail:
+                    detail.end(n, start, trace, queue[-1])
+                if n in saves_at:
+                    before = time.monotonic()
+                    run.save()
+                    after = time.monotonic()
+                    routine_windows.append([before-start, after-start])
+                    pauses.append(after-before)
+                    save_ids.append(archive.generation)
+                    routine_version = run.writer.version
         final_start = time.monotonic()
     stop, spent = time.monotonic(), time.process_time()
     worker_stop = helper_clock()
@@ -669,18 +852,26 @@ def sustained(base, mode, depth, duration, waves, held_out, accelerator):
         for row in a.db.execute("SELECT entry,evaluation,digest FROM recipient_verdicts ORDER BY 1,2"):
             evidence.update(json.dumps(row, separators=(",", ":")).encode() + b"\n")
         deltas = {k: end[k] - baseline[k] for k in ("work_added", "work_removed", "checked", "reused",
-                                                   "guest_calls", "pairs", "programs")}
+                                                   "guest_calls", "pairs", "programs", "positions", "fuel",
+                                                   "resident_hits")}
         result = dict(deltas, version=resumed.writer.version, eligible=len(a.entry_ids), failed=0,
-                      roots=final_roots, verdicts=evidence.hexdigest(), learning=digest(resumed.learner.capture()),
-                      rng=digest(resumed.learning_rng.getstate()), final_steps=resumed.writer.version-routine_version,
+                      roots=final_roots, verdicts=evidence.hexdigest(), final_steps=resumed.writer.version-routine_version,
                       pending=end["pending"], pending_visible=end["pending_visible"], parked=end["parked"],
-                      maint_done=not (end["pending"] or end["pending_visible"]), read_keys=sorted(a.view.support)[:64])
+                      read_keys=sorted(a.view.support)[:64])
+        result.update(owners.report(start, resumed, end), final_cut=restore_identity(resumed), limits=limits)
+        before_replay = time.monotonic_ns()
+        result.update(trace.verify_learner(resumed, oracle))
+        if detail:
+            result["diagnostics"] = dict(groups=detail.groups, preparation_ns=prepare_ns,
+                                         verification_ns=before_replay-round((t+restore)*1e9),
+                                         replay_ns=time.monotonic_ns()-before_replay)
     finally:
         resumed.close()
-    result["replay"] = trace.replay(oracle)
     if result["replay"] != final_roots:
         raise ValueError("delivery replay mismatch")
-    return dict(result, start=opening, start_counts=counts, execution_target=target, retained_saves=retained,
+    from scripts.profile_workload import work_cut
+    row = dict(result, start=opening, start_counts=counts, execution_target=target, retained_saves=retained,
+                active_interval=[round(start*1e9), round(stop*1e9)],
                 accelerator=accelerator, held_out=held_out,
                 starting_bytes=initial_bytes, schedule=_digest([fits, due, saves_at]), startup=startup,
                 demand=[r["cursor"] for r in fits], offered_ids=[r[0] for r in flow], flow=flow,
@@ -691,10 +882,13 @@ def sustained(base, mode, depth, duration, waves, held_out, accelerator):
                 final=round(pauses[-1]*1e9)/1e9, cleanup=stop-final_start, stop=stop-final_start,
                 restore=restore, clock_resolution=time.get_clock_info("monotonic").resolution,
                 queue=queue, duration=duration, thirds=parts, cutoff=at_cut, routine_windows=routine_windows,
+                completions=completions(trace.points, start),
                 demand_exhausted=bool(duration and at_cut["completed"] == waves),
                 drain=wall-duration if duration else shutdown["drain_seconds"],
                 drain_checks=checks-sum(p["checks"] for p in parts),
                 drain_steps=steps-sum(p["steps"] for p in parts))
+    row["owned_cut"] = work_cut(row)
+    return row
 
 
 def grow_entry(base, extra, accelerator="cpu"):
@@ -716,6 +910,8 @@ def grow_entry(base, extra, accelerator="cpu"):
         support = run.archive.view.support
         if len(support) != 64 + extra or not all(key in support for key in keys) or run.worker_failures:
             raise ValueError("same-entry donor population changed")
+        ordered = sorted(support)
+        keys = [ordered[i*(len(ordered)-1)//63] for i in range(64)]
         roots = run.archive.publisher.verify()
         generation = run.archive.generation + 1
     return dict(read_keys=keys, fanout=len(support), roots=roots, save_ids=[generation], accelerator=accelerator)
@@ -734,17 +930,30 @@ def read_block(base, operation, repeats):
         restore = time.monotonic_ns() - start
         archive = run.archive
 
-        def read():
+        def read(page):
             if operation == "restore":
                 return archive.generation
             if operation == "point":
-                return archive.publisher.verdict(archive.view.support[keys[0]])
+                return archive.publisher.verdict(archive.view.support[page[0]])
             if operation == "donor":
-                return [archive.view.donor(*key) for key in keys]
+                return [archive.view.donor(*key) for key in page]
             raise ValueError("unsupported read operation")
 
-        value = read()
-        cold = time.monotonic_ns()-start
+        pages = []
+        for i in range(repeats + 1):
+            if not keys:
+                pages.append([])
+                continue
+            offset = (0, len(keys)//2, len(keys)-1)[i % 3]
+            order = keys[offset:] + keys[:offset]
+            if i % 2:
+                order = [order[0], *order[:0:-1]]
+                order[-1] = order[0]
+            pages.append(order)
+        before = time.monotonic_ns()
+        value = read(pages[0])
+        first = time.monotonic_ns()-before
+        cold = restore + first
         if (archive.generation != report["save_ids"][-1] or archive.rejected
                 or archive.publisher.verify() != report["roots"]):
             raise ValueError("independent restore lost the durable cut")
@@ -753,16 +962,31 @@ def read_block(base, operation, repeats):
         if "fanout" in report and (len({entry for entry, _ in keys}) != 1
                                   or len(archive.view.support) != report["fanout"]):
             raise ValueError("changed donor cut")
-        root = _digest(value)
-        warm = []
-        for _ in range(repeats):
+        warm, results = [], [value]
+        for page in pages[1:]:
             before = time.monotonic_ns()
-            answer = read()
+            answer = read(page)
             warm.append(time.monotonic_ns()-before)
-            if value != answer:
-                raise ValueError("changed warm read")
-        return dict(cold=cold, warm=warm, restore=restore, pid=os.getpid(),
-                    keys=_digest(keys), result=root, fanout=len(archive.view.support))
+            results.append(answer)
+        # Repeat the same requests with SQL accounting outside the timer.
+        # The original reader is scalar and may serve repeated keys from memory.
+        counts = []
+        for page, answer in zip(pages, results, strict=True):
+            archive.db.trace(True)
+            try:
+                if read(page) != answer:
+                    raise ValueError("changed warm read")
+            finally:
+                sql = [" ".join(s.lower().split()) for s in archive.db.trace(False)]
+            details = sum("select e.binding,p.data from fitted_proposals" in q for q in sql)
+            scans = sum("from current_examples c" in q for q in sql)
+            if operation == "donor" and (details > len(page) or scans > len(page) or any(
+                    b["structure"] != key[1] or p["id"] != archive.view.origins[key]
+                    for key, (b, p) in zip(page, answer, strict=True))):
+                raise ValueError("unrelated or out of order donor payload")
+            counts.append(dict(metadata=scans, payload=details, queries=len(sql)))
+        return dict(cold=cold, first=first, warm=warm, restore=restore, pid=os.getpid(), restored=restore_identity(run),
+                    keys=_digest(pages), result=_digest(results), loads=counts, fanout=len(archive.view.support))
     finally:
         run.close()
 
@@ -774,8 +998,12 @@ if __name__ == "__main__":
     from oeis_learn import _native
     base = Path(sys.argv[1])
     settings = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
+    from scripts.profile_storage import observed_install, installed_build
     if sys.argv[2] == "read":
-        (base / "read.json").write_text(json.dumps(read_block(base, **settings)))
+        result = read_block(base, **settings)
+        accelerator = json.loads((base / "report").read_text()).get("accelerator", "cpu")
+        result["observed"] = observed_install(installed_build(accelerator), base, os.environ)
+        (base / "read.json").write_text(json.dumps(result))
         sys.exit(0)
     if sys.argv[2] == "grow":
         report = grow_entry(base, **settings)
@@ -786,6 +1014,8 @@ if __name__ == "__main__":
     else:
         report = execute(base, sys.argv[2], **settings)
     report['revision'] = _native.build_revision()
+    if "ownership" in report or "fanout" in report:
+        report["observed"] = observed_install(installed_build(report["accelerator"]), base, os.environ)
     child = resource.getrusage(resource.RUSAGE_CHILDREN)
     process = time.process_time()
     if "cpu_stop" in report:
@@ -794,3 +1024,58 @@ if __name__ == "__main__":
                   child_peak_kib=child.ru_maxrss, process=process, pid=os.getpid(),
                   peak_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     (base / "report").write_text(json.dumps(report))
+
+
+def arrival_control(base, catalog, *, pages, period):
+    """Bounded CPU check of the ordinary decoder and backpressure, outside the fixed-fit gate."""
+    from oeis_learn.run import Run
+
+    if pages <= 0 or period < 0:
+        raise ValueError("invalid arrival control")
+    state = base / "state"
+    releases, saves, depth = [], [], []
+    options = dict(seed=8181, fast_workers=1, solver_workers=1, check_workers=2, proposal_batch_size=8)
+    with Run(catalog, state, "cpu", **options) as run:
+        generation = run.archive.generation
+        before = run.submitted
+        steps = run.writer.version
+        release = run.release_page
+
+        def receipt():
+            release()
+            releases.append(time.monotonic_ns())
+            depth.append(run.workers.depth())
+
+        run.release_page = receipt
+        start = time.monotonic_ns()
+        waited = 0
+        while len(releases) < pages:
+            due = start + round(len(releases)*period*1e9)
+            now = time.monotonic_ns()
+            if now < due:
+                time.sleep((due-now)/1e9)
+                waited += time.monotonic_ns()-now
+            run.batch()
+            if run.maybe_save():
+                saves.append(run.archive.generation)
+        active_end = time.monotonic_ns()
+        while not run.drain_step():
+            pass
+        run.train_pending()
+        submitted = run.submitted-before
+        updates = run.writer.version-steps
+        deferrals = run.proposal_deferrals
+        roots = run.archive.publisher.verify()
+        if run.execution_full or run.worker_failures or run.ready_fits or run.archive.ledger.pending():
+            raise ValueError("arrival control did not drain")
+    end = time.monotonic_ns()
+    resumed = Run(catalog, state, "cpu", **options)
+    try:
+        if resumed.archive.rejected or resumed.archive.publisher.verify() != roots or resumed.writer.version != steps+updates:
+            raise ValueError("arrival control did not restore")
+        return dict(generation=generation, pages=len(releases), depth=depth, deferrals=deferrals,
+                    submissions=submitted, updates=updates, saves=saves, restored=resumed.archive.generation,
+                    wall_ns=end-start, pacing_ns=waited, processing_ns=active_end-start-waited,
+                    drain_and_save_ns=end-active_end)
+    finally:
+        resumed.close()

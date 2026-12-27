@@ -305,7 +305,7 @@ def test_archived_readers_use_the_verified_image_once(catalog, tmp_path, monkeyp
     assert reads == [work, work, work]
 
 
-def test_repeated_reviews_share_learner_and_recover_current_summary(catalog, tmp_path):
+def test_repeated_reviews_keep_two_physical_learners_without_reserializing(catalog, tmp_path, monkeypatch):
     from oeis_learn import review
     import torch
 
@@ -315,9 +315,19 @@ def test_repeated_reviews_share_learner_and_recover_current_summary(catalog, tmp
         session.publish(dict(pending_search={"pending_training_examples": 0}), {}, lambda: 1)
         first = session.points.record()[0]
     with CurrentArchive(root, path) as session:
-        review.checkpoint(session)
-        review.checkpoint(session)
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "save", lambda *a, **kw: pytest.fail("reserialized review learner"))
+            review.checkpoint(session)
+            prior = session.points.record()[0]
+            second = session.points.learner_path(prior)
+            assert not second.samefile(session.points.learner_path(first))
+            stat = second.stat()
+            review.checkpoint(session)
+            after = second.stat()
+            assert (after.st_ino, after.st_mtime_ns) == (stat.st_ino, stat.st_mtime_ns)
         current = session.points.record()[0]
+        assert not session.points.learner_path(current).samefile(second)
+        assert session.points.digest(second) == first["learner"]
         assert current["generation"] == 3
         assert current["learner"] == first["learner"]
         assert "summary" not in torch.load(session.points.root / first["learner"], weights_only=True)
@@ -325,6 +335,59 @@ def test_repeated_reviews_share_learner_and_recover_current_summary(catalog, tmp
     with CurrentArchive(root, path) as session:
         assert session.saved["summary"]["save_generation"] == 3
         assert session.saved["bundle"]["pending_search"]["pending_training_examples"] == 0
+
+
+def test_moved_review_recovery_and_historical_scoring(catalog, tmp_path):
+    from fixtures.admission import proposal
+    from oeis_learn.state import replay
+    from oeis_learn import review
+    from oeis_learn.evidence import score_model
+    from oeis_learn.learning import Learner
+    from oeis_learn.state import RecoveryPoints
+    from scripts.profile_storage import live_space
+
+    root = catalog({ENTRY: [(n, n) for n in range(30)]})
+    state = tmp_path / "original"
+    learner = Learner("cpu").capture()
+    with CurrentArchive(root, state) as session:
+        session.enqueue([proposal()])
+        drain_checks(session)
+        list(session.deliveries())
+        progress = dict(catalog_snapshot=session.snapshot["snapshot"], catalog_revision=session.snapshot["revision"],
+                        run_id="fixture", model_version=learner["version"])
+        for i in range(3):
+            session.publish(dict(learner=learner, pending_search=dict(parent_blocks=[bytes([i])])),
+                            progress, lambda: i)
+    with CurrentArchive(root, state) as session:
+        review.checkpoint(session)
+        review.checkpoint(session)
+        pair = [session.points.record(g)[0] for g in (4, 5)]
+        key = pair[0]["learner"]
+        assert key == pair[1]["learner"]
+    moved = state.rename(tmp_path/"portable")
+    points = RecoveryPoints(moved)
+    first, second = map(points.learner_path, pair)
+    assert not first.samefile(second)
+    assert live_space(moved, fallback=True)["allocated"]["learners"] == sum(
+        p.stat().st_blocks*512 for p in (first, second))
+    results = []
+    for generation in range(1, 6):
+        with points.publication(generation) as (row, publisher):
+            assert publisher.verify() == row["inputs"]["roots"]
+        receipt, = replay(root, moved, ENTRY, generation=generation)
+        assert receipt["outcome"] == "pass"
+        results.append(score_model(moved, generation)["score"])
+    assert results == [results[0]]*5
+    for damaged, keep in ((second, 4), (first, 5)):
+        original = damaged.rename(tmp_path/"fault")
+        try:
+            with CurrentArchive(root, moved) as session:
+                assert session.points.head == pair[keep-4]
+                assert session.saved["summary"]["save_generation"] == keep
+                assert session.saved["bundle"]["pending_search"]["parent_blocks"] == [bytes([2])]
+            assert score_model(moved, keep)["score"] == results[0]
+        finally:
+            original.rename(damaged)
 
 
 def test_first_review_detaches_embedded_summary_without_editing_the_source(catalog, tmp_path):

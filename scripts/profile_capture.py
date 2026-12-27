@@ -636,7 +636,7 @@ def committed_files(state, *, warnings=None):
     for marker in points._records():
         markers.setdefault(int(marker.name[:16]), []).append(marker)
     pins = _review_pins(points, record)
-    files = [directory / record["learner"]]
+    files = [points.learner_path(record)]
     row = record
     while True:
         generation = row["generation"]
@@ -703,7 +703,7 @@ def current_identity(state, record, *, verification=None):
                     "membership_generation", "run_id", "model_version")})
 
 
-def storage_snapshot(roots, work, *, phase, build, policy, run):
+def storage_snapshot(roots, work, *, phase, build, policy, run, catalog, layout, mix):
     """Full independent cut outside timed training. Do not walk cold storage per tick."""
     if __package__:
         from .profile_report import storage_cut
@@ -711,5 +711,6 @@ def storage_snapshot(roots, work, *, phase, build, policy, run):
         from profile_report import storage_cut
     started = time.monotonic_ns()
     cut = storage_cut(roots, work)
-    return dict(run=run, build=build, phase=phase, policy=policy, start_ns=started,
+    return dict(run=run, build=build, phase=phase, policy=policy, catalog=catalog, layout=layout,
+                mix=mix, start_ns=started,
                 end_ns=time.monotonic_ns(), **cut)

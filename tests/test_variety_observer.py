@@ -88,3 +88,59 @@ def test_disposable_estimator_survives_save_without_promoting_exact_keys(catalog
         assert run.novelty.report()["estimated_canonical_submissions"] == 1
         for table in ("templates", "proposal_templates"):
             assert run.archive.db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+
+
+def test_exact_generation_to_disposable_observer_is_bound_to_approved_cut(catalog, tmp_path):
+    """Exercise a transition on a private copy. No normal CLI can select this layout."""
+    from contextlib import closing
+    from hashlib import sha256
+    import shutil
+    from fixtures.storage_oracle import observer_cut
+    from fixtures.storage_variety import LEGACY
+    from oeis_learn.novelty import Novelty, verify_templates
+    from oeis_learn.run import Run
+    from oeis_learn.tested import encode
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    source, stage = tmp_path/"exact", tmp_path/"stage"
+    keys = [*LEGACY, sha256(b"valid").hexdigest()]
+    with Run(root, source, "cpu") as writer:
+        for key in keys:
+            writer.novelty.record_template(key)
+        exact = writer.novelty.snapshot()
+    period = exact["template_period"]
+    marker = dict(generation=1, period=period, method="hll-v1", count=len(keys), digest=exact["template_digest"])
+    approval = sha256(encode(marker)).digest()
+    shutil.copytree(source, stage)
+
+    def transition(run, decision):
+        if decision != approval:
+            raise ValueError("unapproved transition")
+        archive = run.archive
+        assert archive.generation == marker["generation"]
+        current = run.novelty.snapshot()
+        assert current == exact
+        verify_templates(current, archive.db, archive.generation)
+        observer = Novelty.experimental_estimate(period)
+        for key, in archive.db.execute("SELECT digest FROM proposal_templates WHERE period=? AND generation<=?",
+                                       (period, archive.generation)):
+            observer.record_template(key)
+        size = len(observer.snapshot()["template_variety"]) + len(encode(marker)) + len(encode(observer.report()))
+        assert size <= 65536
+        run.novelty = observer
+        observer.attach(archive)
+
+    with Run(root, stage, "cpu") as run:
+        with pytest.raises(ValueError, match="unapproved"):
+            transition(run, None)
+        transition(run, approval)
+        run.novelty.record_template(keys[0])
+    with Run(root, stage, "cpu") as resumed:
+        observer_cut(resumed.archive.points, 2, keys, method="estimated", period=period)
+        resumed.novelty.record_template(keys[-1])
+        resumed.novelty.record_template("2"*64)
+    with closing(Run(root, stage, "cpu")) as resumed:
+        observer_cut(resumed.archive.points, 3, [*keys, "2"*64], method="estimated", period=period)
+    with closing(Run(root, source, "cpu")) as rollback:
+        assert rollback.archive.generation == 1 and rollback.novelty.snapshot() == exact
+        observer_cut(rollback.archive.points, 1, keys, method="exact", period=period)

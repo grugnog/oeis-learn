@@ -133,7 +133,7 @@ class CoordinatorTiming:
     def _span(self, phase):
         if self._checkpoint is not None and phase in (
             "capture_loops", "publish", "lineage_flush", "capture_training_snapshot",
-            "pack_parents", "serialize_bundle", "bundle_fsync", "bundle_hash", "compact_weights",
+            "pack_parents", "serialize_bundle", "bundle_fsync", "bundle_hash", "bundle_replica", "compact_weights",
             "commit_generation", "seal_training_snapshot", "publication", "export_model",
         ):
             self._checkpoint_progress(phase)

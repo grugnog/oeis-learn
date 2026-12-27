@@ -533,8 +533,12 @@ and saved policy. A damaged latest
 checkpoint can fall back to the complete predecessor. Keep the entire state
 directory and its matching catalog for recovery. The current format keeps
 the latest two usable training checkpoints. Older generations can share
-compressed database ranges and compact scoring weights. Offline maintenance
-can save new evidence without rewriting unchanged model and optimizer state.
+compressed database ranges and compact scoring weights. They support
+historical inspection, replay and scoring. Training restart requires one
+of the two recent complete pairs. When offline reviews keep the learner
+unchanged, consecutive saves alternate two independent files with the same
+verified digest. The first repeat copies the learner once. Keep both files,
+including any `.replica` file, when moving the archive.
 
 Before upgrading, stop training and copy the complete state and matching
 catalog. For rollback use the previous wheel or image with that untouched

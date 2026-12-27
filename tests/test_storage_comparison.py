@@ -217,16 +217,18 @@ def test_throughput_scout_never_passes_a_gate():
                flow=[[1, 0, 0., 1.1], [2, .125, 1.2, 3.3]], drain_checks=0, drain_steps=0,
                cutoff=dict(due=2, entered=2, completed=1, owned=1, waiting=0, future=0),
                saves=[.1, .1, .2], save_ids=[1, 2, 3], drain=1., accelerator="hip",
-               first_update=.4, resolved=3, checked=4)
+               first_update=.4, resolved=3, checked=4, completions=[[400000000+i*10**9, 1, 1] for i in range(3)])
     result = throughput_result(row, 2)
-    assert result["diagnostic"] and "pass" not in result and not result["issues"]
+    assert result["diagnostic"] and "pass" not in result
+    # This two-offer example has no independent durable evidence.
+    assert "invalid roots" in result["issues"]
     assert result["checks_hour"] == result["late_steps_hour"] == 3600
     assert result["save_samples"] == 2 and result["remaining_at_cutoff"] == 1
     assert throughput_result(dict(row, demand_exhausted=True), 2)["issues"]
     assert throughput_result(dict(row, pending=1), 2)["issues"]
     row["thirds"][0]["steps"] = 0
     row["thirds"][1]["steps"] += 1
-    assert throughput_result(row, 2)["issues"] == ["empty reference window"]
+    assert "empty reference window" in throughput_result(row, 2)["issues"]
 
 
 def test_reference_rates_preflight_pairs_and_reduction(tmp_path):
@@ -243,7 +245,8 @@ def test_reference_rates_preflight_pairs_and_reduction(tmp_path):
         row = dict(observation(0, 0, timed=True), mode=spec["mode"], depth=spec["depth"],
                    device=tmp_path.stat().st_dev, revision="control", accelerator="hip", held_out=False,
                    demand=ids, offered_ids=ids, work_added=n, work_removed=n, resolved=16*n, checked=16*n,
-                   reused=0, first_update=.6, steps=n, learning="l", rng="r", pid=3, independent_restore=4,
+                   reused=0, first_update=.25, steps=n,
+                   completions=[[400000000*i+250000000, 16, 1] for i in ids], learning="l", rng="r", pid=3, independent_restore=4,
                    flow=[[i, .125*i if paced else 0., .4*i, .4*i+.25] for i in ids],
                    routine_windows=[[.4*k-.14, .4*k-.04] for k in (n//3, 2*n//3)],
                    cutoff=dict(due=n, entered=8, completed=7, owned=1, waiting=n-8, future=0),
@@ -251,15 +254,33 @@ def test_reference_rates_preflight_pairs_and_reduction(tmp_path):
                    thirds=[dict(seconds=1, checks=16*k, steps=k) for k in (2, 3, 2)],
                    saves=[.1, .1, .2], save_ids=[1, 2, 3], final=.2, stop=.2, exit_cpu=.1,
                    independent_cpu=1., startup_cpu=.1, after_cpu=.2, helper_start_ns=10, helper_stop_ns=20,
-                   coordination=dict(charged_cpu_ns=500000010, process_cpu_ns=500000000, shifted_cpu_ns=10),
+                   coordination=dict(charged_cpu_ns=500000000, process_cpu_ns=500000000, shifted_cpu_ns=0,
+                                     worker_cpu_ns=10, inclusive_cpu_ns=500000010),
                    start_counts=dict(new_verdicts=spec["depth"]*128), retained_saves=int(bool(spec["depth"])))
+        from scripts.profile_workload import LEARNER_DIGESTS, work_cut
+        row.update(ownership=[[400000000*i+j, i, kind] for i in ids
+                              for j, kind in enumerate(("fresh", "visible", "release"))],
+                   queue=[1]*n, training_queue=[[0, [], False]], pending_training=[], learn_due=False,
+                   closing_work=dict.fromkeys(("ready", "leased", "parked", "pending_checks", "pending_layouts",
+                   "pending_visible", "pending_audits", "pending_repairs", "oldest_age", "inflight", "ready_fits"), 0))
+        row.update(save_ns=[100000000, 100000000, 200000000], restore_ns=200000000,
+                   final_steps=n-2*n//3, eligible=16, pairs=384*n, programs=n, positions=n*24,
+                   fuel=500*n, resident_hits=0, limits="d"*64, execution_target=1024, guest_calls=24*n,
+                   restored="c"*64, final_cut="c"*64)
+        row["start_counts"].update(generation=0, version=0, learning_step=0)
+        row["roots"] = row["replay"] = dict(generation=n, membership="a"*64, evidence="b"*64, learning="c"*64)
+        row["owned_cut"] = work_cut(row)
+        proof = dict(dict.fromkeys(LEARNER_DIGESTS, "a"*64), version=n)
+        observed = profile.observed_install(build, path, env)
+        row.update(proof, learner_replay=proof.copy(), delivery_order="b"*64, observed=observed,
+                   restored_install=observed, revision=build["revision"], reads={})
         if broken and spec["depth"] == 10:
             row["demand_exhausted"] = True
         return row
 
     calls = []
     out = tmp_path / "rates"
-    build = dict.fromkeys(("guest", "python", "torch", "z3", "sqlite", "options", "hardware", "revision"), "control")
+    build = fake_install("a"*40, "hip")
     with patch.object(profile, "build", return_value=build), patch.object(profile, "observe", record):
         broken = True
         stopped = profile.probe_rates(tmp_path / "bad", 3., 9, "hip", 12, paired=True)
@@ -282,10 +303,39 @@ def test_reference_rates_preflight_pairs_and_reduction(tmp_path):
     assert not assess_rates(out, dict(design, burst_waves=9))["rates_stable"]
     raw = out / "raw.jsonl"
     rows = raw.read_text().splitlines()
+    def fake_drain(line):
+        row = json.loads(line)
+        row["thirds"] = [dict(seconds=1, checks=1, steps=1) for _ in range(3)]
+        return json.dumps(dict(row, drain_checks=row["resolved"]-3, drain_steps=row["steps"]-3))
+
+    bad = json.loads(rows[1])
+    bad["restored_install"] = {"private": "value"}
+    raw.write_text("\n".join([rows[0], json.dumps(bad), *rows[2:]]))
+    unmatched = assess_rates(out, design)
+    assert unmatched["where"] == dict(stratum="paced/0/time", pair=0, arm=1, block=0)
+    assert "restore" in unmatched["reason"] and "private" not in repr(unmatched)
+    raw.write_text("\n".join(map(fake_drain, rows)))
+    incorrect = assess_rates(out, design)
+    assert not incorrect["rates_stable"]
+    assert all("completion mismatch in third" in case["reason"] for case in incorrect["strata"].values())
+    preflight = out / "preflight" / "raw.jsonl"
+    original = preflight.read_text()
+    for name, value in (("learner_replay", None), ("save_ids", [1, 4, 99]), ("ownership", []),
+                        ("roots", {}), ("clock_resolution", 0)):
+        preflight.write_text("\n".join(json.dumps(dict(json.loads(s), **{name: value}))
+                                        for s in original.splitlines()))
+        assert not assess_rates(out, design)["rates_stable"], name
+    preflight.write_text(original)
     raw.write_text("\n".join(rows[:-1]))
     assert not assess_rates(out, design)["rates_stable"]
     (out / "preflight" / "raw.jsonl").write_text("")
     assert "preflight" in assess_rates(out, design)["reason"]
+    from scripts.compare_storage import paired_only
+    assert paired_only(out)["decision"] == "inconclusive"
+    raw.write_text("\n".join(rows))
+    ratios = paired_only(out)
+    assert ratios["paired_only"] and not ratios["preflight_verified"] and "pass" not in ratios
+    assert ratios["strata"] == {k: v["metrics"] for k,v in report["strata"].items()}
 
 
 @pytest.mark.serial
@@ -302,7 +352,8 @@ def test_sustained_control_reopens_genuine_history_and_reconciles_the_tail(tmp_p
     assert row["cutoff"]["completed"] < 6 and _valid_flow(row, 6)
     assert not _valid_flow(dict(row, routine_windows=row["routine_windows"][::-1]), 6)
     assert row["roots"] == row["replay"] and len(row["save_ids"]) == 3
-    assert row["coordination"]["charged_cpu_ns"] > row["cpu"] * 1e9
+    assert row["coordination"]["inclusive_cpu_ns"] > row["cpu"] * 1e9
+    assert row["coordination"]["charged_cpu_ns"] == round(row["cpu"] * 1e9)
     assert not storage_work_errors(row)
 
 
@@ -316,7 +367,9 @@ def test_cold_readers_reopen_the_same_entry_and_its_real_checkpoint(tmp_path):
     sample = reader_observation(sys.executable, tmp_path, 1, env)
     for record in sample["reads"].values():
         assert record["fanout"] == 65
-        assert record["restore"] > 0 and record["cold"] > record["restore"]
+        assert record["restore"] > 0 and record["first"] > 0
+        assert record["cold"] == record["restore"] + record["first"]
+        assert len(record["loads"]) == 9
         assert len(record["warm"]) == 8 and min(record["warm"]) > 0
 
 
@@ -379,7 +432,9 @@ def test_replay_shares_only_consecutive_draws_between_publications(catalog, tmp_
     snapshot, evaluate = evaluated(catalog, tmp_path)
     trace = Trace()
     trace.snapshot = snapshot
+    from oeis_learn.learning import Learner
     rng = Random(455)
+    trace.pin(Learner("cpu"), rng, 0)
     version = 0
     first, repeat = (publication.prepare(*evaluate(i)) for i in (1, 2))
     with closing(_native.Store(":memory:")) as db:
@@ -631,11 +686,16 @@ def test_legacy_pilot_requires_same_mode_throughout(tmp_path):
         return pilot_report(tmp_path)
 
     assert report()["save"]["samples_per_arm"] == 12
-    rows[-1]["mode"] = "paced"
-    assert report()["decision"] == "inconclusive"
+    last = rows[-1]
+    for change in (dict(mode="paced"), dict(revision="private"), dict(roots=dict(membership="")),
+                   dict(cpu=True), dict(resolved=-1), dict(wall=None), dict(repeat=2, block=False)):
+        rows[-1] = dict(last, **change)
+        result = report()
+        assert result["decision"] == "inconclusive" and "private" not in repr(result)
+        assert result["where"] == dict(stratum="burst", pair=5, arm=0, block=1)
 
 
-@pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure", "latency", "live", "hip", "hip-calibrate",
+@pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure", "latency", "live", "hip", "hip-calibrate", "hip-trace", "hip-retry",
                                   "invalid", "extra"])
 def test_podman_cpu_pilot(tmp_path, case):
     import os
@@ -690,8 +750,13 @@ fi
     for tool in (python, podman):
         tool.chmod(0o755)
     args = {"latency": ["--latency"], "live": ["--live"], "hip": ["--hip-throughput"],
-            "hip-calibrate": ["--hip-calibrate"], "invalid": ["--typo"],
+            "hip-calibrate": ["--hip-calibrate"], "hip-trace": ["--hip-trace"], "invalid": ["--typo"],
             "extra": ["--latency", "extra"]}.get(case, [])
+    if case == "hip-retry":
+        args = ["--hip-calibrate"]
+        for file in ("design.json", "raw.jsonl"):
+            (tmp_path/file).touch()
+        env["OEIS_STORAGE_RETRY"] = str(tmp_path)
     proc = subprocess.run(["bash", str(repo / "scripts/pilot-storage.sh"), *args], cwd=tmp_path,
                           capture_output=True, text=True, env=env, timeout=15)
     if case in ("invalid", "extra"):
@@ -710,9 +775,16 @@ fi
     if case.startswith("hip"):
         assert proc.returncode == 0, proc.stderr
         assert "--runtime=crun run" in calls and "--device /dev/kfd" in calls and "--group-add=keep-groups" in calls
-        work, = tmp_path.glob(f"oeis-storage-{case}.*")
+        mode = "hip-calibrate" if case == "hip-retry" else case
+        work, = tmp_path.glob(f"oeis-storage-{mode}.*")
         flags = ("--throughput --accelerator hip" if case == "hip" else
                  "--rate-calibration --accelerator hip --seconds 36 --waves 336 --burst-waves 576")
+        if case == "hip-retry":
+            for file in ("design.json", "raw.jsonl"):
+                assert f"src={tmp_path}/{file},dst=/previous/{file},readonly" in calls
+            flags += " --continue-from /previous"
+        if case == "hip-trace":
+            flags = "--trace-groups --accelerator hip --waves 240"
         assert f"-m scripts.profile_storage {work}/trial {flags}" in calls.splitlines()
         return
     if case == "live":
@@ -731,3 +803,401 @@ fi
     else:
         assert proc.returncode == 0, proc.stderr
         assert (work / "summary.json").read_text().strip() == '{"summary":true}'
+
+
+def test_reconstruct_rate_from_completion_receipts():
+    from fixtures.storage_replay import completions, windows
+    from scripts.compare_storage import completion_error
+
+    points = [(21., 100, 1), (21.5, 100, 2), (22., 200, 3), (23., 300, 4), (24., 301, 5)]
+    row = dict(completions=completions(points, 20.), wall=4.5, duration=3.,
+               thirds=windows(points, 20., 4.5, 3.), resolved=301, steps=5,
+               drain_checks=101, drain_steps=2, first_update=1.)
+    assert [(p["checks"], p["steps"]) for p in row["thirds"]] == [(0, 0), (100, 2), (100, 1)]
+    assert not completion_error(row)
+    # Same totals and a seemingly stable rate for every third.
+    diluted = dict(row, thirds=[dict(seconds=1, checks=1, steps=1)]*3, drain_checks=298)
+    assert "third" in completion_error(diluted)
+    for bad in ([], row["completions"][::-1], [[-1, 301, 5]], [[10, True, 0]], [[5000000000, 301, 5]]):
+        assert completion_error(dict(row, completions=bad))
+    fixed = dict(row, thirds=windows(points, 20., 4.5, None), duration=None, drain_checks=0, drain_steps=0)
+    assert not completion_error(fixed)
+    fixed["thirds"][0]["seconds"] += .001
+    assert completion_error(fixed)
+
+
+def test_learner_proof_covers_each_state_and_own_order():
+    from scripts.profile_workload import learner_error
+    keys = ("learning", "optimizer", "rng", "draws", "next_step", "torch_rng")
+    proof = dict.fromkeys(keys, "a"*64)
+    proof["version"] = 12
+    row = dict(proof, learner_replay=proof, delivery_order="b"*64)
+    assert not learner_error(row)
+    for field in proof:
+        for bad in (None, 13 if field == "version" else "c"*64):
+            assert field in learner_error(dict(row, **{field: bad}))
+            assert field in learner_error(dict(row, learner_replay=dict(proof, **{field: bad})))
+    assert learner_error(dict(row, delivery_order=""))
+
+
+def test_ownership_reconciles_releases_visibility_and_queue_at_cutoff():
+    from scripts.profile_workload import work_cut, ownership_error
+    events = [[100, 7, "fresh"], [120, 9, "fresh"], [140, 7, "visible"], [150, 7, "check"],
+              [160, 9, "visible"], [170, 9, "release"], [210, 7, "release"]]
+    flow = [[7, 0, 0, .1], [9, 0, 0, .1]]
+    row = dict(demand=[7, 9], ownership=events, flow=flow, queue=[2], duration=200e-9, wall=.15,
+               training_queue=[[0, [], False]], closing_work=dict.fromkeys(
+                   ("ready", "leased", "parked", "pending_checks", "pending_layouts", "pending_visible",
+                    "pending_audits", "pending_repairs", "oldest_age", "inflight", "ready_fits"), 0),
+               pending_training=[], learn_due=False)
+    row["owned_cut"] = work_cut(row)
+    assert row["owned_cut"]["active"] == [[7, "check", 200]]
+    assert row["owned_cut"]["visible"] == []
+    assert not ownership_error(row)
+    for change in (dict(ownership=events[:-1]+[events[-2]]),
+                   dict(ownership=events[:2]+events[3:]), dict(queue=[1]),
+                   dict(closing_work=dict(row["closing_work"], pending_repairs=1)),
+                   dict(pending_training=[1]), dict(owned_cut={}),
+                   dict(training_queue=[[0, [], False], [300, [1], True]], pending_training=[1], learn_due=True)):
+        assert ownership_error(dict(row, **change))
+
+
+def test_durable_observations_require_real_save_boundaries():
+    from scripts.profile_workload import durable_error
+    row = dict(start_counts=dict(generation=3, version=4, learning_step=4, new_verdicts=48),
+               save_ids=[4, 5, 6], saves=[.1, .2, .3], save_ns=[10**8, 2*10**8, 3*10**8],
+               routine_windows=[[1., 1.1], [2., 2.2]], wall=4., stop=.3, version=7, steps=3, final_steps=1,
+               completions=[[500000000, 16, 1], [1400000000, 16, 1], [3000000000, 16, 1]],
+               pairs=1152, eligible=16, guest_calls=72, programs=3, resolved=48, reused=0, depth=1,
+               execution_target=1024, limits="c"*64, resident_hits=0, fuel=500, positions=72,
+               restore_ns=300000000, restore=.3, restored="d"*64, final_cut="d"*64)
+    assert not durable_error(row)
+    for key, invalid in (("save_ids", [1, 4, 99]), ("save_ns", [True, 2, 3]),
+                         ("routine_windows", None), ("routine_windows", [[1., 1.1], [2., 2.25]]),
+                         ("version", 0), ("final_steps", 2), ("eligible", None), ("pairs", 1),
+                         ("execution_target", 0), ("restore_ns", True), ("restored", "e"*64)):
+        assert durable_error(dict(row, **{key: invalid})), key
+    for name in row:
+        if name not in ("fuel", "positions"):
+            assert durable_error({k:v for k,v in row.items() if k != name}), name
+
+
+def test_manifest_binds_independent_installed_observations(tmp_path):
+    from unittest.mock import patch
+    from scripts import profile_storage as p
+    from scripts.compare_storage import design_error, observation_error, REFERENCE
+
+    env = p.comparison_env()
+    a = fake_install(REFERENCE)
+    b = dict(a, revision="b"*40, native="c"*64, record="d"*64)
+    with patch.object(p, "build", side_effect=[a, b]):
+        design = p.freeze(tmp_path / "control", "a", "b", 5, 17, 12, env=env)
+    assert not design_error(design, candidate=True)
+    for bad in (dict(arms=[b,a]), dict(arms=[a,a]), dict(arms=[a, dict(b, modules={})]),
+                dict(arms=[a,dict(b, guest="d"*64)]), dict(machine=""), dict(driver={}),
+                dict(cpus=[]), dict(thread_settings={}), dict(cache="hot")):
+        assert design_error(dict(design, **bad), candidate=True)
+    observed = p.observed_install(a, tmp_path, env)
+    row = dict(observed=observed, reads={}, restored_install=observed)
+    assert not observation_error(row, design, 0)
+    assert observation_error(row, design, 1)
+    for key in observed:
+        assert observation_error(dict(row, observed={k:v for k,v in observed.items() if k != key}), design, 0)
+
+
+def fake_install(revision, accelerator="cpu"):
+    hardware = dict(accelerator=accelerator)
+    if accelerator == "hip":
+        hardware.update(hip="hip", name="gpu", architecture="test", memory=2048)
+    return dict(guest="a"*64, native="b"*64, record="f"*64, python="py", torch="torch", hardware=hardware,
+                z3="z3", sqlite="sqlite", options=["one"], revision=revision,
+                modules=dict.fromkeys(("__init__.py", "run.py", "learning.py", "state.py", "evaluation.py"), "e"*64))
+
+
+@pytest.mark.serial
+def test_trace_disposable_real_run_and_reject_drift(tmp_path):
+    from copy import deepcopy
+    from scripts.profile_storage import diagnose_groups, trace_summary
+    rows = diagnose_groups(tmp_path / "trace", 12, "cpu", cases=(("burst", 1),), rounds=1)
+    assert len(rows) == 2
+    control, trace = rows
+    assert "diagnostics" not in control
+    result = trace_summary(control, trace)
+    assert result["diagnostic"] and "pass" not in result
+    assert result["groups"] == 3 and result["wall_ratio"] > 0
+    groups = trace["diagnostics"]["groups"]
+    assert all(g["phases"]["native_projection"][0] > 0 for g in groups)
+    assert groups[-1]["supports"] == 20*16
+    for key in ("replay", "demand", "save_ids", "completions", "learner_replay"):
+        with pytest.raises(ValueError):
+            trace_summary(control, dict(trace, **{key: None}))
+    for key in ("remove", "clock", "lease"):
+        changed = deepcopy(trace)
+        details = changed["diagnostics"]["groups"]
+        if key == "clock":
+            details[-1]["phases"]["native_projection"][0] += 1000
+        elif key == "lease":
+            changed["ownership"].pop()
+        else:
+            details.pop()
+        with pytest.raises(ValueError):
+            trace_summary(control, changed)
+
+
+def test_trace_optional_linux_counters_and_callback_cleanup():
+    import gc
+    from unittest.mock import patch
+    from fixtures.storage_trace import linux_counters, GroupTrace
+    from oeis_learn.timing import CoordinatorTiming
+    from types import SimpleNamespace
+
+    with patch.object(Path, "read_text", side_effect=OSError):
+        assert linux_counters()["runqueue_ns"] is None
+    run = SimpleNamespace(timing=CoordinatorTiming("summary"), archive=None)
+    original = gc.callbacks.copy()
+    with pytest.raises(AttributeError):
+        with GroupTrace(run):
+            pytest.fail("invalid run should not start")
+    assert original == gc.callbacks
+
+
+def test_reduction_unavailable_is_redacted_and_located(tmp_path):
+    from scripts.compare_storage import pilot_report, reduce_stratum, summarize_pilot, paired_only
+    for report in (pilot_report(tmp_path / "private"), paired_only(tmp_path / "private"),
+                   summarize_pilot([{"private": "value"}]*12)):
+        assert report["decision"] == "inconclusive" and "private" not in repr(report)
+    rows = [observation(i, pair, timed=True) for pair in range(6) for i in range(2)]
+    spec = dict(mode="burst", duration=3., reads=False)
+    for field, value in (("clock_resolution", True), ("saves", [None, .2]),
+                         ("thirds", [None]*3), ("restore", float("inf")), ("roots", {"membership": ""})):
+        changed = rows[:-1] + [dict(rows[-1], **{field: value})]
+        report = reduce_stratum(changed, spec, count=12, repeat=1, calibration=True)
+        assert report["decision"] == "inconclusive" and report["where"] == dict(
+            stratum="burst/1/time", pair=5, arm=0, block=0)
+        assert field in report["reason"]
+    extreme = list(trials(reference=1e-300))
+    for r in extreme:
+        if r["arm"]:
+            r["value"] = 1e300
+    assert paired(extreme, "wall")["decision"] == "inconclusive"
+    assert paired(list(trials(reference=1e308)), "wall")["decision"] == "inconclusive"
+
+
+def test_process_work_and_all_workers_are_separate():
+    from scripts.profile_workload import replay_charge
+    from scripts.compare_storage import _metrics
+    def costs(worker, moved):
+        row = observation(0,0,timed=False)
+        row["coordination"] = replay_charge(500000000, worker, moved, row["resolved"])
+        return _metrics(dict(duration=None, reads=False, waves=2), [row])
+    base = costs(100000000, 0)
+    slow = costs(300000000, 0)
+    shifted = costs(300000000, 150000000)
+    assert slow["cpu"] == base["cpu"] < shifted["cpu"]
+    assert base["inclusive_cpu"] < slow["inclusive_cpu"] == shifted["inclusive_cpu"]
+    assert shifted["cpu_per_attempt"] == 325
+    with pytest.raises(ValueError):
+        costs(100, 101)
+
+
+def test_killed_child_preserves_private_context_and_retries_both_positions(tmp_path, monkeypatch):
+    import json
+    from scripts import profile_storage as p
+    worker = tmp_path/"child"
+    worker.write_text("#!/bin/sh\necho private-error >&2\nkill -KILL $$\n")
+    worker.chmod(0o700)
+    output = tmp_path/"first"
+    output.mkdir(mode=0o700)
+    spec = dict(mode="burst", depth=0, waves=12, duration=3.)
+    design = dict(pairs=6, repeat=1, accelerator="cpu", arms=[dict(revision="a")]*2, strata={"burst/0/time":spec})
+    (output/"design.json").write_text(json.dumps(design))
+    calls = []
+
+    def attempt(python, path, spec, env):
+        calls.append(len(calls))
+        if len(calls) == 4:
+            return p.measure(worker, path, "burst")
+        return dict(revision="a", order=len(calls))
+
+    monkeypatch.setattr(p, "observe", attempt)
+    with pytest.raises(ValueError):
+        p.collect_matrix(output, design, ("a", "a"), {}, None, None)
+    assert "private-error" in (output/"failure.log").read_text()
+    current = json.loads((output/"attempt.json").read_text())
+    assert current["phase"] == "calibration" and current["durable_blocks"] == 3
+    assert (current["pair"], current["position"], current["block"]) == (1, 1, 0)
+    original = (output/"raw.jsonl").read_bytes()
+    assert json.loads(original.splitlines()[-1])["pair"] == 1
+    again = tmp_path/"again"
+    again.mkdir(mode=0o700)
+    with pytest.raises(ValueError, match="changed"):
+        p.collect_matrix(again, dict(design, accelerator="hip"), ("a", "a"), {}, None, None, previous=output)
+    p.collect_matrix(again, design, ("a", "a"), {}, None, None, previous=output)
+    assert (output/"raw.jsonl").read_bytes() == original
+    rows = [json.loads(line) for line in (again/"raw.jsonl").read_text().splitlines()]
+    assert [r["order"] for r in rows] == [1, 2, *range(5, 15)]
+    assert len(rows) == 12 and (again/"retry.json").is_file()
+    assert json.loads((again/"attempt.json").read_text())["durable_blocks"] == 12
+    with pytest.raises(ValueError, match="completed"):
+        (again/"design.json").write_text(json.dumps(design))
+        p.reusable_prefix(again, design, None)
+
+
+@pytest.mark.serial
+def test_worker_lifetime_and_transferred_receipt_work_use_production_cpu_charge():
+    import json
+    import subprocess
+    import sys
+    import time
+    from scripts.profile_workload import coordination, replay_charge
+    from fixtures.storage_replay import helper_clock, _digest
+
+    # Move the same ordered receipt digest to a fresh helper. Deliberately
+    # leave its unrelated work and interpreter startup outside the charge.
+    receipts = [[i, "release", i % 4] for i in range(12000)]
+    expected = _digest(receipts)
+    script = """
+import json, sys, time
+from fixtures.storage_replay import _digest
+rows = json.load(sys.stdin)
+start = time.process_time_ns()
+result = _digest(rows)
+elapsed = time.process_time_ns() - start
+for _ in range(2):
+    _digest(rows)
+print(json.dumps([result, elapsed]))
+"""
+    start = helper_clock()
+    owner = time.process_time_ns()
+    result, moved = json.loads(subprocess.check_output(
+        [sys.executable, "-S", "-c", script], input=json.dumps(receipts), text=True,
+        cwd=Path(__file__).resolve().parent))
+    process = time.process_time_ns() - owner
+    workers = helper_clock() - start
+    assert result == expected and 0 < moved < workers
+    charged = replay_charge(process, workers, moved, len(receipts))
+    profile = coordination(dict(coordination=dict(process_cpu_ns=process, shifted_cpu_ns=moved),
+                                verification=dict(counters=dict(new_verdicts=len(receipts)))))
+    assert charged["charged_cpu_ns"] == profile["charged_cpu_ns"] == process + moved
+    assert charged["cpu_seconds_per_1000_resolved"] == profile["cpu_seconds_per_1000_resolved"]
+    assert charged["inclusive_cpu_ns"] == process + workers
+
+
+def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_path):
+    import hashlib
+    import json
+    from scripts.compare_storage import REFERENCE, release_record, required_gates
+
+    spec = dict(reference=REFERENCE, builds=dict(importer="a"*40, observer="b"*40, combined="c"*40),
+                native_import=True, targets=dict(cpu="1"*64, hip="2"*64))
+    ledger = dict(version=1, scope=spec, history={}, findings=[])
+    (tmp_path/"release.json").write_text(json.dumps(dict(ledger, **{"pass": True})))
+    assert release_record(tmp_path)["keep_reference"]
+
+    def verdict():
+        (tmp_path/"release.json").write_text(json.dumps(ledger))
+        return release_record(tmp_path)
+
+    def bind(component, target, gate, decision="within margin"):
+        report = dict(scope=spec, target=target, component=component, gate=gate,
+                      decision=decision, measurements={"cut": "private-reviewed-evidence"})
+        if gate == "install_time":
+            value = .98 if decision == "improved" else 1.
+            report["measurements"] = dict(calibration=False, metric="import", pairs=12, draws=10000,
+                                          seed=10, orders=[value, value], lower=value, upper=value)
+        blob = json.dumps(report).encode()
+        key = hashlib.sha256(blob).hexdigest()
+        (tmp_path/f"{key}.json").write_bytes(blob)
+        return key
+
+    def add(component, target, gate, decision="within margin"):
+        key = bind(component, target, gate, decision)
+        ledger["history"][f"{component}/{target}/{gate}"] = [dict(report=key, fix="", response="")]
+        return key
+
+    for target in spec["targets"]:
+        for component in spec["builds"]:
+            for gate in required_gates(spec, component):
+                add(component, target, gate)
+    report = verdict()
+    assert report["keep_reference"] and report["components"]["observer"]["ready"]
+    assert not report["components"]["importer"]["ready"]
+    assert "private" not in repr(report)
+    for component in ("importer", "combined"):
+        for target in spec["targets"]:
+            add(component, target, "install_time", "improved")
+    assert not verdict()["keep_reference"]
+    for gate in ("peak", "parity", "legacy_slope", "accuracy", "mature_reads", "endurance",
+                 "save_restore", "rollback", "portable_recovery", "live_rates"):
+        key = f"combined/hip/{gate}"
+        backup = ledger["history"].pop(key)
+        assert verdict()["keep_reference"]
+        ledger["history"][key] = backup
+    entry = ledger["history"]["combined/hip/peak"]
+    prior = entry.pop()
+    entry.append(dict(report=bind("combined", "hip", "peak", "inconclusive"), fix="", response=""))
+    assert verdict()["keep_reference"]
+    entry.append(prior)
+    assert verdict()["keep_reference"]
+    entry[-1].update(fix="measured reserve", response="retest permitted")
+    assert not verdict()["keep_reference"]
+    ledger["findings"] = ["unresolved"]
+    assert verdict()["keep_reference"]
+    ledger["findings"] = []
+    (tmp_path / (prior["report"]+".json")).write_text('{"pass":true}')
+    assert verdict()["keep_reference"]
+
+
+def test_converted_roots_do_not_stand_in_for_workload_separation(tmp_path):
+    import json
+    import shutil
+    from fixtures.admission import proposal
+    from scripts.profile_storage import stopped_manifest, copy_stopped
+
+    for kind in ("control", "held-out"):
+        cut = tmp_path / kind
+        (cut/"state").mkdir(parents=True)
+        (cut/"catalog").mkdir()
+        (cut/"fits.json").write_text(json.dumps([proposal(1)]))
+        (cut/"state/aux").write_text(kind)
+    with pytest.raises(ValueError, match="disjoint"):
+        stopped_manifest(tmp_path, 1)
+    (tmp_path/"held-out/fits.json").write_text(json.dumps([proposal(2, "(program (return (int 2)))")]))
+    converted = tmp_path / "converted/control"
+    shutil.copytree(tmp_path/"control", converted)
+    (converted/"state/aux").write_text("different physical layout")
+    pins = stopped_manifest(tmp_path, 1)
+    assert len(set(pins["control"]["arms"])) == 2
+    copy_stopped(converted, tmp_path/"work", pins["control"]["arms"][1])
+    (converted/"fits.json").write_text("[]")
+    with pytest.raises(ValueError, match="differs"):
+        stopped_manifest(tmp_path, 1)
+
+
+@pytest.mark.serial
+def test_normal_cpu_arrivals_use_the_decoder_and_standard_update_and_save_schedule(catalog, tmp_path):
+    from fixtures.storage_replay import arrival_control
+    root = catalog({f"A{i+1:06d}": [(j, j+i) for j in range(24)] for i in range(10)})
+    for period in (0, .1):
+        base = tmp_path / str(period)
+        for opening in (0, 1):
+            row = arrival_control(base, root, pages=2, period=period)
+            assert row["generation"] == opening and row["restored"] > opening
+            assert row["submissions"] and row["pages"] == len(row["depth"]) == 2
+            assert row["processing_ns"] + row["pacing_ns"] + row["drain_and_save_ns"] == row["wall_ns"]
+
+
+def test_state_sampler_excludes_diagnostics_and_accounts_unlinked_files(tmp_path):
+    import os
+    from scripts.profile_storage import sample_state
+    (tmp_path/"oracle.sqlite").write_bytes(b"x"*100000)
+    state = tmp_path/"state"
+    state.mkdir()
+    payload = state/"current.sqlite"
+    payload.write_bytes(b"x"*10000)
+    expected = payload.stat().st_blocks * 512
+    assert sample_state(state, os.getpid(), {})[:3] == (expected, 10000, 0)
+    with payload.open("rb"):
+        payload.unlink()
+        if Path("/proc/self/fd").is_dir():
+            assert sample_state(state, os.getpid(), {})[:3] == (expected, 0, expected)

@@ -193,9 +193,14 @@ deployment. A memory-backed CPU fixture supports development decisions only.
   releases, updates, backlog drain, scheduled saves and final durable save.
   Charge any subsequent mandatory maintenance to its arm. Separately
   measure cold startup, restore and time to first update.
-- First collect six balanced reference/reference pairs. Select 12, 24 or 48
-  balanced comparison pairs **before** examining candidate timings using
-  the measured noise. Require the same-build order medians and both
+- Collect six balanced reference/reference pairs for sizing before locking
+  any confirmation count. Freeze the host-specific 12, 24 or 48 pairs
+  from the measured noise **before** examining candidate timings. A sizing
+  run which lacks the complete pinned design cannot double as formal
+  calibration. In that case run six fresh balanced reference/reference
+  pairs on the frozen design before allowing any comparison. See the
+  [budget and stopping rules](../validation.md#sizing-a-new-study).
+  Require the same-build order medians and both
   one-sided bounds inside the applicable tolerance in both directions
   before candidate timing. Use 3% for elapsed-time calibration, including
   import, and 5% for tail and CPU calibration. Require rate ratios between
@@ -218,13 +223,21 @@ deployment. A memory-backed CPU fixture supports development decisions only.
 - Report coordinator CPU per 1,000 resolved recipients and per 1,000
   attempts, child and whole-process CPU, peak RSS, allocations, queue
   depth, release latency, learner steps, save stalls and device utilization.
-  Report absolute times even when ratios are small. Cover at least two
-  routine saves plus final stop in a paced endurance run on each arm.
-  Require learning after a routine save. Confirm [system profile](../../../scripts/profile-hip.py)
-  representativeness on the workstation, including at least 3,900 active
-  seconds in one uninterrupted segment, decoded tokens, proposals and
-  optimizer steps. A short diagnostic or one endurance run cannot alone
-  establish a confidence bound. Use matched repeated trials for the gates.
+  SC-005 charges coordinator process CPU plus measured coordination
+  delegated to helpers. Report the full process plus worker upper bound
+  separately, including normal evaluation. An unattributed transfer blocks
+  a claim. Exclude parent observation and post-stop verification from
+  both replay intervals. Reconcile the full tree including startup and exit.
+- Require two actual routine saves, a later applied optimizer step and a
+  final durable stop on each paced endurance arm. Count published generations
+  and versions. Separately confirm [system profile](../../../scripts/profile-hip.py)
+  representativeness on the workstation with at least 3,900 active seconds
+  in one uninterrupted segment, decoded tokens, proposals and optimizer
+  steps. An hourly schedule may yield only one routine save in that time.
+  Keep the normal schedule. A single capture can cover both exercises
+  when it meets both sets of conditions. Otherwise reuse the completed
+  exercise and collect only the missing evidence. Count a shared observation
+  once. Use repeated matched trials for confidence bounds.
 
 ## Release gates
 
@@ -268,6 +281,50 @@ applicable threshold that remains unmet after normal troubleshooting.
    separately. A fast fresh run cannot compensate for a mature regression.
    Evaluate the final combined build on held-out inputs after selecting
    components. Preserve all failures, exclusions and retest reasons.
+
+## Release decision record
+
+Record component and integration reviews independently. Use a private
+`release.json` and `python3 -B -m scripts.compare_storage "$review" --release`.
+The command checks completeness and evidence bindings for human review.
+A successful timing matrix alone is insufficient. This inventory check
+cannot authorize deployment or validate the scientific content of a
+reviewer's conclusions.
+
+- Set `version` to 1. Freeze `scope` with the full `reference` revision,
+  `builds` mapping each selected component and `combined` to full revisions,
+  `native_import` (boolean) and `targets` mapping `cpu` and `hip` to their
+  distinct SHA-256 study manifest identifiers. The workstation recommendation
+  needs both. Preserve separate studies when scope, builds or conditions change.
+- Record `findings` as the list of unresolved cross-cutting issues. For
+  every `component/target/gate` put an ordered list in `history`. Each
+  entry has `report`, the SHA-256 of an adjacent `<digest>.json`, plus
+  `fix` and `response`. Record the investigation and disposition for every
+  retest, including any required operator decision. Keep original failures
+  and their artifacts. Archive earlier revisions and scope reviews together.
+- Each reviewed evidence file repeats `scope`, `component`, `target`,
+  `gate`, a four-way `decision` and a nonempty `measurements` object.
+  Include workload identities, required results, limits, provenance,
+  raw input references, exclusions and remaining uncertainty. The reviewer
+  is responsible for checking the underlying per-stratum evidence. For
+  `install_time`, supply the paired import result as `measurements`.
+  The tool recomputes its classification from the interval and both orders.
+  A new native engine must strictly improve on 1.00. Keeping an existing
+  engine permits parity under the same import limit.
+
+| Scope | Reviewed gates |
+| --- | --- |
+| Every component | `calibration`, `parity`, `peak`, `equal_work`, `cpu`, `save_restore`, `live_rates`, `mature_reads`, `endurance`, `portable_recovery`, `rollback` |
+| `importer` | `legacy_slope`, `install_time`, `verified_install` |
+| `live` | `live_slopes` for every reuse mix |
+| `backup` | `backup_peak` for an optional replacement |
+| `observer` | `live_slopes`, `accuracy`, `reporting_approval` |
+| `combined` | Union of all selected gates on the actual integration build |
+
+The report lists independent issues and retains the reference if any
+required result is missing, mismatched, inconclusive or regressed, or
+a finding is open. A policy approval, reader check or rollback proof for
+one component cannot stand in for another.
 
 ## Unresolved thresholds
 

@@ -66,7 +66,7 @@ RESOURCE = re.compile(
     r"executions\.sqlite|current\.sqlite|cache\.sqlite|requests\.sqlite|"
     r"recovery_bytes|prompts_bytes)[a-z0-9_.]{0,64}")
 ROLES = (*POOLS, "coordinator", "other", "unresolved", "background")
-CHECKPOINT_COSTS = {"verify_live_steps", "freeze_ledger", "sqlite_backup", "verify_prior",
+CHECKPOINT_COSTS = {"bundle_replica", "verify_live_steps", "freeze_ledger", "sqlite_backup", "verify_prior",
                     "verify_fallback", "verify_new", "archive_ranges", "verify_ranges"}
 SITES = ("allocation", "qualification", "simplification", "solving", "fitting", "execution", "data",
          "supervision", "scheduling", "shared_execution", "retained", "sqlite", "z3_integer", "anonymous", "extension",

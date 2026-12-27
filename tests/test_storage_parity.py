@@ -90,6 +90,12 @@ def test_generator(case):
         assert item.length == 10001 and 1 < len(bindings) < i // 10
 
 
+def test_typed_projection_is_unambiguous():
+    assert digest(b"abc") != digest(["binary", "616263"])
+    assert digest({1: "value"}) != digest({"1": "value"})
+    assert digest([1, "2"]) != digest((1, "2"))
+
+
 def test_golden(stopped_publication, tmp_path):
     source = stopped_publication
     with migration._read(source.state) as saved:
@@ -99,7 +105,8 @@ def test_golden(stopped_publication, tmp_path):
         for event, (_, data, guest, _) in zip(before["events"], control, strict=True):
             assert event["binding"] == data["binding"]
             assert event["guest"] == guest
-            assert digest(event["payload"]["qualification"]) == digest(data["qualification"])
+            check = dict(data["qualification"], checked_indices=list(data["qualification"]["checked_indices"]))
+            assert digest(event["payload"]["qualification"]) == digest(check)
             assert event["history"] == data["history"]
     assert len(before["events"]) == 5
     failed = before["events"][2]
@@ -131,7 +138,17 @@ def test_golden(stopped_publication, tmp_path):
     with migration._read(dest) as current:
         golden = capture(current)
         assert [e[:4] for e in golden["events"]] == [e["key"] for e in before["events"]]
-        assert golden["roots"] == current.publisher.verify()
+        from fixtures.storage_oracle import verify_format6_import
+        verify_format6_import(before, golden)
+        changed = copy.deepcopy(golden)
+        fields = list(changed["events"][2])
+        bad = json.loads(fields[8])
+        bad["qualification"]["stop_reason"] = "source_end"
+        fields[8] = json.dumps(bad)
+        changed["events"][2] = tuple(fields)
+        changed["roots"] = digest(changed["events"])
+        with pytest.raises(AssertionError, match="qualification"):
+            verify_format6_import(before, changed)
         compare(golden, capture(current))
         assert golden["continuation"]["learner"] == before["continuation"]["learner"]
         assert json.dumps(golden["roots"])
@@ -159,3 +176,59 @@ def test_reversed_arrivals_preserve_verdicts_and_replay_their_own_roots(catalog,
             replay.actions.pop()
             assert replay.replay() != publisher.verify()
     assert results[0] == results[1] and results[0]
+
+
+def test_generated_occurrences_through_real_readers(catalog, tmp_path):
+    from contextlib import closing
+    from itertools import islice
+    import sqlite3
+    from types import SimpleNamespace
+    from fixtures.admission import indexed, fitted
+    from fixtures.format6 import SCHEMA, _events
+    from fixtures.storage_oracle import legacy
+    from oeis_learn import _native
+
+    mixed = list(occurrences("mixed", 32))
+    targets = {item.name: list(item.pairs()) for item in mixed}
+    assert len(targets) == 2
+    root = catalog(targets)
+    index, snapshot = indexed(root, tmp_path / "projection")
+    actual = Counter()
+    for item in mixed:
+        offer = item.offered()
+        assert targets[item.name] == list(item.pairs())
+        if offer is None:
+            actual["failed"] += 1
+            continue
+        group = fitted(index, snapshot, offer)
+        assert group.advance(100)["complete"]
+        recipients = set(group.recipients)
+        assert recipients == (set(targets) if item.outcome == "eligible" else set())
+        actual["hit" if recipients else "miss"] += 1
+    assert actual == dict(hit=24, miss=4, failed=4)
+
+    data = list(islice(occurrences("legacy"), 66))
+    data += list(islice(occurrences("legacy"), 39618, 39620))
+    targets = {item.name: list(item.pairs()) for item in data}
+    assert len({tuple(i for i, _ in rows) for rows in targets.values()}) == 64
+    from fixtures.catalog import fixture_catalog
+    path = tmp_path / "signed"
+    path.mkdir()
+    reader = _native.CatalogReader(str(fixture_catalog(path)(targets)))
+    with closing(sqlite3.connect(":memory:")) as db, closing(sqlite3.connect(":memory:")) as history:
+        db.executescript(SCHEMA)
+        history.execute("CREATE TABLE rewrites(id TEXT PRIMARY KEY,data BLOB)")
+        for item in data:
+            prompt = json.loads(reader.prompt(item.name))
+            _events(db, history, prompt, occurrence=item)
+        source = SimpleNamespace(db=db, history=history, receipt=dict(generation=1, catalog_revision=reader.revision),
+                                 summary=dict(verified_structures=64))
+        rows = list(migration._legacy_events(source))
+        assert len(rows) == len(data)
+        for item, (key, record, _, _) in zip(data, rows, strict=True):
+            assert key[2] == item.name and record["attempt"] == item.cursor
+            assert record["binding"]["assignment"] == item.offered()["assignment"]
+            assert (record["history"] is None) == (item.outcome == "pending")
+            assert list(record["qualification"]["checked_indices"]) == [str(i) for i, _ in item.pairs()]
+        assert len({row[0][0] for row in rows}) == len(rows)
+        assert [item["key"] for item in legacy(source)] == [row[0] for row in rows]

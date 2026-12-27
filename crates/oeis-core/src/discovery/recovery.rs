@@ -72,9 +72,56 @@ pub(super) fn open_writer(path: &Path) -> PyResult<Connection> {
     Ok(db)
 }
 
+/// No marker denotes the published v1 layout. Only disposable trials can
+/// create a marker. Neither a column name nor a missing header selects a codec.
+pub(super) fn layout(db: &Connection) -> rusqlite::Result<(bool, bool)> {
+    if !db.table_exists(Some("main"), "storage_trial")? {
+        return Ok((false, false));
+    }
+    db.prepare_cached("SELECT version,receipts,steps FROM main.storage_trial WHERE singleton=1")?
+        .query_row([], |row| {
+            match (
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ) {
+                (1, a @ 0..=1, b @ 0..=1) if a + b > 0 => Ok((a == 1, b == 1)),
+                _ => Err(rusqlite::Error::InvalidQuery),
+            }
+        })
+}
+
+fn check_layout(db: &Connection) -> rusqlite::Result<()> {
+    let (binary, shared) = layout(db)?;
+    if db.table_exists(None, "proposals_seen")? {
+        let columns: String = db.query_row(
+            "SELECT group_concat(name||':'||upper(type),',') FROM pragma_table_info('proposals_seen')",
+            [], |row| row.get(0))?;
+        let expected = if binary {
+            "ordinal:INTEGER,id:BLOB,digest:BLOB,failed:BLOB"
+        } else {
+            "id:TEXT,digest:TEXT,failed:BLOB"
+        };
+        if columns != expected {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    } else if binary {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    if shared != db.table_exists(None, "learning_boundary_v1")?
+        || (db.table_exists(None, "learning_steps")?
+            && (shared == db.column_exists(None, "learning_steps", "snapshot")?
+                || shared == db.column_exists(None, "learning_steps", "epoch")?))
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
+}
+
 /// Fresh tables include all current columns. No historical data is inspected
 /// during ordinary construction. The caller owns the encompassing transaction.
 pub(super) fn initialize_work(db: &Connection) -> PyResult<()> {
+    check_layout(db).map_err(|_| PyValueError::new_err("invalid storage layout"))?;
     db.execute_batch(include_str!("work.sql"))
         .map_err(sqlite_error)
 }
@@ -514,7 +561,13 @@ impl Freeze {
             if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(invalid("invalid recovery segment"));
             }
-            let target = root.join(name);
+            let target = match (field, record.get("learner_replica")) {
+                ("learner", Some(serde_json::Value::Bool(true))) => {
+                    root.join(format!("{name}.replica"))
+                }
+                ("learner", Some(_)) => return Err(invalid("invalid learner replica slot")),
+                _ => root.join(name),
+            };
             if !target.symlink_metadata()?.is_file() {
                 return Err(invalid("missing or indirect recovery segment"));
             }

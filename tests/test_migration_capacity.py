@@ -95,6 +95,9 @@ def test_held_out_peak_and_following_save(tmp_path, length):
     assert result["next_peak"] >= result["peak"]
     assert result["next_peak"] <= result["next_upper"]
     assert result["forecast"]["sample"]["dry_sidecar_bytes"] > 0
+    assert [cut["phase"] for cut in result["boundaries"]] == [
+        "before", "sealed", "verified_install", "trained", "retired"]
+    assert result["minimum_free"] <= min(cut["free"] for cut in result["boundaries"])
 
 
 def test_late_pressure_preserves_approved_stage(stopped_publication, tmp_path, monkeypatch):
@@ -117,3 +120,88 @@ def test_late_pressure_preserves_approved_stage(stopped_publication, tmp_path, m
     assert not args[-1].exists() and (stage / "preview.json").read_bytes() == marker
     result = migration.migrate(*args, preview["digest"], stage=stage)
     assert result["reconciled"] == preview["expected"]
+
+
+def test_scratch_and_preallocation_at_real_write_boundaries(stopped_publication, tmp_path, monkeypatch):
+    old = stopped_publication
+    args = old.state, old.catalog, tmp_path / "installed"
+    stage = tmp_path / "stage"
+    sort = tmp_path / "sort"
+    sort.mkdir()
+    monkeypatch.setenv("SQLITE_TMPDIR", str(sort))
+    with migration._read(old.state) as source:
+        original = source.assets
+    check = capacity.Guard.check
+    calls = {}
+
+    def interrupt(self, phase, needs):
+        calls[phase] = needs
+        if phase == stop:
+            raise ValueError("pressure during " + phase)
+        return check(self, phase, needs)
+
+    monkeypatch.setattr(capacity.Guard, "check", interrupt)
+    for stop in ("catalog_projection", "selection", "audit_rows", "proposal_templates", "seal"):
+        with pytest.raises(ValueError, match="pressure during " + stop):
+            migration.migrate(*args, stage=stage)
+        assert not stage.exists() and not args[-1].exists()
+        with migration._read(old.state) as source:
+            assert source.assets == original
+    assert calls["seal"]["preview"] >= (old.state / "generation-00000002.pt").stat().st_size
+    stop = None
+    preview = migration.migrate(*args, stage=stage)
+    migration.migrate(*args, preview["digest"], stage=stage)
+    assert {"python_temp", "temp", "work"} <= calls["fresh_restore"].keys()
+    stop = "current_restore"
+    with pytest.raises(ValueError, match=stop):
+        migration.migrate(args[-1], old.catalog, tmp_path / "next", estimate=True)
+    assert calls[stop]["temp"] > 0 and "python_temp" in calls[stop]
+    monkeypatch.setenv("SQLITE_TMPDIR", str(old.state))
+    with pytest.raises(ValueError, match="scratch"):
+        migration.migrate(*args, estimate=True)
+
+
+def test_large_template_transfer_and_encodings(stopped_publication):
+    from oeis_learn.migration_io import Progress
+    old = stopped_publication
+    with migration._read(old.state) as source, closing(sqlite3.connect(":memory:")) as db:
+        target = closing(sqlite3.connect(":memory:"))
+        db.execute("CREATE TABLE proposal_templates(period,digest,generation)")
+        db.execute("INSERT INTO proposal_templates VALUES(1,?,1)", ("λ"*3_000_000,))
+        source.db = db
+        progress = Progress()
+        def stop(phase, size, **kw):
+            assert phase == "proposal_templates"
+            assert size >= 12_000_000
+            raise ValueError("before template write")
+        progress.check = stop
+        with target as out:
+            out.execute("CREATE TABLE proposal_templates(period,digest,generation)")
+            with pytest.raises(ValueError, match="before template write"):
+                migration._templates(source, out, progress)
+            assert not out.execute("SELECT * FROM proposal_templates").fetchall()
+
+
+def test_indexed_sample_counts_templates_layouts_and_history(stopped_publication, tmp_path):
+    old = stopped_publication
+    with migration._read(old.state) as source:
+        sample = capacity._sample(source)
+        assert sample["distinct_layouts"] == 2
+        assert sample["expanded_history_bytes"] > 0 and sample["origin_bytes"] > 0
+        db = source.db
+        with closing(sqlite3.connect(":memory:")) as copy:
+            db.backup(copy)
+            source.db = copy
+            copy.execute("INSERT INTO proposal_templates VALUES(1,zeroblob(5000000),1)")
+            guard = capacity.guard_for(old.state, old.catalog, tmp_path / "new", None)
+            result = capacity.assess(source, old.catalog, guard, staged=False)
+            assert result["conversion"] == "unknown" and result["sample"]["template_bytes"] >= 5000000
+            assert result["image_bytes"]["central"] > 10000000
+
+
+def test_device_ceiling_includes_simultaneous_images_on_each_device():
+    devices = dict(stage="main", work="main", preview="main", temp="sort", python_temp="scratch")
+    budgets = capacity.event_budgets(devices, dict(main=6100, sort=1000, scratch=1100), 10, 100, 0, 0, True)
+    assert budgets["main"]["next_save"] == dict(fixed_bytes=100, copies=6, bytes_per_event=100)
+    assert budgets["sort"]["index"]["bytes_per_event"] == 50
+    assert budgets["scratch"]["restore"]["bytes_per_event"] == 110

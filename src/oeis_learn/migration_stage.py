@@ -131,8 +131,12 @@ def seal(stage, work, source, summary, report, catalogs, progress):
         pass
     (work / "current.sqlite").rename(ready / "work.sqlite")
     (work / "prompts").rename(ready / "prompts")
+    from .migration_capacity import CHUNK, learner_size
+
+    payload = encode(summary)
+    progress.check("seal", learner_size(source) + len(payload) + CHUNK)
     torch.save(source.bundle, ready / "bundle.pt")
-    (ready / "summary.json").write_bytes(encode(summary))
+    (ready / "summary.json").write_bytes(payload)
     files, size, _ = _manifest(ready, sealed=False, progress=progress)
     report.pop("digest")
     report["stage"] = dict(format=1, path=str(stage), files=files, catalogs=catalogs, bytes=size)

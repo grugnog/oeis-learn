@@ -184,6 +184,20 @@ clones. Carry every transitive dependency. A missing original stays explicitly
 unavailable. Keep older historical reports and rollback assets accessible
 under the producing version.
 
+## Retention and portability
+
+The operator approved two independently resumable recent checkpoints on
+2026-12-26. Keep both complete work and learner pairs. A read-only copy
+of just the selected pair for a profile serves a different purpose. A
+portable historical archive carries the catalog, authenticated markers,
+work images or all required ranges, evidence and policy history, replay
+and step inputs, prompts, original payloads and scoring weights. Verify
+the moved tree away from the predecessor and any migration stage.
+Older generations need exact evidence, replay, inspection and scoring.
+Retire an older optimizer only after validating the compact model and
+the two remaining usable recovery pairs. These requirements apply to
+every layout independent of the optional SC-006 saving.
+
 ## Save and reclamation experiments
 
 Keep the normal frozen backup and two standalone recent images as the
@@ -220,6 +234,24 @@ snapshot, trace references, recheck pins before unlink, sync and make retries
 idempotent. Defer cleanup on any ambiguity. Distinguish cache eviction from
 deletion of evidence. Test every crash boundary, single-replica loss, broken
 marker, full disk, stale references, missing OLD and cold recovery.
+
+### Completed visibility and cache eviction
+
+A missing recipient verdict proves neither completed coverage nor a
+negative result. On the reference layout a completed visible delivery
+can retire. The saved fitted proposal, binding, origin and pinned prompt
+domain then allow the screen to be run again. Recompute when the cache
+is absent. A pending slice or gap still owns work. A visible survivor
+that later fails a hidden check retains its own qualification outcome.
+
+A compact reader may reuse a completed screen only with explicit
+evidence of complete coverage bound to the executable, guest, domain,
+rules and limits, the exact survivors and applicable origin scores.
+A new origin needs its own score. Recompute uncovered work on any
+incompatible input. Never materialize a negative row per missed entry.
+The [cold recovery control](../../../tests/test_evaluation_recovery.py)
+checks the reference replay and score behavior. T049–T050 own the
+future compact record and its reader.
 
 Apply [retirement rules](../data-model.md#retention) to both layouts.
 Retire completed pages and gaps only in step with durable settlement or

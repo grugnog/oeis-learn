@@ -143,15 +143,18 @@ struct Step<'a> {
 // Resolve the layout once per verification or point read. Never substitute
 // the active boundary for a missing header or hide a legacy row's metadata.
 fn steps(db: &Connection, boundary: &Boundary) -> Result<&'static str> {
-    let shared = exists(db, "learning_boundary_v1")?;
-    if db.column_exists(None, "learning_steps", "snapshot")? == shared
+    let (_, shared) = super::recovery::layout(db)?;
+    if shared != exists(db, "learning_boundary_v1")?
+        || db.column_exists(None, "learning_steps", "snapshot")? == shared
         || db.column_exists(None, "learning_steps", "epoch")? == shared
     {
         return Err(INVALID);
     }
     if !shared {
-        return Ok("SELECT step,consumed,produced,snapshot,epoch,generation,draws,refs
-                   FROM learning_steps");
+        return Ok(
+            "SELECT step,consumed,produced,snapshot,epoch,generation,draws,refs
+                   FROM learning_steps",
+        );
     }
     let valid: bool = db.query_row(
         "SELECT count(*)=1 AND count(*) FILTER(WHERE singleton=1 AND snapshot=? AND epoch=?)=1
@@ -162,8 +165,10 @@ fn steps(db: &Connection, boundary: &Boundary) -> Result<&'static str> {
     if !valid {
         return Err(INVALID);
     }
-    Ok("SELECT step,consumed,produced,snapshot,epoch,generation,draws,refs
-        FROM learning_boundary_v1 CROSS JOIN learning_steps")
+    Ok(
+        "SELECT step,consumed,produced,snapshot,epoch,generation,draws,refs
+        FROM learning_boundary_v1 CROSS JOIN learning_steps",
+    )
 }
 
 impl<'a> Step<'a> {
@@ -249,12 +254,8 @@ fn bind(hash: &mut Sha256, verdict: &str, proposal: &str, weight: i64) {
 
 pub(super) fn append(db: &Connection, batch: &Batch) -> Result<()> {
     let cursor = &batch.boundary;
-    let (covered, shared): (bool, bool) = db
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='learning_coverage'),
-                    EXISTS(SELECT 1 FROM sqlite_schema WHERE name='learning_boundary_v1')",
-        )?
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let (_, shared) = super::recovery::layout(db)?;
+    let covered = exists(db, "learning_coverage")?;
     let mut coverage = if covered {
         marker(db)?
     } else {

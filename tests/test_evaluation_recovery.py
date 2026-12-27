@@ -96,7 +96,8 @@ def test_cold_screen_keeps_zero_hits_gaps_origin_scores_and_hidden_failures(cata
     with CurrentArchive(root, path) as session:
         miss = "(program (return (int 0)))"
         session.enqueue([proposal(1, miss)])
-        assert check(session, 1, miss, ENTRY)["survivors"] == []
+        empty = check(session, 1, miss, ENTRY)
+        assert empty["survivors"] == []
         assert not session.stats()["new_verdicts"]
         session.ledger.slice_limit = 1
         session.enqueue([proposal(2)])
@@ -122,6 +123,32 @@ def test_cold_screen_keeps_zero_hits_gaps_origin_scores_and_hidden_failures(cata
             result = check(cold, i, changed, ENTRY, [offset])
             assert result["survivors"] == ([shifted] if offset == "1" else [])
         assert cold.publisher.training().entry_ids == [exact, shifted]
+        # The source proposal is durable. The old ledger retired the visible
+        # delivery. Reconstruct the answer from the saved binding and pinned
+        # prompt domain. A missing recipient verdict cannot answer this query.
+        binding, original = cold.db.execute("""SELECT e.binding,p.data FROM fitted_evaluations e
+            JOIN fitted_proposals p ON p.evaluation=e.id WHERE json_extract(p.data,'$.cursor')=1""").fetchone()
+        archived = json.loads(binding)
+        assert json.loads(original)["structure"] == miss
+        restored = evaluate(root, archived["executable"], [ENTRY])
+        assert not restored["unresolved"] and restored["survivors"] == []
+        assert restored["origins"] == empty["origins"]
+        before = cold.stats()["new_verdicts"]
+        for cursor, origin, limit in ((6, ENTRY, 256), (7, shifted, 256), (8, ENTRY, 1)):
+            cold.ledger.slice_limit = limit
+            cold.enqueue([proposal(cursor, miss, entry=origin)])
+            result = check(cold, cursor, miss, origin)
+            assert not result["survivors"]
+            if origin == ENTRY:
+                assert result["origins"] == empty["origins"]
+            assert cold.stats()["new_verdicts"] == before
+        assert not cold.db.execute("SELECT 1 FROM work_gaps LIMIT 1").fetchone()
+    other = catalog({ENTRY: [(n, 0) for n in range(40)]}, name="changed", revision="different")
+    with CurrentArchive(other, tmp_path / "changed-state") as session:
+        session.enqueue([proposal(1, miss)])
+        drain_checks(session)
+        (_, visible), = session.deliveries()
+        assert visible["survivors"] == [ENTRY]
 
 
 def test_blocked_reserve_and_bounded_failure_retry(catalog, tmp_path):

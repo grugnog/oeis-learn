@@ -115,3 +115,28 @@ def test_native_variety_cross_reader_and_malformed_states():
     for bad in (b"key", 1, None):
         with pytest.raises(TypeError):
             live.observe(bad)
+
+
+def test_estimator_switch_can_lower_the_report_after_one_more_distinct_key():
+    from fixtures.storage_variety import draws, estimate, registers
+    from oeis_learn.novelty import Novelty
+
+    observer = Novelty.experimental_estimate("switch")
+    keys = list(draws(111806, 26001, "unique"))
+    assert len(set(keys)) == len(keys)
+    for key in keys[:-1]:
+        observer.record_template(key)
+    before = observer.report()
+    resumed = Novelty.restore(observer.snapshot(), before)
+    for instance in (observer, resumed):
+        instance.record_template(keys[-1])
+    after = observer.report()
+    assert resumed.snapshot() == observer.snapshot()
+    assert Novelty.restore(resumed.snapshot(), after).report() == after
+    field = "estimated_canonical_submissions"
+    low, high = registers(keys[:-1]), registers(keys)
+    assert (low.count(0), high.count(0)) == (1024, 1023)
+    assert before[field] == estimate(low) == 113565
+    assert after[field] == estimate(high) == 113345
+    assert after.pop(field)-before.pop(field) == -220
+    assert before == after and before["variety"]["estimated"]

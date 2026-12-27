@@ -7,7 +7,7 @@
 
 ## Summary
 
-**Start with the stopped import.** Preserve compact format-6 objects through
+**The stopped import is the first proposed capacity release.** Preserve compact format-6 objects through
 publication and keep each event as an ordered record of references and
 decisions. Then use the same representation for repeated live proposals.
 Measure peak space including recovery at every step. Keep the selected Rust
@@ -43,10 +43,10 @@ The existing format stays active pending qualification.
 | Scope | Present on the branch | Remaining proof or change |
 | --- | --- | --- |
 | Import control | [Paged source reads](../../src/oeis_learn/format6.py), ordered worker preparation, one writer, guarded append, [bounded multi-row audit and link writes](../../src/oeis_learn/migration_io.py), deferred secondary audit indexes and reuse of a completed stage. | Time duplicate publication, encoding and index creation separately. Test ordered joins and the Rust engine against this optimized control. Committed mid-build resume is outstanding. |
-| Diagnostics | [Read-only estimate and reserves](capacity.md), table and index accounting, paired CPU driver, [progress and checkpoint diagnosis](validation.md), post-stop inventory and balanced comparison tools. | Replace prefix-only inference with representative sampling. Qualify sustained demand, mature reads, peak costs and HIP performance. The latency calibration remains inconclusive. |
+| Diagnostics | [Read-only estimate and reserves](capacity.md), indexed field sampling, paired CPU driver, [work and checkpoint diagnosis](validation.md), private group traces and independent learner replay. | Verify coverage before extrapolation. Qualify representative sustained demand, mature reads, peak costs and HIP performance. T022 remains open. |
 | Default execution | Sparse visible survivors, automatic retirement of work pages and gaps, borrowed SQLite values, [contiguous tensor hashing](../../src/oeis_learn/learning.py) with bounded fallback, standalone recent images and compressed older ranges. | Compare builds to isolate shared changes. Preserve byte identity and verify damage detection. No production throughput gain is established. |
 | Disposable trials | [Five-save arms](live.md) exercise binary receipts, shared learning boundaries, their combination and two range writers. | Test separately at realistic scale and churn. Keep the original receipt layout, step layout and serial writer active. |
-| Proposed | [Scoping evidence](research.md#retention-decisions) for exact and estimated variety reporting, compact shared history and cleanup. | Implement and qualify the new representation, its migration and all readers. No production pruning or precision change yet. |
+| Reporting | Disposable exact, compact and estimated trials are available. See the [control history](baseline.md#changes-since-the-freeze). | Stage and qualify the reporting transition and all readers. Exact reporting remains the default. |
 
 ## Technical Context
 
@@ -133,6 +133,16 @@ the operator** before advancing or deciding to drop the change. Follow the
 **Exit** A reproducible baseline, tested pressure stop and credible peak range.
 Reorder experiments if the measured ranking differs. Keep acceptance targets fixed.
 
+**Ordering decision (T089, approved 2026-12-26).** While T022 remains
+open, the operator authorized isolated
+CPU sizing, import correctness and recovery work on disposable copies.
+Import still needs a verified independent oracle, peak bounds, restart,
+installation and its own paired timing gate. Live writes need rate, CPU,
+latency and endurance evidence. Reporting needs explicit approval and
+accuracy checks. Recovery needs independent usable copies and fault tests
+for every retained layout. Candidate timing, actual migration and
+adoption remain blocked pending the applicable gates and operator direction.
+
 ### Phase 1 — Compact stopped import and prove installation (first capacity release)
 
 1. Add a versioned reader and a canonical logical export before changing writes.
@@ -148,6 +158,11 @@ Reorder experiments if the measured ranking differs. Keep acceptance targets fix
    references into narrow indexed rows. Test whole qualifications, factored
    layouts and selective cold compression individually. Preserve explicit
    exceptions when links can be represented by shared evaluation ownership.
+   The [local cold-history size comparison](capacity.md#compression-of-settled-evidence)
+   makes compressed SQLite blocks and indexed Parquet segments worth
+   comparing on a complete, indexed cut. Reconcile disk peaks and
+   dependencies before selecting a representation. A physical split
+   still requires the recovery checks in Phase 3.
 4. Profile duplicate lookups, evidence encoding, hashing, band changes, page
    writes and index builds independently. Compare ordered multi-row insertion,
    staged set-based joins and a bounded per-entry summary. Retain conflict,
@@ -227,6 +242,11 @@ and real draw path. Compare setup, seeding, steady work and restore.
 Withhold adoption of a failing component independently.
 
 ### Phase 3 — Separate settled history and validate recovery
+
+The approved restart guarantee covers the two latest usable checkpoints.
+Preserve exact historical evidence, replay and scoring across all generations
+without retaining each older optimizer bundle. Apply the independent-copy
+requirement on the standalone path regardless of optional backup savings.
 
 Verify existing recovery on each compact representation, including
 corruption of old learning references and interrupted compaction. Measure

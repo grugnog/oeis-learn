@@ -49,6 +49,13 @@ def live_stats(rows):
         measured = r.get("outside_save_ns", {"unattributed": outside})
         if (any(type(x) is not int or x < 0 for x in measured.values()) or sum(measured.values()) != outside):
             raise ValueError("inconsistent training clock")
+        if "space" in r:
+            space = r["space"]
+            sizes = list(space["allocated"].values())
+            if space["tables"] is not None:
+                sizes.extend(n for table in space["tables"].values() for n in table.values())
+            if any(type(n) is not int or not 0 <= n < 2**63 for n in sizes):
+                raise ValueError("invalid storage bytes")
         arms[v].append(r)
     result = {}
     for v, arm in arms.items():
@@ -247,7 +254,7 @@ def main():
     if not (args.progress or args.pilot or args.latest_pilot or args.live):
         parser.error("select --progress, --pilot, --latest-pilot or --live")
     # Handle inputs independently. Avoid echoing private paths, log lines or field values.
-    errors = (OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError)
+    errors = (OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError, IndexError, ZeroDivisionError)
     shown = False
     if args.live:
         try:

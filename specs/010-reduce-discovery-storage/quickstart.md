@@ -1,5 +1,17 @@
 # Validation guide
 
+## Current command map
+
+The [dated controls](baseline.md#changes-since-the-freeze) identify what
+each checked task demonstrated. The [operator hold](validation.md#operator-decision)
+keeps T022 and adoption open. The scoping probes, read-only estimate,
+[stopped sampling](capacity.md), [diagnostic commands](validation.md)
+and [private CPU trace](validation.md#trace-one-group-at-a-time) are
+available. The five-second probe is historical. Resume, repack, compact
+activation and reporting transition examples below describe future work.
+Do not run the comparison matrix or a production conversion from this guide
+while their prerequisites are outstanding.
+
 ## Run the four scoping probes now
 
 From the repository root, use Python 3.12+ with standard-library SQLite.
@@ -164,9 +176,12 @@ authorizes this change.
    Check new verdicts, applied optimizer steps and backlog in the final
    third separately. Verify that a controlled slowdown and a zero candidate
    rate cannot pass. Keep an underpowered run inconclusive.
-4. Run paced workstation confirmation with actual saves and continued
-   learning. Record the combined candidate against the original control
-   and verify rollback.
+4. Count two actual routine publications, subsequent applied learning
+   and final shutdown on each paced arm. Separately require an uninterrupted
+   representative system profile with at least 3,900 active seconds, decoded
+   proposals and learning. Keep the normal schedule. Use one capture for
+   both checks when it contains both sets of evidence. Otherwise complete
+   only the missing exercise. Verify rollback against the original control.
 5. Exercise the [operator decision procedure](contracts/measurement.md#unresolved-thresholds).
    Simulate a 6% elapsed-time slowdown against the 3% limit. Verify that a
    fix followed by a passing retest permits progress. Repeat with a

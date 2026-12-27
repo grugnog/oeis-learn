@@ -114,3 +114,22 @@ and [recovery workloads](contracts/measurement.md) still need calibrated
 measurements, including late throughput, high churn, cold restart and
 all retained state. More concurrent writes can cost additional CPU.
 Do not infer whole-archive savings from the two affected tables.
+
+## Current trial status
+
+Use the [recovery disposition](recovery.md) for build isolation, supported
+readers and the release order. The live layouts remain disposable.
+A normal run creates the original receipt and step tables. The CPU tests
+exercise each representation for correctness. The commands above are
+for later approved experiments while the T022 hold remains in force.
+
+The parent now polls the state directory only. Catalog, answer oracle,
+logs and readback tools are outside that total. Samples contain elapsed
+nanoseconds, allocated bytes, available device bytes, logical bytes, open
+unlinked bytes found for the coordinator and its process write counter
+when available. The last counter includes diagnostic I/O. Sampling CPU
+is separate from coordinator CPU. For timed sustained runs the report
+also isolates the active interval and peaks observed inside each routine
+save. A null peak means the poll missed the save. Independent device
+deltas include unrelated activity. Neither observation proves a true
+instantaneous maximum or identifies every child scratch file.

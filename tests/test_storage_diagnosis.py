@@ -86,6 +86,21 @@ def test_invalid_live_comparisons_fail_closed(cause):
         live_stats(rows)
 
 
+@pytest.mark.parametrize("bad", [float("nan"), -1, True, 10**320])
+def test_bad_nested_sizes_are_unavailable_without_log_disclosure(bad, tmp_path, capsys, monkeypatch):
+    from scripts import diagnose_storage
+
+    path = tmp_path / "private"
+    rows = list(live_rows())
+    for row in rows:
+        row["space"] = dict(allocated=dict(images=bad), tables=None)
+    path.write_text("".join(json.dumps(r)+"\n" for r in rows))
+    monkeypatch.setattr(sys, "argv", ["diagnose", "--live", str(path)])
+    assert diagnose_storage.main() == 1
+    out = capsys.readouterr().out
+    assert "unavailable" in out and "private" not in out
+
+
 def replays():
     for pair in range(6):
         for position in range(2):

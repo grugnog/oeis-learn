@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from contextlib import ExitStack, closing
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -103,12 +104,35 @@ class Guard:
                 for device, v in self.volumes.items()}
 
 
-def guard_for(root, catalog, destination, stage, reserve=0):
-    temp = Path(tempfile.gettempdir())
-    sort = Path(os.environ.get("SQLITE_TMPDIR") or os.environ.get("TMPDIR") or temp)
+def scratch_paths(*pinned):
+    temp = Path(tempfile.gettempdir()).resolve()
+    sort = Path(os.environ.get("SQLITE_TMPDIR") or os.environ.get("TMPDIR") or temp).resolve()
+    for path in (sort, temp):
+        if not path.is_dir() or not os.access(path, os.W_OK | os.X_OK):
+            raise ValueError("unusable migration scratch directory")
+        if any(path.is_relative_to(Path(p).resolve()) for p in pinned if p):
+            raise ValueError("migration scratch overlaps pinned inputs")
+    return temp, sort
+
+
+def guard_for(root, catalog, destination, stage, reserve=0, previous=None):
+    temp, sort = scratch_paths(root, catalog, previous, stage, destination)
     return Guard(dict(source=root, catalog=catalog, work=destination.parent,
                       stage=stage.parent if stage else destination.parent,
-                      preview=stage.parent if stage else temp, temp=sort), reserve=reserve)
+                      preview=stage.parent if stage else temp, temp=sort, python_temp=temp), reserve=reserve)
+
+
+def learner_size(source):
+    # The checkpoint is a digest-named file after migration, possibly the
+    # independent review replica. Scoring exports are not optimizer bundles.
+    return max(((source.root / name).stat().st_size for name, digest in source.assets.items()
+                if digest == source.receipt["checkpoint_digest"]), default=0)
+
+
+def write_budget(payload, rows=1):
+    # Allow space for live records, secondary projections and page splits
+    # plus a simultaneous WAL copy. Recheck free space before each batch.
+    return max(CHUNK, 2 * (4 * payload + 16384 * rows))
 
 
 def window_ids(db, table, width):
@@ -157,20 +181,41 @@ def _sample(source, width=32, *, scratch_dir=None):
     db = source.db
     rows, strata, layouts, entries = [], Counter(), set(), Counter()
     total = 0
+    generation = source.receipt["generation"]
+    templates, template_bytes = db.execute("""SELECT count(*),coalesce(sum(
+        length(CAST(period AS BLOB)) + length(CAST(digest AS BLOB))),0)
+        FROM proposal_templates WHERE generation<=?""", (generation,)).fetchone()
+    lineage = origin_bytes = unknown_layouts = missing_history = live_links = 0
+    origins = Counter()
     if source.publisher:
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         for table, body in (("historical_audits", "data"), ("recipient_verdicts", "result")):
             if table not in tables:
                 continue
-            total += db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            if table == "historical_audits":
+                total += db.execute("SELECT count(*) FROM historical_audits").fetchone()[0]
+            else:
+                # Re-attestations already have a historical occurrence. Count
+                # the remaining origins times their recipients without
+                # materializing the cross product or repeating a large payload.
+                live_links, = db.execute("""SELECT coalesce(sum((SELECT count(*) FROM recipient_verdicts v
+                        WHERE v.evaluation=f.evaluation)),0)
+                    FROM origin_summary a JOIN fitted_proposals f ON f.id=a.proposal
+                    WHERE a.solver!='reattest'""").fetchone()
+                total += live_links
             for key in window_ids(db, table, width):
+                if table == "recipient_verdicts" and not db.execute("""SELECT 1 FROM recipient_verdicts v
+                       JOIN fitted_proposals p ON p.evaluation=v.evaluation
+                       JOIN origin_summary a ON a.proposal=p.id
+                       WHERE v.rowid=? AND a.solver!='reattest' LIMIT 1""", (key,)).fetchone():
+                    continue
                 entry, size = db.execute(f"SELECT entry,length(CAST({body} AS BLOB)) FROM {table} WHERE rowid=?",
                                          (key,)).fetchone()
                 rows.append(size)
                 entries[entry] += 1
                 strata[table] += 1
     else:
-        total, = db.execute("SELECT count(*) FROM clean_events").fetchone()
+        total, = db.execute("SELECT count(*) FROM clean_events WHERE generation<=?", (generation,)).fetchone()
         keys = window_ids(db, "clean_events", width)
         for key in keys:
             row = db.execute("""SELECT e.generation,e.entry,e.representative,length(CAST(e.extra AS BLOB)),
@@ -178,13 +223,42 @@ def _sample(source, width=32, *, scratch_dir=None):
                     FROM clean_events e LEFT JOIN clean_results r ON e.result=r.id
                     LEFT JOIN clean_programs p ON p.id=r.program WHERE e.rowid=?""", (key,)).fetchone()
             gen, entry, representative, extra, reason, *refs = row
+            if gen > generation:
+                continue
             sizes = dict(db.execute("SELECT id,length(CAST(value AS BLOB)) FROM clean_objects "
                                     "WHERE id IN (?,?,?,?,?,?,?)", refs))
             if not set(refs).issubset(sizes):
                 raise ValueError("missing object in capacity sample")
-            size = extra + sum(sizes[r] for r in refs)
+            # Keep the position order and signs. A WASM or verdict id
+            # changes independently of the layout it refers to.
+            positions, = db.execute("""SELECT CASE WHEN length(CAST(value AS BLOB))<=?
+                      THEN json_extract(value,'$.checked_indices') END
+                      FROM clean_objects WHERE id=?""", (MIB, refs[-1])).fetchone()
+            if positions is None:
+                unknown_layouts += 1
+            else:
+                layouts.add(hashlib.sha256(positions.encode()).digest())
+            origin, key_ref = db.execute("""SELECT CASE WHEN length(CAST(extra AS BLOB))<=?
+                THEN json_extract(extra,'$.origin') END,
+                json_extract(extra,'$.rewrite.history_ref') FROM clean_events WHERE rowid=?""", (MIB, key)).fetchone()
+            if origin:
+                origins[hashlib.sha256(origin.encode()).digest()] += 1
+                origin_bytes += len(origin.encode())
+            seen = set()
+            expanded = 0
+            while key_ref:
+                if key_ref in seen:
+                    raise ValueError("cycle in sampled history")
+                seen.add(key_ref)
+                history = source.history and source.history.execute("""SELECT length(CAST(data AS BLOB)),
+                    json_extract(CAST(data AS TEXT),'$.history_ref') FROM rewrites WHERE id=?""", (key_ref,)).fetchone()
+                if not history:
+                    missing_history += 1
+                    break
+                expanded, key_ref = history
+            lineage += expanded
+            size = extra + expanded + sum(sizes[r] for r in refs)
             rows.append(size)
-            layouts.add((refs[1], refs[-1]))
             entries[entry] += 1
             strata[f"{gen}/{reason}/{representative}/{size.bit_length()}"] += 1
     # Dry page write using actual audit DDL and indexes. Cap each surrogate
@@ -214,7 +288,11 @@ def _sample(source, width=32, *, scratch_dir=None):
         index = image_size(scratch)-data
         journal = (sum(p.stat().st_size for p in location.parent.glob("dry.sqlite-*"))
                    if scratch_dir is not None else None)
-    return dict(events=total, sampled=len(rows), distinct_layouts=len(layouts), strata=dict(strata),
+    return dict(events=total, sampled=len(rows), distinct_layouts=len(layouts) if not source.publisher else None,
+                unknown_layouts=unknown_layouts, strata=dict(strata), expanded_history_bytes=lineage,
+                missing_history=missing_history, templates=templates, template_bytes=template_bytes,
+                origin_bytes=origin_bytes, max_origin_fanout=max(origins.values(), default=0),
+                live_origin_recipient_links=live_links,
                 largest=max(rows, default=0), mean=math.ceil(sum(rows)/max(1, len(rows))),
                 max_entry_fanout=max(entries.values(), default=0), dry_payload_bytes=payload, dry_sidecar_bytes=journal,
                 dry_page_bytes=data-empty, dry_index_bytes=index, source_image_bytes=image_size(db),
@@ -231,12 +309,31 @@ def _phases(image, assets, learner, prompts, staged, *, journal=0):
         "seal": dict(stage=stage),
         "backup": dict(stage=stage, work=2*image+learner+prompts+journal),
         "rollback_copy": dict(stage=stage, work=installed),
-        "restore": dict(stage=stage, work=installed+image, temp=image),
+        "restore": dict(stage=stage, work=installed+image, temp=image, python_temp=image),
         "next_save": dict(stage=stage, work=installed+image+learner+journal),
     }
     if not staged:
         steps["apply_rebuild"] = dict(work=image+prompts+journal, temp=2*image)
     return steps
+
+
+def event_budgets(devices, margins, events, assets, learner, prompts, staged):
+    """Invert the upper scenario at every simultaneous peak, by physical device.
+
+    Use a unit image to count concurrent copies, including two journal
+    equivalents and sort space. Already allocated OLD is in the free reading.
+    """
+    fixed = coexist(devices, _phases(0, assets, learner, prompts, staged))
+    copies = coexist(devices, _phases(1, 0, 0, 0, staged, journal=2))
+    budgets = {}
+    for device, phases in copies.items():
+        budgets[device] = {}
+        for phase, copies_at_peak in phases.items():
+            base = fixed[device][phase]
+            slack = margins[device] - base
+            budgets[device][phase] = dict(fixed_bytes=base, copies=copies_at_peak,
+                bytes_per_event=slack // (events * copies_at_peak) if events and copies_at_peak else None)
+    return budgets
 
 
 def _status(values):
@@ -245,7 +342,7 @@ def _status(values):
 
 def assess(source, catalog, guard, *, staged, hours=24):
     """Return planning scenarios, never a migration receipt or an approval."""
-    from . import _native, matching
+    from . import _native, evidence, matching
 
     start = time.monotonic()
     matching._inputs(catalog)
@@ -270,12 +367,11 @@ def assess(source, catalog, guard, *, staged, hours=24):
                          max(sample["sampled"], 1))
     # V1 stores JSON audit data and separate verdict, proof and ownership
     # records. These sensitivity multipliers are not proof of a size bound.
-    central = 2*MIB + count * (2*sample["mean"] + overhead + 4096)
-    upper = 8*MIB + count * (6*sample["largest"] + overhead + 16384)
-    learner = max((n for k, n in assets.items() if k.endswith(".pt") and not k.startswith("model-")),
-                  default=0)
+    templates = sample["template_bytes"] + 32*sample["templates"]
+    central = 2*MIB + 2*templates + count * (2*sample["mean"] + overhead + 4096)
+    upper = 8*MIB + 4*templates + count * (6*sample["largest"] + overhead + 16384)
+    learner = learner_size(source)
     if source.publisher:
-        learner = assets.get("recovery/" + source.receipt["checkpoint_digest"], learner)
         central = max(central, sample["source_image_bytes"])
         upper = max(upper, 4*sample["source_image_bytes"])
     inventory = (catalog / "inventory.sqlite").stat().st_size
@@ -285,8 +381,13 @@ def assess(source, catalog, guard, *, staged, hours=24):
                  central=_phases(central, rollback, learner, inventory, staged, journal=central),
                  upper=_phases(upper, rollback, 2*learner+MIB, 4*inventory+MIB, staged, journal=2*upper))
     phases = {name: coexist(guard.devices, values) for name, values in cases.items()}
+    margins = {device: min(v["initial_free"], available(guard.paths[device])) - v["reserve"]
+               for device, v in guard.volumes.items()}
+    budgets = event_budgets(guard.devices, margins, count, rollback, 2*learner+MIB, 4*inventory+MIB, staged)
     volumes = {}
-    reasons = []
+    reasons = ["indexed audit dry writes exclude publication and pending-work expansion"]
+    if sample["unknown_layouts"] or sample["missing_history"]:
+        reasons.append("incomplete checked positions or rewrite history")
     if scratch_dir is None:
         reasons.append("need private scratch space for WAL measurement")
     if sample["unseen"]:
@@ -301,17 +402,19 @@ def assess(source, catalog, guard, *, staged, hours=24):
         reasons.append("dry payload cap reached, measure the largest layouts separately")
     for device, volume in guard.volumes.items():
         by_phase = {name: group.get(device, {}) for name, group in phases.items()}
-        free = min(volume["initial_free"], available(guard.paths[device])) - volume["reserve"]
+        free = margins[device]
         peaks = {name: max((n for phase, n in row.items() if phase != "next_save"), default=0)
                  for name, row in by_phase.items()}
         saves = {name: row.get("next_save", 0) for name, row in by_phase.items()}
         # A read-only source on a separate full volume needs no new allocation.
         can_write = bool(peaks["upper"] or saves["upper"])
-        volumes[device] = dict(**volume, phases=by_phase, conversion_bytes=peaks, next_save_bytes=saves,
+        volumes[device] = dict(**volume, phases=by_phase, event_budgets=budgets.get(device, {}),
+                               conversion_bytes=peaks, next_save_bytes=saves,
                                margin_bytes=free-peaks["upper"], next_save_margin_bytes=free-saves["upper"],
                                conversion=verdict(peaks["lower"], None if reasons else peaks["upper"], free) if can_write else "fit",
                                next_save=verdict(saves["lower"], None if reasons else saves["upper"], free) if saves["upper"] else "fit")
-    limiting = guard.devices["work"]
+    limiting = min(volumes, key=lambda d: volumes[d]["initial_free"] - volumes[d]["reserve"]
+                   - volumes[d]["next_save_bytes"]["lower"] if volumes[d]["next_save_bytes"]["upper"] else math.inf)
     training = horizon(volumes[limiting]["initial_free"]-volumes[limiting]["reserve"],
                        volumes[limiting]["next_save_bytes"]["lower"], None, hours=hours)
     training.update(reason="need comparable post-install allocation, rotation and burst measurements",
@@ -319,6 +422,7 @@ def assess(source, catalog, guard, *, staged, hours=24):
     blocked = blockers(source)
     return dict(operation="activate" if source.publisher else "migrate", build=_native.build_revision(),
                 source=source.receipt, target_revision=revision, layout="migration/v1",
+                policy=evidence.ORIGINAL_POLICY,
                 counts={key: source.summary.get(key) for key in ("model_version", "verified_structures",
                         "sequences_solved", "elapsed_seconds", "discovery_events")},
                 blockers=blocked, deferred=["prompt compatibility", "repair availability", "verified install"],

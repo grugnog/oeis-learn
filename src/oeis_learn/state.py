@@ -5,6 +5,7 @@ import json
 import os
 import pickle
 import re
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -251,6 +252,37 @@ class RecoveryPoints:
                 os.replace(path, dest)
         return key
 
+    def learner_path(self, row):
+        """The digest authenticates the same serialized bytes in either physical slot."""
+        key = row["learner"]
+        return self.root / (key + ".replica" if row.get("learner_replica") else key)
+
+    def _pair_learner(self, row, staging):
+        """Alternate verified files for identical adjacent bundles, including review-only saves."""
+        head = self.head
+        if not head.get("learner_replica"):
+            row["learner_replica"] = True
+        key = row["learner"]
+        source, target = self.learner_path(head), self.learner_path(row)
+        if source.is_symlink() or self.digest(source) != key:
+            raise ValueError("changed recovery learner")
+        if target.is_symlink():
+            raise ValueError("indirect learner replica")
+        if target.exists() and not source.samefile(target) and self.digest(target) == key:
+            return
+        # Use an independent write, never a hard link or copy-on-write clone.
+        # Repair a missing or damaged alternate only from verified bytes.
+        pending = staging / "replica"
+        with source.open("rb") as reader, pending.open("xb") as writer:
+            shutil.copyfileobj(reader, writer, 1 << 20)
+            writer.flush()
+            os.fsync(writer.fileno())
+            if self.timing.enabled:
+                self.timing.counters["bundle_written_bytes"] += writer.tell()
+        if self.digest(pending) != key:
+            raise ValueError("changed learner during replication")
+        os.replace(pending, target)
+
     @staticmethod
     def _check_inputs(inputs):
         # Even the earliest format-1 work images identify a snapshot and
@@ -296,10 +328,7 @@ class RecoveryPoints:
             record["work"] = self._install(staging / "work")
             # Old archives with an embedded summary need a one-time rewrite.
             if reuse_learner and self.head and "summary" in self.head:
-                key = self.head["learner"]
-                if (self.root / key).is_symlink() or self.digest(self.root / key) != key:
-                    raise ValueError("changed recovery learner")
-                record["learner"] = key
+                record["learner"] = self.head["learner"]
             else:
                 path = staging / "learner"
                 with self.timing.span("serialize_bundle"):
@@ -307,6 +336,9 @@ class RecoveryPoints:
                 if self.timing.enabled:
                     self.timing.counters["bundle_written_bytes"] += path.stat().st_size
                 record["learner"] = self._install(path)
+            if self.head and self.head["learner"] == record["learner"]:
+                with self.timing.span("bundle_replica"):
+                    self._pair_learner(record, staging)
             if summary is not None and (model := bundle["bundle"].get("learner")) is not None:
                 with self.timing.span("compact_weights"):
                     if self.head and self.head["learner"] == record["learner"] and "compact_weights_sha256" in self.head:
@@ -363,11 +395,11 @@ class RecoveryPoints:
                 with self.timing.span("archive_ranges"):
                     if checkpoint_pages.archive(path, retire=False, workers=self.range_workers, timing=self.timing):
                         retire.append(path)
-            key = prior["learner"]
-            if (key not in (self.head["learner"], record["learner"])
-                    and "compact_weights_sha256" in prior and (self.root / key).is_file()):
+            old = self.learner_path(prior)
+            if (old not in (self.learner_path(self.head), self.learner_path(record))
+                    and "compact_weights_sha256" in prior and old.is_file()):
                 self._export_model(prior, staging)
-                retire.append(self.root / key)
+                retire.append(old)
         except self._damaged as exc:
             print(f"Kept historical checkpoint assets ({exc})", file=sys.stderr)
         return retire
@@ -411,7 +443,7 @@ class RecoveryPoints:
         return model
 
     def _load_learner(self, row, *, restoring=False):
-        path = self.root / row["learner"]
+        path = self.learner_path(row)
         with self.timing.span("bundle_checks") if restoring else nullcontext():
             if path.is_symlink() or self.digest(path) != row["learner"]:
                 raise ValueError("corrupt learner segment")
@@ -527,6 +559,8 @@ class RecoveryPoints:
                 or row["generation"] <= 0 or row["generation"] != int(path.stem[:16])):
             raise ValueError("invalid recovery point")
         self._check_inputs(row["inputs"])
+        if "learner_replica" in row and row["learner_replica"] is not True:
+            raise ValueError("invalid learner replica slot")
         for name in ("work", "learner"):
             if not re.fullmatch("[0-9a-f]{64}", row[name]):
                 raise ValueError(f"invalid {name} address")
@@ -623,7 +657,7 @@ class RecoveryPoints:
             return row, reasons
 
     def scoring_path(self, row):
-        path = self.root / row["learner"]
+        path = self.learner_path(row)
         if not path.exists() and "compact_weights_sha256" in row:
             return self._compact_path(row)
         return path
@@ -635,7 +669,7 @@ class RecoveryPoints:
         path = self.scoring_path(record)
         if not path.is_file():
             return None, None, None
-        if path.name == record["learner"]:
+        if path == self.learner_path(record):
             saved = self._load_learner(record)
             model = saved.get("bundle", {}).get("learner")
             if model is None:

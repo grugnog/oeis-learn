@@ -67,24 +67,29 @@ def identity_check(prompt, pairs):
     return binding, history, check
 
 
-def _events(db, history, prompt, length=32):
+def _events(db, history, prompt, length=32, additional=0, *, occurrence=None):
     guest = bytes(_native.guest_bytes())
-    db.execute("INSERT INTO guests VALUES(?,?)", (digest(guest), guest))
-    binding, lineage, passed = identity_check(prompt, length)
+    db.execute("INSERT OR IGNORE INTO guests VALUES(?,?)", (digest(guest), guest))
+    binding, lineage, passed = identity_check(prompt, length if occurrence is None else list(occurrence.pairs()))
     passed.update(possible_extension={"index": str(length), "value": str(length)})
     failed = dict(passed, eligible=False, matched=1, executed=2, held_out=0, band=None,
                   stop_reason="mismatch", source_end=False, checked_indices=["0", "1"],
                   first_failure=dict(index="1", expected="1", actual="0", error=None))
     del failed["possible_extension"]
-    rows = [(1, BRANCH, ["40", "2"], passed, 1), (1, IDENTITY, [], passed, 1),
+    cutoff = str(max(40, length + 1))
+    rows = [(1, BRANCH, [cutoff, "2"], passed, 1), (1, IDENTITY, [], passed, 1),
             (1, "(program (return (int 0)))", [], failed, 0),
             (2, "(program (return (add $index (int 0))))", [], passed, 1),
-            (2, BRANCH, ["40", "1"], passed, 0)]
+            (2, BRANCH, [cutoff, "1"], passed, 0)]
+    rows.extend((2, BRANCH, [cutoff, str(i+3)], passed, 0) for i in range(additional))
+    if occurrence is not None:
+        del passed["possible_extension"]
+        rows = [(1, BRANCH, occurrence.offered()["assignment"], passed, int(occurrence.cursor <= 64))]
     entry, revision = prompt["entry"], prompt["revision"]
     terms = encode(prompt["terms"])
     rules = json.dumps(binding["executable"]["rules"], sort_keys=True)
     rule = digest(digest(guest) + rules)
-    db.execute("INSERT INTO rules VALUES(?,?,?)", (rule, digest(guest), rules))
+    db.execute("INSERT OR IGNORE INTO rules VALUES(?,?,?)", (rule, digest(guest), rules))
 
     def store(raw):
         fp = hashlib.blake2b(raw if isinstance(raw, bytes) else raw.encode(), digest_size=16).digest()
@@ -95,10 +100,15 @@ def _events(db, history, prompt, length=32):
         wasm = bytes(package["wasm"])
         original = dict(structure=structure, assignment=args, executable=package)
         data = encode(dict(lineage, original=original)).encode()
-        history.execute("INSERT INTO rewrites VALUES(?,?)", (digest(data), data))
+        if occurrence is None or occurrence.outcome != "pending":
+            history.execute("INSERT OR IGNORE INTO rewrites VALUES(?,?)", (digest(data), data))
         origin = dict(attribution.historical(), reference=attribution.reference(entry, structure, args))
         extra = dict(storage_format=6, origin=origin, rewrite=dict(history_ref=digest(data)))
         target = json.loads(_native.tokens(structure))
+        if occurrence is not None:
+            extra.update(attempt=occurrence.cursor)
+            if occurrence.outcome == "pending":
+                extra["rewrite"] = dict(history_ref=digest(str(occurrence.cursor)))
         payload = dict(extra, assignment=args, literals=package["literals"], target=target,
                        prompt=prompt["terms"], qualification=check)
         key = digest(encode([entry, structure, rule, digest(wasm), encode(payload)]))
@@ -120,7 +130,7 @@ def _events(db, history, prompt, length=32):
                        (revision, entry, structure, int(structure == BRANCH), encode(origin)))
 
 
-def stopped(catalog, tmp_path, *, length=32):
+def stopped(catalog, tmp_path, *, length=32, additional=0):
     root = catalog({"A000001": [(i, i) for i in range(length)]})
     path = tmp_path / "source"
     (path / "history").mkdir(parents=True)
@@ -133,7 +143,7 @@ def stopped(catalog, tmp_path, *, length=32):
         db.executescript(SCHEMA)
         db.executemany("INSERT INTO info VALUES(?,?)", [("revision", revision), ("head", "2")])
         history.execute("CREATE TABLE rewrites(id TEXT PRIMARY KEY, data BLOB)")
-        _events(db, history, prompt, length)
+        _events(db, history, prompt, length, additional)
         torch.manual_seed(321)
         learner = learning.Learner("cpu")
         search = random.Random(321)

@@ -1,5 +1,55 @@
 # Storage comparison controls
 
+## Current status
+
+**T022 remains open.** The [reference history](baseline.md#changes-since-the-freeze)
+separates the original CPU pilot, later diagnostic wheels and deployment
+baseline. Start with existing results and [local traces](#trace-one-group-at-a-time).
+The legacy five-second probe and 36-second paired probe below explain
+the existing data. Neither is a request to rerun the workstation. The
+[delivery decision](plan.md#phase-0--establish-the-reference-and-the-capacity-limit)
+allows isolated CPU sizing, import and recovery on disposable copies
+(approved 2026-12-26). It leaves candidate timing, adoption and production
+migration on hold. Import needs separate fit, parity, install and timing
+evidence. Check live performance, reporting and recovery independently.
+
+## What the convergence controls establish
+
+| Check | Local evidence | Outstanding decision or proof |
+| --- | --- | --- |
+| Import capacity | [Workstation census, CPU imports, scratch and forecast](capacity.md) and `tests/test_migration_capacity.py` | Remeasure the chosen format at each scale, with every copy, index, rollback and next save. |
+| Import correctness | `tests/test_storage_parity.py` drives legacy and live readers. `tests/test_storage_conversion.py` checks approved v1 retry, two physical SQLite rewrites and two separate activations. | A v1 retry after sealing cannot demonstrate a middle commit, interrupted v2 resume or the compact repack command. T088 stays open through T037–T042. |
+| Recovery | [Standalone pairs and trial inventory](recovery.md), moved review saves, replay, scoring, independent damage and fallback | Repeat every fault on any compact or split representation. T116 still needs authorized isolated comparisons before selecting or removing trials. |
+| Training and reporting | `tests/test_storage_comparison.py` checks independent receipts, replay, CPU attribution, ordinary decoded arrivals, retry, scope and malformed inputs. `tests/test_variety_observer.py` checks a disposable transition and resumed draws. | Small synthetic cases cannot qualify production demand. T073–T074 own operator activation. The current exact default remains in force. |
+| Release | [Independent component decisions](contracts/measurement.md#release-decision-record), including missing and inconclusive evidence | Apply to the selected combination and repeat the relevant fault checks. There is no release decision on these controls alone. |
+
+A v1 source with three sparse producing cursors and four recipients
+must yield exactly twelve historical occurrences through two activations.
+The control also withdraws one recipient, preserving its three occurrences
+while reducing reusable links to nine. Small source and review pages
+exercise page boundaries. A separate rowid test covers both signed
+endpoints, gaps and a later page changed after the first row was read.
+The native SQL cursor can spool the result before returning. Limit
+the query itself and resume by ordinal. Count the first verified
+receipt and all later lookups separately. Reuse these checks on the
+future native current-source reader in T040.
+
+### Local checks, 2026-12-26 to 2026-12-27 UTC
+
+The installed release build passed the guest test outside the checkout,
+CLI smoke checks and the local CPU suites. The initial parallel run
+passed 1,128 tests. The serial suite passed 45, offline compilation
+passed one and CPU kernel interpretation passed five. Late paging,
+withdrawal and layout-sampling changes received targeted reruns on the
+rebuilt wheel, including 131 import and recovery checks and 125 reporting
+and replay checks. These overlap the full runs. The locked offline Rust
+workspace passed 135 tests. The changed Rust files pass rustfmt.
+The workspace formatting check still reports six untouched files.
+
+The private paired-only reduction reproduced the 24 original HIP rate
+results exactly. No new HIP data, candidate timings, production writes or
+deployment decisions were part of these checks.
+
 ## Inspect existing training and pilot data
 
 Run this [read-only report](../../scripts/diagnose_storage.py) from the
@@ -139,15 +189,16 @@ CPU set, filesystem and system settings throughout.
 
 ## Select the duration on the workstation
 
-Run this once on an idle HIP workstation from the checkout being tested.
+This historical sizing command used an idle HIP workstation. The longer
+paired study superseded it.
 
 ```bash
 bash scripts/pilot-storage.sh --hip-throughput || printf 'HIP probe failed (status %s).\n' "$?" >&2
 ```
 
 This uses the installed wheel, the training accelerator and disposable
-synthetic state. Only the two HIP modes pass through the render node
-and KFD. Neither mounts the training save. The six cases cover paced
+synthetic state. Only HIP modes pass through the render node
+and KFD. They leave the training save unmounted. The six cases cover paced
 and burst arrivals at fresh, 1× and 10× history. The initial five-second
 cut and 64 waves are exploratory. Each trial finishes the common suffix
 and reopens the checkpoint in a separate process. Keep the raw records
@@ -222,6 +273,43 @@ raw records with `python3 -B -m scripts.compare_storage "$work/trial"`.
 Keep `trial/preflight/`, `trial/design.json`, `trial/raw.jsonl` and
 `pilot.log` together. A stable rate diagnostic still leaves elapsed,
 CPU, latency, cold-read, stopped-copy and endurance checks open.
+
+### Private transfer and safe retry
+
+Keep the entire printed output directory private. The rate inventory is
+`pilot.log` and the following files inside `trial/`.
+
+| Input | Purpose |
+| --- | --- |
+| `design.json`, `raw.jsonl`, `summary.json` | Frozen design, 72 paired observations and reported outputs |
+| `preflight/design.json`, `preflight/raw.jsonl`, `preflight/summary.json` | The six individual controls that allowed pairing |
+| `attempt.json`, `retry.json`, `failure.log` when present | Stage, pair boundary, preceding attempt and failure context |
+
+Keep preceding attempts too. A summary is a cross-check. The reducer
+recomputes it from the designs and raw rows. Run the following from the
+matching checkout with `trial` set to the private trial directory.
+
+```bash
+python3 -B -m scripts.compare_storage "$trial"
+python3 -B -m scripts.compare_storage "$trial" --paired-only
+```
+
+Only the first command checks preflight and paired evidence together.
+The second is a diagnostic for a partial transfer. On the supplied
+`536ec91b` data it reproduced all 24 metric records, 12 within margin
+and 12 inconclusive. The original preflight files were absent. The
+launcher and new proofs cannot be verified retroactively. Version 3
+remains historical. New full reductions require version 4. Publish only
+aggregates. Omit machine pins, private paths, records and logs.
+
+After a failed paired attempt, use a fresh output and supply the original
+trial directory with `--continue-from` on the same command. For the HIP
+rate launcher set `OEIS_STORAGE_RETRY` to the previous trial directory.
+Keep the revision, inputs, boot, CPU affinity, runtime, settings and
+filesystem identical. Repeat preflight, keep every complete pair in order
+and repeat both positions of an interrupted pair. Never discard a complete
+slow pair or join results after changing a pin. An interrupted preflight
+without paired records needs a fresh preflight.
 
 ### HIP calibration results
 
@@ -319,11 +407,181 @@ completion granularity before freezing a new balanced calibration.
 Follow the [operator procedure](contracts/measurement.md#unresolved-thresholds)
 before another campaign or candidate timing.
 
+## Trace one group at a time
+
+Use a release wheel and a private **new** directory outside the checkout.
+The development command runs two pairs per case, alternating trace order.
+
+```bash
+python -m scripts.profile_storage "$work/groups" --trace-groups --waves 240 --repeat 2
+```
+
+Each pair uses fresh paced and separately populated 10× burst conditions.
+Observe the real training loop and optimizer on injected fits. Verify
+identical demand, individual delivery receipts, releases, work, clocks,
+learning replay and restore before interpreting any phase. The driver
+installs instrumentation in the traced subprocess only. It separates
+preparation, startup, the timed interval, restore, verification and replay.
+Each group partitions owner wall and thread CPU. GC, worker service, Linux
+process, scheduling and I/O counters overlap these spans. An unavailable
+counter stays unknown. Keep slow groups including initial worker setup.
+These stress cases deliberately drain each group and trigger extra
+learning. They cannot establish representative production rates.
+
+The optional workstation equivalent, `bash scripts/pilot-storage.sh --hip-trace`,
+would run one trace/control pair per case. Reserve it for a specific
+remaining device question after CPU review.
+
+### Local CPU findings, 2026-12-26
+
+Ran the development trace against a release wheel of `cad7e1bd`, Python
+3.12.14 and CPU Torch 2.15.0 on shared Linux with a four-core quota.
+A private snapshot of the driver and fixtures isolated the timed work
+from later edits to the reducer and retry handling. Tests ran separately.
+All eight observations passed the work checks on reanalysis. Each ran
+240 offers through 3,840 fresh verdicts, two routine saves, shutdown,
+independent restore and actual learner replay. Paced runs had 480 updates
+and identical delivery and final states within both pairs. Burst runs had
+300 updates and different valid delivery orders. Each reproduced its own
+ordered state and next step. The initial history had 1,280 verdicts
+in the burst case. Both cases concentrate new work on the same 16 entries.
+
+| Case and round | Untraced s | Traced s | Traced / untraced | Post-stop replay s, traced |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh paced, off first | 79.74 | 64.97 | 0.815 | 53.43 |
+| Fresh paced, on first | 67.09 | 67.50 | 1.006 | 53.15 |
+| Populated burst, off first | 60.08 | 63.98 | 1.065 | 46.04 |
+| Populated burst, on first | 63.71 | 68.05 | 1.068 | 45.62 |
+
+The burst pairs suggest 6–7% tracing overhead. The first untraced paced
+run was unusually slow. Its first group alone took 5.91 s versus
+2.20–2.49 s for the other three paced observations. Its full difference
+remains unexplained. The two orders are diagnostics, far short of a
+confidence bound. Keep tracing off in comparison arms.
+
+The table gives first-third → last-third medians per traced group,
+in milliseconds except for rows. Each paced group handles one offered
+fit and each burst group handles four. The two band spans are summed
+per group before taking the median. Medians of distinct phases do not
+sum to the median wall time.
+
+| Case | Wall | Owner CPU | Rows refreshed | Native projection | Python materialization | Publication | Band queries | Worker wait and drain |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Paced 1 | 152 → 353 | 129 → 320 | 648 → 3,208 | 13 → 93 | 8 → 37 | 11 → 46 | 5 → 31 | 22 → 28 |
+| Paced 2 | 152 → 366 | 127 → 330 | 648 → 3,208 | 12 → 99 | 7 → 39 | 10 → 49 | 4 → 33 | 22 → 28 |
+| Burst 1 | 609 → 1,387 | 583 → 1,337 | 3,984 → 8,984 | 103 → 312 | 42 → 111 | 105 → 311 | 66 → 232 | 23 → 27 |
+| Burst 2 | 695 → 1,331 | 634 → 1,288 | 3,936 → 8,976 | 114 → 300 | 47 → 113 | 121 → 298 | 69 → 226 | 34 → 30 |
+
+The late groups spend most wall time on the owner CPU. One four-fit
+group adds 64 supports but can refresh thousands of rows across multiple
+publications. In paced runs median combined learner spans rose from
+64–66 to 71–72 ms. Investigate narrower affected-key refresh, repeated
+publication reads and qualification-band queries first. Verify ordered
+support, origin-only changes, draws and rollback before any optimization.
+
+The slowest group in each trace was the first. Worker selection took
+1.83–2.31 s during those groups. Later individual pauses overlapped
+main-thread GC for up to 350 ms in the observed slow groups. Per traced
+run the group counters recorded 1.98–2.22 s of GC, 0.19–0.21 s of
+owner run-queue delay, at most 3 ms of cgroup throttling, no major
+faults and zero physical read bytes charged to the parent. Worker CPU,
+writes, warm cache effects and unobserved host interference remain
+distinct. These results identify repeatable CPU costs. They do not
+explain the earlier extreme HIP stalls. No broad HIP campaign is
+justified from this control.
+
+## Sizing a new study
+
+**Proposal for review.** Preserve the existing protocol until approved.
+The 72 earlier HIP observations consumed 3.51 h of measured child lifetime
+through the parent's last sample. This excludes preflight and separate
+reopening. Their per-run allocation peaks sum to 12.78 GiB. Adding peaks
+is a scale indicator only. It cannot estimate simultaneous free space or
+bytes written. The existing 17-block matrix requires
+6 cases × 12 positions × (17 fixed-work + 1 timed) = 1,296 training
+runs and 3 fan-outs × 12 × 17 = 612 cold-read blocks just to calibrate.
+At the earlier cost this is roughly **63 hours** and 230 GiB of summed
+peaks before reads, preflight and the additional learner proof. The
+stopped cases would also copy a full private input 432 times
+(2 patterns × 12 × 18). For a cut of size S this is 432 S of logical
+input, plus journals, scratch and outputs. Size peak by simultaneous
+assets on each actual device, including both retained saves, the restore
+and reserve. Never substitute the summed figures for that check.
+
+| HIP case | Median last-third steps / checks | Paired log SD in percent, steps / checks |
+| --- | ---: | ---: |
+| Paced fresh | 144 / 1,152 | 40.6 / 40.7 |
+| Paced 1× | 134 / 1,088 | 2.1 / 3.2 |
+| Paced 10× | 114 / 912 | 5.2 / 5.6 |
+| Burst fresh | 104 / 1,312 | 5.4 / 6.1 |
+| Burst 1× | 105 / 1,296 | 5.4 / 4.9 |
+| Burst 10× | 99 / 1,232 | 2.9 / 1.6 |
+
+These are sample deviations of six B/A log ratios per case, with BA
+positions reversed. In a 12-second late third, one burst group can move
+five steps or 64 checks across a boundary. At 99 steps and 1,232 checks
+that is about 5% each. At least 167 steps and 2,134 checks would put a
+single group below 3%. Longer windows alone cannot settle the fresh
+paced pauses. Isolate the cause before investing in more repetitions.
+
+1. **Sizing only.** Once the cause is understood, first price one
+   reference observation per distinct operation and age. Use the same
+   cache, hardware, demand, real verification, scratch and save placement.
+   Expose per-case seconds through reaping and reopening, bytes copied,
+   bytes written and high water. Multiply by both positions and the
+   blocks below, include cold-reader setup and release disk between arms.
+   Stop for review if the proposed study cannot fit. Preserve all data.
+2. **Duration.** A prospective first check is 72 seconds, 672 paced
+   and 1,152 burst offers (one suffix per arm). The doubled window is a
+   granularity hypothesis. Verify nonempty thirds, sustained outstanding
+   demand, exact boundary deltas and the locations and overlaps of
+   both saves before pairing. Report changing costs instead of scaling
+   the 36-second rate linearly. Avoid scheduling a routine save near
+   a third boundary by chance or tuning its placement after timing.
+3. **Equal work.** Price one fixed-work run per position with the
+   original 336 and 576 offers, full drain and two scheduled saves plus
+   final publication. With six reference pairs that is 72 fixed-work
+   runs, about 3.51 h at the historical child cost. Count each fixed
+   and timed stopped case once per position (48 S during calibration).
+4. **Dedicated tails.** On matched pinned cuts collect one cold restore
+   and each cold read with its warm requests per block, and two routine
+   publications per matched save block. Use independent processes and
+   preselected checkpoint opportunities. Do not manufacture replicas by
+   timing cached calls or including final shutdown as a routine save.
+
+| Pairs | Blocks for each cold operation per position | Blocks for two-save opportunities per position |
+| ---: | ---: | ---: |
+| 6 | 17 | 9 |
+| 12 | 9 | 5 |
+| 24 | 5 | 3 |
+| 48 | 3 | 2 |
+
+Each column rounds up to at least 100 samples per operation per arm and
+stratum. Charge the dedicated blocks separately, including any additional
+copies. Verify that the pinned cuts reproduce the intended checkpoint
+size and churn. If this cannot be established, retain full matched
+blocks and reprice. Separate blocks would require a new versioned
+collector and reducer. The current matrix still bundles the replays.
+
+5. **Freeze and stop.** Use six adjacent balanced A/A pairs, alternating
+   AB then BA, for sizing. For planning only compare
+   `1.645 × paired log SD / sqrt(pairs)` with the log margin and check
+   expected tail precision by whole-pair resampling. Choose the smallest
+   of 12, 24 or 48 that covers all primary metrics in each stratum. Even
+   48 would leave about 9.6% estimated half-width for fresh paced steps
+   at the old noise level. Hold if none suffices. Lock the selected count
+   before formal A/A on the frozen manifest, then require both order
+   medians and the prescribed confidence bounds. Keep the 10,000 draws,
+   seed 10, whole paired blocks within order, stopping and exclusion rules.
+   No optional extension to obtain a pass. Preserve slow observations.
+   A failure or inconclusive calibration keeps candidate timing closed.
+
 ## Method
 
 Use two installed environments on the same device for the full study.
-The following example shows the settings to lock **after** a reference
-probe. Choose the pair count prospectively from measured noise. Use
+The following is the existing **bundled** matrix example, on hold.
+The 48 pairs are illustrative. Select a count prospectively using
+separate reference sizing before locking the manifest. Use
 `--accelerator hip` in both commands for a separate HIP study.
 
 ```bash
@@ -335,12 +593,14 @@ python -m scripts.profile_storage "$work/ab" "${common[@]}" --calibration "$work
 python -m scripts.compare_storage "$work/ab" --calibration "$work/aa"
 ```
 
-The version 3 design pins the installed wheel RECORD, native file,
+The version 4 design pins the installed wheel RECORD, native file,
 reported revision, accelerator, guest, SQLite flags, library versions,
-host, worker settings, CPU set, device and driver. Unknown, earlier,
-incomplete and changed designs cannot qualify. Retain every excluded
-trial with its reason. Replace a failed pair together in a new campaign.
-Never pool different hosts, builds, ages, devices or arrival patterns.
+host, worker settings, CPU set, device, driver and fixtures. Each worker
+process opening the study, training, reading or independently restoring
+checks installed files and actual pins. An A/B claim requires the pinned
+`14ddde5e` release and a distinct candidate. Unknown, earlier, incomplete
+and changed designs cannot qualify. Record every exclusion. Never pool
+different hosts, builds, ages, devices or arrival patterns.
 
 For a separate stopped-copy study replace `--burst-waves 576` with
 `--stopped "$cuts"` and choose one sufficient `--waves` count for both
@@ -353,6 +613,16 @@ logical cut on both arms. Do not supply a live run. The collector hashes
 relative names and contents, checks each private copy before opening,
 rejects links and keeps output outside the inputs. Allow scratch for
 the whole copy, an independent replay image and subsequent generations.
+When the two builds read different layouts, place the candidate copies
+in `converted/control/` and `converted/held-out/` under the same root.
+Use the same directory structure and identical ordered fit trace as
+the corresponding source. The collector pins each physical inventory,
+then requires an equal logical opening export across arms before
+accepting a pair. The export includes the policy, catalog, work, epochs,
+review positions and learner continuation. A different directory hash
+cannot establish disjoint work. Control and held-out fits and producing
+cursors must be disjoint. The two-page-size CPU control exercises this
+distinction on private copies. No workstation conversion was performed.
 A missing stopped cut limits conclusions to the synthetic cases.
 
 Synthetic histories contain 0, 8 and 80 prior fits with 16 fresh
@@ -367,25 +637,36 @@ runs once per arm. Separate admissions and service completed before the
 cutoff from outstanding batches, waiting offers, future arrivals and
 subsequent drain. The timed denominator includes save stalls.
 
-Record the coordinator process CPU delta and a conservative inclusive
-guard adding **all** concurrent worker CPU. Measure live Linux process
-clocks at entry, then waited child usage through close. This bounds the
-cost of shifted coordination without identifying it separately from
-evaluation. Keep both per-unit comparisons. Reconcile the startup,
+Record the coordinator process CPU delta and add any CPU spent on
+delegated coordination for SC-005. The current replay delegates evaluation
+only. Keep a conservative inclusive guard adding **all** concurrent
+worker CPU. Measure live Linux process clocks at entry, then waited
+child usage through close. Reconcile the startup,
 measured and postprocessing process intervals with child totals and the
 parent's independent wait measurement, including interpreter shutdown.
 A missing or reset clock holds the comparison.
 
-Reconcile each third before comparing arms. Timed thirds each span one
-third of the declared duration. They can leave work for the drain, but
-their combined verdict and update counts cannot exceed the durable totals.
+Recompute each third from nanosecond receipts for fresh verdicts and
+applied updates. Timed intervals include the start and exclude the end.
+A completion exactly at the deadline belongs to the drain. Reconcile
+releases, visible delivery, pending training, outstanding owners and ages
+at the cutoff and all remaining obligations after drain. Check generation
+sequence, publication windows, continued learning and fresh-process restore.
+Synthetic offers require 16 fresh verdicts and 24 guest executions each,
+with 24 comparisons per resolved recipient. Resident page hits do not
+measure avoided calls. Keep differing stopped-cut execution work unresolved
+unless reuse accounts for it independently.
 Fixed-work thirds must account for the entire elapsed window and all
 completed work. Reject fractional counts and unmatched windows even when
 both arms report identical rates.
 
 For each run replay the actual publication order and learner tickets
 in a separate store after stopping. Compare rebuilt publication,
-learning and membership roots. Across arms compare logical starting
+learning and membership roots. From the original learner state, replay
+the actual ordered support, weights and draws through real updates.
+Compare optimizer, model, version, RNG and a subsequent deterministic
+step against a private restore. Compare final results directly across
+identical orders. Across arms compare logical starting
 cuts, offered IDs, completed work, drain, saved generation IDs,
 order-independent verdicts and membership. Check cold and warm point
 reads and 64-item donor pages against their exact outputs. Each cold
@@ -419,6 +700,20 @@ inconclusive and required operator direction. Additional controls reject
 missing strata, wrong ages, exhausted demand, altered donor results,
 inconsistent CPU totals and truncated tails. The private campaign files
 remain in each operator-selected output directory.
+
+## Interpreting estimated variety
+
+The experimental `hll-v1` report can decrease while distinct inputs
+increase. At calibration seed 26001, distinct key 111,806 reduced empty
+registers from 1,024 to 1,023. The estimator switched from linear counting
+to the harmonic estimate and the report went from 113,565 to 113,345
+(−220). Both estimates are within 3% of their exact counts. A signed
+delta is uncertainty in two estimates. It cannot identify lost history
+or count new unique templates. Keep exact draw and repeat counters
+separate. The native, restored and uninterrupted states must agree.
+This calibration example leaves the independent SC-010 matrix and
+approval requirements intact. A different estimator requires a version
+change and fresh validation.
 
 ## Isolate proposal variety costs
 
