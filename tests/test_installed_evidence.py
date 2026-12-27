@@ -119,7 +119,11 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
         assert db.execute("SELECT structure FROM fitted_evaluations WHERE first_shape=1 ORDER BY structure").fetchall() == (
             db.execute("SELECT DISTINCT structure FROM fitted_evaluations ORDER BY structure").fetchall())
         assert db.execute("SELECT count(*) FROM review_selections").fetchone() == (0,)
-        assert db.execute("SELECT count(*) FROM proposal_keys WHERE owner IS NOT NULL").fetchone() == (4,)
+        assert db.execute("""SELECT count(*) FROM proposal_keys k JOIN evaluation_sizes s ON s.ref=k.target
+                          WHERE k.owner IS NOT NULL AND typeof(k.target)='integer'""").fetchone() == (4,)
+        assert db.execute("""SELECT p.id,p.evaluation FROM fitted_proposals p
+                EXCEPT SELECT lower(hex(proposal)),lower(hex(evaluation)) FROM evidence_occurrences
+                WHERE proposal IS NOT NULL""").fetchall() == []
         assert db.execute("SELECT count(*) FROM evidence_occurrences").fetchone() == (5,)
         assert db.execute("""SELECT count(*) FROM fitted_evaluations e JOIN evidence_objects o
             ON o.id=json_extract(e.binding,'$.executable.wasm') AND o.kind='wasm'""").fetchone() == (4,)

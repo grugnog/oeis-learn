@@ -1465,4 +1465,5 @@ def test_settled_failures_sample_only_after_commit_and_never_consume_retry_credi
             with pytest.raises(ValueError):
                 session.enqueue([malformed])
         drain_checks(session)
+        session.refresh()
         assert session.entry_ids == [ENTRY]

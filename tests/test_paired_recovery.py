@@ -254,12 +254,17 @@ def test_compact_live_rotates_and_reopens_with_independent_fallback(catalog, tmp
         assert resumed.db.execute("SELECT count(*) FROM proposals_seen").fetchone() == (5,)
 
 
-def test_benchmark_pinned_endpoints_do_not_access_learners(catalog, tmp_path, monkeypatch):
+@pytest.mark.parametrize("split", [False, True])
+def test_benchmark_pinned_endpoints_do_not_access_learners(catalog, tmp_path, monkeypatch, split):
+    from io import BytesIO
+    from oeis_learn import checkpoint_pages
     from oeis_learn.discovery_windows import benchmark
+    from oeis_learn.rewrite_failures import export_failures
 
     root = catalog({ENTRY: [(n, n) for n in range(30)]})
     path = tmp_path / "state"
     with CurrentArchive(root, path) as session:
+        session.points.split = split
         learners = set()
         for i in range(3):
             progress = dict(run_id="same", proposal_sources={"model": {"submitted": i}},
@@ -275,8 +280,17 @@ def test_benchmark_pinned_endpoints_do_not_access_learners(catalog, tmp_path, mo
         assert self not in learners
         return original(self, *args, **kwargs)
 
+    readable = checkpoint_pages.readable
+
+    def selected(path, *, header=None):
+        assert (header is not None) == split
+        return readable(path, header=header)
+
+    monkeypatch.setattr(checkpoint_pages, "readable", selected)
     monkeypatch.setattr(Path, "open", guarded)
     assert benchmark(path, 1, 3)["proposals"] == 2
+    report = export_failures(path, 1, BytesIO())
+    assert report["through_generation"] == 3 and report["cases"] == 0
 
 
 def test_archived_readers_use_the_verified_image_once(catalog, tmp_path, monkeypatch):

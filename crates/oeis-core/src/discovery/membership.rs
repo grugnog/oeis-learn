@@ -175,16 +175,19 @@ impl Projection {
             "WHERE ?1 IS NULL".into()
         };
         let (_, _, verdicts) = super::active::tables(db)?;
-        let suppliers = if db.table_exists(Some("main"), "proposal_keys")? {
-            "proposal_keys p JOIN proposal_profiles a ON a.id=p.profile"
+        let (suppliers, evaluation) = if db.table_exists(Some("main"), "proposal_keys")? {
+            ("evaluation_sizes z JOIN proposal_keys p ON p.target=z.ref JOIN proposal_profiles a ON a.id=p.profile","z.evaluation")
         } else {
-            "fitted_proposals p JOIN origin_summary a ON a.proposal=p.id"
+            (
+                "fitted_proposals p JOIN origin_summary a ON a.proposal=p.id",
+                "p.evaluation",
+            )
         };
         let sql = format!(
             "SELECT c.entry,c.structure,c.verdict,e.revision,s.prompt,e.target,
              v.result,s.source,v.digest,
              (SELECT p.id FROM {suppliers}
-              WHERE p.evaluation=v.evaluation AND {links} {allowed} ORDER BY p.rowid LIMIT 1)
+              WHERE {evaluation}=v.evaluation AND {links} {allowed} ORDER BY p.rowid LIMIT 1)
              FROM current_examples c
              JOIN {verdicts} v ON v.id=c.verdict AND v.entry=c.entry
              JOIN fitted_evaluations e ON e.id=v.evaluation AND e.structure=c.structure

@@ -13,14 +13,15 @@ use sha2::{Digest, Sha256};
 const AUDITS: &str = "
     SELECT a.ordinal,a.identity,a.generation,a.entry,a.representative,a.status,a.reason,
            a.prefix,a.matched,m.data,a.logical_bytes,a.proposal,a.evaluation,
-           k.id,k.evaluation,k.generation,k.owner,t.data,t.solver,t.entry,t.tags,t.selection,
+           k.id,s.evaluation,k.generation,k.owner,t.data,t.solver,t.entry,t.tags,t.selection,
            v.id,v.entry,v.proposal,v.digest,v.result,r.prompt,r.source,
            e.revision,e.policy,e.rules,e.binding,e.target
     FROM evidence_occurrences a
     LEFT JOIN audit_profiles m ON m.id=a.profile
     LEFT JOIN proposal_keys k ON k.id=lower(hex(a.proposal))
     LEFT JOIN proposal_profiles t ON t.id=k.profile
-    LEFT JOIN recipient_verdicts v ON v.entry=a.entry AND v.evaluation=k.evaluation
+    LEFT JOIN evaluation_sizes s ON s.ref=k.target
+    LEFT JOIN recipient_verdicts v ON v.entry=a.entry AND v.evaluation=s.evaluation
     LEFT JOIN recipient_sources r ON r.entry=v.entry
     LEFT JOIN fitted_evaluations e ON e.id=v.evaluation
     WHERE a.ordinal>? AND a.ordinal<=? ORDER BY a.ordinal";

@@ -403,14 +403,14 @@ def export_failures(state, since, stream):
     if not 0 <= since <= head:
         raise ValueError(f"--since-generation must be between 0 and {head}")
 
-    from .checkpoint_pages import readable
+    from .checkpoint_pages import pin, readable
 
     def uri(record):
-        path = images.enter_context(readable(points.root / record["work"]))
+        path = images.enter_context(readable(points.root / record["work"], header=record.get("ranges")))
         return path.resolve().as_uri() + "?mode=ro&immutable=1"
 
     guests = {}
-    with ExitStack() as images, closing(sqlite3.connect(uri(current), uri=True)) as db:
+    with pin(points.root), ExitStack() as images, closing(sqlite3.connect(uri(current), uri=True)) as db:
         query = "SELECT key,data FROM comparison_log"
         if since:
             previous, _ = points.record(since, require_learner=False)

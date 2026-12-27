@@ -129,6 +129,18 @@ def test_execution_pages_separate_artifact_aliases_and_limits(catalog, tmp_path)
 
 def test_over_budget_live_execution_survives_restart_and_releases_last_owner(catalog, tmp_path):
     root = catalog({"A000001": [(i, i) for i in range(40)]})
+    from pathlib import Path
+
+    # A prior in-process execution can warm the guest even before page one.
+    subprocess.run([sys.executable, "-c", """
+from pathlib import Path
+import sys
+from test_shared_execution import pressure_replay
+pressure_replay(*map(Path, sys.argv[1:]))
+""", str(root), str(tmp_path)], cwd=Path(__file__).parent, check=True)
+
+
+def pressure_replay(root, tmp_path):
     path = str(tmp_path / "pages")
     live = {"initial", "second"}
 
@@ -146,10 +158,10 @@ def test_over_budget_live_execution_survives_restart_and_releases_last_owner(cat
     second, (_, owners, _) = screen(2, IDENTITY, "second")
     assert second["new_calls"] == 0 and first["survivors"] == second["survivors"]
     live.remove("initial")
-    screen(3, "(program (return (int 3)))", "pressure")
+    screen(3, "(program (return (int 1)))", "pressure")
     again, _ = screen(4, IDENTITY, "second")
     assert not again["new_calls"]
     live.clear()
-    screen(5, "(program (return (int 4)))", "more-pressure")
+    screen(5, "(program (return (int 0)))", "more-pressure")
     cold, _ = screen(6, IDENTITY, "restart")
     assert cold["new_calls"] == first["new_calls"] and cold["survivors"] == first["survivors"]

@@ -10,6 +10,16 @@ const SCHEMA: &str = r#"
 -- Rename the empty parent first, so SQLite retargets all foreign keys,
 -- including membership and revocation. It remains the one lookup by id.
 ALTER TABLE fitted_proposals RENAME TO proposal_keys;
+-- The existing counter row already has one entry per evaluation. Give
+-- it an explicit durable integer key, stable across physical repacks.
+DROP TABLE evaluation_sizes;
+CREATE TABLE evaluation_sizes(ref INTEGER PRIMARY KEY,
+    evaluation TEXT UNIQUE NOT NULL REFERENCES fitted_evaluations,
+    proposals INTEGER NOT NULL, verdicts INTEGER NOT NULL) STRICT;
+DROP INDEX proposals_by_evaluation;
+ALTER TABLE proposal_keys DROP COLUMN evaluation;
+ALTER TABLE proposal_keys ADD COLUMN target INTEGER NOT NULL REFERENCES evaluation_sizes;
+CREATE INDEX proposals_by_evaluation ON proposal_keys(target);
 ALTER TABLE proposal_keys RENAME COLUMN data TO profile;
 ALTER TABLE proposal_keys ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE proposal_keys ADD COLUMN owner INTEGER REFERENCES evidence_occurrences(ordinal)
@@ -37,12 +47,13 @@ ALTER TABLE selection_history RENAME TO review_selections;
 -- Substitute only a canonical JSON token. A quoted string containing the
 -- same text has escaped quotes. A different comparison owner stays explicit.
 CREATE VIEW fitted_proposals AS
-    SELECT k.rowid AS rowid,k.id,k.evaluation,
+    SELECT k.rowid AS rowid,k.id,s.evaluation,
       CASE WHEN k.owner IS NULL THEN t.data ELSE
         replace(t.data,'"rng_ref":null','"rng_ref":"' ||
             (SELECT lower(hex(e.identity)) FROM evidence_occurrences e WHERE e.ordinal=k.owner) || '"')
       END AS data
-    FROM proposal_keys k LEFT JOIN proposal_profiles t ON t.id=k.profile;
+    FROM proposal_keys k LEFT JOIN proposal_profiles t ON t.id=k.profile
+    LEFT JOIN evaluation_sizes s ON s.ref=k.target;
 CREATE VIEW origin_summary AS
     SELECT k.id AS proposal,t.solver,t.entry,t.tags,k.generation
     FROM proposal_keys k LEFT JOIN proposal_profiles t ON t.id=k.profile;
@@ -147,13 +158,18 @@ pub fn record_offer(
                 )
                 .map_err(sqlite_error)?,
         };
+        let target: i64 = conn
+            .prepare_cached("SELECT ref FROM evaluation_sizes WHERE evaluation=?")
+            .map_err(sqlite_error)?
+            .query_row([evaluation], |r| r.get(0))
+            .map_err(sqlite_error)?;
         let ordinal = owner.map(|x| x.0);
         let saved = conn
             .prepare_cached(
-                "SELECT evaluation=? AND profile=? AND owner IS ? FROM proposal_keys WHERE id=?",
+                "SELECT target=? AND profile=? AND owner IS ? FROM proposal_keys WHERE id=?",
             )
             .map_err(sqlite_error)?
-            .query_row(params![evaluation, profile, ordinal, id], |r| {
+            .query_row(params![target, profile, ordinal, id], |r| {
                 r.get::<_, bool>(0)
             })
             .optional()
@@ -165,11 +181,11 @@ pub fn record_offer(
             )),
             None => {
                 conn.prepare_cached(
-                    "INSERT INTO proposal_keys(id,evaluation,profile,generation,owner)
+                    "INSERT INTO proposal_keys(id,target,profile,generation,owner)
                                      VALUES(?,?,?,?,?)",
                 )
                 .map_err(sqlite_error)?
-                .execute(params![id, evaluation, profile, generation, ordinal])
+                .execute(params![id, target, profile, generation, ordinal])
                 .map_err(sqlite_error)?;
                 Ok(true)
             }

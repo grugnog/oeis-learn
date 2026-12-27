@@ -1135,10 +1135,11 @@ def retention_replay(base, *, terminal=True, hours=24, mode="normal"):
     options = dict(seed=831, fast_workers=1, solver_workers=1, check_workers=1)
     # Non-monotone cursors, independent origins, two retries, one old-style
     # failure, a missed screen, an origin near miss and a hidden counterexample.
-    failed = dict(proposal(8, solver="solver"), assignment=None, terminal_reason="inconsistent")
+    failed = dict(proposal(8, "(program (return (param.get p0)))", solver="solver"),
+                  assignment=None, terminal_reason="inconsistent")
     fit = proposal(1)
     arrivals = [failed, fit, dict(failed, cursor=7, terminal_reason="invalid_source"),
-                proposal(6, "(program (return (int 7)))"), dict(proposal(5), assignment=None),
+                proposal(6, "(program (return (int 0)))"), dict(proposal(5), assignment=None),
                 dict(fit, cursor=2, entry="A000002"), failed]
     retries = [failed, fit]
     trace = Trace()
@@ -1157,11 +1158,18 @@ def retention_replay(base, *, terminal=True, hours=24, mode="normal"):
                 sum(p.stat().st_blocks * 512 for p in files + ([folder] if folder.is_dir() else [])))
 
     clock = SimpleNamespace(time=lambda: now)
-    with patch.object(attempt_samples, "time", clock), closing(
-            Run(catalog, state, "cpu", attempt_sample_hours=hours, **options)) as run:
+    # A fresh run and exact observer normally draw independent UUIDs. Pin
+    # both before construction, retaining their identities in the comparison.
+    with (patch.object(attempt_samples, "time", clock),
+          patch("oeis_learn.run.uuid4", return_value=SimpleNamespace(hex="1"*32)),
+          patch("oeis_learn.novelty.uuid4", return_value=SimpleNamespace(hex="2"*32)),
+          closing(Run(catalog, state, "cpu", attempt_sample_hours=hours, **options)) as run):
         archive = run.archive
         if terminal:
             compact.enable_live_trial(archive.db, receipts=True, terminal=True)
+        # Freeze an earlier selection policy so the installed review reader
+        # has real, eligible sources under today's rules.
+        archive.rules = ()
         trace.attach(run)
         wire = list(retention_deliveries(arrivals + retries, prompts, "pinned-fixture", archive.rules))
         expected = {}
@@ -1222,6 +1230,7 @@ def retention_replay(base, *, terminal=True, hours=24, mode="normal"):
             if archive.rejected or archive.generation != 1:
                 raise ValueError("lost recovery generation")
             store = archive.attempt_samples
+            archive.rules = ()  # Retry with the exact creating policy.
             with measure("retry"):
                 redelivered = [archive.enqueue([row]) for row in retries]
                 for changed in (dict(failed, terminal_reason="invalid_operation"), dict(failed, rng_ref="other")):

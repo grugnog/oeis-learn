@@ -48,4 +48,3 @@ CREATE UNIQUE INDEX evidence_routes ON evidence_occurrences(lower(hex(proposal))
     WHERE proposal IS NOT NULL;
 CREATE INDEX evidence_review ON evidence_occurrences(status,entry,ordinal);
 CREATE INDEX evidence_members ON evidence_occurrences(entry) WHERE representative;
-CREATE INDEX evidence_origins ON evidence_occurrences(evaluation,ordinal) WHERE evaluation IS NOT NULL;

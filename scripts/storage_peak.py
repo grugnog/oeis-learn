@@ -374,11 +374,81 @@ def summarize(directory):
                 cases=cases, marginal_per_event=marginal)
 
 
+def recovery_trial(root, churn):
+    """Hold imported facts fixed and vary only recovery placement within each layout."""
+    from collections import defaultdict
+    from fixtures.drivers import drain_run
+    from fixtures.storage_replay import learner_proof
+    from oeis_learn import _native, migration, state
+    from oeis_learn.run import Run
+    from scripts.evidence_pilot import _checkpoint_bytes, _clock
+
+    old, _ = _inputs(root, "64")
+    options = dict(fast_workers=1, solver_workers=1, check_workers=1)
+    arms, proof = {}, None
+    layouts = ["sqlite", "parquet"]
+    order = [(layout, split) for layout in layouts for split in (False, True)]
+    for layout, split in (order if churn == 1 else reversed(order)):
+        name = layout + ("-split" if split else "-standalone")
+        print(f"{name} | {churn} updates per save", file=sys.stderr, flush=True)
+        with tempfile.TemporaryDirectory(dir=root) as folder:
+            stage, dest = Path(folder)/"stage", Path(folder)/"installed"
+            args = old.state, old.catalog, dest
+            report = migration.migrate(*args, stage=stage, layout=layout, workers=1, rows=32, shard_groups=1)
+            migration.migrate(*args, report["digest"], stage=stage)
+            clocks, checkpoints = defaultdict(list), []
+            roles = dict(stage=stage, installed=dest, scratch=root/"scratch", source=old.state)
+            with observe(roles) as (mark, readings):
+                mark("opening")
+                with closing(Run(old.catalog, dest, "cpu", **options)) as run:
+                    run.archive.points.split = split
+                    run.advance_evaluation([])
+                    drain_run(run, learn=False)
+                    for n in range(5):
+                        mark(f"advance-{n}")
+                        for _ in range(churn):
+                            run.update_learner(8, 8)
+                        mark(f"save-{n}")
+                        with _clock(clocks, "save"):
+                            run.save()
+                        checkpoints.append(run.archive.points.head)
+                    counters = {k: v for k, v in run.timing.counters.items()
+                                if k.endswith(("_written_bytes", "_reused_bytes"))}
+                    phases = [p["phases"] for p in run.timing.publications]
+                mark("verify")
+                points = state.RecoveryPoints(dest)
+                with _clock(clocks, "restore"):
+                    resumed = Run(old.catalog, dest, "cpu", **options)
+                with closing(resumed):
+                    if resumed.archive.generation != 6 or resumed.archive.rejected:
+                        raise ValueError("recovery did not open the newest cut")
+                    last, = resumed.archive.db.execute("SELECT step FROM learning_state").fetchone()
+                    next_step = learner_proof(resumed.learner, resumed.learning_rng, resumed.archive.view,
+                                              last-5*churn+1, last)
+                totals = _checkpoint_bytes(dest, stage, checkpoints[-1])
+                mark("maintenance")
+                with _clock(clocks, "cleanup"):
+                    reclaimed = points.cleanup()
+                if reclaimed is None or points.cleanup() != 0:
+                    raise ValueError("incomplete recovery inventory or repeated cleanup")
+                mark("reopen")
+                with _clock(clocks, "previous"):
+                    points.record(5, require_learner=True)
+                cuts = [(r["inputs"]["roots"], r["step_history"]) for r in checkpoints]
+                current = dict(cuts=cuts, learner=next_step, generation=last)
+                if proof is not None and current != proof:
+                    raise ValueError("recovery layout changed the training evidence")
+                proof = current
+            arms[name] = dict(timing=clocks, checkpoints=phases, counters=counters, inventory=totals,
+                              reclaimed=reclaimed, readings=readings)
+    return dict(case=f"recovery-{churn}", revision=_native.build_revision(), arms=arms, work=proof)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--summarize", action="store_true", help="read three existing installed sizing cuts")
-    parser.add_argument("--cases", nargs="+", choices=("64", "640", "distinct", *SAMPLES), default=["64", "640", "distinct"])
+    parser.add_argument("--cases", nargs="+", choices=("64", "640", "distinct", "recovery-1", "recovery-8", *SAMPLES), default=["64", "640", "distinct"])
     args = parser.parse_args()
     if args.summarize:
         print(json.dumps(summarize(args.output), indent=2))
@@ -404,7 +474,10 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--trial"]:
         folder = Path(sys.argv[2])
         case = sys.argv[3]
-        report = sample(folder, case) if case in SAMPLES else trial(folder, case)
+        if case.startswith("recovery-"):
+            report = recovery_trial(folder, int(case.split("-")[1]))
+        else:
+            report = sample(folder, case) if case in SAMPLES else trial(folder, case)
         with (folder.parent/f'{report["case"]}.json').open("x") as stream:
             json.dump(report, stream, indent=2)
     else:

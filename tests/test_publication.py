@@ -25,17 +25,18 @@ def test_exact_first_publication_is_epoch_local_and_transactional(catalog, tmp_p
     for epoch in (1, 2):
         with closing(_native.Store(":memory:")) as db:
             owner = publication.Publisher(db, snapshot, epoch=epoch)
-            migration.create_history(db)
             if indexed:
                 from oeis_learn import compact
                 db.execute("BEGIN IMMEDIATE")
                 _native.create_evidence_store(db)
+                db.execute("CREATE TABLE selection_history(proposal TEXT PRIMARY KEY,history TEXT)")
                 compact.enable_active(db)
                 _native.install_occurrences(db)
                 db.execute("COMMIT")
             else:
+                migration.create_history(db)
                 db.execute("INSERT INTO historical_audits(id,entry,representative,data) VALUES(?,?,?,?)",
-                       ("historical", SHORT, 1, json.dumps({"structure": BRANCH})))
+                           ("historical", SHORT, 1, json.dumps({"structure": BRANCH})))
 
             def check(*expected):
                 published = {json.loads(value)["structure"]

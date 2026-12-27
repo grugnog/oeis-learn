@@ -162,9 +162,6 @@ def benchmark_window(before, after):
 def benchmark(state, start, end):
     """Compare two immutable recovery points in the same run."""
     import json
-    from contextlib import closing
-    from .archive_reader import immutable_image
-    from .checkpoint_pages import readable
     from .state import RecoveryPoints
 
     if start >= end:
@@ -172,9 +169,8 @@ def benchmark(state, start, end):
     points = RecoveryPoints(state)
 
     def summary(generation):
-        record, _ = points.record(generation, require_learner=False)
-        with readable(points.root / record["work"]) as path, closing(immutable_image(path)) as db:
-            row, = db.execute("SELECT summary FROM training_status").fetchone()
+        with points.publication(generation) as (record, publisher):
+            row, = publisher.db.execute("SELECT summary FROM training_status").fetchone()
             return points.reconcile_clock(record, json.loads(row))
 
     before, after = summary(start), summary(end)

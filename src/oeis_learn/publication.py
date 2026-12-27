@@ -171,7 +171,7 @@ class Publisher:
             if not normalized and self.db.execute("INSERT OR IGNORE INTO fitted_shapes VALUES(?)",
                                (hashlib.sha256(binding["structure"].encode()).digest(),)).rowcount:
                 self.db.execute("UPDATE discovery_totals SET shapes=shapes+1")
-            self.db.execute("INSERT INTO evaluation_sizes VALUES(?,0,0)", (evaluation,))
+            self.db.execute("INSERT INTO evaluation_sizes(evaluation,proposals,verdicts) VALUES(?,0,0)", (evaluation,))
         proposals = sorted(batch["proposals"], key=lambda p: (p["run"], p["cursor"], p["id"]))
         for p in proposals:
             body = compact.project_offer(self.db, p, raw) if projected else encode(p).decode()
@@ -306,18 +306,28 @@ class Publisher:
         # Historical receipts keep all the original paths. Current provenance
         # and replay must never depend on a revoked path to the same execution.
         linked = self.db.proposal_link(bound=True)
-        _, offers, _ = self.db.publication_tables()
         where = f"WHERE p.evaluation=+:evaluation AND {linked}"
         selector = "FROM fitted_proposals p " + where
         params = dict(evaluation=evaluation, verdict=identity)
         survivors = ""
         if self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='revoked_proposals'").fetchone():
             survivors = " AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)"
+        # The exact binding was already authenticated above. Use it once
+        # for every origin in this receipt, including the common point read.
+        if self.db.compact_publication():
+            offers = """SELECT oeis_offer(p.data,p.id,:binding,o.digest,o.payload)
+                FROM fitted_proposals p LEFT JOIN evidence_objects o
+                ON o.kind='offer' AND o.id=json_extract(p.data,'$.body') """
+            params["binding"] = encode(record["binding"]).decode()
+        else:
+            offers = "SELECT p.data FROM fitted_proposals p "
+        point = " AND p.id=+:supporter"
+        first = offers + where if supporting_only else "SELECT 1 " + selector
+        found = self.db.execute(first + survivors + point, dict(params, supporter=supporter)).fetchone()
         # Older snapshots sometimes recorded an attestation of another
         # recipient as the first supporter. Treat a missing link just like a
         # revoked one while preserving the original event in the old image.
-        if not self.db.execute("SELECT 1 " + selector + survivors + " AND p.id=+:supporter",
-                               dict(params, supporter=supporter)).fetchone():
+        if not found:
             if not self.db.execute("SELECT 1 FROM fitted_proposals WHERE id=? AND evaluation=?",
                                    (supporter, evaluation)).fetchone():
                 raise ValueError("missing supporting proposal")
@@ -328,11 +338,11 @@ class Publisher:
             elif supporting_only or surviving_only:
                 raise ValueError("no surviving supporting proposal")
         if supporting_only:
-            where += " AND p.id=+:supporter"
+            where += point
             params.update(supporter=supporter)
         elif surviving_only:
             where += survivors
-        records = self.db.execute(f"SELECT p.data FROM {offers} p " + where, params)
+        records = [found] if supporting_only and found else self.db.execute(offers + where, params)
         proposals = sorted((json.loads(p) for p, in records), key=lambda p: (p["run"], p["cursor"], p["id"]))
         supported = next((p for p in proposals if p["id"] == supporter), None)
         if supported is None:
