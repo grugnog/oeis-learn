@@ -542,6 +542,47 @@ or the held-out workstation cuts. Use a separate volume with enough
 measured space for temporary growth and both recovery sets before
 attempting the larger direct comparison.
 
+#### Long-position cuts
+
+Two small [installed comparisons](quickstart.md#compare-long-histories-on-cpu)
+used the same 64 signed, 5,000-position results as the large control.
+SQLite ran first at 64 events, Parquet first at 640. Each arm imported
+directly, installed its own save, reopened it, exported and reviewed
+history, published again and matched the other arm's replay and next
+learner step. The temporary control hashes full rows before dropping the
+position array from its private SQL ranking index. Its files never
+supply either candidate. Local tests compared the resulting pins with
+the ordinary expanded importer on 65 repeated events and separately on
+five events with one missing original.
+
+| Allocated first discovery image | 64 events | 640 events | Additional bytes per event |
+| --- | ---: | ---: | ---: |
+| Compact SQLite | 1,112 KiB | 1,500 KiB | 690 |
+| SQLite with sharded Parquet | 996 KiB | 1,396 KiB | 711 |
+
+Format 6 grew by 548 bytes per additional event. Installed bytes
+including rollback and both saves grew by 2,617 and 2,510 bytes per event
+respectively. The first-image advantage of the hybrid fell from 116 to
+104 KiB. Shard and page allocation boundaries matter on these small
+cuts. Do not extrapolate the percentage savings.
+
+As a sensitivity check, extending only the first-image slopes to 401,000
+events gives about 265 and 273 MiB against a measured 213 MiB format-6
+source. Both would miss the raw storage goal. Block boundaries, different
+history availability and the exceptionally high reuse make this a poor
+predictor of the full comparison. The combined two-cut run took 103 s
+including setup and independent checks. Multiplying that blended cost
+by 401,000 / 704 gives 16 hours, with fixed setup charged repeatedly.
+This illustrates the risk of a long study. It does not estimate migration
+time or bound peak storage.
+
+These are development observations with the native wheel at `fc0fe4cf`.
+The subsequent changes record control peak separately, carry the
+independent rank digest through the summary and reject redirected pages.
+The small runs recorded process visibility gaps for child file descriptors.
+Repeat on the pinned wheel with an intermediate cut before estimating a
+safe volume or requesting the long run. T127 remains open.
+
 ### Feasibility before choosing a layout
 
 An isolated CPU run used the existing staged importer, one worker and a

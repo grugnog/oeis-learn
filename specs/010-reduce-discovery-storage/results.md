@@ -27,7 +27,7 @@ its complete dependencies and producer for rollback.
 | --- | --- | --- |
 | Imported history | Linked occurrences, compact references and exact template keys remove repeated data. Ordered export, review, withdrawals, reactivation, scoring and the next update agreed on local fixtures. | Keep the direct candidates on disposable copies pending real-source sizing. |
 | Frequent operations | [64 measured pairs](import.md#operation-costs-after-normalization) reproduced the same work. Saves were faster on long repeated histories. Reads remained slower. Repeated learner updates cost 6–7% more CPU. | Keep the expanded control available. No training speed claim. |
-| Review | [Rechecking the 9,049-event sample](import.md#correcting-the-full-review-scan) after eliminating repeated scans took 10.71 s on SQLite and 55.46 s with Parquet. Both still exceed the earlier 5.50 s and 37.14 s. | Keep the indexed lookups. No storage allowance for the read regression. |
+| Review | [Projected reads on long histories](#t127--historical-review) improved both ordered and shuffled lookups. [Rechecking the 9,049-event sample](import.md#correcting-the-full-review-scan) after eliminating repeated scans took 10.71 s on SQLite and 55.46 s with Parquet. Both still exceed the earlier 5.50 s and 37.14 s. | Keep the indexed lookups. No storage allowance for the read regression. |
 | Additional visible result cache | Shared pages already avoided every repeated guest call. Another store increased initial screen cost by 0.4–0.9 ms. | Leave the extra cache out. See the [restart trial](live.md#visible-results-after-restart). |
 | Recovery | Both copies restored. Allocation increased by 6–9% at the incremental save peak in the split trial. | Hold the optional change under SC-006. Verify the entire prefix on each restore. |
 | Template counts | The [seed matrix](validation.md#held-out-synthetic-counts) passed 44 cells. Six actual-draw runs agreed on training and replay. | Exact by default. An estimate would lose exact new membership and can decrease. Require separate reporting approval. |
@@ -358,6 +358,46 @@ process high-water marks were 79.4 and 86.8 MiB. No block outputs were
 observed. This is a small in-memory working set. The difference between
 these two fresh-process timings is inconclusive. Larger-scale spill and
 startup costs remain open under the [measurement contract](contracts/measurement.md#sqlite-and-parquet).
+
+## T127 — Historical review
+
+A point review needs the original, binding and decision. The Parquet
+reader now skips the stored guest, publication, proposal and export
+envelope. A reader may retain the last projected Arrow group up to
+4 MiB. Shard replacement, eviction or reader closure invalidates the
+projection. Each request rechecks the file identity, block metadata
+and SQL fields and produces independent mutable Python data. Export,
+reactivation and verification still read complete evidence. Both
+compact readers now reject an occurrence index that redirects a page
+request to a valid neighbouring slot.
+
+An isolated CPU check compared the `fc0fe4cf` wheel with the changed
+Python reader against one sealed 640-event Parquet publication. Each
+event covered 5,000 signed positions. The publication used 128 rows per
+group and two groups per shard. On one pinned core, first validate
+each audit against the digest of the corresponding full record's
+key, data and decision. Then time three passes per pattern and report
+the median pass mean. The shuffled pass uses a seed-47 sample without
+replacement. The repeated pass uses ordinal 5.
+
+| Request pattern | Previous ms per audit | Projected ms per audit |
+| --- | ---: | ---: |
+| Ordered | 3.64 | 0.54 |
+| Shuffled | 3.81 | 1.95 |
+| Repeated | 3.47 | 0.39 |
+
+The previous build ran first. These development measurements isolate
+review only. They do not establish a sustained speedup, donor performance
+or parity with compact SQLite. The [two installed cuts](capacity.md#long-position-cuts)
+also show why comparing gross size alone can be misleading. Repeat the
+reader study in both orders on pinned wheels, with the [operation
+probe](quickstart.md#check-individual-training-operations) covering
+eviction and random donor access.
+
+The focused local reader, control and sizing tests passed. The local
+build environment disconnected during the release rebuild. Full local
+validation, repeated release timings and representative cuts remain
+open under T187 and T188.
 
 ## Installed validation
 

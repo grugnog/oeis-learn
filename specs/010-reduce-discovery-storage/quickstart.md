@@ -103,6 +103,44 @@ its name under `--cases` and use a new directory.
   interpretation. See the [sizing analysis](capacity.md#sizing-installed-format-6-samples).
   The results cannot establish a workstation fit or authorize a conversion.
 
+## Compare long histories on CPU
+
+Use a fresh private directory, an installed CPU wheel, PyArrow, the test
+fixtures and Linux procfs. This exercise builds synthetic format-6 sources
+without opening a live save. Start with the small cuts.
+
+```bash
+export PYTHONPATH="$PWD/tests${PYTHONPATH:+:$PYTHONPATH}"
+python -m scripts.profile_storage "$fresh_directory" --long-positions 64 640 2048
+python -m scripts.storage_peak "$fresh_directory" --summarize \
+  --cases long-64 long-640 long-2048
+```
+
+Each fixture repeats the same 64 signed results with 5,000 checked
+positions. The arguments count events. The ordinary importer supplies
+the target decisions. The diagnostic streams its complete records and
+hashes every position. Its temporary ranking table omits the position
+array. It publishes no control save. The control's scratch peak and
+elapsed time are recorded separately in `control` in each `*-inputs.json`.
+
+Both layouts start from the same authenticated source. Each uses one
+worker, at most 128 rows per group and two groups per shard. The first
+layout alternates by cut size. Each arm writes a separate diagnostic
+file after teardown. Use only the completed `long-<count>.json` for
+comparison. It requires equal ordered records, decisions, review queue
+and inputs, roots, replay, receipts, donor selections and next update.
+The summary shows the first discovery image, the newest one after the
+next save, both resident totals and the peak above the initial allocation.
+Its marginal bytes per event compare the smallest and largest supplied
+cuts. Keep raw samples and process visibility warnings.
+
+The optional 40,100 and 401,000 event cuts contain 482 and 4,820
+occurrences with missing rewrite history respectively. They are separate
+long studies. Check [duration and disk headroom](capacity.md#long-position-cuts)
+before scheduling either. The position distribution probe samples at most
+2,048 evenly spaced row IDs. All evidence and ordering checks cover every
+event. These repeated cases cannot establish a fit for the workstation.
+
 ## Compare real format-6 samples and trace HIP
 
 Stop the format-6 writer. Keep the workstation idle through both stages.

@@ -65,6 +65,15 @@ writer. Preserve the operator hold on adoption and full migration.
   Check the segment and slot, then read identity and selection columns only.
   Retain a small per-reader set of authenticated file handles. Full checks
   and unbound reads still need complete evidence.
+* For [T127 on long histories](quickstart.md#compare-long-histories-on-cpu),
+  load only review dependencies for the requested occurrence. Reuse at
+  most one authenticated Arrow projection per reader within a 4 MiB
+  buffer budget. Larger groups still work without retention. Bind
+  requested ordinals to indexed slots, recheck the segment and projection
+  on every access, and always verify the full stream on activation.
+  Compare against the previous release wheel at `fc0fe4cf` and compact
+  SQLite. Keep control digesting, audit ordering and learner parity
+  independent of candidate storage.
 * Apply membership deltas to (entry, structure) choices in draw order,
   including origins changed by revocations. Maintain both qualification
   maxima over **all** live supports on the writer. Recompute on loss,
