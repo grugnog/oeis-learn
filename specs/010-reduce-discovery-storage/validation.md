@@ -11,8 +11,10 @@ the existing data. Neither is a request to rerun the workstation. The
 allows isolated CPU sizing, import and recovery on disposable copies
 (approved 2026-12-26). On 2026-12-27 the operator also approved the
 [isolated CPU comparison](import.md#sharded-pilot) of sharded Parquet
-and SQLite against SQLite alone. Training comparisons, release timing,
-adoption and production migration remain on hold. Import needs separate fit, parity, install and timing
+and SQLite against SQLite alone. The [operation probe](quickstart.md#check-individual-training-operations)
+adds the requested local CPU timings for individual operations. Sustained
+training comparisons, release timing, adoption and production migration
+remain on hold. Import needs separate fit, parity, install and timing
 evidence. Check live performance, reporting and recovery independently.
 
 ### Which evidence carries forward
@@ -30,7 +32,7 @@ adds the missing direct comparisons and release checks.
 | Check | Local evidence | Outstanding decision or proof |
 | --- | --- | --- |
 | Import capacity | [Workstation census, CPU imports, scratch and forecast](capacity.md) and `tests/test_migration_capacity.py` | Remeasure the chosen format at each scale, with every copy, index, rollback and next save. |
-| Import correctness | `tests/test_storage_parity.py` drives legacy and live readers. `tests/test_storage_conversion.py` checks approved v1 retry, two physical SQLite rewrites and two separate activations. | T088 still needs a direct import with interrupted v2 resume, independent restore, two same-policy compactions and a separate catalog activation on the resulting save. |
+| Import correctness | [Compact CPU fixtures](import.md#repacking-and-reactivation) cover the direct source, interrupted resume, approved retry, two same-policy repacks and a new catalog epoch on both installed layouts. | Repeat on any replacement engine. Verify operational rollback and historical portability on authorized cuts. |
 | Recovery | [Standalone pairs and trial inventory](recovery.md), moved review saves, replay, scoring, independent damage and fallback | Repeat every fault on any compact or split representation. T116 still needs authorized isolated comparisons before selecting or removing trials. |
 | Training and reporting | `tests/test_storage_comparison.py` checks independent receipts, replay, CPU attribution, ordinary decoded arrivals, retry, scope and malformed inputs. `tests/test_variety_observer.py` checks a disposable transition and resumed draws. | Small synthetic cases cannot qualify production demand. T073–T074 own operator activation. The current exact default remains in force. |
 | Release | [Independent component decisions](contracts/measurement.md#release-decision-record), including missing and inconclusive evidence | Apply to the selected combination and repeat the relevant fault checks. There is no release decision on these controls alone. |
@@ -43,8 +45,14 @@ exercise page boundaries. A separate rowid test covers both signed
 endpoints, gaps and a later page changed after the first row was read.
 The native SQL cursor can spool the result before returning. Limit
 the query itself and resume by ordinal. Count the first verified
-receipt and all later lookups separately. Reuse these checks on the
-future native reader for later Spec 010 activations in T040.
+receipt and all later lookups separately.
+
+T040 exercises the installed resolver through a later epoch with three
+new proposals, four recipients, a withdrawal and pre-existing historical
+audits. Check each origin and recipient in order, count the historical
+links only once in the next activation, and check every review position
+with two-row pages. [First-page observations](import.md#sampled-peak-storage)
+isolate cursor work from opening and authenticating the save.
 
 ### Local checks, 2026-12-26 to 2026-12-27 UTC
 

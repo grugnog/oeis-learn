@@ -493,11 +493,9 @@ A second test creates a real archived simplification, injects an
 incorrect normalization after install and carries the resulting
 revocation and repair into an extended catalog. Revocation is generated
 after installation because format 6 has no revocation table. The test
-replays the witness after activation. The control activation writer
-is still used for this next epoch. `tests/test_storage_conversion.py`
-rewrites the installed SQLite pages twice on copies and checks all
-logical records, positions and opening state. These are physical
-rewrite tests, separate from a release repack command.
+replays the witness after activation. The original experiment used
+the control writer for that next epoch. [The follow-up](#repacking-and-reactivation)
+uses the embedded writer and an independent control on the same cut.
 
 Faults cover pre-sync, post-sync, rename, uncommitted indexes, committed
 cuts, pre-seal and pre-activation. Tests reject changed pins, projections,
@@ -715,11 +713,162 @@ choosing a layout, measure how often bodies repeat, how often each
 reader runs and the peak space needed while the stage, rollback,
 work and recovery files coexist.
 
+## Repacking and reactivation
+
+The CPU pilot at `dbb764b5` keeps compact SQLite in the lead. The
+control importer still supplies an independent check of the new
+publication. Both SQLite and the sharded hybrid use the same active
+tables. The layout selection and migration CLI remain on hold.
+
+### Same policy
+
+`oeis_learn.repack.repack` takes a stopped directory and a fresh
+destination. It holds the producer lock for reading, hashes the source
+inventory and checks each retained generation. The two standalone work
+images can be rewritten individually with `VACUUM INTO`. The output is
+private until the final verification, directory sync and rename.
+Failure or loss of space before publication leaves the source usable.
+
+The Rust verifier hashes schema definitions and ordered SQL values with
+their storage classes, including implicit row IDs. Tables without row IDs
+use primary-key order. A change in cursor positions, including any
+renumbering by SQLite, rejects the rewrite. Each new marker still names
+its own learner, generation and exact parent. Older compressed ranges,
+scoring exports, external evidence and the request inbox travel with the
+copy. A finite review authenticates a specific work-file digest. Its
+referenced image stays byte-identical even if this prevents reclaiming
+space. A test issues a request, advances the head, repacks and starts
+that request on the copy.
+
+The tests change the page size twice and compare the opening state,
+ordered records and continuation. They exercise a trained update, three
+generations including archived scoring and replay, fallback after damage,
+interruption before publication and insufficient capacity. The ordinary
+working database and companions are copied. The measured operation
+rewrites the two standalone recovery images. It does not compress a
+second copy of every earlier generation.
+
+### New catalog
+
+The staged writer now uses the target epoch and inherits the block list,
+rejected rewrite witnesses and required repairs before checking a resumed
+prefix. The activation must still pass the normal drain checks. Inputs
+come from the installed reader in ordinal order. Coverage receipts stay
+distinct from explicit format-6 positions, including an absent list and
+an empty list. Reusable origins can have several recipient verdicts.
+A proposal and recipient identify each link. The first reusable recipient
+carries the selection for that proposal. The comparison owner is separate
+and can have lost support. The SQL projection retains its original link
+for review and quarantine.
+
+A native count joins live origins to their recipient counts. Earlier
+re-attestations already have historical rows and never enter the product
+again. Tests compare current and historical counts over two activations.
+They check withdrawal, review order, the matching decision roots and
+unchanged original facts. Another test carries the original 10,001
+matches into a 10,003-term target. The four former successes initially
+receive no current credit. Review records a mismatch at index 10,002
+without rewriting the earlier successes.
+
+A staged activation retains the previous migration receipt, prompt files,
+all committed generations, scoring data, inbox and transitive rollback
+assets. The tests remove the previous installation and stage and replay
+the earlier generation from the retained copy. This requires its normal
+catalog. A missing earlier archive blocks installation. Every extra copy
+is charged, including in subsequent epochs. Long-chain retention and
+reclamation still need a separate decision.
+
+## Sampled peak storage
+
+The [CPU command](quickstart.md#observe-compact-saves-on-cpu) ran once per
+case on 2026-12-27 UTC using the installed release wheel at `dbb764b5`,
+before the full suites. A single checking worker prepared groups of
+64 records with two groups per commit. The 64 and 640 cuts share 64
+distinct 5,000-term histories. The third cut has 301 mostly distinct
+short attempts, of which one was pending. All inputs were synthetic.
+
+Each cut starts with the source, original catalog and the test's extended
+catalog on one device. The original and private stage remain present for
+the independent restore, worker drain, learner update and next save.
+The extra space below is the maximum sampled file allocation over the
+opening cut through each milestone. The save column isolates the increase
+over the instant before the save. Figures are MiB.
+
+| Events | Opening | Extra through preview | Extra through install | Save alone | Extra through next save | Total through next save | Device free-space drop through next save |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 16.43 | 4.61 | 17.73 | 2.79 | 25.12 | 41.55 | 27.44 |
+| 640 | 16.73 | 8.67 | 22.34 | 6.37 | 33.36 | 50.09 | 33.40 |
+| 301 | 8.23 | 9.21 | 22.48 | 6.45 | 27.77 | 36.00 | 27.94 |
+
+The first two columns of sizes below sum the **logical sizes of the
+two standalone SQLite recovery images**, in KiB. Each repack proceeds
+to a fresh directory, leaving earlier copies available. The extra MiB
+for each operation use that operation's own opening cut. Catalog
+activation includes the later preview and approved installation. The
+final peak includes the initial inputs, two stages, the installed
+save, both maintenance copies and the new epoch.
+
+| Events | Before KiB | After first KiB | Reduction | Extra first copy MiB | Extra second copy MiB | Extra activation MiB | Total peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 2,752 | 2,740 | 0.44% | 18.10 | 18.10 | 25.12 | 100.45 |
+| 640 | 5,744 | 5,620 | 2.16% | 22.67 | 22.67 | 32.83 | 123.74 |
+| 301 | 6,100 | 6,052 | 0.79% | 20.64 | 20.63 | 31.61 | 108.09 |
+
+The second repack saved zero additional image bytes in all three cases.
+Do not schedule routine repacks on the strength of these cuts. An older
+fragmented image may behave differently. At the 640-event peak the two
+disposable repacks alone occupied 45.34 MiB. The new epoch occupied
+25.17 MiB including retained rollback data. An unlinked file added
+2.90 MiB. Removing test copies from a forecast requires an explicit
+retirement policy and proof that readers no longer need them.
+
+Finishing the pending fit added 64, 64 and one live recipient occurrence
+respectively. Extending every catalog by one term left 128, 704 and 302
+occurrences pending, including 3,520,000 compatible prefix pairs on the
+largest cut. First-page results cover only the first 16 occurrences
+after authentication and opening. Five uninstrumented requests per case
+were followed by one separate Python allocation measurement with a block
+counter. All read one block. These narrow timings describe cursor cost
+and do not establish training throughput.
+
+| Events | First-page median ms | Range ms | Traced Python peak MiB | Extra sampled file bytes during page reads |
+| --- | ---: | ---: | ---: | ---: |
+| 64 | 117.4 | 108.9–233.3 | 19.18 | 0 |
+| 640 | 151.1 | 133.6–309.9 | 19.21 | 0 |
+| 301 | 57.4 | 55.9–63.9 | 2.68 | 0 |
+
+A tenfold increase in occurrences barely changed opening-page Python
+allocation. This excludes native memory and the scratch needed to open
+the save. The 640-event and 301-event reopens already held unlinked
+scratch matching a full work image, 2.90 and 3.02 MiB respectively.
+Charge that space when another consumer is opened.
+
+### Confidence and limits
+
+An independent process polled the named trees and Linux process family,
+including restore children and open deleted files under the private
+roots. It counted allocated blocks once per device and inode and
+sampled at phase boundaries. Python and SQLite used the private scratch
+directory. Directory metadata, shared extents and very short allocations
+can escape that count. Polling waited 10 ms between scans. The longest
+intervals reached 124, 161 and 74 ms. On the 64-event cut one name
+vanished during each of the highest install and save samples. The
+independent device counter includes unrelated writes. Treat these as
+sampled observations with uncertainty.
+
+The forecast now charges the recoverable private SQLite image alongside
+the independent copy through indexing and sealing. The old conservative
+sensitivity model gave next-save upper scenarios of 171.83, 986.36 and
+139.72 MiB. All three forecasts still reported `unknown`. In particular,
+the 640-event scenario exceeded observed extra allocation by almost
+30 times. Do not use this difference as a blanket discount or as
+evidence of full-workstation fit. Measure the distribution on authorized
+subsets and separate distinct proof cost from repeat cost before scaling.
+
 ## Remaining evidence
 
-T022 still holds training comparisons and selection. Finish compact
-repack and later activation, long-chain replay, scoring, pinning and
-safe reclamation before rollout. A measured device peak through the next
-save must include both compact scratch images, journals, sort space,
-the original save, staged and installed assets, and transient copies.
-The tested cuts give no production duration or full-device fit claim.
+T022 still holds training comparisons and selection. Qualify the release
+engine, long-chain historical reads, rollback under the producing build,
+repair and safe reclamation. Confirm peak allocation on the intended
+devices with representative held-out cuts and a measured training horizon.
+These CPU results give no production duration or full-device fit claim.

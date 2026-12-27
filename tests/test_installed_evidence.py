@@ -10,7 +10,7 @@ import pytest
 
 from fixtures.format6 import stopped
 from fixtures.storage_oracle import capture, compare, inventory, verify_format6_import
-from oeis_learn import _native, listing, migration, related, review, state
+from oeis_learn import _native, evidence_store, listing, migration, related, review, state
 from oeis_learn.run import Run
 from oeis_learn.migration_checks import Checker
 from oeis_learn.tested import encode
@@ -42,21 +42,29 @@ def opening(old, path):
         inputs = [service._input(key) for key, *_ in order]
         for verdict, proposal in run.archive.db.execute("SELECT verdict,proposal FROM attested_links ORDER BY audit"):
             inputs.append(service._input(f"current/{verdict}/{proposal}"))
-        inputs.extend(run.archive.donor_parent(*key) for key in run.archive.view.support)
+        # Imported donors need just their own selection, even on a hybrid save.
+        with patch.object(evidence_store, "_read_block", wraps=evidence_store._read_block) as reads:
+            for key in run.archive.view.support:
+                reads.reset_mock()
+                inputs.append(run.archive.donor_parent(*key))
+                assert reads.call_count <= 1
+                if reads.called:
+                    assert len(reads.call_args.kwargs["slots"]) == 1
         options = SimpleNamespace(category="qualified", tier=None, catalog=None,
                                   include_keyword=None, exclude_keyword=None)
-        with patch("oeis_learn.evidence_store.Reader.page", side_effect=AssertionError("unrelated shard")):
+        # Keep offline verification out of the live read, update and save path.
+        with patch.object(evidence_store, "_read_block", side_effect=AssertionError("decoded historical block")):
             db = run.archive.db
             inputs.append(list(listing.program_rows(db, run.archive.publisher.generation, options, None)))
             inputs.append(related._archive_donors(db, run.archive.snapshot))
             inputs.extend(run.archive.publisher.verdict(key) for key in run.archive.view.support.values())
-        before = run.learner.writer.version
-        run.update_learner(8, 8)
-        assert run.learner.writer.version > before
-        # Compare the same admission boundary. A worker can finish the
-        # outstanding fit on either side of an ordinary shutdown save.
-        with patch.object(run, "collect_results", return_value=0):
-            run.save()
+            before = run.learner.writer.version
+            run.update_learner(8, 8)
+            assert run.learner.writer.version > before
+            # Compare the same admission boundary. A worker can finish the
+            # outstanding fit on either side of an ordinary shutdown save.
+            with patch.object(run, "collect_results", return_value=0):
+                run.save()
     with migration._read(path) as saved:
         return (events, order, inputs, saved.publisher.verify(), migration._continuation(saved.bundle))
 
@@ -198,8 +206,25 @@ def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch, layout)
     old = stopped(catalog, tmp_path, length=64, simplified=True)
     args = old.state, old.catalog, tmp_path/"installed"
     stage = tmp_path/"stage"
-    report = migration.migrate(*args, stage=stage, layout=layout, rows=2, shard_groups=1, workers=2)
-    migration.migrate(*args, report["digest"], stage=stage)
+
+    def interrupt(phase):
+        if phase == "committed":
+            raise InterruptedError
+
+    frozen = inventory(old.state)
+    settings = dict(stage=stage, layout=layout, rows=2, shard_groups=1, workers=2)
+    with patch.object(migration, "_rebuild", side_effect=AssertionError("expanded intermediate")):
+        with pytest.raises(InterruptedError):
+            migration.migrate(*args, **settings, fault=interrupt)
+        report = migration.migrate(*args, **settings, resume=True)
+        sealed = inventory(stage)
+        with patch.object(migration, "_prepare", side_effect=AssertionError("rebuilt approved stage")):
+            for _ in range(2):
+                migration.migrate(*args, report["digest"], stage=stage)
+    assert frozen == inventory(old.state) and sealed == inventory(stage)
+    with migration._read(old.state) as source, migration._read(args[-1]) as installed:
+        verify_format6_import(capture(source), export(installed))
+
     entry = "A000001"
     padded = "(program (return (add $index (int 0))))"
     normalize = _native.normalize
@@ -238,10 +263,6 @@ def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch, layout)
     control = tmp_path/"reference"
     baseline = migration.migrate(args[-1], new, control, previous_catalog=old.catalog)
     migration.migrate(args[-1], new, control, baseline["digest"], previous_catalog=old.catalog)
-
-    def interrupt(phase):
-        if phase == "committed":
-            raise InterruptedError
 
     options = dict(stage=stage, previous_catalog=old.catalog, layout=layout, rows=2, shard_groups=1)
     with pytest.raises(InterruptedError):

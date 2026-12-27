@@ -3,16 +3,17 @@
 ## Status on 2026-12-27
 
 **Keep format 6.** The [direct-import controls](import.md) establish
-source accounting, verified restart and independent installation of
-both candidate layouts on small CPU fixtures. Production migration,
-selection and training changes remain on hold.
+source accounting, verified restart, installation, repacking and
+catalog reactivation on small CPU fixtures. Compact SQLite leads the
+comparison. Production migration, selection and training changes
+remain on hold.
 
 | Decision | Evidence and remaining work |
 | --- | --- |
-| Writer | Both integrated writers passed the installed-reader and next-step tests. The native reader and range digests protect ordering and SQL publication. The reference checker still supplies decisions. Native preparation, release repack and compact reactivation remain open. |
+| Writer | Both integrated writers passed the installed-reader and next-step tests. The native reader and range digests protect ordering and SQL publication. The reference checker still supplies decisions. Both layouts passed the [maintenance and activation checks](import.md#repacking-and-reactivation). Native proof preparation and release qualification remain open. |
 | SQLite and Parquet | [Compacting the active tables](import.md#compact-comparison) reduced installed allocation by 21.0–29.6% relative to the previous integrated builds. The additional hybrid saving was 8.8% on distinct inputs and 1.8% with repeated results. SQLite had faster donor, point and review reads in every pair. |
 | DuckDB | Optional read-only checks on frozen copies matched the SQLite reader, including pending cases and multi-origin support. Duplicate joins and stale inventories failed closed. Startup, scan and spill costs remain unmeasured. No runtime dependency or adoption. |
-| Recovery | Installed saves passed independent fallback, relocation and stopped profile capture. Test long-lived pins, repair, scoring and reclamation across rotated generations before rollout. |
+| Recovery | Installed saves passed independent fallback, relocation, stopped profile capture and historical scoring across three generations. Test long-lived pins, repair and safe reclamation before rollout. |
 | Release | The [v2 ledger](contracts/measurement.md#release-decision-record) rejects an incomplete, stale or substituted migration report. Its positive test uses constructed records. T082 requires a real, approved full conversion and cold restore, measured once and referenced by both training reviews. |
 
 ## What the CPU timings establish
@@ -52,7 +53,38 @@ as the control and defer selection until the real occurrence mix,
 read frequency and peak are measured.
 See [paired timings and distributions](import.md#read-and-write-costs).
 
+## Maintenance and peak storage
+
+The [three SQLite trials](import.md#sampled-peak-storage) at `dbb764b5`
+retained the source, the approved stage, the installed save and both
+catalogs. The highest observed extra allocation through the next trained
+save was 33.36 MiB on 640 repeated events. Keeping two additional
+maintenance copies and installing the next epoch brought the total
+to 123.74 MiB on that cut, including open deleted files. A page of 16
+records read one block at both 64 and 640 events after opening the save.
+
+The first rewrite saved 0.44–2.16% of the two standalone database
+images. A second saved nothing further. Keep repacking available for
+offline tests and avoid periodic rewrites on this evidence. The useful
+next experiment is to measure overlapping copies and distinct proof
+costs on representative subsets. Keep both independent restart points
+and every historical record recoverable.
+
+The observations are sampled lower bounds from one synthetic run per
+case. All three forecasts still classify fit as unknown. The 640-event
+upper scenario was nearly 30 times the observed extra space through the
+next save. A single multiplier cannot safely forecast production demand.
+
 ## Installed validation
+
+At `dbb764b5` the installed CPU wheel passed the command checks and
+the standalone guest check from outside the checkout. The locked
+offline workspace passed 135 Rust tests. The PyO3 build also passed
+the focused verifier test for sparse row IDs and SQL storage classes.
+Pytest passed 1,209 parallel cases, 45 serial cases, one offline AMD
+compilation and five interpreted kernels, or 1,260 cases in total.
+The optional DuckDB and Parquet dependencies were present. Triton
+warned about its future fusion default. No HIP device was used.
 
 The CPU release wheel at `8f51c92f` passed the CLI checks and the
 installed-guest check from outside the checkout. Cargo passed 135
@@ -72,9 +104,9 @@ CPU evidence comparison with SQLite as the control. Training comparisons,
 layout selection, release qualification, production migration and HIP
 runs remain on hold.
 
-Finish T088 on each viable arm with the selected compact repack and
-later activation writer. Preserve the installed tests and verify full
-reporting, independent historical reads and rollback under the original
-producer. Then qualify the 401,000-event fixture and held-out cuts. File peaks need their full device charges
-through the next save. Absolute time through first cold restore remains
-unknown. A useful provisional comparison cannot substitute for T082.
+Repeat the small direct chain on any replacement writer or layout.
+Verify full reporting, independent historical reads and rollback under
+the original producer. Before scaling, check the capacity model on
+representative cuts. The 401,000-event fixture and held-out cuts still
+need device measurements through the next save. Absolute time through
+first cold restore remains unknown. T082 requires a separate decision.

@@ -11,8 +11,10 @@ available. The [installed comparison](import.md#installed-publication)
 runs direct format-6 import and recovery on disposable CPU inputs.
 It compares the same compact SQLite publication with either SQLite
 evidence or immutable Parquet shards. It includes active receipt,
-donor and replay checks. The five-second probe is historical. The release CLI examples for compact
-migration, resume and the reporting transition describe future work.
+donor and replay checks. The [peak storage exercise](#observe-compact-saves-on-cpu)
+adds repack and catalog activation. The five-second probe is historical.
+The release CLI examples for compact migration, resume and the reporting
+transition describe future work.
 Do not run the comparison matrix or a production conversion from this guide
 while their prerequisites are outstanding.
 
@@ -37,6 +39,59 @@ pairs. Expect the same-build upper elapsed ratio to exceed 1.03 even
 though its geometric mean is below 1.00. Compare to the [reference
 observations](research.md). Exact local timings vary. The probes establish
 neither full-save performance nor capacity.
+
+## Observe compact saves on CPU
+
+Use the installed release wheel with the test dependencies on Linux.
+Keep tests and other benchmarks idle during collection. Give this
+command a new directory on the device to measure.
+
+```bash
+PYTHONPATH="$PWD/tests${PYTHONPATH:+:$PYTHONPATH}" \
+  python -m scripts.storage_peak "$fresh_directory"
+```
+
+The driver creates disposable format-6 saves and catalogs. It runs
+compact SQLite on 64 and 640 occurrences of long results, then 301
+mostly distinct short ones. Each case uses a separate interpreter
+with private SQLite and Python scratch. The output directory retains
+one JSON report per completed case. Use `--cases distinct` or
+`--cases 64 640` with a fresh directory for a subset.
+
+Read the per-device values in `readings`. Each phase records the
+first, highest and last sampled allocation. `additional` is relative
+to the start of that phase. To calculate the peak of several phases,
+take the largest simultaneous allocation and subtract the starting
+allocation once. The two repacks keep their predecessors for this
+test. [Interpretation and limitations](import.md#sampled-peak-storage)
+cover short-lived files and the separate free-space observation.
+No operator save, migration approval or HIP run is required.
+
+## Check individual training operations
+
+Use the installed CPU wheel and the same isolated setup as the peak
+exercise. Run the [operation probe](operation_probe.py) with no other
+tests running. On Linux, `taskset -c` can keep both arms on one available
+CPU. Set `fresh_directory` to a new output path.
+
+```bash
+PYTHONPATH="$PWD/tests:$PWD${PYTHONPATH:+:$PYTHONPATH}" \
+  python specs/010-reduce-discovery-storage/operation_probe.py "$fresh_directory"
+```
+
+Both writers import the original format-6 source independently. The
+reference is the same build's expanded writer. Use it only on disposable
+synthetic subsets. The command never takes an operator save. A new
+copy opens for every arm. Pair zero is a warm-up and each subsequent
+pair reverses the order. The default is eight measured pairs per case.
+Run more pairs with `--pairs` and an even count.
+
+Each result file contains the two work digests and individual wall and
+process CPU nanoseconds in `wall_cpu_ns`. Check for the complete set of
+pairs. Compare each operation within each fixture, reporting both orders
+and the tail. Historical review and donor selection exercise different
+reads. Keep them separate. The probe excludes solver and worker time
+and cannot estimate sustained training rates.
 
 ## Establish the comparison inputs
 

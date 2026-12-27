@@ -132,7 +132,7 @@ FR-010–011, FR-013, SC-001–002, SC-004–005, SC-009).
 - [ ] T037 [US2] Persist atomic chunk state, cursor, counts, append eligibility, digests, WAL checkpoints and restartable phases in `crates/oeis-core/src/discovery/migration/chunk.rs` per [data-model.md](data-model.md#stage) `Stage.chunk`.
 - [ ] T038 [US2] Bind format-6 source, producer, target policy, engine, selected layout, codecs and exact segment inventory in `src/oeis_learn/migration_stage.py` per [Stage](data-model.md#stage). Authenticate each resumed range. Reject v1 approvals, partial previews and cross-arm substitution before writes.
 - [ ] T039 [US2] Integrate direct staged preview, explicit resume, independent validation, approved installation and retry in `src/oeis_learn/migration.py` and `src/oeis_learn/cli.py`. Verify rollback to untouched format 6 with its producing build. Reject incompatible migration inputs early.
-- [ ] T040 [US2] Support subsequent catalog activation from **Spec 010** in `crates/oeis-core/src/discovery/migration/current.rs` and `src/oeis_learn/migration.py`. Reuse the selected resolver for maintenance and bounded ordinal reads. Retain requests and attempts outside the verdict stream. Check first-page work and scratch at 1× and 10×, and repeat T114. Exclude any converter for Spec 008 or 009 saves.
+- [X] T040 [US2] Support subsequent catalog activation from **Spec 010** in `crates/oeis-core/src/discovery/migration/current.rs` and `src/oeis_learn/migration.py`. Reuse the selected resolver for maintenance and bounded ordinal reads. Retain requests and attempts outside the verdict stream. Check first-page work and scratch at 1× and 10×, and repeat T114. Exclude any converter for Spec 008 or 009 saves.
 - [ ] T041 [US2] Resolve compact histories, replay, dependencies and watermarks in `src/oeis_learn/state.py`, `src/oeis_learn/review.py`, `src/oeis_learn/rewrite_failures.py` and `crates/oeis-core/src/discovery/review.rs`.
 - [ ] T042 [US2] Bind review ordering to the exact verified cut and mode in `crates/oeis-core/src/discovery/review.rs` and `src/oeis_learn/review.py` per [data-model.md](data-model.md#revieworder) `ReviewOrder.cut` and `ReviewOrder.page`. Compare repeated sorts with one reusable order per cut.
 - [ ] T043 [US2] Record the [layout comparison](plan.md#layout-decision) and the independent engine decision in `specs/010-reduce-discovery-storage/import.md`. Require T088, T120–T125, T127–T128 and the relevant recovery controls on matched format-6 cuts. Report the optional T126 result separately. Publish raw and adjusted bytes, phase costs, absolute duration forecast, early/late rates, cold reads, restore roots, peak and next-save margins. Preserve exclusions and unknowns. Hold selection for T022 and operator authorization.
@@ -331,16 +331,18 @@ exercise existing supported formats and disposable trials. T090 includes
 No candidate has passed a performance or deployment gate. Carry these
 checks into the named implementation tasks on each new layout.
 
-- **T088** now exercises two direct, installed layouts on small synthetic
-  inputs through T134–T136. This includes committed restart, exact apply
-  retry, the next learner update, independent recovery, two SQLite page
-  rewrites and later activation carrying a real revoked witness. Keep
-  the gate open for the complete selected-format repack and activation
-  chain under T037–T042. Page rewrites on test copies and an activation
-  that writes the control format do not qualify that chain.
-- **T114** covers the current paged v1 reader. The three-by-four
-  fixture checks every review position, including three withdrawn
-  occurrences, across two activations. Repeat it on the T040 reader.
+- **T088** covers the [direct CPU chain](import.md#repacking-and-reactivation)
+  on both integrated layouts through T134–T136 and T142–T143. The tests
+  interrupt and resume, verify the approved installation and retry,
+  repack twice and activate a changed catalog. Format 6 has no revocation
+  table. The fixture revokes a real imported rewrite after installation.
+  Repeat the chain on each replacement engine or layout before scaling.
+  T037–T039 and T041–T042 remain independent release work.
+- **T040 and T114** cover the original reader and the installed resolver.
+  Two activations retain the three-by-four set of live occurrences,
+  including the withdrawn recipient, with every review position checked.
+  The [64 and 640 event cuts](import.md#sampled-peak-storage) separate
+  opening scratch from first-page work. Mature cuts remain unmeasured.
 - **T116** has a [per-build disposition](recovery.md#disposition-by-mechanism)
   and explicit creation rules. Isolated timings, combination and removal
   of rejected candidates must follow authorization and selection in
@@ -352,7 +354,7 @@ checks into the named implementation tasks on each new layout.
 - [X] T085 [US5] **CRITICAL · F02** Verify the learner for each actual asynchronous delivery order. `Trace.replay` applies a no-op optimizer and `Publisher.verify()` covers aggregate learning state. Burst reduction even accepts a missing learner or RNG digest. Use independent replay outside the timed window to check ordered draws, support IDs, versions, optimizer, RNG and the next deterministic step. On proven deterministic cuts also compare final states directly. Reject each isolated mutation while allowing legitimate differences between orders. Keep the tested replay view reuse across consecutive tickets per US5/AC2, FR-008, SC-004, T003, T018 (contradicts)
 - [X] T086 [US1] **CRITICAL · F03** Enforce the reserve before real allocations in `src/oeis_learn/migration.py`, `migration_io.py` and `migration_stage.py`. `_write` checks 4 MiB every 64 events and can publish a large selection before its size check. The template copy runs without a step check and sealing a current source counts `.pt` names although its learner is digest-named. Bound units by actual encoded bytes and write amplification, account for indexes, WAL and bundles, and inject pressure during each operation. Preserve OLD, any approved stage and the last usable save per US1/AC2, FR-002, SC-001, T009, T012–T013 (contradicts)
 - [X] T087 [US4] **CRITICAL · F04** Close the shared-learner failure on the retained standalone path as well as any split design. `src/oeis_learn/state.py` with `reuse_learner=True` can give two recent review saves one learner file, and `tests/test_paired_recovery.py` asserts this sharing. Compare safe ways to retain independent bytes without reserializing unchanged state. Damage each physical copy separately after consecutive reviews and relocation, restore the intact generation and charge both copies. Keep the existing control until verified per US4/AC2, US4/AC4, FR-009, SC-011, T059, T063–T066 (contradicts)
-- [ ] T088 [US2] **CRITICAL · F05** In `tests/test_storage_conversion.py` exercise a complete direct format-6 import on each viable layout before scaling. Use repeated positives, a revoked witness and a partial check. Interrupt after a committed chunk, resume, verify export and independent restore, apply twice without rebuilding, compact the resulting Spec 010 save twice and activate changed evidence. Compare original facts to format 6 and target decisions to the independent oracle. Check approved bytes, unchanged inputs, no intermediate and next decisions per US2/AC1–AC7, FR-003–005, FR-013, T023–T042, T123–T125.
+- [X] T088 [US2] **CRITICAL · F05** In `tests/test_storage_conversion.py` exercise a complete direct format-6 import on each viable layout before scaling. Use repeated positives, a revoked witness and a partial check. Interrupt after a committed chunk, resume, verify export and independent restore, apply twice without rebuilding, compact the resulting Spec 010 save twice and activate changed evidence. Compare original facts to format 6 and target decisions to the independent oracle. Check approved bytes, unchanged inputs, no intermediate and next decisions per US2/AC1–AC7, FR-003–005, FR-013, T023–T042, T123–T125.
 
 ### HIGH
 
@@ -464,8 +466,12 @@ sharded comparison for parity. The T022 and T089 holds still apply.
 
 - [X] T142 [US2] Replace the test-only rewrite with verified, copy-out maintenance of installed saves. Exercise two repacks, pending work, changed pages, interrupted publication, both resumable saves, older replay and source immutability in `tests/test_storage_conversion.py`.
 - [X] T143 [US2] Activate a changed catalog directly from an installed compact save through the staged writer and resolver. Check shared proposals, live and historical recipients, revoked rewrites, prefix restart and two successive epochs against the control in `tests/test_installed_evidence.py` and `tests/test_storage_conversion.py`.
-- [ ] T144 [US1] Observe allocated space across direct preview, apply, cold verification, next save, repacks and later activation on private CPU cuts. Count overlapping inputs, retained assets, private scratch, deleted files and recovery images by device. Check first-page work and distinguish sampled peaks from operational bounds.
-- [ ] T145 [US1] Run installed CPU validation and record the measured peaks, residual risks, reproducible commands and remaining acceptance work in `import.md` and `results.md`. Keep release and workstation decisions separate.
+- [X] T144 [US1] Observe allocated space across direct preview, apply, cold verification, next save, repacks and later activation on private CPU cuts. Count overlapping inputs, retained assets, private scratch, deleted files and recovery images by device. Check first-page work and distinguish sampled peaks from operational bounds.
+- [X] T145 [US1] Run installed CPU validation and record the measured peaks, residual risks, reproducible commands and remaining acceptance work in `import.md` and `results.md`. Keep release and workstation decisions separate.
+
+### Check training operations on installed CPU copies
+
+- [ ] T146 [US5] Compare live inputs, publication, refresh, reads, donor lineage, learning and save costs on matched private copies. Keep historical review separate. Alternate order, verify identical work and repeat close measurements. Guard against pulling historical blocks into ordinary learner updates and saves. Record regressions and remaining uncertainty. This component check cannot clear T022.
 
 ### Scale and forecast
 

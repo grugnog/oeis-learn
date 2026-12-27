@@ -390,6 +390,7 @@ def test_shared_live_origins_survive_two_compact_activations(catalog, tmp_path, 
     from oeis_learn.migration_capacity import _sample
 
     monkeypatch.setattr(migration, "_READ_PAGE", 2)
+    monkeypatch.setattr(review, "ENROLL_PAGE", 2)
     entries = {f"A{n:06d}": [(i, i) for i in range(32)] for n in range(1, 5)}
     old = stopped(lambda rows: catalog(entries), tmp_path)
     installed = tmp_path/"installed"
@@ -441,7 +442,12 @@ def test_shared_live_origins_survive_two_compact_activations(catalog, tmp_path, 
                         assert status[key[0]] == ("unavailable" if key[2] == "A000001" else "reusable")
                 for key, _, *_ in events:
                     raw, = source.db.execute("SELECT data FROM historical_audits WHERE id=?", key[:1]).fetchone()
-                    migration.audit_data(source.db, raw, identity=key[0], reader=source.evidence)
+                    # At most the recipient and its original comparison owner.
+                    reader = source.evidence
+                    with patch.object(reader, "_block", wraps=reader._block) as reads:
+                        migration.audit_data(source.db, raw, identity=key[0], reader=reader)
+                    assert 1 <= reads.call_count <= 2
+                    assert all(len(call.kwargs["slots"]) == 1 for call in reads.call_args_list)
             if n == 2:
                 break
         dest = tmp_path/f"activated-{n}"
