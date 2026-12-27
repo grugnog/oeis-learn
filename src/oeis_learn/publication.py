@@ -242,11 +242,14 @@ class Publisher:
 
     def verified_receipt(self, identity):
         """Check one recipient's evidence without expanding its proposal links."""
+        # On STAT4 builds bare parameters can trigger a fresh plan per
+        # receipt. Unary plus on a parameter preserves its type and lets
+        # the cached join reuse its primary-key seeks.
         bindings, _, verdicts = self.db.publication_tables()
         row = self.db.execute(f"""SELECT v.entry,v.evaluation,v.result,v.digest,e.binding,e.policy,
             e.rules,s.prompt,s.source,e.revision,v.proposal FROM {verdicts} v
             JOIN {bindings} e ON e.id=v.evaluation JOIN recipient_sources s ON s.entry=v.entry
-            WHERE v.id=?""", (identity,)).fetchone()
+            WHERE v.id=+?""", (identity,)).fetchone()
         if not row:
             raise ValueError("missing publication receipt")
         entry, evaluation, data, digest, binding, policy, rules, prompt, source, revision, supporter = row
@@ -281,7 +284,8 @@ class Publisher:
         # and replay must never depend on a revoked path to the same execution.
         linked = self.db.proposal_link(bound=True)
         _, offers, _ = self.db.publication_tables()
-        query = f"FROM {offers} p WHERE p.evaluation=:evaluation AND {linked}"
+        where = f"WHERE p.evaluation=+:evaluation AND {linked}"
+        selector = "FROM fitted_proposals p " + where
         params = dict(evaluation=evaluation, verdict=identity)
         survivors = ""
         if self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='revoked_proposals'").fetchone():
@@ -289,23 +293,23 @@ class Publisher:
         # Older snapshots sometimes recorded an attestation of another
         # recipient as the first supporter. Treat a missing link just like a
         # revoked one while preserving the original event in the old image.
-        if not self.db.execute("SELECT 1 " + query + survivors + " AND p.id=:supporter",
+        if not self.db.execute("SELECT 1 " + selector + survivors + " AND p.id=+:supporter",
                                dict(params, supporter=supporter)).fetchone():
             if not self.db.execute("SELECT 1 FROM fitted_proposals WHERE id=? AND evaluation=?",
                                    (supporter, evaluation)).fetchone():
                 raise ValueError("missing supporting proposal")
-            active = self.db.execute("SELECT p.id " + query + survivors + " ORDER BY p.rowid LIMIT 1",
+            active = self.db.execute("SELECT p.id " + selector + survivors + " ORDER BY p.rowid LIMIT 1",
                                      params).fetchone()
             if active:
                 supporter, = active
             elif supporting_only or surviving_only:
                 raise ValueError("no surviving supporting proposal")
         if supporting_only:
-            query += " AND p.id=:supporter"
+            where += " AND p.id=+:supporter"
             params.update(supporter=supporter)
         elif surviving_only:
-            query += survivors
-        records = self.db.execute("SELECT p.data " + query, params)
+            where += survivors
+        records = self.db.execute(f"SELECT p.data FROM {offers} p " + where, params)
         proposals = sorted((json.loads(p) for p, in records), key=lambda p: (p["run"], p["cursor"], p["id"]))
         supported = next((p for p in proposals if p["id"] == supporter), None)
         if supported is None:

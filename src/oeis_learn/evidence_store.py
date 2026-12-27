@@ -6,6 +6,7 @@ approved training release can use an installed publication for learning.
 
 from collections import Counter, deque
 from contextlib import closing, nullcontext
+from functools import cached_property, lru_cache
 from itertools import chain as sequence, islice
 from hashlib import sha256
 import json
@@ -229,7 +230,7 @@ def _commit(db, root, layout, number, first, chain, groups, fault, *, shard, sin
 
 
 def _read_block(db, root, number, layout, *, first_expected=None, slots=None, groups=None,
-                shard_groups=SHARD_GROUPS, blocks=1):
+                shard_groups=SHARD_GROUPS, blocks=1, decode_guest=None, sizes=None):
     row = db.execute("""SELECT first_ordinal,records,payload_bytes,stored_bytes,digest,chain,
                                CASE WHEN length(payload)<=? THEN payload END, length(payload),
                                shard,group_no,shard_bytes FROM evidence_blocks WHERE id=?""",
@@ -276,7 +277,8 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
     left = LIMIT
     for key, (kind, value) in zip(keys, _native.read_evidence(db, keys, LIMIT), strict=True):
         if layout in ("parquet", "sqlite"):
-            value = _unpack(value, left)
+            unpack = decode_guest if kind == "guest" and decode_guest else _unpack
+            value = unpack(value, left)
         left -= len(value)
         objects[key] = kind, value
     result = []
@@ -286,7 +288,10 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
         record, guest, extra = _join(item, objects, entry[11], entry[12])
         if (first+i, *_projection(record, item[-1]), i) != entry:
             raise ValueError("changed evidence projection")
-        left -= len(encode(record)) + len(extra.encode())
+        size = len(encode(record))
+        if sizes is not None:
+            sizes.append(size)
+        left -= size + len(extra.encode())
         if left < 0:
             raise ValueError("evidence block exceeds decoded budget")
         result.append((record, guest, extra))
@@ -562,8 +567,14 @@ class Reader:
         if self.owns_db:
             self.db.close()
 
+    @cached_property
+    def _guest(self):
+        # One repeated guest per reader. Key by exact verified bytes and
+        # remaining budget so a changed payload or tighter limit always misses.
+        return lru_cache(maxsize=1)(_unpack)
+
     def _block(self, number, **kwargs):
-        return _read_block(self.db, self.root, number, self.layout, groups=self.groups,
+        return _read_block(self.db, self.root, number, self.layout, groups=self.groups, decode_guest=self._guest,
                            blocks=self.report["blocks"], shard_groups=self.report["shard_groups"], **kwargs)
 
     def verify(self):
@@ -624,9 +635,10 @@ class Reader:
             found.setdefault(row[0], []).append((ordinal, row[1]))
         result = {}
         for block, positions in found.items():
-            records, _ = self._block(block, slots=[p[1] for p in positions])
-            for (ordinal, _), (record, _, _) in zip(positions, records, strict=True):
-                budget -= len(encode(record)) * repeats[ordinal]
+            sizes = []
+            records, _ = self._block(block, slots=[p[1] for p in positions], sizes=sizes)
+            for (ordinal, _), (record, _, _), size in zip(positions, records, sizes, strict=True):
+                budget -= size * repeats[ordinal]
                 if budget < 0:
                     raise ValueError("evidence page exceeds budget")
                 result[ordinal] = record

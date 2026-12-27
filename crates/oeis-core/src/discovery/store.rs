@@ -466,7 +466,7 @@ impl Store {
 
     #[pyo3(signature = (*, bound=false))]
     fn proposal_link(&self, py: Python<'_>, bound: bool) -> PyResult<String> {
-        let verdict = if bound { ":verdict" } else { "v.id" };
+        let verdict = if bound { "+:verdict" } else { "v.id" };
         py.detach(|| {
             self.with_db(|db| {
                 super::membership::proposal_link(

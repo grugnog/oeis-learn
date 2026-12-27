@@ -360,11 +360,14 @@ mod bindings {
                         .ok_or_else(|| PyValueError::new_err("withdrawn donor support"))?;
                     let (bindings, offers, _) =
                         crate::discovery::active::tables(db).map_err(sqlite_error)?;
+                    // Unary plus keeps SQLite STAT4 from replanning these fixed
+                    // primary-key joins for each new bound value. Leave the
+                    // indexed columns bare and preserve the parameter types.
                     db.prepare_cached(&format!(
                         "SELECT e.binding,p.data FROM {offers} p
                          JOIN {bindings} e ON e.id=p.evaluation
                          JOIN recipient_verdicts v ON v.evaluation=e.id
-                         WHERE p.id=? AND v.id=?"
+                         WHERE p.id=+? AND v.id=+?"
                     ))
                     .and_then(|mut stmt| {
                         stmt.query_row((&row.proposal, &row.verdict), |r| {

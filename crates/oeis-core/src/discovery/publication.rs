@@ -45,12 +45,14 @@ enum Admission {
 // Use the complete current support for both ordinary admission and withdrawal.
 // The append-only importer can compare just the incumbent and its next challenger.
 fn winner_for(db: &Connection, entry: &str, structure: &str) -> rusqlite::Result<String> {
+    // Keep the point lookups prepared across recipients on STAT4 builds.
+    // Unary plus applies to the parameter, leaving the index usable.
     let (bindings, _, _) = super::active::tables(db)?;
     db.prepare_cached(&format!(
         "SELECT c.verdict FROM current_support c
         JOIN recipient_verdicts v ON v.id=c.verdict
         JOIN {bindings} e ON e.id=v.evaluation
-        WHERE c.entry=? AND c.structure=?
+        WHERE c.entry=+? AND c.structure=+?
         ORDER BY c.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding LIMIT 1",
     ))?
     .query_row([entry, structure], |r| r.get(0))
@@ -209,7 +211,7 @@ fn activate(
             Some(previous) => db
                 .prepare_cached(&format!(
                     "SELECT v.id FROM recipient_verdicts v
-                JOIN {} e ON e.id=v.evaluation WHERE v.id IN (?,?)
+                JOIN {} e ON e.id=v.evaluation WHERE v.id IN (+?,+?)
                 ORDER BY e.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding LIMIT 1",
                     super::active::tables(db).map_err(sqlite_error)?.0
                 ))
@@ -309,7 +311,7 @@ impl Page {
         }
         let mut prior = db
             .prepare_cached(&format!(
-                "SELECT evaluation,entry,result,digest FROM {verdicts} WHERE id=?"
+                "SELECT evaluation,entry,result,digest FROM {verdicts} WHERE id=+?"
             ))
             .map_err(sqlite_error)?;
         let mut verdict = cached(db, "INSERT INTO recipient_verdicts VALUES(?,?,?,?,?,?)")?;

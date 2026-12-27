@@ -122,8 +122,17 @@ def test_evidence_detail_controls_resolve_only_the_requested_row(stopped_publica
             # Duplicate requests need only one slice within this three-row group.
             import pyarrow.compute as pc
             monkeypatch.setattr(pc, "take", lambda *a, **kw: pytest.fail("gathered a single row"))
+        canonical = []
+        def measured(value):
+            if isinstance(value, tuple) and len(value) == 4:
+                canonical.append(1)
+            return encode(value)
+        monkeypatch.setattr(store, "encode", measured)
         a, b = reader.page([2, 2])
-        assert a == b and len(decoded) == 1
+        assert a == b and len(decoded) == len(canonical) == 1
+        if layout in ("sqlite", "parquet"):
+            reader.page([2])
+            assert reader._guest.cache_info().hits >= 1
         with pytest.raises(ValueError, match="budget"):
             reader.page([2, 2], budget=len(encode(a)))
         with pytest.raises(ValueError):
