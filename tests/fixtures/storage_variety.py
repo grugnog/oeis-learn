@@ -110,3 +110,105 @@ def evaluate_cell(results, truth):
     return {"pass": largest <= 65536 and within >= (95 if truth else 100),
             "within": within, "fraction": within / len(SEEDS), "largest_bytes": largest,
             "worst_absolute": max(errors), "worst_relative": max(errors)/truth if truth else None}
+
+
+def accuracy_run(seed, *, sizes=SIZES):
+    """Exercise the installed observer on every draw, including all duplicate calls."""
+    from oeis_learn import _native, novelty
+    from oeis_learn.tested import encode
+
+    period = hashlib.sha256(struct.pack(">I", seed)).hexdigest()[:32]
+    live = {name: _native.TemplateVariety(period) for name in mixes if name != "shuffled"}
+    keys, state, rows = [], bytearray(M), []
+    for size in sizes:
+        for ordinal in range(len(keys), size):
+            key = hashlib.sha256(struct.pack(">II", seed, ordinal)).hexdigest()
+            keys.append(key)
+            word = int(key[:16], 16)
+            index, rest = divmod(word, 1 << 49)
+            state[index] = max(state[index], 50 - rest.bit_length())
+            live["unique"].observe(key)
+            for _ in range(4):
+                live["copies"].observe(key)
+            live["skew"].observe(key)
+            for _ in range(9):
+                live["skew"].observe(keys[0])
+        if len(set(keys)) != size:
+            raise ValueError("wrong distinct input count")
+        shuffled = _native.TemplateVariety(period)
+        random_order = keys.copy()
+        random.Random(seed).shuffle(random_order)
+        for key in random_order:
+            shuffled.observe(key)
+        del random_order
+        expected = estimate(state)
+        for mode, observer in (*live.items(), ("shuffled", shuffled)):
+            blob = observer.snapshot()
+            metadata = dict(template_method=novelty.ESTIMATOR, template_period=period,
+                            variety=novelty.estimate_metadata(period), estimated_canonical_submissions=expected)
+            restored = _native.TemplateVariety(period, blob)
+            if (observer.estimate() != expected or restored.estimate() != expected
+                    or blob[-32-M:-32] != state or restored.snapshot() != blob):
+                raise ValueError("wrong estimated variety or serialized state")
+            rows.append(dict(seed=seed, count=size, mode=mode, estimate=expected,
+                             bytes=len(blob)+len(encode(metadata)), observations=size*mixes[mode]))
+    return rows
+
+
+def confirm_stream(destination):
+    """Generate independent submissions once with a fresh seed, then replay their keys."""
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+    from fixtures.storage_replay import variety_trial
+    from oeis_learn import _native
+
+    capture = destination / "observer-inputs.json"
+    with TemporaryDirectory(dir=destination) as tmp:
+        result = variety_trial(Path(tmp), "exact", 96, 0, seed=48023, recording=capture)
+    frozen = json.loads(capture.read_bytes())
+    period = frozen["period"]
+    keys = frozen["keys"]
+    if len(keys) != result["submitted"] or not 0 < len(set(keys)) < len(keys):
+        raise ValueError("missing or unrepeated draw")
+    observer = _native.TemplateVariety(period)
+    members = set(frozen["initial"])
+    for key in frozen["initial"]:
+        observer.observe(key)
+    for i, key in enumerate(keys, 1):
+        observer.observe(key)
+        members.add(key)
+        if i in (len(keys) // 2, len(keys)):
+            blob = observer.snapshot()
+            observer = _native.TemplateVariety(period, blob)
+            expected = registers(members)
+            if blob[-32-M:-32] != expected or observer.estimate() != estimate(expected):
+                raise ValueError("recorded stream observer differs after restart")
+    if len(members) != result["distinct"]:
+        raise ValueError("recording differs from saved exact membership")
+    return dict(seed=48023, submitted=len(keys), initial=len(frozen["initial"]), unique_draws=len(set(keys)),
+                failures=result["failures"], steps=result["steps"], retained=len(members),
+                estimate=observer.estimate(), revision=_native.build_revision())
+
+
+if __name__ == "__main__":
+    import argparse
+    from concurrent.futures import ProcessPoolExecutor
+    from pathlib import Path
+    from scripts.compare_storage import variety_accuracy
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("--confirm", action="store_true", help="record and check actual independent draws")
+    args = parser.parse_args()
+    destination = args.destination
+    destination.mkdir(mode=0o700)
+    if args.confirm:
+        print(json.dumps(confirm_stream(destination)))
+        raise SystemExit
+    raw = destination / "variety-seeds.jsonl"
+    with raw.open("x") as stream, ProcessPoolExecutor(max_workers=3) as executor:
+        for observations in executor.map(accuracy_run, SEEDS):
+            for item in observations:
+                print(json.dumps(item), file=stream)
+            stream.flush()
+    print(json.dumps(variety_accuracy(raw), indent=2))

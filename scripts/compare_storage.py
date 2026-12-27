@@ -933,8 +933,26 @@ def direct_review(scope, record):
         return False
 
 
+def variety_accuracy(path):
+    """Check one observation per predeclared seed in every cell, independent of speed."""
+    from fixtures.storage_variety import SIZES, mixes, evaluate_cell
+
+    cells = {(size, mix): {} for size in SIZES for mix in mixes}
+    with path.open() as stream:
+        for line in stream:
+            item = json.loads(line)
+            key, seed = (item["count"], item["mode"]), item["seed"]
+            if (type(key[0]) is not int or type(key[1]) is not str or type(seed) is not int
+                    or key not in cells or seed in cells[key] or type(item["observations"]) is not int
+                    or item["observations"] != key[0] * mixes[key[1]]):
+                raise ValueError("changed variety design, missing draws or duplicate seed")
+            cells[key][seed] = item["estimate"], item["bytes"]
+    return {f"{size}/{mix}": evaluate_cell(series, size) for (size, mix), series in cells.items()}
+
+
 RETENTION = {
     "control": dict(terminal=False, hours=0, mode="normal"),
+    "binary": dict(terminal=False, hours=0, mode="binary"),
     "disabled": dict(terminal=True, hours=0, mode="normal"),
     "default": dict(terminal=True, hours=24, mode="normal"),
     **{mode: dict(terminal=True, hours=24, mode=mode)
@@ -961,14 +979,34 @@ def retention_review(cases, revision=None):
             if (row["settings"] != settings or row["revision"] != revision
                     or any(row[k] != control[k] for k in ("work", "source"))
                     or any(info[k] != control["diagnostics"][k] for k in ("failures", "deliveries"))
+                    or any(type(info[k]) is not int or info[k] < 0 for k in (
+                        "failures", "deliveries", "written", "visible", "expired_visible", "bytes",
+                        "raw_count", "raw_bytes", "budget_per_hour", "hours", "resumed_hours"))
                     or not 0 < info["failures"] < info["deliveries"]
-                    or info["cleanup_stable"] is not True or info["expired_visible"] != 0
-                    or type(info["written"]) is not int or info["written"] < 0
-                    or settings["hours"] == 0 and info["written"] != 0
-                    or name == "default" and not info["written"]):
+                    or info["hours"] != settings["hours"]
+                    or info["resumed_hours"] != settings["hours"] + (7 if name == "changed" else 0)
+                    or info["cleanup_stable"] is not True or info["expired_visible"]
+                    or info["deferred_cleanup"] is not (name == "inaccessible")
+                    or info["budget_per_hour"] != 1 << 20 or info["bytes"] > info["budget_per_hour"]
+                    or bool(info["bytes"]) != bool(info["written"])
+                    or info["written"] > info["failures"]):
+                return False
+            # The fixed trace contains both reducible failures and an unclassified
+            # one. Hold binary keys fixed when attributing the payload difference.
+            expected = cases["disabled" if settings["terminal"] else "control"]["diagnostics"]
+            if not info["raw_bytes"] or any(info[k] != expected[k] for k in ("raw_count", "raw_bytes")):
+                return False
+            if settings["terminal"]:
+                if not 0 < info["raw_count"] < info["failures"]:
+                    return False
+            elif info["raw_count"] != info["failures"]:
+                return False
+            captures = name in ("default", "changed", "expired", "absent")
+            if (bool(info["written"]) != captures
+                    or bool(info["visible"]) != (name in ("default", "changed", "full"))):
                 return False
             for clock in ("cpu_ns", "elapsed_ns"):
-                for stage in ("admit", "retry", "read", "save", "restore"):
+                for stage in ("admit", "retry", "read", "save", "restore", "cleanup"):
                     value = row[clock][stage]
                     if type(value) is not int or value <= 0:
                         return False

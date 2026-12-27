@@ -453,6 +453,10 @@ def test_diagnostic_failures_and_expiry_cannot_change_the_next_update(tmp_path):
 
     reference = retention_replay(tmp_path / "old", terminal=False, hours=0)
     assert reference["diagnostics"]["written"] == 0
+    control = retention_replay(tmp_path / "binary", terminal=False, hours=0, mode="binary")
+    compare(reference["semantic"], control["semantic"])
+    assert control["diagnostics"]["raw_bytes"] == reference["diagnostics"]["raw_bytes"]
+    assert control["diagnostics"]["raw_count"] == 3
     for name in ("off", "normal", "changed", "full", "expired", "absent", "inaccessible"):
         replay = retention_replay(tmp_path / name, hours=0 if name == "off" else 24,
                                   mode="normal" if name == "off" else name)
@@ -460,6 +464,7 @@ def test_diagnostic_failures_and_expiry_cannot_change_the_next_update(tmp_path):
         compare(reference["semantic"], replay["semantic"])
         detail = replay["diagnostics"]
         assert detail["failures"] == 3 and detail["deliveries"] == 6
+        assert detail["raw_count"] == 1 and 0 < detail["raw_bytes"] < control["diagnostics"]["raw_bytes"]
         assert detail["expired_visible"] == 0 and detail["cleanup_stable"]
         assert (detail["written"] == 0) == (name in ("off", "full", "inaccessible"))
         assert (detail["visible"] == 0) == (name in ("off", "expired", "absent", "inaccessible"))

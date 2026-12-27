@@ -41,7 +41,10 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<store::Store>()?;
     module.add_class::<migration::MigrationReader>()?;
     module.add_function(wrap_pyfunction!(migration::checks::assess_prefix, module)?)?;
-    module.add_function(wrap_pyfunction!(migration::checks::attempted_entry, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        migration::checks::attempted_entry,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(
         migration::chunk::publication_chunk,
         module

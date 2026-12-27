@@ -177,3 +177,29 @@ def test_imported_templates_keep_their_first_generation_and_period(tmp_path):
         db.execute("UPDATE template_keys SET key=? WHERE key=?", (b"z"*32, bytes.fromhex("a"*64)))
         with pytest.raises(ValueError, match="membership"):
             novelty.verify_templates(saved, db, 1)
+
+
+def test_frozen_variety_matrix_counts_every_seed_and_duplicate(tmp_path):
+    import json
+    import pytest
+    from fixtures.storage_variety import SEEDS, SIZES, mixes, accuracy_run
+    from scripts.compare_storage import variety_accuracy
+
+    raw = tmp_path / "draws"
+    cases = accuracy_run(SEEDS[0], sizes=SIZES[:5])
+    assert len(cases) == len(mixes)*5
+    raw.write_text("".join(json.dumps(row)+"\n" for row in cases))
+    assert not any(cell["pass"] for cell in variety_accuracy(raw).values())
+    with raw.open("a") as stream:
+        print(json.dumps(cases[0]), file=stream)
+    with pytest.raises(ValueError, match="duplicate"):
+        variety_accuracy(raw)
+    rows = [dict(count=size, mode=mix, seed=seed, observations=size*copies,
+                 estimate=size, bytes=33000)
+            for size in SIZES for mix, copies in mixes.items() for seed in SEEDS]
+    raw.write_text("".join(json.dumps(row)+"\n" for row in rows))
+    assert all(cell["pass"] for cell in variety_accuracy(raw).values())
+    for change in (dict(observations=1), dict(observations=False), dict(count=False), dict(seed=True)):
+        raw.write_text(json.dumps(dict(rows[0], **change)))
+        with pytest.raises(ValueError, match="missing draws"):
+            variety_accuracy(raw)

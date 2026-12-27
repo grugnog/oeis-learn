@@ -662,8 +662,9 @@ def measure(python, directory, mode, *, settings=None, env=None):
         raise ValueError(f"replay child exited {proc.returncode}, see private failure.log")
     independent = reaped() - before
     row = json.loads((directory / "report").read_text())
-    if mode in ("live", "variety"):
-        row["space"] = live_space(directory / "state", generations=5 if mode == "live" else 3)
+    cuts = {"live": 5, "variety": 3, "retention": 1}
+    if mode in cuts:
+        row["space"] = live_space(directory / "state", generations=cuts[mode])
     saves = [ns / 1e9 for ns in row["save_ns"]] if "save_ns" in row else [row["routine"], row["final"]]
     tree = row["process"] + row["children"]
     if "helper_start_ns" in row:
@@ -941,6 +942,7 @@ def retention_trials(output, rounds):
     if rounds < 1:
         raise ValueError("need positive rounds")
     output.mkdir(mode=0o700)
+    expected = None
     with (output / "retention.jsonl").open("x") as out:
         for iteration in range(rounds):
             cases = {}
@@ -953,7 +955,10 @@ def retention_trials(output, rounds):
                 os.fsync(out.fileno())
                 print(json.dumps(dict(case=name, iteration=iteration, cpu_ns=row["cpu_ns"],
                                       peak_bytes=row["peak_bytes"])), flush=True)
-            if not retention_review(cases):
+            cut = tuple(cases["control"][k] for k in ("revision", "source", "work"))
+            if expected is None:
+                expected = cut
+            if cut != expected or not retention_review(cases):
                 raise ValueError("changed retention workload, receipts, scope or learner")
 
 

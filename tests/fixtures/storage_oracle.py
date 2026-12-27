@@ -101,6 +101,14 @@ def capture(source):
                      "revoked_proposals", "comparison_log", "rewrite_decisions", "proposal_templates"):
             if name in names:
                 columns = [col[1] for col in db.execute(f"PRAGMA table_info({name})") if col[1] != "rowid"]
+                if name == "fitted_evaluations" and "first_shape" in columns:
+                    columns.remove("first_shape")
+                    # The partial index is physical. Verify the actual first
+                    # use of every structure separately before projecting it.
+                    if db.execute("""SELECT 1 FROM fitted_evaluations GROUP BY structure
+                                HAVING sum(first_shape)!=1 OR
+                                min(rowid)!=min(CASE WHEN first_shape THEN rowid END)""").fetchone():
+                        raise ValueError("wrong first use of an evaluation shape")
                 order = "rowid" if name in ("fitted_proposals", "membership_events") else ",".join(columns)
                 result[name] = [dict(zip(columns, row, strict=True)) for row in db.execute(
                     f"SELECT {','.join(columns)} FROM {logical.get(name, name)} ORDER BY {order}")]

@@ -472,7 +472,7 @@ def live_trial(base, variant, repeats, updates):
                                    if k.endswith(("_written_bytes", "_reused_bytes"))})
 
 
-def variety_trial(base, variant, count, history):
+def variety_trial(base, variant, count, history, *, seed=8181, recording=None):
     """Time the observer on actual independent submissions. Never use operator state."""
     from unittest.mock import patch
     from fixtures.catalog import fixture_catalog
@@ -487,7 +487,7 @@ def variety_trial(base, variant, count, history):
     root = fixture_catalog(base)({"A000001": [(i, i) for i in range(24)],
                                   "A000002": [(i, i*i + 11*(i % 3)) for i in range(24)]})
     state = base / "state"
-    options = dict(seed=8181, fast_workers=1, solver_workers=1, check_workers=1)
+    options = dict(seed=seed, fast_workers=1, solver_workers=1, check_workers=1)
     period = "trial-period"
     initial = [*LEGACY, *draws(history, 30001, "unique")]
     timings = dict(promotion=0, probe=0, normalization=0)
@@ -505,7 +505,7 @@ def variety_trial(base, variant, count, history):
         return timed("promotion", promote, *args)
 
     with patch.object(_native, "promote_templates", measure_promotion), Run(root, state, "cpu", **options) as run:
-        run.run_id = "00000000000000000000000000008181"
+        run.run_id = f"{seed:032d}"
         db = run.archive.db
         if variant == "compact":
             compact_trial_schema(db)
@@ -615,6 +615,13 @@ def variety_trial(base, variant, count, history):
         # The private writer is discarded below. Check its next real draw
         # and optimizer permit only after measuring and freezing the cut.
         next_update = learner_proof(resumed.learner, resumed.learning_rng, a.view, steps, steps)
+        if recording is not None:
+            # Record once from the exact run, after the timed window and
+            # independent next-update checks. Never rewrite the held-out draws.
+            if variant != "exact":
+                raise ValueError("record from exact membership only")
+            with recording.open("x") as stream:
+                json.dump(dict(period=period, initial=initial, keys=keys), stream)
         return dict(variant=variant, behavior=behavior, submitted=len(offered), failures=failures, steps=steps,
                     checkpoints=checkpoints, failed_receipts=digest(failed_receipts), next_update=next_update,
                     retained_keys=len(persisted), distinct=len(members), observer_bytes=observer_bytes,
@@ -1110,7 +1117,9 @@ def retention_replay(base, *, terminal=True, hours=24, mode="normal"):
     from oeis_learn import attempt_samples, compact, review
     from oeis_learn.run import Run
 
-    if mode not in ("normal", "changed", "full", "expired", "absent", "inaccessible"):
+    if mode == "binary" and (terminal or hours):
+        raise ValueError("binary control must retain all payloads without capture")
+    if mode not in ("normal", "binary", "changed", "full", "expired", "absent", "inaccessible"):
         raise ValueError("unknown diagnostic case")
     elapsed_ns, cpu_ns = {}, {}
 
@@ -1165,8 +1174,8 @@ def retention_replay(base, *, terminal=True, hours=24, mode="normal"):
           patch("oeis_learn.novelty.uuid4", return_value=SimpleNamespace(hex="2"*32)),
           closing(Run(catalog, state, "cpu", attempt_sample_hours=hours, **options)) as run):
         archive = run.archive
-        if terminal:
-            compact.enable_live_trial(archive.db, receipts=True, terminal=True)
+        if terminal or mode == "binary":
+            compact.enable_live_trial(archive.db, receipts=True, terminal=terminal)
         # Freeze an earlier selection policy so the installed review reader
         # has real, eligible sources under today's rules.
         archive.rules = ()
@@ -1283,7 +1292,14 @@ def retention_replay(base, *, terminal=True, hours=24, mode="normal"):
             semantic["learner"] = trace.verify_learner(resumed)
             if semantic["roots"] != semantic["learner"]["replay"]:
                 raise ValueError("replayed publication roots differ")
-            diagnostics = dict(written=written["captured"], bytes=written["bytes"], allocated=allocated,
+            # Retained failure payloads only. Keys, dispositions, lengths and
+            # indexes are charged by the separate stopped-image inventory.
+            raw_count, raw_bytes = db.execute(
+                "SELECT count(failed),coalesce(sum(length(failed)),0) FROM proposals_seen").fetchone()
+            if raw_count != (1 if terminal else 3):
+                raise ValueError("wrong retained no-assignment payload count")
+            diagnostics = dict(raw_count=raw_count, raw_bytes=raw_bytes,
+                               written=written["captured"], bytes=written["bytes"], allocated=allocated,
                                hours=hours, resumed_hours=resume_hours, visible=len(active), expired_visible=expired,
                                cleanup_stable=stable, failures=counts["failed_fits"], deliveries=len(opening),
                                budget_per_hour=written["budget_per_hour"], omitted=written["omitted"],

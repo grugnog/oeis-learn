@@ -581,7 +581,12 @@ def test_live_trial_through_five_real_checkpoints(tmp_path):
             assert not allocation.get("images")
             assert all("verify_ranges" in phases for phases in row["checkpoint_phases"])
         else:
-            assert allocation["images"] >= row["image_bytes"] * 2
+            # The preceding image can be smaller than the current one.
+            import json
+            saved = root / "state" / "recovery"
+            images = [saved / json.loads(p.read_bytes())["work"] for p in sorted(saved.glob("*.commit"))[-2:]]
+            assert images[0] != images[1]
+            assert allocation["images"] == sum(p.stat().st_blocks * 512 for p in images)
         assert row["space"]["allocated"]["ranges"] > 0
         assert row["space"]["allocated"]["models"] > 0
 
@@ -1092,11 +1097,18 @@ def retention_evidence(revision):
     from scripts.compare_storage import RETENTION
 
     return {key: dict(source="0"*64, work="1"*64, revision=revision, settings=settings,
-                      cpu_ns=dict.fromkeys(("admit", "retry", "read", "save", "restore"), 10),
-                      elapsed_ns=dict.fromkeys(("admit", "retry", "read", "save", "restore"), 20),
-                      diagnostics=dict(written=int(settings["hours"] > 0), expired_visible=0,
+                      cpu_ns=dict.fromkeys(("admit", "retry", "read", "save", "restore", "cleanup"), 10),
+                      elapsed_ns=dict.fromkeys(("admit", "retry", "read", "save", "restore", "cleanup"), 20),
+                      diagnostics=dict(written=captured, expired_visible=0, bytes=100*captured,
+                                       visible=int(key in ("default", "changed", "full")),
+                                       raw_count=1 if settings["terminal"] else 10,
+                                       raw_bytes=300 if settings["terminal"] else 3000,
+                                       hours=settings["hours"], budget_per_hour=1 << 20,
+                                       resumed_hours=settings["hours"] + (7 if key == "changed" else 0),
+                                       deferred_cleanup=key == "inaccessible",
                                        cleanup_stable=True, failures=10, deliveries=12))
-            for key, settings in RETENTION.items()}
+            for key, settings in RETENTION.items()
+            for captured in [int(key in ("default", "changed", "expired", "absent"))]}
 
 
 def test_retention_evidence_rejects_omissions_changed_work_and_optional_writes():
@@ -1105,7 +1117,9 @@ def test_retention_evidence_rejects_omissions_changed_work_and_optional_writes()
     revision = "a"*40
     for field, value in (("source", "4"*64), ("work", "8"*64), ("revision", "b"*40),
                          ("settings", {}), ("cpu_ns", {}), ("written", 1), ("expired_visible", 1),
-                         ("cleanup_stable", False), ("failures", 11), ("deliveries", 13)):
+                         ("cleanup_stable", False), ("failures", 11), ("deliveries", 13),
+                         ("raw_count", 9), ("budget_per_hour", 0), ("bytes", 1), ("resumed_hours", 31),
+                         ("visible", 1), ("deferred_cleanup", True)):
         cases = retention_evidence(revision)
         assert retention_review(cases, revision)
         row = cases["disabled"]

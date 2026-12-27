@@ -63,7 +63,9 @@ def test_reassessment_continues_at_authenticated_suffix(catalog, tmp_path):
     from oeis_learn.tested import TestedStore
 
     entry = "A000001"
-    rows = [(i, i) for i in range(46)]
+    # A warm guest result from a different test would make the call
+    # count depend on which worker ran the preceding test.
+    rows = [(i, i) for i in range(300_750, 300_796)]
     old = _native.CatalogReader(str(catalog({entry: rows[:40]}, name="old", revision="old")))
     prompt = json.loads(old.prompt(entry))
     structure = "(program (return $index))"
