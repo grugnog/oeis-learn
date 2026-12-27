@@ -392,6 +392,79 @@ def database_cut(path, *, limit=256, fallback=False, layouts=False):
         return out
 
 
+def allocation(path, role):
+    """Pin allocated and logical bytes on a closed file, excluding no physical pages."""
+    stat = path.stat()
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("expected standalone file")
+    with path.open("rb") as f:
+        checksum = hashlib.file_digest(f, "sha256").hexdigest()
+    after = path.stat()
+    if (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns) != (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+        raise ValueError("changed file during inventory")
+    return dict(role=role, device=stat.st_dev, inode=stat.st_ino, allocated=stat.st_blocks*512,
+                length=stat.st_size, sha256=checksum)
+
+
+def format6_inventory(root):
+    """Full private measurement on a stopped copy. Keep the producer lock throughout."""
+    from fixtures.storage_oracle import source_graph
+    from oeis_learn import migration
+
+    if not (root / "archive.sqlite").is_file() or (root / "recovery").exists():
+        raise ValueError("requires an unmixed format-6 publication")
+    with migration._read(root) as source:
+        graph = source_graph(source)
+        # Independently authenticate object values, prompt, membership, frozen code and order.
+        if sum(1 for _ in migration._legacy_events(source)) != graph["events"]:
+            raise ValueError("event inventory mismatch")
+        receipt = source.receipt
+        period = source.bundle["random_proposals"]["template_period"]
+        templates, = source.db.execute("SELECT count(*) FROM proposal_templates").fetchone()
+        if templates != source.bundle["random_proposals"]["template_count"]:
+            raise ValueError("templates outside verified period or generation")
+        roles = {"archive.sqlite": "archive", "history/lineage.sqlite": "lineage"}
+        files, other = [], []
+        for name, expected in source.assets.items():
+            item = allocation(root / name, roles.get(name, "model" if name.startswith("model-") else "learner"))
+            if item["sha256"] != expected:
+                raise ValueError("asset changed after authentication")
+            (files if name in roles else other).append(item)
+        inventory = dict(format=6, producer=receipt["source_revision"], publication=receipt,
+                    catalog=receipt["catalog_revision"], templates=templates, period=period,
+                    template_digest=source.bundle["random_proposals"]["template_digest"],
+                    training_seal=source.summary.get("training_seal"), graph=graph, files=files,
+                    continuation=other, source=fingerprint([receipt, source.assets]))
+        return dict(inventory, inventory=fingerprint(inventory))
+
+
+def check_evidence_queries(root, digest):
+    """Keep the DuckDB SQLite extension out of the process owning the native connection."""
+    from oeis_learn.evidence_store import INDEX, Reader
+
+    with Reader(root, digest) as reader:
+        names = reader.report["files"]
+        query = dict(database=str(root/INDEX), files=[str(root/name) for name in names if name.endswith(".parquet")])
+        expected = list(reader.db.execute("""WITH hits AS (
+                SELECT generation,status,entry,evaluation FROM evidence_occurrences WHERE proposal IS NOT NULL
+                GROUP BY generation,status,entry,evaluation HAVING count(DISTINCT proposal)>1)
+            SELECT generation,status,count(*),sum(matched),sum(prefix),count(proposal),count(DISTINCT evaluation),
+                   (SELECT count(*) FROM hits h WHERE h.generation=e.generation AND h.status=e.status)
+            FROM evidence_occurrences e GROUP BY 1,2 ORDER BY 1,2"""))
+    answer = subprocess.run([sys.executable, "-m", "scripts.evidence_queries"], check=True,
+                            text=True, input=json.dumps(query), stdout=subprocess.PIPE)
+    observed = json.loads(answer.stdout)
+    if observed is None:
+        return dict(status="unavailable")
+    with Reader(root, digest) as reader:
+        if observed != [list(row) for row in expected] or sum(r[2] for r in observed) != reader.report["events"]:
+            raise ValueError("analytical totals disagree with ordered evidence")
+    return dict(status="matched", occurrences=sum(r[2] for r in observed),
+                pending=sum(r[2] for r in observed if r[1] == "pending"), groups=len(observed),
+                multi_origin_groups=sum(r[7] for r in observed))
+
+
 def capacity_control(directory, length):
     """Validate both forecast windows against a real staged round trip."""
     from concurrent.futures import ThreadPoolExecutor
@@ -1292,6 +1365,16 @@ if __name__ == "__main__":
     operation.add_argument("--growth-cut", type=Path, help="metadata and work counters for a retired save")
     operation.add_argument("--growth-from", type=Path, help="compare retired cuts with a stopped estimate")
     operation.add_argument("--database", action="store_true", help="inspect a stopped SQLite copy")
+    operation.add_argument("--format6-inventory", action="store_true",
+                           help="authenticate a stopped fixture and enumerate reachable source dependencies")
+    operation.add_argument("--migration-forecast", action="store_true",
+                           help="forecast a direct migration from a private observations and volumes JSON file")
+    operation.add_argument("--evidence-stage", nargs=3, metavar=("SOURCE", "CATALOG", "LAYOUT"),
+                           help="prepare an isolated evidence copy for sizing only")
+    operation.add_argument("--evidence-queries", metavar="DIGEST", help="check aggregates on an isolated copy")
+    parser.add_argument("--resume-evidence", action="store_true")
+    parser.add_argument("--evidence-rows", type=int, help="maximum rows in a byte-bounded block")
+    parser.add_argument("--evidence-forecast", type=Path, help="optional planning inputs for progress messages")
     operation.add_argument("--checked-layouts", action="store_true",
                            help="sample checked position reuse on a stopped format-6 archive")
     operation.add_argument("--stopped-databases", action="store_true",
@@ -1317,6 +1400,8 @@ if __name__ == "__main__":
     parser.add_argument("--continue-from", type=Path, help="private interrupted matrix or rate directory")
     parser.add_argument("--calibration", type=Path, help="matching completed calibration required before A/B")
     args = parser.parse_args()
+    if (args.resume_evidence or args.evidence_forecast or args.evidence_rows is not None) and not args.evidence_stage:
+        parser.error("evidence resume and progress options require --evidence-stage")
     if args.continue_from and not (args.matrix or args.rate_calibration):
         parser.error("only paired campaigns support --continue-from")
     if args.waves is None:
@@ -1341,6 +1426,35 @@ if __name__ == "__main__":
         estimate = json.loads(args.output.read_text())
         estimate["training"] = stopped_growth(estimate, json.loads(args.growth_from.read_text()))
         print(json.dumps(estimate, sort_keys=True))
+    elif args.migration_forecast:
+        from scripts.profile_report import migration_forecast
+        print(json.dumps(migration_forecast(**json.loads(args.output.read_text())), sort_keys=True))
+    elif args.evidence_queries:
+        print(json.dumps(check_evidence_queries(args.output, args.evidence_queries), sort_keys=True))
+    elif args.evidence_stage:
+        from oeis_learn import evidence_store
+        from oeis_learn.migration_io import Progress
+        from scripts.profile_report import migration_forecast
+        source, catalog, layout = args.evidence_stage
+        progress = Progress(enabled=True)
+        if args.evidence_forecast:
+            progress.forecast = migration_forecast(**json.loads(args.evidence_forecast.read_text()))
+        report = evidence_store.prepare(source, catalog, args.output, layout=layout,
+                                        rows=128 if args.evidence_rows is None else args.evidence_rows,
+                                        progress=progress, resume=args.resume_evidence)
+        # No migration approval or installed-size claim can be generated by an evidence-only experiment.
+        files = [allocation(args.output / name, "part") for name in (*report["files"], evidence_store.SEAL)]
+        with evidence_store.Reader(args.output, report["digest"]) as reader:
+            total, stored, peak = reader.db.execute("""SELECT sum(records*payload_bytes),sum(records*stored_bytes),
+                    max(payload_bytes) FROM evidence_blocks""").fetchone()
+        print(json.dumps(dict(scope="publication inputs only", layout=layout, digest=report["digest"],
+                              events=report["events"], classification=report["classification"],
+                              mean_point_block_bytes=total // report["events"] if total else None,
+                              mean_point_stored_bytes=stored // report["events"] if stored else None,
+                              largest_block_bytes=peak,
+                              allocated=sum(f["allocated"] for f in files), files=files), sort_keys=True))
+    elif args.format6_inventory:
+        print(json.dumps(format6_inventory(args.output), sort_keys=True))
     elif args.stopped_databases or args.checked_layouts:
         print(json.dumps(stopped_databases(args.output, layouts=args.checked_layouts), sort_keys=True))
     elif args.database:

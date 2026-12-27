@@ -206,6 +206,10 @@ class RecoveryUnavailable(ValueError):
     """The caller must restore these inputs or use a compatible revision."""
 
 
+class NoValidRecoveryPoint(ValueError):
+    """Every publication in the requested generation range was absent or damaged."""
+
+
 class RecoveryPoints:
     """Publish the application bundle and the single writer's database together.
 
@@ -650,7 +654,7 @@ class RecoveryPoints:
                     saved = None
                 yield row, publisher, reasons, saved
                 return
-        raise ValueError(f"no valid recovery point: {reasons}")
+        raise NoValidRecoveryPoint(f"no valid recovery point: {reasons}")
 
     def record(self, generation=None, *, require_learner=True):
         with self._select(generation, require_learner=require_learner) as (row, _, reasons, _):

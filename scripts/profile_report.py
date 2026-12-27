@@ -1401,6 +1401,30 @@ def growth_forecast(intervals, reserves, hours=24):
                 crossing_hours=forecasts[limiting]["crossing_hours"] if limiting else None, volumes=forecasts)
 
 
+def migration_forecast(observations, volumes):
+    """Use total simultaneous device peaks. Evidence credits never reduce the space check."""
+    from oeis_learn.migration_capacity import direct_forecast, verdict
+
+    report = direct_forecast(**observations)
+    margins = {}
+    for name, row in volumes.items():
+        if any(type(row[k]) is not int or row[k] < 0 for k in ("free", "reserve")):
+            raise ValueError("invalid device budget")
+        margins[name] = {}
+        for key in ("conversion", "next_save"):
+            value = row.get(key)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError("invalid device peak")
+            free = row["free"]-row["reserve"]
+            margins[name][key] = dict(status=verdict(value or 0, value, free),
+                                      remaining=None if value is None else free-value)
+    for key in ("conversion", "next_save"):
+        states = {dev[key]["status"] for dev in margins.values()}
+        report[key] = "fit" if states == {"fit"} else "insufficient" if "insufficient" in states else "unknown"
+        report["review"] |= report[key] != "fit"
+    return dict(report, devices=margins)
+
+
 def stopped_growth(estimate, observations):
     """Join a stopped estimate to equal-policy, post-install training cuts."""
     try:

@@ -1,0 +1,135 @@
+//! Seek by generation and rowid so gaps cannot omit or duplicate an occurrence.
+//! Resolve each distinct dependency once per page, even with extreme fan-out.
+use super::super::store::{read_row, sqlite_error, Row};
+use pyo3::{exceptions::PyValueError, prelude::*};
+use rusqlite::{params, types::Value, Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+
+const EVENTS: &str = "SELECT e.id,e.generation,e.entry,e.representative,e.extra,p.rule,
+    p.structure,p.wasm,p.assignment,p.literals,p.target,r.prompt,r.verdict,
+    r.entry,r.band,r.held_out,r.stop_reason,m.generation,m.entry,m.structure,s.digest,e.rowid
+    FROM clean_events e INDEXED BY clean_event_order
+    LEFT JOIN clean_results r ON r.id=e.result LEFT JOIN clean_programs p ON p.id=r.program
+    LEFT JOIN discovery_members m ON e.representative=1 AND m.audit_id=e.id AND m.generation<=?1
+    LEFT JOIN evidence_seals s ON (s.revision,s.entry,s.structure)=(?2,m.entry,m.structure)
+    WHERE e.generation=?3 AND e.rowid>=?4 ORDER BY e.rowid";
+
+#[derive(Clone, Default)]
+pub(super) struct Cursor {
+    generation: i64,
+    through: Option<i64>,
+    pub seen: usize,
+    pub representatives: usize,
+    pub done: bool,
+    pub order: String,
+}
+
+fn weight(row: &Row) -> usize {
+    row.iter()
+        .map(|v| match v {
+            Value::Blob(bytes) => bytes.len(),
+            Value::Text(text) => text.len(),
+            _ => 8,
+        })
+        .sum()
+}
+
+impl Cursor {
+    pub(super) fn advance(
+        &mut self,
+        db: &Connection,
+        head: i64,
+        revision: &str,
+        limit: usize,
+        mut budget: usize,
+    ) -> PyResult<(Vec<Row>, Vec<Row>)> {
+        let mut events = Vec::new();
+        let mut objects = Vec::new();
+        let mut ids = HashSet::new();
+        let mut select = db.prepare_cached(EVENTS).map_err(sqlite_error)?;
+        let mut lookup = db
+            .prepare_cached(
+                "SELECT id,CASE WHEN length(CAST(value AS BLOB))<=?2 THEN value END
+            FROM clean_objects WHERE id=?1",
+            )
+            .map_err(sqlite_error)?;
+        while events.len() < limit && !self.done {
+            if self.through.is_none() {
+                let generation: Option<i64> = db.query_row(
+                    "SELECT min(generation) FROM clean_events WHERE generation>?1 AND generation<=?2",
+                    (self.generation,head),|r|r.get(0)).map_err(sqlite_error)?;
+                let Some(generation) = generation else {
+                    self.done = true;
+                    break;
+                };
+                self.generation = generation;
+                self.through = Some(i64::MIN);
+            }
+            let mut rows = select
+                .query(params![head, revision, self.generation, self.through])
+                .map_err(sqlite_error)?;
+            while events.len() < limit {
+                let Some(row) = rows.next().map_err(sqlite_error)? else {
+                    self.through = None;
+                    break;
+                };
+                let identity: &str = row
+                    .get_ref(0)
+                    .map_err(sqlite_error)?
+                    .as_str()
+                    .map_err(|_| PyValueError::new_err("wrong audit identity"))?;
+                let rep: i64 = row.get(3).map_err(sqlite_error)?;
+                let rowid: i64 = row.get(21).map_err(sqlite_error)?;
+                if !matches!(rep, 0 | 1) || self.through.is_none_or(|next| rowid < next) {
+                    return Err(PyValueError::new_err("invalid archived membership"));
+                }
+                let mut event = read_row(row).map_err(sqlite_error)?;
+                event.pop();
+                let mut need = weight(&event);
+                let mark = objects.len();
+                for col in 6..=12 {
+                    let id: i64 = row.get(col).map_err(sqlite_error)?;
+                    if !ids.insert(id) {
+                        continue;
+                    }
+                    let available = budget.saturating_sub(need);
+                    let object = lookup
+                        .query_row(params![id, available], read_row)
+                        .optional()
+                        .map_err(sqlite_error)?
+                        .ok_or_else(|| PyValueError::new_err("missing format-6 dependency"))?;
+                    if matches!(object[1], Value::Null) {
+                        need = usize::MAX;
+                        break;
+                    }
+                    need = need.saturating_add(weight(&object));
+                    objects.push(object);
+                }
+                if need > budget {
+                    if events.is_empty() {
+                        return Err(PyValueError::new_err(format!(
+                            "source ordinal {} exceeds page budget",
+                            self.seen + 1
+                        )));
+                    }
+                    objects.truncate(mark);
+                    return Ok((events, objects));
+                }
+                budget -= need;
+                self.order = crate::catalog::hex_digest(&Sha256::digest(format!(
+                    "{}/{}/{identity}/{rep}",
+                    self.order, self.generation
+                )));
+                self.seen += 1;
+                self.representatives += rep as usize;
+                events.push(event);
+                self.through = rowid.checked_add(1);
+                if self.through.is_none() {
+                    break;
+                }
+            }
+        }
+        Ok((events, objects))
+    }
+}

@@ -716,13 +716,144 @@ def _pilot_blocks(rows):
             for key in ("wall", "cpu", "save", "restore")}
 
 
+def _natural(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("missing or invalid count")
+    return value
+
+
+def direct_storage(report):
+    """Recompute SC-002 from matched inventories. Physical space has no evidence allowance."""
+    from scripts.profile_workload import is_digest
+
+    from scripts.profile_storage import fingerprint
+
+    hold = held("incomplete or unmatched direct import")
+    try:
+        src, dst = report["source"], report["target"]
+        graph = src["graph"]
+        n = _natural(graph["events"])
+        if (not n or graph["unreferenced"] != {} or not src["producer"] or not src["catalog"]
+                or src["inventory"] != fingerprint({k: v for k, v in src.items() if k != "inventory"})
+                or dst["source_inventory"] != src["inventory"]
+                or dst["route"] != ["format6", "direct", "installed"]
+                or src["format"] != 6 or src["publication"]["archive_format"] != 6
+                or src["publication"]["source_revision"] != src["producer"]
+                or src["publication"]["catalog_revision"] != src["catalog"]
+                or dst["format"] != 10 or dst["layout"] not in ("sqlite", "parquet")
+                or dst["direct"] is not True or dst["indexes"] is not True
+                or not dst["policy"] or _natural(dst["events"]) != n or dst["order"] != graph["order"]
+                or not all(map(is_digest, (src["source"], src["template_digest"], dst["order"], dst["target_root"])))
+                or any(src[key] != dst[key] for key in ("source", "period", "templates", "template_digest"))):
+            return hold
+
+        devices = set()
+        inodes = set()
+
+        def allocated(image, required, optional=()):
+            counts = {}
+            total = 0
+            for row in image["files"]:
+                key = _natural(row["device"]), _natural(row["inode"])
+                if key in inodes or not is_digest(row["sha256"]) or not _natural(row["length"]):
+                    raise ValueError("duplicated or invalid asset")
+                devices.add(key[0])
+                inodes.add(key)
+                total += _natural(row["allocated"])
+                name = row["role"]
+                counts[name] = counts.get(name, 0) + 1
+                if counts[name] > 1 and name not in ("segment", "dictionary", "journal", "index"):
+                    raise ValueError("duplicate asset")
+            if not required.issubset(counts) or set(counts) - required - set(optional):
+                raise ValueError("unmatched inventory")
+            return total
+
+        original = allocated(src, {"archive", "lineage"} if _natural(graph["history"]) else {"archive"})
+        required = {"active", "manifest"}
+        if dst["layout"] == "parquet":
+            required.add("segment")
+        installed = allocated(dst, required, ("dictionary", "journal", "index"))
+        d6 = original - _natural(report["fixed"]["source"])
+        d10 = installed - _natural(report["fixed"]["target"])
+        if d6 <= 0 or d10 <= 0:
+            return hold
+        facts = set()
+        extra = attributed = 0
+        for row in report["facts"]:
+            if (row["kind"] not in ("coverage", "mismatch", "obligation") or row["root"] != dst["target_root"]
+                    or not is_digest(row["digest"]) or row["digest"] in facts):
+                return hold
+            facts.add(row["digest"])
+            attributed += _natural(row["allocated"])
+            extra += min(row["allocated"], _natural(row["encoded"]))
+        if attributed > d10:
+            return hold
+
+        margins, seen = [], set()
+        for dev in report["devices"]:
+            ident = _natural(dev["device"])
+            if ident in seen:
+                return hold
+            seen.add(ident)
+            need = max(_natural(dev["peak"]), _natural(dev["next_save"]))
+            margins.append(_natural(dev["free"]) - _natural(dev["reserve"]) - need)
+        if devices - seen:
+            return hold
+        fits = d10 - extra <= d6 and min(margins) >= 0
+        return dict(decision="within margin" if fits else "regression",
+                    original_bytes=original, installed_bytes=installed, d6=d6, d10=d10, extra=extra, events=n,
+                    source_per_event=d6/n, target_per_event=d10/n, extra_per_event=extra/n,
+                    raw=d10/d6, adjusted=(d10-extra)/d6, margins=margins)
+    except INVALID:
+        return hold
+
+
+def direct_review(scope, record):
+    """One host-side review for the actual conversion, shared by both accelerator reviews."""
+    from scripts.profile_workload import is_digest
+
+    try:
+        pins = scope["migration"]
+        if (record["version"] != 2 or record["build"] != scope["builds"]["importer"]
+                or record["combined"] != scope["builds"]["combined"] or not record["held_out"]):
+            return False
+        review = record["layout_review"]
+        if (pins["layout"] not in ("sqlite", "parquet") or review[pins["layout"]] != "selected"
+                or review["sqlite" if pins["layout"] == "parquet" else "parquet"] != "excluded"
+                or review["duckdb"] not in ("selected", "excluded", "unavailable")):
+            return False
+        unique = set()
+        for cut in (record["fixture"], *record["held_out"], record["full"]):
+            src, dst = cut["source"], cut["target"]
+            if (src["source"] in unique or dst["layout"] != pins["layout"] or dst["policy"] != pins["policy"]
+                    or direct_storage(cut)["decision"] != "within margin"):
+                return False
+            unique.add(src["source"])
+        full = record["full"]["source"]
+        if (record["fixture"]["source"]["graph"]["events"] != 401000
+                or full["source"] != pins["source"] or full["producer"] != pins["producer"]
+                or full["inventory"] != pins["inventory"] or full["graph"]["events"] != 29970545):
+            return False
+        clocks = record["duration"]
+        phases = {"authentication", "catalog", "publication", "templates", "indexes",
+                  "reconciliation", "sealing", "installation", "cold_restore"}
+        if (not phases.issubset(clocks["included"]) or not all(
+                type(clocks[k]) in (float, int) and 0 <= clocks[k] < math.inf
+                for k in ("machine_seconds", "first_cold_restore_seconds", "approval_wait"))
+                or not 0 < clocks["first_cold_restore_seconds"] < clocks["machine_seconds"]):
+            return False
+        return all(is_digest(record["proofs"][name]) for name in ("direct", "recovery", "order", "rollback"))
+    except INVALID:
+        return False
+
+
 def required_gates(scope, component):
     """Reviewed component and integration evidence. The matrix covers only part of this set."""
     gates = {"peak", "parity", "equal_work", "cpu", "save_restore", "mature_reads", "live_rates",
              "endurance", "portable_recovery", "rollback", "calibration"}
     selected = set(scope["builds"]) if component == "combined" else {component}
     if "importer" in selected:
-        gates.update(("legacy_slope", "install_time", "verified_install"))
+        gates.update(("install_time", "verified_install"))
     if "live" in selected or "observer" in selected:
         gates.add("live_slopes")
     if "observer" in selected:
@@ -743,13 +874,24 @@ def release_record(directory):
         ledger = json.loads((directory / "release.json").read_bytes())
         scope, history = ledger["scope"], ledger["history"]
         builds, targets = scope["builds"], scope["targets"]
-        if (ledger["version"] != 1 or scope["reference"] != REFERENCE
+        if (ledger["version"] != 2 or scope["reference"] != REFERENCE
                 or set(targets) != {"cpu", "hip"} or not all(map(is_digest, targets.values()))
                 or targets["cpu"] == targets["hip"] or not isinstance(ledger["findings"], list)
-                or "combined" not in builds or len(builds) < 2
+                or not {"combined", "importer"}.issubset(builds)
                 or not set(builds) <= {"combined", "importer", "live", "backup", "observer"}
                 or any(not re.fullmatch("[0-9a-f]{40}", rev) or rev == REFERENCE for rev in builds.values())
-                or type(scope["native_import"]) is not bool or scope["native_import"] and "importer" not in builds):
+                or type(scope["native_import"]) is not bool):
+            return hold
+
+        # Both training targets share the one reviewed host conversion.
+        key = scope["migration"]["evidence"]
+        if not is_digest(key):
+            return hold
+        path = directory / (key + ".json")
+        if path.is_symlink() or not path.is_file():
+            return hold
+        body = path.read_bytes()
+        if hashlib.sha256(body).hexdigest() != key or not direct_review(scope, json.loads(body)):
             return hold
 
         def review(component, target, gate, attempts):

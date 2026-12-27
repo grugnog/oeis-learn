@@ -100,9 +100,9 @@ impl Arguments {
     }
 }
 
-type Row = Vec<Value>;
+pub(super) type Row = Vec<Value>;
 
-fn python_row(py: Python<'_>, row: Row) -> PyResult<Py<PyTuple>> {
+pub(super) fn python_row(py: Python<'_>, row: Row) -> PyResult<Py<PyTuple>> {
     let cells: PyResult<Vec<_>> = row
         .into_iter()
         .map(|cell| match cell {
@@ -116,7 +116,7 @@ fn python_row(py: Python<'_>, row: Row) -> PyResult<Py<PyTuple>> {
     Ok(PyTuple::new(py, cells?)?.unbind())
 }
 
-fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+pub(super) fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     (0..row.as_ref().column_count())
         .map(|i| row.get(i))
         .collect()

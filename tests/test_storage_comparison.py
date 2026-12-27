@@ -1090,7 +1090,15 @@ def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_pat
 
     spec = dict(reference=REFERENCE, builds=dict(importer="a"*40, observer="b"*40, combined="c"*40),
                 native_import=True, targets=dict(cpu="1"*64, hip="2"*64))
-    ledger = dict(version=1, scope=spec, history={}, findings=[])
+    approval = direct_release(spec)
+    blob = json.dumps(approval).encode()
+    key = hashlib.sha256(blob).hexdigest()
+    direct = tmp_path / f"{key}.json"
+    direct.write_bytes(blob)
+    spec["migration"] = dict(evidence=key, layout="sqlite", policy="target",
+                             source=approval["full"]["source"]["source"], producer="02dd7c95",
+                             inventory=approval["full"]["source"]["inventory"])
+    ledger = dict(version=2, scope=spec, history={}, findings=[])
     (tmp_path/"release.json").write_text(json.dumps(dict(ledger, **{"pass": True})))
     assert release_record(tmp_path)["keep_reference"]
 
@@ -1127,7 +1135,13 @@ def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_pat
         for target in spec["targets"]:
             add(component, target, "install_time", "improved")
     assert not verdict()["keep_reference"]
-    for gate in ("peak", "parity", "legacy_slope", "accuracy", "mature_reads", "endurance",
+    ledger["version"] = 1
+    assert verdict()["keep_reference"]
+    ledger["version"] = 2
+    direct.write_bytes(blob+b" ")
+    assert verdict()["keep_reference"]
+    direct.write_bytes(blob)
+    for gate in ("peak", "parity", "verified_install", "accuracy", "mature_reads", "endurance",
                  "save_restore", "rollback", "portable_recovery", "live_rates"):
         key = f"combined/hip/{gate}"
         backup = ledger["history"].pop(key)
@@ -1201,3 +1215,151 @@ def test_state_sampler_excludes_diagnostics_and_accounts_unlinked_files(tmp_path
         payload.unlink()
         if Path("/proc/self/fd").is_dir():
             assert sample_state(state, os.getpid(), {})[:3] == (expected, 0, expected)
+
+
+def direct_case(n=401000, layout="sqlite"):
+    from scripts.profile_storage import fingerprint
+
+    def file(role, size, inode):
+        return dict(role=role, device=0, inode=inode, allocated=size, length=size, sha256=str(inode)*64)
+
+    graph = dict(order="1"*64, events=n, unreferenced={}, history=1)
+    src = dict(format=6, producer="02dd7c95", source=fingerprint(n), graph=graph, catalog="old",
+               publication=dict(archive_format=6, generation=2, source_revision="02dd7c95", catalog_revision="old"),
+               period="exact", templates=9, template_digest="3"*64, training_seal="4"*64,
+               files=[file("archive", 9600, 1), file("lineage", 600, 2)])
+    src["inventory"] = fingerprint(src)
+    dst = dict(format=10, layout=layout, source=src["source"], source_inventory=src["inventory"],
+               route=["format6", "direct", "installed"], order=graph["order"], events=n,
+               policy="target", period="exact", templates=9, template_digest=src["template_digest"],
+               files=[file("active", 10500, 3), file("manifest", 100, 4)], indexes=True, direct=True, target_root="5"*64)
+    return dict(source=src, target=dst, fixed=dict(source=200, target=100),
+                facts=[dict(kind="coverage", root="5"*64, digest="a"*64, encoded=600, allocated=500)],
+                devices=[dict(device=0, free=40000, reserve=5000, peak=35000, next_save=34000)])
+
+
+def test_direct_accounting_checks_both_ratios_and_peak_without_a_discount():
+    from scripts.compare_storage import direct_storage
+    case = direct_case()
+    verdict = direct_storage(case)
+    assert verdict["decision"] == "within margin"
+    assert (verdict["raw"], verdict["adjusted"], verdict["extra"]) == (1.05, 1., 500)
+    assert verdict["margins"] == [0]
+    case["devices"][0]["next_save"] += 2000
+    assert direct_storage(case)["decision"] == "regression"
+    case["devices"][0]["next_save"] -= 2000
+    case["facts"][0]["encoded"] = 499
+    assert direct_storage(case)["decision"] == "regression"
+    case["facts"] = []
+    assert direct_storage(case)["decision"] == "regression"
+
+
+def test_direct_accounting_rejects_unmatched_or_unverified_costs():
+    from scripts.compare_storage import direct_storage
+    for change in (
+        lambda r: r["source"].update(format=8),
+        lambda r: r["source"]["files"][0].update(allocated=999999),
+        lambda r: r["target"].update(route=["format6", "expanded", "installed"]),
+        lambda r: r["target"].update(source_inventory="e"*64),
+        lambda r: r["target"]["files"].pop(),
+        lambda r: r["source"]["graph"].update(unreferenced={"rewrites": 1}),
+        lambda r: r["source"]["graph"].update(events=0),
+        lambda r: r["target"].update(layout="parquet"),
+        lambda r: r["target"].update(source="a"*64),
+        lambda r: r["target"].update(events=400999),
+        lambda r: r["target"].update(indexes=False),
+        lambda r: r["target"].update(direct=False),
+        lambda r: r["target"].update(template_digest="b"*64),
+        lambda r: r["target"].update(period="changed"),
+        lambda r: r["target"].update(order="b"*64),
+        lambda r: r["source"]["files"].append(r["source"]["files"][0]),
+        lambda r: r["source"]["files"].pop(),
+        lambda r: r["facts"].append(r["facts"][0]),
+        lambda r: r["facts"][0].update(kind="index"),
+        lambda r: r["facts"][0].update(root="0"*64),
+        lambda r: r["facts"][0].update(allocated=20000),
+        lambda r: r["devices"][0].update(peak=None),
+        lambda r: r["devices"].clear(),
+        lambda r: r["fixed"].update(source=-5),
+        lambda r: r["fixed"].update(target=10**20),
+    ):
+        case = direct_case()
+        change(case)
+        assert direct_storage(case)["decision"] == "inconclusive"
+
+
+def direct_release(scope):
+    return dict(version=2, build=scope["builds"]["importer"], combined=scope["builds"]["combined"],
+                fixture=direct_case(), held_out=[direct_case(2000)], full=direct_case(29970545),
+                duration=dict(machine_seconds=301, first_cold_restore_seconds=2, approval_wait=25,
+                              included=["authentication", "publication", "templates", "indexes", "installation",
+                                        "sealing", "catalog", "cold_restore", "reconciliation"]),
+                proofs=dict(direct="1"*64, recovery="2"*64, order="3"*64, rollback="4"*64),
+                layout_review=dict(sqlite="selected", parquet="excluded", duckdb="unavailable"))
+
+
+def test_direct_release_requires_independent_full_cut_and_disposition():
+    from scripts.compare_storage import direct_review
+    scope = dict(builds=dict(importer="5"*40, combined="f"*40))
+    record = direct_release(scope)
+    scope["migration"] = dict(layout="sqlite", policy="target", source=record["full"]["source"]["source"],
+                              producer="02dd7c95", inventory=record["full"]["source"]["inventory"])
+    assert direct_review(scope, record)
+    for mutate in (lambda r: r.update(version=1), lambda r: r.pop("full"),
+                   lambda r: r.update(held_out=[direct_case()]),
+                   lambda r: r["full"]["source"].update(source="b"*64),
+                   lambda r: r["full"]["target"].update(direct=False),
+                   lambda r: r["full"]["target"].update(indexes=False),
+                   lambda r: r["full"]["source"].update(format=8),
+                   lambda r: r["full"]["source"]["files"][0].update(allocated=99999999),
+                   lambda r: r["fixture"]["target"].update(route=["format6", "expanded", "installed"]),
+                   lambda r: r["full"]["devices"][0].update(peak=10**15),
+                   lambda r: r["fixture"]["facts"][0].update(kind="index"),
+                   lambda r: r["duration"].update(first_cold_restore_seconds=0),
+                   lambda r: r["duration"]["included"].remove("templates"),
+                   lambda r: r["proofs"].pop("rollback"),
+                   lambda r: r["layout_review"].update(parquet="selected")):
+        bad = direct_release(scope)
+        mutate(bad)
+        assert not direct_review(scope, bad)
+
+
+def test_unavailable_scanner_leaves_analytical_result_open(monkeypatch, tmp_path):
+    from scripts import evidence_queries
+
+    monkeypatch.setattr(evidence_queries, "find_spec", lambda _: None)
+    assert evidence_queries.queries(tmp_path/"unused.sqlite", []) is None
+
+
+def test_analytical_join_rejects_duplicate_and_missing_occurrences(tmp_path):
+    import json
+    import sqlite3
+    import subprocess
+    import sys
+    from contextlib import closing
+
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    path = tmp_path/"a's.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("""CREATE TABLE evidence_occurrences(ordinal INTEGER,identity BLOB, generation INTEGER,
+            entry TEXT,representative INTEGER,status TEXT,matched INTEGER,prefix INTEGER,proposal BLOB,evaluation BLOB)""")
+        for n in (1, 2):
+            db.execute("INSERT INTO evidence_occurrences VALUES(?,?,1,'A',1,'reusable',?,10,?,?)",
+                       (n, bytes([n]), 2**54+n, bytes([n]), b"binding"))
+
+    def run(ordinals):
+        segment = tmp_path/"part.parquet"
+        pq.write_table(pa.table(dict(ordinal=ordinals, identity=[bytes([n]) for n in ordinals],
+                                     generation=[1]*len(ordinals), entry=["A"]*len(ordinals),
+                                     representative=[1]*len(ordinals))), segment)
+        return subprocess.run([sys.executable, "-m", "scripts.evidence_queries"], capture_output=True,
+                              text=True, input=json.dumps(dict(database=str(path), files=[str(segment)])))
+
+    ok = run([1, 2])
+    assert ok.returncode == 0, ok.stderr
+    if json.loads(ok.stdout) is None:
+        pytest.skip("optional DuckDB SQLite scanner unavailable")
+    assert json.loads(ok.stdout) == [[1, "reusable", 2, 2**55+3, 20, 2, 1, 1]]
+    assert "duplicate evidence" in run([1, 1]).stderr
+    assert "unmatched detail" in run([1]).stderr

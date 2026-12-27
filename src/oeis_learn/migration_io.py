@@ -46,8 +46,17 @@ class Progress:
         self.timings = Counter()
         self.root = None
         self.guard = None
+        self.forecast = None
         self.role = "work"
         self.mix = None
+
+    def forecast_fields(self, elapsed):
+        if self.forecast is None:
+            return {}
+        upper = self.forecast["remaining_upper_s"]
+        if upper is None:
+            return dict(unknown_phases=self.forecast["unknown"])
+        return dict(estimate_remaining_s=max(0, upper-elapsed), estimate_overrun_s=max(0, elapsed-upper))
 
     def check(self, phase, size=4 << 20, *, sort=0):
         if self.guard is not None:
@@ -76,7 +85,7 @@ class Progress:
             return
         now = self.last = time.monotonic()
         row = dict(phase=self.phase, elapsed_s=round(now-self.start, 2),
-                   phase_s=round(now-self.since, 2),
+                   phase_s=round(now-self.since, 2), **self.forecast_fields(now-self.start),
                    peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, **fields)
         if self.root and self.root.is_dir():
             row["free_bytes"] = shutil.disk_usage(self.root).free

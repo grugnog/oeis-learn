@@ -273,7 +273,7 @@ class DirectReader:
             self.rules[key] = read_assets(self.db, key, self.guests)
         return self.rules[key]
 
-    def prefetch(self, rows):
+    def prefetch(self, rows, *, resolved=None):
         # Bound retained payload, even for workloads with no sharing. At most
         # 7 * 128 parameters fit within SQLite's original 999-variable limit.
         # An evicted payload loses its checked tuple. Bound the prompt
@@ -289,8 +289,12 @@ class DirectReader:
         missing = {key for row in rows for key in row[6:13] if key not in self.raw}
         if not missing:
             return
-        query = "SELECT id,value FROM clean_objects WHERE id IN (" + ",".join("?" * len(missing)) + ")"
-        for key, raw in self.db.execute(query, tuple(missing)):
+        if resolved is None:
+            query = "SELECT id,value FROM clean_objects WHERE id IN (" + ",".join("?" * len(missing)) + ")"
+            resolved = self.db.execute(query, tuple(missing))
+        for key, raw in resolved:
+            if key not in missing:
+                continue
             if type(raw) not in (str, bytes):
                 raise ValueError("invalid compact object")
             self.raw[key] = raw

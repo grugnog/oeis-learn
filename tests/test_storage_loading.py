@@ -93,3 +93,61 @@ def test_ten_thousand_same_entry_structures_keep_order_and_counted_point_reads(c
             row, scans, loads = counted(db, lambda: view.donor(SHORT, key))
             assert row == ({"structure": key}, {"id": structures[key]})
             assert scans <= 1 and loads == 1
+
+
+@pytest.mark.parametrize("layout", ["inline", "shared", "sqlite", "parquet"])
+def test_evidence_detail_controls_resolve_only_the_requested_row(stopped_publication, tmp_path, layout, monkeypatch):
+    if layout == "parquet":
+        pytest.importorskip("pyarrow.parquet")
+    from oeis_learn import evidence_store as store, migration
+    from oeis_learn.tested import encode
+
+    old = stopped_publication
+    path = tmp_path/"comparison"
+    report = store.prepare(old.state, old.catalog, path, layout=layout, rows=3)
+    with migration._read(old.state) as source:
+        expected = list(migration._legacy_events(source))
+        extras = list(source.db.execute("SELECT id,extra FROM clean_events ORDER BY generation,rowid"))
+    with store.Reader(path, report["digest"]) as reader:
+        assert [(r[0], encode(r[1]), r[2]) for r in reader.originals()] == [
+            (key, encode(dict(data, revoked=False)), guest) for key, data, guest, _ in expected]
+        assert [(key[0], extra) for key, _, _, extra in reader.originals()] == extras
+        original = store._join
+        decoded = []
+        def observed(*args):
+            decoded.append(1)
+            return original(*args)
+        monkeypatch.setattr(store, "_join", observed)
+        a, b = reader.page([2, 2])
+        assert a == b and len(decoded) == 1
+        with pytest.raises(ValueError, match="budget"):
+            reader.page([2, 2], budget=len(encode(a)))
+        with pytest.raises(ValueError):
+            reader.page([True])
+        with pytest.raises(ValueError):
+            store.copy_verified(path, path, report["digest"])
+
+
+def test_bad_location_and_oversized_block_never_resume(tmp_path, stopped_publication, monkeypatch):
+    from contextlib import closing
+    from oeis_learn import _native, evidence_store as store
+
+    old = stopped_publication
+    path = tmp_path/"store"
+    def interrupt(point):
+        if point == "committed":
+            raise InterruptedError
+    with pytest.raises(InterruptedError):
+        store.prepare(old.state, old.catalog, path, layout="sqlite", fault=interrupt)
+    with closing(_native.Store(path/"index.sqlite")) as db:
+        db.execute("UPDATE evidence_occurrences SET slot=100 WHERE ordinal=1")
+    with pytest.raises(ValueError, match="projection"):
+        store.prepare(old.state, old.catalog, path, layout="sqlite", resume=True)
+    with closing(_native.Store(path/"index.sqlite")) as db:
+        db.execute("UPDATE evidence_occurrences SET slot=0 WHERE ordinal=1")
+        db.execute("UPDATE evidence_blocks SET payload_bytes=99999999999")
+    with pytest.raises(ValueError, match="budget"):
+        store.prepare(old.state, old.catalog, path, layout="sqlite", resume=True)
+    monkeypatch.setattr(store, "LIMIT", 64)
+    with pytest.raises(ValueError, match="budget"):
+        store.prepare(old.state, old.catalog, tmp_path/"small", layout="sqlite")

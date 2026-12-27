@@ -205,3 +205,33 @@ def test_device_ceiling_includes_simultaneous_images_on_each_device():
     assert budgets["main"]["next_save"] == dict(fixed_bytes=100, copies=6, bytes_per_event=100)
     assert budgets["sort"]["index"]["bytes_per_event"] == 50
     assert budgets["scratch"]["restore"]["bytes_per_event"] == 110
+
+
+def test_migration_forecast_charges_late_work_fixed_phases_and_real_peaks():
+    from scripts.profile_report import migration_forecast
+    from oeis_learn.migration_io import Progress
+
+    phases = {name: dict(seconds=[10, 12]) for name in capacity.IMPORT_PHASES}
+    phases["publication"] = dict(total=1000, completed=100, early=[10, 9], late=[1, 2])
+    obs = dict(phases=phases, spent=80, resumed=True, excluded_operator_wait=120)
+    volumes = {"disk": dict(free=500, reserve=50, conversion=400, next_save=460)}
+    report = migration_forecast(obs, volumes)
+    assert report["next_save"] == "insufficient" and report["conversion"] == "fit"
+    assert report["upper_hours"] == pytest.approx((80+900+12*(len(phases)-1))/3600)
+    assert report["remaining_upper_s"] < report["upper_hours"]*3600
+    assert report["review"] and report["resumed"]
+    volumes["disk"]["next_save"] = 430
+    assert not migration_forecast(obs, volumes)["review"]
+    phases["publication"]["total"] = 300000
+    assert migration_forecast(obs, volumes)["review"]
+    del phases["cold_restore"]
+    assert migration_forecast(obs, volumes)["upper_hours"] is None
+    phases["cold_restore"] = dict(seconds=[1])
+    for bad in ([], [0], [float("nan")], [-1], [True]):
+        phases["publication"]["late"] = bad
+        assert migration_forecast(obs, volumes)["review"]
+    # Estimates are diagnostics. They cannot abort an otherwise good chunk.
+    assert Progress().forecast_fields(42) == {}
+    progress = Progress()
+    progress.forecast = report
+    assert progress.forecast_fields(9999)["estimate_overrun_s"] > 0

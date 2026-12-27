@@ -72,3 +72,13 @@ def occurrences(case, count=None, *, length=40, seed=10):
             binding, n = i, 10001
         entry = i % 64 + (64 if case == "skewed" and n != length else 0)
         yield Occurrence(i + 1, entry, binding, n, outcome)
+
+
+def layout_sample(*, skew=False):
+    """Only the aggregate cardinalities are observed. Lengths and frequencies are synthetic."""
+    runs = [tuple(map(str, range(-i, 300 + i))) for i in range(177)]
+    for i in range(2048):
+        group = i % len(runs)
+        if skew and i >= len(runs) and i % 4:
+            group = 0
+        yield i % 45 + 1, f"A{i % 1069 + 1:06d}", runs[group]

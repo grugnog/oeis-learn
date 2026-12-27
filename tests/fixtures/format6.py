@@ -130,8 +130,55 @@ def _events(db, history, prompt, length=32, additional=0, *, occurrence=None):
                        (revision, entry, structure, int(structure == BRANCH), encode(origin)))
 
 
-def stopped(catalog, tmp_path, *, length=32, additional=0):
-    root = catalog({"A000001": [(i, i) for i in range(length)]})
+def _shared_events(db, history, reader, seeds, count):
+    """Reuse exactly one program/result per signed run. Only attempts change."""
+    from .storage_oracle import legacy
+    for event in seeds:
+        _events(db, history, json.loads(reader.prompt(event.name)), occurrence=event)
+    # Read the templates once. Cache the exact escaped tail for the long qualification
+    # array so the 401,000-event fixture has bounded memory and construction work.
+    rows = db.execute("SELECT result,extra FROM clean_events ORDER BY rowid").fetchall()
+    templates = []
+    for (result, extra), item in zip(rows, legacy(SimpleNamespace(db=db, history=history)), strict=True):
+        entry = item["key"][2]
+        binding = item["binding"]
+        wasm = bytes(binding["executable"]["wasm"])
+        fields = [entry, binding["structure"], item["rule"], digest(wasm), encode(item["payload"])]
+        # The first keys in canonical order are assignment and attempt.
+        prefix, rest = encode(fields).split(r'\"attempt\":', 1)
+        tail = rest[rest.index(","):].split(r'\"rewrite\":', 1)
+        templates.append((entry, result, json.loads(extra), (prefix + r'\"attempt\":').encode(),
+                          (tail[0] + r'\"rewrite\":').encode(), tail[1][tail[1].index(","):].encode()))
+
+    def repeat():
+        for i in range(len(seeds), count):
+            entry, result, extra, start, middle, end = templates[i % len(seeds)]
+            extra["attempt"] = i+1
+            rewrite = extra["rewrite"]
+            if i % 40100 >= 39618:
+                rewrite = dict(history_ref=digest(str(i+1)))
+            identity = hashlib.sha256(start)
+            identity.update(str(i+1).encode())
+            identity.update(middle)
+            identity.update(encode(encode(rewrite))[1:-1].encode())
+            identity.update(end)
+            yield identity.hexdigest(), 2, entry, result, encode(dict(extra, rewrite=rewrite)), 0
+
+    db.executemany("INSERT INTO clean_events VALUES (?,?,?,?,?,?)", repeat())
+
+
+def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0):
+    if shared:
+        from itertools import islice
+        from .storage import occurrences
+        if shared < 64 or additional:
+            raise ValueError("expected at least 64 shared occurrences")
+        seeds = list(islice(occurrences("legacy"), 64))
+        length = seeds[0].length
+        targets = {item.name: list(item.pairs()) for item in seeds}
+    else:
+        targets = {"A000001": [(i, i) for i in range(length)]}
+    root = catalog(targets)
     path = tmp_path / "source"
     (path / "history").mkdir(parents=True)
     (path / "writer.lock").touch()
@@ -143,7 +190,10 @@ def stopped(catalog, tmp_path, *, length=32, additional=0):
         db.executescript(SCHEMA)
         db.executemany("INSERT INTO info VALUES(?,?)", [("revision", revision), ("head", "2")])
         history.execute("CREATE TABLE rewrites(id TEXT PRIMARY KEY, data BLOB)")
-        _events(db, history, prompt, length, additional)
+        if shared:
+            _shared_events(db, history, _native.CatalogReader(str(root)), seeds, shared)
+        else:
+            _events(db, history, prompt, length, additional)
         torch.manual_seed(321)
         learner = learning.Learner("cpu")
         search = random.Random(321)
@@ -194,6 +244,9 @@ def stopped(catalog, tmp_path, *, length=32, additional=0):
                                                  reserved_recipient_slots=2),
                           qualified_entries_by_band={"20-99": int(length < 100), "100-999": int(100 <= length < 1000),
                                                      "1000-10001": int(length >= 1000)})
+            if shared:
+                counts.update(verified_structures=len(seeds), sequences_solved=len(seeds), solved_full=len(seeds))
+                counts["qualified_entries_by_band"]["1000-10001"] = len(seeds)
             if n == 2:
                 seal = format6_rows(db)
                 counts["training_seal"] = digest(f"ordered-training/v1/{checkpoint}/{seal}")

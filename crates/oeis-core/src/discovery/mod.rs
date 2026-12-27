@@ -14,6 +14,10 @@ pub mod ledger;
 #[cfg(feature = "pyo3")]
 mod membership;
 #[cfg(feature = "pyo3")]
+mod migration;
+#[cfg(feature = "pyo3")]
+mod objects;
+#[cfg(feature = "pyo3")]
 mod publication;
 pub mod receipt;
 #[cfg(feature = "pyo3")]
@@ -32,6 +36,12 @@ use pyo3::prelude::*;
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<session::Writer>()?;
     module.add_class::<store::Store>()?;
+    module.add_class::<migration::MigrationReader>()?;
+    module.add_function(wrap_pyfunction!(objects::create_evidence_store, module)?)?;
+    module.add_function(wrap_pyfunction!(objects::intern_evidence, module)?)?;
+    module.add_function(wrap_pyfunction!(objects::read_evidence, module)?)?;
+    module.add_function(wrap_pyfunction!(objects::pack_positions, module)?)?;
+    module.add_function(wrap_pyfunction!(objects::unpack_positions, module)?)?;
     publication::register(module)?;
     module.add_function(wrap_pyfunction!(comparison::comparison_outcome, module)?)?;
     module.add_function(wrap_pyfunction!(comparison::detach_audit, module)?)?;

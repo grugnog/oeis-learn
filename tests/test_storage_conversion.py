@@ -171,3 +171,121 @@ def test_logical_opening_survives_two_physical_rewrites(stopped_publication, tmp
             after = capture(source)
             compare(expected, after)
     assert all(inventory(state).get(p) == value for p, value in initial.items() if p.startswith("recovery/"))
+
+
+@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
+def test_direct_stage_restores_exact_decisions_without_reading_old_stage(stopped_publication, tmp_path, layout):
+    if layout == "parquet":
+        pytest.importorskip("pyarrow.parquet")
+    from oeis_learn import evidence_store
+    from oeis_learn.tested import encode
+    from oeis_learn.migration_io import Progress
+    from oeis_learn.migration_checks import ordered
+
+    old = stopped_publication
+    with migration._read(old.state) as source, migration.CurrentArchive(old.catalog, tmp_path/"oracle", epoch=1) as target:
+        records = ordered(migration._tasks(source, target), source, target, target.worker.verifier.reader, 1, Progress())
+        expected = [encode(r) for r in records]
+    directory = tmp_path/"archive"
+    def interrupt(point):
+        if point == "committed":
+            raise InterruptedError
+    with pytest.raises(InterruptedError):
+        evidence_store.prepare(old.state, old.catalog, directory, layout=layout, rows=2, fault=interrupt)
+    with pytest.raises(ValueError, match="pins"):
+        evidence_store.prepare(old.state, old.catalog, directory, layout=layout, rows=1, resume=True)
+    checked = []
+    from oeis_learn.migration_checks import Checker
+    original = Checker.check
+    def observe(self, task, timings):
+        checked.append(task[0][0])
+        return original(self, task, timings)
+    with patch.object(Checker, "check", observe):
+        report = evidence_store.prepare(old.state, old.catalog, directory, layout=layout, rows=2, resume=True)
+    assert len(checked) == 3
+    assert report["events"] == 5 and report["blocks"] == 3
+    assert report["classification"] == {"reusable": 4, "pending": 1}
+    with evidence_store.Reader(directory, report["digest"]) as archive:
+        assert [encode(r) for r in archive.records()] == expected
+        assert [encode(r) for r in archive.page([5, 2, 5, 1])] == [expected[i-1] for i in (5, 2, 5, 1)]
+        with pytest.raises(ValueError, match="missing"):
+            archive.page([6])
+    moved = tmp_path/"moved"
+    evidence_store.copy_verified(directory, moved, report["digest"])
+    evidence_store.copy_verified(directory, moved, report["digest"])
+    old.state.rename(tmp_path/"offline")
+    directory.rename(tmp_path/"elsewhere")
+    with evidence_store.Reader(moved, report["digest"]) as archive:
+        assert [encode(r) for r in archive.records()] == expected
+    part = next(moved.glob("*.parquet"), moved/"index.sqlite")
+    part.write_bytes(part.read_bytes()[:-1])
+    with pytest.raises(ValueError, match="inventory"):
+        with evidence_store.Reader(moved, report["digest"]):
+            pytest.fail("opened truncated store")
+
+
+@pytest.mark.parametrize("point", ["before_sync", "renamed", "indexed"])
+def test_uncommitted_external_chunk_is_never_adopted(stopped_publication, tmp_path, point):
+    pytest.importorskip("pyarrow.parquet")
+    from oeis_learn import evidence_store
+    old = stopped_publication
+    directory = tmp_path/"broken"
+    def stop(event):
+        if point == event:
+            raise InterruptedError
+    with pytest.raises(InterruptedError):
+        evidence_store.prepare(old.state, old.catalog, directory, layout="parquet", fault=stop)
+    report = evidence_store.prepare(old.state, old.catalog, directory, layout="parquet", resume=True)
+    assert report["events"] == 5
+    assert len(list(directory.glob("*.parquet"))) == 1
+    with evidence_store.Reader(directory, report["digest"]) as reader:
+        assert len(list(reader.records())) == 5
+
+
+@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
+def test_readonly_join_on_sealed_evidence(stopped_publication, tmp_path, layout):
+    from oeis_learn import evidence_store
+    from scripts.profile_storage import check_evidence_queries
+    if layout == "parquet":
+        pytest.importorskip("pyarrow.parquet")
+    old = stopped_publication
+    directory = tmp_path/"indexed"
+    report = evidence_store.prepare(old.state, old.catalog, directory, layout=layout, rows=2)
+    result = check_evidence_queries(directory, report["digest"])
+    if result["status"] == "unavailable":
+        pytest.skip("optional DuckDB SQLite scanner unavailable")
+    assert result["status"] == "matched" and result["occurrences"] == 5
+    assert result["pending"] == 1
+    if layout == "parquet":
+        # A directory glob would silently count every one of these rows twice.
+        from shutil import copyfile
+        source = next(directory.glob("events-*.parquet"))
+        copyfile(source, directory/"orphan.parquet")
+        assert check_evidence_queries(directory, report["digest"]) == result
+        source.write_bytes(b"changed")
+        with pytest.raises(ValueError, match="inventory"):
+            check_evidence_queries(directory, report["digest"])
+
+
+@pytest.mark.parametrize("point", ["before_seal", "sealed"])
+def test_direct_seal_has_no_partial_visibility(tmp_path, stopped_publication, point):
+    from oeis_learn import evidence_store as store
+
+    old = stopped_publication
+    path = tmp_path/"sealed"
+
+    def stop(event):
+        if point == event:
+            raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        store.prepare(old.state, old.catalog, path, layout="sqlite", fault=stop)
+    if point == "before_seal":
+        assert not (path/store.SEAL).exists()
+        digest = store.prepare(old.state, old.catalog, path, layout="sqlite", resume=True)["digest"]
+    else:
+        digest = hashlib.sha256((path/store.SEAL).read_bytes()).hexdigest()
+        with pytest.raises(ValueError, match="unfinished"):
+            store.prepare(old.state, old.catalog, path, layout="sqlite", resume=True)
+    with store.Reader(path, digest) as reader:
+        assert len(list(reader.records())) == 5

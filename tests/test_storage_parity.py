@@ -1,6 +1,7 @@
 """Golden controls independent of migration readers and publication decisions."""
 
 import copy
+import hashlib
 import json
 from collections import Counter
 
@@ -232,3 +233,113 @@ def test_generated_occurrences_through_real_readers(catalog, tmp_path):
             assert list(record["qualification"]["checked_indices"]) == [str(i) for i, _ in item.pairs()]
         assert len({row[0][0] for row in rows}) == len(rows)
         assert [item["key"] for item in legacy(source)] == [row[0] for row in rows]
+
+
+def test_closed_format6_cut_counts_each_reachable_asset_once(stopped_publication):
+    from fixtures.storage_oracle import source_graph
+    from scripts.profile_storage import format6_inventory
+
+    root = stopped_publication.state
+    with migration._read(root) as source:
+        graph = source_graph(source)
+    snapshot = format6_inventory(root)
+    assert snapshot["graph"] == graph
+    assert graph["events"] == 5 and graph["representatives"] == 3
+    assert graph["objects"] == 35 and graph["history"] == 5
+    assert snapshot["producer"] == "02dd7c95"
+    assert snapshot["catalog"] and snapshot["templates"] == 0
+    assert {row["role"] for row in snapshot["files"]} == {"archive", "lineage"}
+    (root / "unused.sqlite").write_bytes(b"x" * 65536)
+    assert format6_inventory(root) == snapshot
+
+    # Physical corruption cannot be hidden by a join which silently drops the row.
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(root / "archive.sqlite")) as db, db:
+        db.execute("DELETE FROM clean_objects WHERE id=1")
+    with pytest.raises(ValueError, match="(seal|object)"):
+        format6_inventory(root)
+
+
+def test_source_graph_counts_history_references_and_rejects_changed_bytes(stopped_publication):
+    from fixtures.storage_oracle import source_graph
+    from contextlib import closing
+    import sqlite3
+
+    root = stopped_publication.state
+    lineage = root / "history/lineage.sqlite"
+    with closing(sqlite3.connect(lineage)) as db, db:
+        db.execute("DELETE FROM rewrites WHERE rowid=1")
+        db.execute("INSERT INTO rewrites VALUES('extra',zeroblob(10000))")
+    with migration._read(root) as source:
+        graph = source_graph(source)
+        assert graph["history"] == 4 and graph["missing"] == 1
+        assert graph["unreferenced"]["rewrites"] == 1
+    with closing(sqlite3.connect(lineage)) as db, db:
+        db.execute("UPDATE rewrites SET data=x'00' WHERE rowid=2")
+    with migration._read(root) as source, pytest.raises(ValueError, match="history"):
+        source_graph(source)
+
+
+def test_shared_publication_keeps_occurrences_instead_of_expanding_results(catalog, tmp_path):
+    from fixtures.format6 import stopped
+    from scripts.profile_storage import format6_inventory
+
+    case = stopped(catalog, tmp_path, shared=130)
+    inventory = format6_inventory(case.state)
+    assert inventory["graph"] == dict(events=130, representatives=64, results=64, programs=64,
+                                    rules=1, guests=1, objects=448, history=64, missing=0,
+                                    order=inventory["graph"]["order"], unreferenced={})
+    with migration._read(case.state) as source:
+        events = list(migration._legacy_events(source))
+        assert [data["attempt"] for key, data, *_ in events] == list(range(1, 131))
+        assert events[0][0][0] != events[64][0][0] and events[0][1]["binding"] == events[64][1]["binding"]
+
+
+@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
+def test_evidence_layout_fallback_and_field_presence(tmp_path, layout):
+    from contextlib import closing
+    from oeis_learn import _native, evidence_store as store
+
+    if layout == "parquet":
+        pytest.importorskip("pyarrow.parquet")
+    guest = b"\0\xff"
+    binding = dict(structure="x", executable=dict(wasm=[0, 255]))
+    original = dict(binding=binding, guest_sha256=hashlib.sha256(guest).hexdigest(), prompt=[["-1", "0"]],
+                    history=dict(original=binding, proposed=None, selected=dict(binding, structure="y")),
+                    qualification=dict(checked_indices=["-1", "00", "8"*5001, "+3"], matched=1))
+    decisions = dict(status="pending", reason="changed", prefix=1)
+    records = [(((f"{n:064x}", 1, "A", 0), data, decisions, None), guest, extra)
+               for n, data, extra in ((1, original, "{}"), (2, dict(original, origin=None), ' {"origin":null}'))]
+    with closing(_native.Store(tmp_path/"index.sqlite")) as db:
+        _native.create_evidence_store(db)
+        store._commit(db, tmp_path, layout, 1, 1, b"", records, lambda _: None)
+        assert store._read_block(db, tmp_path, 1, layout)[0] == records
+        db.execute("UPDATE evidence_blocks SET first_ordinal=2")
+        with pytest.raises(ValueError, match="ordinal"):
+            store._read_block(db, tmp_path, 1, layout, first_expected=1)
+        db.execute("UPDATE evidence_blocks SET first_ordinal=1, digest=zeroblob(32)")
+        with pytest.raises(ValueError, match="digest"):
+            store._read_block(db, tmp_path, 1, layout)
+
+
+def test_dependency_graph_preserves_sparse_generations_and_rowid_gaps(stopped_publication):
+    from contextlib import closing
+    from types import SimpleNamespace
+    import sqlite3
+    from fixtures.storage_oracle import source_graph
+
+    # Isolate the graph walk from seal verification. Such an edited copy
+    # could not pass format6_inventory as an authenticated input.
+    with migration._read(stopped_publication.state) as old, closing(sqlite3.connect(":memory:")) as copy:
+        before = source_graph(old)
+        old.db.backup(copy)
+        copy.execute("UPDATE clean_events SET rowid=10*rowid, generation=100 WHERE generation=2")
+        source = SimpleNamespace(db=copy, publisher=None, history=old.history,
+                                 receipt=dict(old.receipt, generation=100))
+        after = source_graph(source)
+        assert after["order"] != before["order"]
+        assert after == dict(before, order=after["order"])
+        copy.execute("UPDATE clean_events SET result=99999 WHERE rowid=1")
+        with pytest.raises(ValueError, match="dangling"):
+            source_graph(source)

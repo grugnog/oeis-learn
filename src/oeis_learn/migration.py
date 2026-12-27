@@ -34,7 +34,7 @@ class Source:
     bundle: dict
     summary: dict
     assets: dict
-    history: sqlite3.Connection | None = None
+    history: sqlite3.Connection | _native.Store | None = None
     publisher: publication.Publisher | None = None
     visible: object | None = None
     previous: object | None = None
@@ -116,7 +116,12 @@ def _current(root, stack, progress=None):
         # SQLite owns the temporary restore database. Compressed ranges
         # also materialize a Python temporary image for the duration of restore.
         progress.guard.check("current_restore", dict(temp=2*size, python_temp=0 if plain else size))
-    row, _ = points.record(head["generation"])
+    try:
+        row, _ = points.record(head["generation"])
+    except state.NoValidRecoveryPoint as error:
+        # Never try an older publication during activation. Its recovery size
+        # and inputs have not passed this head's preflight.
+        raise ValueError(f"recover the damaged current save before activating a new epoch ({error})") from error
     if row != head:
         raise ValueError("changed current save before activating a new epoch")
     db = stack.enter_context(closing(_native.Store("")))
@@ -191,13 +196,25 @@ def _read(root, progress=None):
         yield source
 
 
-def _legacy_events(source):
+def _legacy_events(source, *, pages=None, batch_size=128):
+    for event, _ in _legacy_records(source, pages, batch_size):
+        yield event
+
+
+def _legacy_records(source, pages, batch_size):
     generation, revision = source.receipt["generation"], source.receipt["catalog_revision"]
     reader = format6.DirectReader(source.db, revision)
-    rows = source.db.execute(format6.DIRECT_EVENTS, (generation, revision, generation))
+    if pages is None:
+        rows = source.db.execute(format6.DIRECT_EVENTS, (generation, revision, generation))
     members = 0
-    while batch := rows.fetchmany(128):
-        reader.prefetch(batch)
+    while True:
+        if pages is None:
+            batch, objects = rows.fetchmany(batch_size), None
+        else:
+            batch, objects = pages.advance(batch_size, 16 << 20)
+        if not batch:
+            break
+        reader.prefetch(batch, resolved=objects)
         for row in batch:
             identity, gen, entry, representative, _, rule, _, wasm_id = row[:8]
             structure, payload = reader.read(row)
@@ -219,7 +236,9 @@ def _legacy_events(source):
                         guest_sha256=hashlib.sha256(guest).hexdigest())
             if "model_version" in payload:
                 data["model_version"] = payload["model_version"]
-            yield (identity, gen, entry, representative), data, guest, False
+            yield ((identity, gen, entry, representative), data, guest, False), row[4]
+    if pages is not None and pages.finish()[1] != members:
+        raise ValueError("inconsistent native representative count")
     if (members != source.summary["verified_structures"]
             or (members,) != source.db.execute("SELECT count(*) FROM discovery_members").fetchone()):
         raise ValueError("unreconciled archived representatives")
@@ -389,12 +408,17 @@ def _history_indexes(db):
     db.execute("CREATE INDEX audit_queue ON historical_audits(status,entry)")
 
 
+def _task(event, target, current_guest):
+    key, data, guest, revoked = event
+    data["revoked"] = bool(revoked or rewrite_failures.blocked(target.db, data.get("history")))
+    return key, data, None if guest == current_guest else guest
+
+
 def _tasks(source, target):
     guest_bytes = bytes(_native.guest_bytes())
     events = _active_events if source.publisher else _legacy_events
-    for key, data, guest, revoked in events(source):
-        data["revoked"] = bool(revoked or rewrite_failures.blocked(target.db, data.get("history")))
-        yield key, data, None if guest == guest_bytes else guest
+    for event in events(source):
+        yield _task(event, target, guest_bytes)
 
 
 def _rebuild(source, target, reader, *, workers=None, progress=None):

@@ -236,3 +236,76 @@ def verify_format6_import(before, after):
         else:
             assert row[4] == "pending" and row[9] is None and audit not in links
     assert not links
+
+
+def source_graph(source):
+    """Count reachable source identities in disposable scratch, independent of target sharing."""
+    from contextlib import closing
+    import sqlite3
+
+    db, history = source.db, source.history
+    generation = source.receipt["generation"]
+    if source.publisher is not None or source.receipt.get("archive_format") != 6:
+        raise ValueError("expected stopped format-6 input")
+    tables = dict(objects="clean_objects", programs="clean_programs", results="clean_results",
+                  rules="rules", guests="guests", history="rewrites")
+    events = representatives = missing = 0
+    order = hashlib.sha256()
+    with closing(sqlite3.connect("")) as reachable:
+        reachable.execute("CREATE TABLE refs(kind TEXT,ref,PRIMARY KEY(kind,ref)) WITHOUT ROWID")
+
+        def touch(kind, key):
+            if key is None:
+                raise ValueError("dangling format-6 dependency")
+            return reachable.execute("INSERT OR IGNORE INTO refs VALUES (?,?)", (kind, key)).rowcount
+
+        # LEFT JOIN preserves the distinction between a missing object and an absent event.
+        rows = db.execute("""SELECT e.id,e.generation,e.entry,e.representative,e.extra,
+                   r.id,p.id,s.id,g.id,p.structure,p.assignment,p.wasm,p.literals,p.target,r.prompt,r.verdict
+            FROM clean_events e LEFT JOIN clean_results r ON e.result=r.id
+            LEFT JOIN clean_programs p ON r.program=p.id LEFT JOIN rules s ON p.rule=s.id
+            LEFT JOIN guests g ON s.guest=g.id WHERE e.generation<=? ORDER BY e.generation,e.rowid""",
+                          (generation,))
+        for row in rows:
+            events += 1
+            representatives += row[3]
+            order.update(bytes.fromhex(digest(row[:4])))
+            if touch("results", row[5]):
+                if touch("programs", row[6]):
+                    touch("rules", row[7])
+                    touch("guests", row[8])
+                    for key in row[9:14]:
+                        touch("objects", key)
+                for key in row[14:]:
+                    touch("objects", key)
+            record = json.loads(row[4]).get("rewrite")
+            seen = set()
+            while record and "history_ref" in record:
+                key = record["history_ref"]
+                if key in seen:
+                    raise ValueError("cyclic history")
+                seen.add(key)
+                item = history and history.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone()
+                if not item:
+                    missing += 1
+                    break
+                if hashlib.sha256(item[0]).hexdigest() != key:
+                    raise ValueError("changed history dependency")
+                touch("history", key)
+                record = json.loads(item[0])
+        counts = dict(reachable.execute("SELECT kind,count(*) FROM refs GROUP BY kind"))
+        unused = {}
+        for kind, table in tables.items():
+            owner = history if kind == "history" else db
+            total = owner.execute(f"SELECT count(*) FROM {table}").fetchone()[0] if owner else 0
+            extra = total - counts.setdefault(kind, 0)
+            if extra:
+                unused[table] = extra
+        # Check the leaf IDs even when a removed object is replaced by a different one.
+        for key, in reachable.execute("SELECT ref FROM refs WHERE kind='objects'"):
+            if not db.execute("SELECT 1 FROM clean_objects WHERE id=?", (key,)).fetchone():
+                raise ValueError("missing format-6 object")
+    if db.execute("SELECT 1 FROM clean_events WHERE generation>? OR generation IS NULL", (generation,)).fetchone():
+        raise ValueError("event outside publication")
+    return dict(events=events, representatives=representatives, missing=missing, order=order.hexdigest(),
+                unreferenced=unused, **counts)

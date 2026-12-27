@@ -372,3 +372,49 @@ def test_staged_activation_rechecks_control_inbox_and_blockers(stopped_publicati
     assert check["pending"]["blockers"] == forecast["blockers"] == {"drain_or_cancel_requests": 1}
     assert not (tmp_path / "pending").exists()
     assert not blocked.exists()
+
+
+def test_native_paged_source_validates_order_budget_and_boundary(stopped_publication):
+    from concurrent.futures import ThreadPoolExecutor
+    from oeis_learn.archive_reader import native_source
+
+    old = stopped_publication
+    with migration._read(old.state) as source:
+        expected = list(migration._legacy_events(source))
+        before = source.db
+        with native_source(source) as native:
+            with pytest.raises(sqlite3.ProgrammingError):
+                before.execute("SELECT 1")
+            args = (native.db, native.receipt["generation"], native.receipt["catalog_revision"])
+            order = source.bundle["admission_order"]
+            owner = _native.MigrationReader(*args, order)
+            with pytest.raises(ValueError, match="incomplete"):
+                owner.finish()
+            with ThreadPoolExecutor(1) as pool:
+                with pytest.raises(sqlite3.ProgrammingError):
+                    pool.submit(owner.advance, 2, 1 << 20).result()
+            with pytest.raises(ValueError, match="budget"):
+                owner.advance(100, 1)
+            assert len(owner.advance(1, 1 << 20)[0]) == 1
+            owner.cancel()
+            with pytest.raises(ValueError, match="cancel"):
+                owner.advance(100, 1 << 20)
+            for rows in (1, 3, 128):
+                owner = _native.MigrationReader(*args, order)
+                actual = list(migration._legacy_events(native, pages=owner, batch_size=rows))
+                assert actual == expected
+                assert owner.finish() == (5, 3)
+            bad = _native.MigrationReader(*args, "a"*64)
+            with pytest.raises(ValueError, match="admission"):
+                list(migration._legacy_events(native, pages=bad))
+
+
+def test_native_handoff_rechecks_pins(stopped_publication):
+    from oeis_learn.archive_reader import native_source
+
+    old = stopped_publication
+    with migration._read(old.state) as source:
+        source.assets["archive.sqlite"] = "a"*64
+        with pytest.raises(ValueError, match="changed"):
+            with native_source(source):
+                pytest.fail("changed source handed off")

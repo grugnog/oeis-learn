@@ -415,17 +415,14 @@ applicable threshold that remains unmet after normal troubleshooting.
 
 ## Release decision record
 
-Record component and integration reviews independently. The current v1
-ledger predates the revised SC-002. Preserve it for historical checks.
-Before accepting a direct import, version the review format and require
-format-6 source pins, a direct-route assertion, matched counts, both
-inventories, verified incremental facts, raw and adjusted ratios and
-the absolute duration report. A prior `legacy_slope` pass cannot satisfy
-the revised gate. Test rejection of a substituted expanded denominator,
-a hidden intermediate, missing indexes and unsupported deductions.
+Record component and integration reviews independently. The v2 review
+requires a pinned format-6 producer, a direct route, matched source and
+target counts, the inventory digest, size accounting, phase coverage and
+recovery evidence. Historical v1 records and `legacy_slope` decisions
+cannot satisfy this check. Preserve the original v1 records for audit.
 
-Use a private `release.json`. The existing command reads v1 and checks
-completeness and evidence bindings for human review.
+Use a private `release.json`. The command checks completeness and evidence
+bindings for human review.
 
 ```bash
 python3 -B -m scripts.compare_storage "$review" --release
@@ -435,7 +432,15 @@ A successful timing matrix alone is insufficient. This inventory check
 cannot authorize deployment or validate the scientific content of a
 reviewer's conclusions.
 
-The following changes are planned for T129.
+The v2 host record is separate from the per-accelerator training reports.
+The `scope.migration` fields are `producer`, `source`, `inventory`,
+`layout`, `policy` and `evidence`. The last is the SHA-256 of an adjacent
+JSON record with `version`, `build`, `combined`, `fixture`, `held_out`,
+`full`, `proofs`, `duration` and `layout_review`. The checks recompute the
+source inventory pin, retained ratios and device margins and require a
+distinct full cut. The human reviewer still verifies attribution of
+extra facts, proof contents and the physical measurements. Never use a
+comparison-only store as an installed cut.
 
 - Set `version` to 2. Freeze `scope` with the format-6 producer and
   source manifest, layout and target policy, full `reference` revision,
@@ -465,7 +470,7 @@ The following changes are planned for T129.
 | Scope | Reviewed gates |
 | --- | --- |
 | Each deployment component, reusing common evidence for identical builds and cuts | `calibration`, `parity`, `peak`, `equal_work`, `cpu`, `save_restore`, `live_rates`, `mature_reads`, `endurance`, `portable_recovery`, `rollback` |
-| `importer` | Proposed `format6_storage` and `direct_duration` plus `install_time` on matched subsets and `verified_install` |
+| `importer` | Shared v2 host review for format-6 storage and direct duration, plus `install_time` on matched subsets and `verified_install` |
 | `live` | `live_slopes` for every reuse mix |
 | `backup` | `backup_peak` for an optional replacement |
 | `observer` | `live_slopes`, `accuracy`, `reporting_approval` |

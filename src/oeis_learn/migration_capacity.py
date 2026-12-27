@@ -60,6 +60,55 @@ def horizon(remaining, rotation, growth_per_hour, *, hours=24, burst=0):
                 growth_per_hour=growth_per_hour, rotation=rotation, burst=burst)
 
 
+# Required machine work from opening the stopped source to the first usable save.
+IMPORT_PHASES = ("authentication", "catalog", "publication", "templates", "indexes",
+                 "reconciliation", "sealing", "installation", "cold_restore")
+
+
+def direct_forecast(phases, *, spent=0, resumed=False, excluded_operator_wait=0):
+    """Observed ranges are planning information only. Include every residual phase."""
+    def valid(value):
+        return type(value) in (int, float) and 0 <= value < math.inf
+
+    def bounds(values):
+        if not values or not all(valid(v) and v > 0 for v in values):
+            raise ValueError("missing observations")
+        return min(values), max(values)
+
+    def remaining(row):
+        if row.get("complete") is True:
+            return (0, 0)
+        if "seconds" in row:
+            return bounds(row["seconds"])
+        units = row["total"] - row["completed"]
+        if not valid(row["total"]) or not valid(row["completed"]) or units < 0:
+            raise ValueError("invalid remaining work")
+        slow, fast = bounds(row["early"])
+        late_slow, late_fast = bounds(row["late"])
+        return units / max(fast, late_fast), units / min(slow, late_slow)
+
+    missing = []
+    estimates = {}
+    if not valid(spent) or not valid(excluded_operator_wait) or type(resumed) is not bool:
+        raise ValueError("invalid import clocks")
+    for phase in sorted(set(IMPORT_PHASES) | phases.keys()):
+        try:
+            lo, hi = remaining(phases[phase])
+            if not valid(lo) or not valid(hi):
+                raise ValueError("unbounded duration")
+            estimates[phase] = (lo, hi)
+        except (TypeError, ValueError, KeyError, OverflowError, AttributeError):
+            missing.append(phase)
+    lower, upper = (sum(v[i] for v in estimates.values()) for i in range(2))
+    if not missing and not valid(spent+upper):
+        missing.append("total")
+    return dict(lower_hours=None if missing else (spent+lower)/3600,
+                upper_hours=None if missing else (spent+upper)/3600,
+                remaining_upper_s=None if missing else upper, remaining_ranges_s=estimates,
+                unknown=missing, machine_seconds=spent, excluded_operator_wait=excluded_operator_wait,
+                resumed=resumed, review=bool(missing) or spent+upper >= 48*3600)
+
+
 class Guard:
     """Capture free space once. Later checks cannot ratchet the reserve down."""
 
