@@ -18,7 +18,13 @@ CREATE TABLE evidence_blocks(
     payload_bytes INTEGER NOT NULL, stored_bytes INTEGER NOT NULL,
     digest BLOB NOT NULL CHECK(length(digest)=32),
     chain BLOB NOT NULL CHECK(length(chain)=32),
-    payload BLOB
+    payload BLOB,
+    -- A block is either an inline SQLite payload or one indexed row group.
+    -- External blocks in a commit authenticate the same complete file.
+    shard INTEGER, group_no INTEGER, shard_bytes INTEGER,
+    CHECK ((payload IS NOT NULL AND shard IS NULL AND group_no IS NULL AND shard_bytes IS NULL)
+        OR (payload IS NULL AND shard IS NOT NULL AND shard>0 AND group_no IS NOT NULL AND group_no>=0
+            AND shard_bytes IS NOT NULL AND shard_bytes>=stored_bytes))
 ) STRICT;
 CREATE TABLE evidence_occurrences(
     ordinal INTEGER PRIMARY KEY, identity BLOB NOT NULL UNIQUE CHECK(length(identity)=32),

@@ -178,9 +178,13 @@ independently. This change requires its own explicit approval.
 
 ## US5 — Decide whether the candidate keeps pace
 
-Use equivalent post-activation training fixtures for this comparison.
-Keep the direct format-6 import measurements separate. T022 still holds
-candidate timing and adoption.
+The [isolated CPU experiment](import.md#sharded-pilot) on disposable
+format-6 copies is authorized. Use `python -m scripts.profile_storage
+"$fresh_directory" --evidence-pilot` after installing the test extra
+and adding `tests` to `PYTHONPATH`. This diagnostic has no learner.
+
+Use equivalent post-activation training fixtures for the following
+comparison. T022 still holds training timings and adoption.
 
 1. Run a reference/reference calibration. Freeze the balanced sample
    count, workload, cache definitions and exclusion rules. Reject a

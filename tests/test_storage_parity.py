@@ -313,7 +313,7 @@ def test_evidence_layout_fallback_and_field_presence(tmp_path, layout):
                for n, data, extra in ((1, original, "{}"), (2, dict(original, origin=None), ' {"origin":null}'))]
     with closing(_native.Store(tmp_path/"index.sqlite")) as db:
         _native.create_evidence_store(db)
-        store._commit(db, tmp_path, layout, 1, 1, b"", records, lambda _: None)
+        store._commit(db, tmp_path, layout, 1, 1, b"", [records], lambda _: None, shard=1)
         assert store._read_block(db, tmp_path, 1, layout)[0] == records
         db.execute("UPDATE evidence_blocks SET first_ordinal=2")
         with pytest.raises(ValueError, match="ordinal"):
@@ -343,3 +343,22 @@ def test_dependency_graph_preserves_sparse_generations_and_rowid_gaps(stopped_pu
         copy.execute("UPDATE clean_events SET result=99999 WHERE rowid=1")
         with pytest.raises(ValueError, match="dangling"):
             source_graph(source)
+
+
+def test_columnar_references_require_exact_bytes():
+    import copy
+    from oeis_learn import evidence_parquet as columns
+    from oeis_learn.tested import encode
+
+    prompt = [["0", "0"]]
+    proof = dict(coverage=dict(source_id="a", count=1))
+    detail = dict(origin=dict(x=1), proposal=dict(origin=dict(x=True), prompt=dict(terms=prompt)),
+                  publication=dict(prompts={"A": prompt}, checks={"A": dict(coverage=proof["coverage"], source_id="b")}))
+    expected = encode(detail)
+    encoded = copy.deepcopy(detail)
+    columns.factor(encoded, "A", prompt, proof)
+    assert "coverage" not in encoded["publication"][0]["checks"]["A"]
+    assert encoded["proposal"][0]["origin"] == dict(x=True)
+    columns.expand(encoded, "A", prompt, proof)
+    assert encode(encoded) == expected
+    assert encode(detail) == expected

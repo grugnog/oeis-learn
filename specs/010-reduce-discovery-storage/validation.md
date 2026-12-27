@@ -9,8 +9,10 @@ The legacy five-second probe and 36-second paired probe below explain
 the existing data. Neither is a request to rerun the workstation. The
 [delivery decision](plan.md#phase-0--establish-the-reference-and-the-capacity-limit)
 allows isolated CPU sizing, import and recovery on disposable copies
-(approved 2026-12-26). It leaves candidate timing, adoption and production
-migration on hold. Import needs separate fit, parity, install and timing
+(approved 2026-12-26). On 2026-12-27 the operator also approved the
+[isolated CPU comparison](import.md#sharded-pilot) of sharded Parquet
+and SQLite against SQLite alone. Training comparisons, release timing,
+adoption and production migration remain on hold. Import needs separate fit, parity, install and timing
 evidence. Check live performance, reporting and recovery independently.
 
 ### Which evidence carries forward

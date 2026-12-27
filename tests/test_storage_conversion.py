@@ -191,7 +191,7 @@ def test_direct_stage_restores_exact_decisions_without_reading_old_stage(stopped
         if point == "committed":
             raise InterruptedError
     with pytest.raises(InterruptedError):
-        evidence_store.prepare(old.state, old.catalog, directory, layout=layout, rows=2, fault=interrupt)
+        evidence_store.prepare(old.state, old.catalog, directory, layout=layout, rows=2, shard_groups=2, fault=interrupt)
     with pytest.raises(ValueError, match="pins"):
         evidence_store.prepare(old.state, old.catalog, directory, layout=layout, rows=1, resume=True)
     checked = []
@@ -201,8 +201,8 @@ def test_direct_stage_restores_exact_decisions_without_reading_old_stage(stopped
         checked.append(task[0][0])
         return original(self, task, timings)
     with patch.object(Checker, "check", observe):
-        report = evidence_store.prepare(old.state, old.catalog, directory, layout=layout, rows=2, resume=True)
-    assert len(checked) == 3
+        report = evidence_store.prepare(old.state, old.catalog, directory, layout=layout, rows=2, shard_groups=2, resume=True)
+    assert len(checked) == 1
     assert report["events"] == 5 and report["blocks"] == 3
     assert report["classification"] == {"reusable": 4, "pending": 1}
     with evidence_store.Reader(directory, report["digest"]) as archive:
@@ -224,7 +224,7 @@ def test_direct_stage_restores_exact_decisions_without_reading_old_stage(stopped
             pytest.fail("opened truncated store")
 
 
-@pytest.mark.parametrize("point", ["before_sync", "renamed", "indexed"])
+@pytest.mark.parametrize("point", ["before_sync", "synced", "renamed", "indexed"])
 def test_uncommitted_external_chunk_is_never_adopted(stopped_publication, tmp_path, point):
     pytest.importorskip("pyarrow.parquet")
     from oeis_learn import evidence_store
@@ -289,3 +289,99 @@ def test_direct_seal_has_no_partial_visibility(tmp_path, stopped_publication, po
             store.prepare(old.state, old.catalog, path, layout="sqlite", resume=True)
     with store.Reader(path, digest) as reader:
         assert len(list(reader.records())) == 5
+
+
+@pytest.mark.parametrize("damage", ["location", "digest", "length", "file"])
+def test_committed_shard_must_authenticate_before_resume(stopped_publication, tmp_path, damage):
+    pytest.importorskip("pyarrow.parquet")
+    from contextlib import closing
+    from oeis_learn import _native, evidence_store as store
+
+    old = stopped_publication
+    root = tmp_path/"private"
+
+    def stop(point):
+        if point == "committed":
+            raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        store.prepare(old.state, old.catalog, root, layout="parquet", rows=1, shard_groups=2, fault=stop)
+    with pytest.raises(ValueError, match="pins"):
+        store.prepare(old.state, old.catalog, root, layout="parquet", rows=1, shard_groups=1, resume=True)
+    with closing(_native.Store(root/store.INDEX)) as db:
+        assert db.execute("SELECT shard,group_no FROM evidence_blocks ORDER BY id").fetchall() == [(1, 0), (1, 1)]
+        if damage == "location":
+            db.execute("UPDATE evidence_blocks SET group_no=2 WHERE id=2")
+        elif damage == "digest":
+            db.execute("UPDATE evidence_blocks SET digest=zeroblob(32) WHERE id=2")
+        elif damage == "length":
+            db.execute("UPDATE evidence_blocks SET stored_bytes=1 WHERE id=2")
+        else:
+            path = next(root.glob("*.parquet"))
+            path.write_bytes(path.read_bytes()[:-1])
+    with pytest.raises(ValueError):
+        store.prepare(old.state, old.catalog, root, layout="parquet", rows=1, shard_groups=2, resume=True)
+    assert not (root/store.SEAL).exists()
+
+
+@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
+def test_evidence_snapshot_rotates_private_files_and_pins_readers(stopped_publication, tmp_path, layout):
+    if layout == "parquet":
+        pytest.importorskip("pyarrow.parquet")
+    from oeis_learn import evidence_store as store, evidence_snapshots as snapshots
+
+    old = stopped_publication
+    root, saves = tmp_path/"stage", tmp_path/"saves"
+    seal = store.prepare(old.state, old.catalog, root, layout=layout, rows=1, shard_groups=2)
+    with store.Reader(root, seal["digest"]) as reader:
+        records = list(reader.records())
+
+    def save(**kwargs):
+        return snapshots.save(root, saves, seal["digest"], **kwargs)
+
+    def interrupt(at):
+        def stop(point):
+            if point == at:
+                raise InterruptedError
+        return stop
+
+    for point in ("copied", "before_install"):
+        with pytest.raises(InterruptedError):
+            save(fault=interrupt(point))
+        with pytest.raises(ValueError, match="usable"):
+            with snapshots.restore(saves):
+                pytest.fail("uncommitted save was selected")
+    first = save()
+    with snapshots.restore(saves) as (generation, reader):
+        assert generation == 1 and list(reader.records()) == records
+        with pytest.raises(BlockingIOError):
+            save()
+    second = save()
+    assert first["slot"] != second["slot"] and second["reused"] == 0
+    assert second["copied"] == sum(size for size, _ in seal["files"].values())
+    with pytest.raises(InterruptedError):
+        save(fault=interrupt("installed"))
+    with snapshots.restore(saves) as (generation, reader):
+        assert generation == 3 and reader.page([1, 5]) == [records[0], records[4]]
+    again = save()
+    assert again["generation"] == 4 and again["copied"] == 0 and again["reused"] == second["copied"]
+    assert len(list(saves.glob("*.commit"))) == 2
+    # Physically damage the newest slot and check that the next save
+    # replaces it without overwriting the surviving replica.
+    suffix = "parquet" if layout == "parquet" else "sqlite"
+    part = next(saves.glob(f"*.{again['slot']}.{suffix}"))
+    assert part.stat().st_nlink == 1
+    part.write_bytes(part.read_bytes()[:-1])
+    with snapshots.restore(saves) as (generation, reader):
+        assert generation == 3 and list(reader.records()) == records
+    repaired = save()
+    assert repaired["generation"] == 5 and repaired["slot"] == again["slot"] and repaired["copied"] > 0
+    root.rename(tmp_path/"offline")
+    moved = saves.rename(tmp_path/"relocated")
+    with snapshots.restore(moved) as (generation, reader):
+        assert generation == 5 and list(reader.records()) == records
+    (moved/snapshots.OWNER).unlink()  # Cleanup authority is not a shared restore dependency.
+    newest = max(moved.glob("*.commit"))
+    newest.write_bytes(b"{}")
+    with snapshots.restore(moved) as (generation, reader):
+        assert generation == 3 and reader.page([1])[0] == records[0]

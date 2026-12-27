@@ -17,11 +17,11 @@ from .tested import encode
 
 
 @contextmanager
-def locked_directory(path):
+def locked_directory(path, *, shared=False):
     """Keep the parent locked through the last rename and directory fsync."""
     directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(directory, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         yield directory
     finally:
         os.close(directory)

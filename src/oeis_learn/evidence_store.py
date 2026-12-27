@@ -5,7 +5,8 @@ approved training release can use an installed publication for learning.
 """
 
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, nullcontext
+from itertools import chain as sequence, islice
 from hashlib import sha256
 import json
 import os
@@ -14,13 +15,14 @@ import shutil
 import tempfile
 import zlib
 
-from . import _native, archive_reader, compact, evidence, migration, migration_stage, publication, state
+from . import _native, archive_reader, compact, evidence, evidence_parquet, migration, migration_stage, publication, state
 from .migration_capacity import Guard, write_budget
 from .migration_checks import Checker
 from .migration_io import Progress, locked_directory, write_marker
 from .tested import encode
 
-DOMAIN = "ordered-evidence/v3"
+DOMAIN = "ordered-evidence/v4"
+SHARD_GROUPS = 8
 LAYOUTS = ("inline", "shared", "sqlite", "parquet")
 INDEX = "index.sqlite"
 SEAL = "inventory.json"
@@ -90,9 +92,10 @@ def _split(record, guest, extra, layout):
             del envelope[k]
         extra = [envelope, names]
     shared = dict(wasm=wasm, guest=guest, binding=meta, layout=positions, qualification=encode(qualification),
-                  selection=encode(_factor(history, binding)), prompt=encode(prompt), proof=encode(result))
+                  prompt=encode(prompt), proof=encode(result))
+    detail = dict(selection=_factor(history, binding))
     if "origin" in data:
-        shared["origin"] = encode(data.pop("origin"))
+        detail["origin"] = data.pop("origin")
     if prepared is not None:
         batch, proposal = prepared
         body = batch.copy()
@@ -107,46 +110,56 @@ def _split(record, guest, extra, layout):
         del offer["id"], offer["rng_ref"], body["seal"], body["evaluation"]
         if "rewrite" in offer:
             offer["rewrite"] = _factor(offer["rewrite"], binding)
-        shared["publication"] = encode(body)
-        shared["proposal"] = encode(offer)
-    inline = {}
-    if layout == "inline":
-        for field in ("layout", "qualification", "selection", "prompt", "origin", "proposal", "publication"):
-            if field in shared:
-                inline[field] = json.loads(shared.pop(field))
-    elif layout in ("sqlite", "parquet"):
+        detail.update(publication=body, proposal=offer)
+    if layout == "parquet":
+        if prepared is not None:
+            # Detach just the nested maps whose values may be factored out.
+            body["checks"] = {**body["checks"], key[2]: body["checks"][key[2]].copy()}
+            body["prompts"] = body["prompts"].copy()
+            offer["prompt"] = offer["prompt"].copy()
+            evidence_parquet.factor(detail, key[2], prompt, result)
+    elif layout == "inline":
+        for field in ("layout", "qualification", "prompt"):
+            detail[field] = json.loads(shared.pop(field))
+    else:
+        shared.update({k: encode(v) for k, v in detail.items()})
+        detail = {}
+    if layout in ("sqlite", "parquet"):
         shared = {k: _pack(v) for k, v in shared.items()}
-    return shared, [list(key), data, extra, inline]
+    return shared, [list(key), data, extra, detail]
 
 
 def _join(row, objects, proposal, evaluation):
     key, data, extra, inline, refs = row
 
     def raw(kind):
-        if kind in inline:
-            return encode(inline[kind])
         name, payload = objects[refs[kind]]
         if name != kind:
             raise ValueError("wrong evidence type")
         return payload
 
-    binding = json.loads(raw("binding"))
+    def decoded(kind):
+        return inline[kind] if kind in inline else json.loads(raw(kind))
+
+    binding = decoded("binding")
     binding["executable"]["wasm"] = list(raw("wasm"))
-    check = json.loads(raw("qualification"))
+    check = decoded("qualification")
     check["checked_indices"] = (inline["layout"] if "layout" in inline else
                                 json.loads(_native.unpack_positions(raw("layout"))))
-    data = dict(data, binding=binding, qualification=check, prompt=json.loads(raw("prompt")),
-                history=_restore(json.loads(raw("selection")), binding))
-    decision = json.loads(raw("proof"))
+    data = dict(data, binding=binding, qualification=check, prompt=decoded("prompt"),
+                history=_restore(decoded("selection"), binding))
+    decision = decoded("proof")
     prepared = None
     if "origin" in refs or "origin" in inline:
-        data["origin"] = json.loads(raw("origin"))
+        data["origin"] = decoded("origin")
     if proposal is not None:
-        offer = json.loads(raw("proposal"))
+        if isinstance(inline.get("proposal"), list):
+            evidence_parquet.expand(inline, key[2], data["prompt"], decision)
+        offer = decoded("proposal")
         offer.update(id=proposal.hex(), run=f"reattest/{key[0]}/{offer['prompt']['entry']}", rng_ref=key[0])
         if "rewrite" in offer:
             offer["rewrite"] = _restore(offer["rewrite"], binding)
-        batch = dict(json.loads(raw("publication")), evaluation=evaluation.hex(), proposals=[offer], binding=binding)
+        batch = dict(decoded("publication"), evaluation=evaluation.hex(), proposals=[offer], binding=binding)
         batch["seal"] = evidence.receipt_key("publication/v1", encode(batch))
         prepared = batch, offer["id"]
     if isinstance(extra, list):
@@ -168,112 +181,94 @@ def _projection(record, refs):
             bytes.fromhex(prepared[0]["evaluation"]) if prepared else None)
 
 
-def _segment(number):
-    return f"events-{number:016d}.parquet"
-
-
-def _parquet_block(block, first, rows):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    table = pa.table(dict(ordinal=range(first, first+len(rows)),
-                          generation=[r[0][1] for r in rows],
-                          identity=pa.array([bytes.fromhex(r[0][0]) for r in rows], type=pa.binary(32)),
-                          detail=[encode(r[1:]) for r in rows],
-                          entry=[r[0][2] for r in rows], representative=[r[0][3] for r in rows]))
-    pq.write_table(table, block, compression="zstd", row_group_size=len(rows), write_page_checksum=True)
-
-
-def _decode_segment(raw, first, count):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    image = pq.ParquetFile(pa.BufferReader(raw), page_checksum_verification=True)
-    if image.num_row_groups != 1 or image.metadata.num_rows != count:
-        raise ValueError("inconsistent row group")
-    table = image.read_row_group(0, use_threads=False)
-    result = []
-    for ordinal, entry in enumerate(table.to_pylist(), first):
-        if entry["ordinal"] != ordinal:
-            raise ValueError("wrong segment ordinal")
-        key = [entry["identity"].hex(), entry["generation"], entry["entry"], entry["representative"]]
-        result.append([key, *json.loads(entry["detail"])])
-    return result
-
-
-def _commit(db, root, layout, number, first, chain, records, fault):
-    """A segment becomes visible only when the SQLite transaction commits."""
+def _commit(db, root, layout, number, first, chain, groups, fault, *, shard):
+    """Publish all the groups of one file and their indexes in a single transaction."""
+    external = layout == "parquet"
+    blocks = []
     with compact.publication_transaction(db):
-        rows, index = [], []
-        for slot, (record, guest, extra) in enumerate(records):
-            shared, item = _split(record, guest, extra, layout)
-            refs = dict(zip(shared, _native.intern_evidence(db, list(shared.items())), strict=True))
-            rows.append([*item, refs])
-            values = _projection(record, refs)
-            index.append((first+slot, *values[:8], number, slot, *values[8:]))
-            chain = _advance(chain, record, extra)
-        raw = encode(rows)
-        if len(raw) > LIMIT:
-            raise ValueError("encoded block exceeds budget")
-        if layout != "parquet":
-            payload = zlib.compress(raw, 1) if layout == "sqlite" else raw
-            digest, size = sha256(payload).digest(), len(payload)
-        else:
-            payload = None
-            name = root / _segment(number)
-            # This name is private, unreferenced and locked until the SQLite commit.
-            tmp = root / ".segment.tmp"
-            with tmp.open("xb") as part:
-                _parquet_block(part, first, rows)
-                part.flush()
-                fault("before_sync")
-                os.fsync(part.fileno())
-            digest, size = bytes.fromhex(state.RecoveryPoints.digest(tmp)), tmp.stat().st_size
-            # An interrupted private stage may contain an uncommitted file for this number.
-            os.replace(tmp, name)
-            state.fsync_directory(root)
-            fault("renamed")
-        db.execute("INSERT INTO evidence_blocks VALUES (?,?,?,?,?,?,?,?)",
-                   (number, first, len(records), len(raw), size, digest, chain, payload))
-        db.executemany("INSERT INTO evidence_occurrences VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", index)
+        with (evidence_parquet.writer(root, shard, fault) if external else nullcontext()) as append:
+            for group, records in enumerate(groups):
+                rows, index = [], []
+                for slot, (record, guest, extra) in enumerate(records):
+                    shared, item = _split(record, guest, extra, layout)
+                    refs = dict(zip(shared, _native.intern_evidence(db, list(shared.items())), strict=True))
+                    rows.append([*item, refs])
+                    values = _projection(record, refs)
+                    index.append((first+slot, *values[:8], number, slot, *values[8:]))
+                    chain = _advance(chain, record, extra)
+                raw = encode(rows)
+                if len(raw) > LIMIT:
+                    raise ValueError("encoded block exceeds budget")
+                if external:
+                    payload, size = None, append(rows, index)
+                else:
+                    payload = zlib.compress(raw, 1) if layout == "sqlite" else raw
+                    size = len(payload)
+                blocks.append(((number, first, len(rows), len(raw), size), chain, payload, index))
+                first += len(rows)
+                number += 1
+        if external:
+            path = root/evidence_parquet.name(shard)
+            digest = bytes.fromhex(state.RecoveryPoints.digest(path))
+            shard_bytes = path.stat().st_size
+        for group, (info, end, payload, index) in enumerate(blocks):
+            if external:
+                location = shard, group, shard_bytes
+            else:
+                digest = sha256(payload).digest()
+                location = None, None, None
+            db.execute("INSERT INTO evidence_blocks VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                       (*info, digest, end, payload, *location))
+            db.executemany("INSERT INTO evidence_occurrences VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", index)
         fault("indexed")
     fault("committed")
-    return chain
+    return number-1, first-1, chain
 
 
-def _read_block(db, root, number, layout, *, first_expected=None, slots=None):
+def _read_block(db, root, number, layout, *, first_expected=None, slots=None, groups=None,
+                shard_groups=SHARD_GROUPS, blocks=1):
     row = db.execute("""SELECT first_ordinal,records,payload_bytes,stored_bytes,digest,chain,
-                               CASE WHEN length(payload)<=? THEN payload END, length(payload)
-                        FROM evidence_blocks WHERE id=?""", (2*LIMIT, number)).fetchone()
+                               CASE WHEN length(payload)<=? THEN payload END, length(payload),
+                               shard,group_no,shard_bytes FROM evidence_blocks WHERE id=?""",
+                     (2*LIMIT, number)).fetchone()
     if not row:
         raise ValueError("missing evidence block")
-    first, n, length, size, digest, chain, payload, stored = row
+    first, n, length, size, digest, chain, payload, stored, shard, group, shard_bytes = row
     if first_expected is not None and first != first_expected:
         raise ValueError("wrong first ordinal")
     if (stored is None) != (layout == "parquet"):
         raise ValueError("wrong block location")
     if not 0 < length <= LIMIT or not 0 < n <= LIMIT or not 0 < size <= 2*LIMIT:
         raise ValueError("invalid block budget")
-    if layout == "parquet":
-        part = root / _segment(number)
-        if payload is not None or part.is_symlink() or not part.is_file() or part.stat().st_size != size:
-            raise ValueError("missing or substituted segment")
-        payload = part.read_bytes()
-    if payload is None or len(payload) != size or sha256(payload).digest() != digest:
-        raise ValueError("changed block digest")
-    if layout != "parquet":
-        raw = _native.expand_reply(payload, length) if layout == "sqlite" else payload
-        rows = json.loads(raw)
-    else:
-        rows = _decode_segment(payload, first, n)
-        raw = encode(rows)
-    if len(rows) != n or len(raw) != length:
-        raise ValueError("changed evidence length")
-    if slots is None:
+    full = slots is None
+    if full:
         slots = range(n)
     if any(i < 0 or i >= n for i in slots):
         raise ValueError("wrong evidence slot")
-    keys = sorted({ref for i in slots for ref in rows[i][-1].values()})
+    entries = db.execute("""SELECT ordinal,identity,generation,entry,representative,status,reason,prefix,matched,
+                         binding,proof,proposal,evaluation,slot FROM evidence_occurrences
+                         WHERE ordinal BETWEEN ? AND ? AND block=? ORDER BY ordinal""",
+                         (first, first+n-1, number)).fetchall()
+    if len(entries) != n:
+        raise ValueError("missing indexed occurrence")
+    if layout == "parquet":
+        expected_shard, offset = divmod(number-1, shard_groups)
+        count = min(shard_groups, blocks - expected_shard*shard_groups)
+        if (shard, group) != (expected_shard+1, offset):
+            raise ValueError("wrong shard location")
+        with (nullcontext(groups) if groups else closing(evidence_parquet.Groups(root))) as source:
+            rows = source.read(shard, group, count, shard_bytes, digest, entries, slots, 2*LIMIT, size)
+        if full and len(encode(rows)) != length:
+            raise ValueError("changed evidence length")
+    else:
+        if payload is None or len(payload) != size or sha256(payload).digest() != digest:
+            raise ValueError("changed block digest")
+        raw = _native.expand_reply(payload, length) if layout == "sqlite" else payload
+        rows = json.loads(raw)
+        if len(rows) != n or len(raw) != length:
+            raise ValueError("changed evidence length")
+        rows = [rows[i] for i in slots]
+    keys = sorted({ref for row in rows for ref in row[-1].values()})
     objects = {}
     left = LIMIT
     for key, (kind, value) in zip(keys, _native.read_evidence(db, keys, LIMIT), strict=True):
@@ -281,16 +276,10 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None):
             value = _unpack(value, left)
         left -= len(value)
         objects[key] = kind, value
-    entries = db.execute("""SELECT ordinal,identity,generation,entry,representative,status,reason,prefix,matched,
-                         binding,proof,proposal,evaluation,slot FROM evidence_occurrences
-                         WHERE ordinal BETWEEN ? AND ? AND block=? ORDER BY ordinal""",
-                         (first, first+n-1, number)).fetchall()
-    if len(entries) != n:
-        raise ValueError("missing indexed occurrence")
     result = []
     left = LIMIT
-    for i in slots:
-        item, entry = rows[i], entries[i]
+    for i, item in zip(slots, rows, strict=True):
+        entry = entries[i]
         record, guest, extra = _join(item, objects, entry[11], entry[12])
         if (first+i, *_projection(record, item[-1]), i) != entry:
             raise ValueError("changed evidence projection")
@@ -312,36 +301,41 @@ def _validate(record, target):
         publication._validate(batch, target.publisher.snapshot, target.publisher.epoch)
 
 
-def _verify(db, root, layout, pins, *, inputs=None, target=None):
+def _verify(db, root, layout, pins, shard_groups, *, inputs=None, target=None):
     if db.execute("PRAGMA foreign_key_check").fetchone() or db.execute("PRAGMA quick_check").fetchone() != ("ok",):
         raise ValueError("broken evidence references")
     chain = sha256(pins).digest()
     total = 0
     count, = db.execute("SELECT count(*) FROM evidence_blocks").fetchone()
-    for number in range(1, count+1):
-        records, expected = _read_block(db, root, number, layout, first_expected=total+1)
-        for record, guest, extra in records:
-            if inputs is not None:
-                task, original, envelope = next(inputs, (None, None, None))
-                if original != guest or extra != envelope or encode(task[:2]) != encode(record[:2]):
-                    raise ValueError("source and committed event disagree")
-                _validate(record, target)
-            chain = _advance(chain, record, extra)
-            total += 1
-        if chain != expected:
-            raise ValueError("changed committed range")
+    with closing(evidence_parquet.Groups(root)) as groups:
+        for number in range(1, count+1):
+            records, expected = _read_block(db, root, number, layout, first_expected=total+1,
+                                            groups=groups, shard_groups=shard_groups, blocks=count)
+            for record, guest, extra in records:
+                if inputs is not None:
+                    task, original, envelope = next(inputs, (None, None, None))
+                    if original != guest or extra != envelope or encode(task[:2]) != encode(record[:2]):
+                        raise ValueError("source and committed event disagree")
+                    _validate(record, target)
+                chain = _advance(chain, record, extra)
+                total += 1
+            if chain != expected:
+                raise ValueError("changed committed range")
     if db.execute("SELECT count(*),coalesce(max(ordinal),0) FROM evidence_occurrences").fetchone() != (total, total):
         raise ValueError("missing committed ordinal")
     return total, count, chain
 
 
-def _inventory(root, names):
+def _inventory(root, names, *, authenticated=None, paths=None):
     files = {}
     for name in names:
-        path = root / name
+        path = paths[name] if paths is not None else root/name
         if not path.is_file() or path.is_symlink() or path.stat().st_nlink != 1:
             raise ValueError("invalid inventory component")
-        files[name] = [path.stat().st_size, state.RecoveryPoints.digest(path)]
+        stat = path.stat()
+        files[name] = [stat.st_size, state.RecoveryPoints.digest(path)]
+        if authenticated is not None:
+            authenticated[name] = (path, files[name][1], stat.st_ctime_ns)
     return files
 
 
@@ -349,7 +343,7 @@ def _paths(layout, count):
     yield INDEX
     if layout == "parquet":
         for i in range(1, count+1):
-            yield _segment(i)
+            yield evidence_parquet.name(i)
 
 
 def _inputs(source, target):
@@ -364,7 +358,32 @@ def _inputs(source, target):
         raise
 
 
-def _build(db, root, source, target, pins, layout, rows, fault, resume, progress):
+def _groups(tasks, checker, target, rows, progress):
+    timings = Counter()
+    batch, size = [], 0
+    for task, guest, extra in tasks:
+        key, result, prepared = checker.check(task, timings)
+        record = key, task[1], result, prepared
+        _validate(record, target)
+        needed = len(encode(record)) + len(extra.encode())
+        if needed > LIMIT:
+            raise ValueError("record exceeds evidence block budget")
+        if batch and size+needed > LIMIT:
+            progress.check("evidence_chunk", write_budget(size, len(batch)))
+            yield batch
+            batch, size = [], 0
+        batch.append((record, guest, extra))
+        size += needed
+        if len(batch) == rows:
+            progress.check("evidence_chunk", write_budget(size, len(batch)))
+            yield batch
+            batch, size = [], 0
+    if batch:
+        progress.check("evidence_chunk", write_budget(size, len(batch)))
+        yield batch
+
+
+def _build(db, root, source, target, pins, layout, rows, shard_groups, fault, resume, progress):
     if not resume:
         with compact.publication_transaction(db):
             _native.create_evidence_store(db)
@@ -375,57 +394,41 @@ def _build(db, root, source, target, pins, layout, rows, fault, resume, progress
     tasks = _inputs(source, target)
     expected, = source.db.execute("SELECT count(*) FROM clean_events").fetchone()
     progress.begin("checking_committed_blocks")
-    committed, number, chain = _verify(db, root, layout, pins, inputs=tasks, target=target)
+    committed, number, chain = _verify(db, root, layout, pins, shard_groups, inputs=tasks, target=target)
     if layout == "parquet" and resume:
         # Only an unsealed, authenticated private stage can own this scratch name.
         (root / ".segment.tmp").unlink(missing_ok=True)
     checker = Checker(target.index, target.snapshot, target.configuration["policy"], target.publisher.epoch,
                       source.receipt["model_version"], target.worker.verifier.reader, source.previous)
     progress.begin("preparing_evidence", events=committed)
-    batch, size = [], 0
-    timings = Counter()
-
-    def flush():
-        nonlocal committed, number, chain, size
-        number += 1
-        progress.check("evidence_chunk", write_budget(size, len(batch)))
-        chain = _commit(db, root, layout, number, committed+1, chain, batch, fault)
-        committed += len(batch)
+    batches = _groups(tasks, checker, target, rows, progress)
+    for batch in batches:
+        if number % shard_groups:
+            raise ValueError("incomplete committed shard")
+        chunk = sequence((batch,), islice(batches, shard_groups-1))
+        number, committed, chain = _commit(db, root, layout, number+1, committed+1, chain, chunk, fault,
+                                           shard=number//shard_groups+1)
         progress.update(committed, expected)
-        batch.clear()
-        size = 0
-
-    for task, guest, extra in tasks:
-        key, result, prepared = checker.check(task, timings)
-        record = key, task[1], result, prepared
-        _validate(record, target)
-        needed = len(encode(record)) + len(extra.encode())
-        if needed > LIMIT:
-            raise ValueError("record exceeds evidence block budget")
-        if batch and (len(batch) == rows or size+needed > LIMIT):
-            flush()
-        batch.append((record, guest, extra))
-        size += needed
-        if len(batch) == rows:
-            flush()
-    if batch:
-        flush()
     progress.begin("verifying_evidence", events=committed)
-    if committed != expected or _verify(db, root, layout, pins) != (committed, number, chain):
+    if committed != expected or _verify(db, root, layout, pins, shard_groups) != (committed, number, chain):
         raise ValueError("unreconciled evidence")
     db.execute("UPDATE evidence_session SET completed=1")
+    shards = (number+shard_groups-1)//shard_groups if layout == "parquet" else 0
     return dict(domain=DOMAIN, layout=layout, events=committed, blocks=number, chain=chain.hex(),
+                shards=shards, shard_groups=shard_groups,
                 pins=sha256(pins).hexdigest(), classification=dict(db.execute(
                     "SELECT status,count(*) FROM evidence_occurrences GROUP BY status")))
 
 
-def prepare(old, catalog, directory, *, layout, rows=128, resume=False, progress=None, fault=lambda point: None):
+def prepare(old, catalog, directory, *, layout, rows=128, shard_groups=SHARD_GROUPS,
+            resume=False, progress=None, fault=lambda point: None):
     """Write a private comparison copy, without publishing a training checkpoint."""
     progress = progress or Progress()
     progress.begin("authenticating_format6")
     root = Path(directory).absolute()
     old, catalog = Path(old).resolve(), Path(catalog).resolve()
     if (root.resolve() != root or layout not in LAYOUTS or type(rows) is not int or rows < 1
+            or type(shard_groups) is not int or not 1 <= shard_groups <= 2**63-1
             or any(p.is_relative_to(root) or root.is_relative_to(p) for p in (old, catalog))):
         raise ValueError("invalid evidence store location or layout")
     if not (old / "archive.sqlite").is_file() or (old / "recovery").exists():
@@ -445,14 +448,14 @@ def prepare(old, catalog, directory, *, layout, rows=128, resume=False, progress
                 catalog, Path(workspace)/"new", epoch=1) as target, evidence.binding_cache():
             pins = encode(dict(domain=DOMAIN, source=source.receipt, assets=source.assets, catalogs=catalogs,
                                build=_native.build_revision(), target=target.configuration,
-                               layout=layout, rows=rows, budget=LIMIT))
+                               layout=layout, rows=rows, shard_groups=shard_groups, budget=LIMIT))
             with archive_reader.native_source(source) as native, closing(_native.Store(root / INDEX)) as db:
-                report = _build(db, root, native, target, pins, layout, rows, fault, resume, progress)
+                report = _build(db, root, native, target, pins, layout, rows, shard_groups, fault, resume, progress)
                 rechecked = migration_stage.pins(native, catalog, Progress())
         if catalogs != rechecked or any(
                 state.RecoveryPoints.digest(old/name) != digest for name, digest in source.assets.items()):
             raise ValueError("changed source during evidence import")
-        report["files"] = _inventory(root, _paths(layout, report["blocks"]))
+        report["files"] = _inventory(root, _paths(layout, report["shards"]))
         progress.check("sealing_evidence", len(encode(report)))
         marker = root / ".inventory.tmp"
         if resume:
@@ -477,23 +480,41 @@ class Reader:
         raw = marker.read_bytes()
         if sha256(raw).hexdigest() != digest:
             raise ValueError("changed evidence inventory")
-        report = self.report = json.loads(raw)
+        self._open(json.loads(raw))
+
+    @classmethod
+    def _replica(cls, root, report, paths):
+        reader = cls.__new__(cls)
+        reader.root = root
+        reader._open(report, paths)
+        return reader
+
+    def _open(self, report, paths=None):
+        self.report = report
         self.layout = report["layout"]
+        authenticated = {}
         if (report["domain"] != DOMAIN or self.layout not in LAYOUTS
-                or report["files"] != _inventory(self.root, _paths(self.layout, report["blocks"]))):
+                or report["files"] != _inventory(self.root, _paths(self.layout, report["shards"]),
+                                                  authenticated=authenticated, paths=paths)):
             raise ValueError("changed evidence inventory")
-        self.db = _native.Store(self.root / INDEX, readonly=True, immutable=True)
+        self.groups = evidence_parquet.Groups(self.root, authenticated)
+        self.db = _native.Store(authenticated[INDEX][0], readonly=True, immutable=True)
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
+        self.groups.close()
         self.db.close()
+
+    def _block(self, number, **kwargs):
+        return _read_block(self.db, self.root, number, self.layout, groups=self.groups,
+                           blocks=self.report["blocks"], shard_groups=self.report["shard_groups"], **kwargs)
 
     def _stream(self):
         first = 1
         for i in range(1, self.report["blocks"]+1):
-            rows, _ = _read_block(self.db, self.root, i, self.layout, first_expected=first)
+            rows, _ = self._block(i, first_expected=first)
             yield from rows
             first += len(rows)
         if first != self.report["events"]+1:
@@ -527,7 +548,7 @@ class Reader:
             found.setdefault(row[0], []).append((ordinal, row[1]))
         result = {}
         for block, positions in found.items():
-            records, _ = _read_block(self.db, self.root, block, self.layout, slots=[p[1] for p in positions])
+            records, _ = self._block(block, slots=[p[1] for p in positions])
             for (ordinal, _), (record, _, _) in zip(positions, records, strict=True):
                 budget -= len(encode(record)) * repeats[ordinal]
                 if budget < 0:

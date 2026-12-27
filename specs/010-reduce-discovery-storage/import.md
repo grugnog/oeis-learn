@@ -41,6 +41,9 @@ bits, noncanonical spellings, gaps, duplicate and unordered strings.
 
 ## Local allocation experiments
 
+The following two tables describe `7ed06b06`, with one file per group.
+See the [sharded pilot](#sharded-pilot) for the revised writer.
+
 These are differences between two populated cuts on a 4,096-byte block
 filesystem. Measure allocated file blocks, including manifests, ordered
 blocks, dictionary, indexes and Parquet files. Divide the difference by
@@ -140,9 +143,58 @@ progress fields. Missing rates leave the total unknown. Review a
 multi-day projection before launching a full migration. The elapsed
 estimate never ends a run.
 
+## Sharded pilot
+
+On 2026-12-27 the operator authorized isolated CPU timings against the
+SQLite control. This diagnostic uses generated format-6 fixtures and
+the existing checker. It cannot select an installed layout or authorize
+a release. The Phase 11 work uses a new disposable evidence domain.
+Finish old private experiments with their original build. No producer
+or training checkpoint format changes.
+
+```bash
+export PYTHONPATH="$PWD/tests${PYTHONPATH:+:$PYTHONPATH}"
+python -m scripts.profile_storage "$fresh_directory" --evidence-pilot \
+    --repeat 6 --evidence-rows 128 --shard-groups 2
+```
+
+Use a release wheel with the storage test extra. Keep other tests and
+benchmarks idle. This command only builds synthetic inputs in its own
+private workspace. Retain `design.json` and `raw.jsonl` locally. The
+design fixes the source receipts, oracle outputs, host, versions, seed
+and boundaries. Each request clock records wall and process CPU in
+nanoseconds. Preserve every observation including startup and outliers.
+
+Freeze six exploratory pairs per case alternating SQLite first and
+Parquet first, one process tree at a time. Both use up to 128 rows
+and 8 MiB expanded per group, two groups per durable transaction. The
+standalone stage defaults to eight groups. The pilot deliberately uses
+two so small cuts span multiple files. Vary the group count independently
+of the read bound. Check each writer against the ordered reference before
+timing. Repeat the direct import, including source checks, preparation,
+reconciliation and sync. Keep exact prepared records, duplicate requests,
+lookup answers, order, coverage, dispositions and committed joins equal.
+
+- Generate 261, 271, 281, 291 and 301 distinct-assignment events with
+  40-term checks. Verify every cut extends the exact preceding prefix.
+  Time the last import, then five growing saves. The repeated case times
+  576 events with 64 signed runs of 5,000 terms and five unchanged saves.
+- Per arm and pair, reopen and authenticate the inventory for each of
+  100 random points. Repeat the same requests on one primed reader,
+  then read eight 64-item pages with replacement. Measure 100 indexed
+  aggregate scans and one full ordered decode and digest. DuckDB checks
+  parity separately. File caches are unmanaged.
+- Rotate two separate slots. Count copied and reused payloads, commit
+  bytes and filesystem allocations. Force first use of a new reader
+  in a fresh process after the fifth save. Include verification, lookup
+  and lazy format imports in the restore interval. Interpreter launch
+  and a subsequent full comparison of the restored stream are separate.
+  Capture file sizes at publication boundaries in the untimed pass.
+  These observations do not bound transient or whole-device peak space.
+
 ## Remaining evidence
 
-T022 still holds candidate timing and selection. The pre-publication
+T022 still holds training comparisons and selection. The pre-publication
 store is a diagnostic copy. It lacks a complete installed generation,
 all historical scoring assets, a trained next-step comparison, paired
 checkpoint recovery, later activation and a measured peak through

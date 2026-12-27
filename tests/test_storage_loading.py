@@ -151,3 +151,41 @@ def test_bad_location_and_oversized_block_never_resume(tmp_path, stopped_publica
     monkeypatch.setattr(store, "LIMIT", 64)
     with pytest.raises(ValueError, match="budget"):
         store.prepare(old.state, old.catalog, tmp_path/"small", layout="sqlite")
+
+
+def test_shard_locations_and_bounded_reads(stopped_publication, tmp_path, monkeypatch):
+    pq = pytest.importorskip("pyarrow.parquet")
+    from oeis_learn import evidence_store as store
+    from oeis_learn.tested import encode
+
+    old = stopped_publication
+    root = tmp_path/"columnar"
+    report = store.prepare(old.state, old.catalog, root, layout="parquet", rows=1, shard_groups=3)
+    control = store.prepare(old.state, old.catalog, tmp_path/"control", layout="sqlite", rows=1, shard_groups=3)
+    assert (report["blocks"], report["shards"], control["shards"]) == (5, 2, 0)
+    with store.Reader(tmp_path/"control", control["digest"]) as reader:
+        expected = list(reader.records())
+    parts = sorted(root.glob("*.parquet"))
+    assert len(parts) == 2
+    for part, groups in zip(parts, (3, 2), strict=True):
+        with pq.ParquetFile(part) as image:
+            assert image.num_row_groups == groups
+            assert {"publication", "proposal", "origin", "attempt", "rule", "matched", "status"} <= set(image.schema.names)
+    reads = []
+    original = pq.ParquetFile.read_row_group
+
+    def counted(self, group, *args, **kwargs):
+        reads.append(group)
+        return original(self, group, *args, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", counted)
+    with store.Reader(root, report["digest"]) as reader:
+        assert not reader.db.execute("SELECT id FROM evidence_objects WHERE kind IN ('proposal','publication','origin')").fetchall()
+        assert encode(reader.page([5, 3, 5])) == encode([expected[4], expected[2], expected[4]])
+        assert reads == [1, 2]
+        assert encode(list(reader.records())) == encode(expected)
+        with pytest.raises(ValueError, match="budget"):
+            reader.page([2, 2], budget=len(encode(expected[1])))
+    for groups in (0, True, -1):
+        with pytest.raises(ValueError):
+            store.prepare(old.state, old.catalog, tmp_path/"invalid", layout="parquet", shard_groups=groups)

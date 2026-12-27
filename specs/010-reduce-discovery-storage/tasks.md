@@ -250,7 +250,8 @@ separately from fitted-shape consolidation. Neither may change search.
 - US1 is the first independent release. US5 qualifies performance checks
   after baseline setup. T089 permits isolated CPU sizing, import and
   recovery on disposable copies before T022. US2 still depends on the
-  forecast and oracle. T022 gates candidate timing and adoption. The
+  forecast and oracle. T130–T133 add isolated CPU layout timing. T022
+  gates training comparisons and adoption. The
   first storage release covers US1, US5 and US2. All read paths
   needed to open a converted save must pass before enabling it. Include
   T059–T060 and T066 on that layout, even if no backup change is selected.
@@ -261,7 +262,7 @@ separately from fitted-shape consolidation. Neither may change search.
   scale-up. Run the untimed parts of T126–T128 and T080 on each arm.
   T126 may report an unavailable optional tool without blocking either
   writer. A failing arm retains its disposition and need not be scaled.
-- T035, candidate timing in T126–T128, T043 selection and T116 remain
+- T035, release timing in T126–T128, T043 selection and T116 remain
   subject to T022 and operator direction. Apply T059–T066 early for
   any external dependencies. T043 records the subset recommendation.
   T129 checks the revised gates before release and consumes T082 for
@@ -318,7 +319,8 @@ checks the coverage of reviewed evidence. It confers no deployment approval.
 
 **Operator decisions, 2026-12-26.** T089 allows isolated CPU sizing,
 import and recovery on disposable copies while T022 stays open.
-No new candidate timing, production migration or adoption was authorized.
+The later Phase 11 authorization covers only the CPU evidence comparison.
+Production migration and adoption remain on hold.
 T103 requires independent restart from the two latest usable saves
 with exact evidence, replay and scoring for all generations. Older
 optimizer bundles may retire only after verification.
@@ -394,8 +396,9 @@ checks into the named implementation tasks on each new layout.
 **Start here for the revised migration.** This phase brings together
 US1, US2, US4 and US5. Follow the [dependencies](#dependencies-and-execution-order)
 alongside the original tasks. Begin with the source and accounting on
-disposable copies. Candidate timing, production access and adoption
-remain on hold. Earlier results qualify only the controls they exercised.
+disposable copies. The operator approved isolated CPU timing of sharded
+Parquet against SQLite on these copies. Training comparisons, production
+access and adoption remain on hold. Earlier results qualify only the controls they exercised.
 
 **CPU evidence.** See the [source inventory, size controls and block
 trade-off](import.md) and the [review status](results.md). T123 and
@@ -408,7 +411,7 @@ unknown. No checkmark here authorizes migration or selects a layout.
 The native dictionary, paged source handoff and comparison-copy ledger
 advance T028–T031 and T037–T038. The existing checker still prepares
 proofs. The complete Rust loop, integrated reader and training restore
-remain open. T125 has private-copy fault tests only. T129 has executable
+remain open. T125 has private-copy and evidence replica tests. T129 has executable
 v2 rejection controls and still needs the actual T082 review.
 
 ### Establish the source and qualify the accounting
@@ -423,6 +426,13 @@ v2 rejection controls and still needs the actual T082 review.
 - [X] T124 [US2] Prototype immutable Parquet segments under the same resolver in `crates/oeis-core/src/discovery/` with isolated optional dependencies. Implement stable IDs, generation and ordinal columns, byte-bounded groups, SQLite location indexes, manifest binding and exact exception decoding. Test short final groups, duplicate requests, absent vs null fields, huge decimals and wrong segment locations against T123 on the same input in `tests/test_storage_parity.py`.
 - [ ] T125 [US4] Join segment publication to T037–T039 in `src/oeis_learn/migration_stage.py` and `crates/oeis-core/src/discovery/migration/chunk.rs`. Inject failures before and after sync, rename, ledger commit, seal and install in `tests/test_storage_conversion.py` and `tests/test_paired_recovery.py`. Verify restart from the last authenticated cut, treatment of orphan files, reader pins, two independent copies, single-component damage, relocation and safe cleanup. Apply T059–T060 and T065 on each viable arm.
 - [X] T126 [US5] Compare read-only DuckDB aggregates on frozen SQLite and hybrid copies in `scripts/profile_storage.py` against the exact application reader. Join only committed Parquet files by stable identity. Verify counts by generation, status, coverage, pending work and multi-origin support in `tests/test_storage_comparison.py`. Test missing extension, stale inventory and a duplicate join. Keep adoption optional. Record unavailable capability or defer cost timing until authorized.
+
+### Shard and time the isolated comparison
+
+- [X] T130 [US2] Split row-group size from shard size in `src/oeis_learn/evidence_store.py` and `crates/oeis-core/src/discovery/storage.sql`. Move immutable proposal, publication and origin detail into typed Zstandard columns. Retain the SQLite control and ordered indexes. Prove exact reconstruction, bounded point reads, short groups, multiple shards and manifest-only joins in `tests/test_storage_loading.py` and `tests/test_storage_parity.py`.
+- [X] T131 [US4] Exercise multi-group commits, interruption, resume, substitution and independent recovery on the private evidence stores in `tests/test_storage_conversion.py`. Implement successive evidence saves in `src/oeis_learn/evidence_snapshots.py` with pinned reads, atomic publication, verified reuse within each independent copy, fallback after damage and safe cleanup. Leave training installation to T125.
+- [X] T132 [US5] Add an isolated, counterbalanced CPU comparison to `scripts/profile_storage.py` with tests in `tests/test_storage_comparison.py`. Preserve ordered proof and aggregate parity, logical and allocated bytes, cold and warm lookups, import, page and replay costs, repeated saves, copied bytes and fresh restore. Keep timing separate from correctness suites.
+- [ ] T133 [US1] Run the paired controls on closed format-6 subsets with repeated and distinct inputs. Document parameters, repetitions, spread, limitations, reproducible commands and the next decision in `import.md` and `results.md`. Retain the independent T022, T088 and T082 gates.
 
 ### Decide on matched evidence
 

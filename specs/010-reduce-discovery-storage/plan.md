@@ -157,8 +157,10 @@ Import still needs a verified independent oracle, peak bounds, restart,
 installation and its own paired timing gate. Live writes need rate, CPU,
 latency and endurance evidence. Reporting needs explicit approval and
 accuracy checks. Recovery needs independent usable copies and fault tests
-for every retained layout. Candidate timing, actual migration and
-adoption remain blocked pending the applicable gates and operator direction.
+for every retained layout. On 2026-12-27 the operator also approved
+isolated CPU timings on these copies using SQLite as the control. Release
+timing, training comparisons, migration and adoption still need their
+applicable gates and operator direction.
 
 ### Phase 1 — Compact stopped import and prove installation (first capacity release)
 
@@ -226,8 +228,10 @@ to seed the experiment. Compare whole indexed images and the full
 Predeclare the sizes and workload mix. Preserve equivalent outputs,
 durability and rollback. Test sizing and fault handling locally first.
 Bring forward the relevant Phase 3 publication and recovery checks for
-external segments. Once timing is authorized, isolate import, point
-reads, aggregates, review, training and recovery costs. Keep SQLite if
+external segments. Prioritize the [sharded Parquet experiment](import.md#sharded-pilot)
+with independent row-group and commit controls. Isolate evidence import,
+point reads, aggregates and replica costs. Measure installed review,
+training and complete recovery separately once authorized. Keep SQLite if
 both qualify and the split offers no meaningful advantage. Escalate a
 storage versus performance trade-off or failure of both arms.
 

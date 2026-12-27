@@ -1363,3 +1363,30 @@ def test_analytical_join_rejects_duplicate_and_missing_occurrences(tmp_path):
     assert json.loads(ok.stdout) == [[1, "reusable", 2, 2**55+3, 20, 2, 1, 1]]
     assert "duplicate evidence" in run([1, 1]).stderr
     assert "unmatched detail" in run([1]).stderr
+
+
+def test_isolated_evidence_pilot_requires_exact_work_and_measures_both_layouts(tmp_path, stopped_publication):
+    pytest.importorskip("pyarrow.parquet")
+    from scripts import evidence_pilot as pilot
+    from oeis_learn import evidence_store as store
+
+    old = stopped_publication
+    observations = []
+    for arm in ("sqlite", "parquet"):
+        directory = tmp_path/arm
+        directory.mkdir()
+        output = directory/"result"
+        seal = store.prepare(old.state, old.catalog, output, layout=arm, rows=2, shard_groups=2)
+        result = pilot.probe(output, seal["digest"], 4, points=3, pages=1)
+        assert len(result["timing"]["point_warm"]) == len(result["timing"]["point_cold"]) == 3
+        assert result["files"]["allocated"] >= result["files"]["length"]
+        assert result["files"]["shards"] == (2 if arm == "parquet" else 0)
+        assert result["files"]["index"] + result["files"]["segments"] + result["files"]["seal"] == result["files"]["length"]
+        observations.append(result)
+    first, second = observations
+    pilot.match(first, second)
+    for key in first["work"]:
+        with pytest.raises(ValueError, match="mismatch"):
+            pilot.match(first, dict(second, work=dict(second["work"], **{key: "changed"})))
+    with pytest.raises(ValueError):
+        pilot.run(tmp_path/"invalid", pairs=1)
