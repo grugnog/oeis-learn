@@ -62,6 +62,22 @@ The private paired-only reduction reproduced the 24 original HIP rate
 results exactly. No new HIP data, candidate timings, production writes or
 deployment decisions were part of these checks.
 
+### Phase 11 sharded evidence checks
+
+The release wheel at `83cc5072` passed the installed guest check from
+outside the checkout, command smoke checks and 1,231 Python tests. The
+CPU split ran 1,180 parallel cases, 45 serial cases, one offline AMD
+compile and five interpreted kernel cases. The optional storage packages
+were available. Triton reported its forthcoming floating-point fusion
+default change. The locked offline Rust workspace passed 135 tests.
+The two device-only cases were outside this run.
+
+The [two CPU pilots](import.md#sharded-pilot) ran separately from these
+suites. Each used six alternating pairs per case, two cases, 24 timed
+direct imports, 120 evidence saves and 24 independent process restores.
+These runs check storage behavior and identify costs on synthetic inputs.
+They do not satisfy the live workload or installed migration gates.
+
 ## Inspect existing training and pilot data
 
 Run this [read-only report](../../scripts/diagnose_storage.py) from the

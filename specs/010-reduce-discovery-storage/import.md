@@ -19,6 +19,10 @@ distinct object IDs inside a bounded page. The existing validator and
 checker still reconstruct and assess events in Python. A native reader
 alone does not establish native publication or its cost.
 
+The [final reader comparison](#final-reader-comparison) covers the
+operator-approved CPU diagnostics. [Reproduce both arms](#sharded-pilot)
+or see the [decision record](results.md) for the remaining conditions.
+
 ## Source
 
 The closed 401,000-occurrence **synthetic source** contains 64 representatives,
@@ -272,7 +276,7 @@ and case. No outlier was discarded.
 
 Warm points were slower in all 12 pairs. Their p95 values were
 5.75 / 9.81 ms and 7.23 / 10.78 ms. Individual reopens reached
-301 / 424 ms on the growing case. The same arm never consistently
+301 / 424 ms on the growing case. Neither arm consistently
 won import or replay. Hybrid-to-control import ratios spanned
 0.79–1.13 and 0.86–1.37. Replay favored each arm in three of six
 pairs on each case. Treat differences near parity as unresolved.
@@ -301,7 +305,7 @@ the Python profiler attributed 526 ms of 1,738 ms to group reads
 and another 223 ms cumulatively to Arrow's general gather operation.
 Both layouts also paid for decompression and canonical serialization.
 
-Try a zero-copy slice when the request resolves to one row. Open the
+The follow-up tested a zero-copy slice for a single row. Open the
 second of two saves in each fresh interpreter, read ordinal 143 and
 then request 100 ordinals drawn with replacement from 1 through 261
 using seed 10073. Reverse the order of the three variants on alternate
@@ -317,9 +321,65 @@ median of the six process-specific p95s.
 
 Use the slice for a single row and retain indexed selection for arbitrary
 batches. The first multi-row gather may still incur lazy initialization.
-Repeat the whole two-arm pilot after the change. Read the child's own
+The repeat also reads the child's own
 Linux `VmHWM` when available so the parent fixture builder's peak cannot
 mask a difference.
+
+### Final reader comparison
+
+The same protocol ran again on the rebuilt release wheel at `83cc5072`.
+All 24 observations passed the work checks again, with identical
+sizes and copied byte counts to the first pilot. All twelve pairs
+matched the oracle, requested rows, decisions, occurrence keys, indexed
+aggregates, DuckDB joins and the independent restored stream.
+No test suite or other trial ran alongside a timed arm.
+
+Each cell gives the median wall / process CPU time in milliseconds.
+The two ratio columns use within-pair wall medians for each operation,
+then the geometric mean of six hybrid-to-SQLite ratios. Equal numbers
+of pairs used each order. This can differ from dividing the pooled
+medians. A ratio above one means higher cost for the hybrid.
+
+| Operation | SQLite 301 | Hybrid 301 | Ratio | SQLite 576 | Hybrid 576 | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Import | 4,303 / 4,253 | 4,254 / 4,192 | 1.007 | 10,053 / 9,959 | 10,096 / 10,020 | 1.004 |
+| Reopen and point | 4.33 / 4.33 | 5.20 / 5.09 | 1.227 | 5.12 / 5.12 | 6.64 / 6.59 | 1.309 |
+| Warm point | 2.75 / 2.75 | 3.85 / 3.81 | 1.387 | 3.99 / 3.99 | 5.19 / 5.11 | 1.190 |
+| 64-item page | 49.07 / 49.08 | 55.58 / 55.65 | 1.163 | 129.68 / 129.49 | 141.65 / 140.55 | 1.075 |
+| Indexed aggregate | 0.164 / 0.164 | 0.165 / 0.166 | 1.008 | 0.259 / 0.260 | 0.268 / 0.269 | 1.024 |
+| Ordered replay | 274 / 273 | 244 / 241 | 0.939 | 1,605 / 1,594 | 1,428 / 1,427 | 0.930 |
+| Evidence save | 11.73 / 8.16 | 11.15 / 6.13 | 0.889 | 9.26 / 6.50 | 8.47 / 5.53 | 0.908 |
+| Fresh restore and point | 6.46 / 6.47 | 85.58 / 85.48 | 11.500 | 8.65 / 8.66 | 85.45 / 84.64 | 9.576 |
+
+**Order and tails.** Import ratios on the two cases averaged 0.967
+and 0.968 with SQLite first, then 1.050 and 1.041 with Parquet first.
+Replay also changed direction. Keep both inconclusive. Warm point
+medians favored SQLite in 11 of 12 pairs. Warm-point p95s were
+4.75 / 6.49 ms on 301 and 9.49 / 8.17 ms on 576 (SQLite / hybrid).
+Rare stalls included 249 ms for a SQLite reopen on the growing case.
+The first hybrid page in a process had medians of 314.50 and 197.33 ms.
+Subsequent pages had medians of 54.07 and 140.61, against SQLite's
+49.07 and 129.68. The page row above includes the first request in
+each process. Slicing a single row reduced the first-point penalty.
+Budget for initial batch processing separately. Six restores, 30 saves
+and 48 pages per case and arm do not qualify a release tail.
+
+**Space and memory.** The largest observed publication-boundary file
+allocations in the untimed check were 1,015,808 / 471,040 bytes on
+301 and 704,512 / 618,496 on 576 (SQLite / hybrid). They exclude
+other working directories. Median process peaks were 376.5 / 443.7
+and 464.7 / 520.4 MiB. These include import and reads in the arm,
+excluding the separate restore and query processes. The second pilot
+preserves the first pilot's storage advantage, including physically
+separate replicas. It also confirms a point-read cost on these copies.
+
+**Decision.** Continue testing the hybrid for settled history. Keep
+frequent point lookups, pending work and support indexes in SQLite.
+Verify how often actual review and learning operations require cold
+bodies. The local probe authenticates the complete inventory even for
+one reopen. The cost of doing that at scale and the mix of repeated
+versus distinct evidence both matter. Do not select a deployment layout
+from these synthetic cuts.
 
 ## Remaining evidence
 
