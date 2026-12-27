@@ -20,8 +20,8 @@ tasks cover their original scope only. The [five-save comparisons](live.md)
 and [calibration](validation.md) provide diagnostic evidence. They do
 not qualify a candidate. Keep the format-6 source and its producing reader.
 
-**Current work.** [Phase 13](#phase-13--sharded-history-and-incremental-training)
-builds on the Phase 12 retention policy and installed Phase 11 pilots.
+**Local validation.** [Phase 13](#phase-13--sharded-history-and-incremental-training)
+is complete on CPU. See the [measurements and trade-offs](results.md#phase-13--sharded-history-and-incremental-training).
 Earlier checkmarks remain scoped to their own evidence. The outstanding
 workstation and acceptance tasks below are separate.
 
@@ -656,7 +656,7 @@ changes. Do not run timed trials alongside builds, other tests or agents.
 - [X] T178 [P] [US3] In `tests/test_training_snapshot.py` compare incremental and complete projections across competing suppliers, rollback, withdrawals, restoration and origin-only changes. Patch only affected entry and structure keys in `discovery/membership.rs`, `discovery/learning.rs`, `training_snapshot.py` and `publication.py`. Preserve sorted choices, validation, draw order, RNG, step receipts and the next update.
 - [X] T179 [P] [US3] In `tests/test_qualification_totals.py` and monitor tests compare independent maxima and all band transitions against current support. In `qualification.py` and `evaluation.py` maintain exact transaction-local changes across all eligible alternatives, withdrawal, conflict, rollback and reopen. Rebuild derived state without adding permanent history.
 - [X] T180 [P] [US3] In `tests/test_publication.py` trace work on a new structure for a previously solved entry. In `discovery/publication.rs` avoid the competition query only when the exact key has no incumbent. Exercise normal competition, re-attestation, withdrawal, re-entry and counters.
-- [ ] T181 [P] [US5] Extend the existing private `scripts/evidence_queries.py` and storage comparison tests for exact Parquet summary columns, duplicate or stale rows and indexed SQLite parity. Keep DuckDB and its local extension optional and isolated. Record the ClickHouse, larger row group, sort order and aggregate alternatives.
-- [ ] T182 [US5] Exercise `operation_probe.py` on installed compact and hybrid saves with selectable group and shard sizes. Preserve the expanded comparison. Check work, reordered trials, learner proof, independent restore and allocation. Check that the diagnostic trace counts actual rows refreshed.
-- [ ] T183 [US5] Compare the integrated changes with the pinned build on isolated CPU fixtures including first support, sparse and concentrated winners, bursts and redelivery. Repeat close results in both orders, investigate regressions, and separate donor, active, summary and historical costs. Record limitations in `results.md`.
-- [ ] T184 [US4] Run the installed CPU suites in `tests/README.md`, native checks, recovery, analytical joins, CLI and offline kernels. Update the plan and quickstart, remove temporary code and document remaining rollout conditions.
+- [X] T181 [P] [US5] Extend the existing private `scripts/evidence_queries.py` and storage comparison tests for exact Parquet summary columns, duplicate or stale rows and indexed SQLite parity. Keep DuckDB and its local extension optional and isolated. Record the ClickHouse, larger row group, sort order and aggregate alternatives.
+- [X] T182 [US5] Exercise `operation_probe.py` on installed compact and hybrid saves with selectable group and shard sizes. Preserve the expanded comparison. Check work, reordered trials, learner proof, independent restore and allocation. Check that the diagnostic trace counts actual rows refreshed.
+- [X] T183 [US5] Compare the integrated changes with the pinned build on isolated CPU fixtures including first support, sparse and concentrated winners, bursts and redelivery. Repeat close results in both orders, investigate regressions, and separate donor, active, summary and historical costs. Record limitations in `results.md`.
+- [X] T184 [US4] Run the installed CPU suites in `tests/README.md`, native checks, recovery, analytical joins, CLI and offline kernels. Update the plan and quickstart, remove temporary code and document remaining rollout conditions.

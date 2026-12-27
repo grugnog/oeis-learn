@@ -2,8 +2,9 @@
 
 ## Status on 2026-12-27
 
-**Keep the workstation on format 6.** The [latest direct
-imports](capacity.md#direct-references-and-exact-template-keys) cut
+**Keep the workstation on format 6.** [Phase 13](#phase-13--sharded-history-and-incremental-training)
+uses sharded Parquet for immutable detail with compact SQLite as the
+comparison control. The [earlier synthetic direct imports](capacity.md#direct-references-and-exact-template-keys) cut
 candidate discovery bytes by 55–58% on the 9,049-event sample. Relative
 to the actual source, the hybrid was still 1.5% larger and SQLite was
 about 10% larger. Both small hybrid cases beat format 6, and SQLite added
@@ -174,9 +175,204 @@ learning. Donor and receipt reads, cache misses and opening largely
 distinct histories still need attention. No sustained training rate or
 mature lookup guarantee follows from these operation counts.
 
+## Phase 13 — Sharded history and incremental training
+
+The stopped workstation comparison on `2db350cf` matters more for the
+layout decision than extrapolating synthetic repeats. The 256- and
+512-event samples used 2,116 and 3,320 KiB in format 6. Compact SQLite
+used 1,448 and 2,036 KiB of discovery storage. SQLite with Parquet used
+1,144 and 1,388 KiB. Including the rest of the save at the next checkpoint
+reduced the hybrid advantage to 5.6% and 10.2% over compact SQLite. The
+samples contained only 17 active supports. They cannot resolve the cost
+of concentrated training or establish a fit for the full archive.
+
+### Incremental publication and training
+
+A previous HIP diagnostic (`8f61c7de`) ended with 3,840 supported
+entry and structure pairs but materialized 462,720 rows in the paced
+case and 387,040 in bursts. On the workstation's later stopped samples,
+donors took 0.20 ms with compact SQLite and 1.71/1.40 ms with the earlier
+Parquet reader. These are separate measurements. They motivated
+different changes to the live path and the historical reader.
+
+The new writer records no extra permanent statistics. It avoids the
+winner query on first support for the exact key and still compares
+competitors in policy order. It updates temporary matched and held-out
+maxima independently on each eligible insert. A withdrawal invalidates
+the affected entry for one recomputation after the batch. A fresh
+connection or changed database schema invalidates the derived view.
+The learner reads only changed entry and structure keys, including
+changes to the origin. The ordered draws, current supplier and fresh
+validation at use still apply.
+
+**CPU publication replay.** Compared the installed release at
+`fc0fe4cf` with the pre-change core (`e3636b55`, identical `src`,
+`crates` and Cargo inputs through `2db350cf`). Each worker process used a
+single pinned CPU, one in-memory compact writer and no concurrent tests
+or builds. Reused prepared, verified batches for 16 recipients of 24
+terms, one distinct structure per wave. Preloaded the stated number
+of structures per recipient. Alternated processes old/new/new/old,
+with two warm-ups and seven measured repetitions per cell per process.
+Each repetition published one new wave, four new waves with one refresh,
+or an exact redelivery. Rollback, resetting the view, fixture preparation
+and independent rebuilds were outside the clock. Receipts, affected
+entries, origins, ordered choices, evidence roots, support, both maxima
+and all bands agreed. There were no major faults or cgroup throttles
+in the measured calls. Run queue delays totaled 86 ms across both arms.
+
+| Prior structures per recipient | One new, ms | Four new, ms | Redelivery, ms |
+| ---: | ---: | ---: | ---: |
+| 0 | 3.42 → 4.84 | 17.33 → 16.90 | — |
+| 1 | 5.72 → 3.91 | 20.19 → 15.73 | 2.43 → 2.19 |
+| 8 | 9.72 → 5.10 | 31.41 → 17.71 | 2.85 → 2.12 |
+| 80 | 64.96 → 5.06 | 149.24 → 19.22 | 19.29 → 2.35 |
+| 240 | 214.01 → 6.27 | 410.58 → 23.57 | 39.12 → 2.35 |
+
+These are median wall times, old → new. At 240, one wave fell from
+62.68 to 4.46 ms in publication and 150.23 to 1.81 ms in refresh.
+Median owner CPU for the combined operation fell from 213.85 to 6.27 ms.
+The four-wave medians changed from 410.52 to 23.50 ms of CPU.
+Summaries and exact-key deltas interact. These measurements cover the
+three changes together. They do not predict whole-training throughput.
+
+On the empty fixture rollback also discarded the first temporary table
+and two triggers, charging setup on every repetition. Repeated the 0
+and 1 cases with an initial empty lookup before the transaction, 31
+repetitions per process. The first support still cost 3.00 → 3.14 ms
+(p95 4.46 → 4.39). New recipients require a cold aggregate. With one
+prior structure a redelivery cost 1.98 → 2.06 ms. Treat small changes
+as unresolved. Four new waves on the initialized empty view took
+16.98 → 14.15 ms. Retain lazy initialization so untouched writers
+and read-only monitors allocate no projection.
+
+The installed CPU burst trace started with eight structures for 16
+recipients. Three batches added four structures each. In one run the old
+fixture materialized 672, 928 and 592 rows as completions arrived. The
+new trace and regression test require exactly 64, 64 and 64. Both
+end with 320 supports. Completion timing may vary. The test checks the exact number of
+changed keys.
+
+### Sharded detail
+
+The [operation probe](quickstart.md#check-individual-training-operations)
+ran on the same release. Each layout imported its own stopped source.
+Each cell used a warm-up, one pair in each order, 80 measured random
+donor and review calls per arm and six CPU updates per copy. The
+expanded control also passed both fixtures in both orders. Opening roots,
+receipts, donor refits, review inputs, learner proof and final roots
+matched in all 18 pairs including warm-ups. The second publication
+yielded two independently accounted recovery images in every compact
+and hybrid case. Values below are compact SQLite → SQLite with Parquet.
+
+| History | Rows/group | Discovery KiB per newest image | Installed MiB after save | Donor ms, median (p95) | Review after reader eviction, median ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Distinct | 64 | 2,672 → 2,084 | 23.51 → 21.64 | 0.61 (1.29) → 1.18 (2.15) | 0.52 → 4.33 |
+| Distinct | 256 | 2,664 → 2,068 | 23.47 → 21.60 | 0.65 (2.36) → 1.12 (2.05) | 2.14 → 3.75 |
+| Repeated | 64 | 1,604 → 1,588 | 23.88 → 23.61 | 0.56 (1.38) → 1.05 (1.90) | 0.77 → 3.99 |
+| Repeated | 256 | 1,604 → 1,484 | 23.88 → 23.41 | 0.55 (1.13) → 1.17 (2.24) | 1.90 → 4.14 |
+
+The hybrid saved 8% of the installed distinct fixture and 1–2% on
+repeats. It lost on median donor and evicted review time in both orders
+in every cell. The OS page cache stayed warm. Larger SQLite blocks
+also raised review decoding cost. Do not tune the default on these
+samples. Publication, save and update order effects were large. For
+example, distinct 64-row median updates were 18.48 → 16.28 ms in
+one order and 29.07 → 37.31 in the other. Only the prior storage
+measurements include the migration peak. No HIP rate follows from
+these CPU experiments.
+
+**Selective donor reads.** A separate balanced fixture used 1,536
+events, 1,069 active choices and six shards of two 128-row groups.
+Restored the stopped source into fresh destinations and checked the
+same publication before use. Four processes (old/new/new/old) issued
+the same 20 warm-up and 200 measured random donor requests per arm
+with alternating layout order. Every serialized parent and refit
+agreed across both readers and builds. Medians and p95 in ms over 400
+calls per layout per build were as follows.
+
+| Layout | Old median | New median | Old p95 | New p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Compact SQLite | 0.87 | 0.80 | 2.05 | 1.40 |
+| SQLite with Parquet | 4.43 | 1.24 | 7.46 | 2.16 |
+
+The hybrid improvement held in both orders (4.34/4.52 → 1.30/1.18 ms)
+and owner CPU (4.41 → 1.25 ms). For an already resolved binding the
+reader authenticates the file, proposal, slot, identity and ordinal,
+then reconstructs only the selection. Eight open footers cover the six
+shards here. A larger random working set can cause more misses. Tests
+exercise eviction, replacement and corrupted slots. Keep unbound
+repair and full verification separate. The hybrid still spends about
+0.45 ms more per donor than the current SQLite control.
+
+### Analytical alternatives
+
+Two earlier local explorations used single-threaded, warm engines with
+randomized and reversed orders. Times below are pooled medians in ms.
+They isolate query execution. They exclude creating secondary tables,
+keeping them consistent and loading a service. No additional database,
+server, summary table or training dependency was introduced.
+
+* On 1,536 installed fixture events with six shards and 1,069 active
+  choices, 200 random donor requests took 0.91 with compact SQLite, 4.27
+  with the previous complete Parquet read, 1.77 with a projected read,
+  1.39 with retained footers, 2.94 with DuckDB and 6.05 with chDB.
+  The prototype informed the selection path. Its timings do not include
+  every integrity check in the integrated reader.
+* A separate 131,072-row synthetic projection repeated the physical schema,
+  varying generation, recipient, status, matched length, identity and
+  selection. The scans below cover 14 queries per layout and the point
+  medians cover 160. Only these synthetic scans use the large row groups.
+
+| Shards | Rows per group | DuckDB summary | chDB summary | Reused Arrow handle, one selection |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 128 | 117.22 | 87.29 | 0.62 |
+| 4 | 128 | 98.26 | 50.57 | 0.28 |
+| 4 | 16,384 | 7.44 | 12.84 | 1.65 |
+
+On the same projected columns in native tables, ClickHouse MergeTree
+statistics pruned a generation filter from eight parts to one, taking
+7.34 ms down to 4.91 ms with standard granules. The entry filter still
+took 11.51 ms. Sorting by entry reduced that to 4.82 ms while the SQLite
+index took 0.39 ms. Whole-table statistics can answer a global maximum.
+Current qualification needs two per-entry maxima over live alternatives,
+including withdrawals. For a single ordinal, EmbeddedRocksDB, Join and
+the ordinal-ordered MergeTree took 2.08, 1.39 and 2.42 ms respectively,
+against 0.09 ms with indexed SQLite. The native whole-table group summary
+took 69.62 ms with SQLite, 5.09 with DuckDB and 11.98 with MergeTree.
+Reading the precomputed SQLite result took 0.23 ms before maintenance.
+
+Keep evidence in occurrence order and retain the small, byte-bounded
+groups for donor testing. Larger groups favor scans and can amplify
+individual reads. Keep DuckDB optional for analysis on sealed copies.
+The checked join validates status, matched length and prefix per ordinal
+as well as identity, entry, generation and representative. A swapped
+pair can preserve grouped totals. Duplicate, null, missing and stale rows
+must fail. A separate check on the sealed 1,536-row fixture matched all 45
+groups. The open SQLite reference took a median 70.4 ms (10 calls).
+Across five fresh processes each, DuckDB took 534 ms attached to the
+index and 524 ms with the checked join, including Python startup.
+The corresponding CPU medians were 464 and 492 ms. Importing DuckDB
+accounted for 106 and 111 ms of wall time. Loading the local extension,
+opening inputs and executing the queries took 337 and 314 ms. Maximum
+process high-water marks were 79.4 and 86.8 MiB. No block outputs were
+observed. This is a small in-memory working set. The difference between
+these two fresh-process timings is inconclusive. Larger-scale spill and
+startup costs remain open under the [measurement contract](contracts/measurement.md#sqlite-and-parquet).
+
 ## Installed validation
 
-The final installed CPU wheel at `5ecdaf38` passed the four scoping
+The Phase 13 release wheel at `fc0fe4cf` passed all four scoping
+probes, 135 locked offline Rust workspace tests and 25 PyO3 library
+tests. Shell and CLI checks and the installed guest outside the checkout
+passed. The installed Python groups passed all 1,349 CPU checks
+(1,298 parallel, 45 serial, one offline AMD compile and five Triton
+interpreter tests). This includes the two layouts, independent recovery,
+8,193 suspended jobs, the checked DuckDB join, the group trace and
+learner replay. Triton warned about a future floating-point fusion
+default. The two HIP-only tests were excluded. Production migration
+and release remain on hold.
+
+The earlier installed CPU wheel at `5ecdaf38` passed the four scoping
 probes, the locked offline Rust workspace (135 tests), the PyO3 library
 configuration (25 tests), CLI and shell checks and an installed-guest
 run outside the checkout. With the optional DuckDB and PyArrow readers
