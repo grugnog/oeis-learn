@@ -136,7 +136,16 @@ impl Projection {
 
     pub fn read(db: &Connection, entries: Option<&[String]>) -> Result<Self> {
         let keys = entries.map(|e| serde_json::to_string(e).expect("strings encode as JSON"));
-        Self::select(db, "c.entry", keys)
+        Self::select(db, "c.entry IN (SELECT value FROM json_each(?1))", keys)
+    }
+
+    pub fn donor(db: &Connection, entry: &str, structure: &str) -> Result<Self> {
+        let key = serde_json::to_string(&(entry, structure)).expect("strings encode as JSON");
+        Self::select(
+            db,
+            "c.entry=json_extract(?1,'$[0]') AND c.structure=json_extract(?1,'$[1]')",
+            Some(key),
+        )
     }
 
     pub fn approved(db: &Connection, ordered: &[Support]) -> Result<bool> {
@@ -144,11 +153,15 @@ impl Projection {
         // A large family of unrelated alternatives must not enlarge this check.
         let ids: Vec<_> = ordered.iter().map(|s| s.verdict.as_str()).collect();
         let keys = serde_json::to_string(&ids).expect("strings encode as JSON");
-        let current = Self::select(db, "c.verdict", Some(keys))?;
+        let current = Self::select(
+            db,
+            "c.verdict IN (SELECT value FROM json_each(?1))",
+            Some(keys),
+        )?;
         Ok(ordered.iter().all(|s| current.contains(s)))
     }
 
-    fn select(db: &Connection, column: &'static str, keys: Option<String>) -> Result<Self> {
+    fn select(db: &Connection, criteria: &'static str, keys: Option<String>) -> Result<Self> {
         let revoked = revocation_cursor(db)?;
         let allowed = if revoked > 0 {
             "AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)"
@@ -157,15 +170,20 @@ impl Projection {
         };
         let links = linked(db)?;
         let subset = if keys.is_some() {
-            format!("WHERE {column} IN (SELECT value FROM json_each(?1))")
+            format!("WHERE {criteria}")
         } else {
             "WHERE ?1 IS NULL".into()
         };
         let (_, _, verdicts) = super::active::tables(db)?;
+        let suppliers = if db.table_exists(Some("main"), "proposal_keys")? {
+            "proposal_keys p JOIN proposal_profiles a ON a.id=p.profile"
+        } else {
+            "fitted_proposals p JOIN origin_summary a ON a.proposal=p.id"
+        };
         let sql = format!(
             "SELECT c.entry,c.structure,c.verdict,e.revision,s.prompt,e.target,
              v.result,s.source,v.digest,
-             (SELECT p.id FROM fitted_proposals p JOIN origin_summary a ON a.proposal=p.id
+             (SELECT p.id FROM {suppliers}
               WHERE p.evaluation=v.evaluation AND {links} {allowed} ORDER BY p.rowid LIMIT 1)
              FROM current_examples c
              JOIN {verdicts} v ON v.id=c.verdict AND v.entry=c.entry

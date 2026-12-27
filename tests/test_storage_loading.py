@@ -93,6 +93,12 @@ def test_ten_thousand_same_entry_structures_keep_order_and_counted_point_reads(c
             row, scans, loads = counted(db, lambda: view.donor(SHORT, key))
             assert row == ({"structure": key}, {"id": structures[key]})
             assert scans <= 1 and loads == 1
+        # An unrelated alternative must neither expand nor validate on this
+        # lookup. Its own verification still rejects the corrupt payload.
+        db.execute("UPDATE recipient_verdicts SET result='{}' WHERE id=?", (structures[keys[-1]],))
+        assert view.donor(SHORT, keys[0])[1] == {"id": structures[keys[0]]}
+        with pytest.raises(ValueError):
+            view.donor(SHORT, keys[-1])
 
 
 @pytest.mark.parametrize("layout", ["inline", "shared", "sqlite", "parquet"])

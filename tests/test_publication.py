@@ -12,7 +12,8 @@ from oeis_learn import _native
 from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
 
 
-def test_exact_first_publication_is_epoch_local_and_transactional(catalog, tmp_path):
+@pytest.mark.parametrize("indexed", [False, True])
+def test_exact_first_publication_is_epoch_local_and_transactional(catalog, tmp_path, indexed):
     from fixtures.publication import BRANCH
     from oeis_learn import migration, publication
 
@@ -25,7 +26,15 @@ def test_exact_first_publication_is_epoch_local_and_transactional(catalog, tmp_p
         with closing(_native.Store(":memory:")) as db:
             owner = publication.Publisher(db, snapshot, epoch=epoch)
             migration.create_history(db)
-            db.execute("INSERT INTO historical_audits(id,entry,representative,data) VALUES(?,?,?,?)",
+            if indexed:
+                from oeis_learn import compact
+                db.execute("BEGIN IMMEDIATE")
+                _native.create_evidence_store(db)
+                compact.enable_active(db)
+                _native.install_occurrences(db)
+                db.execute("COMMIT")
+            else:
+                db.execute("INSERT INTO historical_audits(id,entry,representative,data) VALUES(?,?,?,?)",
                        ("historical", SHORT, 1, json.dumps({"structure": BRANCH})))
 
             def check(*expected):
@@ -33,6 +42,10 @@ def test_exact_first_publication_is_epoch_local_and_transactional(catalog, tmp_p
                              for value, in db.execute("SELECT binding FROM fitted_evaluations")}
                 assert published == set(expected)
                 assert db.execute("SELECT shapes FROM discovery_totals").fetchone() == (len(published),)
+
+                if indexed:
+                    assert {r[0] for r in db.execute(
+                        "SELECT structure FROM fitted_evaluations WHERE first_shape=1")} == published
 
             check()
             batch = publication.prepare(*plain, epoch=epoch)

@@ -19,6 +19,19 @@ CREATE TABLE proposal_profiles(
     solver TEXT NOT NULL, entry TEXT NOT NULL, tags TEXT NOT NULL, selection TEXT
 ) STRICT;
 DROP TABLE origin_summary;
+
+-- One indexed evaluation witnesses the exact first use in this epoch.
+-- Neither loading a historical object nor withdrawing support changes it.
+DROP TABLE fitted_shapes;
+ALTER TABLE fitted_evaluations ADD COLUMN first_shape INTEGER NOT NULL DEFAULT 0
+    CHECK(first_shape IN (0,1));
+CREATE UNIQUE INDEX shape_first_use ON fitted_evaluations(structure) WHERE first_shape=1;
+CREATE TRIGGER first_evaluation AFTER INSERT ON fitted_evaluations
+WHEN NOT EXISTS(SELECT 1 FROM fitted_evaluations WHERE first_shape=1 AND structure=NEW.structure)
+BEGIN
+    UPDATE fitted_evaluations SET first_shape=1 WHERE id=NEW.id;
+    UPDATE discovery_totals SET shapes=shapes+1;
+END;
 ALTER TABLE selection_history RENAME TO review_selections;
 
 -- Substitute only a canonical JSON token. A quoted string containing the

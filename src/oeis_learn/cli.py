@@ -19,6 +19,12 @@ def positive_integer(value):
     return result
 
 
+def sample_hours(value):
+    if not value.isascii() or not value.isdecimal():
+        raise argparse.ArgumentTypeError("expected nonnegative whole hours")
+    return int(value)
+
+
 def solver_seconds(value):
     try:
         return validate_solver_fit_seconds(float(value))
@@ -57,6 +63,8 @@ def main(argv=None):
                                  help="device writer (default compiled). The Rust graph keeps the native grammar.")
             command.add_argument("--solver-fit-seconds", type=solver_seconds, default=DEFAULT_SOLVER_FIT_SECONDS,
                                  help="deadline for each started solver fit (default: %(default)s seconds)")
+            command.add_argument("--attempt-sample-hours", type=sample_hours, default=24, metavar="H",
+                                 help="keep optional local no-assignment examples for H hours (24, 0 disables)")
             command.add_argument("--log-progress", action="store_true",
                                  help="also keep every JSONL report in a new file under STATE/progress/")
             command.add_argument(
@@ -120,10 +128,16 @@ def main(argv=None):
     migrate.add_argument("--destination", required=True)
     migrate.add_argument("--stage", metavar="PATH",
                          help="seal a reusable preview in a fresh directory, or reuse it with --apply")
+    migrate.add_argument("--layout", choices=["sqlite", "parquet"],
+                         help="compact staged layout for disposable migration comparisons")
+    migrate.add_argument("--resume", action="store_true",
+                         help="verify and continue a partial compact preview (default layout sqlite)")
     migrate.add_argument("--workers", type=positive_integer, metavar="N",
                          help="format-6 proof workers (default two for 4096+ events, one otherwise)")
     migrate.add_argument("--progress", action=argparse.BooleanOptionalAction, default=True,
                          help="emit migration phases and progress to stderr (default on)")
+    migrate.add_argument("--template-count", choices=["estimated"],
+                         help="explicitly stage estimated future template reporting, repeat on apply")
     migrate.add_argument("--archive-transfer", action=argparse.BooleanOptionalAction,
                          help="explicitly change donor availability for the new epoch")
     mode = migrate.add_mutually_exclusive_group(required=True)

@@ -75,7 +75,8 @@ def preview(state, catalog, operation):
             or snapshot["inventory"] != matching._digest(root / "inventory.sqlite")
             or snapshot["snapshot"] != saved["inputs"]["configuration"]["snapshot"]):
         raise ValueError("activate this catalog before reviewing it")
-    with (checkpoint_pages.readable(points.root / saved["work"]) as image,
+    with (checkpoint_pages.pin(points.root),
+          checkpoint_pages.readable(points.root / saved["work"], header=saved.get("ranges")) as image,
           closing(_native.Store(image, readonly=True, immutable=True)) as db):
         available = unavailable = 0
         epoch, = db.execute("SELECT epoch FROM discovery_epoch").fetchone()
@@ -122,7 +123,8 @@ def _scope_available(session, identity, generation, digest, through):
             return False
         # A mailbox digest is reproducible by any writer of that database.
         # Bind the entire requested cut to the actual rows of the sealed image.
-        with (checkpoint_pages.readable(points.root / pin["work"]) as image,
+        with (checkpoint_pages.pin(points.root),
+              checkpoint_pages.readable(points.root / pin["work"], header=pin.get("ranges")) as image,
               closing(_native.Store(image, readonly=True, immutable=True)) as source):
             if tuple(through) != watermark(source):
                 return False
@@ -256,7 +258,8 @@ def committed_status(root, row):
     if not points._records():
         return status(dict(row, report=None))
     saved, warnings = points.record()
-    with (checkpoint_pages.readable(points.root / saved["work"]) as image,
+    with (checkpoint_pages.pin(points.root),
+          checkpoint_pages.readable(points.root / saved["work"], header=saved.get("ranges")) as image,
           closing(_native.Store(image, readonly=True, immutable=True)) as db):
         result = status(dict(row, report=None))
         if exists(db, "review_jobs"):

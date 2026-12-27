@@ -115,6 +115,9 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
     with closing(sqlite3.connect(stage/"work.sqlite")) as db:
         derived = {"fitted_proposals", "origin_summary", "selection_history", "historical_audits", "attested_links"}
         assert derived <= {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='view'")}
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='fitted_shapes'").fetchall()
+        assert db.execute("SELECT structure FROM fitted_evaluations WHERE first_shape=1 ORDER BY structure").fetchall() == (
+            db.execute("SELECT DISTINCT structure FROM fitted_evaluations ORDER BY structure").fetchall())
         assert db.execute("SELECT count(*) FROM review_selections").fetchone() == (0,)
         assert db.execute("SELECT count(*) FROM proposal_keys WHERE owner IS NOT NULL").fetchone() == (4,)
         assert db.execute("SELECT count(*) FROM evidence_occurrences").fetchone() == (5,)

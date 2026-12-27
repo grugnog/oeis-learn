@@ -89,7 +89,19 @@ def commitment(period, count, value):
     return sha256(encode([period, count, value % (1 << 256)])).hexdigest()
 
 
-def verify_templates(saved, db, generation):
+def reporting_digest(saved):
+    """Authenticate observer policy, ordered repeat sample and membership independently."""
+    metadata = dict(saved)
+    history = metadata.pop("history", ())
+    blob = metadata.pop("template_variety", b"")
+    digest = sha256(encode(["proposal-reporting/v1", metadata, len(history), sha256(blob).hexdigest()]))
+    for key in history:
+        digest.update(len(key).to_bytes(8, "big"))
+        digest.update(key)
+    return digest.hexdigest()
+
+
+def verify_templates(saved, db, generation, *, seed=None):
     if "template_method" in saved or "template_variety" in saved:
         raise ValueError("estimated template history requires a compatible staged reader")
     period = saved["template_period"]
@@ -100,6 +112,8 @@ def verify_templates(saved, db, generation):
     for key, in db.execute("SELECT digest FROM proposal_templates WHERE period=? AND generation<=?",
                            (period, generation)):
         count += 1
+        if seed is not None:
+            seed.observe(key)
         if isinstance(key, str) and TEMPLATE_KEY.fullmatch(key):
             term = prefix.copy()
             term.update(key.encode() + b'"]')

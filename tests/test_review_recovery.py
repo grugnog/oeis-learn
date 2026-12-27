@@ -1178,3 +1178,50 @@ def test_review_scope_probe_can_retry_after_transient_failure(catalog, tmp_path,
         drain_checks(session)
         service.tick()
         assert service.report(job)["completed"] == 1
+
+@pytest.mark.parametrize("operation", ["qualify", "both"])
+def test_review_range_with_gaps_sorts_once_per_cut_and_resumes(tmp_path, operation):
+    from contextlib import closing
+
+    path = tmp_path / "audit.sqlite"
+    with closing(_native.Store(path)) as db:
+        publication.Publisher(db, "a"*64, epoch=4)
+        migration.create_history(db)
+        rows = []
+        for i in range(150):
+            key = f"id{149-i:03d}"
+            event = (i*2+1, key, f"A{i%3:06d}", int(i % 5 == 0),
+                     "pending" if i % 4 else "reusable", "cap" if i % 2 else "extension")
+            rows.append(event)
+            db.execute("""INSERT INTO historical_audits(rowid,id,entry,representative,status,reason,matched,data)
+                       VALUES(?,?,?,?,?,?,0,'{"history":{"original":1}}')""", event)
+        review.index_history(db)
+
+    def expected(start, end):
+        from collections import defaultdict
+        groups = defaultdict(list)
+        for n, key, entry, first, status, _ in rows:
+            if start < n <= end and (operation != "qualify" or status != "reusable"):
+                groups[entry].append((-first, key))
+        return [key for _, _, key in sorted((i, entry, key) for entry, group in groups.items()
+                                            for i, (_, key) in enumerate(sorted(group)))]
+
+    for start, end in [(0, 299), (5, 285)]:
+        previous, through = [start, 0, 0, 0], [end, 0, 0, 0]
+        result, cursor = [], None
+        for steps in (1, 10, 100, 100):
+            with closing(_native.Store(path, readonly=True, immutable=True)) as db:
+                db.trace(True)
+                for _ in range(steps):
+                    page, cursor = _native.review_page(db, operation, previous, through, 1, cursor)
+                    result.extend(key for key, *_ in page)
+                    if cursor is None:
+                        break
+                queries = db.trace(False)
+                sorts = sum("partition by entry" in q.lower() for q in queries)
+                assert sorts <= (1 if start else 0)
+                pages, = db.execute("PRAGMA temp.page_count").fetchone()
+                assert pages < 100
+            if cursor is None:
+                break
+        assert cursor is None and result == expected(start, end)

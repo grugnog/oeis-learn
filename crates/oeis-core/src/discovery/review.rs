@@ -59,6 +59,36 @@ const ORDER: &str = "
     SELECT :qualify, row_number() OVER(ORDER BY ordinal,priority DESC,entry,id) AS position, source
     FROM ranked";
 
+// A rowid is a cursor, not a count. Rank only the immutable audit fields.
+// The frozen image authenticates this table together with the order. The
+// range cache is connection-local and never survives a restore.
+fn rank_cut(db: &Connection, previous: i64, through: i64) -> Result<(i64, Vec<u8>)> {
+    use sha2::{Digest, Sha256};
+    let mut sum = Sha256::new();
+    sum.update(b"review-rank/v1");
+    sum.update(previous.to_be_bytes());
+    sum.update(through.to_be_bytes());
+    let header: String = db.query_row(
+        "SELECT json_array(snapshot,epoch) FROM discovery_epoch",
+        [],
+        |row| row.get(0),
+    )?;
+    sum.update(header);
+    let mut stmt = db.prepare_cached(
+        "SELECT json_array(rowid,id,entry,representative,status,reason,
+            CASE WHEN reason LIKE '%cap%' THEN json_extract(data,'$.coverage.count')>matched END)
+         FROM historical_audits WHERE rowid>? AND rowid<=? ORDER BY rowid",
+    )?;
+    let mut rows = stmt.query([previous, through])?;
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        let value: String = row.get(0)?;
+        sum.update(value.as_bytes());
+        count += 1;
+    }
+    Ok((count, sum.finalize().to_vec()))
+}
+
 fn index_history(db: &Connection, temporary: bool) -> Result<()> {
     let through: i64 = db.query_row(
         "SELECT coalesce(max(rowid),0) FROM historical_audits",
@@ -72,6 +102,18 @@ fn index_history(db: &Connection, temporary: bool) -> Result<()> {
                   PRIMARY KEY(qualify,position)) WITHOUT ROWID"
         ),
         [],
+    )?;
+    let (count, root) = rank_cut(db, 0, through)?;
+    db.execute(
+        &format!(
+            "CREATE {mode} TABLE audit_rank_cut(
+        version INTEGER,through INTEGER,n INTEGER,root BLOB,snapshot TEXT,epoch INTEGER)"
+        ),
+        [],
+    )?;
+    db.execute(
+        "INSERT INTO audit_rank_cut SELECT 1,?,?,?,snapshot,epoch FROM discovery_epoch",
+        params![through, count, root],
     )?;
     let mut insert = db.prepare(&format!("INSERT INTO audit_order {ORDER}"))?;
     for qualify in [0, 1] {
@@ -95,22 +137,54 @@ fn history(
     size: i64,
     page: &mut Vec<Source>,
 ) -> Result<i64> {
-    let indexed = previous == 0
-        && (exists(db, "audit_order")?
-            || db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='audit_order')",
-                [],
-                |r| r.get(0),
-            )?)
-        && db.query_row(
-            "SELECT max(position) FROM audit_order WHERE qualify=0",
-            [],
-            |r| r.get::<_, Option<i64>>(0),
-        )? == Some(through);
+    let indexed = previous == 0 && db.query_row(
+        "SELECT count(*)=2 FROM (SELECT name FROM sqlite_schema
+            UNION SELECT name FROM temp.sqlite_schema) WHERE name IN ('audit_order','audit_rank_cut')",
+        [], |r|r.get::<_,bool>(0))?
+        && db.query_row("SELECT EXISTS(SELECT 1 FROM audit_rank_cut a JOIN discovery_epoch d
+                ON d.snapshot=a.snapshot AND d.epoch=a.epoch WHERE version=1 AND through=?
+                AND n=coalesce((SELECT max(position) FROM audit_order WHERE qualify=0),0))",
+                [through], |r|r.get::<_,bool>(0))?;
     let order = if indexed {
+        if position == 0 {
+            let (count, root) = rank_cut(db, previous, through)?;
+            if !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM audit_rank_cut WHERE n=? AND root=?)",
+                params![count, root],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+        }
         "SELECT * FROM audit_order WHERE qualify=:qualify"
     } else {
-        ORDER
+        // One bounded lifetime per connection. Switching scope evicts the
+        // previous range. Publish the key only after the sort succeeds.
+        db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS review_range(
+                  qualify INTEGER,position INTEGER PRIMARY KEY,source INTEGER);
+            CREATE TEMP TABLE IF NOT EXISTS review_cut(
+                  lo INTEGER,hi INTEGER,mode INTEGER,n INTEGER,root BLOB,snapshot TEXT,epoch INTEGER);")?;
+        let current = db
+            .query_row(
+                "SELECT n,root FROM temp.review_cut c JOIN discovery_epoch d
+            ON c.snapshot=d.snapshot AND c.epoch=d.epoch WHERE lo=? AND hi=? AND mode=?",
+                params![previous, through, qualify],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?;
+        if position == 0 || current.is_none() {
+            let cut = rank_cut(db, previous, through)?;
+            if current.as_ref() != Some(&cut) {
+                db.execute_batch("DELETE FROM temp.review_cut; DELETE FROM temp.review_range")?;
+                db.execute(
+                    &format!("INSERT INTO temp.review_range {ORDER}"),
+                    named_params! {":previous":previous,":through":through,":qualify":qualify},
+                )?;
+                db.execute("INSERT INTO temp.review_cut SELECT ?,?,?,?,?,snapshot,epoch FROM discovery_epoch",
+                    params![previous,through,qualify,cut.0,cut.1])?;
+            }
+        }
+        "SELECT * FROM temp.review_range WHERE qualify=:qualify"
     };
     let blocked = if exists(db, "rewrite_revocations")? {
         "OR EXISTS(SELECT 1 FROM rewrite_revocations r

@@ -162,17 +162,17 @@ class Publisher:
         evaluation, binding = batch["evaluation"], batch["binding"]
         projected = self.db.compact_publication()
         raw = encode(binding)
+        normalized = projected and self.db.execute(
+            "SELECT version FROM active_publication WHERE singleton=1").fetchone() == (2,)
         stored = compact.project_binding(self.db, binding) if projected else raw.decode()
         if _insert(self.db, "fitted_evaluations", dict(
                 id=evaluation, revision=revision, policy=batch["policy"], rules=encode(rules),
                 binding=stored, target=_native.tokens(binding["structure"])), projected=projected):
-            if self.db.execute("INSERT OR IGNORE INTO fitted_shapes VALUES(?)",
+            if not normalized and self.db.execute("INSERT OR IGNORE INTO fitted_shapes VALUES(?)",
                                (hashlib.sha256(binding["structure"].encode()).digest(),)).rowcount:
                 self.db.execute("UPDATE discovery_totals SET shapes=shapes+1")
             self.db.execute("INSERT INTO evaluation_sizes VALUES(?,0,0)", (evaluation,))
         proposals = sorted(batch["proposals"], key=lambda p: (p["run"], p["cursor"], p["id"]))
-        normalized = projected and self.db.execute(
-            "SELECT version FROM active_publication WHERE singleton=1").fetchone() == (2,)
         for p in proposals:
             body = compact.project_offer(self.db, p, raw) if projected else encode(p).decode()
             tags = encode(p["origin"]).decode()
@@ -398,6 +398,14 @@ class Publisher:
             roots = self.roots()
             if self.db.execute("PRAGMA foreign_key_check").fetchone():
                 raise ValueError("broken publication reference")
+            if self.db.compact_publication() and self.db.execute(
+                    "SELECT version FROM active_publication WHERE singleton=1").fetchone() == (2,):
+                if self.db.execute("""SELECT EXISTS(
+                        SELECT structure FROM fitted_evaluations
+                        EXCEPT SELECT structure FROM fitted_evaluations WHERE first_shape=1)
+                    OR (SELECT count(*) FROM fitted_evaluations WHERE first_shape=1)
+                       != (SELECT shapes FROM discovery_totals)""").fetchone() != (0,):
+                    raise ValueError("invalid fitted structure count")
             if roots["membership"] != _native.training_seal(self.db, scope="rebuild"):
                 raise ValueError("current membership differs from rebuilt evidence")
             return roots

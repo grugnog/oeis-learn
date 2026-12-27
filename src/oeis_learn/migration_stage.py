@@ -140,6 +140,9 @@ def _manifest(root, *, sealed, progress, shards):
         name = str(path.relative_to(root))
         files[name], stamps[name] = h.hexdigest(), before
     progress.update(completed, total, unit="bytes", final=True)
+    if (set(paths) != set(_files(root, sealed=sealed, shards=shards))
+            or any(matching._stamp(path) != stamps[str(path.relative_to(root))] for path in paths)):
+        raise ValueError("changed migration stage inventory")
     for name, (size, digest) in shards.items():
         if files["shards/"+name] != digest or (root/"shards"/name).stat().st_size != size:
             raise ValueError("damaged migration shard")
@@ -191,7 +194,7 @@ def seal(stage, work, source, summary, report, catalogs, progress):
         os.fsync(directory)
 
 
-def approved(stage, source, catalog, destination, digest, archive_transfer, progress):
+def approved(stage, source, catalog, destination, digest, archive_transfer, progress, reporting=None):
     marker = stage / MARKER
     if marker.is_symlink() or not marker.is_file() or marker.stat().st_nlink != 1:
         raise ValueError("missing or indirect migration stage marker")
@@ -201,6 +204,8 @@ def approved(stage, source, catalog, destination, digest, archive_transfer, prog
             or evidence.receipt_key(_domain(report), encode(report)) != digest):
         raise ValueError("migration stage digest does not match reviewed preview")
     report["digest"] = digest
+    if report.get("reporting") != reporting:
+        raise ValueError("incompatible template reporting approval")
     details = report["stage"]
     allocation, transfer = state.restore_allocation(source.bundle, source.summary, source.bundle["rng"]["search"])
     if archive_transfer is not None:
@@ -274,4 +279,5 @@ def restore(stage, target, report, stamps, progress):
             raise ValueError("inconsistent reviewed inventory")
         target.points.evidence = target._resources.enter_context(
             Reader.embedded(target.db, stage/"shards", inventory, None))
+        target.points.evidence.verify()
     return bundle, json.loads(summary)

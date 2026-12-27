@@ -41,6 +41,8 @@ class Source:
     previous: object | None = None
     previous_root: Path | None = None
     evidence: object | None = None
+    reporting: dict | None = None
+    converted: dict | None = None
 
 
 def _asset(source, relative, progress=None):
@@ -109,12 +111,13 @@ def _current(root, stack, progress=None):
     markers = points._records()
     if not markers:
         raise ValueError("no valid recovery point")
+    stack.enter_context(checkpoint_pages.pin(points.root))
     head = points._marker(markers[0])
     if progress and progress.guard:
         image = points.root / head["work"]
-        plain = image.is_file()
+        plain = "ranges" not in head and image.is_file()
         size = (image.stat().st_size if plain else
-                (sum(1 for _ in checkpoint_pages.segments(image)) - 1) * checkpoint_pages.PAGE_BYTES)
+                (sum(1 for _ in checkpoint_pages.segments(image, header=head.get("ranges"))) - 1) * checkpoint_pages.PAGE_BYTES)
         # SQLite owns the temporary restore database. Compressed ranges
         # also materialize a Python temporary image for the duration of restore.
         progress.guard.check("current_restore", dict(temp=2*size, python_temp=0 if plain else size))
@@ -155,8 +158,7 @@ def _current(root, stack, progress=None):
             source.visible = _native.CatalogIndex(path, ranges["digest"])
     for name in (points.learner_path(row).name, points._records()[0].name):
         _asset(source, Path("recovery") / name)
-    work = points.root / row["work"]
-    for path in ([work] if work.is_file() else checkpoint_pages.segments(work)):
+    for path in points.work_paths(row):
         _asset(source, path.relative_to(root))
     if (root / "requests.sqlite").exists():
         with closing(archive_reader.immutable_image(_asset(source, "requests.sqlite"))) as inbox:
@@ -204,7 +206,7 @@ def _installed_assets(source, *, verify):
             raise ValueError("changed retained predecessor asset")
 
     points = state.RecoveryPoints(root)
-    for i, marker in enumerate(points._records()):
+    for i, (marker, _) in enumerate(reversed(points.history())):
         generation = int(marker.name[:16])
         if generation == source.receipt["generation"]:
             continue  # The authenticated head has already been pinned by _current.
@@ -213,8 +215,7 @@ def _installed_assets(source, *, verify):
                 publisher.evidence.verify()
         else:
             row = points._marker(marker)
-        work = points.root/row["work"]
-        images = [work] if work.is_file() else checkpoint_pages.segments(work)
+        images = points.work_paths(row)
         score = points.scoring_path(row)
         if verify and score != points.learner_path(row):
             points._read_compact(row, score)
@@ -227,7 +228,7 @@ def _installed_assets(source, *, verify):
 
 
 @contextmanager
-def _read(root, progress=None):
+def _read(root, progress=None, *, template_count=None):
     current = (root / "recovery").is_dir()
     if current and (root / "archive.sqlite").exists():
         raise ValueError("mixed archive formats in stopped source")
@@ -244,7 +245,27 @@ def _read(root, progress=None):
         with torch.random.fork_rng(devices=[]):
             learning.Learner(torch.device("cpu")).restore(saved, trained=bool(source.summary["model_version"]
                                                                              and source.summary["sequences_solved"]))
-        novelty.verify_templates(source.bundle["random_proposals"], source.db, source.receipt["generation"])
+        saved = source.bundle["random_proposals"]
+        observer = novelty.Novelty.restore(saved, source.summary.get("random_proposals"))
+        if observer.variety is None:
+            seed = _native.TemplateVariety(observer.period) if template_count else None
+            novelty.verify_templates(saved, source.db, source.receipt["generation"], seed=seed)
+            if seed is not None:
+                observer.variety = seed
+                source.converted = observer.snapshot()
+                if (source.converted["counts"] != saved["counts"]
+                        or source.converted["history"] != saved["history"]):
+                    raise ValueError("template conversion changed the retained draw sample")
+        if observer.variety is not None:
+            source.reporting = dict(
+                version=1, requested=template_count, source=saved.get("template_method", "exact"),
+                target=novelty.ESTIMATOR, period=observer.period,
+                baseline_count=saved.get("template_count"), baseline_digest=saved.get("template_digest"),
+                source_state=novelty.reporting_digest(saved),
+                target_state=novelty.reporting_digest(source.converted or saved),
+                validation=novelty.estimate_metadata(observer.period)["validation"],
+                limit="No membership lookup for subsequent draws. Roll back with the original save and build.")
+
         yield source
 
 
@@ -473,10 +494,7 @@ def provenance(data, index, recipient, fallback=0):
         attempt = {}
     origin = data.get("origin") or attempt.get("origin") or attribution.historical()
     version = data.get("model_version", attempt.get("model_version", fallback))
-    # Format 6 recorded the source cursor and entry on a cross-target
-    # admission. Current proposals instead carry the attempted prompt.
-    attempted = (origin.get("attempted_entry") or origin.get("source_entry")
-                 or (attempt.get("prompt") or {}).get("entry") or recipient)
+    attempted = _native.attempted_entry(origin, attempt, recipient)
     if attempted != recipient:
         try:
             available = index.prompt(attempted)
@@ -763,6 +781,7 @@ def _reconcile(target, bundle):
     return dict(current=_counts(target.db), roots=target.publisher.verify(),
                 model_version=model["version"], compact_weights_sha256=learning.compact_weights_digest(model),
                 continuation=_continuation(bundle),
+                reporting=novelty.reporting_digest(bundle["random_proposals"]),
                 jobs=len(search["jobs"]), ready_fits=len(search.get("ready_fits", ())),
                 discarded=not search.get("pending_training_examples"),
                 original_repairs=target.db.execute(
@@ -815,6 +834,9 @@ def _prepare(source, target, destination, archive_transfer, *, workers, progress
     revision = target.snapshot["revision"]
     db, bundle = target.db, source.bundle
     summary = source.summary.copy()
+    if source.converted:
+        bundle["random_proposals"] = source.converted
+        summary["random_proposals"] = novelty.Novelty(source.converted).report()
     allocation, transfer = state.restore_allocation(bundle, summary, bundle["rng"]["search"])
     bundle["allocation"] = allocation.snapshot()
     report = allocation.report()
@@ -868,6 +890,10 @@ def _prepare(source, target, destination, archive_transfer, *, workers, progress
         "trial_allocations", "pending_by_stage", "proposal_deferral_depths")
         if key in summary}
     summary["historical"].update(historical)
+    if source.converted:
+        summary["historical"]["template_baseline"] = dict(
+            count=source.reporting["baseline_count"], digest=source.reporting["baseline_digest"],
+            period=source.reporting["period"], report=source.summary.get("random_proposals"))
     for key in ("training_snapshot", "discovery_events", "loop_pool", "qualification_membership",
                 "membership_digest", "archive_format", "admission_order", "format", "generation", "revision"):
         bundle.pop(key, None)
@@ -891,6 +917,8 @@ def _prepare(source, target, destination, archive_transfer, *, workers, progress
                                                 catalog_revision=source.receipt["catalog_revision"],
                                                 merges_later_learning=False),
                   expected=reconciled)
+    if source.reporting:
+        report["reporting"] = source.reporting
     # Include the retained predecessor, the writable and pinned work images
     # and the prompt projection. This excludes future growth during training.
     work = db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
@@ -1028,11 +1056,19 @@ def _predecessor(source, supplied, destination):
 
 def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_transfer=None,
             previous_catalog=None, workers=None, progress=False, stage=None, estimate=False, reserve_bytes=0,
-            layout=None, resume=False, rows=None, shard_groups=None, fault=lambda point: None):
+            layout=None, resume=False, rows=None, shard_groups=None, fault=lambda point: None,
+            template_count=None):
+    if template_count is not None:
+        if template_count != "estimated" or stage is None:
+            raise ValueError("estimated template reporting requires a staged migration")
+        if not estimate and digest is None:
+            layout = layout or "sqlite"
+    if resume and layout is None:
+        layout = "sqlite"
     # Compact stages are exercised only by the isolated CPU comparison. An
     # approved stage supplies its own geometry and need not repeat these options.
-    if (layout is not None and (layout not in ("sqlite", "parquet") or not stage or estimate)
-            or resume and (layout is None or digest is not None)
+    if (layout is not None and (layout not in ("sqlite", "parquet") or not stage)
+            or resume and (estimate or digest is not None)
             or any(x is not None and (not layout or type(x) is not int or not 1 <= x < 2**63)
                    for x in (rows, shard_groups))):
         raise ValueError("invalid staged evidence layout or resume options")
@@ -1054,7 +1090,7 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
     guard = migration_capacity.guard_for(root, catalog, destination, planned, reserve_bytes, previous_catalog)
     progress.guard = guard
     progress.role = "work" if digest is not None else "preview"
-    with _read(root, progress) as source, ExitStack() as stack:
+    with _read(root, progress, template_count=template_count) as source, ExitStack() as stack:
         if layout and source.publisher and source.evidence is None:
             raise ValueError("expected a stopped format-6 publication or installed evidence")
         _predecessor(source, previous_catalog, destination)
@@ -1066,7 +1102,12 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
             _installed_assets(source, verify=False)
         if estimate:
             progress.begin("estimate")
-            return migration_capacity.assess(source, catalog, guard, staged=stage is not None)
+            forecast = migration_capacity.assess(source, catalog, guard, staged=stage is not None)
+            if layout:
+                forecast["requested_storage"] = dict(layout=layout, experimental=True)
+            if source.reporting:
+                forecast["reporting"] = source.reporting
+            return forecast
         early = migration_capacity.blockers(source)
         if early and source.publisher and digest is None:
             return dict(operation="activate", status="blocked", pending=dict(blockers=early),
@@ -1090,8 +1131,9 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
             destination.parent.mkdir(parents=True, exist_ok=True)
         reuse = stage is not None and digest is not None
         if reuse:
+            stack.enter_context(locked_directory(stage, shared=True))
             report, stamps = migration_stage.approved(stage, source, catalog, destination, digest,
-                                                      archive_transfer, progress)
+                                                      archive_transfer, progress, source.reporting)
             if any(value is not None and report.get("storage", {}).get(name) != value
                    for name, value in (("layout", layout), ("rows", rows), ("shard_groups", shard_groups))):
                 raise ValueError("incompatible approved evidence layout")
@@ -1129,6 +1171,8 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
                     settings = migration_stage.storage_settings(layout, rows or 128, shard_groups or SHARD_GROUPS)
                     context = dict(destination=str(destination), stage=str(stage), catalogs=catalogs,
                                    archive_transfer=archive_transfer, state=str(source.root))
+                    if source.reporting:
+                        context["reporting"] = source.reporting
                     if source.publisher:
                         # Check every resumed occurrence against the inherited block list.
                         with compact.publication_transaction(target.db):
@@ -1181,7 +1225,8 @@ def _check_approval(report, digest):
 def command(args):
     result = migrate(args.state, args.catalog, args.destination, args.apply, archive_transfer=args.archive_transfer,
                      previous_catalog=args.previous_catalog, workers=args.workers, progress=args.progress,
-                     stage=args.stage, estimate=args.estimate, reserve_bytes=args.reserve_bytes)
+                     stage=args.stage, estimate=args.estimate, reserve_bytes=args.reserve_bytes,
+                     template_count=args.template_count, layout=args.layout, resume=args.resume)
     print(json.dumps(result, sort_keys=True))
     return 0
 

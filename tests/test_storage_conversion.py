@@ -537,3 +537,41 @@ def test_repack_preserves_a_review_pinned_to_older_work(stopped_publication, tmp
         service = review.Service(session)
         assert service.tick(only=job) > 0
         assert service.report(job)["state"] != "unavailable"
+
+def test_estimation_requires_an_explicit_stage_and_preserves_its_cut(catalog, tmp_path):
+    from contextlib import closing
+    from fixtures.format6 import stopped
+    from oeis_learn import novelty
+
+    old = stopped(catalog, tmp_path, optional=True)
+    args = old.state, old.catalog, tmp_path / "opt-in"
+    stage = tmp_path / "approved"
+    with pytest.raises(ValueError, match="staged"):
+        migration.migrate(*args, template_count="estimated")
+    forecast = migration.migrate(*args, estimate=True, stage=stage, template_count="estimated")
+    assert forecast["reporting"]["baseline_count"] == 6 and not stage.exists()
+    report = migration.migrate(*args, stage=stage, template_count="estimated")
+    assert report["reporting"] == forecast["reporting"]
+    assert report["reporting"]["source"] == "exact"
+    assert report["reporting"]["target"] == "hll-v1"
+    with pytest.raises(ValueError, match="reporting"):
+        migration.migrate(*args, report["digest"], stage=stage)
+    installed = migration.migrate(*args, report["digest"], stage=stage, template_count="estimated")
+    assert installed["reconciled"]["reporting"] == report["expected"]["reporting"]
+    with migration._read(args[-1]) as source:
+        snapshot = source.bundle["random_proposals"]
+        observer = novelty.Novelty.restore(snapshot, source.summary["random_proposals"])
+        assert observer.report()["estimated_canonical_submissions"] == 6
+        assert len(set(source.db.execute("SELECT digest,source_generation FROM template_history"))) == 6
+        assert source.summary["historical"]["template_baseline"]["count"] == 6
+    with closing(Run(old.catalog, args[-1], "cpu", fast_workers=1, solver_workers=1, check_workers=1)) as run:
+        assert run.novelty.snapshot() == snapshot
+    again = args[-1], old.catalog, tmp_path / "reactivated"
+    stage = tmp_path / "again"
+    second = migration.migrate(*again, layout="sqlite", stage=stage)
+    assert second["reporting"]["source"] == "hll-v1"
+    migration.migrate(*again, second["digest"], stage=stage)
+    with migration._read(again[-1]) as source:
+        assert source.bundle["random_proposals"] == snapshot
+    with migration._read(old.state) as source:
+        assert source.bundle["random_proposals"]["template_count"] == 6

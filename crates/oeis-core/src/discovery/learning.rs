@@ -352,7 +352,7 @@ mod bindings {
                     {
                         return Err(PyValueError::new_err("stale donor projection"));
                     }
-                    let current = Projection::read(db, Some(std::slice::from_ref(&entry)))?;
+                    let current = Projection::donor(db, &entry, &structure)?;
                     let row = current
                         .by_entry
                         .get(&entry)

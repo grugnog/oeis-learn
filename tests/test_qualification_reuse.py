@@ -48,6 +48,9 @@ def test_reassess_requires_a_proven_ordered_prefix(catalog, monkeypatch):
         assert decision["check"] is None
     assert assess("missing-history", pairs, history=None)["status"] == "pending"
     assert assess("revoked", pairs, revoked=True)["status"] == "pending"
+    assert assess("old-guest", pairs, guest=b"previous")["reason"] == "changed_guest"
+    assert assess("no-original", pairs, history=dict(history, original=None))["reason"] == "missing_history"
+    assert fresh["check"]["weight"] == (50-len(prompt["terms"])) / (130-len(prompt["terms"]))
     changed = json.loads(json.dumps(binding))
     changed["executable"]["rules"]["fuel"] += 1
     assert assess("budget", pairs, previous_binding=changed)["prefix"] == 0

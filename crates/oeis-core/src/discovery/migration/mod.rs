@@ -1,5 +1,6 @@
 //! Source-side owner of a single ordered format-6 scan. Only a durable
 //! destination commit advances the restart point. A source cursor is ephemeral.
+pub(super) mod checks;
 pub(super) mod chunk;
 pub(super) mod current;
 mod legacy;
