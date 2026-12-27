@@ -418,6 +418,11 @@ substitution and damage tests on these saves. The release CLI, native
 preparation, long-chain repair and retirement checks and operational
 rollback remain open. T129 still needs the actual T082 review.
 
+T138–T141 extend the same installed cuts to active publication and
+reader checks from T034, T036, T052 and T053. They cover the integrated
+CPU comparison only. The ordinary importer remains an independent
+control. The live release, scale and workstation gates stay separate.
+
 ### Establish the source and qualify the accounting
 
 - [X] T120 [P] [US1] Freeze a format-6 inventory and dependency graph in `tests/fixtures/storage_oracle.py` and `scripts/profile_storage.py`. Record producer, publication, catalog, seals, exact templates, referenced lineage, distinct objects and per-device allocations. Build closed subsets without expanding shared results or double-counting history. Test sparse generations, missing references and unused files in `tests/test_storage_parity.py`.
@@ -438,14 +443,19 @@ rollback remain open. T129 still needs the actual T082 review.
 - [X] T132 [US5] Add an isolated, counterbalanced CPU comparison to `scripts/profile_storage.py` with tests in `tests/test_storage_comparison.py`. Preserve ordered proof and aggregate parity, logical and allocated bytes, cold and warm lookups, import, page and replay costs, repeated saves, copied bytes and fresh restore. Keep timing separate from correctness suites.
 - [X] T133 [US1] Run the paired controls on closed format-6 subsets with repeated and distinct inputs. Document parameters, repetitions, spread, limitations, reproducible commands and the next decision in `import.md` and `results.md`. Retain the independent T022, T088 and T082 gates.
 
-### Decide on matched evidence
-
 ### Install both layouts on small disposable CPU copies
 
 - [X] T134 [US2] Exercise a real format-6 publication through the existing staged migration in `tests/test_installed_evidence.py`. Commit the evidence, hot rows, ordered decisions and cut together. Authenticate and resume without repeating committed checks in `src/oeis_learn/migration.py` and `src/oeis_learn/evidence_store.py`.
 - [X] T135 [US4] Seal the layout, policy, ordered inventory and build. Exercise approved apply, interruption, substitution and stale pins. Bind recovery and stopped profile copies to the same independently readable evidence in `src/oeis_learn/state.py`, `src/oeis_learn/migration_stage.py` and `scripts/profile_capture.py`.
 - [X] T136 [US2] Resolve installed point, ordered and review reads, original repairs and donor lineage. Compare original export, target decisions, roots and the next CPU learning step to the independent importer. Check physical rewrites and changed catalog activation in `tests/test_installed_evidence.py` and `tests/test_storage_conversion.py`.
 - [X] T137 [US1] Account for both installed layouts on the same small stopped cuts. Record reader behavior, hot versus immutable bytes, recovery costs, CPU validation and outstanding limits in `import.md` and `results.md`. Keep the selection and scale gates separate.
+
+### Compact the active publication on the same disposable cuts
+
+- [X] T138 [US2] Extend `tests/test_installed_evidence.py` and the logical export in `tests/fixtures/storage_oracle.py` to distinguish active bytes from exact reader results. Require unchanged seals, order, links, live additions and learner continuation on both layouts.
+- [X] T139 [US2] Share executable bytes and repeated proposal, binding and recipient proof data on the private SQLite publication in `src/oeis_learn/publication.py` and `crates/oeis-core/src/discovery/`. Preserve indexed selectors, canonical ordering and exact resolution without reading external shards for active lookups.
+- [ ] T140 [US4] Exercise missing, misdirected and damaged references, transaction rollback, restart, physical rewrite, recovery and revocation. Check both readers and checkpoint evidence against the original importer. Run the full local CPU suites.
+- [ ] T141 [US1] Repeat the counterbalanced integrated CPU comparison using `scripts/profile_storage.py` and `scripts/compare_storage.py`. Include donor, review and replay, charge shared objects once, and document the new costs, uncertainty and outstanding gates in `import.md` and `results.md`.
 
 ### Scale and forecast
 

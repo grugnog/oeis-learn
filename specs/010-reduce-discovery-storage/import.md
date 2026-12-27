@@ -395,21 +395,24 @@ an otherwise idle CPU. Reserve a new output path.
 ```bash
 export PYTHONPATH="$PWD/tests${PYTHONPATH:+:$PYTHONPATH}"
 python -m scripts.profile_storage "$fresh_directory" --installed-pilot \
-    --repeat 2 --evidence-rows 128 --shard-groups 2
+    --repeat 4 --evidence-rows 128 --shard-groups 2
 python -m scripts.compare_storage "$fresh_directory" --evidence-pilot
 ```
 
 The first command accepts no operator save. It builds all inputs under
 a temporary directory and retains only the design and raw observations.
-Each workload runs twice per layout, reversing the order on the second
-pair. Every arm starts a new interpreter. The install timer includes
+The order reverses in each successive pair. Every arm starts a new
+interpreter. The install timer includes
 independent process validation, copies, rollback and activation.
 Restore opens a new archive session in the measuring interpreter. It
 can benefit from warmed OS pages. Point and page samples include
 reconstruction, with 50 point requests and eight 64-position requests
 per arm. Review enumerates the actual `both` order and resolves each
-input. Save publishes the same continuation a second time to exercise
-the other replica. The untimed next-step check compares the optimizer,
+input. The compact comparison adds 50 active receipts and 50 donor
+requests per arm on the same seeded supports. Save publishes the same
+continuation a second time to exercise the other replica. The compact
+comparison re-executes every saved verdict on the first supported entry
+with a fresh cache. The untimed next-step check compares the optimizer,
 draws, RNG states, resulting model and ordered learning receipt on a
 disposable writer. There is no live training comparison.
 
@@ -442,6 +445,39 @@ disposable writer. There is no live training comparison.
    refit, stream occurrences for activation and materialize an original
    for a required repair before retiring the old publisher.
 
+### Compact active publication
+
+The `ordered-publication/v2` pilot opts in only on an empty work image.
+The build and engine version are pinned before the first group. The
+reference importer keeps its original rows. Both candidate arms share
+one active representation and one immutable SQLite object dictionary.
+
+- Evaluations keep their structure, assignment, policy and target
+  accessible to SQL. Each executable references its exact binary WASM
+  in the dictionary used by the evidence reader. The original module
+  is never regenerated from a newer compiler.
+- A proposal keeps the solver, random reference and rewrite selectors
+  in SQLite. Its dictionary body replaces exact appearances of the
+  selected binding, proposal ID and hexadecimal random reference with
+  three distinct bytes that cannot occur unescaped in canonical JSON.
+  Expansion makes a single pass. Unequal program variants, extra fields,
+  escapes, numeric spellings and missing versus null values survive.
+- An imported verdict can reuse the coverage already in its authenticated
+  proof only after a byte comparison. Remaining fields, including the
+  exact weight, stay inline. A later live check without a corresponding
+  import proof keeps its own coverage. The same publication supports
+  mixed admissions, duplicate delivery and withdrawals.
+
+The [native reader](../../crates/oeis-core/src/discovery/active.rs)
+resolves local IDs with fixed SQL on the owning transaction. It checks
+object type, digest, compression and size. Canonical reads use the
+original SQLite storage classes and column order. Both winner queries
+and the independent membership rebuild compare the expanded binding.
+Local IDs cannot break a tie. Receipt reads need no shard access.
+A donor can also request the original selection from immutable evidence.
+The SQLite schema contains no application functions. Ordinary SQLite
+can inspect projections and repack the image.
+
 ### Correctness evidence
 
 `tests/test_installed_evidence.py` compares both installed saves with
@@ -470,9 +506,17 @@ the original source and preview does not break the installed reader.
 Damage to the newest work image or external segment selects the other
 generation and its own assets.
 
+The active projection tests roll back an entire admission including
+dictionary inserts. They compare mixed live delivery, withdrawals,
+listings, related-search inputs and full proposal histories. They also
+alter an object type, compressed body, selector, version and reference,
+including a newest image with a recalculated file digest. A damaged
+reference must fail before further checking or use the verified older
+checkpoint. Transient device errors still propagate.
+
 ### Integrated measurements
 
-Run `ef9b841b` with PyArrow 27.0.0 on the four-CPU VM. The full paired
+The original two-pair run used `ef9b841b` with PyArrow 27.0.0 on the four-CPU VM. The full paired
 diagnostic took about four minutes. All eight fresh installations agreed
 with the independent checker's ordered export and the original importer's
 decisions, counts and opening roots. The first case had 300 reusable
@@ -512,10 +556,9 @@ fitted evaluations and recipient verdicts together occupy 65.3% and
 64.0% of the first image plus shards. These remain in the existing
 representations to preserve fast active lookups and the independent
 training seal. On repeated results the proposal table alone costs
-about 5,639 bytes per occurrence on this cut. Before committing to a
-file format, test a compact active proposal projection with exact
-reconstruction of its signed inputs. Measure actual donor, review and
-replay costs as well as the write savings.
+about 5,639 bytes per occurrence on this cut. That cost motivated the
+[active projection](#compact-active-publication) and the repeat
+comparison below.
 
 All times below are elapsed milliseconds. Two observations per arm give
 a median and the observed range in parentheses. Point and page rows

@@ -236,10 +236,11 @@ def restore_revocations(session):
         reader = getattr(getattr(session, "points", None), "evidence", None)
         if reader is not None:
             previous, = db.execute("SELECT coalesce(max(rowid),0) FROM original_rechecks").fetchone()
-        db.execute("""INSERT OR IGNORE INTO original_rechecks(proposal,witness,data)
+        _, offers, _ = db.publication_tables()
+        db.execute(f"""INSERT OR IGNORE INTO original_rechecks(proposal,witness,data)
             SELECT p.id,r.witness,json_set(p.data,'$.rewrite',
                 json(coalesce(s.history,json_extract(p.data,'$.rewrite'))))
-            FROM revoked_proposals r JOIN fitted_proposals p ON p.id=r.proposal
+            FROM revoked_proposals r JOIN {offers} p ON p.id=r.proposal
             LEFT JOIN selection_history s ON s.proposal=p.id""")
         # Repairs must remain independently executable after a catalog switch.
         # Expand only the newly queued originals, never the whole archive.
@@ -284,9 +285,9 @@ def inherit_quarantine(source, target):
         db.executemany("INSERT INTO original_rechecks VALUES(?,?,?,?)",
                        old.execute("SELECT * FROM original_rechecks ORDER BY rowid"))
     else:
-        db.executemany("INSERT INTO original_rechecks VALUES(?,?,?,0)", old.execute("""
+        db.executemany("INSERT INTO original_rechecks VALUES(?,?,?,0)", old.execute(f"""
             SELECT r.proposal,r.witness,p.data FROM revoked_proposals r
-            JOIN fitted_proposals p ON p.id=r.proposal ORDER BY r.rowid"""))
+            JOIN {old.publication_tables()[1]} p ON p.id=r.proposal ORDER BY r.rowid"""))
     for key, in db.execute("SELECT witness FROM rewrite_revocations UNION SELECT witness FROM original_rechecks"):
         row = old.execute("""SELECT l.data,c.proposal,c.entry,c.digest FROM comparison_log l
             JOIN comparison_links c ON c.key=l.key WHERE l.key=?""", (key,)).fetchone()

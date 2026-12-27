@@ -1450,8 +1450,8 @@ def test_installed_panel_charges_both_segment_copies_and_requires_next_step(tmp_
                 inputs={str(n): dict(ordered="order", expected=dict(roots="roots"),
                                      historical=dict(classification="checks")) for n in (301, 576)})
     (tmp_path/"design.json").write_text(json.dumps(plan))
-    costs = {k: [[12, 8]] for k in ("preview", "install", "restore", "export", "review", "save")}
-    costs.update(point=[[10, 9]]*50, page=[[15, 11]]*8)
+    costs = {k: [[12, 8]] for k in ("preview", "install", "restore", "export", "review", "save", "replay")}
+    costs.update(point=[[10, 9]]*50, page=[[15, 11]]*8, receipt=[[10, 9]]*50, donor=[[10, 9]]*50)
     sizes = dict(length=1000, allocated=4096)
     rows = []
     for n in (301, 576):
@@ -1461,7 +1461,8 @@ def test_installed_panel_charges_both_segment_copies_and_requires_next_step(tmp_
                 size = 12 if arm == "parquet" else 0
                 first = dict(image=800, segments=size, installed=sizes, recovery=sizes, stage=sizes, rollback=sizes)
                 work = dict(events=n, ordered="order", roots="roots", classification="checks",
-                            learner=dict(next_step="step"), reviews="review")
+                            learner=dict(next_step="step"), reviews="review", donors="donor", receipts="receipt",
+                            replay="replay", replayed=1)
                 rows.append(dict(pair=pair, position=position, arm=arm, revision="test", timing=costs, work=work,
                                  first=first, second=dict(first, segments=2*size), design=fingerprint(plan)))
 
@@ -1473,5 +1474,10 @@ def test_installed_panel_charges_both_segment_copies_and_requires_next_step(tmp_
     rows[1]["second"]["segments"] = 12
     assert "cases" not in result()
     rows[1]["second"]["segments"] = 24
+    for key in ("receipts", "donors", "replay"):
+        old = rows[1]["work"][key]
+        rows[1]["work"][key] = "changed"
+        assert "cases" not in result()
+        rows[1]["work"][key] = old
     rows[1]["work"]["learner"]["next_step"] = "different"
     assert "cases" not in result()

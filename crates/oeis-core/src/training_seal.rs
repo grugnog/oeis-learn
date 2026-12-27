@@ -136,21 +136,35 @@ const ACTIVE: &str =
     "SELECT entry,structure,verdict FROM current_examples ORDER BY entry,structure";
 // Independent full projection from immutable checks and withdrawal events.
 // Read the actual binding and outcome, bypassing the indexed preference fields.
-const REBUILD: &str = "WITH eligible AS (
+fn rebuild(bindings: &str, verdicts: &str) -> String {
+    format!(
+        "WITH eligible AS (
     SELECT v.entry, json_extract(e.binding,'$.structure') AS structure,
         json_extract(e.binding,'$.assignment') AS assignment, v.id AS verdict,
         e.rules AS rules, json_extract(e.policy,'$[1]') AS policy, e.binding AS binding
-    FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id=v.evaluation
+    FROM {verdicts} v JOIN {bindings} e ON e.id=v.evaluation
     WHERE json_extract(v.result,'$.eligible') AND NOT EXISTS
         (SELECT 1 FROM membership_events m WHERE m.verdict=v.id AND m.kind='withdrawal')
     ), ranked AS (
         SELECT entry,structure,verdict,row_number() OVER (
             PARTITION BY entry,structure ORDER BY assignment,rules,policy,binding) AS preference
         FROM eligible
-    ) SELECT entry,structure,verdict FROM ranked WHERE preference=1 ORDER BY entry,structure";
+    ) SELECT entry,structure,verdict FROM ranked WHERE preference=1 ORDER BY entry,structure"
+    )
+}
 
 fn current_seal(db: &Connection, scope: &str) -> PyResult<String> {
+    let (bindings, offers, verdicts) =
+        crate::discovery::active::tables(db).map_err(sqlite_error)?;
     let queries: &[&str] = match scope {
+        "evidence" if offers != "fitted_proposals" => &[
+            &format!("SELECT id,revision,policy,rules,binding,target,structure,assignment FROM {bindings} ORDER BY id"),
+            &format!("SELECT id,evaluation,data FROM {offers} ORDER BY id"),
+            "SELECT * FROM recipient_sources ORDER BY entry",
+            &format!("SELECT id,evaluation,entry,proposal,result,digest FROM {verdicts} ORDER BY id"),
+            "SELECT * FROM verdict_conflicts ORDER BY verdict,digest",
+            "SELECT * FROM membership_events ORDER BY verdict,kind,proposal",
+        ],
         "evidence" => &[
             "SELECT * FROM fitted_evaluations ORDER BY id",
             "SELECT * FROM fitted_proposals ORDER BY id",
@@ -160,7 +174,7 @@ fn current_seal(db: &Connection, scope: &str) -> PyResult<String> {
             "SELECT * FROM membership_events ORDER BY verdict,kind,proposal",
         ],
         "membership" => &[SUPPORT, ACTIVE],
-        "rebuild" => &[SUPPORT, REBUILD],
+        "rebuild" => &[SUPPORT, &rebuild(bindings,verdicts)],
         "learning" => &[
             "SELECT * FROM learning_state",
             "SELECT * FROM learning_use ORDER BY verdict",

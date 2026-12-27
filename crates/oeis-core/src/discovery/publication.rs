@@ -45,13 +45,14 @@ enum Admission {
 // Use the complete current support for both ordinary admission and withdrawal.
 // The append-only importer can compare just the incumbent and its next challenger.
 fn winner_for(db: &Connection, entry: &str, structure: &str) -> rusqlite::Result<String> {
-    db.prepare_cached(
+    let (bindings, _, _) = super::active::tables(db)?;
+    db.prepare_cached(&format!(
         "SELECT c.verdict FROM current_support c
         JOIN recipient_verdicts v ON v.id=c.verdict
-        JOIN fitted_evaluations e ON e.id=v.evaluation
+        JOIN {bindings} e ON e.id=v.evaluation
         WHERE c.entry=? AND c.structure=?
         ORDER BY c.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding LIMIT 1",
-    )?
+    ))?
     .query_row([entry, structure], |r| r.get(0))
 }
 
@@ -205,14 +206,16 @@ fn activate(
         // Compare each new candidate with the prefix winner. Preserve every
         // intermediate training offer, using the full projection's ordering.
         match &incumbent {
-            Some(previous) => cached(
-                db,
-                "SELECT v.id FROM recipient_verdicts v
-                JOIN fitted_evaluations e ON e.id=v.evaluation WHERE v.id IN (?,?)
+            Some(previous) => db
+                .prepare_cached(&format!(
+                    "SELECT v.id FROM recipient_verdicts v
+                JOIN {} e ON e.id=v.evaluation WHERE v.id IN (?,?)
                 ORDER BY e.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding LIMIT 1",
-            )?
-            .query_row([previous, &row.id], |r| r.get(0))
-            .map_err(sqlite_error)?,
+                    super::active::tables(db).map_err(sqlite_error)?.0
+                ))
+                .map_err(sqlite_error)?
+                .query_row([previous, &row.id], |r| r.get(0))
+                .map_err(sqlite_error)?,
             None => row.id.clone(),
         }
     } else {
@@ -265,6 +268,7 @@ impl Page {
         proposal: &str,
         generation: i64,
         append: bool,
+        proof: Option<i64>,
     ) -> PyResult<Receipts> {
         if db.is_autocommit() {
             return Err(PyValueError::new_err(
@@ -297,10 +301,17 @@ impl Page {
             db,
             "INSERT INTO recipient_sources VALUES(?,?,?) ON CONFLICT DO NOTHING",
         )?;
-        let mut prior = cached(
-            db,
-            "SELECT evaluation,entry,result,digest FROM recipient_verdicts WHERE id=?",
-        )?;
+        let (_, _, verdicts) = super::active::tables(db).map_err(sqlite_error)?;
+        if proof.is_some()
+            && (!reattest || self.rows.len() != 1 || verdicts == "recipient_verdicts")
+        {
+            return Err(PyValueError::new_err("invalid imported coverage owner"));
+        }
+        let mut prior = db
+            .prepare_cached(&format!(
+                "SELECT evaluation,entry,result,digest FROM {verdicts} WHERE id=?"
+            ))
+            .map_err(sqlite_error)?;
         let mut verdict = cached(db, "INSERT INTO recipient_verdicts VALUES(?,?,?,?,?,?)")?;
         let mut added = 0i64;
         for row in &self.rows {
@@ -347,13 +358,17 @@ impl Page {
                 }
                 continue;
             }
+            let projected = proof
+                .map(|id| super::active::project_result(db, &row.data, id))
+                .transpose()
+                .map_err(sqlite_error)?;
             verdict
                 .execute(params![
                     row.id,
                     self.evaluation,
                     row.entry,
                     proposal,
-                    row.data,
+                    projected.as_deref().unwrap_or(&row.data),
                     row.digest
                 ])
                 .map_err(sqlite_error)?;
@@ -403,7 +418,7 @@ impl Page {
 
 #[pymethods]
 impl VerifiedPage {
-    #[pyo3(signature=(store, proposal, generation, *, append=false))]
+    #[pyo3(signature=(store, proposal, generation, *, append=false, proof=None))]
     fn publish(
         &self,
         py: Python<'_>,
@@ -411,8 +426,9 @@ impl VerifiedPage {
         proposal: &str,
         generation: i64,
         append: bool,
+        proof: Option<i64>,
     ) -> PyResult<Receipts> {
-        py.detach(|| store.with_db(|db| self.0.apply(db, proposal, generation, append)))
+        py.detach(|| store.with_db(|db| self.0.apply(db, proposal, generation, append, proof)))
     }
 }
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

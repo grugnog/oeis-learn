@@ -1,0 +1,225 @@
+//! Logical read sources for the active publication. These are fixed SELECTs,
+//! never SQL taken from a checkpoint. Ordinary SQLite can still copy, inspect
+//! and repack the physical schema without any of the reader functions.
+use super::codec;
+use rusqlite::{functions::FunctionFlags, Connection, Error, Result};
+use serde::Deserialize;
+use serde_json::{value::RawValue, Value};
+use sha2::{Digest, Sha256};
+
+pub(super) const LIMIT: usize = 8 << 20;
+pub(super) const INVALID: &str = "invalid active publication reference";
+
+// Leave predicates and identity joins on the original tables. Resolve only
+// the columns a consumer actually selects. Missing references must fail a
+// read, never silently remove the row from a seal or a training projection.
+const BINDINGS: &str = "(SELECT e.rowid AS rowid,e.id,e.revision,e.policy,e.rules,
+        oeis_binding(e.binding,w.digest,w.payload) AS binding,
+        e.target,e.structure,e.assignment FROM fitted_evaluations e
+        LEFT JOIN evidence_objects w ON w.id=json_extract(e.binding,'$.executable.wasm')
+            AND w.kind='wasm')";
+const OFFERS: &str = "(SELECT p.rowid AS rowid,p.id,p.evaluation,
+        oeis_offer(p.data,p.id,oeis_binding(b.binding,w.digest,w.payload),o.digest,o.payload) AS data
+        FROM fitted_proposals p LEFT JOIN fitted_evaluations b ON b.id=p.evaluation
+        LEFT JOIN evidence_objects w ON w.id=json_extract(b.binding,'$.executable.wasm') AND w.kind='wasm'
+        LEFT JOIN evidence_objects o ON o.id=json_extract(p.data,'$.body') AND o.kind='offer')";
+const VERDICTS: &str = "(SELECT v.rowid AS rowid,v.id,v.evaluation,v.entry,v.proposal,
+        CASE WHEN json_type(v.result,'$.coverage')='integer'
+             THEN oeis_result(v.result,o.digest,o.payload) ELSE v.result END AS result,
+        v.digest FROM recipient_verdicts v
+        LEFT JOIN evidence_objects o ON o.id=json_extract(v.result,'$.coverage') AND o.kind='proof')";
+
+pub(crate) type Tables = (&'static str, &'static str, &'static str);
+
+pub(super) fn enabled(db: &Connection) -> Result<bool> {
+    if !db.table_exists(Some("main"), "active_publication")? {
+        return Ok(false);
+    }
+    let version: i64 = db
+        .prepare_cached("SELECT version FROM main.active_publication WHERE singleton=1")?
+        .query_row([], |r| r.get(0))?;
+    if version != 1 {
+        return Err(invalid());
+    }
+    Ok(true)
+}
+
+pub(crate) fn tables(db: &Connection) -> Result<Tables> {
+    if enabled(db)? {
+        Ok((BINDINGS, OFFERS, VERDICTS))
+    } else {
+        Ok((
+            "fitted_evaluations",
+            "fitted_proposals",
+            "recipient_verdicts",
+        ))
+    }
+}
+
+fn invalid() -> Error {
+    Error::UserFunctionError(INVALID.into())
+}
+
+fn unpack(digest: &[u8], packed: &[u8]) -> Result<Vec<u8>> {
+    if packed.len() > LIMIT + 1 || Sha256::digest(packed)[..] != *digest {
+        return Err(invalid());
+    }
+    match packed.split_first() {
+        Some((b'r', data)) => Ok(data.to_vec()),
+        Some((b'z', data)) => codec::decompress(data, LIMIT).map_err(|_| invalid()),
+        _ => Err(invalid()),
+    }
+}
+
+fn parse<'a, T: Deserialize<'a>>(data: &'a str) -> Result<T> {
+    serde_json::from_str(data).map_err(|_| invalid())
+}
+
+// Splice only a borrowed token from this very document. A JSON parse and
+// re-encode of the whole document would change escapes or decimal spelling.
+fn replace(raw: &str, token: &RawValue, value: &str) -> Result<String> {
+    let token = token.get();
+    let start = token.as_ptr() as usize - raw.as_ptr() as usize;
+    let len = raw.len() - token.len() + value.len();
+    if len > LIMIT {
+        return Err(invalid());
+    }
+    let mut out = String::with_capacity(len);
+    out.push_str(&raw[..start]);
+    out.push_str(value);
+    out.push_str(&raw[start + token.len()..]);
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct Binding<'a> {
+    #[serde(borrow)]
+    executable: Module<'a>,
+}
+
+#[derive(Deserialize)]
+struct Module<'a> {
+    #[serde(borrow)]
+    wasm: &'a RawValue,
+}
+
+#[derive(Deserialize)]
+struct Covered<'a> {
+    #[serde(borrow)]
+    coverage: &'a RawValue,
+}
+
+fn coverage(raw: &str) -> Result<&RawValue> {
+    Ok(parse::<Covered>(raw)?.coverage)
+}
+
+pub(super) fn project_result(db: &Connection, result: &str, proof: i64) -> Result<String> {
+    let raw = db
+        .prepare_cached("SELECT digest,payload FROM evidence_objects WHERE id=? AND kind='proof'")?
+        .query_row([proof], |r| {
+            unpack(r.get_ref(0)?.as_blob()?, r.get_ref(1)?.as_blob()?)
+        })?;
+    let token = coverage(result)?;
+    if token.get() != coverage(std::str::from_utf8(&raw).map_err(|_| invalid())?)?.get() {
+        return Err(invalid());
+    }
+    replace(result, token, &proof.to_string())
+}
+
+// Skip the programs inside the rewrite when checking the SQL selectors.
+#[derive(Deserialize)]
+struct Offer {
+    id: String,
+    solver: String,
+    #[serde(default)]
+    rng_ref: Value,
+    rewrite: Rewrite,
+}
+
+#[derive(Deserialize)]
+struct Rewrite {
+    version: String,
+    #[serde(default)]
+    trace: Value,
+    original: Option<serde::de::IgnoredAny>,
+}
+
+// Raw control bytes cannot occur in canonical JSON. An inserted token is
+// never interpreted again, even if a digest occurs inside another field.
+fn offer(data: &str, id: &str, binding: &str, body: &[u8]) -> Result<String> {
+    if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let projection: Value = parse(data)?;
+    let rng = projection["rng_ref"].as_str().unwrap_or_default();
+    let mut out = Vec::new();
+    for &byte in body {
+        let part = match byte {
+            0 => binding.as_bytes(),
+            1 => id.as_bytes(),
+            2 if rng.len() == 64 && rng.bytes().all(|c| c.is_ascii_hexdigit()) => rng.as_bytes(),
+            2 => return Err(invalid()),
+            _ => std::slice::from_ref(&byte),
+        };
+        if part.len() > LIMIT - out.len() {
+            return Err(invalid());
+        }
+        out.extend_from_slice(part);
+    }
+    let text = String::from_utf8(out).map_err(|_| invalid())?;
+    let original: Offer = parse(&text)?;
+    let history = original.rewrite;
+    let saved = &projection["rewrite"];
+    if original.id != id
+        || original.solver != projection["solver"]
+        || original.rng_ref != projection["rng_ref"]
+        || history.version != saved["version"]
+        || history.trace != saved["trace"]
+        || saved["original"]
+            != if history.original.is_some() {
+                Value::Bool(true)
+            } else {
+                Value::Null
+            }
+    {
+        return Err(invalid());
+    }
+    Ok(text)
+}
+
+fn text<'a>(c: &'a rusqlite::functions::Context<'_>, index: usize) -> Result<&'a str> {
+    c.get_raw(index).as_str().map_err(|_| invalid())
+}
+
+fn object(c: &rusqlite::functions::Context<'_>, index: usize) -> Result<Vec<u8>> {
+    unpack(
+        c.get_raw(index).as_blob().map_err(|_| invalid())?,
+        c.get_raw(index + 1).as_blob().map_err(|_| invalid())?,
+    )
+}
+
+pub(super) fn register(db: &Connection) -> Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_DIRECTONLY;
+    db.create_scalar_function("oeis_binding", 3, flags, |c| {
+        let raw = text(c, 0)?;
+        let module = object(c, 1)?;
+        let token = parse::<Binding>(raw)?.executable.wasm;
+        let wasm = serde_json::to_string(&module).map_err(|_| invalid())?;
+        replace(raw, token, &wasm)
+    })?;
+    db.create_scalar_function("oeis_offer", 5, flags, |c| {
+        let body = object(c, 3)?;
+        offer(text(c, 0)?, text(c, 1)?, text(c, 2)?, &body)
+    })?;
+    db.create_scalar_function("oeis_result", 3, flags, |c| {
+        let raw = text(c, 0)?;
+        let proof = object(c, 1)?;
+        replace(
+            raw,
+            coverage(raw)?,
+            coverage(std::str::from_utf8(&proof).map_err(|_| invalid())?)?.get(),
+        )
+    })
+}

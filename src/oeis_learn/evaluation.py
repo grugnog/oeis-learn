@@ -102,8 +102,9 @@ class EvaluationWorker:
     def committed(self, evaluation, entries, allowance):
         if self._reader() is None:
             return {}
-        query = """SELECT s.entry,s.stamp,v.result FROM verified_source s
-                   JOIN recipient_verdicts v ON v.evaluation=s.evaluation AND v.entry=s.entry
+        _, _, verdicts = self.reader.publication_tables()
+        query = f"""SELECT s.entry,s.stamp,v.result FROM verified_source s
+                   JOIN {verdicts} v ON v.evaluation=s.evaluation AND v.entry=s.entry
                    WHERE s.evaluation=? AND s.entry IN (SELECT value FROM json_each(?))
                    AND NOT EXISTS(SELECT 1 FROM membership_events m WHERE m.verdict=v.id AND m.kind='withdrawal')"""
         return {e: (stamp, check) for e, stamp, data in self.reader.execute(query, (evaluation, json.dumps(entries)))

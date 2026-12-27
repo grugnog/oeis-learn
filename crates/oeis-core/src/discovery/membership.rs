@@ -161,13 +161,14 @@ impl Projection {
         } else {
             "WHERE ?1 IS NULL".into()
         };
+        let (_, _, verdicts) = super::active::tables(db)?;
         let sql = format!(
             "SELECT c.entry,c.structure,c.verdict,e.revision,s.prompt,e.target,
              v.result,s.source,v.digest,
              (SELECT p.id FROM fitted_proposals p JOIN origin_summary a ON a.proposal=p.id
               WHERE p.evaluation=v.evaluation AND {links} {allowed} ORDER BY p.rowid LIMIT 1)
              FROM current_examples c
-             JOIN recipient_verdicts v ON v.id=c.verdict AND v.entry=c.entry
+             JOIN {verdicts} v ON v.id=c.verdict AND v.entry=c.entry
              JOIN fitted_evaluations e ON e.id=v.evaluation AND e.structure=c.structure
              JOIN recipient_sources s ON s.entry=c.entry
              JOIN learning_use u ON u.verdict=c.verdict

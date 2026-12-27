@@ -151,17 +151,20 @@ class Publisher:
         if self.revision is not None and self.revision != revision:
             raise ValueError("incompatible catalog revision")
         evaluation, binding = batch["evaluation"], batch["binding"]
+        projected = self.db.compact_publication()
+        raw = encode(binding)
+        stored = compact.project_binding(self.db, binding) if projected else raw.decode()
         if _insert(self.db, "fitted_evaluations", dict(
                 id=evaluation, revision=revision, policy=batch["policy"], rules=encode(rules),
-                binding=encode(binding).decode(), target=_native.tokens(binding["structure"]))):
+                binding=stored, target=_native.tokens(binding["structure"]))):
             if self.db.execute("INSERT OR IGNORE INTO fitted_shapes VALUES(?)",
                                (hashlib.sha256(binding["structure"].encode()).digest(),)).rowcount:
                 self.db.execute("UPDATE discovery_totals SET shapes=shapes+1")
             self.db.execute("INSERT INTO evaluation_sizes VALUES(?,0,0)", (evaluation,))
         proposals = sorted(batch["proposals"], key=lambda p: (p["run"], p["cursor"], p["id"]))
         for p in proposals:
-            if _insert(self.db, "fitted_proposals", dict(id=p["id"], evaluation=evaluation,
-                                                         data=encode(p).decode())):
+            body = compact.project_offer(self.db, p, raw) if projected else encode(p).decode()
+            if _insert(self.db, "fitted_proposals", dict(id=p["id"], evaluation=evaluation, data=body)):
                 # The relationship is the evaluation key. Never materialize
                 # every proposal × recipient edge in the work database.
                 self.db.execute("INSERT INTO origin_summary VALUES(?,?,?,?,?)",
@@ -206,7 +209,7 @@ class Publisher:
         """Return stable semantic receipts. Redelivery cannot undo withdrawal."""
         return self._publish(batch, withdraw)
 
-    def _publish(self, batch, withdraw, *, append=False):
+    def _publish(self, batch, withdraw, *, append=False, proof=None):
         with publication_transaction(self.db):
             withdrawals = sorted(set(withdraw))
             entries = set(batch["checks"]) if batch is not None else set()
@@ -222,7 +225,8 @@ class Publisher:
                 if batch is not None:
                     proposal, page = self._link(batch, generation - 1)
                     if page is not None:
-                        ids, existing, added, eligible = page.publish(self.db, proposal, generation, append=append)
+                        ids, existing, added, eligible = page.publish(
+                            self.db, proposal, generation, append=append, proof=proof)
                         receipts.update(ids)
                         changed |= bool(eligible)
                         if self.count and added:
@@ -238,9 +242,10 @@ class Publisher:
 
     def verified_receipt(self, identity):
         """Check one recipient's evidence without expanding its proposal links."""
-        row = self.db.execute("""SELECT v.entry,v.evaluation,v.result,v.digest,e.binding,e.policy,
-            e.rules,s.prompt,s.source,e.revision,v.proposal FROM recipient_verdicts v
-            JOIN fitted_evaluations e ON e.id=v.evaluation JOIN recipient_sources s ON s.entry=v.entry
+        bindings, _, verdicts = self.db.publication_tables()
+        row = self.db.execute(f"""SELECT v.entry,v.evaluation,v.result,v.digest,e.binding,e.policy,
+            e.rules,s.prompt,s.source,e.revision,v.proposal FROM {verdicts} v
+            JOIN {bindings} e ON e.id=v.evaluation JOIN recipient_sources s ON s.entry=v.entry
             WHERE v.id=?""", (identity,)).fetchone()
         if not row:
             raise ValueError("missing publication receipt")
@@ -275,7 +280,8 @@ class Publisher:
         # Historical receipts keep all the original paths. Current provenance
         # and replay must never depend on a revoked path to the same execution.
         linked = self.db.proposal_link(bound=True)
-        query = f"FROM fitted_proposals p WHERE p.evaluation=:evaluation AND {linked}"
+        _, offers, _ = self.db.publication_tables()
+        query = f"FROM {offers} p WHERE p.evaluation=:evaluation AND {linked}"
         params = dict(evaluation=evaluation, verdict=identity)
         survivors = ""
         if self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='revoked_proposals'").fetchone():

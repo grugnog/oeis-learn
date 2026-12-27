@@ -26,7 +26,7 @@ SHARD_GROUPS = 8
 LAYOUTS = ("inline", "shared", "sqlite", "parquet")
 INDEX = "index.sqlite"
 SEAL = "inventory.json"
-LIMIT = 8 << 20
+LIMIT = _native.EVIDENCE_BYTES
 
 
 def _wire(binding):
@@ -50,14 +50,6 @@ def _factor(item, binding):
 def _restore(pair, binding):
     fields, names = pair
     return dict(fields, **dict.fromkeys(names, binding)) if names else fields
-
-
-def _pack(value):
-    if len(value) >= 256:
-        packed = zlib.compress(value, 1)
-        if len(packed) < len(value):
-            return b"z" + packed
-    return b"r" + value
 
 
 def _unpack(value, budget):
@@ -125,7 +117,7 @@ def _split(record, guest, extra, layout):
         shared.update({k: encode(v) for k, v in detail.items()})
         detail = {}
     if layout in ("sqlite", "parquet"):
-        shared = {k: _pack(v) for k, v in shared.items()}
+        shared = {k: compact.pack_object(v) for k, v in shared.items()}
     return shared, [list(key), data, extra, detail]
 
 
@@ -197,7 +189,7 @@ def _commit(db, root, layout, number, first, chain, groups, fault, *, shard, sin
                     index.append((first+slot, *values[:8], number, slot, *values[8:]))
                     chain = _advance(chain, record, extra)
                 if sink is not None:
-                    sink.publish_group(records)
+                    sink.publish_group(records, {row[0][0]: row[-1]["proof"] for row in rows})
                 raw = encode(rows)
                 if len(raw) > LIMIT:
                     raise ValueError("encoded block exceeds budget")

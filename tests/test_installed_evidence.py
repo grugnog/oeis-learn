@@ -3,13 +3,14 @@ from contextlib import closing
 import json
 import shutil
 import sqlite3
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from fixtures.format6 import stopped
 from fixtures.storage_oracle import capture, compare, verify_format6_import
-from oeis_learn import _native, migration, review, state
+from oeis_learn import _native, listing, migration, related, review, state
 from oeis_learn.run import Run
 from oeis_learn.migration_checks import Checker
 from oeis_learn.tested import encode
@@ -42,6 +43,13 @@ def opening(old, path):
         for verdict, proposal in run.archive.db.execute("SELECT verdict,proposal FROM attested_links ORDER BY audit"):
             inputs.append(service._input(f"current/{verdict}/{proposal}"))
         inputs.extend(run.archive.donor_parent(*key) for key in run.archive.view.support)
+        options = SimpleNamespace(category="qualified", tier=None, catalog=None,
+                                  include_keyword=None, exclude_keyword=None)
+        with patch("oeis_learn.evidence_store.Reader.page", side_effect=AssertionError("unrelated shard")):
+            db = run.archive.db
+            inputs.append(list(listing.program_rows(db, run.archive.publisher.generation, options, None)))
+            inputs.append(related._archive_donors(db, run.archive.snapshot))
+            inputs.extend(run.archive.publisher.verdict(key) for key in run.archive.view.support.values())
         before = run.learner.writer.version
         run.update_learner(8, 8)
         assert run.learner.writer.version > before
@@ -90,6 +98,17 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
           patch.object(migration, "_rebuild", side_effect=AssertionError("expanded intermediate"))):
         report = migration.migrate(*args, **settings, resume=True)
     assert len(checked) == 1
+    # Inspect the physical rows independently of the canonical export.
+    # Even the hybrid must answer active lookups using only SQLite.
+    with closing(sqlite3.connect(stage/"work.sqlite")) as db:
+        assert db.execute("""SELECT count(*) FROM fitted_evaluations e JOIN evidence_objects o
+            ON o.id=json_extract(e.binding,'$.executable.wasm') AND o.kind='wasm'""").fetchone() == (4,)
+        assert db.execute("""SELECT count(*) FROM fitted_proposals p JOIN evidence_objects o
+            ON o.id=json_extract(p.data,'$.body') AND o.kind='offer'
+            WHERE json_type(p.data,'$.rewrite.selected') IS NULL""").fetchone() == (4,)
+        assert db.execute("""SELECT count(*) FROM recipient_verdicts v JOIN evidence_objects o
+            ON o.id=json_extract(v.result,'$.coverage') AND o.kind='proof'""").fetchone() == (4,)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
     assert report["historical"] == ref["historical"]
     assert report["expected"] == ref["expected"]
     assert report["stage"]["format"] == 2
@@ -137,14 +156,24 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
         newest = points.evidence_paths(head)
         assert len(prior) == len(newest) == 2
         assert all(not x.samefile(y) for x, y in zip(prior, newest, strict=True))
-        damage = newest[-1]
+        newest[-1].write_bytes(b"bad")
     else:
-        damage = points.root/head["work"]
-    damage.write_bytes(b"bad")
+        # Reseal the outer bytes. Only the logical reader can detect the
+        # missing body inside this otherwise intact SQLite image.
+        marker = points._records()[0]
+        image = points.root/head["work"]
+        with closing(sqlite3.connect(image)) as db, db:
+            db.execute("DELETE FROM evidence_objects WHERE kind='offer'")
+        changed = points.digest(image)
+        image.rename(points.root/changed)
+        marker.write_bytes(encode(dict(head, work=changed)))
+        marker.rename(points.root/f'{head["generation"]:016d}-{points.digest(marker)}.commit')
     with migration.CurrentArchive(old.catalog, moved) as session:
         assert session.points.head == first
         assert session.points.evidence.page([5])
         assert session.rejected[0][0] == head["generation"]
+        if layout == "sqlite":
+            assert "invalid active publication" in session.rejected[0][1]
 
 
 @pytest.mark.parametrize("layout", ["sqlite", "parquet"])
@@ -234,7 +263,8 @@ def test_incomplete_publication_is_private_and_recoverable(stopped_publication, 
     assert not args[-1].exists()
 
 
-@pytest.mark.parametrize("damage", ["audit", "proposal", "decision", "shard", "append", "counters"])
+@pytest.mark.parametrize("damage", ["audit", "proposal", "decision", "shard", "append", "counters",
+                                    "module", "body", "coverage", "projection"])
 def test_reject_changed_committed_prefix(stopped_publication, tmp_path, damage):
     layout = "parquet" if damage == "shard" else "sqlite"
     if layout == "parquet":
@@ -257,6 +287,10 @@ def test_reject_changed_committed_prefix(stopped_publication, tmp_path, damage):
         with closing(sqlite3.connect(scratch/"work.sqlite")) as db, db:
             db.execute({"audit": "UPDATE historical_audits SET matched=0",
                         "proposal": "UPDATE fitted_proposals SET data='{}'",
+                        "module": "UPDATE fitted_evaluations SET binding=json_set(binding,'$.executable.wasm',-1)",
+                        "body": "UPDATE evidence_objects SET payload=zeroblob(7) WHERE kind='offer'",
+                        "coverage": "UPDATE recipient_verdicts SET result=json_set(result,'$.coverage',-1)",
+                        "projection": "UPDATE fitted_proposals SET data=json_set(data,'$.solver','review')",
                         "append": "UPDATE migration_cut SET appending=1-appending",
                         "counters": "UPDATE evaluation_counts SET n=n+1",
                         "decision": "UPDATE migration_cut SET decisions='bad'"}[damage])
@@ -264,3 +298,62 @@ def test_reject_changed_committed_prefix(stopped_publication, tmp_path, damage):
         with pytest.raises(ValueError, match="changed|invalid"):
             migration.migrate(*args, **settings, resume=True)
     assert not stage.exists() and not args[-1].exists()
+
+
+def test_active_projection_roundtrip_rollback_and_damage(catalog, tmp_path):
+    """Resolve active offers without a reader, stage, shard or surviving source."""
+    from fixtures.publication import evaluated
+    from oeis_learn import compact, publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    group, checks = evaluate()
+    offer = group.proposals[0]
+    offer.update(rng_ref="b"*64, extra=["\x00\x01\x02", "λ", 1e-7, offer["id"], None, "b"*64])
+    first = publication.prepare(group, checks)
+    second = publication.prepare(*evaluate(2, assignment=["80", "1"]))
+    with closing(_native.Store(":memory:")) as reference, closing(_native.Store(":memory:")) as db:
+        plain = publication.Publisher(reference, snapshot)
+        owner = publication.Publisher(db, snapshot)
+        _native.create_evidence_store(db)
+        compact.enable_active(db)
+        db.execute("BEGIN IMMEDIATE")
+        owner.publish(first)
+        db.execute("ROLLBACK")
+        for table in ("evidence_objects", "fitted_evaluations", "fitted_proposals", "recipient_verdicts"):
+            assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
+        for batch in (first, second, first):
+            ids = owner.publish(batch)
+            assert ids == plain.publish(batch)
+            assert owner.verify() == plain.verify()
+            for key in ids.values():
+                assert owner.verdict(key) == plain.verdict(key)
+
+        # Two modules, two different offers. No collision may hide a changed
+        # executable, selector, payload, or local link.
+        assert dict(db.execute("SELECT kind,count(*) FROM evidence_objects GROUP BY kind")) == {
+            "wasm": 2, "offer": 2}
+        roots = owner.verify()
+        for change in (
+            "DELETE FROM evidence_objects WHERE kind='offer'",
+            "UPDATE evidence_objects SET payload=x'72' WHERE kind='offer'",
+            "UPDATE evidence_objects SET kind='wrong' WHERE kind='wasm'",
+            "UPDATE fitted_proposals SET data=json_set(data,'$.solver','unrelated')",
+            "UPDATE fitted_proposals SET data=json_set(data,'$.body',"
+            "(SELECT min(id) FROM evidence_objects WHERE kind='offer'))",
+            "UPDATE fitted_evaluations SET binding=json_set(binding,'$.executable.wasm',"
+            "(SELECT min(id) FROM evidence_objects WHERE kind='wasm'))",
+            "UPDATE active_publication SET version=2",
+        ):
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(change)
+            try:
+                changed = owner.verify()
+            except (ValueError, sqlite3.DatabaseError):
+                pass
+            else:
+                assert changed != roots, change
+            db.execute("ROLLBACK")
+            assert owner.verify() == roots
+        verdict = next(iter(ids.values()))
+        assert owner.publish(withdraw=[verdict]) == plain.publish(withdraw=[verdict])
+        assert owner.verify() == plain.verify()

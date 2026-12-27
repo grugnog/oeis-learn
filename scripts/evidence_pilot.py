@@ -224,7 +224,9 @@ def _checkpoint_bytes(destination, stage, head):
         if db.execute("SELECT 1 FROM pragma_module_list WHERE name='dbstat'").fetchone():
             pages = dict(db.execute("""SELECT coalesce(s.tbl_name,d.name),sum(d.pgsize)
                 FROM dbstat d LEFT JOIN sqlite_schema s ON s.name=d.name GROUP BY 1"""))
-    return dict(installed=_space(destination), stage=_space(stage), rollback=_space(destination/"history"),
+        objects = {k: [n, size] for k, n, size in db.execute(
+            "SELECT kind,count(*),sum(length(payload)) FROM evidence_objects GROUP BY kind")}
+    return dict(objects=objects, installed=_space(destination), stage=_space(stage), rollback=_space(destination/"history"),
                 recovery=_space(destination/"recovery"), tables=pages, image=work.stat().st_size,
                 segments=sum(p.stat().st_size for p in (destination/"recovery").glob("*.parquet")))
 
@@ -233,7 +235,7 @@ def _installed(root, inputs, arm, n, seed, settings):
     """Time the real stopped-state importer. Use the trained fixture only for an unsaved next step."""
     from contextlib import closing
     from fixtures.storage_replay import learner_proof
-    from oeis_learn import migration, review
+    from oeis_learn import migration, review, state
     from oeis_learn.run import Run
 
     old = root/str(n)
@@ -272,10 +274,26 @@ def _installed(root, inputs, arm, n, seed, settings):
             service = review.Service(session)
             with _clock(times, "review"):
                 reviews = _ordered((key, service._input(key)) for key, *_ in review.sources(session.db, "both"))[0]
+            # Sample the same ordered support in each arm. A donor resolves
+            # selection lineage, a receipt needs only the active publication.
+            keys = sorted(session.view.support)
+            donors, receipts = hashlib.sha256(), hashlib.sha256()
+            for _ in range(50):
+                key = rng.choice(keys)
+                with _clock(times, "receipt"):
+                    receipt = session.publisher.verdict(session.view.support[key], supporting_only=True)
+                receipts.update(encode(receipt))
+                with _clock(times, "donor"):
+                    parent = session.donor_parent(*key)
+                donors.update(encode(parent))
             summary = session.saved["summary"]
             with _clock(times, "save"):
                 session.publish(session.saved["bundle"], summary, lambda: summary["elapsed_seconds"])
             second = _checkpoint_bytes(destination, stage, session.points.head)
+        with _clock(times, "replay"):
+            replay = state.replay(catalog, destination, keys[0][0])
+        if not replay or any(row["outcome"] != "pass" for row in replay):
+            raise ValueError("installed executable replay differs from verified results")
         # No active workers in any timed interval. Check the actual optimizer,
         # selected examples and RNG at the same boundary before admitting work.
         with closing(Run(catalog, destination, "cpu", fast_workers=1, solver_workers=1, check_workers=1)) as run:
@@ -283,6 +301,8 @@ def _installed(root, inputs, arm, n, seed, settings):
             proof = learner_proof(run.learner, run.learning_rng, run.archive.view, last+1, last)
         work = dict(events=n, ordered=ordered, points=points.hexdigest(), pages=pages.hexdigest(),
                     requests=profile.fingerprint([indexes, requests]), reviews=reviews, learner=proof,
+                    donors=donors.hexdigest(), receipts=receipts.hexdigest(), replay=profile.fingerprint(replay),
+                    replayed=len(replay),
                     classification=report["historical"]["classification"], roots=report["expected"]["roots"])
         return dict(timing=times, work=work, first=first, second=second, max_rss_kib=process_peak_kib(),
                     revision=_native.build_revision())

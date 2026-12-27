@@ -251,15 +251,16 @@ def _archive_donors(db, snapshot):
     """
     donors, prompts, receipts = {}, {}, {}
     bindings = {}
-    for entry, evaluation, verdict, raw in db.execute("""
+    evaluations, _, _ = db.publication_tables()
+    for entry, evaluation, verdict, raw in db.execute(f"""
             SELECT c.entry, v.evaluation, c.verdict, s.prompt
             FROM current_support c JOIN recipient_verdicts v ON v.id=c.verdict
-            JOIN fitted_evaluations e ON e.id=v.evaluation
+            JOIN {evaluations} e ON e.id=v.evaluation
             JOIN recipient_sources s ON s.entry=c.entry
             ORDER BY c.entry,c.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding"""):
         if evaluation not in bindings:
             revision, encoded, policy = db.execute(
-                "SELECT revision,binding,policy FROM fitted_evaluations WHERE id=?", (evaluation,)).fetchone()
+                f"SELECT revision,binding,policy FROM {evaluations} WHERE id=?", (evaluation,)).fetchone()
             if revision != snapshot["revision"]:
                 raise ValueError("incompatible related revision")
             binding = json.loads(encoded)

@@ -424,7 +424,7 @@ def publish_extension(db, verdict, check):
     observed = check.get("extension_observation")
     if observed is None:
         return
-    row = db.execute(f"""SELECT v.evaluation,v.entry,v.result FROM recipient_verdicts v
+    row = db.execute(f"""SELECT v.evaluation,v.entry,v.result FROM {db.publication_tables()[2]} v
         WHERE v.id=? AND {ACTIVE_VERDICTS}""", (verdict,)).fetchone()
     if row is None:
         return
@@ -445,7 +445,7 @@ def publish_extension(db, verdict, check):
 
 def read_extension(db, verdict):
     if has_extensions(db):
-        row = db.execute(f"""SELECT v.evaluation,v.entry,v.result,x.observation FROM recipient_verdicts v
+        row = db.execute(f"""SELECT v.evaluation,v.entry,v.result,x.observation FROM {db.publication_tables()[2]} v
             JOIN extension_observations x ON x.verdict=v.id WHERE v.id=? AND {ACTIVE_VERDICTS}""",
             (verdict,)).fetchone()
         if row is not None:

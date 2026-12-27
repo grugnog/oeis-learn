@@ -334,11 +334,12 @@ struct Reference {
 // must still match this verdict and exist by the step's generation.
 fn prepare_references(db: &Connection) -> Result<CachedStatement<'_>> {
     let links = linked(db)?;
+    let (_, _, verdicts) = super::active::tables(db)?;
     let sql = format!(
         "SELECT s.verdict,s.proposal,s.weight,v.result,r.source,v.entry,e.revision,
         u.offered_generation,(SELECT min(m.generation) FROM membership_events m
         WHERE m.verdict=v.id AND m.kind='withdrawal')
-        FROM learning_supports s JOIN recipient_verdicts v ON v.id=s.verdict
+        FROM learning_supports s JOIN {verdicts} v ON v.id=s.verdict
         JOIN recipient_sources r ON r.entry=v.entry JOIN fitted_evaluations e ON e.id=v.evaluation
         JOIN learning_use u ON u.verdict=v.id
         JOIN fitted_proposals p ON p.id=s.proposal AND p.evaluation=v.evaluation

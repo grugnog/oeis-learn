@@ -147,7 +147,7 @@ class AuditWriter:
         self.rows = []
         self.links = []
 
-    def publish(self, publisher, prepared, entry):
+    def publish(self, publisher, prepared, entry, *, proof=None):
         # A duplicate may need the previous attestation link while resolving
         # conflicting evidence. A withdrawal ends the append-only invariant.
         if self.db.execute("SELECT 1 FROM recipient_verdicts WHERE entry=? AND evaluation=?",
@@ -167,9 +167,7 @@ class AuditWriter:
                 WHERE c.entry=? LIMIT 1""", (entry,)).fetchone()
             if not check["eligible"] or not check["source_end"] or prior and prior != (check["matched"],):
                 self.append = False
-        if self.append:
-            return publisher._publish(prepared, (), append=True)[entry]
-        return publisher.publish(prepared)[entry]
+        return publisher._publish(prepared, (), append=self.append, proof=proof)[entry]
 
     def add(self, fields, link):
         size = sum(len(v.encode()) if isinstance(v, str) else 8 for v in (*fields, *(link or ())))

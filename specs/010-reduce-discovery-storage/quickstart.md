@@ -8,8 +8,10 @@ keeps T022 and adoption open. The scoping probes, read-only estimate,
 [stopped sampling](capacity.md), [diagnostic commands](validation.md)
 and [private CPU trace](validation.md#trace-one-group-at-a-time) are
 available. The [installed comparison](import.md#installed-publication)
-runs direct compact import and recovery on disposable CPU inputs. The
-five-second probe is historical. The release CLI examples for compact
+runs direct format-6 import and recovery on disposable CPU inputs.
+It compares the same compact SQLite publication with either SQLite
+evidence or immutable Parquet shards. It includes active receipt,
+donor and replay checks. The five-second probe is historical. The release CLI examples for compact
 migration, resume and the reporting transition describe future work.
 Do not run the comparison matrix or a production conversion from this guide
 while their prerequisites are outstanding.

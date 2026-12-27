@@ -48,6 +48,7 @@ class Publication(AuditWriter):
 
     def start(self):
         migration.create_history(self.db, defer=True, indexed=True)
+        compact.enable_active(self.db)
         self.db.execute("""CREATE TABLE migration_cut(
             ordinal INTEGER PRIMARY KEY, chain BLOB, decisions TEXT, generation INTEGER,
             appending INTEGER CHECK(appending IN (0,1)), counters BLOB, seal TEXT) STRICT""")
@@ -58,8 +59,9 @@ class Publication(AuditWriter):
     def add(self, fields, link):
         super().add(_project(fields, self.totals.count+1), link)
 
-    def publish_group(self, records):
-        migration._write((row[0] for row in records), self.publisher, self, self.progress, None, totals=self.totals)
+    def publish_group(self, records, proofs):
+        migration._write((row[0] for row in records), self.publisher, self, self.progress, None,
+                         totals=self.totals, proofs=proofs)
 
     def _counters(self):
         return encode(dict(self.db.execute("SELECT key,n FROM evaluation_counts ORDER BY key")))
@@ -102,19 +104,24 @@ class Publication(AuditWriter):
             raise ValueError("changed committed audit")
         if prepared is not None:
             batch, proposal = prepared
-            link = self.db.execute("""SELECT a.verdict,p.id,p.evaluation,p.data,s.history FROM attested_links a
-                JOIN fitted_proposals p ON p.id=a.proposal JOIN selection_history s ON s.proposal=p.id
-                WHERE a.audit=?""", (key[0],)).fetchone()
+            try:
+                _, offers, _ = self.db.publication_tables()
+                link = self.db.execute(f"""SELECT a.verdict,p.id,p.evaluation,p.data,s.history FROM attested_links a
+                    JOIN {offers} p ON p.id=a.proposal JOIN selection_history s ON s.proposal=p.id
+                    WHERE a.audit=?""", (key[0],)).fetchone()
+                receipt, _ = self.publisher.verified_receipt(saved[9])
+            except ValueError as exc:
+                raise ValueError(f"invalid active publication at occurrence {ordinal}") from exc
             if link != (saved[9], proposal, batch["evaluation"], encode(batch["proposals"][0]).decode(),
                         encode(self.selection(data["history"])).decode()):
                 raise ValueError("changed committed attestation")
-            receipt, _ = self.publisher.verified_receipt(saved[9])
-            if receipt["entry"] != key[2] or receipt["evaluation"] != batch["evaluation"]:
+            if (receipt["entry"] != key[2] or receipt["evaluation"] != batch["evaluation"]
+                    or encode(receipt["binding"]) != encode(batch["binding"])):
                 raise ValueError("changed committed recipient")
         self.totals.add(fields)
 
     def validate_cut(self, ordinal):
-        if (self.through != ordinal or self.generation != self.publisher.generation
+        if (not self.db.compact_publication() or self.through != ordinal or self.generation != self.publisher.generation
                 or self.db.execute("SELECT count(*) FROM migration_cut").fetchone() != (self.commits,)
                 or ordinal and self.db.execute("SELECT counters FROM migration_cut WHERE ordinal=?",
                                                (ordinal,)).fetchone() != (self._counters(),)):

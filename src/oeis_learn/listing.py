@@ -122,8 +122,9 @@ def program_rows(db, generation, args, entries):
         observation = "x.observation"
         how = "JOIN" if args.category == "possible-extension" else "LEFT JOIN"
         link = f"{how} extension_observations x ON x.verdict=v.id"
+    bindings, _, verdicts = db.publication_tables()
     query = f"""SELECT v.entry,v.id,v.result,e.binding,e.revision,e.rules,e.id,{observation}
-        FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id=v.evaluation {link}
+        FROM {verdicts} v JOIN {bindings} e ON e.id=v.evaluation {link}
         WHERE json_extract(v.result,'$.stop_reason') IN ('source_end','source_limited')
         AND {qualification.ACTIVE_VERDICTS}"""
     values = []

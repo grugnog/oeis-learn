@@ -231,9 +231,13 @@ Bring forward the relevant Phase 3 publication and recovery checks for
 external segments. Prioritize the [sharded Parquet experiment](import.md#sharded-pilot)
 with independent row-group and commit controls. Isolate evidence import,
 point reads, aggregates and replica costs. The [installed pilot](import.md#installed-publication)
-adds review, an untimed next update and a second checkpoint. Measure
-training throughput and long-run recovery separately once authorized. Keep SQLite if
-both qualify and the split offers no meaningful advantage. Escalate a
+also measures review, donor and receipt reads, executable replay and a
+second checkpoint. Both arms use the same compact active publication.
+Resolve exact binding bytes for winner selection, compare seals against
+the independent importer and check the next update outside timing.
+Measure training throughput and long-run recovery separately once
+authorized. Keep SQLite if both qualify and the split offers no
+meaningful advantage. Escalate a
 storage versus performance trade-off or failure of both arms.
 
 **Optional analytics.** On a verified, frozen cut, compare native

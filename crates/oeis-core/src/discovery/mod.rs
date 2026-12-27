@@ -1,4 +1,6 @@
 //! State owned by one discovery coordinator.
+#[cfg(feature = "pyo3")]
+pub(crate) mod active;
 pub mod admission;
 pub mod codec;
 pub mod comparison;
@@ -34,10 +36,14 @@ pub mod workers;
 use pyo3::prelude::*;
 #[cfg(feature = "pyo3")]
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("EVIDENCE_BYTES", active::LIMIT)?;
     module.add_class::<session::Writer>()?;
     module.add_class::<store::Store>()?;
     module.add_class::<migration::MigrationReader>()?;
-    module.add_function(wrap_pyfunction!(migration::chunk::publication_chunk, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        migration::chunk::publication_chunk,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(objects::create_evidence_store, module)?)?;
     module.add_function(wrap_pyfunction!(objects::intern_evidence, module)?)?;
     module.add_function(wrap_pyfunction!(objects::read_evidence, module)?)?;

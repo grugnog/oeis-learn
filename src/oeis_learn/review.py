@@ -468,10 +468,11 @@ class Service:
             if len(parts) != 3:
                 return None
             _, verdict, proposal = parts
-            saved = self.db.execute("""SELECT e.binding,p.data,s.history FROM current_support c
+            bindings, offers, _ = self.db.publication_tables()
+            saved = self.db.execute(f"""SELECT e.binding,p.data,s.history FROM current_support c
                 JOIN recipient_verdicts v ON v.id=c.verdict
-                JOIN fitted_evaluations e ON e.id=v.evaluation
-                JOIN fitted_proposals p ON p.evaluation=v.evaluation
+                JOIN {bindings} e ON e.id=v.evaluation
+                JOIN {offers} p ON p.evaluation=v.evaluation
                 LEFT JOIN selection_history s ON s.proposal=p.id
                 WHERE c.verdict=? AND p.id=?
                 AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)""",

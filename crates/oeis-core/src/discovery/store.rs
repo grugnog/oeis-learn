@@ -30,6 +30,11 @@ pyo3::import_exception!(sqlite3, ProgrammingError);
 
 pub(crate) fn sqlite_error(error: rusqlite::Error) -> PyErr {
     let message = error.to_string();
+    // SQLite surfaces a scalar function's rejection as a generic SQL
+    // error. Only explicit invalid data permits checkpoint fallback.
+    if message == super::active::INVALID {
+        return PyValueError::new_err(message);
+    }
     match error.sqlite_error_code() {
         Some(ErrorCode::OutOfMemory) => PyMemoryError::new_err(message),
         Some(ErrorCode::ConstraintViolation | ErrorCode::TypeMismatch) => {
@@ -319,6 +324,7 @@ impl Store {
                 .map_err(sqlite_error)?;
             Ok(db)
         })?;
+        super::active::register(&db).map_err(sqlite_error)?;
         Ok(Self {
             db: Mutex::new(Some(db)),
             owner: thread::current().id(),
@@ -442,6 +448,14 @@ impl Store {
         py.detach(|| self.with_db(|db| db.execute_batch(sql).map_err(sqlite_error)))
     }
 
+    fn compact_publication(&self) -> PyResult<bool> {
+        self.with_db(|db| super::active::enabled(db).map_err(sqlite_error))
+    }
+
+    fn publication_tables(&self) -> PyResult<(&'static str, &'static str, &'static str)> {
+        self.with_db(|db| super::active::tables(db).map_err(sqlite_error))
+    }
+
     fn storage_layout(&self) -> PyResult<(bool, bool)> {
         self.with_db(|db| recovery::layout(db).map_err(sqlite_error))
     }
@@ -540,7 +554,9 @@ impl Store {
             let mut pending = self.destination.lock().unwrap();
             source.with_db(|db| {
                 if let Some(path) = pending.as_ref() {
-                    *dest = recovery::install(db, path)?;
+                    let installed = recovery::install(db, path)?;
+                    super::active::register(&installed).map_err(sqlite_error)?;
+                    *dest = installed;
                     *pending = None;
                     Ok(())
                 } else {

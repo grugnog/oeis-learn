@@ -78,12 +78,14 @@ def capture(source):
                       roots=list(db.execute("SELECT * FROM discovery_members ORDER BY rowid")))
     else:
         names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        bindings, offers, verdicts = db.publication_tables()
+        logical = {"fitted_proposals": offers, "fitted_evaluations": bindings}
         result.update(events=list(db.execute("""SELECT id,generation,entry,representative,status,reason,
                               prefix,matched,data,verdict FROM historical_audits ORDER BY rowid"""))
                       if "historical_audits" in names else [],
                       credit=list(db.execute("SELECT * FROM learning_use ORDER BY verdict")),
                       roots=source.publisher.verify(),
-                      verdicts=list(db.execute("SELECT * FROM recipient_verdicts ORDER BY id")))
+                      verdicts=list(db.execute(f"SELECT id,evaluation,entry,proposal,result,digest FROM {verdicts} ORDER BY id")))
         for name in ("fitted_proposals", "fitted_evaluations", "recipient_sources", "membership_events",
                      "current_examples", "learning_entries", "learning_state", "attested_links",
                      "selection_history", "work_items", "work_flow", "work_load", "work_gaps",
@@ -96,7 +98,7 @@ def capture(source):
                 columns = [col[1] for col in db.execute(f"PRAGMA table_info({name})")]
                 order = "rowid" if name in ("fitted_proposals", "membership_events") else ",".join(columns)
                 result[name] = [dict(zip(columns, row, strict=True)) for row in db.execute(
-                    f"SELECT {','.join(columns)} FROM {name} ORDER BY {order}")]
+                    f"SELECT {','.join(columns)} FROM {logical.get(name, name)} ORDER BY {order}")]
         if "proposals_seen" in names:
             # The ordinal is logical. The legacy table uses insertion order.
             result["receipts"] = [(ordinal, *[k.hex() if isinstance(k, bytes) else k for k in (key, stamp)], failure)

@@ -675,7 +675,8 @@ def evidence_pilot(directory):
         sizes = {"import": 1, "replay": 1, "restore": 1, "save": 5, "point_cold": 100,
                  "point_warm": 100, "page": 8, "aggregate": 100}
         if installed:
-            sizes = dict(preview=1, install=1, restore=1, save=1, point=50, page=8, export=1, review=1)
+            sizes = dict(preview=1, install=1, restore=1, save=1, point=50, page=8, export=1, review=1,
+                         receipt=50, donor=50, replay=1)
         cases = {}
         for cuts in ([261, 271, 281, 291, 301], [576]*5):
             n = cuts[-1]
@@ -696,6 +697,8 @@ def evidence_pilot(directory):
                         if (work["roots"] != source["expected"]["roots"]
                                 or work["classification"] != source["historical"]["classification"]
                                 or not work["learner"]["next_step"] or not work["reviews"]
+                                or not work["receipts"] or not work["donors"] or not work["replay"]
+                                or work["replayed"] <= 0
                                 or (row["first"]["segments"] > 0) != (arm == "parquet")
                                 or row["second"]["segments"] != 2*row["first"]["segments"]):
                             return held("unmatched installed publication")

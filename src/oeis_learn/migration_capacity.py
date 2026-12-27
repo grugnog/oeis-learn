@@ -262,7 +262,8 @@ def _sample(source, width=32, *, scratch_dir=None):
                 # the recorded logical length, not the small review projection.
                 length = ("logical_bytes" if table == "historical_audits" and "evidence_inventory" in tables
                           else f"length(CAST({body} AS BLOB))")
-                entry, size = db.execute(f"SELECT entry,{length} FROM {table} WHERE rowid=?", (key,)).fetchone()
+                relation = db.publication_tables()[2] if table == "recipient_verdicts" else table
+                entry, size = db.execute(f"SELECT entry,{length} FROM {relation} WHERE rowid=?", (key,)).fetchone()
                 rows.append(size)
                 entries[entry] += 1
                 strata[table] += 1

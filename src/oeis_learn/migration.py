@@ -347,6 +347,7 @@ def _active_events(source):
             yield row[:4], data, guest if data["guest_sha256"] == guest_id else b"", data.get("revoked", False)
         if records is not None and next(records, None) is not None:
             raise ValueError("missing historical audit")
+    _, offers, _ = db.publication_tables()
     dependencies = _has(db, "selection_history")
     decisions = _has(db, "rewrite_decisions")
     for identity, gen, representative, revoked in _source_rows(db, """
@@ -369,7 +370,7 @@ def _active_events(source):
                 comparisons.setdefault(comparison["proposal"], []).append(comparison)
         # Re-attestations already came from their own historical links.
         # Never form a second product with every recipient of the binding.
-        for raw, in _source_rows(db, """SELECT p.rowid,p.data FROM fitted_proposals p
+        for raw, in _source_rows(db, f"""SELECT p.rowid,p.data FROM {offers} p
                 JOIN origin_summary a ON a.proposal=p.id
                 WHERE p.evaluation=? AND a.solver!='reattest' AND p.rowid>=?
                 ORDER BY p.rowid LIMIT ?""", (record["evaluation"],)):
@@ -522,7 +523,7 @@ def _audit_fields(key, data, result, verdict):
             encode(data).decode(), verdict)
 
 
-def _write(records, publisher, writer, progress, total, *, totals=None):
+def _write(records, publisher, writer, progress, total, *, totals=None, proofs=None):
     integrated = totals is not None
     totals = totals or AuditTotals()
     for key, data, result, prepared in records:
@@ -544,7 +545,7 @@ def _write(records, publisher, writer, progress, total, *, totals=None):
             progress.check("selection", migration_capacity.write_budget(len(history) + len(encode(batch))))
             publication._insert(writer.db, "selection_history",
                                 dict(proposal=proposal, history=history.decode()))
-            verdict = writer.publish(publisher, batch, entry)
+            verdict = writer.publish(publisher, batch, entry, proof=proofs[identity] if integrated else None)
             link = verdict, proposal, identity
         fields = _audit_fields(key, data, result, verdict)
         writer.add(fields, link)
