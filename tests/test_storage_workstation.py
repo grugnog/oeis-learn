@@ -69,11 +69,29 @@ def test_sample_keeps_catalog_pins_and_rejects_substituted_inputs(stopped_public
     with closing(archive_reader.immutable_image(root/"5/catalog/inventory.sqlite")) as db:
         assert db.execute("SELECT oid FROM objects").fetchone() == (item["bfile"]["oid"],)
     assert (root/"5/catalog"/item["raw_path"]).read_bytes() == (old.catalog/item["raw_path"]).read_bytes()
+    for n, path in enumerate(("../source/archive.sqlite", "oeisdata.git/config")):
+        with closing(sqlite3.connect(old.catalog/"inventory.sqlite")) as db, db:
+            item["raw_path"] = path
+            db.execute("UPDATE processed SET result=?", (json.dumps(item),))
+        with pytest.raises(ValueError, match="b-file path"):
+            format6_cut.capture(old.state, old.catalog, tmp_path/f"escape-{n}")
+
+
+def test_missing_main_entry_identifies_dependency_in_storage_only_review(stopped_publication, tmp_path):
+    pytest.importorskip("pyarrow.parquet")
+    old = stopped_publication
     with closing(sqlite3.connect(old.catalog/"inventory.sqlite")) as db, db:
-        item["raw_path"] = "../source/archive.sqlite"
-        db.execute("UPDATE processed SET result=?", (json.dumps(item),))
-    with pytest.raises(ValueError, match="b-file path"):
-        format6_cut.capture(old.state, old.catalog, tmp_path/"escape")
+        db.execute("UPDATE entries SET entry_oid=?, error='malformed explicit offset'", ("a"*40,))
+    with pytest.raises(ValueError, match="retryable catalog read for A000001"):
+        storage_workstation.compare(tmp_path/"comparison", old.state, old.catalog)
+    (tmp_path/"trial").mkdir()
+    (tmp_path/"trial/raw.jsonl").write_text("unrelated")
+    storage_workstation.pack(tmp_path, 1)
+    with zipfile.ZipFile(tmp_path/"review.zip") as archive:
+        assert set(archive.namelist()) == {"status.json", "comparison/error.json"}
+        assert json.loads(archive.read("status.json")) == dict(storage_exit=1, trace_exit=None)
+        error = json.loads(archive.read("comparison/error.json"))
+        assert "A000001" in error["reason"] and "oeisdata.git" in error["reason"]
 
 
 def test_stopped_cut_refuses_active_mixed_or_changed_sources(stopped_publication, tmp_path):

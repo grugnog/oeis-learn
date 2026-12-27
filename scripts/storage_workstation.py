@@ -109,16 +109,21 @@ def compare(output, state, catalog, *, size=256):
             with patch.dict(os.environ, TMPDIR=folder, SQLITE_TMPDIR=folder), patch.object(tempfile, "tempdir", folder):
                 return _comparison(output, Path(folder), state, catalog, size)
     except Exception as exc:
-        # Error messages can contain source values. Leave them in the private log.
-        _write(output/"error.json", dict(error=type(exc).__name__, frames=[
-            [Path(f.filename).name, f.name, f.lineno] for f in traceback.extract_tb(exc.__traceback__)]))
+        # Include the failing catalog dependency and paths. Unrelated exceptions
+        # can contain raw source values and stay in the local log.
+        error = dict(error=type(exc).__name__, frames=[
+            [f.filename, f.name, f.lineno] for f in traceback.extract_tb(exc.__traceback__)])
+        if isinstance(exc, ValueError) and str(exc).startswith("retryable catalog read for "):
+            error["reason"] = str(exc)
+        _write(output/"error.json", error)
         raise
 
 
-def pack(output, storage_exit, trace_exit):
+def pack(output, storage_exit, trace_exit=None):
     """Explicit allowlist. No sampled database, catalog, checkpoint, private log or scratch files."""
-    names = ["comparison/storage.json", "comparison/error.json", "trial/design.json",
-             "trial/raw.jsonl", "trial/summary.json", "trial/attempt.json"]
+    names = ["comparison/storage.json", "comparison/error.json"]
+    if trace_exit is not None:
+        names.extend(["trial/design.json", "trial/raw.jsonl", "trial/summary.json", "trial/attempt.json"])
     status = dict(storage_exit=storage_exit, trace_exit=trace_exit)
     with zipfile.ZipFile(output/"review.zip", "x", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("status.json", json.dumps(status))
@@ -126,7 +131,8 @@ def pack(output, storage_exit, trace_exit):
             path = output/name
             if path.is_file() and path.resolve() == path.absolute():
                 archive.write(path, name)
-    print(f"Review {output/'review.zip'} | storage exit {storage_exit}, trace exit {trace_exit}", flush=True)
+    trace = "trace skipped" if trace_exit is None else f"trace exit {trace_exit}"
+    print(f"Review {output/'review.zip'} | storage exit {storage_exit}, {trace}", flush=True)
 
 
 def main():
@@ -134,9 +140,11 @@ def main():
     parser.add_argument("output", type=Path)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--compare", nargs=2, type=Path, metavar=("STOPPED_FORMAT6", "CATALOG"))
-    mode.add_argument("--pack", nargs=2, type=int, metavar=("STORAGE_EXIT", "TRACE_EXIT"))
+    mode.add_argument("--pack", nargs="+", type=int, metavar="EXIT", help="storage exit and optional trace exit")
     args = parser.parse_args()
     if args.pack:
+        if len(args.pack) > 2:
+            parser.error("expected storage exit and optional trace exit")
         pack(args.output, *args.pack)
         return
     compare(args.output, *args.compare)

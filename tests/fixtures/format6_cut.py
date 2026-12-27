@@ -5,8 +5,10 @@ from itertools import batched
 import json
 from pathlib import Path
 from random import Random
+import re
 import shutil
 import sqlite3
+import subprocess
 
 import torch
 
@@ -148,6 +150,33 @@ def _copy_archive(db, history, out, lineage, rowids, receipt):
     return entries
 
 
+def _original_entries(catalog, db, root):
+    """The native reader recovers some offsets and large terms from the original Git blob."""
+    rows = db.execute("""SELECT aid, entry_oid FROM entries WHERE error IN
+                         ('malformed explicit offset', 'non-integer or oversized main-entry term')
+                         ORDER BY aid""").fetchall()
+    if not rows:
+        return 0
+    source, dest = catalog/"oeisdata.git", root/"oeisdata.git"
+    if source.resolve() != source or not source.is_dir():
+        raise ValueError(f"retryable catalog read for {rows[0][0]}: missing or indirect {source}")
+    # An independent object store works for packed sources too. Never copy
+    # repository configuration, install alternates or depend on a live mount.
+    subprocess.run(["git", "init", "--bare", "--quiet", "--template=", "--object-format=sha1", dest], check=True)
+    for aid, oid in rows:
+        if not isinstance(oid, str) or not re.fullmatch("[0-9a-f]{40}", oid):
+            raise ValueError(f"invalid original main entry identity for {aid}")
+        blob = subprocess.run(["git", "--no-replace-objects", "--git-dir", source, "cat-file", "blob", oid],
+                              stdout=subprocess.PIPE)
+        if blob.returncode:
+            raise ValueError(f"retryable catalog read for {aid}: missing original main entry in {source}")
+        actual = subprocess.check_output(["git", "--git-dir", dest, "hash-object", "-w", "--stdin"],
+                                         input=blob.stdout)
+        if actual.strip() != oid.encode():
+            raise ValueError(f"main-entry blob digest mismatch for {aid}")
+    return len(rows)
+
+
 def _catalog(catalog, inventory, root, entries):
     """Preserve visible, original and attempted-entry inputs, including object pinning."""
     root.mkdir()
@@ -159,6 +188,7 @@ def _catalog(catalog, inventory, root, entries):
         """)
         _copy(inventory, db, "entries", "aid,entry_oid,metadata,main_terms,error", "aid", entries, required=False)
         _copy(inventory, db, "processed", "aid,result", "aid", entries, required=False)
+        originals = _original_entries(catalog, db, root)
         tables = {k for k, in inventory.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         if "identity" in tables:
             db.execute("CREATE TABLE identity(value)")
@@ -172,7 +202,8 @@ def _catalog(catalog, inventory, root, entries):
             if not raw:
                 continue
             relative = Path(raw)
-            if relative.is_absolute() or ".." in relative.parts or len(relative.parts) < 2:
+            if (relative.is_absolute() or ".." in relative.parts or len(relative.parts) < 2
+                    or relative.parts[0] == "oeisdata.git"):
                 raise ValueError("invalid sampled b-file path")
             old, new = catalog/relative, root/relative
             stamp = _stamp(old)
@@ -182,7 +213,7 @@ def _catalog(catalog, inventory, root, entries):
             shutil.copyfile(old, new)
             if _stamp(old) != stamp:
                 raise ValueError("catalog original changed during sampling")
-    return _native.CatalogReader(str(root)).revision
+    return _native.CatalogReader(str(root)).revision, originals
 
 
 def _templates(db, out, count, generation, seed):
@@ -259,10 +290,10 @@ def capture(state, catalog, root, *, size=256, seed=10073):
                 out.executescript(_SAMPLE_SCHEMA)
                 lineage.execute("CREATE TABLE rewrites(id TEXT PRIMARY KEY,data BLOB)")
                 entries = _copy_archive(db, history, out, lineage, ids, receipt)
-                target = _catalog(catalog, inventory, folder/"catalog", entries)
+                target, originals = _catalog(catalog, inventory, folder/"catalog", entries)
                 templates = _templates(db, out, len(ids), receipt["generation"], seed)
                 _seal(out, path, receipt, templates)
-                samples[name] = dict(events=len(ids), requested=size, seed=seed,
+                samples[name] = dict(events=len(ids), requested=size, seed=seed, main_entry_blobs=originals,
                                      sampled_rows=digest(encode(ids)), publication=digest(encode(receipt)),
                                      head=receipt["generation"], target_matches_source=target == receipt["catalog_revision"],
                                      generations=out.execute("SELECT count(DISTINCT generation) FROM clean_events").fetchone()[0],

@@ -4,7 +4,8 @@
 
 **T022 remains open.** The [reference history](baseline.md#changes-since-the-freeze)
 separates the original CPU pilot, later diagnostic wheels and deployment
-baseline. Start with existing results and [local traces](#trace-one-group-at-a-time).
+baseline. Start with the [workstation trace](#workstation-trace-2026-12-27)
+and [local traces](#trace-one-group-at-a-time).
 The legacy five-second probe and 36-second paired probe below explain
 the existing data. Neither is a request to rerun the workstation. The
 [delivery decision](plan.md#phase-0--establish-the-reference-and-the-capacity-limit)
@@ -489,11 +490,14 @@ The command uses the following two cases once each.
 The sampler keeps actual admission order, generation numbers, prompts,
 programs, qualifications, metadata, representative seals, guest modules
 and reachable rewrite chains. It copies catalog rows and available
-original files for recipients and attempted entries. Missing histories
-stay missing. The global template set has no event foreign key. Seeded
-digest seeks sample real keys in the first period at the prior census
-ratio of 34,837,741 templates per 29,970,545 events. Counts and coverage
-are reported. Authentication covers the sampled dependencies. A full
+original files for recipients and attempted entries. When the reader
+must recover an offset or large main term, the sampler also copies the
+pinned Git blob into an independent bare repository and verifies its
+object ID. The sample reports the count in `main_entry_blobs`. Missing
+rewrite histories stay missing. The global template set has no event
+foreign key. Seeded digest seeks sample real keys in the first period at
+the prior census ratio of 34,837,741 templates per 29,970,545 events.
+The report includes counts and coverage for sampled dependencies. A full
 scan of the operator's publication and its training seal is out of scope.
 
 Subset manifests, a deterministic test learner and an empty pending
@@ -595,6 +599,66 @@ writes, warm cache effects and unobserved host interference remain
 distinct. These results identify repeatable CPU costs. They do not
 explain the earlier extreme HIP stalls. No broad HIP campaign is
 justified from this control.
+
+### Workstation trace, 2026-12-27
+
+The combined diagnostic at `8f61c7de` reported storage exit 1 and trace
+exit 0. Keep the HIP observations and retry only the CPU storage stage.
+All 11 driver and fixture digests matched that revision. Recomputing the
+Radeon 8060S (gfx1151) results from raw traces reproduced both summaries. Each
+observation finished 240 offers and 3,840 checks, saved twice and at
+shutdown, reopened independently and reproduced its own recorded order.
+The burst runs differed in completion order. Both pairs agreed on
+verdicts, learner and optimizer state, draws and next update.
+
+| Synthetic workload | Updates | Control s | Traced s | Traced / control | Traced post-stop replay s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fresh paced | 480 | 32.55 | 32.88 | 1.010 | 25.44 |
+| Populated burst | 300 | 24.37 | 24.77 | 1.016 | 20.17 |
+
+The table below gives first-third and last-third medians per group.
+Active time removes deliberate pacing. Refresh includes the native
+projection, Python materialization, changed entries and length updates.
+Publication includes linking. Band queries bracket publication. Each
+column sums separate intervals within a group before taking medians.
+
+| Workload | Rows refreshed | Active ms | Refresh ms | Publication ms | Band queries ms | Learner ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Paced, one offer | 648 → 3,208 | 68 → 146 | 10 → 65 | 5 → 18 | 2 → 12 | 20 → 22 |
+| Burst, four offers | 3,856 → 8,976 | 238 → 466 | 71 → 185 | 44 → 105 | 26 → 77 | 64 → 52 |
+
+Together refresh, publication and band queries used a median 66% and
+79% of active group time in the last third. Nearly all that time was
+on the coordinator CPU. These fixtures concentrate new structures on
+16 entries. Test incremental updates to changed structures and per-entry
+aggregates against ordered draws, changes of origin and withdrawal.
+Production gains depend on how often real entries accumulate many
+structures. This trace compares instrumentation on and off on a single
+build. It provides no ranking of storage layouts.
+
+The extreme earlier stalls did not recur. After the opening group, the
+longest traced groups took 321 ms and 656 ms, including 166 ms and 172 ms
+of main-thread garbage collection. Across those remaining groups the
+coordinator recorded no major faults, 4 KiB of physical reads in total
+and under 5 ms of scheduling delay per case. There was no CPU throttling.
+One pair per workload cannot close T022 or explain the earlier outliers.
+
+#### Format-6 capture and retry
+
+The two samples from checkpoint 48 covered 45 generations and 226 entries.
+The larger sample grew from 256 to 512 events with the same 226 distinct
+verdict objects. Reachable rewrite records grew from 190 to 394 and
+their uncompressed size rose from 641,892 to 1,394,038 bytes. Duplicate
+results can still require different original programs and rewrite evidence.
+
+The temporary catalog lacked the Git object for A102609. Projection
+failed before either layout ran. The catalog sampler now carries the
+required original records. A local, isolated test using three packed
+main-entry blobs and both recovery paths matched the original visible
+projection, passed both installed layouts at 256 and 478 events and
+left the input unchanged. It took 80 seconds. Use the
+[storage-only retry](quickstart.md#compare-real-format-6-samples-and-trace-hip)
+to measure the actual stopped samples.
 
 ## Sizing a new study
 

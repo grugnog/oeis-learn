@@ -134,6 +134,19 @@ and return a nonzero status. Keep `comparison.log`, `pilot.log` and any
 interrupted scratch private. The archive excludes these and the sampled
 data. No active state is installed on the workstation.
 
+If the HIP trace succeeded and only the storage comparison needs a
+retry, keep the prior archive. Use the same stopped state and catalog.
+
+```bash
+bash scripts/pilot-storage.sh --compare-format6
+```
+
+This uses the same comparison image without GPU devices. Upload the new
+`$HOME/oeis-storage-compare-format6.*/review.zip`. A successful retry has
+`storage_exit` zero, `trace_exit` null and `matched` true. Compare the
+publication and sampled row digests with the original attempt. Retryable
+catalog errors include the entry and cause in `comparison/error.json`.
+
 ## Check individual training operations
 
 Use the installed CPU wheel and the same isolated setup as the peak

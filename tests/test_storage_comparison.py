@@ -706,7 +706,8 @@ def test_legacy_pilot_requires_same_mode_throughout(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure", "latency", "live", "hip", "hip-calibrate", "hip-trace", "hip-retry",
-                                  "hip-combined", "hip-partial", "hip-managed", "invalid", "extra"])
+                                  "hip-combined", "hip-partial", "hip-managed", "storage-only", "storage-failure",
+                                  "invalid", "extra"])
 def test_podman_cpu_pilot(tmp_path, case):
     import json
     import os
@@ -760,7 +761,7 @@ if [[ "$1" == -B ]]; then exec "$REAL_PYTHON" "$@"; fi
 if [[ "$2" == scripts.profile_storage ]]; then
     echo "running pilot"
     if [[ "$CASE" == failure ]]; then exit 23; fi
-elif [[ "$2" == scripts.storage_workstation && "$CASE" == hip-partial ]]; then
+elif [[ "$2" == scripts.storage_workstation && ( "$CASE" == hip-partial || "$CASE" == storage-failure ) ]]; then
     exit 17
 else
     echo '{"summary":true}'
@@ -772,8 +773,9 @@ fi
             "hip-calibrate": ["--hip-calibrate"], "hip-trace": ["--hip-trace"], "invalid": ["--typo"],
             "extra": ["--latency", "extra"]}.get(case, [])
     combined = case in ("hip-combined", "hip-partial", "hip-managed")
-    if combined:
-        args = ["--hip-trace", "--compare-format6"]
+    compare = combined or case in ("storage-only", "storage-failure")
+    if compare:
+        args = ["--hip-trace", "--compare-format6"] if combined else ["--compare-format6"]
         archive = tmp_path/"oeis-state"
         catalog = tmp_path/("managed catalog" if case == "hip-managed" else "oeis-corpus-001")
         for name, files in (("oeis-state", ["archive.sqlite", "writer.lock"]),
@@ -801,25 +803,33 @@ fi
     if case == "stale":
         assert proc.returncode and "does not match" in proc.stderr and "run --rm" not in calls
         return
-    assert ("build --build-arg OEIS_CODE_REVISION=" + revision in calls) == (case == "build" or combined)
+    assert ("build --build-arg OEIS_CODE_REVISION=" + revision in calls) == (case == "build" or compare)
     assert "--userns=keep-id" in calls and "dst=/state" not in calls
     assert ("--device" in calls) == case.startswith("hip")
     for name in ("scripts", "tests"):
         assert f"src={repo}/{name},dst=/opt/oeis-learn/{name},readonly" in calls
     assert "PYTHONPATH=/opt/oeis-learn/tests" in calls
-    if combined:
+    if compare:
         assert "--target storage-comparison" in calls
-        storage, trace = [line for line in calls.splitlines() if " run --rm " in line]
+        storage, *others = [line for line in calls.splitlines()
+                            if line.removeprefix("--runtime=crun ").startswith("run --rm ")]
         assert f"src={tmp_path}/oeis-state,dst=/source,readonly" in storage
         assert f"src={catalog},dst=/catalog,readonly" in storage
         assert "--device" not in storage and "--network=none" in storage
-        assert "dst=/source" not in trace and "dst=/catalog" not in trace and "--device" in trace
-        assert calls.index("--compare /source /catalog") < calls.index("--trace-groups --accelerator hip --waves 240")
-        expected = 17 if case == "hip-partial" else 0
-        assert f"--pack {expected} 0" in calls and proc.returncode == expected, proc.stderr
-        work, = tmp_path.glob("oeis-storage-hip-trace.*")
+        mode = "hip-trace" if combined else "compare-format6"
+        work, = tmp_path.glob(f"oeis-storage-{mode}.*")
+        invocations = [line for line in calls.splitlines() if line.startswith("-m scripts.")]
+        assert invocations[0] == f"-m scripts.storage_workstation {work}/comparison --compare /source /catalog"
+        if combined:
+            trace, = others
+            assert "dst=/source" not in trace and "dst=/catalog" not in trace and "--device" in trace
+            assert len(invocations) == 2 and "--trace-groups --accelerator hip --waves 240" in invocations[1]
+        else:
+            assert not others and len(invocations) == 1
+        expected = 17 if case in ("hip-partial", "storage-failure") else 0
+        assert proc.returncode == expected, proc.stderr
         with zipfile.ZipFile(work/"review.zip") as review:
-            assert json.loads(review.read("status.json")) == dict(storage_exit=expected, trace_exit=0)
+            assert json.loads(review.read("status.json")) == dict(storage_exit=expected, trace_exit=0 if combined else None)
         return
     assert "dst=/source" not in calls and "dst=/catalog" not in calls
     if case.startswith("hip"):
