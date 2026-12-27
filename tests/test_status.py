@@ -296,6 +296,8 @@ def test_documented_container_command_matches_entrypoint_and_cli(
     catalog, state = tmp_path / "catalog with spaces", tmp_path / "new state"
     catalog.mkdir()
     env = launcher_env(OEIS_CATALOG=str(catalog), OEIS_RUN=str(state))
+    if variant:
+        env["OEIS_ATTEMPT_SAMPLE_HOURS"] = "0"
     if variant is not None:
         env.update(OEIS_WRITER_BACKEND="device", OEIS_WRITER_VARIANT=variant)
     if render_node is not None:
@@ -351,6 +353,7 @@ if [ "$1" = build ]; then exit {build_status}; fi
         assert cli.main(argv[image+1:]) == 0
         args = dispatch.call_args.args[0]
         assert (args.command, args.catalog, args.state, args.device) == ("run", "/catalog", "/state", "hip")
+        assert args.attempt_sample_hours == (0 if variant else 24)
         assert args.writer_backend == ("device" if variant else "reference")
         assert args.writer_variant == variant
         assert args.auto_workers == (solver_workers is None)
@@ -368,7 +371,7 @@ if [ "$1" = build ]; then exit {build_status}; fi
         # the stopped run and must inherit its archive-transfer setting.
         with patch.dict(os.environ, env, clear=True):
             assert cli.main(["run", *profile_cli.learner_options("/state", "/catalog", "hip")]) == 0
-            assert vars(dispatch.call_args.args[0]) == dict(vars(args), archive_transfer=None)
+            assert vars(dispatch.call_args.args[0]) == dict(vars(args), archive_transfer=None, attempt_sample_hours=24)
 
 
 def test_workstation_wrapper_reuses_only_a_matching_pinned_image(tmp_path):
@@ -427,6 +430,12 @@ esac
     assert pinned.returncode == 0 and managed["image"] in pinned.stdout
     assert f'\n{managed["image"][7:]}\nrun\n' in pinned.stdout
     assert "--archive-transfer" not in pinned.stdout
+    assert "--attempt-sample-hours\n24" in pinned.stdout
+    env["OEIS_ATTEMPT_SAMPLE_HOURS"] = "7"
+    assert "--attempt-sample-hours\n7" in launch().stdout
+    assert "--attempt-sample-hours\n0" in launch("--attempt-sample-hours", "0").stdout
+    assert (state / "launch.json").read_text() == json.dumps(managed)
+    del env["OEIS_ATTEMPT_SAMPLE_HOURS"]
     env["TEST_IMAGE_ID"] = "sha256:wrong"
     assert "differs from the validated launch" in launch().stderr
 
@@ -527,3 +536,20 @@ def test_current_profile_preserves_saved_transfer_and_review_settings(tmp_path, 
         assert (args.fast_workers, args.solver_workers, args.check_workers) == (1, 2, 3)
         assert (args.maintenance, args.review_workers, args.review_bytes) == ("off", 1, 32768)
         assert args.writer_backend == "device" and args.writer_variant == "compiled"
+
+
+@pytest.mark.parametrize("value", ["", "1.0", "-1", "+1", " 2", "NaN", "1e3", "٢"])
+def test_invalid_sample_hours_fail_before_creating_state(tmp_path, value):
+    from pathlib import Path
+    import subprocess
+    from oeis_learn import cli
+
+    state = tmp_path / "missing"
+    project = Path(__file__).resolve().parents[1]
+    env = launcher_env(OEIS_RUN=str(state), OEIS_ATTEMPT_SAMPLE_HOURS=value)
+    launch = subprocess.run(["scripts/run-hip.sh"], cwd=project, env=env, text=True, capture_output=True)
+    assert launch.returncode == 2 and "OEIS_ATTEMPT_SAMPLE_HOURS" in launch.stderr
+    with pytest.raises(SystemExit) as invalid:
+        cli.main(["run", "--state", str(state), "--catalog", str(tmp_path), "--device", "cpu",
+                  "--attempt-sample-hours", value])
+    assert invalid.value.code == 2 and not state.exists()

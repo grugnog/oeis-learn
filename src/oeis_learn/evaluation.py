@@ -398,6 +398,7 @@ class EvaluationWorker:
         observations = Counter(extensions, resumed=int(resumed))
         if published is not None:
             observations.update(visible_recipients=matched,
+                                empty_screens=int(not matched and not published["unresolved"] and not review),
                                 exclusions=published["excluded"], unresolved=published["unresolved"])
         for check in checks.values():
             observations["stop_" + check["stop_reason"]] += 1
@@ -423,6 +424,7 @@ class _ArchiveSession:
     rules = tuple(_native.DISCOVERY_REWRITE_RULES)
     compare_rewrites = False
     execution_target = 128 << 20
+    attempt_samples = None
 
     def _recovering(self):
         # Training can recover only an acknowledged pair of work and learner.
@@ -548,12 +550,16 @@ class _ArchiveSession:
             batch.register(**proposal)
 
         def unseen(rows, failed):
-            fresh = _native.admit_proposals(self.db, [(p["id"], encode(p)) for p in rows], failed)
+            # Pin the opening generation independently of the producing cursor.
+            fresh = _native.admit_proposals(self.db, [(p["id"], encode(p)) for p in rows], failed, self.generation)
             return [p for p, accepted in zip(rows, fresh, strict=True) if accepted]
 
         count = admitted = 0
         with self._batch("intake", offers):
-            failures = len(unseen(batch.failed, True))
+            from .attribution import failure_category
+
+            failures = unseen(batch.failed, True)
+            reasons = Counter(f"no_assignment.{stage}.{reason}" for stage, reason in map(failure_category, failures))
             for group in batch.start():
                 new = unseen(group.proposals, False)
                 if new:
@@ -567,7 +573,11 @@ class _ArchiveSession:
                     admitted += len(new)
             if count:
                 self.ledger.record_intake(count)
-            self.count(arrivals=admitted, failed_fits=failures, groups=count)
+            self.count(arrivals=admitted, failed_fits=len(failures), groups=count, **reasons)
+        # A nested savepoint can still roll back. Omit optional examples from
+        # that path rather than exposing an attempt that never committed.
+        if self.attempt_samples is not None and failures and not self.db.in_transaction:
+            self.attempt_samples.observe(failures)
         if self.detailed:
             record_sample(self.profile, "fresh", enqueue_ns=time.monotonic_ns() - start)
         return count

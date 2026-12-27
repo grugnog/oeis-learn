@@ -30,6 +30,16 @@ def origin(operation, earlier=None, parent=None):
                 parent=parent["reference"] if parent else None, earlier=earlier or {})
 
 
+FAILURE_REASONS = frozenset(("inconsistent", "invalid_source", "invalid_operation",
+                             "resource_exhausted", "indeterminate", "unsupported", "timeout"))
+
+
+def failure_category(proposal):
+    solver, reason = proposal.get("solver"), proposal.get("terminal_reason")
+    return (solver if solver in ("solver", "fast") else "other",
+            reason if reason in FAILURE_REASONS else "unknown")
+
+
 def proposal(run, cursor, prompt, origin, model_version, policy, rng_ref, solver, structure, assignment,
              *, fit_inputs=None):
     """A retry at one run position has one ID even if the result is redelivered."""

@@ -238,7 +238,7 @@ class FittedBatch:
         self._sealed = False
 
     def register(self, *, run, cursor, entry, origin, model_version, solver, policy,
-                 rng_ref, structure, assignment, executable=None, fit_inputs=None):
+                 rng_ref, structure, assignment, executable=None, fit_inputs=None, terminal_reason=None):
         from . import attribution, evidence, retained, rewrite
         from .tested import encode
 
@@ -252,6 +252,13 @@ class FittedBatch:
             retained.validate_refit(origin, structure)
         proposal = attribution.proposal(run, cursor, prompt, origin, model_version,
                                         policy, rng_ref, solver, structure, assignment, fit_inputs=fit_inputs)
+        if assignment is None and executable is not None:
+            raise ValueError("executable requires an assignment")
+        if terminal_reason is not None:
+            if (assignment is not None or not isinstance(terminal_reason, str)
+                    or terminal_reason in ("needs_solver", "retry", "deferred", "fitted")):
+                raise ValueError("incompatible terminal fit")
+            proposal["terminal_reason"] = terminal_reason
         identity = proposal["id"]
         request = encode([proposal, executable])
         if identity in self._requests:

@@ -67,6 +67,7 @@ class Run:
         clock=time.monotonic, started=None, stopped=lambda: False,
         writer_backend="reference", writer_variant=None,
         maintenance=None, review_workers=None, review_bytes=None, drain=False, retry=False, extra_tiers=0,
+        attempt_sample_hours=24,
     ):
         self.worker_scaler = None
         if auto_workers:
@@ -125,6 +126,9 @@ class Run:
         self.archive = CurrentArchive(self.catalog_path, state, detailed=self.timing.details, timing=self.timing)
         self.archive.compare_rewrites |= compare_rewrites
         try:
+            from .attempt_samples import Examples
+
+            self.archive.attempt_samples = Examples(state, attempt_sample_hours)
             with self.timing.span("recovery"):
                 self.initialize(seed, stopped)
         except BaseException:
@@ -604,6 +608,7 @@ class Run:
 
     def close(self):
         self.timing.stop_watchdog()
+        self.archive.attempt_samples.sweep()
         try:
             self.workers.close()
         finally:
@@ -854,6 +859,7 @@ class Run:
         if action in ("solver", "recovered"):
             self.solver_capacity_recoveries += action == "recovered"
             self.workers.submit("solver", job)
+            self.allocation.counts["solver_handoffs"] += 1
         elif action == "retry":
             # A failed full fit has no assignment to edit yet. Give this
             # cursor one proper subset, then score any fit on every term.
@@ -881,6 +887,8 @@ class Run:
                 model_version=job["model_version"], solver=stage, policy=self.allocation.identity,
                 rng_ref=None, fit_inputs=inputs, structure=result.get("structure") or job["structure"],
                 assignment=result["assignment"] if result["ground"] is not None else None))
+            if result["ground"] is None:
+                self.ready_fits[-1]["terminal_reason"] = outcome
             if outcome == "inconsistent":
                 self.schedule_mutation(job)
 
@@ -1213,6 +1221,7 @@ class Run:
                       independent_draw_rate=allocation["rate"])
         if self.archive.detailed:
             counts["evaluation_profile"] = self.archive.profile
+        counts["attempt_samples"] = self.archive.attempt_samples.report()
         counts["maintenance"] = self.maintenance
         counts["reviews"] = [self.service.report(job) for job, in
                              self.archive.db.execute("SELECT id FROM review_jobs WHERE state!='complete'")]
@@ -1336,6 +1345,7 @@ def dispatch_command(args, started=None):
                     maintenance=args.maintenance, review_workers=args.review_workers, review_bytes=args.review_bytes,
                     proposal_batch_size=args.proposal_batch_size, training_batch_size=args.training_batch_size,
                     solver_fit_seconds=args.solver_fit_seconds,
+                    attempt_sample_hours=args.attempt_sample_hours,
                     archive_transfer=args.archive_transfer,
                     compare_rewrites=args.compare_rewrites,
                     writer_backend=args.writer_backend, writer_variant=args.writer_variant,

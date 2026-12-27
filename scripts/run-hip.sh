@@ -11,20 +11,30 @@ fi
 rebuild=0
 detach=()
 run_options=()
+sample_hours=${OEIS_ATTEMPT_SAMPLE_HOURS-24}
 while (( $# )); do
     case "$1" in
         --rebuild) rebuild=1 ;;
         --detach) detach=(--detach) ;;
         --drain|--retry-verification) run_options+=("$1") ;;
+        --attempt-sample-hours)
+            [[ ${2:-} =~ ^[0-9]+$ ]] || { echo "Expected nonnegative --attempt-sample-hours H" >&2; exit 2; }
+            sample_hours=$2
+            shift ;;
         --extra-fuel-tiers)
             [[ ${2:-} =~ ^[0-3]$ ]] || { echo "Expected --extra-fuel-tiers 0 through 3" >&2; exit 2; }
             run_options+=("$1" "$2")
             shift ;;
-        *) echo "Usage: $0 [--rebuild] [--detach] [--drain] [--retry-verification] [--extra-fuel-tiers N] | --monitor" >&2
+        *) echo "Usage: $0 [--rebuild] [--detach] [--drain] [--retry-verification] [--extra-fuel-tiers N] [--attempt-sample-hours H] | --monitor" >&2
            exit 2 ;;
     esac
     shift
 done
+if [[ ! $sample_hours =~ ^[0-9]+$ ]]; then
+    echo "OEIS_ATTEMPT_SAMPLE_HOURS must be nonnegative whole hours" >&2
+    exit 2
+fi
+run_options+=(--attempt-sample-hours "$sample_hours")
 
 automatic=1
 if [[ -n ${OEIS_FAST_WORKERS:-}${OEIS_SOLVER_WORKERS:-}${OEIS_CHECK_WORKERS:-} ]]; then

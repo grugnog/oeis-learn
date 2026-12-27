@@ -488,3 +488,106 @@ def test_damaged_layout_is_rejected_at_open(tmp_path, change):
     with closing(_native.Store(path)) as db:
         with pytest.raises(ValueError, match="layout"):
             db.initialize_work()
+
+
+def test_terminal_receipt_never_needs_an_example_or_relaxes_old_retries(tmp_path):
+    path = tmp_path/"work"
+    key, raw = request(31)
+    message = dict(json.loads(raw), assignment=None, solver="solver", terminal_reason="inconsistent")
+    del message["rewrite"]
+    wire = encode(message)
+    legacy = request(88)
+    with closing(_native.Store(path)) as db:
+        db.initialize_work()
+        compact.enable_live_trial(db, receipts=True, terminal=True)
+        assert submit(db, [(key, wire), legacy], True) == [True, True]
+        first, old = list(db.execute("SELECT ordinal,id,digest,failed,codec,encoded_bytes FROM proposals_seen ORDER BY ordinal"))
+        assert first == (1, bytes.fromhex(key), hashlib.sha256(zlib.compress(wire, 1)).digest(),
+                         None, 2, len(zlib.compress(wire, 1)))
+        assert old[3] and zlib.decompress(old[3]) == legacy[1] and old[4] == 1
+        assert not compact.proposal_seen(db, request(1)[0])
+    new = path.rename(tmp_path/"moved")
+    with closing(_native.Store(new)) as db:
+        db.initialize_work()
+        assert submit(db, [(key, wire), legacy], True) == [False, False]
+        for raw, failed in ((wire, False), (encode(dict(message, terminal_reason="invalid_operation")), True),
+                            (encode(dict(message, extra=1)), True)):
+            with pytest.raises(ValueError, match="conflicting proposal"):
+                submit(db, [request(1), (key, raw)], failed)
+            assert not compact.proposal_seen(db, request(1)[0])
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        for change in ("codec=9", "encoded_bytes=0", "digest=x'00'", "failed=x'01'",
+                       "digest=zeroblob(32)", "encoded_bytes=encoded_bytes+1",
+                       "outcome='invalid_source'", "generation=7", "cursor=32"):
+            db.execute("BEGIN")
+            db.execute("UPDATE proposals_seen SET " + change + " WHERE ordinal=1")
+            with pytest.raises(ValueError, match="invalid storage"):
+                db.initialize_work()
+            with pytest.raises(ValueError, match="invalid storage"):
+                db.verify_ledger()
+            db.execute("ROLLBACK")
+        db.execute("UPDATE proposals_seen SET failed=NULL WHERE ordinal=2")
+        with pytest.raises(ValueError, match="invalid storage"):
+            db.initialize_work()
+
+
+def test_solver_transfer_and_retry_keep_owned_inputs_through_restart(catalog, tmp_path, monkeypatch):
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    state = tmp_path / "trial"
+    with closing(Run(root, state, "cpu", attempt_sample_hours=0, **CURRENT)) as run:
+        archive = run.archive
+        compact.enable_live_trial(archive.db, receipts=True, terminal=True)
+        prompt = json.loads(run.reader.prompt("A000001"))
+        sent = []
+        monkeypatch.setattr(run.workers, "submit", lambda stage, job: sent.append((stage, job)))
+        run.submit(prompt, SLOT, source="model")
+        stage, job = sent.pop()
+        run._fit_result(stage, job, dict(outcome="needs_solver"))
+        stage, job = sent.pop()
+        assert stage == "solver" and not run.ready_fits
+        run._fit_result(stage, job, dict(outcome="resource_exhausted"))
+        stage, retry = sent.pop()
+        assert stage == "solver" and retry["subset"] != job["subset"]
+        assert not run.ready_fits and not archive.db.execute("SELECT * FROM proposals_seen").fetchall()
+        run._fit_result(stage, retry, dict(outcome="resource_exhausted", ground=None))
+        ready, = run.ready_fits
+        assert ready["fit_inputs"]["retry"] == retry["fit_retry"]
+        assert ready["terminal_reason"] == "resource_exhausted"
+        assert not archive.attempt_samples.rows()
+        archive.publish(run.capture(), run.progress(), run.elapsed)
+    with closing(Run(root, state, "cpu", attempt_sample_hours=12, **CURRENT)) as run:
+        assert run.ready_fits == [ready] and not run.archive.rejected
+        assert run.allocation.counts["solver_handoffs"] == run.allocation.counts["subset_retries"] == 1
+        archive = run.archive
+        run.accept_results([])
+        assert not run.ready_fits
+        assert archive.db.execute("SELECT generation,codec,failed FROM proposals_seen").fetchall() == [(1, 2, None)]
+        assert archive.stats()["no_assignment.solver.resource_exhausted"] == 1
+        with pytest.raises(ValueError, match="already admitted"):
+            matching.validate_ready_fits(archive.db, archive.index, archive.snapshot, [ready],
+                                         run.run_id, run.ordinal, set(), run.writer.version,
+                                         run.allocation.identity, retry_seed=run.retry_seed)
+        run.save()
+    with closing(Run(root, state, "cpu", attempt_sample_hours=0, **CURRENT)) as run:
+        assert run.archive.generation == 2 and run.archive.enqueue([ready]) == 0
+        assert run.archive.stats()["failed_fits"] == 1
+        assert run.archive.db.execute("SELECT generation FROM proposals_seen").fetchall() == [(1,)]
+        assert run.progress()["attempt_samples"]["hours"] == 0
+
+
+def test_ticket_identity_and_missing_terminal_proof_are_not_inferred(tmp_path):
+    with closing(_native.Store(tmp_path / "work")) as db:
+        db.initialize_work()
+        compact.enable_live_trial(db, receipts=True, terminal=True)
+        key, raw = request(42)
+        message = dict(json.loads(raw), assignment=None, solver="fast", terminal_reason="future_reason")
+        del message["rewrite"]
+        for changed in (dict(message, id="0"*64), dict(message, cursor=43), dict(message, run="wrong")):
+            with pytest.raises(ValueError, match="conflicting proposal"):
+                submit(db, [(key, encode(changed))], True)
+        assert submit(db, [(key, encode(message))], True) == [True]
+        payload, codec = db.execute("SELECT failed,codec FROM proposals_seen").fetchone()
+        assert codec == 1 and zlib.decompress(payload) == encode(message)
+        db.execute("UPDATE storage_trial SET version=3")
+        with pytest.raises(ValueError):
+            submit(db, [request(27)], True)

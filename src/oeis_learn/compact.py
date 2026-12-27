@@ -126,6 +126,20 @@ CREATE TABLE proposals_seen(
     ordinal INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE CHECK(length(id)=32),
     digest BLOB NOT NULL CHECK(length(digest)=32), failed BLOB
 ) STRICT"""
+# Codec 0 is a fit, 1 is a byte-checked failure and 2 is a settled
+# no-assignment delivery. A payload never chooses its own codec.
+TERMINAL_RECEIPTS = """
+CREATE TABLE proposals_seen(
+    ordinal INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE CHECK(length(id)=32),
+    digest BLOB NOT NULL CHECK(length(digest)=32), failed BLOB,
+    codec INTEGER NOT NULL, encoded_bytes INTEGER NOT NULL CHECK(encoded_bytes>0),
+    outcome TEXT, run TEXT, cursor INTEGER, generation INTEGER NOT NULL CHECK(generation>=0),
+    CHECK ((codec=0 AND failed IS NULL AND outcome IS NULL AND run IS NULL AND cursor IS NULL)
+        OR (codec=1 AND failed IS NOT NULL AND length(failed)=encoded_bytes
+            AND outcome IS NULL AND run IS NULL AND cursor IS NULL)
+        OR (codec=2 AND failed IS NULL AND outcome IS NOT NULL
+            AND run IS NOT NULL AND length(run)>0 AND cursor IS NOT NULL AND cursor>=0))
+) STRICT"""
 SHARED_BOUNDARY = """
 CREATE TABLE learning_boundary_v1(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -133,8 +147,10 @@ CREATE TABLE learning_boundary_v1(
 ) STRICT"""
 
 
-def enable_live_trial(db, *, receipts=False, steps=False):
+def enable_live_trial(db, *, receipts=False, steps=False, terminal=False):
     """Select independent layouts on an empty receipt or step history."""
+    if terminal and not receipts:
+        raise ValueError("terminal delivery requires binary receipts")
     with publication_transaction(db):
         if steps:
             if db.execute("""SELECT 1 FROM sqlite_schema WHERE name IN
@@ -148,13 +164,16 @@ def enable_live_trial(db, *, receipts=False, steps=False):
             if db.execute("SELECT 1 FROM proposals_seen LIMIT 1").fetchone():
                 raise ValueError("nonempty delivery history")
             db.execute("DROP TABLE proposals_seen")
-            db.execute(BINARY_RECEIPTS)
+            db.execute(TERMINAL_RECEIPTS if terminal else BINARY_RECEIPTS)
         if not receipts and not steps:
             raise ValueError("empty trial layout")
         db.execute("""CREATE TABLE storage_trial(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL,
             receipts INTEGER NOT NULL, steps INTEGER NOT NULL) STRICT""")
-        db.execute("INSERT INTO storage_trial VALUES(1,1,?,?)", (int(receipts), int(steps)))
+        db.execute("INSERT INTO storage_trial VALUES(1,?,?,?)", (2 if terminal else 1, int(receipts), int(steps)))
+        if terminal:
+            db.execute("ALTER TABLE storage_trial ADD COLUMN receipt_root BLOB CHECK(length(receipt_root)=32)")
+            db.execute("UPDATE storage_trial SET receipt_root=zeroblob(32)")
 
 
 def proposal_seen(db, identity):

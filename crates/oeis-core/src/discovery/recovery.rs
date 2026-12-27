@@ -75,8 +75,13 @@ pub(super) fn open_writer(path: &Path) -> PyResult<Connection> {
 /// No marker denotes the published v1 layout. Only disposable trials can
 /// create a marker. Neither a column name nor a missing header selects a codec.
 pub(super) fn layout(db: &Connection) -> rusqlite::Result<(bool, bool)> {
+    let (version, shared) = storage_version(db)?;
+    Ok((version != 0, shared))
+}
+
+pub(super) fn storage_version(db: &Connection) -> rusqlite::Result<(i64, bool)> {
     if !db.table_exists(Some("main"), "storage_trial")? {
-        return Ok((false, false));
+        return Ok((0, false));
     }
     db.prepare_cached("SELECT version,receipts,steps FROM main.storage_trial WHERE singleton=1")?
         .query_row([], |row| {
@@ -85,25 +90,32 @@ pub(super) fn layout(db: &Connection) -> rusqlite::Result<(bool, bool)> {
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
             ) {
-                (1, a @ 0..=1, b @ 0..=1) if a + b > 0 => Ok((a == 1, b == 1)),
+                (1, a @ 0..=1, b @ 0..=1) if a + b > 0 => Ok((a, b == 1)),
+                (2, 1, b @ 0..=1) => Ok((2, b == 1)),
                 _ => Err(rusqlite::Error::InvalidQuery),
             }
         })
 }
 
 fn check_layout(db: &Connection) -> rusqlite::Result<()> {
-    let (binary, shared) = layout(db)?;
+    let (version, shared) = storage_version(db)?;
+    let binary = version != 0;
     if db.table_exists(None, "proposals_seen")? {
         let columns: String = db.query_row(
             "SELECT group_concat(name||':'||upper(type),',') FROM pragma_table_info('proposals_seen')",
             [], |row| row.get(0))?;
-        let expected = if binary {
+        let expected = if version == 2 {
+            "ordinal:INTEGER,id:BLOB,digest:BLOB,failed:BLOB,codec:INTEGER,encoded_bytes:INTEGER,outcome:TEXT,run:TEXT,cursor:INTEGER,generation:INTEGER"
+        } else if binary {
             "ordinal:INTEGER,id:BLOB,digest:BLOB,failed:BLOB"
         } else {
             "id:TEXT,digest:TEXT,failed:BLOB"
         };
         if columns != expected {
             return Err(rusqlite::Error::InvalidQuery);
+        }
+        if version == 2 {
+            super::admission::verify_receipts(db)?;
         }
     } else if binary {
         return Err(rusqlite::Error::InvalidQuery);
@@ -303,6 +315,9 @@ fn invalid(reason: &'static str) -> PyErr {
 /// One object may occur repeatedly within a manifest. The bytes encode
 /// every occurrence, while the pin count is per consuming manifest.
 pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
+    // Both Freeze::begin and immutable recovery selection pass this boundary.
+    // A failed trial must be rejected before a damaged point wins selection.
+    check_layout(db).map_err(|_| invalid("invalid storage layout"))?;
     let check: String = db
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .map_err(sqlite_error)?;
@@ -562,6 +577,29 @@ impl Freeze {
                 return Err(invalid("invalid recovery segment"));
             }
             let target = match (field, record.get("learner_replica")) {
+                ("work", _) if record.get("ranges").is_some() => {
+                    let folder = root.join("pages");
+                    if !folder.symlink_metadata()?.is_dir() {
+                        return Err(invalid("indirect recovery ranges"));
+                    }
+                    let slot = record["ranges"]["slot"]
+                        .as_u64()
+                        .filter(|&n| n <= 1)
+                        .ok_or_else(|| invalid("invalid recovery range replica"))?;
+                    let replica = folder.join(format!("replica-{slot}"));
+                    let manifest = replica.join(format!("{name}.json"));
+                    if !replica.symlink_metadata()?.is_dir()
+                        || !manifest.symlink_metadata()?.is_file()
+                    {
+                        return Err(invalid("indirect recovery range manifest"));
+                    }
+                    let digest =
+                        crate::catalog::hex_digest(&Sha256::digest(std::fs::read(&manifest)?));
+                    if record["ranges"]["digest"].as_str() != Some(digest.as_str()) {
+                        return Err(invalid("changed recovery range manifest"));
+                    }
+                    manifest
+                }
                 ("learner", Some(serde_json::Value::Bool(true))) => {
                     root.join(format!("{name}.replica"))
                 }
