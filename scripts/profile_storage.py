@@ -270,7 +270,7 @@ def _sample_table(db, table, limit):
     return result, rows
 
 
-def checked_layouts(db, probes=2048):
+def checked_layouts(db, probes=2048, *, rowids=None):
     """Estimate reuse via event-weighted seeks. Emit counts only, never index lists."""
     low, = db.execute("SELECT min(rowid) FROM clean_events").fetchone()
     high, = db.execute("SELECT max(rowid) FROM clean_events").fetchone()
@@ -279,8 +279,13 @@ def checked_layouts(db, probes=2048):
     counts, sizes = Counter(), Counter()
     cap = 1 << 20
     previous = None
-    for i in range(seeks):
-        start = low + (high-low)*i//max(seeks-1, 1)
+    basis = "even rowid seeks, sparse gaps can bias coverage"
+    if rowids is None:
+        rowids = (low + (high-low)*i//max(seeks-1, 1) for i in range(seeks))
+    else:
+        basis = "every copied occurrence in the private sample"
+        seeks = len(rowids)
+    for start in rowids:
         if previous is not None and start <= previous:
             continue
         previous, generation, entry, result = db.execute(
@@ -318,7 +323,7 @@ def checked_layouts(db, probes=2048):
             kind = "other"
         counts[kind] += 1
         sizes[kind] += len(raw)
-    return dict(basis="even rowid seeks, sparse gaps can bias coverage", probes=seeks,
+    return dict(basis=basis, probes=seeks,
                 sampled=sum(counts.values()), entries=len(entries), generations=len(generations),
                 max_verdict_bytes=cap, distinct_layouts=len(distinct), events=dict(counts),
                 position_json_bytes=dict(sizes))

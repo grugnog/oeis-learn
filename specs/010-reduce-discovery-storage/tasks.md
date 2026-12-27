@@ -628,7 +628,8 @@ The remaining conditions are separate from local parity.
   decision. A short trace can diagnose variability but cannot qualify
   a comparison. Phase 12 adds no HIP experiment.
 - T127 has the authenticated large source, installed smaller controls
-  and a capacity preflight. Both 401,000-event installations and
+  and a capacity preflight. The [short workstation samples](validation.md#workstation-storage-samples)
+  add diagnostic evidence on real admissions. Both 401,000-event installations and
   representative held-out source cuts remain open.
 - T035, T043, T058 and T116 need approved build and engine comparisons,
   late rates and a layout decision. The component evidence above does

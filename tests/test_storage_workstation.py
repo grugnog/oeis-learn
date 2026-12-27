@@ -1,0 +1,144 @@
+"""No operator state or GPU is required for the workstation capture contract."""
+
+from contextlib import closing
+import fcntl
+import json
+import sqlite3
+import zipfile
+
+import pytest
+
+from fixtures import format6_cut
+from fixtures.format6 import stopped
+from fixtures.storage_oracle import inventory
+from oeis_learn import archive_reader
+from scripts import profile_storage, storage_workstation
+
+
+def test_stratified_sample_preserves_occurrences_and_bootstrap_inputs(catalog, tmp_path):
+    old = stopped(catalog, tmp_path, shared=130)
+    with closing(sqlite3.connect(old.state/"archive.sqlite")) as db, db:
+        db.execute("CREATE INDEX clean_event_result ON clean_events(result)")
+        db.execute("UPDATE clean_events SET rowid=rowid+500 WHERE rowid>64")
+        db.executemany("INSERT INTO proposal_templates VALUES(?,?,1)",
+                       [("operator-period", f"{i:02x}"+"0"*62) for i in range(256)])
+        originals = dict(db.execute("SELECT id,extra FROM clean_events"))
+    before = inventory(tmp_path)
+    root = tmp_path/"samples"
+    cases = format6_cut.capture(old.state, old.catalog, root, size=12)
+    assert set(cases) == {"spread", "reuse"}
+    baseline = None
+    for name, sample in cases.items():
+        folder = root/str(sample["events"])
+        source = profile_storage.format6_inventory(folder/"source")
+        assert source["graph"]["events"] == sample["events"]
+        assert not source["graph"]["unreferenced"] and not source["graph"]["missing"]
+        assert source["templates"] and source["period"] == "operator-period"
+        assert source["publication"]["run_id"] == "storage-sample"
+        assert sample["target_matches_source"] and sample["generations"] == 2
+        with closing(archive_reader.immutable_image(folder/"source/archive.sqlite")) as db:
+            rows = list(db.execute("SELECT rowid,id,extra,result FROM clean_events ORDER BY generation,rowid"))
+        assert all(originals[key] == raw for _, key, raw, _ in rows)
+        if name == "spread":
+            baseline = rows
+        else:
+            assert len(baseline) < len(rows) <= 2*len(baseline)
+            assert [row for row in rows if row in baseline] == baseline
+            assert {r[-1] for r in baseline} == {r[-1] for r in rows}
+    assert {p: v for p, v in inventory(tmp_path).items() if not p.startswith("samples/")} == before
+
+
+def test_subset_seals_cannot_repair_changed_event_bytes(stopped_publication, tmp_path):
+    old = stopped_publication
+    with closing(sqlite3.connect(old.state/"archive.sqlite")) as db, db:
+        db.execute("""UPDATE clean_events SET extra=json_set(extra,'$.model_version',42)""")
+    root = tmp_path/"sample"
+    format6_cut.capture(old.state, old.catalog, root)
+    with pytest.raises(ValueError, match="archived qualification digest"):
+        profile_storage.format6_inventory(root/"5/source")
+
+
+def test_sample_keeps_catalog_pins_and_rejects_substituted_inputs(stopped_publication, tmp_path):
+    old = stopped_publication
+    with closing(sqlite3.connect(old.catalog/"inventory.sqlite")) as db, db:
+        db.execute("CREATE TABLE objects(path TEXT PRIMARY KEY,oid,storage,error)")
+        item = json.loads(db.execute("SELECT result FROM processed").fetchone()[0])
+        db.execute("INSERT INTO objects VALUES('files/A000/b000001.txt',?,'git',NULL)", (item["bfile"]["oid"],))
+    root = tmp_path/"good"
+    format6_cut.capture(old.state, old.catalog, root)
+    with closing(archive_reader.immutable_image(root/"5/catalog/inventory.sqlite")) as db:
+        assert db.execute("SELECT oid FROM objects").fetchone() == (item["bfile"]["oid"],)
+    assert (root/"5/catalog"/item["raw_path"]).read_bytes() == (old.catalog/item["raw_path"]).read_bytes()
+    with closing(sqlite3.connect(old.catalog/"inventory.sqlite")) as db, db:
+        item["raw_path"] = "../source/archive.sqlite"
+        db.execute("UPDATE processed SET result=?", (json.dumps(item),))
+    with pytest.raises(ValueError, match="b-file path"):
+        format6_cut.capture(old.state, old.catalog, tmp_path/"escape")
+
+
+def test_stopped_cut_refuses_active_mixed_or_changed_sources(stopped_publication, tmp_path):
+    old = stopped_publication
+    with (old.state/"writer.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(ValueError, match="stopped publication"):
+            format6_cut.capture(old.state, old.catalog, tmp_path/"busy")
+    with pytest.raises(ValueError, match="changed during capture"):
+        with format6_cut.pinned(old.state, old.catalog):
+            (old.catalog/"snapshot.json").write_text("{}")
+    (old.state/"history/lineage.sqlite-wal").write_bytes(b"uncheckpointed")
+    with pytest.raises(ValueError, match="nonempty SQLite WAL"):
+        format6_cut.capture(old.state, old.catalog, tmp_path/"dirty")
+    (old.state/"recovery").mkdir()
+    with pytest.raises(ValueError, match="standalone"):
+        format6_cut.capture(old.state, old.catalog, tmp_path/"mixed")
+    with pytest.raises(ValueError, match="disjoint"):
+        storage_workstation.compare(old.state/"new", old.state, old.catalog)
+    assert not (old.state/"new").exists()
+
+
+@pytest.mark.parametrize("history", [True, False])
+def test_workstation_installs_both_layouts_and_keeps_raw_inputs_private(stopped_publication, tmp_path, history):
+    pytest.importorskip("pyarrow.parquet")
+    old = stopped_publication
+    if not history:
+        # Format 6 can lack old comparisons. Keep the events and measure their
+        # pending classification, without adding a synthetic eligible donor.
+        with closing(sqlite3.connect(old.state/"history/lineage.sqlite")) as db, db:
+            db.execute("DELETE FROM rewrites")
+    before = inventory(old.state)
+    folder = tmp_path/"review"
+    folder.mkdir()
+    report = storage_workstation.compare(folder/"comparison", old.state, old.catalog)
+    assert inventory(old.state) == before
+    case = report["cases"]["spread"]
+    assert report["matched"] and case["matched"] and case["source_bytes"] > 0
+    sqlite, parquet = case["arms"]["sqlite"], case["arms"]["parquet"]
+    assert sqlite["work"] == parquet["work"]
+    assert bool(sqlite["work"]["learner"]) == history
+    assert bool(sqlite["work"]["support_keys"]) == history
+    assert case["graph"]["missing"] == (0 if history else 5)
+    assert case["positions"]["sampled"] == 5 and report["growth"] is None
+    assert not sqlite["first"]["segment_count"] and parquet["first"]["segment_count"]
+    for row in (sqlite, parquet):
+        assert row["peaks"] and len(row["second"]["copies"]) == 2
+        assert ("donor" in row["timing"]) == ("receipt" in row["timing"]) == history
+        for key in ("point", "page", "aggregate", "review", "save", "restore", "restore_export"):
+            assert row["timing"][key][0][0] > 0
+    assert [p.name for p in (folder/"comparison").iterdir()] == ["storage.json"]
+    storage_workstation.pack(folder, 0, 1)
+    with zipfile.ZipFile(folder/"review.zip") as archive:
+        info = archive.read("comparison/storage.json")
+        assert b"A000001" not in info and b"(program" not in info and str(tmp_path).encode() not in info
+
+
+def test_review_keeps_completed_rows_without_scratch_or_failure_logs(tmp_path):
+    (tmp_path/"trial").mkdir()
+    (tmp_path/"comparison").mkdir()
+    (tmp_path/"trial/raw.jsonl").write_text("completed observations\n")
+    for name in ("trial/failure.log", "comparison.log", "comparison/archive.sqlite", "operator.pt"):
+        (tmp_path/name).write_bytes(b"private")
+    (tmp_path/"comparison/storage.json").symlink_to(tmp_path/"operator.pt")
+    storage_workstation.pack(tmp_path, 13, 1)
+    with zipfile.ZipFile(tmp_path/"review.zip") as archive:
+        assert set(archive.namelist()) == {"status.json", "trial/raw.jsonl"}
+        assert json.loads(archive.read("status.json")) == {"storage_exit": 13, "trace_exit": 1}

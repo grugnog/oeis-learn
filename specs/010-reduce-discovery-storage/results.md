@@ -232,8 +232,10 @@ The [same-build training controls](validation.md) remain inconclusive
 under T022. T089 permits isolated CPU sizing, import correctness and
 recovery on disposable copies. The operator also authorized the isolated
 CPU evidence comparison with SQLite as the control and the individual
-operation checks. Sustained training comparisons, layout selection,
-release qualification, production migration and HIP runs remain on hold.
+operation checks. The [short workstation diagnostic](quickstart.md#compare-real-format-6-samples-and-trace-hip)
+combines isolated samples with the existing HIP trace. Sustained training
+comparisons, layout selection, release qualification and production
+migration remain on hold.
 
 Repeat the small direct chain on any replacement writer or layout.
 Verify full reporting, independent historical reads and rollback under

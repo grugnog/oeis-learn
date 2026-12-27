@@ -2,6 +2,8 @@
 
 ## Current command map
 
+For the short workstation diagnostic, use [the combined command](#compare-real-format-6-samples-and-trace-hip).
+
 The [dated controls](baseline.md#changes-since-the-freeze) identify what
 each checked task demonstrated. The [operator hold](validation.md#operator-decision)
 keeps T022 and adoption open. The scoping probes, read-only estimate,
@@ -100,6 +102,37 @@ its name under `--cases` and use a new directory.
 - Settings, eligibility, program diversity and locality limit the
   interpretation. See the [sizing analysis](capacity.md#sizing-installed-format-6-samples).
   The results cannot establish a workstation fit or authorize a conversion.
+
+## Compare real format-6 samples and trace HIP
+
+Stop the format-6 writer. Keep the workstation idle through both stages.
+Run from the updated branch with Podman, crun, flock and host Python 3.
+
+```bash
+bash scripts/pilot-storage.sh --hip-trace --compare-format6
+```
+
+The default state is `$HOME/oeis-state`. Set `OEIS_RUN` to override it.
+The launcher uses `OEIS_CATALOG`, then the managed `launch.json` catalog,
+then `$HOME/oeis-corpus-001`. Use the matching catalog where available.
+Leave `OEIS_HIP_IMAGE` unset for automatic selection or build of the
+revision-pinned `storage-comparison` target with PyArrow.
+
+1. A CPU container with read-only source and catalog mounts takes two
+   [small samples](validation.md#workstation-storage-samples). It runs
+   the installed SQLite and sharded Parquet comparisons on private copies.
+   Leave any SQLite journals intact if sampling reports an unclean stop.
+2. A separate container with HIP devices runs the existing four synthetic
+   trace observations. It has no mount for either original input. The
+   standalone `--hip-trace` option still runs only this stage.
+
+Upload the printed `review.zip` from `$HOME/oeis-storage-hip-trace.*`.
+Check both exit codes in `status.json`, the overall and per-case
+`matched` flags in `comparison/storage.json` and the two trace summaries
+in `trial/summary.json`. Ordinary stage failures retain completed results
+and return a nonzero status. Keep `comparison.log`, `pilot.log` and any
+interrupted scratch private. The archive excludes these and the sampled
+data. No active state is installed on the workstation.
 
 ## Check individual training operations
 

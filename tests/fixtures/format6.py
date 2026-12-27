@@ -67,6 +67,11 @@ def digest(data):
     return hashlib.sha256(data if isinstance(data, bytes) else data.encode()).hexdigest()
 
 
+def template_sample_size(events):
+    """Global templates have no per-event key. Use the stopped inventory's observed ratio."""
+    return round(events * 34_837_741 / 29_970_545)
+
+
 def identity_check(prompt, pairs):
     """Recorded identity answers on a known all-matching fixture."""
     if type(pairs) is int:
@@ -221,6 +226,26 @@ def _shared_events(db, history, reader, seeds, count, generations):
     db.executemany("INSERT INTO clean_events VALUES (?,?,?,?,?,?)", repeat())
 
 
+def _train(learner, prompt, inputs, labels):
+    # Exercise a nonempty optimizer and real teacher-forced identity targets.
+    learner.optimizer.zero_grad(set_to_none=True)
+    memory, padding = learner.encoder(learner.inputs([prompt]))
+    logits = learner.writer(inputs, memory, padding)
+    learning.token_loss(logits, labels, torch.tensor([16 / 96])).backward()
+    learner.optimizer.step()
+    learner.invalidate()
+    return learner.capture()
+
+
+def _write_bundle(path, bundle):
+    filename = path / f"generation-{bundle['generation']:08d}.pt"
+    with filename.open("xb") as stream:
+        stream.write(b"OEISLEARN\0\0\0\0\1")
+        torch.save(bundle, stream)
+    with filename.open("rb") as stream:
+        return filename.name, hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=False, sample=None, optional=False):
     generations = 2
     if sample is not None:
@@ -264,7 +289,7 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
         membership = audits = order = ""
         period = digest(sample)[:32] if sample else "fixture"
         observer = novelty.Novelty(dict(policy="observe", version="random-novelty/v3", template_period=period))
-        template_count = round(shared * 34837741 / 29970545) if sample else 6 if optional else 0
+        template_count = template_sample_size(shared) if sample else 6 if optional else 0
         for n in range(1, generations+1):
             for i in range(observer.template_count, template_count*n//generations):
                 key = digest(f"{period}/{i}")
@@ -278,14 +303,7 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
             for key, first in db.execute("SELECT id,representative FROM clean_events WHERE generation=? ORDER BY rowid", (n,)):
                 order = digest(f"{order}/{n}/{key}/{first}")
             db.execute("INSERT INTO qualification_manifests VALUES(?,?)", (n, audits))
-            # Exercise a nonempty optimizer and real teacher-forced identity targets.
-            learner.optimizer.zero_grad(set_to_none=True)
-            memory, padding = learner.encoder(learner.inputs([prompt]))
-            logits = learner.writer(inputs, memory, padding)
-            learning.token_loss(logits, labels, torch.tensor([16 / 96])).backward()
-            learner.optimizer.step()
-            learner.invalidate()
-            model = learner.capture()
+            model = _train(learner, prompt, inputs, labels)
             job = dict(cursor=1, prompt=prompt, structure=IDENTITY, subset=list(range(16)),
                        origin=attribution.origin("unknown"))
             pending = dict(learn_due=True, submitted=n - 1, worker_failures=0, parent_blocks=[],
@@ -296,12 +314,7 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
                           qualification_membership=audits, admission_order=order, learner=model, rng=rng,
                           catalog_order_cursor=(entry, 0, n - 1), pending_search=pending, best_visible={},
                           random_proposals=observer.snapshot())
-            filename = path / f"generation-{n:08d}.pt"
-            with filename.open("wb") as stream:
-                stream.write(b"OEISLEARN\0\0\0\0\1")
-                torch.save(bundle, stream)
-            with filename.open("rb") as stream:
-                checkpoint = hashlib.file_digest(stream, "sha256").hexdigest()
+            filename, checkpoint = _write_bundle(path, bundle)
             weights = learning.compact_weights_digest(model)
             counts = dict(save_generation=n, model_version=n, training_metrics=dict(optimizer_steps=n),
                           qualification_policy="oeis-indexed-prefix/v2", verified_structures=n + 1,
@@ -323,7 +336,7 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
                 counts["training_seal"] = digest(f"ordered-training/v1/{checkpoint}/{seal}")
             summary = dict(counts, elapsed_seconds=float(n), new_full_solves_per_hour=counts["solved_full"] * 3600 / n)
             db.execute("INSERT INTO generations VALUES(?,1,?,?,?,?,?)",
-                       (n, filename.name, checkpoint, encode(counts), encode(summary), membership))
+                       (n, filename, checkpoint, encode(counts), encode(summary), membership))
         with torch.no_grad():
             score = dict(score=evidence._probe(learner, revision), model_version=generations, compact_weights_sha256=weights)
         return SimpleNamespace(catalog=root, state=path, score=score)

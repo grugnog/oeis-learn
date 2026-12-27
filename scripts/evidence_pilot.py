@@ -314,8 +314,8 @@ def _image_pages(work):
     return pages, indexes, objects, reusable
 
 
-def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None):
-    """Time the real stopped-state importer. Use the trained fixture only for an unsaved next step."""
+def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None, execute_program=True):
+    """Use the trained fixture only for an unsaved next step. Execute known fixture programs only."""
     from contextlib import closing
     from fixtures.storage_replay import learner_proof
     from oeis_learn import migration, review, state
@@ -358,6 +358,8 @@ def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None)
                 ordered, _ = _ordered(reader.records())
             if ordered != inputs[str(n)]["ordered"]:
                 raise ValueError("changed installed ordered export")
+            with _clock(times, "aggregate"):
+                totals = _aggregate(reader)
             service = review.Service(session)
             with _clock(times, "review"):
                 reviews = _ordered((key, service._input(key)) for key, *_ in review.sources(session.db, "both"))[0]
@@ -365,7 +367,7 @@ def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None)
             # selection lineage, a receipt needs only the active publication.
             keys = sorted(session.view.support)
             donors, receipts = hashlib.sha256(), hashlib.sha256()
-            for _ in range(50):
+            for _ in range(50 if keys else 0):
                 key = rng.choice(keys)
                 with _clock(times, "receipt"):
                     receipt = session.publisher.verdict(session.view.support[key], supporting_only=True)
@@ -379,19 +381,30 @@ def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None)
                 session.publish(session.saved["bundle"], summary, lambda: summary["elapsed_seconds"])
             second = _checkpoint_bytes(destination, stage, session.points.head)
         mark("replay")
-        with _clock(times, "replay"):
-            replay = state.replay(catalog, destination, keys[0][0])
-        if not replay or any(row["outcome"] != "pass" for row in replay):
-            raise ValueError("installed executable replay differs from verified results")
+        replay = []
+        if execute_program:
+            with _clock(times, "replay"):
+                replay = state.replay(catalog, destination, keys[0][0])
+            if not replay or any(row["outcome"] != "pass" for row in replay):
+                raise ValueError("installed executable replay differs from verified results")
+        else:
+            # A real program may have an arbitrarily expensive verification
+            # horizon. Check the entire saved stream on a new reader instead.
+            with _clock(times, "restore_export"), closing(migration.CurrentArchive(catalog, destination)) as restored:
+                if _ordered(restored.points.evidence.records())[0] != ordered:
+                    raise ValueError("changed export after second checkpoint")
         # No active workers in any timed interval. Check the actual optimizer,
         # selected examples and RNG at the same boundary before admitting work.
-        with closing(Run(catalog, destination, "cpu", fast_workers=1, solver_workers=1, check_workers=1)) as run:
-            last, = run.archive.db.execute("SELECT step FROM learning_state").fetchone()
-            proof = learner_proof(run.learner, run.learning_rng, run.archive.view, last+1, last)
+        proof = None
+        if keys:
+            with closing(Run(catalog, destination, "cpu", fast_workers=1, solver_workers=1, check_workers=1)) as run:
+                last, = run.archive.db.execute("SELECT step FROM learning_state").fetchone()
+                with _clock(times, "next_step_proof"):
+                    proof = learner_proof(run.learner, run.learning_rng, run.archive.view, last+1, last)
         work = dict(events=n, ordered=ordered, points=points.hexdigest(), pages=pages.hexdigest(),
                     requests=profile.fingerprint([indexes, requests]), reviews=reviews, learner=proof,
                     donors=donors.hexdigest(), receipts=receipts.hexdigest(), replay=profile.fingerprint(replay),
-                    replayed=len(replay),
+                    replayed=len(replay), support_keys=len(keys), aggregate=profile.fingerprint(totals),
                     classification=report["historical"]["classification"], roots=report["expected"]["roots"])
         return dict(timing=times, work=work, first=first, second=second, max_rss_kib=process_peak_kib(),
                     revision=_native.build_revision())

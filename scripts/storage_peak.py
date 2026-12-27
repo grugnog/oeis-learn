@@ -262,36 +262,60 @@ def sample(root, case):
     """Size installed cuts independently of the short and 5,000-position controls."""
     from fixtures.catalog import fixture_catalog
     from fixtures.format6 import stopped
-    from oeis_learn import migration
-    from scripts import evidence_pilot as pilot, profile_storage as profile
 
     # 1,069 results at the full archive's observed 8.46 events per result.
     count = 9049 if case == "reuse" else 2048
     folder = root/str(count)
     folder.mkdir()
-    old = stopped(fixture_catalog(folder), folder, shared=count,
-                  sample="skewed" if case == "skewed" else "balanced")
-    inventory = profile.format6_inventory(old.state)
-    with migration._read(old.state) as source:
-        layouts = profile.checked_layouts(source.db, probes=count)
+    stopped(fixture_catalog(folder), folder, shared=count,
+            sample="skewed" if case == "skewed" else "balanced")
+    return installed_cut(root, case, count)
+
+
+def installed_cut(root, case, count, *, captured=False, reverse=False, record=None):
+    """Measure both installed publications against the same independent control."""
+    from oeis_learn import migration
+    from scripts import evidence_pilot as pilot, profile_storage as profile
+
+    folder = root/str(count)
+    state = folder/"source"
+    inventory = profile.format6_inventory(state)
+    if inventory["graph"]["events"] != count or inventory["graph"]["unreferenced"]:
+        raise ValueError("incomplete sample or unreachable dependencies")
+    with migration._read(state) as source:
+        # Original rowids can be millions apart even in a tiny diagnostic copy.
+        keys = [k for k, in source.db.execute("SELECT rowid FROM clean_events ORDER BY rowid")] if captured else None
+        layouts = profile.checked_layouts(source.db, probes=count, rowids=keys)
     ordered, _ = pilot._oracle(folder, count)
     with tempfile.TemporaryDirectory(dir=root) as scratch:
-        control = migration.migrate(old.state, old.catalog, Path(scratch)/"reference")
+        control = migration.migrate(state, folder/"catalog", Path(scratch)/"reference", workers=1 if captured else None)
     pins = dict(ordered=ordered, expected=control["expected"], historical=control["historical"])
     settings = dict(rows=128, shard_groups=2, workers=1)
     design = dict(case=case, events=count, source=inventory, positions=layouts, settings=settings,
-                  oracle=pins, seed=pilot.SEED, bounds="synthetic, sampled lower bounds")
-    with (root.parent/f"{case}-inputs.json").open("x") as stream:
-        json.dump(design, stream, indent=2)
+                  oracle=pins, seed=pilot.SEED, bounds="sampled lower bounds" if captured else
+                  "synthetic, sampled lower bounds")
+    if not captured:
+        with (root.parent/f"{case}-inputs.json").open("x") as stream:
+            json.dump(design, stream, indent=2)
 
     results = {}
-    for arm in pilot.ARMS:
+    for arm in (reversed(pilot.ARMS) if reverse else pilot.ARMS):
         print(f"{case} {arm} | checking {count} events against the frozen control", file=sys.stderr, flush=True)
         with observe({"trial": root}) as (mark, readings):
-            result = pilot._installed(root, {str(count): pins}, arm, count, pilot.SEED, settings, mark=mark)
+            def phase(name):
+                if captured:
+                    print(f"{case} {arm} | {name}", file=sys.stderr, flush=True)
+                mark(name)
+
+            result = pilot._installed(root, {str(count): pins}, arm, count, pilot.SEED, settings,
+                                      mark=phase, execute_program=not captured)
+        if bool(result["first"]["segment_count"]) != (arm == "parquet"):
+            raise ValueError("wrong installed storage layout")
         results[arm] = dict(result, readings=readings, peaks=peak_summary(readings))
+        if record:
+            record(design, arm, results[arm])
     pilot.match(*results.values())
-    if profile.format6_inventory(old.state)["source"] != inventory["source"]:
+    if profile.format6_inventory(state)["source"] != inventory["source"]:
         raise ValueError("format-6 source changed during comparison")
     return dict(design, arms=results)
 

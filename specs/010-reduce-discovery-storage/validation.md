@@ -464,9 +464,79 @@ counter stays unknown. Keep slow groups including initial worker setup.
 These stress cases deliberately drain each group and trigger extra
 learning. They cannot establish representative production rates.
 
-The optional workstation equivalent, `bash scripts/pilot-storage.sh --hip-trace`,
-would run one trace/control pair per case. Reserve it for a specific
-remaining device question after CPU review.
+The workstation equivalent, `bash scripts/pilot-storage.sh --hip-trace`,
+runs one trace/control pair per case. The [combined command](quickstart.md#compare-real-format-6-samples-and-trace-hip)
+adds a separate CPU comparison of installed layouts before the same HIP
+diagnostic. The device question is the source of the unusual delays on
+fresh paced inputs. Both layouts use the same active training tables.
+
+### Workstation storage samples
+
+The [sampler](../../tests/fixtures/format6_cut.py) holds the producer's
+shared lock, checks the published head and seeks in immutable images.
+It rejects nonempty WAL or rollback journals and rechecks input stamps.
+The command uses the following two cases once each.
+
+- **Spread** selects one seeded position in each of 256 equal intervals
+  of event rowids. Seeks advance to the next event. Gaps and collisions
+  can bias or reduce coverage.
+- **Reuse** keeps those events and adds up to the same number again,
+  drawn round-robin from the first indexed occurrences of each sampled
+  result. It runs only when the result index yields extra occurrences.
+  The first case runs SQLite first, the second runs Parquet first.
+  These are different workloads, so order effects remain possible.
+
+The sampler keeps actual admission order, generation numbers, prompts,
+programs, qualifications, metadata, representative seals, guest modules
+and reachable rewrite chains. It copies catalog rows and available
+original files for recipients and attempted entries. Missing histories
+stay missing. The global template set has no event foreign key. Seeded
+digest seeks sample real keys in the first period at the prior census
+ratio of 34,837,741 templates per 29,970,545 events. Counts and coverage
+are reported. Authentication covers the sampled dependencies. A full
+scan of the operator's publication and its training seal is out of scope.
+
+Subset manifests, a deterministic test learner and an empty pending
+queue enable the ordinary direct importer. The sampler never loads the
+operator's optimizer. The independent reader and expanded control check
+the ordered stream and target decisions. Both compact layouts start
+from the same private input with one checker, 128 rows per block and two
+blocks per shard, subject to the shared byte budget. The pilot measures
+preview, installation, reopening, random points and pages, aggregates,
+full review, active receipts and donors, a second save and restoration
+of its complete ordered export. It avoids executing arbitrary archived
+programs. The next learner update is checked on each disposable copy
+with active support. With no support, donor, receipt and learning probes
+are unavailable.
+
+Compare discovery bytes including all shards, installed bytes through
+the next save, sampled peak extra allocation and individual CPU and wall
+times. Raw timing pairs contain wall and process CPU nanoseconds in that
+order. The summary reports median wall milliseconds. The growth estimate
+divides the difference between the two images by added occurrences. It
+includes template growth, origin differences, page rounding and shard
+boundaries. Use these measurements to refine capacity scenarios. Fixed
+costs, warm caches, sparse coverage and the small number of observations
+leave full migration duration, peak fit, sustained rates and adoption open.
+
+#### Local check of the combined command's storage stage, 2026-12-27
+
+The default sampler and both installed writers took 122 seconds together
+on the isolated CPU test run, including interpreter startup. The stopped
+input was the generated 2,048-event balanced control. The first sample
+covered 256 events across 45 generations. The second covered 478 events
+with the same 245 results. Both layouts matched the ordered control and
+each other through the second save, independent reopen and next update.
+
+| Events | SQLite discovery bytes | SQLite + Parquet discovery bytes | Shards | SQLite / hybrid review ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 2,650,112 | 2,158,592 | 1 | 214 / 1,349 |
+| 478 | 2,842,624 | 2,367,488 | 2 | 419 / 3,050 |
+
+The generated input shared one program structure and one compiled
+module. Real admission diversity, b-file lengths and filesystem latency
+can change both the timing and the size trade-off. Use the workstation
+samples to check those effects before drawing conclusions.
 
 ### Local CPU findings, 2026-12-26
 

@@ -706,15 +706,19 @@ def test_legacy_pilot_requires_same_mode_throughout(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure", "latency", "live", "hip", "hip-calibrate", "hip-trace", "hip-retry",
-                                  "invalid", "extra"])
+                                  "hip-combined", "hip-partial", "hip-managed", "invalid", "extra"])
 def test_podman_cpu_pilot(tmp_path, case):
+    import json
     import os
     import subprocess
+    import sys
+    import zipfile
 
     repo = Path(__file__).resolve().parents[1]
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     env = dict(os.environ, PATH=str(tmp_path)+os.pathsep+os.environ["PATH"], HOME=str(tmp_path),
-               OEIS_HIP_IMAGE="pinned" if case == "stale" else "", CASE=case, REVISION=revision)
+               OEIS_HIP_IMAGE="pinned" if case == "stale" else "", CASE=case, REVISION=revision,
+               REAL_PYTHON=sys.executable)
     podman = tmp_path / "podman"
     podman.write_text(r"""#!/bin/bash
 set -eu
@@ -726,6 +730,8 @@ case "$1" in
       echo sha256:abc
     elif [[ "$CASE" == stale ]]; then
       echo wrong
+    elif [[ "$5" == oeis-learn:storage-comparison ]]; then
+      exit 1
     elif [[ "$5" == oeis-learn:storage-pilot && ! -f $HOME/built ]]; then
       exit 1
     elif [[ "$CASE" == build && "$5" == oeis-learn:hip ]]; then
@@ -750,9 +756,12 @@ esac
     python = tmp_path / "python3"
     python.write_text(r"""#!/bin/bash
 echo "$*" >> "$HOME/calls"
+if [[ "$1" == -B ]]; then exec "$REAL_PYTHON" "$@"; fi
 if [[ "$2" == scripts.profile_storage ]]; then
     echo "running pilot"
     if [[ "$CASE" == failure ]]; then exit 23; fi
+elif [[ "$2" == scripts.storage_workstation && "$CASE" == hip-partial ]]; then
+    exit 17
 else
     echo '{"summary":true}'
 fi
@@ -762,6 +771,22 @@ fi
     args = {"latency": ["--latency"], "live": ["--live"], "hip": ["--hip-throughput"],
             "hip-calibrate": ["--hip-calibrate"], "hip-trace": ["--hip-trace"], "invalid": ["--typo"],
             "extra": ["--latency", "extra"]}.get(case, [])
+    combined = case in ("hip-combined", "hip-partial", "hip-managed")
+    if combined:
+        args = ["--hip-trace", "--compare-format6"]
+        archive = tmp_path/"oeis-state"
+        catalog = tmp_path/("managed catalog" if case == "hip-managed" else "oeis-corpus-001")
+        for name, files in (("oeis-state", ["archive.sqlite", "writer.lock"]),
+                            (catalog.name, ["inventory.sqlite", "snapshot.json"])):
+            folder = tmp_path/name
+            folder.mkdir()
+            for f in files:
+                (folder/f).touch()
+        if case == "hip-managed":
+            (archive/"launch.json").write_text(json.dumps(dict(
+                state=str(archive), history=str(archive/"history"), catalog=str(catalog))))
+        env.pop("OEIS_RUN", None)
+        env.pop("OEIS_CATALOG", None)
     if case == "hip-retry":
         args = ["--hip-calibrate"]
         for file in ("design.json", "raw.jsonl"):
@@ -776,12 +801,27 @@ fi
     if case == "stale":
         assert proc.returncode and "does not match" in proc.stderr and "run --rm" not in calls
         return
-    assert ("build --build-arg OEIS_CODE_REVISION=" + revision in calls) == (case == "build")
+    assert ("build --build-arg OEIS_CODE_REVISION=" + revision in calls) == (case == "build" or combined)
     assert "--userns=keep-id" in calls and "dst=/state" not in calls
     assert ("--device" in calls) == case.startswith("hip")
     for name in ("scripts", "tests"):
         assert f"src={repo}/{name},dst=/opt/oeis-learn/{name},readonly" in calls
     assert "PYTHONPATH=/opt/oeis-learn/tests" in calls
+    if combined:
+        assert "--target storage-comparison" in calls
+        storage, trace = [line for line in calls.splitlines() if " run --rm " in line]
+        assert f"src={tmp_path}/oeis-state,dst=/source,readonly" in storage
+        assert f"src={catalog},dst=/catalog,readonly" in storage
+        assert "--device" not in storage and "--network=none" in storage
+        assert "dst=/source" not in trace and "dst=/catalog" not in trace and "--device" in trace
+        assert calls.index("--compare /source /catalog") < calls.index("--trace-groups --accelerator hip --waves 240")
+        expected = 17 if case == "hip-partial" else 0
+        assert f"--pack {expected} 0" in calls and proc.returncode == expected, proc.stderr
+        work, = tmp_path.glob("oeis-storage-hip-trace.*")
+        with zipfile.ZipFile(work/"review.zip") as review:
+            assert json.loads(review.read("status.json")) == dict(storage_exit=expected, trace_exit=0)
+        return
+    assert "dst=/source" not in calls and "dst=/catalog" not in calls
     if case.startswith("hip"):
         assert proc.returncode == 0, proc.stderr
         assert "--runtime=crun run" in calls and "--device /dev/kfd" in calls and "--group-add=keep-groups" in calls
