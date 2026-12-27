@@ -148,6 +148,12 @@ publication and sampled row digests with the original attempt. For missing
 original entries or rejected b-file paths, `comparison/error.json` includes
 the entry and path. The full traceback stays in the local `comparison.log`.
 
+If Linux restricts process inspection, the comparison continues and prints
+a warning. Check `summary.<layout>.proc_gaps` in each case for affected
+devices, phases and sample counts. Open files that were already deleted
+may be missing from those peak measurements. The installed sizes and
+work checks use the files directly. Keep the usual container permissions.
+
 ## Check individual training operations
 
 Use the installed CPU wheel and the same isolated setup as the peak

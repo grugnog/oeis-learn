@@ -16,8 +16,15 @@ import tracemalloc
 from scripts.profile_report import process, storage_cut
 from scripts.profile_storage import open_deleted
 
+_PROC = Path("/proc")
 
-def _family(pid):
+
+def _family(pid, gaps):
+    if not os.access(_PROC/"thread-self/children", os.R_OK):
+        # Some Linux kernels omit the per-thread child lists altogether.
+        gaps.add("children_unavailable")
+        yield _PROC/str(pid)
+        return
     pending = [str(pid)]
     seen = set()
     while pending:
@@ -25,13 +32,20 @@ def _family(pid):
         if item in seen:
             continue
         seen.add(item)
-        proc = Path("/proc")/item
+        proc = _PROC/item
         yield proc
         try:
-            for file in (proc/"task").glob("*/children"):
-                pending.extend(file.read_text().split())
+            for task in (proc/"task").iterdir():
+                try:
+                    pending.extend((task/"children").read_text().split())
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except PermissionError:
+                    gaps.add("children_denied")
         except (FileNotFoundError, ProcessLookupError):
             continue
+        except PermissionError:
+            gaps.add("children_denied")
 
 
 def capture(roots, pid):
@@ -47,7 +61,8 @@ def capture(roots, pid):
             volumes[key] = dict(files=0, logical=0, allocated=0, categories={}, free=shutil.disk_usage(path).free)
     for row in volumes.values():
         row.update(deleted=0, vanished=cut["vanished"])
-    for proc in _family(pid):
+    gaps = set()
+    for proc in _family(pid, gaps):
         try:
             for info in open_deleted(proc, roots.values(), seen):
                 if str(info.st_dev) not in volumes:
@@ -61,6 +76,12 @@ def capture(roots, pid):
                     item["files"] += 1
         except (FileNotFoundError, ProcessLookupError):
             continue
+        except PermissionError:
+            # A child can temporarily deny /proc access during exec. Its open,
+            # unlinked files may be missed. Keep scanning readable siblings.
+            gaps.add("fd_denied")
+    for row in volumes.values():
+        row["proc_gaps"] = sorted(gaps)
     return volumes
 
 
@@ -77,14 +98,20 @@ def _sample(roots, pid, pipe):
         snapshot = capture(roots, pid)
         now = time.monotonic()
         if transition:
-            current = process(pid)[-1].get("write_bytes")
+            try:
+                current = process(pid)[-1].get("write_bytes")
+            except PermissionError:
+                current = None
         for label in ([phase, requested] if transition else [phase]):
             if label is None:
                 continue
             for device, sample in snapshot.items():
                 r = rows.setdefault(label, {}).setdefault(device, dict(
-                    first=sample, peak=sample, samples=0, min_free=sample["free"], max_deleted=0, max_gap_s=0))
+                    first=sample, peak=sample, samples=0, min_free=sample["free"], max_deleted=0, max_gap_s=0,
+                    proc_gaps={}))
                 r["samples"] += 1
+                for reason in sample["proc_gaps"]:
+                    r["proc_gaps"][reason] = r["proc_gaps"].get(reason, 0) + 1
                 r["last"] = sample
                 r["min_free"] = min(r["min_free"], sample["free"])
                 if label == phase:
@@ -338,6 +365,7 @@ def peak_summary(readings):
         conversion = max(n for name, n in peaks.items() if name not in ("save", "replay"))
         results[device] = dict(phases=peaks, conversion=conversion, next_save=peaks["save"],
                                through_replay=max(peaks.values()), initial=base,
+                               proc_gaps={k: r["proc_gaps"] for k, r in rows.items() if r.get("proc_gaps")},
                                peak_device_delta=start["first"]["free"]-min(r["min_free"] for r in rows.values()),
                                max_deleted=max(r["max_deleted"] for r in rows.values()),
                                max_gap_s=max(r["max_gap_s"] for r in rows.values()))

@@ -278,6 +278,42 @@ def test_installed_sizing_includes_small_files_and_both_commit_markers(tmp_path)
     assert data["recovery"]["allocated"] == sum(data["allocated"].values()) + (recovery/"learner").stat().st_blocks*512
 
 
+def test_peak_keeps_readable_siblings_when_proc_access_is_denied(tmp_path, monkeypatch):
+    from pathlib import Path
+    from scripts import storage_peak
+
+    if not Path("/proc/self/fd").is_dir():
+        pytest.skip("Linux scratch observer")
+    root, proc = tmp_path/"trial", tmp_path/"proc"
+    root.mkdir()
+    (root/"image").write_bytes(b"image")
+    for pid in ("1", "2", "3"):
+        task = proc/pid/"task"/pid
+        task.mkdir(parents=True)
+        (task/"children").write_text("2 3" if pid == "1" else "")
+    (proc/"2/fd").symlink_to("/proc/self/fd")
+    (proc/"thread-self").symlink_to(proc/"1/task/1")
+    monkeypatch.setattr(storage_peak, "_PROC", proc)
+    real_iterdir = Path.iterdir
+
+    def restricted(path):
+        if path in (proc/"3/fd", proc/"3/task"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", restricted)
+    with (root/"journal").open("wb") as scratch:
+        scratch.write(b"scratch")
+        scratch.flush()
+        (root/"journal").unlink()
+        row = storage_peak.capture({"trial": root}, 1)[str(root.stat().st_dev)]
+        assert row["proc_gaps"] == ["children_denied", "fd_denied"]
+        assert row["files"] == 2 and row["logical"] == len(b"image") + len(b"scratch")
+    (proc/"thread-self").unlink()
+    row = storage_peak.capture({"trial": root}, 1)[str(root.stat().st_dev)]
+    assert row["proc_gaps"] == ["children_unavailable"] and row["files"] == 1
+
+
 def test_peak_charges_open_scratch_once_and_keeps_simultaneous_totals(tmp_path):
     import os
     from scripts.storage_peak import capture, observe

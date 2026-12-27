@@ -149,8 +149,11 @@ def test_workstation_installs_both_layouts_and_keeps_raw_inputs_private(stopped_
     assert case["graph"]["missing"] == (0 if history else 5)
     assert case["positions"]["sampled"] == 5 and report["growth"] is None
     assert not sqlite["first"]["segment_count"] and parquet["first"]["segment_count"]
-    for row in (sqlite, parquet):
+    for name, row in case["arms"].items():
         assert row["peaks"] and len(row["second"]["copies"]) == 2
+        assert case["summary"][name]["proc_gaps"] == {
+            device: peak["proc_gaps"] for device, peak in row["peaks"].items() if peak["proc_gaps"]
+        }
         assert ("donor" in row["timing"]) == ("receipt" in row["timing"]) == history
         for key in ("point", "page", "aggregate", "review", "save", "restore", "restore_export"):
             assert row["timing"][key][0][0] > 0

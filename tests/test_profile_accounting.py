@@ -746,6 +746,30 @@ def test_retention_charges_pins_once_even_across_roles(tmp_path):
         cut(3)
 
 
+def test_peak_reports_a_denied_poll_even_when_the_peak_was_readable(monkeypatch):
+    from unittest.mock import Mock
+    from scripts import storage_peak
+
+    # The middle install poll is neither a boundary nor a high water mark.
+    pipe = Mock()
+    pipe.recv.side_effect = ["preview", "install", "save", "replay", None]
+    pipe.poll.side_effect = [True, False, True, True, True]
+    snapshots = [
+        {"disk": dict(allocated=value, free=1000-value, deleted=0,
+                      proc_gaps=["fd_denied"] if value == 30 else [])}
+        for value in (10, 20, 30, 40, 25, 25)
+    ]
+    monkeypatch.setattr(storage_peak, "capture", Mock(side_effect=snapshots))
+    monkeypatch.setattr(storage_peak, "process", Mock(side_effect=PermissionError))
+    storage_peak._sample({}, 1, pipe)
+    rows = pipe.send.call_args.args[0]
+    assert rows["install"]["disk"]["samples"] == 3
+    assert rows["install"]["disk"]["process_written_bytes"] is None
+    result = storage_peak.peak_summary(rows)["disk"]
+    assert result["proc_gaps"] == {"install": {"fd_denied": 1}}
+    assert result["through_replay"] == 30
+
+
 def test_observed_peak_preserves_baseline_through_retirement():
     from scripts.storage_peak import peak_summary
 

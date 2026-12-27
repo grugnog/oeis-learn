@@ -667,8 +667,32 @@ the same visible terms from a single-offset entry and its LFS b-file.
 Repeating the local comparison with a mixed catalog (963 LFS and 106
 inline b-file entries) took 80 seconds. Both layouts passed save, restore
 and replay on the same 256 and 478 events. The source archive and catalog
-remained byte-for-byte unchanged. Both workstation attempts stopped before
-the layout measurements. Use the
+remained byte-for-byte unchanged.
+
+The retry at `4e1880b9` matched the original publication and sampled row
+digests at both sizes. Each sample included five original Git entries.
+SQLite completed the 256-event case in 7.9 seconds including capture and
+control preparation. Its first discovery image and commit used 1,482,752
+bytes against 2,166,784 allocated in the sampled format-6 archive and
+lineage store (31.6% less). This excludes the learner, working copy,
+staging and second recovery point. The ordered export and expected roots
+matched. This single small sample leaves the full migration ratio open.
+
+During Parquet installation, Linux denied the peak observer access to a
+process's file descriptors. The observer exited and the next phase marker
+hit a broken pipe. There is no paired result from this attempt. The
+observer now records restricted descriptor or child-list access in
+`proc_gaps` per phase. It counts affected polls even between recorded
+highs. A poll at a phase boundary belongs to both adjacent phases.
+Peak deltas can miss unlinked files on affected devices. Errors reading
+the measured files still stop the comparison.
+
+In an isolated CPU run, Linux denied descriptor access on every poll
+and the kernel lacked per-thread child lists. Both layouts completed
+at 256 and 478 events. Each reported both gaps in all six phases.
+The work digests, first discovery allocation and total installed
+allocation after the next save agreed with the earlier local comparison.
+The samples cannot establish a complete peak. Use the
 [storage-only retry](quickstart.md#compare-real-format-6-samples-and-trace-hip)
 to measure the actual stopped samples.
 

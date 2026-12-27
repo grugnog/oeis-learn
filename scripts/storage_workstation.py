@@ -29,6 +29,7 @@ def _summary(case):
                            ratio_to_sample=first["discovery_bytes"]/case["source_bytes"],
                            installed_after_save=second["installed"]["allocated"],
                            shards=first["segment_count"], median_ms=wall,
+                           proc_gaps={d: p["proc_gaps"] for d, p in row["peaks"].items() if p.get("proc_gaps")},
                            peak_extra_bytes={d: p["through_replay"] for d, p in row["peaks"].items()})
     return result
 
@@ -80,6 +81,8 @@ def _comparison(output, root, state, catalog, size):
             result["elapsed_seconds"] = time.monotonic()-started
             _write(report, result)
             print(f"{name} {arm} | saved at {result['elapsed_seconds']:.1f}s", flush=True)
+            if any(p["proc_gaps"] for p in row["peaks"].values()):
+                print(f"{name} {arm} | incomplete /proc access, peak may miss open deleted files", flush=True)
 
         storage_peak.installed_cut(root, name, count, captured=True, reverse=name == "reuse", record=record)
         case["summary"] = _summary(case)
