@@ -435,6 +435,113 @@ actual device peaks, a new trained checkpoint and the intended growth
 horizon. Revisit the time projection with the operator before committing
 to a multi-day or unsupported run.
 
+### Direct references and exact template keys
+
+The installed CPU wheel `cde49ac2` repeated the [same three
+sources](#sizing-installed-format-6-samples), without an intermediate
+save. Each layout agreed with the independent input order and the other
+layout's complete work and next update. These are measurements of
+synthetic shapes. The inputs contain 1,069 results, 596 programs and
+no unreachable or missing dependencies. Keep the production layout open.
+
+**First discovery image**, allocated bytes. The columns include indexes,
+commit and required external files once. Gross and adjusted are equal.
+The allowance for new scientific evidence is zero.
+
+| Cut | Format 6 | SQLite | Ratio | SQLite with Parquet | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Balanced, 2,048 | 8,237,056 | 10,014,720 | 1.216 | 7,979,008 | 0.969 |
+| Skewed, 2,048 | 8,228,864 | 10,108,928 | 1.228 | 8,097,792 | 0.984 |
+| Reuse, 9,049 | 13,856,768 | 15,265,792 | 1.102 | 14,065,664 | 1.015 |
+
+On reuse, `61e237aa` took 34,316,288 and 33,067,008 bytes. Resolving
+originals from ordered occurrences and storing exact template keys
+once at `89f46453` cut these to 16,941,056 and 15,745,024. SQLite
+proposal keys then shrank from 2,863,104 to 1,617,920 bytes by using a
+local evaluation reference. The occurrence table and indexes fell from
+3,788,800 to 3,354,624. Including all related tables, the two final
+images were 55.5% and 57.5% smaller than the earlier candidates.
+Neither reached format 6 on this mix. The hybrid missed by 208,896 bytes.
+
+The extra 7,001 occurrences from balanced to reuse added **802.7**
+bytes each in format 6, **750.0** in SQLite and **869.4** with Parquet,
+including the associated growth in exact templates. Early compact
+SQLite was 2,924.7 bytes and the first normalized version was 936.1.
+The lower SQLite growth is encouraging. The hybrid has a smaller fixed
+cost on these shapes. Neither two-point slope estimates the effect of
+changing the number of distinct results, layout frequency, free pages,
+unsupported histories or long payloads. Do not extrapolate either to
+workstation capacity.
+
+**Whole trees and sampled peaks.** Installed bytes after the next save
+include rollback, both independent recovery copies and working files.
+The stage remains separate. Extra MiB start at the pre-preview allocation.
+Conversion includes initial preview, install, restored checks and reads.
+Save and replay are each relative to the same initial allocation.
+Do not sum peaks from different phases.
+
+| Cut | Stage bytes | Installed bytes after save | Conversion MiB | Save MiB | Through replay MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Balanced SQLite | 13,959,168 | 49,836,032 | 57.16 | 64.20 | 69.84 |
+| Balanced hybrid | 11,923,456 | 43,208,704 | 45.79 | 55.66 | 57.52 |
+| Skewed SQLite | 14,098,432 | 50,159,616 | 57.48 | 61.38 | 67.71 |
+| Skewed hybrid | 12,091,392 | 43,606,016 | 46.98 | 55.21 | 57.55 |
+| Reuse SQLite | 19,210,240 | 71,208,960 | 82.62 | 89.55 | 98.20 |
+| Reuse hybrid | 18,022,400 | 65,302,528 | 71.09 | 82.82 | 86.03 |
+
+For reuse, both installed totals include 17,371,136 bytes of rollback.
+The two recovery discovery images are 15,368,192 and 15,265,792 bytes
+for SQLite or 14,172,160 and 14,065,664 for hybrid. Learners bring
+their recovery allocations to 37,691,392 or 35,295,232. No recovery
+files were unassigned on either cut. Working files including sidecars
+cost 15,650,816 or 12,132,352 bytes. A reader pinned to an older
+generation adds only the physical files missing from the inventory.
+A hard link does not buy independent recovery.
+
+The sampler saw open unlinked files up to 249,856 bytes and gaps up
+to 181 ms. The free-space drop reached 98.23 and 86.59 MiB for reuse.
+The filesystem is shared and neither sampled bound is a guaranteed
+maximum. Full cost through the next save remains unqualified. See the
+[recovery comparison](recovery.md#five-saves-after-direct-import)
+for the effect of range sharing.
+
+#### Recheck after the query correction
+
+The [review query fix](import.md#correcting-the-full-review-scan) at
+`5ecdaf38` repeated the 9,049-event case without a schema change.
+SQLite used 15,261,696 allocated bytes, down one 4 KiB allocation.
+The hybrid image stayed at 14,065,664 bytes. The source remained
+13,856,768 bytes. The first SQLite sample had one allocation beyond
+the logical image length. Treat this difference as filesystem variation.
+After the next save, installed totals were 71,204,864 and 65,306,624
+bytes. Extra allocation peaked at 89.32 and 79.46 MiB through that
+save and 99.36 and 83.84 MiB through replay. The storage decision is
+unchanged.
+
+#### Large source preflight
+
+The repeated source at `cde49ac2` authenticated 401,000 events, 64
+representatives, 64 results and 64 programs, including 4,820 occurrences
+with unavailable rewrite history. The archive and lineage occupied
+223,477,760 and 151,552 bytes. The independent graph found no unreachable
+objects. The source is the [controlled synthetic fixture](import.md#source).
+
+The read-only SQLite estimate on the local volume found 4,134,068,224
+bytes free and reserved 413,406,823. Its available conversion budget
+at six copies was only 1,443 bytes per event after fixed costs.
+The simple dry-write model still projected a 32,311,469,152-byte
+central image. That scenario counts long repeated positions very
+conservatively and substantially overstates costs on smaller normalized
+fixtures. The estimate marked both conversion and next save **unknown**.
+It neither proves a disk failure nor establishes a safe upper bound.
+
+Only the source and preflight were run at that scale. No 401,000-event
+installation was attempted on the shared volume. Neither the measured
+9,049-event cut nor this estimate qualifies the missing two installations
+or the held-out workstation cuts. Use a separate volume with enough
+measured space for temporary growth and both recovery sets before
+attempting the larger direct comparison.
+
 ### Feasibility before choosing a layout
 
 An isolated CPU run used the existing staged importer, one worker and a

@@ -2,20 +2,55 @@
 
 ## Status on 2026-12-27
 
-**Keep format 6.** The [direct-import controls](import.md) establish
-source accounting, verified restart, installation, repacking and
-catalog reactivation on disposable CPU fixtures. **Both writers exceed
-format-6 allocation on the new samples.** Use compact SQLite to test
-a smaller representation of imported events. Production migration,
-selection and training changes remain on hold.
+**Keep the workstation on format 6.** The [latest direct
+imports](capacity.md#direct-references-and-exact-template-keys) cut
+candidate discovery bytes by 55–58% on the 9,049-event sample. Relative
+to the actual source, the hybrid was still 1.5% larger and SQLite was
+about 10% larger. Both small hybrid cases beat format 6, and SQLite added
+fewer bytes per extra occurrence than either alternative. The conclusions
+change with reuse. Neither layout has met the full storage, timing and
+recovery requirements for production. Preserve the stopped original,
+its complete dependencies and producer for rollback.
 
 | Decision | Evidence and remaining work |
 | --- | --- |
 | Writer | Both integrated writers passed the installed-reader and next-step tests. The native reader and range digests protect ordering and SQL publication. The reference checker still supplies decisions. Both layouts passed the [maintenance and activation checks](import.md#repacking-and-reactivation). Native proof preparation and release qualification remain open. |
-| SQLite and Parquet | [Compacting the active tables](import.md#compact-comparison) reduced installed allocation by 21.0–29.6% relative to the previous integrated builds. On the [9,049-event sample](capacity.md#first-discovery-image) hybrid saved 3.6% of one image versus SQLite. Both still cost over twice the corresponding format-6 discovery bytes. |
+| SQLite and Parquet | [Allocation by cut](capacity.md#direct-references-and-exact-template-keys) includes the commit marker, indexes and all shards. The hybrid used less space. All three full reviews took longer on the hybrid. The estimated new-evidence allowance was zero throughout. |
 | DuckDB | Optional read-only checks on frozen copies matched the SQLite reader, including pending cases and multi-origin support. Duplicate joins and stale inventories failed closed. Startup, scan and spill costs remain unmeasured. No runtime dependency or adoption. |
-| Recovery | Installed saves passed independent fallback, relocation, stopped profile capture and historical scoring across three generations. Test long-lived pins, repair and safe reclamation before rollout. |
+| Recovery | [Five-save measurements](recovery.md#five-saves-after-direct-import) support retaining standalone backups, serial rotation, full verification and two independent resume points. Range sharing saved steady space but increased peak save allocation. |
 | Release | The [v2 ledger](contracts/measurement.md#release-decision-record) rejects an incomplete, stale or substituted migration report. Its positive test uses constructed records. T082 requires a real, approved full conversion and cold restore, measured once and referenced by both training reviews. |
+
+## Current component decisions
+
+| Question | Observation | Decision |
+| --- | --- | --- |
+| Imported history | Linked occurrences, compact references and exact template keys remove repeated data. Ordered export, review, withdrawals, reactivation, scoring and the next update agreed on local fixtures. | Keep the direct candidates on disposable copies pending real-source sizing. |
+| Frequent operations | [64 measured pairs](import.md#operation-costs-after-normalization) reproduced the same work. Saves were faster on long repeated histories. Reads remained slower. Repeated learner updates cost 6–7% more CPU. | Keep the expanded control available. No training speed claim. |
+| Review | [Rechecking the 9,049-event sample](import.md#correcting-the-full-review-scan) after eliminating repeated scans took 10.71 s on SQLite and 55.46 s with Parquet. Both still exceed the earlier 5.50 s and 37.14 s. | Keep the indexed lookups. No storage allowance for the read regression. |
+| Additional visible result cache | Shared pages already avoided every repeated guest call. Another store increased initial screen cost by 0.4–0.9 ms. | Leave the extra cache out. See the [restart trial](live.md#visible-results-after-restart). |
+| Recovery | Both copies restored. Allocation increased by 6–9% at the incremental save peak in the split trial. | Hold the optional change under SC-006. Verify the entire prefix on each restore. |
+| Template counts | The [seed matrix](validation.md#held-out-synthetic-counts) passed 44 cells. Six actual-draw runs agreed on training and replay. | Exact by default. An estimate would lose exact new membership and can decrease. Require separate reporting approval. |
+| Other trials | Borrowed values and tensor hashing are shared by these CPU builds. Binary keys, reduced receipts, shared step headers and parallel writes use experimental declarations. | Keep a single normal creator. Build isolation, sustained comparisons and removal of rejected variants follow the existing gates. |
+
+### What is retained
+
+The compact import resolves original evidence, per-origin support and
+comparison ownership from ordered occurrences. It preserves available
+format-6 history, exact template keys, ties, withdrawals, failed
+qualifications, pending work, scoring and replay. A no-assignment
+failure with an explicit recognized terminal reason is the only
+candidate for dropping the original failure input. The trial commits
+a protected receipt and counters atomically. A conflicting retry still
+fails. An older failure or one without a known outcome keeps its bytes.
+
+All [36 retention checks](live.md#terminal-attempts-and-diagnostics)
+agreed on behavior and the next update. Reducing the failure payloads
+saved 753 compressed bytes and zero SQLite pages on this fixture.
+Optional visible examples can expire or be omitted. A reduced receipt
+cannot supply arbitrary diagnostic detail once the sample is gone.
+The examples are separate from the recovery set, with a 24-hour default
+and a 1 MiB hourly limit. Use `--attempt-sample-hours 0` to stop new
+samples. No credit for diagnostic savings was applied to SC-002.
 
 ## What the CPU timings establish
 
@@ -82,9 +117,9 @@ save. The complete 640-event exercise peaked at 123.55 MiB with the
 additional lookup index. The smaller repeated cut exposed sampling
 uncertainty of 2.34 MiB. Both runs support the same maintenance decision.
 
-## What drives storage now
+## Earlier storage costs before normalization
 
-The [new samples](capacity.md#sizing-installed-format-6-samples) reproduce
+At `61e237aa` the [synthetic samples](capacity.md#sizing-installed-format-6-samples) reproduce
 the observed position counts and vary sharing on stopped synthetic
 format-6 publications. They include exact template membership and the
 source indexes. Both installed writers matched the ordered records,
@@ -99,10 +134,10 @@ source added 803 bytes/event. SQLite added 2,925 and hybrid added
 3,038. The shared dictionary did not grow. Proposals, origin summaries,
 selection history, links and audits together cost **2,182 bytes per
 additional event** on either layout. The [table breakdown](capacity.md#marginal-cost-of-another-occurrence)
-points to duplicated relationships and indexes. Test storing each
-relationship once and using compact local keys before another layout
-comparison. Preserve public identities, verification, replay and every
-origin's separate withdrawal rights.
+pointed to duplicated relationships and indexes. The [subsequent
+comparison](capacity.md#direct-references-and-exact-template-keys)
+stores imported relationships once and uses local keys while preserving
+public identities, verification, replay and independent withdrawal.
 
 The larger case used an extra 162.29 MiB on SQLite and 154.93 MiB on
 hybrid through the next save. The measured review passes took 5.50
@@ -110,7 +145,7 @@ and 37.14 seconds respectively. These are [single observations](capacity.md#time
 with a fixed run order. Workstation fit, duration and real holdouts
 remain open. The current evidence does not justify a full run.
 
-## Individual training costs
+## Earlier individual training costs
 
 The [matched CPU comparison](import.md#individual-training-operations)
 uses each build's expanded publication as the control on the same
@@ -140,6 +175,26 @@ distinct histories still need attention. No sustained training rate or
 mature lookup guarantee follows from these operation counts.
 
 ## Installed validation
+
+The final installed CPU wheel at `5ecdaf38` passed the four scoping
+probes, the locked offline Rust workspace (135 tests), the PyO3 library
+configuration (25 tests), CLI and shell checks and an installed-guest
+run outside the checkout. With the optional DuckDB and PyArrow readers
+available, the full Python groups passed 1,272 parallel, 45 serial,
+one offline AMD compilation and five Triton interpreter checks, 1,323
+total. This includes recovery with 8,193 parked jobs. The only warning
+was Triton's future floating-point fusion default. No HIP work ran.
+
+The earlier installed build `549e3af0` passed the same groups before
+the full-review correction. The isolated experiments used the release
+wheel at `cde49ac2` and matching measurement drivers, with no concurrent
+suite or build. After the correction we reran both 9,049-event layouts,
+checked every work field against that earlier cut and repeated the
+full test groups. The smaller timing panels retain their original
+revision. See [local reproduction](quickstart.md#local-retention-and-recovery-checks)
+and [test group definitions](../../tests/README.md). These results
+cover the local part of T081. Its workstation and release conditions
+remain open.
 
 At `61e237aa`, the locked offline workspace passed 135 Rust tests and
 the PyO3-enabled library passed 25. The installed release wheel passed
@@ -183,6 +238,8 @@ release qualification, production migration and HIP runs remain on hold.
 Repeat the small direct chain on any replacement writer or layout.
 Verify full reporting, independent historical reads and rollback under
 the original producer. Before scaling, check the capacity model on
-representative cuts. The 401,000-event fixture and held-out cuts still
-need device measurements through the next save. Absolute time through
+representative cuts. The [401,000-event preflight](capacity.md#large-source-preflight)
+did not establish a safe installation margin on the local volume.
+Both full fixture installations and held-out cuts still need
+measurements through the next save. Absolute time through
 first cold restore remains unknown. T082 requires a separate decision.

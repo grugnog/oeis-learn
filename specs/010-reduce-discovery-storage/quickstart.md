@@ -13,8 +13,10 @@ It compares the same compact SQLite publication with either SQLite
 evidence or immutable Parquet shards. It includes active receipt,
 donor and replay checks. The [peak storage exercise](#observe-compact-saves-on-cpu)
 adds repack and catalog activation. The five-second probe is historical.
-The release CLI examples for compact migration, resume, diagnostic
-samples and the reporting transition describe future work.
+The staged compact CLI and reporting transition are available for
+disposable copies. Ordinary creation keeps exact templates, full failure
+receipts and two standalone backups. Diagnostic samples have independent
+retention. An operator decision is still needed for release.
 Do not run the comparison matrix or a production conversion from this guide
 while their prerequisites are outstanding.
 
@@ -161,12 +163,11 @@ Never give it the control output, a v1 stage or a previous approval.
 The [checked-position sample](capacity.md#checked-positions-in-the-stopped-source)
 informs fixtures. It cannot establish full-archive compression.
 
-## Validate the candidate after implementation
+## Validate the staged candidate on disposable copies
 
 The [read-only estimate](capacity.md) is available on this branch.
 Run the [layout comparison](contracts/measurement.md#sqlite-and-parquet)
-on two fresh disposable copies. The **resume** and **template-count**
-examples remain planned. Set `OLD` to a stopped format-6 fixture and
+on two fresh disposable copies. Set `OLD` to a stopped format-6 fixture and
 `CATALOG` to the authenticated target catalog. Supply the original catalog
 when required by the pinned migration options. Set `WORK` to a private directory with ample space.
 Use the same shell for subsequent steps.
@@ -176,7 +177,7 @@ Use the same shell for subsequent steps.
 scratch=$(mktemp -d "$WORK/storage-test.XXXXXXXX")
 new="$scratch/new"
 stage="$scratch/stage"
-args=(--state "$OLD" --catalog "$CATALOG" --destination "$new" --stage "$stage")
+args=(--state "$OLD" --catalog "$CATALOG" --destination "$new" --stage "$stage" --layout sqlite)
 oeis-learn migrate "${args[@]}" --estimate
 ```
 
@@ -231,7 +232,7 @@ oeis-learn run --catalog "$CATALOG" --state "$new" --device cpu --run-seconds 60
 ```
 
 For US3, test the [retention matrix](contracts/measurement.md#retention-comparison)
-on identical inputs. Run the future default and `--attempt-sample-hours 0`
+on identical inputs. Run the default and `--attempt-sample-hours 0`
 on separate disposable states. Advance a test clock, restart and remove
 the optional samples. Redeliver both an old failed attempt and a new
 failure receipt. An exact retry adds nothing and a changed delivery fails.
@@ -243,7 +244,7 @@ Pin a historical reader during cleanup, then repeat cleanup at the same cut.
 Verify no reachable bytes were removed, no further deletion occurs and a
 deliberately unreadable inventory prevents reclamation.
 
-## US6 — Check a reporting transition after implementation
+## US6 — Check a staged reporting transition
 
 Start a **separate** staged activation against the unchanged stopped
 fixture. Use the same `OLD`, `CATALOG` and private `WORK` as above.
@@ -276,6 +277,37 @@ duplicate-heavy continuation. Expect unchanged draws and exact statistics.
 Reject a same-count substitution, wrong approval or corrupt estimate.
 Check the [accuracy matrix](contracts/measurement.md#validate-bounded-reporting)
 independently. This change requires its own explicit approval.
+
+## Local retention and recovery checks
+
+Use a new private parent on Linux. Install the wheel and the same optional
+readers as in the sizing exercise. Keep measurements separate from tests.
+These commands generate their own disposable CPU fixtures. No access to
+a training save or GPU is required.
+
+```bash
+scratch=$(mktemp -d "$WORK/retention.XXXXXXXX")
+export PYTHONPATH="$PWD/tests${PYTHONPATH:+:$PYTHONPATH}"
+python -m fixtures.storage_variety "$scratch/accuracy" > "$scratch/accuracy.json"
+python -m fixtures.storage_variety "$scratch/draws" --confirm
+python -m scripts.profile_storage "$scratch/variety" --variety-trial --repeat 2 --draw-count 32 --history-keys 1024
+python specs/010-reduce-discovery-storage/screen_probe.py "$scratch/visible"
+python specs/010-reduce-discovery-storage/verification_probe.py "$scratch/verification"
+python -m scripts.profile_storage "$scratch/receipts" --retention-trial --repeat 4
+python -m scripts.profile_storage "$scratch/ranges" --range-trial --repeat 2 --copies 1 --updates 1
+OEIS_PHASE_TIMING=summary python -m scripts.storage_peak "$scratch/recovery" --cases recovery-1 recovery-8
+python -m scripts.storage_peak "$scratch/sizes" --cases balanced skewed reuse
+python -m scripts.storage_peak "$scratch/sizes" --summarize > "$scratch/accounting.json"
+```
+
+The seed matrix checks distinct counts against independent sets and
+registers. The visible probe compares a bounded store of completed
+visible answers with the existing worker caches. Neither can supply
+hidden qualification. The receipt trial requires identical ordered
+deliveries, training and retry behavior across nine settings. The
+range trials compare standalone recovery with two independent stores
+at the same logical cuts. Compare capture costs separately. Keep the
+full records private, including excluded or interrupted observations.
 
 ## US5 — Decide whether the candidate keeps pace
 

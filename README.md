@@ -152,6 +152,7 @@ can pin an older image with different defaults.
 | Solver processes, fixed | `--solver-workers 2` | `OEIS_SOLVER_WORKERS=16` |
 | Check workers, fixed | `--check-workers 2` | `OEIS_CHECK_WORKERS=12` |
 | Seconds per started solver fit | `--solver-fit-seconds 5` | `OEIS_SOLVER_FIT_SECONDS=5` |
+| Keep examples of fits with no assignment | `--attempt-sample-hours 24`, set to `0` to disable collection | `OEIS_ATTEMPT_SAMPLE_HOURS=24` or pass `--attempt-sample-hours H` |
 | Maximum programs sampled together | `--proposal-batch-size 64` | `OEIS_PROPOSAL_BATCH_SIZE=64` |
 | Maximum examples per update (8, 16 or 32) | `--training-batch-size 8` | `OEIS_TRAINING_BATCH_SIZE=32` |
 | [Matching other sequences](#matching-other-sequences) | Every fit against all visible prompts | Same |
@@ -557,7 +558,20 @@ Preserve the whole stopped directory, including `recovery/pages/`.
 `cache.sqlite` and `executions.sqlite` are disposable. Progress logs go in
 `progress/` when enabled.
 
+The optional `attempt-samples/` directory contains private diagnostic
+examples. Only visible inputs are sampled, at most once per solver and
+failure reason per minute, within a shared 1 MiB budget per UTC hour.
+Each example keeps its original expiry when you change the setting.
+Cleanup runs while the writer is active. Disabling collection leaves
+durable counts, replay and checkpoints intact. You can omit this
+directory when copying a stopped run.
+
 ### Format boundary
+
+The [compact storage trials](specs/010-reduce-discovery-storage/quickstart.md)
+use disposable copies. Keep the original format-6 workstation save and
+producer intact pending storage and recovery qualification. Do not
+chain conversions through an intermediate archive.
 
 Use [preview and migration](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore)
 on a stopped format-6 source with its matching catalog. Keep the source,

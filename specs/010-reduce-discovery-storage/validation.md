@@ -756,6 +756,54 @@ This calibration example leaves the independent SC-010 matrix and
 approval requirements intact. A different estimator requires a version
 change and fresh validation.
 
+### Held-out synthetic counts
+
+On CPU wheel `cde49ac2` the installed observer passed all 44 cells.
+For every size each of four streams used the same distinct keys in
+100 independent seeds (31,000–31,099). The unique stream, four copies
+per key, ten draws per key with a hot first key, and a seeded shuffle
+agreed on every register, estimate and restored byte. All 100 seeds in
+**each** stream met the 3% error criterion at every size. The empty
+stream was exactly zero. The table reports the worst case in each
+stream, which was identical across the four.
+
+| Distinct | Largest absolute error | Largest snapshot plus metadata, bytes |
+| ---: | ---: | ---: |
+| 0 | 0 | 33,146 |
+| 1 | 0 | 33,146 |
+| 32 | 0 | 33,147 |
+| 100 | 2 | 33,148 |
+| 1,000 | 11 | 33,149 |
+| 10,000 | 94 | 33,150 |
+| 80,000 | 1,314 | 33,150 |
+| 110,000 | 2,371 | 33,151 |
+| 113,500 | 2,459 | 33,151 |
+| 120,000 | 1,496 | 33,151 |
+| 1,000,000 | 12,694 | 33,152 |
+
+Reproduce from the checkout with the installed wheel. Keep the raw
+observations private. This is an accuracy check, so separate processes
+may handle independent seeds. Stop it before measuring time.
+
+```bash
+PYTHONPATH="$PWD/tests" python -m fixtures.storage_variety "$work/accuracy"
+```
+
+Each draw enters the native observer, including duplicates. A separate
+set verifies the population and a Python reference recomputes register
+values. The reducer rejects duplicate seeds and changed draw counts.
+The measured payload excludes file allocation and database overhead.
+A separate run of `python -m fixtures.storage_variety "$work/draws" --confirm`
+used seed 48023 and the installed CPU proposer to record 96 independent
+submissions, including 40 failed fits and 30 distinct new keys. The
+exact run performed 98 optimizer steps. A fresh observer consumed the
+recording in order, including duplicate keys and the nine historical
+strings. Its state matched the independent registers after restoring
+at both the halfway and final cuts. Both reported 39 at the end. This
+held-out stream is locally generated. It supplies no distribution or
+timing claim for a workstation archive. Continue exact counting by
+default.
+
 ## Isolate proposal variety costs
 
 Use a disposable directory with the installed CPU wheel for the comparison.
@@ -786,6 +834,30 @@ recovery and observer bytes. Leave unavailable figures unknown.
 Keep the complete `variety.jsonl` private. This is an isolation experiment.
 Neither the small fixture nor the reference-oracle tests qualify the
 estimator or authorize changing the reporting method on an existing run.
+
+### Matched independent draws
+
+At `cde49ac2` the six isolated CPU processes used 1,024 seeded
+templates plus nine legacy strings and the same 32 independent
+submissions. There were 21 failed fits and 34 updates per process.
+All three paths matched the complete draw and fit trace, both save
+boundaries, failure receipts, resumed learner and next update in both
+orders. Exact membership finished at 1,049. Time is wall milliseconds
+in forward / reverse order. Observer probing is included in training.
+The save column sums both pauses.
+
+| Observer | Probe | Training outside saves | Saves | Restore | Work image bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original exact | 6.46 / 2.29 | 4,635 / 4,297 | 431 / 445 | 233 / 290 | 1,179,648 |
+| Compact exact | 5.40 / 3.18 | 4,421 / 4,542 | 470 / 416 | 376 / 265 | 1,036,288 |
+| Estimated | 0.10 / 0.18 | 4,531 / 4,772 | 454 / 478 | 233 / 303 | 987,136 |
+
+The bounded observer took 33,089 serialized bytes in this period. It
+eliminated exact promotions on this disposable run. It did not show a
+stable training advantage. The compact exact table also kept all keys
+and had a smaller image. The timing varies enough to preclude a speed
+decision. Exact historical keys, earlier summaries and first publication
+remain required even for an approved new reporting period.
 
 ## Local decision
 

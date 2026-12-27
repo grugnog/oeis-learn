@@ -4,8 +4,10 @@ The proposed operator path goes directly from a stopped Spec 007
 format-6 publication to a new Spec 010 save. Keep the original and its
 reader for rollback. The [reference commands](../../../README.md#format-boundary)
 and [existing estimate](../capacity.md) support controls on disposable
-copies. Compact import, committed resume and the reporting transition
-remain planned. A production migration needs explicit authorization.
+copies. Specify `--layout sqlite` or `--layout parquet` on a fresh staged
+preview to use the compact trial. The latter needs PyArrow. Repeat the
+same options to resume. Omission on apply uses the approved geometry.
+A production migration needs explicit authorization.
 
 ## Operations
 
@@ -13,9 +15,9 @@ remain planned. A production migration needs explicit authorization.
 | --- | --- |
 | `migrate --estimate` | Read-only capacity assessment. Use the same paths and settings as preview. Bound scratch use and remove private samples. Produce no stage or approval. |
 | `migrate --preview --stage PATH` | Prepare a fresh private stage. Check capacity first. A complete preview returns the digest, impacts, blockers and storage report. |
-| `migrate --preview --stage PATH --resume` | New explicit continuation of a compatible incomplete stage. Validate pins, committed chunks and free space before proceeding. |
+| `migrate --preview --stage PATH --resume` | Explicit continuation of a compatible incomplete stage. Validate pins, committed chunks and free space before proceeding. |
 | `migrate --apply DIGEST --stage PATH` | Recheck approval and inputs, install only sealed bytes, verify in a fresh process and atomically activate. An exact retry does no duplicate work. |
-| `migrate --template-count estimated` | Proposed opt-in change to the distinct independent-template statistic on a new staged activation. Include it in estimate, preview, resume and apply. Reject it with unstaged activation, ordinary maintenance or an old approval. Omission preserves the source method. |
+| `migrate --template-count estimated` | Opt-in trial change to the distinct independent-template statistic on a new staged activation. Include it in estimate, preview, resume and apply. Reject it with unstaged activation, ordinary maintenance or an old approval. Omission preserves the source method. |
 
 Keep `--workers`, `--previous-catalog`, archive-transfer settings, JSON
 stdout and optional progress on stderr. Require a staged conversion and

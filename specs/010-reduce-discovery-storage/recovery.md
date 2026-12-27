@@ -45,7 +45,8 @@ newest commit.
 | Binary delivery receipts | Disposable trial from `a315a5d9` and `0dd91ce0` | Measure ordinal, index, retry and damage costs alone |
 | Shared learning boundary | Disposable trial from `0dd91ce0` | Verify ordered prefix, withdrawals and support in isolation |
 | Parallel range writing | Disposable trial from `7c081f98` | Compare one and two writers on the same layout and recovery cut |
-| SQLite blocks and indexed Parquet segments | Planned [direct import comparison](plan.md#layout-decision) | Test tampering, truncation, relocation, interrupted commit, first cold restore and ordinary read parity on each layout |
+| SQLite blocks and indexed Parquet segments | Both passed small installed-copy parity, tampering, interruption, relocation and recovery tests | Complete [representative sizing](capacity.md) before selection |
+| Version 2 range manifests | Disposable split recovery on both layouts | Charge backup, copy, verification, older scoring assets, maintenance and peak scratch to the same cut |
 | Two immutable stores | Required for a split layout, tested during import and Phase 3 | Include each replica at peak. Exercise [orphan handling](contracts/storage.md#external-segment-publication), independent damage and pinned cleanup |
 
 The ordinary creator has no trial marker. Experimental layouts use an
@@ -55,6 +56,33 @@ boundary. Keep original digest verification on both paths. A future
 selected version gets one creator. Retain verified readers and remove
 unselected creation paths after the decision.
 
+## Independent range stores
+
+The split trial captures the working cursors for receipts, verdicts,
+comparisons, rewrites and training steps from the frozen backup. The
+external evidence inventory binds its final ordered event to the same
+save. Recovery checks both boundaries and the full image digest, then
+rechecks ledger, roots and steps. Readers resolve an ordered list of
+64 KiB ranges from a single store. The working cursors are positions,
+never event counts. A gap in row IDs cannot omit an event.
+
+The next writer chooses the store opposite the verified fallback, even
+after an interrupted generation. An immutable range may be reused within
+that store only. Even identical images get two manifests. The writer
+syncs files and directory entries before publishing a marker and checks
+the reconstructed digest against the frozen backup. Reclamation waits
+for readers and verifies retained manifests. The fault tests interrupt
+writes, rotation and cleanup, damage one copy and relocate a stopped
+tree. Loss of a range can invalidate other historical images in that
+store. Keep a separate physical backup.
+
+This approach shares unchanged ranges between saves while preserving
+indexed queries in the working database. It still scans the complete
+backup on every save, and a cold open expands it into scratch. No row
+is removed from the working database on the strength of a cursor alone.
+An immutable copy avoids rewriting unchanged bytes. It does not remove
+the cost of reading them.
+
 ## Validation order
 
 1. Run `tests/test_paired_recovery.py`, `tests/test_review_recovery.py`,
@@ -63,8 +91,9 @@ unselected creation paths after the decision.
    Verify a cold moved copy, including older scoring exports, and damage
    each recent learner in isolation. Count both physical allocations.
 2. Keep the reference and T022 hold. Candidate timing, a production
-   migration and deployment still require separate authorization. The
-   existing CPU regression tests exercise correctness only.
+   migration and deployment still require separate authorization. Isolated
+   CPU operation and recovery measurements on disposable copies are
+   authorized. They cannot qualify sustained training.
 3. After timing is authorized, isolate build changes first. Then compare
    each single layout against the same control. Check write failure, stale
    references, full disk, independent fallback, post-save learning and
@@ -73,3 +102,128 @@ unselected creation paths after the decision.
    [release inventory](contracts/measurement.md#release-decision-record).
    Require the mandatory portability guarantee even if backup savings
    miss SC-006. Keep an inconclusive result visible and retain the control.
+
+## Five saves after direct import
+
+CPU wheel `cde49ac2` used the same 64-event stopped format-6 input in
+four independent installations for each workload. Each interval added
+one or eight optimizer updates. All five checkpoints, ordered steps,
+membership roots, resumed RNG and next update agreed within each
+workload. Both rates used the reverse layout order of the other run.
+The resulting last step was 7 or 42, including the original two steps.
+The driver reopened the latest pair, checked historical scoring during
+cleanup, verified a second cleanup reclaimed nothing, then required
+the previous complete pair. Separate fault tests damage the latest
+copy, interrupt writes and cleanup, and hold a reader pin.
+
+All sizes are allocated MiB. **Pair** is the two newest complete
+recovery sets, including learners, manifests and any external shards.
+**Recovery** includes older files under the recovery directory.
+**Installed** includes the complete installed tree. These columns
+overlap. **Save growth** is the largest observed increase above each
+save's own opening allocation. **Peak** is the simultaneous sampled
+total across the source, stage, installed and scratch paths through
+reopen. It excludes the catalog. Maximum observation gaps were 38–97 ms.
+A short allocation may escape observation.
+
+| Updates | Evidence and recovery | Pair | Recovery | Installed | Save growth | Peak |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | SQLite standalone | 9.602 | 15.117 | 23.688 | 6.391 | 47.199 |
+| 1 | SQLite split | 7.852 | 13.098 | 21.668 | 6.922 | 45.512 |
+| 1 | Parquet standalone | 9.398 | 14.773 | 23.211 | 6.160 | 46.516 |
+| 1 | Parquet split | 7.672 | 12.793 | 21.230 | 6.543 | 44.680 |
+| 8 | SQLite standalone | 9.652 | 15.203 | 23.797 | 6.414 | 48.777 |
+| 8 | SQLite split | 7.875 | 13.141 | 21.734 | 6.961 | 47.047 |
+| 8 | Parquet standalone | 9.449 | 14.855 | 23.316 | 6.199 | 48.066 |
+| 8 | Parquet split | 7.691 | 12.836 | 21.297 | 6.574 | 46.242 |
+
+Times below are wall milliseconds. Save is the median of five, followed
+by one new runtime open, one fallback read and one full maintenance pass.
+The runtime and database handles are fresh. The OS file cache was not
+flushed. Neither these single reads nor the save timings establish a
+speed ranking on the shared VM.
+
+| Updates | Evidence and recovery | Save | Open | Previous | Cleanup | Range bytes written / reused |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | SQLite standalone | 465 | 362 | 105 | 1,426 | 964,238 / 1,038,804 |
+| 1 | SQLite split | 388 | 299 | 92 | 1,522 | 1,736,449 / 1,311,378 |
+| 1 | Parquet standalone | 367 | 242 | 86 | 825 | 819,078 / 685,637 |
+| 1 | Parquet split | 510 | 306 | 101 | 938 | 1,359,014 / 942,147 |
+| 8 | SQLite standalone | 518 | 357 | 128 | 1,429 | 995,691 / 1,032,888 |
+| 8 | SQLite split | 430 | 359 | 106 | 1,203 | 1,772,837 / 1,318,065 |
+| 8 | Parquet standalone | 362 | 270 | 91 | 982 | 850,474 / 679,718 |
+| 8 | Parquet split | 450 | 262 | 96 | 1,485 | 1,402,580 / 942,153 |
+
+Range counters cover compressed writes and existing ranges found by the
+writer. Standalone still compresses older saves. Both paths first write
+a complete SQLite backup. Every arm wrote 17,638,625 learner bytes and
+4,641,780 scoring bytes. In each Parquet arm, the separate evidence
+writer copied 25,751 bytes and reused 103,004. These counters cover file
+contents. Disk allocation and temporary space are in the first table.
+
+Across the five saves per arm, SQLite backup took 48–114 ms, learner
+hashing 18–43 ms and bundle sync 12–25 ms. Reading and verifying the
+prior, fallback and new images took 696–1,718 ms in total per arm.
+Range archiving added 120–234 ms plus 29–61 ms for range verification.
+Independent verification dominates copying in these tests. The condition
+for a further native range writer (T064) was absent.
+
+**Keep standalone.** Split saved 1.98–2.06 MiB after five saves but
+raised the observed incremental peak by 6.0–8.5%. SC-006 requires a
+30% reduction. Neither compression nor reuse eliminates temporary
+coexistence of the backup and new ranges. T066's local comparison
+supplies no basis for replacing the default. Reproduce with the
+[recovery commands](quickstart.md#local-retention-and-recovery-checks).
+
+### One writer or two
+
+The matching live exercise held binary keys and a shared step header
+fixed. It used 80 arrivals and 10 updates over five saves per run.
+The three processes ran in forward and reverse order. Each verified
+all five markers, both current learners and the same direct first and
+last step, chain, training, RNG and replayed roots. The two-writer
+variant parallelizes only range compression and sync. The owner still
+orders the manifest.
+
+| Layout | Recovery MiB, forward / reverse | Median save ms | Slowest save ms | Range archive ms, sum | Restore ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Standalone | 13.65 / 13.66 | 262 / 395 | 293 / 499 | 78 / 140 | 208 / 422 |
+| Split, one writer | 11.27 / 11.29 | 306 / 469 | 410 / 567 | 199 / 219 | 223 / 356 |
+| Split, two writers | 11.27 / 11.27 | 466 / 490 | 553 / 765 | 155 / 214 | 308 / 367 |
+
+Two writers cut range time by 44 ms in one order and 5 ms in the
+other, while median and worst save times rose in both. Wall time for
+the control went from 4.41 to 8.42 s across orders. This instability
+precludes a throughput claim. Keep serial rotation. The comparison
+uses the common CPU fixture and phase counters. The unrelated profile
+recovery utility in `scripts/profile_recovery.py` repairs interrupted
+profiler output and has no role in training checkpoint construction.
+
+### Constant new work with growing history
+
+The [verification probe](verification_probe.py) applied one new step
+after a history of 63, 511 or 4,095. Each original and shared boundary
+used identical draws and a zero aggregate baseline. A Python reader
+recomputed ordered step hashes, bound each reference to its verdict,
+proposal and weight, and checked both the parent and final digest.
+It held the two fixture supports in memory and fetched one or 128
+steps per batch. Native verification additionally reconciles the
+baseline, usage, membership and revocations. All three paths rejected
+a changed first step at every cut. The native checker verified the
+repaired history again after rollback.
+
+| Steps | Boundary | Native full ms | One row ms | 128 rows ms |
+| ---: | --- | ---: | ---: | ---: |
+| 64 | Original | 0.960 | 0.280 | 0.248 |
+| 64 | Shared | 0.794 | 0.389 | 0.300 |
+| 512 | Original | 2.469 | 2.223 | 2.147 |
+| 512 | Shared | 1.474 | 2.028 | 1.925 |
+| 4,096 | Original | 8.860 | 24.140 | 21.102 |
+| 4,096 | Shared | 8.721 | 22.384 | 22.398 |
+
+Medians are process CPU over eight alternating rounds after a warm-up
+on `cde49ac2`. These calls isolate the history inside an image from
+the other save costs above. Batching the independent reader cannot
+justify trusting a previous prefix. Keep the native verifier and
+the complete walk. A shorter trusted-prefix scheme would need its
+own protection against damage to old support or membership.

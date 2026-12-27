@@ -1179,6 +1179,128 @@ medians in parentheses. Each row has 80 calls per arm and workload.
 For storage, see the [installed sample measurements](capacity.md#sizing-installed-format-6-samples).
 Keep the original operator save and the independent timing holds.
 
+## Repacking after normalization
+
+The installed wheel at `cde49ac2` repeated both repacks and the separate
+longer catalog activation on three fresh SQLite cases. Images are the
+sum of the two uncompressed work files in KiB. The last three columns
+are lower bounds in extra allocated MiB above the initial source cut
+through each operation. They count both retained repack predecessors,
+stage, rollback and scratch while present.
+
+| Original events | Reusable / pending | Images initially → first → second | Pending after extension | Next save | Two repacks | Activation |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 64 | 64 / 0 | 2,536 → 2,524 → 2,524 | 128 | 26.77 | 57.81 | 82.82 |
+| 640 | 640 / 0 | 3,312 → 3,276 → 3,276 | 704 | 28.59 | 64.21 | 90.81 |
+| 301 | 300 / 1 | 5,256 → 5,224 → 5,224 | 302 | 26.12 | 66.74 | 95.18 |
+
+The first two exercise 5,000 positions. The third includes a non-reusable
+event. The extended catalog adds obligations for live origins as well as
+old records. Both repacks retained the new learner version and generation,
+and all installations reconciled to their own preview. The longest
+sample gap was 145 ms. Repeat compaction after the first pass offered no
+additional saving. Retaining the original cut for rollback dominated
+the gain from reclaiming 12–36 KiB of free pages.
+
+## Operation costs after normalization
+
+We ran [the same probe](operation_probe.py) on `cde49ac2` against the
+expanded control in that wheel. The two independent panels each used
+16 measured pairs per case with eight in each order after one warm-up.
+A second CPU core was selected for the entire repeat. Runs were serial.
+All 64 measured pairs matched their import, inputs after eviction,
+ordered lookups, publication, receipts and learner checks. No outliers
+were dropped. Disk, solver and worker throughput are outside this test.
+
+Numbers are median paired process CPU ratios, compact / expanded.
+The second column in each case shows the first and repeat panels,
+separated by a slash. The earlier ratios use `61e237aa` with its own
+expanded control. The intake row sums ten enqueues, twenty publications
+and ten refresh calls per arm. A review miss clears only the compressed
+block cache.
+
+| Operation | Distinct earlier | Distinct now | Repeated earlier | Repeated now |
+| --- | ---: | ---: | ---: | ---: |
+| Warm review | 2.24 | 2.53 / 2.25 | 1.18 | 1.28 / 1.29 |
+| Evicted review | 5.06 | 4.53 / 5.17 | 2.01 | 2.10 / 1.91 |
+| Receipt | 1.33 | 1.77 / 1.59 | 1.30 | 1.47 / 1.53 |
+| Donor | 1.35 | 2.15 / 1.91 | 1.33 | 1.78 / 1.75 |
+| Publication | 1.01 | 1.14 / 0.99 | 1.01 | 1.04 / 1.05 |
+| Combined intake | 0.98 | 1.17 / 0.99 | 0.99 | 1.00 / 1.02 |
+| Learner update | 0.97 | 0.91 / 1.00 | 1.01 | 1.06 / 1.07 |
+| Save | 1.04 | 0.98 / 1.02 | 0.49 | 0.53 / 0.44 |
+
+In the repeat panel, warm and evicted compact review calls cost
+0.459 and 0.672 ms on distinct histories versus 0.202 and 0.135 ms.
+The corresponding 95th percentile wall times were 1.216 and 1.747 ms
+versus 0.764 and 0.351 ms. For repeated histories compact receipt
+and donor CPU medians were 0.931 and 0.731 ms versus 0.618 and 0.432 ms.
+The wall tails were 2.305 and 1.875 ms versus 1.529 and 1.098 ms.
+CPU times here use the median of per-pair means. Tails pool individual
+calls using nearest rank. Save tails have just 16 samples per panel.
+
+The new joins eliminate repeated payloads. They also reconstruct the
+selected origin and its evidence for each lookup. The follow-up narrowed
+donor queries to the requested structure and supplier, reused an already
+checked receipt binding, and used an integer evaluation reference.
+The intermediate `89f46453` receipt and donor ratios were 1.82 and 2.30
+on distinct, 1.52 and 1.63 on repeated. Neither change consistently
+closed the read gap. Retain independent source checks. Avoid a cache
+that can return an origin after withdrawal.
+
+The first panel's 17% distinct intake penalty fell to 1.02 and 0.99
+in the two repeat orders. Repeated saves were faster in both orders
+of both panels (ratios 0.78, 0.41, 0.43, 0.46). The repeated update
+penalty persisted in all four orders (1.05–1.07). In the repeat,
+its CPU medians were 38.86 and 41.85 ms and its wall tails 53.84 and
+55.38 ms. This includes the optimizer. Attribution to a specific
+lookup needs a narrower measurement. Keep the regression visible.
+Do not infer an overall training gain or rank the layouts from these
+component tests.
+
+On the [larger synthetic cuts](capacity.md#direct-references-and-exact-template-keys),
+the SQLite / hybrid full review took 9.23 / 18.27 s for balanced,
+7.13 / 18.78 s for skewed and 117.22 / 140.83 s for reuse. On reuse,
+preview was 209.11 / 205.41 s, installation 30.43 / 28.17 s, reopen
+1.89 / 2.87 s and save 0.99 / 0.94 s. Each is one observation on a
+shared host, with no claim of a cold OS cache. The hybrid saved
+allocated bytes and imposed a material read cost.
+
+### Correcting the full review scan
+
+Point reads alone missed a severe regression. At `cde49ac2` a full
+SQLite review took 117.22 s, up from 5.50 s at `61e237aa`. Explaining
+the exact native page statements on bundled SQLite 3.54.1 showed a
+scan of the occurrence table for **each row** on the nullable side of
+a self join. The join evaluated even when the row had no separate
+comparison owner. The origin query could also build a temporary index
+over the entire selection view once per page.
+
+At `5ecdaf38` a scalar lookup uses the existing unique expression
+index on public identity. A bound proposal parameter searches both
+parts of the selection view for eligible links. It preserves review
+selection precedence and the fallback to the live rewrite. The
+installed-copy regression test explains the native statements and
+rejects the two scans. No index, table or retained byte was added.
+
+The 9,049-event case was rebuilt separately from format 6 for each
+layout, with the same source graph and oracle. Every work field
+matched across revisions and layouts, including ordered export,
+points, pages, selected donors, review digest and the next update.
+The first four columns report elapsed seconds. The final column
+contains the process CPU used by full review.
+
+| Layout | Preview | Install | Reopen | Full review | Review CPU s, before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SQLite | 154.58 | 28.31 | 1.96 | 10.71 | 117.03 → 10.66 |
+| SQLite with Parquet | 186.54 | 38.56 | 2.58 | 55.46 | 139.21 → 50.72 |
+
+This is one full repeat per layout. The plan change and identical
+work support eliminating the repeated scan. Between-run variability
+precludes a precise speedup claim. Both final reviews still cost more
+than [the earlier layouts](capacity.md#time-and-scale-sensitivity).
+The prior 2,048-event times above predate this correction.
+
 ## Remaining evidence
 
 T022 still holds training comparisons and selection. Qualify the release

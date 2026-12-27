@@ -133,3 +133,92 @@ also isolates the active interval and peaks observed inside each routine
 save. A null peak means the poll missed the save. Independent device
 deltas include unrelated activity. Neither observation proves a true
 instantaneous maximum or identifies every child scratch file.
+
+## Visible results after restart
+
+Run `PYTHONPATH="$PWD/tests" python specs/010-reduce-discovery-storage/screen_probe.py "$work/screen"`
+against a fresh directory. At `cde49ac2`, 12 alternating pairs per case
+compared the existing shared execution pages with a second persistent
+result in an 8 MiB tested cache. Each result packs survivors into groups
+of up to 64. The comparison includes visible answers, order and origin
+scores. Restart here reopens the stores and index in the same process.
+One first-use compilation outlier remains in the observations.
+
+| Matches | Initial CPU µs, existing / added | Warm CPU µs | Reopened CPU µs | Added logical bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 1,727 / 2,154 | 300 / 36 | 442 / 128 | 4,678 |
+| 1 | 1,612 / 2,491 | 222 / 22 | 375 / 108 | 1,940 |
+| 0 | 1,715 / 2,294 | 244 / 25 | 371 / 117 | 2,115 |
+
+These are medians of first calls and eight repeats per first opening.
+Every initial screen used 15 guest calls. All subsequent screens used
+zero on both paths. The extra record skips match construction at a
+cost of about 0.4–0.9 ms on the initial miss. It would take several
+repeat requests per key to repay that cost, depending on fan-out.
+SQLite allocation and eviction could raise it further. Production reuse
+at the same complete key is unknown. Retain shared execution without a
+second durable screen. The cross-process test also checks that shared
+answers cannot grant credit to a different recipient.
+
+## Terminal attempts and diagnostics
+
+Run the [receipt comparison](quickstart.md#local-retention-and-recovery-checks)
+in a new private directory. The final comparison used four independent
+rounds at `cde49ac2`, two in each order, one fresh process at a time.
+An earlier eight-case pass changed keys and payloads together. The
+nine-case pass below adds a binary-key control retaining full failures.
+Only the latter pass is used here.
+
+Six unique deliveries included three failed attempts, two with known
+terminal outcomes. The other three were runnable, including a miss and
+shared origins. The fixture retries both a failure and a fit, changes
+the outcome or input under a reused identity, reopens its save and
+checks subsequent learning. Independent code reconstructs the delivery
+bytes and evaluates the visible and qualification work. Source and work
+digests agreed across all 36 runs. No disabled, inaccessible or full
+store accepted a new sample. No expired sample was returned. Cleanup
+was idempotent in all nine cases.
+
+CPU medians are milliseconds for the local operations. Read checks
+include offers, verdicts, reviews, counts and steps on the reopened
+database. Restore includes a new runtime. Wall maxima are the slowest
+of four observations, too few to estimate a stable tail. Peaks are
+median sampled allocated MiB for the disposable state.
+
+| Setting | Admit | Retry | Read | Save | Restore | Cleanup | Max wall ms, admit / save / restore | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Text keys, full payloads | 9.60 | 6.13 | 6.54 | 69.96 | 124.13 | 0.12 | 21 / 92 / 329 | 6.02 |
+| Binary keys, full payloads | 10.03 | 5.61 | 3.90 | 67.75 | 146.49 | 0.09 | 11 / 106 / 363 | 5.96 |
+| Reduced, capture off | 10.30 | 3.91 | 3.81 | 55.60 | 118.79 | 0.09 | 12 / 90 / 269 | 6.14 |
+| Reduced, 24 h | 11.14 | 4.20 | 4.42 | 54.54 | 114.91 | 0.58 | 14 / 77 / 474 | 6.07 |
+| Changed to 31 h on restart | 11.46 | 4.14 | 4.52 | 67.16 | 113.77 | 0.42 | 18 / 90 / 288 | 6.00 |
+| Expired | 11.32 | 3.71 | 3.06 | 55.84 | 114.34 | 0.22 | 17 / 98 / 316 | 6.15 |
+| Full | 14.85 | 4.50 | 3.26 | 68.64 | 144.51 | 14.52 | 24 / 93 / 314 | 7.16 |
+| Removed | 13.75 | 4.81 | 5.63 | 64.39 | 142.53 | 0.11 | 17 / 88 / 310 | 5.99 |
+| Inaccessible | 9.16 | 4.59 | 3.56 | 58.59 | 122.87 | 0.09 | 17 / 76 / 300 | 6.08 |
+
+Both full controls retained 1,104 compressed failure bytes. The trial
+retained 351 for the unclassified attempt and the two protected
+commitments. Only the 351 counts raw compressed payload bytes.
+All receipt tables and indexes still took 4,096 bytes each. Total
+allocated file bytes at stop were 4,743,168 for the text control,
+4,751,360 for both binary variants without capture and 4,755,456 for
+the default trial. The raw reduction therefore produced no page saving
+on this small fixture. The fixture cannot establish retained growth
+rates on a long mixed workload.
+
+Default capture wrote three examples totaling 1,136 bytes, 8,192
+allocated including the directory. It took 0.84 ms more median CPU at
+intake than disabled, with both gains and losses across paired rounds.
+At the 1 MiB budget, two cleanup passes cost 14.52 ms in total by median.
+The application skips capture and defers cleanup on inaccessible paths.
+Tested clock reversal, a torn write and pressure likewise leave scientific
+work intact. Lowering the lifetime changes future captures only.
+
+A reduced commitment can reject a changed retry but loses the ability
+to print arbitrary input detail after examples expire. No fitted
+program, pending operation, successful or failed qualification,
+comparison record, existing failure payload or historical scoring
+asset is eligible for that reduction. The diagnostic file has no
+authority over admission, eligibility, replay or restoration. See
+[retention policy](contracts/retention.md) for exact field coverage.
