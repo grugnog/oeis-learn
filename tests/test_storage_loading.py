@@ -118,6 +118,10 @@ def test_evidence_detail_controls_resolve_only_the_requested_row(stopped_publica
             decoded.append(1)
             return original(*args)
         monkeypatch.setattr(store, "_join", observed)
+        if layout == "parquet":
+            # Duplicate requests need only one slice within this three-row group.
+            import pyarrow.compute as pc
+            monkeypatch.setattr(pc, "take", lambda *a, **kw: pytest.fail("gathered a single row"))
         a, b = reader.page([2, 2])
         assert a == b and len(decoded) == 1
         with pytest.raises(ValueError, match="budget"):

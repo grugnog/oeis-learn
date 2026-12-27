@@ -156,6 +156,7 @@ or training checkpoint format changes.
 export PYTHONPATH="$PWD/tests${PYTHONPATH:+:$PYTHONPATH}"
 python -m scripts.profile_storage "$fresh_directory" --evidence-pilot \
     --repeat 6 --evidence-rows 128 --shard-groups 2
+python -m scripts.compare_storage "$fresh_directory" --evidence-pilot
 ```
 
 Use a release wheel with the storage test extra. Keep other tests and
@@ -191,6 +192,134 @@ lookup answers, order, coverage, dispositions and committed joins equal.
   and a subsequent full comparison of the restored stream are separate.
   Capture file sizes at publication boundaries in the untimed pass.
   These observations do not bound transient or whole-device peak space.
+
+### Shard layout and recovery
+
+The SQLite owner retains immutable guest, program, prompt, position,
+qualification and proof objects plus active lookup keys. In the hybrid
+writer a row group adds typed identifiers, disposition, coverage counters,
+attempt and model fields. Origin, selection, publication and proposal
+bodies have separate binary columns compressed together down each column.
+A residual field preserves unknown, null and out-of-range values. A
+reference to an existing prompt, origin, coverage record or source ID is
+permitted only on equality of the encoded value. Changing an offer or a
+qualification independently therefore changes the stored evidence.
+
+Each shard has a closed footer, fsync, rename and directory sync before
+SQLite publishes its group locations, lengths, file digest, projections
+and ordered chain in one transaction. Reopening a sealed copy verifies
+its entire inventory. An open reader keeps one footer and reads only
+requested row groups. Resume verifies committed groups against the
+producer before extending them. Private snapshot readers pin their
+inventory with a shared directory lock. The writer rotates two physical
+slots, verifies hashes before reusing immutable files within a slot and
+publishes the new receipt before removing obsolete files. The latest
+usable copy survives damage to the other slot. The old source and its
+preparation directory can both go offline.
+
+### Size of the immutable evidence
+
+The first sharded implementation still duplicated facts across groups.
+On 576 repeated events it occupied 581,632 allocated bytes and grew by
+632 bytes per extra event. Factoring identical fields reduced that to
+507,904 and 520. The 261-event short-check hybrid fell from 372,736 to
+360,448 bytes. Both versions preserved the ordered export. The table
+uses 128 rows and two groups per commit. Each cell lists file length
+followed by allocated bytes. It includes the SQLite file, all sealed
+shards and inventory, before recovery copies. These development
+measurements are independent of the timed pairs.
+
+| Input | Events | SQLite | SQLite + Parquet |
+| --- | ---: | ---: | ---: |
+| Repeated, 5,000 terms | 64 | 356,736 / 360,448 | 237,397 / 241,664 |
+| Repeated, 5,000 terms | 576 | 598,402 / 602,112 | 502,531 / 507,904 |
+| Distinct, 40 terms | 5 | 106,890 / 110,592 | 105,954 / 110,592 |
+| Distinct, 40 terms | 261 | 885,134 / 888,832 | 354,348 / 360,448 |
+| Distinct, 5,000 terms | 5 | 106,890 / 110,592 | 105,955 / 110,592 |
+| Distinct, 5,000 terms | 261 | 885,134 / 888,832 | 354,437 / 360,448 |
+
+On the repeated cut, SQLite grew by 472 allocated bytes per event and
+the hybrid by 520. The original source grew by 544. The hybrid's smaller
+initial dictionary saves space on this cut but the repeated contents of
+each new group cost more. Only 24 bytes per event remain before reaching
+the observed source slope, even before the outstanding active state.
+On both distinct cuts, SQLite grew by 3,040 bytes and the hybrid by 976.
+The two distinct hybrids differ by 89 bytes at 261 records, within the
+same filesystem allocation. On the 40-term case, 278,528 bytes are in
+the SQLite index and dictionary, 75,204 in two Parquet files and 616 in
+the manifest. All components count. No slope estimates production size.
+
+### First timing and follow-up
+
+The release build at `58128025` completed all 24 arm observations on
+the four-core Linux CPU limit with PyArrow 27.0.0. Both layouts agreed
+with the original checker and each other. Every DuckDB inventory join
+matched, including the pending case and 64 multi-origin groups. The
+measurements below are medians in milliseconds. Each cell gives SQLite
+first, then sharded Parquet. The last column counts samples per layout
+and case. No outlier was discarded.
+
+| Operation | Growing to 301 | Repeated 576 | Samples |
+| --- | ---: | ---: | ---: |
+| Direct import | 4,690 / 4,552 | 11,289 / 12,191 | 6 |
+| Reopen and one point | 4.88 / 6.03 | 5.75 / 7.58 | 600 |
+| Warm point | 2.99 / 4.74 | 4.40 / 6.43 | 600 |
+| Warm 64-item page | 58.89 / 64.96 | 149.93 / 180.99 | 48 |
+| Indexed aggregate | 0.165 / 0.167 | 0.279 / 0.272 | 600 |
+| Ordered reconstruction and digest | 316.70 / 277.97 | 1,861.79 / 1,679.82 | 6 |
+| One evidence save | 14.84 / 14.23 | 11.57 / 10.84 | 30 |
+| Fresh restore with first point | 9.28 / 241.28 | 9.44 / 265.23 | 6 |
+
+Warm points were slower in all 12 pairs. Their p95 values were
+5.75 / 9.81 ms and 7.23 / 10.78 ms. Individual reopens reached
+301 / 424 ms on the growing case. The same arm never consistently
+won import or replay. Hybrid-to-control import ratios spanned
+0.79–1.13 and 0.86–1.37. Replay favored each arm in three of six
+pairs on each case. Treat differences near parity as unresolved.
+The Linux process high-water RSS counter repeated the driver peak
+across every child. These observations cannot distinguish arm memory.
+
+The growing hybrid occupied 397,312 bytes against 1,011,712 on SQLite.
+Over all five saves, it copied 1,640,775 payload bytes against 4,710,400
+and reused 204,249 bytes within destination slots. The first two saves
+established physically separate files. Each later save reused the
+unchanged 68,083-byte first shard. Most of the saving came from the
+smaller representation itself. Retained replica allocations including
+receipts were 782,336 / 1,986,560 bytes (hybrid / SQLite). The unchanged
+case copied 1,003,634 / 1,196,032 bytes across five saves and retained
+1,019,904 / 1,208,320. Both layouts could reuse all payloads after the
+first two saves. These byte savings did not translate into proportional
+elapsed savings on this filesystem.
+
+### Point lookup investigation
+
+On a separate 261-event, 40-term fixture, the median first lookup
+after opening the hybrid replica took 151 ms. Pre-importing Parquet
+took 41 ms and still left 96 ms at first lookup. The authenticated
+open itself took under 2 ms on that arm. Across 300 warm lookups,
+the Python profiler attributed 526 ms of 1,738 ms to group reads
+and another 223 ms cumulatively to Arrow's general gather operation.
+Both layouts also paid for decompression and canonical serialization.
+
+Try a zero-copy slice when the request resolves to one row. Open the
+second of two saves in each fresh interpreter, read ordinal 143 and
+then request 100 ordinals drawn with replacement from 1 through 261
+using seed 10073. Reverse the order of the three variants on alternate
+repetitions. All 18 ordered digests matched. Medians over six processes
+per variant gave the following milliseconds. The last column is the
+median of the six process-specific p95s.
+
+| Reader | Restore through first point | Warm median | Warm p95 |
+| --- | ---: | ---: | ---: |
+| SQLite | 5.97 | 2.94 | 5.15 |
+| Parquet gather | 177.63 | 4.59 | 7.32 |
+| Parquet slice | 63.43 | 3.78 | 6.46 |
+
+Use the slice for a single row and retain indexed selection for arbitrary
+batches. The first multi-row gather may still incur lazy initialization.
+Repeat the whole two-arm pilot after the change. Read the child's own
+Linux `VmHWM` when available so the parent fixture builder's peak cannot
+mask a difference.
 
 ## Remaining evidence
 

@@ -1390,3 +1390,52 @@ def test_isolated_evidence_pilot_requires_exact_work_and_measures_both_layouts(t
             pilot.match(first, dict(second, work=dict(second["work"], **{key: "changed"})))
     with pytest.raises(ValueError):
         pilot.run(tmp_path/"invalid", pairs=1)
+
+
+def test_isolated_evidence_report_rejects_incomplete_or_unmatched_pairs(tmp_path):
+    import json
+    from scripts.compare_storage import evidence_pilot
+    from scripts.profile_storage import fingerprint
+
+    inputs = {str(n): {"ordered": str(n)} for n in (261, 271, 281, 291, 301, 576)}
+    plan = dict(scope="CPU evidence diagnostic only", pairs=2, revision="A", inputs=inputs)
+    (tmp_path/"design.json").write_text(json.dumps(plan))
+    sizes = dict(point_cold=100, point_warm=100, aggregate=100, page=8, save=5, restore=1, replay=1)
+    timing = {k: [[100, 80]]*n for k, n in sizes.items()}
+    timing["import"] = [[200, 150]]
+    rows = []
+    for n in (301, 576):
+        cuts = [261, 271, 281, 291, 301] if n == 301 else [576]*5
+        for pair in range(2):
+            for position in range(2):
+                arm = ("sqlite", "parquet")[position ^ pair]
+                saves = [dict(generation=i+1, events=count, copied=10, reused=2, allocated=16)
+                         for i, count in enumerate(cuts)]
+                rows.append(dict(pair=pair, position=position, arm=arm, timing=timing, revision="A",
+                                 files=dict(length=100, allocated=120, index=60, segments=30, seal=10),
+                                 saves=saves, work=dict(events=n, ordered=str(n)), design=fingerprint(plan)))
+
+    def report(data):
+        (tmp_path/"raw.jsonl").write_text("".join(json.dumps(r)+"\n" for r in data))
+        return evidence_pilot(tmp_path)
+
+    valid = report(rows)
+    assert valid["decision"] == "diagnostic only"
+    result = valid["cases"]["301"]["sqlite"]
+    assert result["metrics"]["point_cold"]["samples"] == 200 and result["copied"] == 50
+    for invalid in (rows[:-1], rows+[rows[-1]], [rows[1], rows[0], *rows[2:]],
+                    [dict(rows[0], work=dict(rows[0]["work"], points="other")), *rows[1:]],
+                    [dict(rows[0], timing=dict(timing, save=[[1, 1]])), *rows[1:]]):
+        assert report(invalid)["decision"] == "inconclusive"
+
+
+def test_isolated_evidence_memory_excludes_launcher_high_water(tmp_path):
+    pytest.importorskip("pyarrow.parquet")
+    from scripts.evidence_pilot import process_peak_kib
+
+    status = tmp_path/"status"
+    assert process_peak_kib(status) is None
+    status.write_text("VmRSS: 123 kB\nVmHWM:\t  5678 kB\n")
+    assert process_peak_kib(status) == 5678
+    status.write_text("VmRSS: 123 kB\n")
+    assert process_peak_kib(status) is None

@@ -177,6 +177,9 @@ class Groups:
         if sum(info.column(i).total_compressed_size for i in range(info.num_columns)) != compressed:
             raise ValueError("wrong row group length")
         table = self.image.read_row_group(group, use_threads=False)
-        if len(slots) != len(entries) or slots != range(len(entries)):
+        if len(slots) == 1:
+            # A point lookup can use a zero-copy view and skip Arrow's gather kernel.
+            table = table.slice(slots[0], 1)
+        elif slots != range(len(entries)):
             table = table.take(slots)
         return [_row(row, entries[i]) for i, row in zip(slots, table.to_pylist(), strict=True)]

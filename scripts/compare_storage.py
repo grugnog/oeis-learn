@@ -660,6 +660,65 @@ def pilot_report(directory):
         return held("pilot unavailable")
 
 
+def evidence_pilot(directory):
+    """Describe isolated costs only after verifying all matched work and panel sizes."""
+    from scripts.profile_storage import fingerprint
+
+    try:
+        plan = json.loads((directory/"design.json").read_text())
+        pairs = plan["pairs"]
+        if plan["scope"] != "CPU evidence diagnostic only" or pairs < 2 or pairs % 2:
+            return held("invalid evidence pilot design")
+        design = fingerprint(plan)
+        lines = iter((directory/"raw.jsonl").read_text().splitlines())
+        sizes = {"import": 1, "replay": 1, "restore": 1, "save": 5, "point_cold": 100,
+                 "point_warm": 100, "page": 8, "aggregate": 100}
+        cases = {}
+        for cuts in ([261, 271, 281, 291, 301], [576]*5):
+            n = cuts[-1]
+            expected = plan["inputs"][str(n)]["ordered"]
+            arms = {"sqlite": [], "parquet": []}
+            for pair in range(pairs):
+                for position in range(2):
+                    arm = ("sqlite", "parquet")[(pair % 2) ^ position]
+                    row = json.loads(next(lines, ""))
+                    work, files = row["work"], row["files"]
+                    if ((row["pair"], row["position"], row["arm"]) != (pair, position, arm)
+                            or row["design"] != design or row["revision"] != plan["revision"]
+                            or work["events"] != n or work["ordered"] != expected
+                            or (position and work != previous)
+                            or [s["generation"] for s in row["saves"]] != list(range(1, 6))
+                            or [s["events"] for s in row["saves"]] != cuts
+                            or files["length"] != files["index"] + files["segments"] + files["seal"]):
+                        return held("unmatched evidence pilot")
+                    for key, count in sizes.items():
+                        samples = row["timing"][key]
+                        if len(samples) != count or any(len(t) != 2 or any(
+                                type(value) is not int or value <= 0 for value in t) for t in samples):
+                            return held("invalid evidence pilot clock or sample count")
+                    previous = work
+                    arms[arm].append(row)
+            cases[str(n)] = {arm: _evidence_costs(rows, sizes) for arm, rows in arms.items()}
+        if next(lines, None) is not None:
+            return held("unexpected evidence observation")
+        return dict(decision="diagnostic only", cases=cases, revision=plan["revision"], pairs=pairs)
+    except INVALID:
+        return held("missing or invalid evidence pilot")
+
+
+def _evidence_costs(rows, sizes):
+    metrics = {}
+    for key in sizes:
+        samples = [t for row in rows for t in row["timing"][key]]
+        wall, cpu = zip(*samples, strict=True)
+        metrics[key] = dict(samples=len(wall), wall_ns=median(wall), cpu_ns=median(cpu),
+                            p95_ns=_quantile(wall, .95), min_ns=min(wall), max_ns=max(wall))
+    return dict(metrics=metrics, files={k: median(r["files"][k] for r in rows) for k in rows[0]["files"]},
+                copied=median(sum(s["copied"] for s in r["saves"]) for r in rows),
+                reused=median(sum(s["reused"] for s in r["saves"]) for r in rows),
+                retained=median(r["saves"][-1]["allocated"] for r in rows))
+
+
 def summarize_pilot(rows):
     """Check the same trial ordering and work before reporting or diagnosing it."""
     try:
@@ -960,6 +1019,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--pilot", action="store_true")
+    mode.add_argument("--evidence-pilot", action="store_true", help="summarize matched CPU evidence diagnostics")
     mode.add_argument("--release", action="store_true", help="check a private release evidence ledger")
     mode.add_argument("--paired-only", action="store_true", help="reconstruct diagnostic ratios only")
     parser.add_argument("--calibration", type=Path, help="required to evaluate a candidate comparison")
@@ -968,6 +1028,8 @@ if __name__ == "__main__":
         report = release_record(args.directory)
     elif args.paired_only:
         report = paired_only(args.directory)
+    elif args.evidence_pilot:
+        report = evidence_pilot(args.directory)
     elif args.pilot:
         report = pilot_report(args.directory)
     else:

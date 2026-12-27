@@ -157,6 +157,18 @@ def _restore(root, ordinal):
     return dict(timing=times, generation=generation, answer=profile.fingerprint(record))
 
 
+def process_peak_kib(status=Path("/proc/self/status")):
+    """Linux getrusage can retain the fixture builder's high-water mark across exec."""
+    try:
+        for line in status.read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                _, count, unit = line.split()
+                return int(count) if unit == "kB" else None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def _trial(root, inputs, arm, n, seed, settings):
     times = defaultdict(list)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
@@ -190,7 +202,7 @@ def _trial(root, inputs, arm, n, seed, settings):
         queries = profile.check_evidence_queries(output, seal["digest"])
         result["work"]["queries"] = queries
         result["timing"].update(times, **restored["timing"])
-        return dict(result, saves=history, max_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        return dict(result, saves=history, max_rss_kib=process_peak_kib(),
                     revision=_native.build_revision())
 
 
