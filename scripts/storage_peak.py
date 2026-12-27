@@ -403,11 +403,23 @@ def peak_summary(readings):
     return results
 
 
+def _growth(first, last):
+    result = {}
+    for arm, end in last.items():
+        start = first[arm]
+        growth = end["events"] - start["events"]
+        if growth <= 0:
+            raise ValueError("expected a larger reuse cut")
+        result[arm] = {k: (end[k]-start[k])/growth for k in ("d6", "d10", "installed", "after_save")}
+    return result
+
+
 def summarize(directory, selected=SAMPLES):
     """Reduce matching cases from one fixture family, including older sizing files."""
     from scripts.profile_storage import fingerprint
 
     cases = {}
+    conditions = {}
     long = tuple(selected) != SAMPLES
     if long:
         if not selected or any(case not in LONG for case in selected):
@@ -433,6 +445,8 @@ def summarize(directory, selected=SAMPLES):
                     or work["classification"] != pins["historical"]["classification"]
                     or not work["replayed"] or not (work["learner"] or {}).get("next_step")):
                 raise ValueError("missing installed proof")
+            conditions[case] = dict(revision=arms["sqlite"]["revision"], settings=report["settings"],
+                                    seed=report["seed"], producer=source["producer"], catalog=source["catalog"])
         files = source["files"]
         roles = ["archive", "lineage"] if source["graph"]["history"] else ["archive"]
         if (len({(f["device"], f["inode"]) for f in files}) != len(files)
@@ -470,16 +484,24 @@ def summarize(directory, selected=SAMPLES):
                                != cut["recovery"]["allocated"] for cut in (first, second))):
                     raise ValueError("unreconciled recovery pair")
                 cases[case][arm]["second_discovery"] = copies[0]["discovery"]
-    marginal = {}
+    result = dict(basis="Gross synthetic cuts, zero fixed deductions or evidence credit, sampled peaks only",
+                  cases=cases, marginal_per_event={})
+    if long:
+        # An endpoint average can hide a change in growth as groups fill.
+        # Preserve each measurement if only the cross-cut comparison is invalid.
+        result["intervals"] = []
+        for start, end in zip(selected, selected[1:]):
+            a, b = conditions[start], conditions[end]
+            changed = sorted(k for k in a if a[k] != b[k])
+            result["intervals"].append({
+                "from": start, "to": end, "changed": changed,
+                "marginal_per_event": {} if changed else _growth(cases[start], cases[end]),
+            })
+        if any(interval["changed"] for interval in result["intervals"]):
+            return result
     if len(selected) > 1:
-        for arm, last in cases[selected[-1]].items():
-            first = cases[selected[0]][arm]
-            growth = last["events"] - first["events"]
-            if growth <= 0:
-                raise ValueError("expected a larger reuse cut")
-            marginal[arm] = {k: (last[k]-first[k])/growth for k in ("d6", "d10", "installed", "after_save")}
-    return dict(basis="Gross synthetic cuts, zero fixed deductions or evidence credit, sampled peaks only",
-                cases=cases, marginal_per_event=marginal)
+        result["marginal_per_event"] = _growth(cases[selected[0]], cases[selected[-1]])
+    return result
 
 
 def recovery_trial(root, churn):

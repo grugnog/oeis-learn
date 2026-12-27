@@ -131,8 +131,13 @@ comparison. It requires equal ordered records, decisions, review queue
 and inputs, roots, replay, receipts, donor selections and next update.
 The summary shows the first discovery image, the newest one after the
 next save, both resident totals and the peak above the initial allocation.
-Its marginal bytes per event compare the smallest and largest supplied
-cuts. Keep raw samples and process visibility warnings.
+The summary orders these cuts by event count. Check each adjacent pair
+in `intervals` for a change in growth as groups fill. For a comparable
+set, the top-level `marginal_per_event` compares the two endpoints.
+If the wheel revision, writer settings, request seed, producer or catalog
+differs, `changed` identifies the differences. The individual results and
+matched intervals remain available. The affected rates and overall slope
+are empty. Keep raw samples and process visibility warnings.
 
 The optional 40,100 and 401,000 event cuts contain 482 and 4,820
 occurrences with missing rewrite history respectively. They are separate

@@ -669,5 +669,14 @@ sustained comparison retain their existing prerequisites.
 
 - [X] T185 [US2] Test exact review, mutation isolation, limits, page redirection, index and shard substitution on both layouts in `tests/test_storage_loading.py`. Project only the historical review fields and bound authenticated group reuse in `evidence_store.py` and `evidence_parquet.py`. Retain full activation, export and integrity checks.
 - [X] T186 [US2] In `scripts/storage_peak.py` and `scripts/evidence_pilot.py` make the long-position fixture comparison practical without retaining a third, expanded history. Prove independent control parity with the original importer on safe cuts, including missing histories. Preserve separate sources for held-out evidence.
-- [ ] T187 [US5] Compare mixed and ordered reads against the previous wheel. Measure both installed layouts on increasing long-position cuts with identical inputs, independent proofs, first and second save allocation and simultaneous peak samples. Record limitations and the capacity and duration implications for the large fixture.
-- [ ] T188 [US4] Run the local CPU groups in `tests/README.md` against the pinned build, document reproducible commands and exceptions, and update the remaining gates in `results.md`.
+- [X] T187 [US5] Compare mixed and ordered reads against the previous wheel. Measure both installed layouts on increasing long-position cuts with identical inputs, independent proofs, first and second save allocation and simultaneous peak samples. Record limitations and the capacity and duration implications for the large fixture.
+- [X] T188 [US4] Run the local CPU groups in `tests/README.md` against the pinned build, document reproducible commands and exceptions, and update the remaining gates in `results.md`.
+
+[Repeated release measurements](results.md#repeated-release-comparison)
+and [installed sizes](capacity.md#long-position-cuts) cover the small CPU
+cuts. A dedicated GitHub-hosted runner completed the measurements after
+the original executor disconnected. The CPU groups ran on separate
+runners. The [sizing summary](quickstart.md#compare-long-histories-on-cpu)
+reports adjacent intervals and preserves individual results when the
+settings change. T127 still requires the large controlled fixture and
+held-out sources. Keep the training and adoption holds in force.

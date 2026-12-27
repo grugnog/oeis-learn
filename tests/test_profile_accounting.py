@@ -828,21 +828,20 @@ def test_installed_sizing_reduces_legacy_and_current_cuts(tmp_path):
     with pytest.raises(ValueError, match="allocation"):
         summarize(tmp_path)
 
-def test_long_position_sizing_requires_exact_work_and_two_independent_saves(tmp_path):
-    import json
-    from scripts.profile_storage import fingerprint
-    from scripts.storage_peak import summarize
 
-    case = "long-401000"
-    n = 401000
-    files = [dict(device=1, inode=2, role="archive", allocated=200000),
+def _long_position_cut(n, image=900):
+    from scripts.profile_storage import fingerprint
+
+    case = f"long-{n}"
+    missing = {40100: 482, 401000: 4820}.get(n, 0)
+    files = [dict(device=1, inode=2, role="archive", allocated=n*10),
              dict(device=1, inode=3, role="lineage", allocated=100)]
-    graph = dict(events=n, missing=4820, unreferenced={}, history=64, representatives=64, results=64, programs=64)
-    source = dict(format=6, graph=graph, files=files)
+    graph = dict(events=n, missing=missing, unreferenced={}, history=64, representatives=64, results=64, programs=64)
+    source = dict(format=6, graph=graph, files=files, producer="original", catalog="catalog")
     source["inventory"] = fingerprint(source)
-    counts = dict(reusable=n-4820, pending=4820)
+    counts = dict(reusable=n-missing, pending=missing)
     oracle = dict(ordered="export", ranked="rank", expected=dict(roots="roots"),
-                  historical=dict(events=n, missing_originals=4820, classification=counts))
+                  historical=dict(events=n, missing_originals=missing, classification=counts))
     work = dict(events=n, ordered="export", ranked="rank", roots="roots", classification=counts,
                 replayed=1, learner=dict(next_step="next"))
     sample = {"disk": dict(first=dict(allocated=100, free=20000), last=dict(allocated=5000),
@@ -850,16 +849,28 @@ def test_long_position_sizing_requires_exact_work_and_two_independent_saves(tmp_
     arms = {}
     for layout in ("sqlite", "parquet"):
         amount = 500 if layout == "parquet" else 0
-        copies = [dict(discovery=1000+amount, additional=4000, generation=i, shared=0) for i in (2, 1)]
-        first = dict(allocated=dict(image=900, segments=amount, commits=100), segment_count=amount//500,
+        discovery = image+100+amount
+        copies = [dict(discovery=discovery, additional=4000, generation=i, shared=0) for i in (2, 1)]
+        first = dict(allocated=dict(image=image, segments=amount, commits=100), segment_count=amount//500,
                      stage=dict(allocated=2100), installed=dict(allocated=5000), recovery=dict(allocated=4000),
-                     unreferenced_recovery_bytes=0, copies=copies[1:], discovery_bytes=1000+amount)
+                     unreferenced_recovery_bytes=0, copies=copies[1:], discovery_bytes=discovery)
         second = dict(stage=first["stage"], installed=dict(allocated=9100), rollback=dict(allocated=1000),
-                      recovery=dict(allocated=8000), copies=copies, discovery_bytes=1000+amount,
+                      recovery=dict(allocated=8000), copies=copies, discovery_bytes=discovery,
                       unreferenced_recovery_bytes=0)
         arms[layout] = dict(work=work, revision="same", first=first, second=second,
                             readings=dict(preview=sample, save=sample))
-    report = dict(case=case, source=source, events=n, oracle=oracle, arms=arms)
+    return dict(case=case, source=source, events=n, oracle=oracle, arms=arms,
+                settings=dict(rows=128, shard_groups=2, workers=1), seed=42)
+
+
+def test_long_position_sizing_requires_exact_work_and_two_independent_saves(tmp_path):
+    import json
+    from scripts.storage_peak import summarize
+
+    report = _long_position_cut(401000)
+    case, arms, oracle = report["case"], report["arms"], report["oracle"]
+    work = arms["sqlite"]["work"]
+    copies = arms["parquet"]["second"]["copies"]
 
     def measure():
         (tmp_path/f"{case}.json").write_text(json.dumps(report))
@@ -879,3 +890,37 @@ def test_long_position_sizing_requires_exact_work_and_two_independent_saves(tmp_
         with pytest.raises(ValueError, match=error):
             measure()
         record[key] = previous
+
+
+def test_long_position_growth_keeps_adjacent_costs_and_separates_changed_inputs(tmp_path):
+    import json
+    from scripts.storage_peak import summarize
+
+    small = _long_position_cut(64, 400)
+    medium = _long_position_cut(640, 976)
+    large = _long_position_cut(2048, 1680)
+
+    def measure():
+        for cut in (large, small, medium):
+            (tmp_path/f"{cut['case']}.json").write_text(json.dumps(cut))
+        return summarize(tmp_path, (large["case"], small["case"], medium["case"]))
+
+    report = measure()
+    first, last = report["intervals"]
+    assert (first["from"], first["to"], last["to"]) == ("long-64", "long-640", "long-2048")
+    for arm in ("sqlite", "parquet"):
+        assert first["marginal_per_event"][arm]["d10"] == 1
+        assert last["marginal_per_event"][arm]["d10"] == .5
+        assert report["marginal_per_event"][arm]["d10"] == pytest.approx(1280/1984)
+        assert report["marginal_per_event"][arm]["d6"] == 10
+
+    # A complete case remains useful even if it was measured with another wheel.
+    for arm in large["arms"].values():
+        arm["revision"] = "different"
+    large["settings"]["rows"] = 256
+    report = measure()
+    assert report["cases"]["long-2048"]["sqlite"]["d10"] == 1780
+    assert report["intervals"][0] == first
+    assert report["intervals"][1]["changed"] == ["revision", "settings"]
+    assert report["intervals"][1]["marginal_per_event"] == {}
+    assert report["marginal_per_event"] == {}

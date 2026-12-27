@@ -580,8 +580,92 @@ These are development observations with the native wheel at `fc0fe4cf`.
 The subsequent changes record control peak separately, carry the
 independent rank digest through the summary and reject redirected pages.
 The small runs recorded process visibility gaps for child file descriptors.
-Repeat on the pinned wheel with an intermediate cut before estimating a
-safe volume or requesting the long run. T127 remains open.
+##### Installed wheel on a separate CPU runner
+
+The [isolated comparison](https://github.com/grugnog/oeis-learn/actions/runs/52165329358/job/161308231365)
+used `56ffad52`, the test merge of `ad442170` for PR #91. The
+[commands](quickstart.md#compare-long-histories-on-cpu) use one worker,
+128 rows per group and two groups per shard. A fresh directory held
+each source and the sorter scratch. Both layouts read the same stopped
+source. The order was SQLite first, Parquet first, SQLite first. The
+independent decisions, ordered export and review queue, learner state,
+donors, replay and next update matched. All 64 results were distinct
+at the first cut. The next cuts repeated them 10 and 32 times each.
+These cuts contained no missing histories.
+
+Gross allocated KiB, with zero deductions for extra evidence. Format 6
+includes archive and lineage. The first discovery image includes the
+marker, indexes and required shards. The next column counts only the
+newest discovery image after saving. The installed totals include all
+retained checkpoints, working files and rollback. The sealed stage
+remains separate.
+
+| Events | Layout | Format 6 | First image | Next image | First installed | After save | Recovery in after-save total | Stage |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | SQLite | 2,732 | 1,116 | 1,220 | 12,064 | 17,016 | 9,224 | 4,616 |
+| 64 | Hybrid | 2,732 | 996 | 1,100 | 11,804 | 16,636 | 8,984 | 4,496 |
+| 640 | SQLite | 3,040 | 1,500 | 1,604 | 13,140 | 18,476 | 9,992 | 5,000 |
+| 640 | Hybrid | 3,040 | 1,392 | 1,496 | 12,812 | 18,040 | 9,776 | 4,892 |
+| 2,048 | SQLite | 3,780 | 2,436 | 2,540 | 15,752 | 22,024 | 11,864 | 5,936 |
+| 2,048 | Hybrid | 3,780 | 2,384 | 2,488 | 15,296 | 21,516 | 11,760 | 5,884 |
+
+At 2,048 events the gross and adjusted ratios were 0.644 for SQLite
+and 0.631 for the hybrid. The hybrid used one, three and eight shards.
+Its first-image advantage narrowed from 120 to 108 to 52 KiB.
+Compact encoding saves space on the 64 long position lists. Repeated
+events already share those lists in format 6, so the saving does not
+compound with each new event.
+
+| Interval | Format 6 | First SQLite image | First hybrid image | Installed SQLite after save | Installed hybrid after save |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 64 to 640 | 547.6 | 682.7 | 704.0 | 2,595.6 | 2,496.0 |
+| 640 to 2,048 | 538.2 | 680.7 | 721.5 | 2,580.4 | 2,528.0 |
+
+The larger interval adds about 143 bytes per event over format 6 in
+SQLite and 183 in the hybrid. Investigate costs shared by both layouts,
+especially occurrence indexes and publication links, before tuning the
+compression of the long arrays. These intervals measure total growth.
+They cannot by themselves attribute it to particular tables.
+
+Simultaneous additional MiB relative to the initial allocation before
+preview, including the retained stage. Conversion includes install,
+reopen and reads. Through replay is the maximum observed over all
+phases. Child process visibility was incomplete during installation,
+and also during replay for the 64-event hybrid. Gaps between samples
+reached 61 ms. All peaks are lower bounds.
+
+| Events | Layout | Conversion | Next save | Through replay |
+| ---: | --- | ---: | ---: | ---: |
+| 64 | SQLite | 16.55 | 24.48 | 24.48 |
+| 64 | Hybrid | 16.81 | 23.99 | 23.99 |
+| 640 | SQLite | 17.98 | 22.93 | 24.16 |
+| 640 | Hybrid | 18.61 | 22.40 | 22.40 |
+| 2,048 | SQLite | 23.50 | 27.32 | 27.32 |
+| 2,048 | Hybrid | 21.04 | 26.76 | 26.76 |
+
+##### Implications for a longer comparison
+
+The three complete comparisons took 20.0, 48.8 and 118.2 seconds on
+the same hosted runner. The independent control used 0.91, 4.63 and
+13.81 seconds and peaked at 3.61, 18.18 and 54.04 MiB of additional
+scratch. This private SQL work ended before each measured install.
+Keep its peak separate from the candidate peaks.
+
+Extend each adjacent interval linearly, keeping its intercept. The
+40,100-event diagnostic would take about 33–34 minutes with roughly
+1 GiB of control scratch. The full 401,000-event diagnostic would take
+about 5.5–5.6 hours with about 10 GiB of control scratch. This last
+requirement alone exceeds the original workspace's free space. Allow
+separate headroom for inputs, other transient allocations and reserve.
+The first images would be about 261–262 MiB and 270–277 MiB against the
+measured 213 MiB format-6 source, raising a substantial SC-002 risk.
+
+These ranges show sensitivity to the choice of interval. They do not
+establish statistical precision or predict workstation migration time.
+Each size ran once. Larger fixtures introduce missing histories, the
+working set changes, and the sampled device peaks were non-monotonic.
+Do not use the retained slopes to approve a device. Keep T127 open for
+both large installations and representative held-out inputs.
 
 ### Feasibility before choosing a layout
 

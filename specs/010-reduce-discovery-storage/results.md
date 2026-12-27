@@ -9,8 +9,11 @@ candidate discovery bytes by 55–58% on the 9,049-event sample. Relative
 to the actual source, the hybrid was still 1.5% larger and SQLite was
 about 10% larger. Both small hybrid cases beat format 6, and SQLite added
 fewer bytes per extra occurrence than either alternative. The conclusions
-change with reuse. Neither layout has met the full storage, timing and
-recovery requirements for production. Preserve the stopped original,
+change with reuse. On the [long-position cuts](capacity.md#long-position-cuts)
+both layouts grew faster than format 6 as events repeated. The
+[projected Parquet reader](#repeated-release-comparison) cut review
+time by 61–83% against the previous wheel. Neither layout has met the
+full storage, timing and recovery requirements for production. Preserve the stopped original,
 its complete dependencies and producer for rollback.
 
 | Decision | Evidence and remaining work |
@@ -386,20 +389,75 @@ replacement. The repeated pass uses ordinal 5.
 | Shuffled | 3.81 | 1.95 |
 | Repeated | 3.47 | 0.39 |
 
-The previous build ran first. These development measurements isolate
-review only. They do not establish a sustained speedup, donor performance
-or parity with compact SQLite. The [two installed cuts](capacity.md#long-position-cuts)
-also show why comparing gross size alone can be misleading. Repeat the
-reader study in both orders on pinned wheels, with the [operation
-probe](quickstart.md#check-individual-training-operations) covering
-eviction and random donor access.
+The previous build ran first in this preliminary check. Keep its
+results separate from the counterbalanced measurements below.
 
-The focused local reader, control and sizing tests passed. The local
-build environment disconnected during the release rebuild. Full local
-validation, repeated release timings and representative cuts remain
-open under T187 and T188.
+### Repeated release comparison
+
+The [isolated CPU job](https://github.com/grugnog/oeis-learn/actions/runs/52165329358/job/161308231365)
+ran the same requests on one pinned core with two installed release
+wheels, `fc0fe4cf` and `56ffad52`. The latter is the test merge of
+`ad442170` on PR #91. The temporary [job definition](https://github.com/grugnog/oeis-learn/blob/ad4421701ec6eb69cc0364369ddd1d9eb746b9b6/.github/workflows/cpu.yml#L137)
+preserves the exact commands. Each process opened the same sealed
+publication and verified the full stream. All four record digests
+agreed. The first pair ran previous then updated, the second reversed
+that order. Each cell is the median of three pass means in milliseconds
+per review. The last column compares the medians of six pass means per
+wheel. Thread CPU medians agreed with elapsed time within 0.002 ms.
+
+| Pattern | Previous first | Updated second | Updated first | Previous second | Time reduction |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ordered | 1.880 | 0.321 | 0.322 | 1.838 | 82.7% |
+| Shuffled | 1.880 | 0.720 | 0.723 | 1.847 | 61.3% |
+| Repeated | 1.890 | 0.310 | 0.314 | 1.832 | 83.3% |
+
+The smaller gain on shuffled reads fits the cost of switching projected
+groups. The [operation probe](quickstart.md#check-individual-training-operations)
+then compared the two installed layouts on distinct and repeated histories
+on the same runner. It used one warm-up and two measured pairs in opposite
+orders at each size. All 12 pairs including warm-ups matched, with two
+independent saves per arm. Each cell below gives the median and p95 of 80
+calls in milliseconds. Eviction clears reader state before the request.
+The operating system's page cache stays warm.
+
+| History | Group rows | Layout | Random review | Review after eviction | Donor |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Distinct | 64 | SQLite | 0.288 / 0.469 | 0.416 / 0.451 | 0.507 / 0.569 |
+| Distinct | 64 | Hybrid | 0.896 / 1.205 | 1.065 / 1.096 | 0.729 / 0.853 |
+| Repeated | 64 | SQLite | 0.335 / 0.582 | 0.504 / 0.552 | 0.464 / 0.511 |
+| Repeated | 64 | Hybrid | 0.959 / 1.188 | 1.135 / 1.173 | 0.664 / 0.705 |
+| Distinct | 256 | SQLite | 1.809 / 2.654 | 1.775 / 1.826 | 0.519 / 0.767 |
+| Distinct | 256 | Hybrid | 0.560 / 1.074 | 1.219 / 1.287 | 0.730 / 0.791 |
+| Repeated | 256 | SQLite | 1.511 / 2.090 | 1.478 / 1.527 | 0.471 / 0.617 |
+| Repeated | 256 | Hybrid | 1.307 / 1.450 | 1.494 / 1.558 | 0.682 / 0.723 |
+
+Group size changes the review comparison. The compact reader can
+reuse split blocks up to 128 rows and 128 KiB. The 256-row setting can
+lose that shortcut. Hybrid donor reads remain slower in all four cells.
+These are small, warm diagnostics. They cannot decide SC-008 or predict
+sustained training rates.
+
+On the [2,048-event cut](capacity.md#long-position-cuts) at 128 rows per
+group, full review took 1.445 seconds on SQLite and 2.733 on the hybrid.
+Preview took 31.71 and 32.38 seconds, installation 7.14 and 7.03, and the
+next save 0.140 and 0.144. Each arm ran once. The hybrid's first image
+saved only 52 KiB over compact SQLite here. Both added more bytes per
+repeated event than the source. Keep both experimental and investigate
+the shared costs before scheduling a long trial.
 
 ## Installed validation
+
+For T187–T188 the original cloud executor failed to reconnect during
+the release rebuild. [GitHub's CPU runners](https://github.com/grugnog/oeis-learn/actions/runs/52165329358)
+ran the complete CPU groups at the same test merge on separate hosts.
+Timing ran on its own runner after compilation. The four probes, shell
+and CLI checks, wheel outside the checkout, 135 Rust workspace tests,
+25 PyO3 library tests, 1,303 parallel tests with PyArrow and DuckDB,
+45 serial tests, one offline AMD compilation and five interpreter tests
+passed. The [workstation image smoke check](https://github.com/grugnog/oeis-learn/actions/runs/52165329385)
+passed on CPU, including profiler capture and worker replacement. This
+does not supply hardware confirmation or a timing comparison between
+hosts. The larger migration gates below remain open.
 
 The Phase 13 release wheel at `fc0fe4cf` passed all four scoping
 probes, 135 locked offline Rust workspace tests and 25 PyO3 library
@@ -477,7 +535,8 @@ Repeat the small direct chain on any replacement writer or layout.
 Verify full reporting, independent historical reads and rollback under
 the original producer. Before scaling, check the capacity model on
 representative cuts. The [401,000-event preflight](capacity.md#large-source-preflight)
-did not establish a safe installation margin on the local volume.
+and [three installed sizes](capacity.md#long-position-cuts) did not
+establish a safe installation margin on the original volume.
 Both full fixture installations and held-out cuts still need
 measurements through the next save. Absolute time through
 first cold restore remains unknown. T082 requires a separate decision.
