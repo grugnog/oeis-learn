@@ -50,6 +50,8 @@ def _factor(item, binding):
 
 def _restore(pair, binding):
     fields, names = pair
+    if any(k not in ("original", "proposed", "selected") for k in names):
+        raise ValueError("unexpected binding substitution")
     return dict(fields, **dict.fromkeys(names, binding)) if names else fields
 
 
@@ -127,7 +129,26 @@ def _split(record, guest, extra, layout):
     return shared, [list(key), data, extra, detail]
 
 
-def _join(row, objects, proposal, evaluation):
+@lru_cache(maxsize=64)
+def _indices(base):
+    # Only decimal spellings are shared. No catalog, qualification or list
+    # identity crosses readers, and overlapping signed runs reuse the same pages.
+    return tuple(map(str, range(base, base+512)))
+
+
+def _positions(payload):
+    run = _native.position_run(payload)
+    if run is None:
+        return json.loads(_native.unpack_positions(payload))
+    start, count = run
+    end = start+count
+    values = []
+    for base in range(start-start%512, end, 512):
+        values.extend(_indices(base)[max(0, start-base):end-base])
+    return values
+
+
+def _join(row, objects, proposal, evaluation, *, audit=False):
     key, data, extra, inline, refs = row
 
     def raw(kind):
@@ -144,13 +165,15 @@ def _join(row, objects, proposal, evaluation):
     check = decoded("qualification")
     if "layout" in inline or "layout" in refs:
         check["checked_indices"] = (inline["layout"] if "layout" in inline else
-                                    json.loads(_native.unpack_positions(raw("layout"))))
+                                    _positions(raw("layout")))
     data = dict(data, binding=binding, qualification=check, prompt=decoded("prompt"),
                 history=_restore(decoded("selection"), binding))
     decision = decoded("proof")
     prepared = None
     if "origin" in refs or "origin" in inline:
         data["origin"] = decoded("origin")
+    if audit:
+        return tuple(key), data, decision
     if proposal is not None:
         if isinstance(inline.get("proposal"), list):
             evidence_parquet.expand(inline, key[2], data["prompt"], decision)
@@ -172,13 +195,18 @@ def _join(row, objects, proposal, evaluation):
 
 
 def _projection(record, refs):
-    (identity, generation, entry, representative), data, result, prepared = record
-    if (prepared is None) != (result["status"] != "reusable"):
+    key, data, result, prepared = record
+    return _fields(key, data, result, refs, bytes.fromhex(prepared[1]) if prepared else None,
+                   bytes.fromhex(prepared[0]["evaluation"]) if prepared else None)
+
+
+def _fields(key, data, result, refs, proposal, evaluation):
+    identity, generation, entry, representative = key
+    if (proposal is None) != (result["status"] != "reusable") or (proposal is None) != (evaluation is None):
         raise ValueError("missing attestation")
     return (bytes.fromhex(identity), generation, entry, representative, result["status"], result["reason"],
             result["prefix"], data["qualification"]["matched"], refs["binding"], refs["proof"],
-            bytes.fromhex(prepared[1]) if prepared else None,
-            bytes.fromhex(prepared[0]["evaluation"]) if prepared else None, refs.get("selection"))
+            proposal, evaluation, refs.get("selection"))
 
 
 def _commit(db, root, layout, number, first, chain, groups, fault, *, shard, sink=None):
@@ -229,8 +257,25 @@ def _commit(db, root, layout, number, first, chain, groups, fault, *, shard, sin
     return number-1, first-1, chain
 
 
+def _review_input(item, entry, objects, ordinal, slot, budget, source_bytes):
+    record = _join(item, objects, entry[11], entry[12], audit=True)
+    if (ordinal, *_fields(*record, item[-1], entry[11], entry[12]), slot) != entry:
+        raise ValueError("changed evidence projection")
+    # Bound the expansion before paying for a second JSON serialization.
+    # Each binding can occur once plus three selection fields. JSON escapes
+    # expand UTF-8 by at most 6x (raw WASM to decimal by at most 4x).
+    # Add the generated field names and up to 20 digits/sign plus quotes
+    # and a comma per signed position. Exceptions are also in source_bytes.
+    count = len(record[1]["qualification"].get("checked_indices", ()))
+    bound = 4 * 6 * source_bytes + 256 + 23 * count
+    if bound > budget and len(encode(record)) > budget:
+        raise ValueError("audit exceeds decoded budget")
+    return record
+
+
 def _read_block(db, root, number, layout, *, first_expected=None, slots=None, groups=None,
-                shard_groups=SHARD_GROUPS, blocks=1, decode_guest=None, sizes=None):
+                shard_groups=SHARD_GROUPS, blocks=1, decode_guest=None, sizes=None,
+                split=None, audit=None, budget=LIMIT):
     row = db.execute("""SELECT first_ordinal,records,payload_bytes,stored_bytes,digest,chain,
                                CASE WHEN length(payload)<=? THEN payload END, length(payload),
                                shard,group_no,shard_bytes FROM evidence_blocks WHERE id=?""",
@@ -249,11 +294,15 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
         slots = range(n)
     if any(i < 0 or i >= n for i in slots):
         raise ValueError("wrong evidence slot")
+    point = layout == "sqlite" and not full and len(slots) == 1
+    if audit is not None and (not point or first+slots[0] != audit):
+        raise ValueError("wrong evidence projection")
+    lo, hi = (first+slots[0],)*2 if point else (first, first+n-1)
     entries = db.execute("""SELECT ordinal,identity,generation,entry,representative,status,reason,prefix,matched,
                          binding,proof,proposal,evaluation,selection,slot FROM evidence_occurrences
-                         WHERE ordinal BETWEEN ? AND ? AND block=? ORDER BY ordinal""",
-                         (first, first+n-1, number)).fetchall()
-    if len(entries) != n:
+                         WHERE ordinal BETWEEN +? AND +? AND block=+? ORDER BY ordinal""",
+                         (lo, hi, number)).fetchall()
+    if len(entries) != hi-lo+1:
         raise ValueError("missing indexed occurrence")
     if layout == "parquet":
         expected_shard, offset = divmod(number-1, shard_groups)
@@ -267,12 +316,18 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
     else:
         if payload is None or len(payload) != size or sha256(payload).digest() != digest:
             raise ValueError("changed block digest")
-        raw = _native.expand_reply(payload, length) if layout == "sqlite" else payload
-        rows = json.loads(raw)
-        if len(rows) != n or len(raw) != length:
-            raise ValueError("changed evidence length")
-        rows = [rows[i] for i in slots]
-    keys = sorted({ref for row in rows for ref in row[-1].values()})
+        if point and split and max(length, size) <= 128 << 10 and n <= 128:
+            # The cache holds only verified immutable row bytes. Parse the
+            # requested row afresh so a caller can never mutate a future read.
+            rows = [json.loads(split(payload, length, n)[slots[0]])]
+        else:
+            raw = _native.expand_reply(payload, length) if layout == "sqlite" else payload
+            rows = json.loads(raw)
+            if len(rows) != n or len(raw) != length:
+                raise ValueError("changed evidence length")
+            rows = [rows[i] for i in slots]
+    skip = ("guest", "proposal", "publication") if audit is not None else ()
+    keys = sorted({ref for row in rows for kind, ref in row[-1].items() if kind not in skip})
     objects = {}
     left = LIMIT
     for key, (kind, value) in zip(keys, _native.read_evidence(db, keys, LIMIT), strict=True):
@@ -281,10 +336,12 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
             value = unpack(value, left)
         left -= len(value)
         objects[key] = kind, value
+    if audit is not None:
+        return _review_input(rows[0], entries[0], objects, audit, slots[0], budget, length+LIMIT-left)
     result = []
     left = LIMIT
     for i, item in zip(slots, rows, strict=True):
-        entry = entries[i]
+        entry = entries[0 if point else i]
         record, guest, extra = _join(item, objects, entry[11], entry[12])
         if (first+i, *_projection(record, item[-1]), i) != entry:
             raise ValueError("changed evidence projection")
@@ -573,8 +630,13 @@ class Reader:
         # remaining budget so a changed payload or tighter limit always misses.
         return lru_cache(maxsize=1)(_unpack)
 
+    @cached_property
+    def _split(self):
+        # At most 16 × (128 KiB compressed + 128 KiB decoded) plus framing.
+        return lru_cache(maxsize=16)(_native.evidence_rows)
+
     def _block(self, number, **kwargs):
-        return _read_block(self.db, self.root, number, self.layout, groups=self.groups, decode_guest=self._guest,
+        return _read_block(self.db, self.root, number, self.layout, groups=self.groups, decode_guest=self._guest, split=self._split,
                            blocks=self.report["blocks"], shard_groups=self.report["shard_groups"], **kwargs)
 
     def verify(self):
@@ -614,6 +676,19 @@ class Reader:
         if kind != "selection":
             raise ValueError("wrong selection object")
         return _restore(json.loads(_unpack(value, LIMIT)), binding)
+
+    def audit(self, ordinal, *, budget=LIMIT):
+        """Recover the review dependency. Publication and guest belong to full verification."""
+        if type(budget) is not int or not 0 <= budget <= LIMIT:
+            raise ValueError("invalid audit budget")
+        if self.layout != "sqlite":
+            return self.page([ordinal], budget=budget)[0][:3]
+        if type(ordinal) is not int or not 1 <= ordinal <= self.report["events"]:
+            raise ValueError("missing occurrence")
+        row = self.db.execute("SELECT block,slot FROM evidence_occurrences WHERE ordinal=?", (ordinal,)).fetchone()
+        if row is None:
+            raise ValueError("missing occurrence")
+        return self._block(row[0], slots=[row[1]], audit=ordinal, budget=budget)
 
     def page(self, ordinals, *, budget=LIMIT):
         if type(budget) is not int or budget < 0:

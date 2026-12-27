@@ -420,6 +420,33 @@ def test_active_projection_roundtrip_rollback_and_damage(catalog, tmp_path):
         assert dict(db.execute("SELECT kind,count(*) FROM evidence_objects GROUP BY kind")) == {
             "wasm": 2, "offer": 2}
         roots = owner.verify()
+        # Even a warm delivery rechecks durable bytes. It should neither compress
+        # the same small objects again nor try to insert an existing parent.
+        for table in ("fitted_evaluations", "fitted_proposals", "evidence_objects"):
+            db.execute(f"""CREATE TEMP TRIGGER no_repeat_{table} BEFORE INSERT ON {table}
+                BEGIN SELECT RAISE(ABORT,'redundant parent insert'); END""")
+        with patch.object(compact.zlib, "compress", side_effect=AssertionError("repeated compression")):
+            assert owner.publish(first) == ids
+        assert owner.verify() == roots
+        for table in ("fitted_evaluations", "fitted_proposals", "evidence_objects"):
+            db.execute(f"DROP TRIGGER no_repeat_{table}")
+        offer["extra"].append("conflicting same id")
+        with pytest.raises(ValueError, match="conflicting fitted_proposals"):
+            owner.publish(publication.prepare(group, checks))
+        assert owner.verify() == roots
+        offer["extra"].pop()
+        for change in (
+            "UPDATE evidence_objects SET payload=x'72' WHERE kind='offer'",
+            "UPDATE fitted_evaluations SET target='wrong'",
+            "UPDATE fitted_proposals SET data='{}'",
+            "UPDATE recipient_verdicts SET result='{}'",
+        ):
+            db.execute("BEGIN")
+            db.execute(change)
+            with pytest.raises(ValueError, match="conflicting|collision"):
+                owner.publish(first)
+            db.execute("ROLLBACK")
+            assert owner.verify() == roots
         for change in (
             "DELETE FROM evidence_objects WHERE kind='offer'",
             "UPDATE evidence_objects SET payload=x'72' WHERE kind='offer'",
@@ -443,6 +470,7 @@ def test_active_projection_roundtrip_rollback_and_damage(catalog, tmp_path):
             assert owner.verify() == roots
         verdict = next(iter(ids.values()))
         assert owner.publish(withdraw=[verdict]) == plain.publish(withdraw=[verdict])
+        assert owner.publish(first) == plain.publish(first)
         assert owner.verify() == plain.verify()
 
 

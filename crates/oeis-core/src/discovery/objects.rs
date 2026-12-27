@@ -35,26 +35,52 @@ pub fn pack_positions(raw: &[u8]) -> PyResult<Vec<u8>> {
 }
 
 #[pyfunction]
-pub fn unpack_positions(raw: &[u8]) -> PyResult<Vec<u8>> {
+pub fn position_run(raw: &[u8]) -> PyResult<Option<(i64, u16)>> {
     let invalid = || PyValueError::new_err("invalid checked positions");
     match raw {
-        [0, data @ ..] => {
-            strings(data)?;
-            Ok(data.to_vec())
-        }
+        [0, ..] => Ok(None), // Only the lossless decoder interprets exceptions.
         [1, data @ ..] if data.len() == 10 => {
             let start = i64::from_le_bytes(data[..8].try_into().unwrap());
             let count = u16::from_le_bytes(data[8..].try_into().unwrap());
             if count == 0 || start.checked_add(i64::from(count) - 1).is_none() {
                 return Err(invalid());
             }
-            let values: Vec<_> = (0..count)
-                .map(|i| (start + i64::from(i)).to_string())
-                .collect();
-            serde_json::to_vec(&values).map_err(|_| invalid())
+            Ok(Some((start, count)))
         }
         _ => Err(invalid()),
     }
+}
+
+#[pyfunction]
+pub fn unpack_positions(raw: &[u8]) -> PyResult<Vec<u8>> {
+    let Some((start, count)) = position_run(raw)? else {
+        strings(&raw[1..])?;
+        return Ok(raw[1..].to_vec());
+    };
+    let values: Vec<_> = (0..count)
+        .map(|i| (start + i64::from(i)).to_string())
+        .collect();
+    serde_json::to_vec(&values).map_err(|_| PyValueError::new_err("invalid checked positions"))
+}
+
+/// Split a small verified block without building mutable objects for unrelated rows.
+/// Keep raw JSON spellings and limit both the retained bytes and the number of slices.
+#[pyfunction]
+pub fn evidence_rows(payload: &[u8], length: usize, count: usize) -> PyResult<Vec<Vec<u8>>> {
+    let invalid = || PyValueError::new_err("invalid evidence block");
+    if length > 128 << 10 || count > 128 {
+        return Err(invalid());
+    }
+    let raw = super::codec::decompress(payload, length).map_err(PyValueError::new_err)?;
+    let rows: Vec<&serde_json::value::RawValue> =
+        serde_json::from_slice(&raw).map_err(|_| invalid())?;
+    if raw.len() != length || rows.len() != count {
+        return Err(invalid());
+    }
+    Ok(rows
+        .iter()
+        .map(|row| row.get().as_bytes().to_vec())
+        .collect())
 }
 
 use super::store::{sqlite_error, Store};
@@ -82,29 +108,45 @@ pub fn intern_evidence(
         .iter()
         .map(|(name, raw)| (name.as_str(), raw.as_bytes(py)))
         .collect();
-    py.detach(|| db.with_db(|conn| {
-        if conn.is_autocommit() {
-            return Err(PyValueError::new_err("evidence outside transaction"));
-        }
-        let mut insert = conn.prepare_cached(
-            "INSERT INTO evidence_objects(kind,digest,payload) VALUES(?,?,?) ON CONFLICT(kind,digest) DO NOTHING"
-        ).map_err(sqlite_error)?;
-        let mut check = conn.prepare_cached(
-            "SELECT id,payload=? FROM evidence_objects WHERE kind=? AND digest=?"
-        ).map_err(sqlite_error)?;
-        records.into_iter().map(|(kind, bytes)| {
-            let key: [u8;32] = Sha256::digest(bytes).into();
-            if insert.execute(params![kind,key,bytes]).map_err(sqlite_error)? != 0 {
-                return Ok(conn.last_insert_rowid());
+    py.detach(|| {
+        db.with_db(|conn| {
+            if conn.is_autocommit() {
+                return Err(PyValueError::new_err("evidence outside transaction"));
             }
-            let (id, equal): (i64,bool) = check.query_row(params![bytes,kind,key],
-                |row| Ok((row.get(0)?,row.get(1)?))).map_err(sqlite_error)?;
-            if !equal {
-                return Err(PyValueError::new_err("evidence identity collision"));
-            }
-            Ok(id)
-        }).collect()
-    }))
+            let mut insert = conn
+                .prepare_cached("INSERT INTO evidence_objects(kind,digest,payload) VALUES(?,?,?)")
+                .map_err(sqlite_error)?;
+            let mut check = conn
+                .prepare_cached(
+                    "SELECT id,payload=? FROM evidence_objects WHERE kind=+? AND digest=+?",
+                )
+                .map_err(sqlite_error)?;
+            records
+                .into_iter()
+                .map(|(kind, bytes)| {
+                    let key: [u8; 32] = Sha256::digest(bytes).into();
+                    let old: Option<(i64, bool)> = check
+                        .query_row(params![bytes, kind, key], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })
+                        .optional()
+                        .map_err(sqlite_error)?;
+                    match old {
+                        Some((id, true)) => Ok(id),
+                        Some((_, false)) => {
+                            Err(PyValueError::new_err("evidence identity collision"))
+                        }
+                        None => {
+                            insert
+                                .execute(params![kind, key, bytes])
+                                .map_err(sqlite_error)?;
+                            Ok(conn.last_insert_rowid())
+                        }
+                    }
+                })
+                .collect()
+        })
+    })
 }
 
 /// Load only requested identities in caller order. Bound both an individual

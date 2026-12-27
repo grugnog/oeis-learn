@@ -309,11 +309,13 @@ impl Page {
         {
             return Err(PyValueError::new_err("invalid imported coverage owner"));
         }
-        let mut prior = db
-            .prepare_cached(&format!(
-                "SELECT evaluation,entry,result,digest FROM {verdicts} WHERE id=+?"
-            ))
-            .map_err(sqlite_error)?;
+        // Live results already contain complete canonical bytes. On an exact
+        // redelivery avoid a JSON coverage join per recipient. An imported
+        // reference or any byte difference still needs the logical reader.
+        let mut prior = cached(
+            db,
+            "SELECT evaluation,entry,result,digest FROM recipient_verdicts WHERE id=+?",
+        )?;
         let mut verdict = cached(db, "INSERT INTO recipient_verdicts VALUES(?,?,?,?,?,?)")?;
         let mut added = 0i64;
         for row in &self.rows {
@@ -349,6 +351,14 @@ impl Page {
                 if evaluation != self.evaluation || entry != row.entry {
                     return Err(PyValueError::new_err("conflicting verdict identity"));
                 }
+                let data = if data != row.data && verdicts != "recipient_verdicts" {
+                    db.prepare_cached(&format!("SELECT result FROM {verdicts} WHERE id=+?"))
+                        .map_err(sqlite_error)?
+                        .query_row([&row.id], |r| r.get::<_, String>(0))
+                        .map_err(sqlite_error)?
+                } else {
+                    data
+                };
                 if digest == row.digest && data != row.data {
                     return Err(PyValueError::new_err("conflicting evidence digest"));
                 }

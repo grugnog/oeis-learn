@@ -57,6 +57,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(objects::read_evidence, module)?)?;
     module.add_function(wrap_pyfunction!(objects::pack_positions, module)?)?;
     module.add_function(wrap_pyfunction!(objects::unpack_positions, module)?)?;
+    module.add_function(wrap_pyfunction!(objects::position_run, module)?)?;
+    module.add_function(wrap_pyfunction!(objects::evidence_rows, module)?)?;
     publication::register(module)?;
     module.add_function(wrap_pyfunction!(comparison::comparison_outcome, module)?)?;
     module.add_function(wrap_pyfunction!(comparison::detach_audit, module)?)?;

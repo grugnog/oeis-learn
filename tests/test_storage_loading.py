@@ -141,6 +141,56 @@ def test_evidence_detail_controls_resolve_only_the_requested_row(stopped_publica
             store.copy_verified(path, path, report["digest"])
 
 
+def test_sqlite_review_resolves_only_its_original_and_decision(stopped_publication, tmp_path, monkeypatch):
+    from oeis_learn import _native, evidence_store as store
+    from oeis_learn.tested import encode
+
+    old = stopped_publication
+    path = tmp_path/"review"
+    report = store.prepare(old.state, old.catalog, path, layout="sqlite", rows=3)
+    with store.Reader(path, report["digest"]) as reader:
+        expected = [encode(record[:3]) for record in reader.records()]
+        load = _native.read_evidence
+        kinds = set()
+        def observe(*args):
+            objects = load(*args)
+            kinds.update(name for name, _ in objects)
+            return objects
+        monkeypatch.setattr(_native, "read_evidence", observe)
+        for ordinal in (2, 1, 4, 3, 5, 1, 2):
+            record = reader.audit(ordinal)
+            assert encode(record) == expected[ordinal-1]
+            # Neither position strings nor nested metadata may leak caller mutations.
+            record[1]["qualification"]["checked_indices"].clear()
+            record[1]["binding"]["executable"]["wasm"].clear()
+            record[1]["history"] = None
+        assert reader._split.cache_info().hits > 0
+        assert "proof" in kinds and not kinds.intersection({"publication", "proposal", "guest"})
+        for invalid in (0, True, 6):
+            with pytest.raises(ValueError):
+                reader.audit(invalid)
+        with pytest.raises(ValueError, match="budget|limit"):
+            reader.audit(1, budget=len(expected[0])-1)
+        assert encode(reader.audit(1, budget=len(expected[0]))) == expected[0]
+
+    # Warm reads must still authenticate the current payload and projections.
+    with closing(_native.Store(path/"index.sqlite")) as db:
+        reader = store.Reader.bind(db, reader)
+        reader.audit(1)
+        for change in (
+            "UPDATE evidence_occurrences SET matched=matched+1 WHERE ordinal=1",
+            "UPDATE evidence_occurrences SET slot=1 WHERE ordinal=1",
+            "UPDATE evidence_objects SET payload=x'72' WHERE kind='binding'",
+            "UPDATE evidence_blocks SET payload=zeroblob(length(payload)) WHERE id=1",
+        ):
+            db.execute("BEGIN")
+            db.execute(change)
+            with pytest.raises(ValueError):
+                reader.audit(1)
+            db.execute("ROLLBACK")
+            assert encode(reader.audit(1)) == expected[0]
+
+
 def test_bad_location_and_oversized_block_never_resume(tmp_path, stopped_publication, monkeypatch):
     from contextlib import closing
     from oeis_learn import _native, evidence_store as store

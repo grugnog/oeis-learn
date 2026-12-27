@@ -53,13 +53,24 @@ def trial(session, case, seed, timed):
     work = dict(opening=session.publisher.verify(), keys=keys)
     service = review.Service(session)
     lookups = sha256()
+    requests = []
     for _ in range(40):
         key = rng.choice(keys)
         receipt = timed("receipt", session.publisher.verdict, session.view.support[key], supporting_only=True)
         parent = timed("donor", session.donor_parent, *key)
-        item = timed("history", service._input, rng.choice(ids))
+        source = rng.choice(ids)
+        item = timed("history", service._input, source)
+        requests.append((source, sha256(encode(item)).digest()))
         lookups.update(encode([receipt, parent, item]))
     work["lookups"] = lookups.hexdigest()
+    # Model a larger working set without dropping the host's page cache.
+    # Reset only the compact block cache and repeat the identical review requests.
+    for source, expected in requests:
+        if session.points.evidence:
+            session.points.evidence._split.cache_clear()
+        item = timed("history_miss", service._input, source)
+        if sha256(encode(item)).digest() != expected:
+            raise ValueError("changed review dependency after eviction")
     summary = session.saved["summary"]
     bundle = session.saved["bundle"]
     # Save the unmodified stopped learner independently of the disposable updates below.

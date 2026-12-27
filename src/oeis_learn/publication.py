@@ -90,16 +90,25 @@ def _validate(batch, snapshot, epoch):
     return revision, selected, page
 
 
-def _insert(db, table, row):
+def _insert(db, table, row, *, projected=False):
     """On an address hit compare every immutable field, including the bytes."""
     keys = tuple(row)
     fields = ",".join(keys)
     args = tuple(row.values())
     values = ",".join("?" * len(keys))
-    added = db.execute(f"INSERT INTO {table}({fields}) VALUES({values}) ON CONFLICT DO NOTHING", args)
-    if added.rowcount:
-        return True
-    if db.execute(f"SELECT {fields} FROM {table} WHERE {keys[0]}=?", args[:1]).fetchone() != args:
+    insert = f"INSERT INTO {table}({fields}) VALUES({values})"
+    # On the compact writer an offer and its later check often deliver
+    # the same parents. Compare the actual projection before attempting a write.
+    if projected:
+        old = db.execute(f"SELECT {fields} FROM {table} WHERE {keys[0]}=+?", args[:1]).fetchone()
+        if old is None:
+            db.execute(insert, args)
+            return True
+    else:
+        if db.execute(insert+" ON CONFLICT DO NOTHING", args).rowcount:
+            return True
+        old = db.execute(f"SELECT {fields} FROM {table} WHERE {keys[0]}=?", args[:1]).fetchone()
+    if old != args:
         raise ValueError(f"conflicting {table} identity")
     return False
 
@@ -156,7 +165,7 @@ class Publisher:
         stored = compact.project_binding(self.db, binding) if projected else raw.decode()
         if _insert(self.db, "fitted_evaluations", dict(
                 id=evaluation, revision=revision, policy=batch["policy"], rules=encode(rules),
-                binding=stored, target=_native.tokens(binding["structure"]))):
+                binding=stored, target=_native.tokens(binding["structure"])), projected=projected):
             if self.db.execute("INSERT OR IGNORE INTO fitted_shapes VALUES(?)",
                                (hashlib.sha256(binding["structure"].encode()).digest(),)).rowcount:
                 self.db.execute("UPDATE discovery_totals SET shapes=shapes+1")
@@ -164,7 +173,8 @@ class Publisher:
         proposals = sorted(batch["proposals"], key=lambda p: (p["run"], p["cursor"], p["id"]))
         for p in proposals:
             body = compact.project_offer(self.db, p, raw) if projected else encode(p).decode()
-            if _insert(self.db, "fitted_proposals", dict(id=p["id"], evaluation=evaluation, data=body)):
+            if _insert(self.db, "fitted_proposals", dict(id=p["id"], evaluation=evaluation, data=body),
+                       projected=projected):
                 # The relationship is the evaluation key. Never materialize
                 # every proposal × recipient edge in the work database.
                 self.db.execute("INSERT INTO origin_summary VALUES(?,?,?,?,?)",

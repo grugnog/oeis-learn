@@ -315,10 +315,10 @@ def audit_data(db, raw, *, reader=None, identity=None, occurrence=None):
         if occurrence is not None:
             position, record = occurrence
         else:
-            position, record = ordinal, reader.page([ordinal])[0]
+            position, record = ordinal, reader.audit(ordinal)
         if position != ordinal or record is None or record[0][0] != identity:
             raise ValueError("wrong installed audit identity")
-        _, original, result, _ = record
+        _, original, result = record[:3]
         from .migration_evidence import projection
 
         restored = dict(original, checkpoint=result.get("checkpoint"), coverage=result["coverage"])
@@ -332,7 +332,7 @@ def audit_data(db, raw, *, reader=None, identity=None, occurrence=None):
             saved = db.execute("SELECT ordinal FROM historical_audits WHERE id=?", (owner,)).fetchone()
             if not saved:
                 raise ValueError("missing historical original")
-            original, = reader.page([saved[0]])
+            original = reader.audit(saved[0])
             if original[0][0] != owner or original[1].get("comparison_owner") != owner:
                 raise ValueError("invalid historical original")
             restored.update({key: original[1][key] for key in _ORIGINAL if key in original[1]})

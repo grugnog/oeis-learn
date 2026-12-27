@@ -1,6 +1,7 @@
 """Atomic publication and current membership for one policy epoch."""
 
 from contextlib import contextmanager
+from functools import lru_cache
 import re
 import zlib
 
@@ -68,11 +69,20 @@ def enable_active(db):
 
 
 def pack_object(value):
+    # Cache only the pure codec, never a database id. A rollback or a
+    # different store still checks every referenced object byte for byte.
+    return _small(value) if 256 <= len(value) <= 16384 else _pack(value)
+
+
+def _pack(value):
     if len(value) >= 256:
         packed = zlib.compress(value, 1)
         if len(packed) < len(value):
             return b"z" + packed
     return b"r" + value
+
+
+_small = lru_cache(maxsize=64)(_pack)
 
 
 def project_binding(db, binding):
