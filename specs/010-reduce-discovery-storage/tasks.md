@@ -471,7 +471,14 @@ sharded comparison for parity. The T022 and T089 holds still apply.
 
 ### Check training operations on installed CPU copies
 
-- [ ] T146 [US5] Compare live inputs, publication, refresh, reads, donor lineage, learning and save costs on matched private copies. Keep historical review separate. Alternate order, verify identical work and repeat close measurements. Guard against pulling historical blocks into ordinary learner updates and saves. Record regressions and remaining uncertainty. This component check cannot clear T022.
+- [X] T146 [US5] Compare live inputs, publication, refresh, reads, donor lineage, learning and save costs on matched private copies. Keep historical review separate. Alternate order, verify identical work and repeat close measurements. Guard against pulling historical blocks into ordinary learner updates and saves. Record regressions and remaining uncertainty. This component check cannot clear T022.
+
+The [component results](import.md#interpretation-for-training) leave
+performance open. Carry the repeated publication cost and the extra
+donor, receipt and historical review work into T127 and T043. Measure
+the relevant call frequencies before estimating a training impact.
+Preserve the exact review input digest and both independent saves
+when evaluating narrower reads. SC-005, SC-007 and SC-008 remain open.
 
 ### Scale and forecast
 

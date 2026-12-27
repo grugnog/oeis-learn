@@ -865,6 +865,177 @@ the 640-event scenario exceeded observed extra allocation by almost
 evidence of full-workstation fit. Measure the distribution on authorized
 subsets and separate distinct proof cost from repeat cost before scaling.
 
+### Repeat after indexing donor selections
+
+The installed wheel at `0a71e77c` repeated the three SQLite cases in
+reverse order after the [operation changes](#individual-training-operations).
+This run added the direct reference to the existing selection object.
+The two 640-event images together grew by 8 KiB, from 5,744 to 5,752 KiB
+before repacking. The other two cases had identical image sizes to the
+first run. Each first repack removed the same number of bytes as before.
+The second saved zero additional bytes in all three cases.
+
+The first three columns of extra space are cumulative from the opening
+files through that phase. Repack and activation are incremental above
+their own starting cuts. The last column includes every copy held at
+the busiest sample in the entire exercise. All sizes are MiB.
+
+| Events | Extra through preview | Extra through install | Extra through next save | Extra per repack | Extra for activation | Total peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 5.82 | 17.61 | 27.46 | 18.10 | 25.14 | 100.47 |
+| 640 | 8.69 | 23.68 | 33.36 | 22.68 | 32.59 | 123.55 |
+| 301 | 9.21 | 21.63 | 27.77 | 20.64 | 31.86 | 108.34 |
+
+No name vanished in the peak samples of the repeat. Polling gaps still
+reached 153 ms. The 64-event case illustrates why a sampled peak is a
+lower bound. The device free-space drop through the next save was 27.18
+MiB, close to the previous 27.44, while the file samples captured an
+additional 2.34 MiB on the repeat. Both larger cases reproduced the
+earlier extra allocation through the next save to two decimal places.
+The first page still read a single block on every cut, allocating no
+additional sampled files. Traced Python peaks were 19.08, 19.11 and
+2.57 MiB. The forecasts still reported unknown fit.
+
+## Individual training operations
+
+These [matched CPU measurements](quickstart.md#check-individual-training-operations)
+compare the leading compact SQLite writer with the existing expanded
+publication in the **same** release wheel. Both start independently
+from each small format-6 source. The expanded publication is a disposable
+control for operation costs and correctness. It is never a candidate
+input or a denominator for the storage target.
+
+The 301-event case has mostly distinct assignments on a 40-term entry.
+The 640-event case has 64 distinct signed 5,000-term histories.
+Each arm first materializes its own approved stage and checks the
+installation. Every subsequent sample starts with a new private copy,
+opens it, looks up 40 active receipts, 40 donor parents and 40 historical
+review inputs and publishes a second save. Each pair uses the same seed
+and workload. Fresh inputs use five different fits with two origins
+apiece. Check workers run synchronously outside the measurements. A
+wrapper records the time inside each publication. The long fixture
+diverges early to limit untimed execution cost. Refresh follows each
+submission. Six real CPU learning updates each request two draws of
+eight. A seventh untimed step checks continuation.
+
+The work digests include the initial and resulting publication roots,
+read results, fresh receipts, ordered draws, learner, optimizer, RNG
+and next step. Pair zero warms both arms. Subsequent pairs alternate
+order. We used one logical CPU (`taskset -c 1`), one PyTorch thread
+and no concurrent test suites. All figures are local operation costs.
+They cannot qualify a sustained rate, an absolute workstation cost
+or an end-to-end training improvement.
+
+### Where the extra work came from
+
+The first eight measured pairs per case at `dbb764b5` exposed costs
+that a compact SQLite versus Parquet comparison had missed. Both layouts
+had been decoding the same full record on a donor request. The SQLite
+donor medians were 2.52 and 3.77 ms against expanded medians of 0.34
+and 0.30 ms. A CPU profile of 100 small lookups found 700 calls to the
+native decompressor, including the guest executable. Review also encoded
+the same record twice for its two byte budgets.
+
+The `ordered-evidence/v5` index now references the shared selection
+object. A compact SQLite donor starts with an already resolved binding.
+It checks the occurrence ordinal and proposal identity, loads just the
+verified selection object and restores the original history using that
+binding. Full reads verify the extra index field against the block.
+Sharded selections remain in their row groups. The installed tests
+exercise both layouts and reject a wrong proposal and an object of the
+wrong kind. They also reject historical block decoding during an active
+receipt lookup, listing, a learner update or its save on the fixture.
+
+A separate point-query check on SQLite with `ENABLE_STAT4` found that
+bare bound IDs in these joins were expensive even on a repeated primary
+key. On a binding lookup selecting just its ID, the median over three
+batches of 200 requests fell from 18.2 to 2.6 µs with unary plus on the
+parameter. It preserves the input type and leaves the indexed column
+untouched. The fixed joins now allow plan reuse. The supporter existence
+check uses the physical proposal keys. Reads that need the proposal
+body still resolve and validate it. Evidence pages charge the same
+encoded size for every requested occurrence, including duplicates.
+A reader reuses just one guest decompression keyed by verified payload
+bytes and the remaining budget. Full verification bypasses that cache.
+
+### Matched costs after the read changes
+
+At `0a71e77c` we ran `--pairs 12` on each case. All 24 measured pairs
+and both warm-ups produced identical work between arms. This gives
+480 observations per arm per read per case, 120 submissions, 240
+publication calls, 120 refreshes, 72 optimizer steps, 12 opens and
+12 saves. Both tables show **reference / compact** wall milliseconds,
+pooled across calls. The nearest-rank p95 of 12 saves is the maximum.
+
+For each pair we also divide the compact process CPU time for **all**
+calls of an operation by the corresponding reference CPU time. The
+last two columns give the median ratio overall and separately for
+reference-first / compact-first pairs. Values above one cost more.
+Totals include slow calls, so their direction can differ from pooled
+wall medians. The VM has variable scheduling and shared resources.
+These small samples cannot establish a confidence bound.
+
+**301 mostly distinct events**
+
+| Operation | Median ms | p95 ms | CPU ratio | CPU by order |
+| --- | ---: | ---: | ---: | ---: |
+| Open | 105.874 / 124.043 | 197.326 / 318.123 | 1.150 | 0.873 / 1.443 |
+| Enqueue | 2.068 / 2.017 | 3.980 / 4.730 | 1.052 | 0.894 / 1.111 |
+| Publish | 2.745 / 2.596 | 8.523 / 8.023 | 1.002 | 0.952 / 1.060 |
+| Refresh | 1.224 / 0.617 | 2.253 / 1.952 | 0.860 | 0.884 / 0.856 |
+| Learning update | 14.375 / 13.545 | 25.416 / 17.970 | 0.915 | 0.937 / 0.909 |
+| Active receipt | 0.346 / 0.508 | 0.926 / 1.213 | 1.419 | 1.097 / 1.826 |
+| Donor with lineage | 0.313 / 0.439 | 0.728 / 0.987 | 1.432 | 1.058 / 1.663 |
+| Historical review input | 0.134 / 1.460 | 0.320 / 2.907 | 11.341 | 8.881 / 11.604 |
+| Save | 86.651 / 94.964 | 115.523 / 341.961 | 1.103 | 0.888 / 1.522 |
+
+**640 repeated events**
+
+| Operation | Median ms | p95 ms | CPU ratio | CPU by order |
+| --- | ---: | ---: | ---: | ---: |
+| Open | 215.279 / 156.538 | 285.679 / 366.479 | 0.681 | 0.734 / 0.631 |
+| Enqueue | 2.354 / 2.099 | 6.365 / 4.852 | 0.879 | 0.873 / 0.947 |
+| Publish | 4.211 / 4.480 | 9.137 / 9.139 | 1.051 | 1.044 / 1.057 |
+| Refresh | 0.071 / 0.069 | 0.137 / 0.133 | 0.949 | 0.949 / 0.928 |
+| Learning update | 35.425 / 31.773 | 82.911 / 57.894 | 0.855 | 0.788 / 0.947 |
+| Active receipt | 0.419 / 0.577 | 1.236 / 1.969 | 1.352 | 1.510 / 1.250 |
+| Donor with lineage | 0.302 / 0.406 | 0.854 / 0.998 | 1.320 | 1.327 / 1.297 |
+| Historical review input | 0.357 / 2.194 | 0.626 / 4.675 | 6.236 | 6.236 / 6.446 |
+| Save | 235.620 / 112.314 | 324.601 / 197.339 | 0.450 | 0.552 / 0.445 |
+
+### Interpretation for training
+
+- **Updates and refreshes** showed no consistent regression. The update
+  CPU totals were lower at the median in both orders. Submissions had
+  mixed results on distinct data. Keep order and latency variation in
+  view when interpreting close results.
+- **Publication** was close on distinct input. Repeated input used about
+  5% more CPU in both orders. The earlier compact-versus-sharded comparison
+  used the same active tables on both sides and could not isolate this cost.
+- **Donors and receipts** still cost more in both orders. Relative to
+  the earlier compact measurements the median donor time fell by about
+  83% and 89% on the two cases. The remaining median difference against
+  this build's expanded writer is 0.126 and 0.104 ms per donor and about
+  0.16 ms per receipt. Donor resolution occurs on archive transfer.
+  A supporting receipt is relevant to supplement adjudication and explicit
+  lookups. Charging either once per training example would misstate demand.
+- **Background review** still reconstructs historical evidence for the
+  dependency digest. It costs an extra 1.33 and 1.84 ms at the median.
+  At 100 such requests per second this alone would occupy roughly
+  13–18% of one core if those per-call differences held. This is a
+  sensitivity calculation. The fixture gives no production request rate.
+- **Open and save** on repeated material used less CPU in both orders.
+  On distinct material order effects change the sign. One compact save
+  took 342 ms. Twelve samples cannot settle the tail. Do not extrapolate
+  a per-hour saving or claim broad parity.
+
+Use compact SQLite as the lead for further investigation only. Collect
+the actual mix of donor reads, supplements and background review from
+existing reports where possible. Investigate narrower review reads that
+still reproduce the exact dependency bytes, and the cost of publishing
+small repeated offers. Keep full verification outside the learner. Avoid
+adding a second permanent expanded copy to hide these regressions.
+
 ## Remaining evidence
 
 T022 still holds training comparisons and selection. Qualify the release

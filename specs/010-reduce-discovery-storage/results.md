@@ -75,16 +75,46 @@ case. All three forecasts still classify fit as unknown. The 640-event
 upper scenario was nearly 30 times the observed extra space through the
 next save. A single multiplier cannot safely forecast production demand.
 
+A [second pass](import.md#repeat-after-indexing-donor-selections)
+at `0a71e77c` reproduced the 33.36 MiB extra through the next trained
+save. The complete 640-event exercise peaked at 123.55 MiB with the
+additional lookup index. The smaller repeated cut exposed sampling
+uncertainty of 2.34 MiB. Both runs support the same maintenance decision.
+
+## Individual training costs
+
+The [matched CPU comparison](import.md#individual-training-operations)
+uses each build's expanded publication as the control on the same
+format-6 inputs. The original compact reader fetched the whole history
+for a donor. The indexed lookup and query changes cut median donor
+time from 2.52 to 0.44 ms on distinct inputs and 3.77 to 0.41 ms on
+repeated inputs. The final 12 pairs per case agreed on the exact work,
+including optimizer state and the next step.
+
+Learning and refresh were comparable or faster at the median. Repeated
+saves improved from 236 to 112 ms. Distinct save results changed
+direction with order. Publication cost about 5% more CPU on repeated
+inputs. Donor and receipt calls still cost roughly 0.10–0.16 ms extra
+at the median. A historical review input cost an extra 1.33–1.84 ms.
+These are separate call costs. Their production frequencies are unknown.
+
+**Keep compact SQLite provisional.** Prioritize the historical review
+reader and repeated publication. Verify the donor and receipt tails
+on realistic data. The CPU evidence does not show parity across all
+operations or qualify normal training throughput.
+
 ## Installed validation
 
-At `dbb764b5` the installed CPU wheel passed the command checks and
-the standalone guest check from outside the checkout. The locked
-offline workspace passed 135 Rust tests. The PyO3 build also passed
-the focused verifier test for sparse row IDs and SQL storage classes.
-Pytest passed 1,209 parallel cases, 45 serial cases, one offline AMD
-compilation and five interpreted kernels, or 1,260 cases in total.
-The optional DuckDB and Parquet dependencies were present. Triton
-warned about its future fusion default. No HIP device was used.
+The installed release wheels at `dbb764b5` and `0a71e77c` each passed
+the command checks and the standalone guest check from outside the
+checkout. On each revision the locked offline workspace passed 135
+Rust tests. The PyO3 build also passed the focused verifier test for
+sparse row IDs and SQL storage classes. Pytest passed 1,209 parallel
+cases, 45 serial cases, one offline AMD compilation and five interpreted
+kernels, or 1,260 cases per revision. The optional DuckDB and Parquet
+dependencies were present. Triton warned about its future fusion default.
+All four scoping probes passed. The timed comparisons and peak trials
+ran separately from the suites. No HIP device was used.
 
 The CPU release wheel at `8f51c92f` passed the CLI checks and the
 installed-guest check from outside the checkout. Cargo passed 135
@@ -100,9 +130,9 @@ See the [installed procedure and measurements](import.md#installed-publication).
 The [same-build training controls](validation.md) remain inconclusive
 under T022. T089 permits isolated CPU sizing, import correctness and
 recovery on disposable copies. The operator also authorized the isolated
-CPU evidence comparison with SQLite as the control. Training comparisons,
-layout selection, release qualification, production migration and HIP
-runs remain on hold.
+CPU evidence comparison with SQLite as the control and the individual
+operation checks. Sustained training comparisons, layout selection,
+release qualification, production migration and HIP runs remain on hold.
 
 Repeat the small direct chain on any replacement writer or layout.
 Verify full reporting, independent historical reads and rollback under
