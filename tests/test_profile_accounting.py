@@ -879,6 +879,8 @@ def test_long_position_sizing_requires_exact_work_and_two_independent_saves(tmp_
     assert measure()["cases"][case]["parquet"]["second_discovery"] == 1500
     for record, key, value, error in (
         (oracle["historical"], "missing_originals", 0, "control"),
+        (oracle["historical"]["classification"], "pending", 0, "control"),
+        (oracle["historical"]["classification"], "reusable", 401000, "control"),
         (work, "ranked", "changed", "proof"),
         (work, "learner", None, "proof"),
         (arms["sqlite"], "revision", "other", "proof"),
@@ -914,6 +916,10 @@ def test_long_position_growth_keeps_adjacent_costs_and_separates_changed_inputs(
         assert report["marginal_per_event"][arm]["d10"] == pytest.approx(1280/1984)
         assert report["marginal_per_event"][arm]["d6"] == 10
 
+    # Regenerating the catalog with a different SQLite build can change its file digest.
+    large["fixture"] = {"sqlite": "other", "inventory_sha256": "different"}
+    assert measure()["intervals"][1]["changed"] == ["fixture"]
+    del large["fixture"]
     # A complete case remains useful even if it was measured with another wheel.
     for arm in large["arms"].values():
         arm["revision"] = "different"

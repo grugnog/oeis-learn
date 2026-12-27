@@ -175,3 +175,69 @@ def test_review_keeps_completed_rows_without_scratch_or_failure_logs(tmp_path):
     with zipfile.ZipFile(tmp_path/"review.zip") as archive:
         assert set(archive.namelist()) == {"status.json", "trial/raw.jsonl"}
         assert json.loads(archive.read("status.json")) == {"storage_exit": 13, "trace_exit": 1}
+
+
+def test_long_comparison_on_disposable_cpu_copy(tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow.parquet")
+    from oeis_learn import _native
+
+    monkeypatch.setenv("OEIS_CODE_REVISION", _native.build_revision())
+    # Match the launcher's read-only fixtures mount in the child interpreter.
+    monkeypatch.setenv("PYTHONPATH", profile_storage.live_env()["PYTHONPATH"])
+    target = tmp_path/"comparison"
+    report = storage_workstation.long_positions(target, [64])
+    assert report["matched"] and report["build"]["hardware"]["accelerator"] == "cpu"
+    assert report["build"]["revision"] == _native.build_revision()
+    assert 0 < report["case_seconds"]["long-64"] <= report["elapsed_seconds"]
+    storage_workstation.pack(tmp_path, 0)
+    with zipfile.ZipFile(tmp_path/"review.zip") as review:
+        assert json.loads(review.read("comparison/storage.json")) == report
+        case = json.loads(review.read("comparison/cuts/long-64.json"))
+        assert case["fixture"]["sqlite"] == sqlite3.sqlite_version
+        assert len(case["fixture"]["inventory_sha256"]) == 64
+        assert case["arms"]["sqlite"]["work"] == case["arms"]["parquet"]["work"]
+        assert case["arms"]["sqlite"]["work"]["learner"]["next_step"]
+        for arm, row in case["arms"].items():
+            assert len(row["second"]["copies"]) == 2
+            assert report["summary"]["cases"]["long-64"][arm]["d10"] == row["first"]["discovery_bytes"]
+        assert b"preparing_evidence" in review.read("comparison/progress.jsonl")
+        assert not any(name.endswith((".sqlite", ".pt", ".parquet", ".log")) for name in review.namelist())
+
+
+def test_long_comparison_rejects_wrong_build_and_retains_partial_evidence(tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow.parquet")
+    from scripts import storage_peak
+
+    def fail(output, cases, **kwargs):
+        assert cases == ["long-2048", "long-401000"]
+        output.mkdir()
+        for name in ("long-2048.json", "long-401000-inputs.json", "long-401000-sqlite.json",
+                     "long-401000-unrelated.json", "archive.sqlite"):
+            (output/name).write_text("{}")
+        (output/"long-401000-parquet.json").symlink_to(output/"archive.sqlite")
+        raise RuntimeError("trial interrupted")
+
+    monkeypatch.setattr(storage_peak, "run_cases", fail)
+    monkeypatch.setenv("OEIS_CODE_REVISION", "wrong")
+    with pytest.raises(ValueError, match="wheel"):
+        storage_workstation.long_positions(tmp_path/"wrong", [401000])
+    monkeypatch.delenv("OEIS_CODE_REVISION")
+    with pytest.raises(ValueError, match="cut"):
+        storage_workstation.long_positions(tmp_path/"bad", [400000])
+    with pytest.raises(RuntimeError, match="trial interrupted"):
+        storage_workstation.long_positions(tmp_path/"comparison", [2048, 401000])
+    storage_workstation.pack(tmp_path, 1)
+    with zipfile.ZipFile(tmp_path/"review.zip") as review:
+        assert not json.loads(review.read("comparison/storage.json"))["matched"]
+        assert "trial interrupted" in review.read("comparison/error.json").decode()
+        assert {f for f in review.namelist() if "/cuts/" in f} == {
+            "comparison/cuts/long-2048.json", "comparison/cuts/long-401000-inputs.json",
+            "comparison/cuts/long-401000-sqlite.json"}
+
+
+def test_long_comparison_keeps_trial_failure_context(tmp_path):
+    import sys
+
+    script = "print('long-64 sqlite | preview', flush=True); raise ValueError('broken control')"
+    with pytest.raises(RuntimeError, match=r"(?s)sqlite \| preview exited 1.*ValueError: broken control"):
+        storage_workstation._monitor(tmp_path, "long-64", [sys.executable, "-c", script], None)

@@ -1,11 +1,16 @@
-"""Short installed-layout comparison on private samples. The packer needs only host Python."""
+"""Installed-layout comparisons on private inputs. The packer needs only host Python."""
 
 import argparse
+from collections import deque
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 from statistics import median
+import subprocess
 import tempfile
+import threading
 import time
 import traceback
 import zipfile
@@ -49,19 +54,25 @@ def _growth(cases):
                 scope="Same results, including different origins, templates, shard and page boundaries")
 
 
-def _comparison(output, root, state, catalog, size):
+def _build():
     import pyarrow.parquet
-    from fixtures.format6_cut import capture
-    from scripts import evidence_pilot, profile_storage, storage_peak
+    from scripts import profile_storage
 
     build = profile_storage.installed_build("cpu")
     if os.getenv("OEIS_CODE_REVISION", build["revision"]) != build["revision"]:
         raise ValueError("installed comparison wheel differs from checkout")
+    return dict(build=build, pyarrow=pyarrow.__version__, image=os.environ.get("OEIS_IMAGE_DIGEST"))
+
+
+def _comparison(output, root, state, catalog, size):
+    from fixtures.format6_cut import capture
+    from scripts import evidence_pilot, storage_peak
+
+    installed = _build()
     started = time.monotonic()
     print(f"Sampling up to {size} spread events and {size} additional occurrences", flush=True)
     cuts = capture(state, catalog, root, size=size, seed=evidence_pilot.SEED)
-    result = dict(samples=cuts, build=build, pyarrow=pyarrow.__version__, capture_seconds=time.monotonic()-started,
-                  image=os.environ.get("OEIS_IMAGE_DIGEST"), cases={}, matched=False,
+    result = dict(samples=cuts, **installed, capture_seconds=time.monotonic()-started, cases={}, matched=False,
                   scope="Sampled format-6 evidence, test optimizer, warm OS cache possible. No production fit decision.")
     report = output/"storage.json"
     _write(report, result)
@@ -75,7 +86,7 @@ def _comparison(output, root, state, catalog, size):
             case.update(source_bytes=sum(f["allocated"] for f in source["files"]), graph=source["graph"],
                         templates=source["templates"], positions=design["positions"], settings=design["settings"],
                         source_digest=source["source"], oracle=design["oracle"])
-            if row["revision"] != build["revision"] or row["work"]["events"] != count:
+            if row["revision"] != installed["build"]["revision"] or row["work"]["events"] != count:
                 raise ValueError("changed installed wheel or work")
             case["arms"][arm] = row
             result["elapsed_seconds"] = time.monotonic()-started
@@ -123,10 +134,121 @@ def compare(output, state, catalog, *, size=256):
         raise
 
 
+def _monitor(output, case, command, env):
+    """Keep the sampler independent and show liveness even during long reads without counters."""
+    from scripts.profile_report import process
+
+    started = time.monotonic()
+    stage = f"{case} | building fixture"
+    stopped = threading.Event()
+    tail = deque(maxlen=12)
+
+    def status(detail=""):
+        elapsed = time.monotonic()-started
+        free = shutil.disk_usage(output).free/2**30
+        print(f"[{time.strftime('%H:%M:%S', time.gmtime())} UTC] {stage}{detail} | "
+              f"elapsed {elapsed:.0f}s, free {free:.1f} GiB", flush=True)
+
+    def heartbeat():
+        while not stopped.wait(60):
+            try:
+                cpu = process(child.pid)[-1]["cpu_s"]
+                status(f" | CPU {cpu:.0f}s")
+            except OSError:
+                status()
+
+    status()
+    with (output/"progress.jsonl").open("a") as log, subprocess.Popen(
+            command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+        timer = threading.Thread(target=heartbeat)
+        timer.start()
+        try:
+            for line in child.stdout:
+                if line.startswith(case+" "):
+                    stage = line.strip()
+                    status()
+                    row = {}
+                else:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        row = None
+                    if not isinstance(row, dict) or "phase" not in row:
+                        tail.append(line)
+                        print(line, end="", flush=True)
+                        continue
+                    if "events" in row:
+                        detail = f" | {row['phase']} {row['events']:,}"
+                        if row.get("total_events"):
+                            detail += f"/{row['total_events']:,}"
+                        if "events_per_s" in row:
+                            detail += f", {row['events_per_s']} events/s"
+                        if "phase_eta_s" in row:
+                            detail += f", ~{row['phase_eta_s']}s left in phase"
+                        status(detail)
+                print(json.dumps(dict(case=case, stage=stage, seconds=time.monotonic()-started,
+                                      progress=row)), file=log, flush=True)
+            if child.wait():
+                raise RuntimeError(f"{stage} exited {child.returncode}\n{''.join(tail)}")
+        finally:
+            stopped.set()
+            timer.join()
+
+
+def long_positions(output, counts):
+    """Use the same fresh sources, independent checks and reducer as the local CPU command."""
+    from scripts import storage_peak
+
+    cases = [f"long-{n}" for n in counts]
+    if not cases or len(set(cases)) != len(cases) or any(c not in storage_peak.LONG for c in cases):
+        raise ValueError(f"choose distinct event cuts from {storage_peak.LONG_CUTS}")
+    output.mkdir(mode=0o700)
+    started = time.monotonic()
+    try:
+        result = dict(**_build(), events=counts, matched=False, case_seconds={}, free_bytes=shutil.disk_usage(output).free,
+                      scope="Synthetic format-6 CPU comparison, sampled peaks, no workstation fit decision.")
+        _write(output/"storage.json", result)
+        print(f"CPU comparison | {counts} events | {result['free_bytes']/2**30:.1f} GiB free", flush=True)
+        if 401000 in counts:
+            print("Plan for about 30 GiB free including control scratch, indexing and reserve.", flush=True)
+        cuts = output/"cuts"
+
+        def run(case, command, env):
+            # Check the short baseline before spending hours on the larger cut.
+            before = time.monotonic()
+            _monitor(output, case, command, env)
+            elapsed = time.monotonic()-before
+            summary = storage_peak.summarize(cuts, [*result["case_seconds"], case])
+            raw = json.loads((cuts/f"{case}.json").read_text())
+            for arm, row in summary["cases"][case].items():
+                if raw["arms"][arm]["revision"] != result["build"]["revision"]:
+                    raise ValueError("changed installed wheel")
+                print(f"{case} {arm} | {row['d10']:,} discovery bytes ({row['raw']:.2%} of format 6), "
+                      f"{row['after_save']:,} bytes installed after save", flush=True)
+                if any(peak["proc_gaps"] for peak in row["peaks"].values()):
+                    print(f"{case} {arm} | limited /proc access, peak may miss open deleted files", flush=True)
+            result["case_seconds"][case] = elapsed
+            result.update(summary=summary, elapsed_seconds=time.monotonic()-started)
+            _write(output/"storage.json", result)
+
+        storage_peak.run_cases(cuts, cases, monitor=run)
+        result.update(matched=True, elapsed_seconds=time.monotonic()-started)
+        _write(output/"storage.json", result)
+        return result
+    except Exception as exc:
+        _write(output/"error.json", dict(error=type(exc).__name__, traceback=traceback.format_exc()))
+        raise
+
+
 def pack(output, storage_exit, trace_exit=None):
     """Explicit allowlist. No sampled database, catalog, checkpoint, private log or scratch files."""
     names = ["comparison/storage.json", "comparison/error.json"]
-    if trace_exit is not None:
+    if trace_exit is None:
+        names.append("comparison/progress.jsonl")
+        for path in sorted((output/"comparison/cuts").glob("long-*.json")):
+            if re.fullmatch(r"long-[0-9]+(?:-inputs|-sqlite|-parquet)?\.json", path.name):
+                names.append(f"comparison/cuts/{path.name}")
+    else:
         names.extend(["trial/design.json", "trial/raw.jsonl", "trial/summary.json", "trial/attempt.json"])
     status = dict(storage_exit=storage_exit, trace_exit=trace_exit)
     with zipfile.ZipFile(output/"review.zip", "x", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -144,12 +266,16 @@ def main():
     parser.add_argument("output", type=Path)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--compare", nargs=2, type=Path, metavar=("STOPPED_FORMAT6", "CATALOG"))
+    mode.add_argument("--long-positions", type=int, nargs="+", metavar="EVENTS")
     mode.add_argument("--pack", nargs="+", type=int, metavar="EXIT", help="storage exit and optional trace exit")
     args = parser.parse_args()
     if args.pack:
         if len(args.pack) > 2:
             parser.error("expected storage exit and optional trace exit")
         pack(args.output, *args.pack)
+        return
+    if args.long_positions:
+        long_positions(args.output, args.long_positions)
         return
     compare(args.output, *args.compare)
 

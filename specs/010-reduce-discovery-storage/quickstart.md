@@ -2,7 +2,9 @@
 
 ## Current command map
 
-For the short workstation diagnostic, use [the combined command](#compare-real-format-6-samples-and-trace-hip).
+For the [401,000-event storage comparison](#run-the-401000-event-comparison-on-the-hip-workstation),
+use the synthetic CPU command. The [short HIP trace and real archive sample](#compare-real-format-6-samples-and-trace-hip)
+use a separate command.
 
 The [dated controls](baseline.md#changes-since-the-freeze) identify what
 each checked task demonstrated. The [operator hold](validation.md#operator-decision)
@@ -135,7 +137,10 @@ The summary orders these cuts by event count. Check each adjacent pair
 in `intervals` for a change in growth as groups fill. For a comparable
 set, the top-level `marginal_per_event` compares the two endpoints.
 If the wheel revision, writer settings, request seed, producer or catalog
-differs, `changed` identifies the differences. The individual results and
+differs, `changed` identifies the differences. The `fixture` field records
+the SQLite version that generated the inputs and the SHA-256 of the catalog
+inventory. Identical rows can give different catalog files and receipts
+across SQLite builds. The individual results and
 matched intervals remain available. The affected rates and overall slope
 are empty. Keep raw samples and process visibility warnings.
 
@@ -171,6 +176,54 @@ such occurrences is a separate study. Check
 before scheduling it. The position distribution probe samples at most
 2,048 evenly spaced row IDs. All evidence and ordering checks cover every
 event. These repeated cases cannot establish a fit for the workstation.
+
+### Run the 401,000-event comparison on the HIP workstation
+
+Use an idle workstation with Podman, Git, Bash and host Python 3.
+The launcher selects or builds the revision-pinned `storage-comparison`
+image with PyArrow. Leave `OEIS_HIP_IMAGE` and `OEIS_STORAGE_RETRY` unset.
+This diagnostic uses the CPU and disk. It mounts only the scripts,
+fixtures and fresh output directory. It has no access to the GPU, the
+training save or the operator catalog.
+
+```bash
+git switch 010-reduce-discovery-storage &&
+git pull --ff-only &&
+bash scripts/pilot-storage.sh --long-positions 2048 401000
+```
+
+Allow roughly **six hours plus any image build** based on the
+[40,100-event measurement](capacity.md#one-block-of-40100-events).
+The launcher first runs both layouts on 2,048 events, which takes
+about two to three minutes. It checks the results and records a baseline
+on the same filesystem before starting the larger case. That case
+uses ten blocks, 396,180 reusable events
+and 4,820 with missing history. Both cases run the independent control,
+then compact SQLite, then SQLite with sharded Parquet.
+
+Plan for about **30 GiB free after the image build**. The measured
+trend suggests roughly 10 GiB of peak control scratch. While indexing,
+the space guard also allows for database growth, temporary sorting and
+the device reserve. The estimate is advisory. Actual write checks remain
+active. To choose a different disk, set `OEIS_STORAGE_ROOT` to an
+existing writable directory outside any save or catalog. It defaults
+to `$HOME`.
+
+Keep the session open and leave the checkout on this revision during
+the comparison. The launcher prints stage changes, elapsed time,
+free space, event counts during publication and a heartbeat every minute.
+Estimates cover only the current phase. There is no elapsed-time cutoff.
+Upload the printed `oeis-storage-long-positions.*/review.zip` even if
+a stage fails. Keep `comparison.log` locally. The ZIP includes
+`status.json`, build and timing details in `comparison/storage.json`,
+the progress trace and the completed synthetic reports in
+`comparison/cuts/`. It excludes databases, models and shards.
+
+Check for zero `storage_exit`, null `trace_exit`, `matched: true` and
+an unchanged interval in `summary.intervals`. Inspect process visibility
+warnings in each layout's `peaks`. A partial report or an interrupted
+arm cannot establish parity. A rerun starts fresh. This diagnostic
+does not authorize migration or select a production layout.
 
 ## Compare real format-6 samples and trace HIP
 

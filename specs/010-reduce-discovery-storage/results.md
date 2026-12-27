@@ -617,6 +617,31 @@ inputs with varied reuse before extrapolating to the workstation.
 
 ## Installed validation
 
+For T193 the [workstation comparison](quickstart.md#run-the-401000-event-comparison-on-the-hip-workstation)
+ran the installed CPU wheel at `92558c3d` on 64 and 2,048 events in a
+network-isolated Python 3.12 Docker container. The application sources
+were unchanged. Both layouts agreed with the independent importer and
+with each other through the second save, replay and the next learner
+update. The 2,048-event case took 162 seconds. The combined review ZIP
+was 81 KiB. The cloud kernel did not expose child lists under `/proc`,
+so peak samples could miss open, unlinked files in subprocesses.
+All 159 focused CPU tests passed. They include Podman argument and
+mount checks with a test double, partial reports after a failure and
+exclusion of private files. A final container check at 64 and 640 events
+confirmed the first result persisted before the second started. Both
+used the same catalog fingerprint. The ROCm image and 401,000-event
+case remain untested here.
+
+The host and container generated identical ordered format-6 event IDs,
+optimizer checkpoints and SQL dumps of the source, history and catalog.
+The catalog files differed bytewise with Python's SQLite 3.53.1 and
+3.46.1. Reusing the container catalog with the host source reproduced
+the container's ordered evidence digest. Receipts bind the physical
+inventory. Compare digests within the same fixture and use the recorded
+catalog hash when comparing runs. Reprocessing the prior 2,048 and
+40,100-event reports with the stricter classification checks reproduced
+the previous sizing summary exactly.
+
 At `92558c3d` the [single block study](#one-block-of-40100-events)
 and its 2,048-event baseline finished in 37 min 20 s combined.
 The 40,100-event case alone took 35 min 15 s. All ten focused tests

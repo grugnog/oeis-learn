@@ -8,6 +8,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -286,7 +287,7 @@ SAMPLES = ("balanced", "skewed", "reuse")
 LONG = {f"long-{n}": n for n in LONG_CUTS}
 
 
-def sample(root, case):
+def sample(root, case, *, show_progress=False):
     """Build either archive-shaped samples or repeated 5,000-position controls."""
     from fixtures.catalog import fixture_catalog
     from fixtures.format6 import stopped
@@ -300,7 +301,8 @@ def sample(root, case):
     folder = root/str(count)
     folder.mkdir()
     stopped(fixture_catalog(folder), folder, shared=count, sample=shape)
-    return installed_cut(root, case, count, reverse=case in LONG and LONG_CUTS.index(count) % 2 == 1)
+    return installed_cut(root, case, count, reverse=case in LONG and LONG_CUTS.index(count) % 2 == 1,
+                         show_progress=show_progress)
 
 
 def check_long_cut(case, source, pins):
@@ -308,14 +310,16 @@ def check_long_cut(case, source, pins):
     n = LONG[case]
     graph = source["graph"]
     missing = {40100: 482, 401000: 4820}.get(n, 0)
+    decisions = pins["historical"]["classification"]
     if (graph["events"] != n or graph["missing"] != missing or graph["representatives"] != 64
             or graph["results"] != 64 or graph["programs"] != 64 or graph["unreferenced"]
             or pins["historical"]["events"] != n or pins["historical"]["missing_originals"] != missing
+            or decisions.get("reusable") != n-missing or decisions.get("pending", 0) != missing
             or not pins["ranked"]):
         raise ValueError("wrong long-position control")
 
 
-def installed_cut(root, case, count, *, captured=False, reverse=False, record=None):
+def installed_cut(root, case, count, *, captured=False, reverse=False, record=None, show_progress=False):
     """Measure both installed publications against the same independent control."""
     from oeis_learn import migration
     from scripts import evidence_pilot as pilot, profile_storage as profile
@@ -323,6 +327,8 @@ def installed_cut(root, case, count, *, captured=False, reverse=False, record=No
     folder = root/str(count)
     state = folder/"source"
     controlled = case in LONG and not captured
+    if show_progress:
+        print(f"{case} | verifying source", file=sys.stderr, flush=True)
     inventory = profile.format6_inventory(state)
     if inventory["graph"]["events"] != count or inventory["graph"]["unreferenced"]:
         raise ValueError("incomplete sample or unreachable dependencies")
@@ -335,7 +341,7 @@ def installed_cut(root, case, count, *, captured=False, reverse=False, record=No
         with observe({"trial": root}) as (mark, control_reads):
             mark("control")
             started = time.monotonic()
-            pins = pilot.streamed_control(folder, count)
+            pins = pilot.streamed_control(folder, count, show_progress=show_progress)
             control_seconds = time.monotonic()-started
         check_long_cut(case, inventory, pins)
     else:
@@ -348,6 +354,9 @@ def installed_cut(root, case, count, *, captured=False, reverse=False, record=No
                   oracle=pins, seed=pilot.SEED, bounds="sampled lower bounds" if captured else
                   "synthetic, sampled lower bounds")
     if controlled:
+        # Receipts bind the exact catalog, including the fixture writer's SQLite file layout.
+        catalog = profile.allocation(folder/"catalog/inventory.sqlite", "catalog")
+        design["fixture"] = dict(sqlite=sqlite3.sqlite_version, inventory_sha256=catalog["sha256"])
         design["control"] = dict(seconds=control_seconds, readings=control_reads)
     if not captured:
         with (root.parent/f"{case}-inputs.json").open("x") as stream:
@@ -363,7 +372,7 @@ def installed_cut(root, case, count, *, captured=False, reverse=False, record=No
                 mark(name)
 
             result = pilot._installed(root, {str(count): pins}, arm, count, pilot.SEED, settings,
-                                      mark=phase, execute_program=not captured)
+                                      mark=phase, execute_program=not captured, show_progress=show_progress)
         if bool(result["first"]["segment_count"]) != (arm == "parquet"):
             raise ValueError("wrong installed storage layout")
         results[arm] = dict(result, readings=readings, peaks=peak_summary(readings))
@@ -373,6 +382,8 @@ def installed_cut(root, case, count, *, captured=False, reverse=False, record=No
         if record:
             record(design, arm, results[arm])
     pilot.match(*results.values())
+    if show_progress:
+        print(f"{case} | rechecking source", file=sys.stderr, flush=True)
     if profile.format6_inventory(state)["source"] != inventory["source"]:
         raise ValueError("format-6 source changed during comparison")
     return dict(design, arms=results)
@@ -446,7 +457,8 @@ def summarize(directory, selected=SAMPLES):
                     or not work["replayed"] or not (work["learner"] or {}).get("next_step")):
                 raise ValueError("missing installed proof")
             conditions[case] = dict(revision=arms["sqlite"]["revision"], settings=report["settings"],
-                                    seed=report["seed"], producer=source["producer"], catalog=source["catalog"])
+                                    seed=report["seed"], producer=source["producer"], catalog=source["catalog"],
+                                    fixture=report.get("fixture"))
         files = source["files"]
         roles = ["archive", "lineage"] if source["graph"]["history"] else ["archive"]
         if (len({(f["device"], f["inode"]) for f in files}) != len(files)
@@ -589,7 +601,7 @@ def main():
         run_cases(args.output, args.cases or default)
 
 
-def run_cases(output, cases):
+def run_cases(output, cases, *, monitor=None):
     output = output.resolve()
     output.mkdir(mode=0o700, parents=True)
     for case in cases:
@@ -602,8 +614,11 @@ def run_cases(output, cases):
             # Start the interpreter with both SQLite and Python scratch pinned.
             import subprocess
             env = dict(os.environ, TMPDIR=str(scratch), SQLITE_TMPDIR=str(scratch))
-            subprocess.run([sys.executable, "-m", "scripts.storage_peak", "--trial", str(root), case],
-                           env=env, check=True)
+            command = [sys.executable, "-m", "scripts.storage_peak", "--trial", str(root), case]
+            if monitor is None:
+                subprocess.run(command, env=env, check=True)
+            else:
+                monitor(case, [*command, "--progress"], env)
         print(f"{case} complete in {time.monotonic()-start:.1f}s", file=sys.stderr, flush=True)
 
 
@@ -613,8 +628,10 @@ if __name__ == "__main__":
         case = sys.argv[3]
         if case.startswith("recovery-"):
             report = recovery_trial(folder, int(case.split("-")[1]))
+        elif case in SAMPLES or case in LONG:
+            report = sample(folder, case, show_progress="--progress" in sys.argv[4:])
         else:
-            report = sample(folder, case) if case in SAMPLES or case in LONG else trial(folder, case)
+            report = trial(folder, case)
         with (folder.parent/f'{report["case"]}.json').open("x") as stream:
             json.dump(report, stream, indent=2)
     else:

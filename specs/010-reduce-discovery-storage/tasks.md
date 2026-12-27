@@ -703,3 +703,7 @@ repeats. Keep T127 open for the larger fixture and held-out data.
 The [reproduction command](quickstart.md#compare-long-histories-on-cpu)
 ends at one block. The ten-block and held-out comparisons remain under
 T127. The workstation and adoption holds are unchanged.
+
+### T127 follow-up — Prepare the workstation comparison
+
+- [X] T193 [US2] Expose the synthetic long-position comparison through `scripts/pilot-storage.sh` using the existing revision-pinned comparison image. Keep operator paths and GPU devices out of the container. Check space, show progress and package completed evidence on success or failure. [Validate the launcher and both layouts](results.md#installed-validation) on small CPU inputs. Document the [401,000-event command](quickstart.md#run-the-401000-event-comparison-on-the-hip-workstation) without starting it.

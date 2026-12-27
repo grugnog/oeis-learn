@@ -707,7 +707,7 @@ def test_legacy_pilot_requires_same_mode_throughout(tmp_path):
 
 @pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure", "latency", "live", "hip", "hip-calibrate", "hip-trace", "hip-retry",
                                   "hip-combined", "hip-partial", "hip-managed", "storage-only", "storage-failure",
-                                  "invalid", "extra"])
+                                  "long", "long-failure", "invalid", "extra"])
 def test_podman_cpu_pilot(tmp_path, case):
     import json
     import os
@@ -761,7 +761,7 @@ if [[ "$1" == -B ]]; then exec "$REAL_PYTHON" "$@"; fi
 if [[ "$2" == scripts.profile_storage ]]; then
     echo "running pilot"
     if [[ "$CASE" == failure ]]; then exit 23; fi
-elif [[ "$2" == scripts.storage_workstation && ( "$CASE" == hip-partial || "$CASE" == storage-failure ) ]]; then
+elif [[ "$2" == scripts.storage_workstation && ( "$CASE" == hip-partial || "$CASE" == storage-failure || "$CASE" == long-failure ) ]]; then
     exit 17
 else
     echo '{"summary":true}'
@@ -774,6 +774,13 @@ fi
             "extra": ["--latency", "extra"]}.get(case, [])
     combined = case in ("hip-combined", "hip-partial", "hip-managed")
     compare = combined or case in ("storage-only", "storage-failure")
+    synthetic = case in ("long", "long-failure")
+    if synthetic:
+        args = ["--long-positions", "2048", "401000"]
+        env.update(OEIS_RUN="/unused/save", OEIS_CATALOG="/unused/catalog")
+        if case == "long":
+            (tmp_path/"scratch").mkdir()
+            env["OEIS_STORAGE_ROOT"] = str(tmp_path/"scratch")
     if compare:
         args = ["--hip-trace", "--compare-format6"] if combined else ["--compare-format6"]
         archive = tmp_path/"oeis-state"
@@ -803,12 +810,23 @@ fi
     if case == "stale":
         assert proc.returncode and "does not match" in proc.stderr and "run --rm" not in calls
         return
-    assert ("build --build-arg OEIS_CODE_REVISION=" + revision in calls) == (case == "build" or compare)
+    assert ("build --build-arg OEIS_CODE_REVISION=" + revision in calls) == (case == "build" or compare or synthetic)
     assert "--userns=keep-id" in calls and "dst=/state" not in calls
     assert ("--device" in calls) == case.startswith("hip")
     for name in ("scripts", "tests"):
         assert f"src={repo}/{name},dst=/opt/oeis-learn/{name},readonly" in calls
     assert "PYTHONPATH=/opt/oeis-learn/tests" in calls
+    if synthetic:
+        work, = Path(env.get("OEIS_STORAGE_ROOT", tmp_path)).glob("oeis-storage-long-positions.*")
+        assert "--target storage-comparison" in calls and "--network=none" in calls
+        assert "dst=/source" not in calls and "dst=/catalog" not in calls and "/unused" not in calls
+        assert [s for s in calls.splitlines() if s.startswith("-m scripts.")] == [
+            f"-m scripts.storage_workstation {work}/comparison --long-positions 2048 401000"]
+        expected = 17 if case == "long-failure" else 0
+        assert proc.returncode == expected, proc.stderr
+        with zipfile.ZipFile(work/"review.zip") as review:
+            assert json.loads(review.read("status.json")) == dict(storage_exit=expected, trace_exit=None)
+        return
     if compare:
         assert "--target storage-comparison" in calls
         storage, *others = [line for line in calls.splitlines()

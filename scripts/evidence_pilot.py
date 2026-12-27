@@ -115,9 +115,9 @@ def _oracle(root, count):
         return _ordered(stream, GROWTH if count != REPEATED else ())
 
 
-def streamed_control(root, count):
+def streamed_control(root, count, *, show_progress=False):
     """Compute comparison pins on a disposable format-6 fixture. Never create a save."""
-    from oeis_learn import compact, evidence, migration, review
+    from oeis_learn import compact, evidence, migration, migration_capacity, review
     from oeis_learn.migration_checks import ordered
     from oeis_learn.migration_io import AuditWriter, Progress
 
@@ -137,11 +137,16 @@ def streamed_control(root, count):
             digest.update(encode(record))
             yield record
 
-    progress = Progress()
+    progress = Progress(show_progress)
     with (tempfile.TemporaryDirectory(dir=root) as scratch, migration._read(root/"source") as source,
           migration.CurrentArchive(root/"catalog", Path(scratch)/"oracle", epoch=1) as target):
         if source.publisher or source.db.execute("SELECT count(*) FROM clean_events").fetchone() != (count,):
             raise ValueError("wrong format or control event count")
+        if show_progress:
+            # The temporary ranking database can be larger than either installation.
+            progress.root = target.root
+            progress.guard = migration_capacity.Guard(dict(work=target.root, temp=Path(tempfile.gettempdir())))
+            progress.begin("control", total_events=count)
         with compact.publication_transaction(target.db), evidence.binding_cache():
             migration.create_history(target.db, defer=True)
             writer = RankingWriter(target.db, append=True, progress=progress)
@@ -357,7 +362,8 @@ def _image_pages(work):
     return pages, indexes, objects, reusable
 
 
-def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None, execute_program=True):
+def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None, execute_program=True,
+               show_progress=False):
     """Use the trained fixture only for an unsaved next step. Execute known fixture programs only."""
     from fixtures.storage_replay import learner_proof
     from oeis_learn import migration, review, state
@@ -374,10 +380,10 @@ def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None,
         args = old/"source", catalog, destination
         mark("preview")
         with _clock(times, "preview"):
-            report = migration.migrate(*args, stage=stage, layout=arm, **settings)
+            report = migration.migrate(*args, stage=stage, layout=arm, progress=show_progress, **settings)
         mark("install")
         with _clock(times, "install"):
-            saved = migration.migrate(*args, report["digest"], stage=stage)
+            saved = migration.migrate(*args, report["digest"], stage=stage, progress=show_progress)
         if saved["reconciled"] != inputs[str(n)]["expected"] or report["historical"] != inputs[str(n)]["historical"]:
             raise ValueError("installed publication differs from the independent importer")
         mark("restore")
@@ -396,6 +402,8 @@ def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None,
                 with _clock(times, "page"):
                     page = reader.page(request)
                 pages.update(encode(page))
+            if show_progress:
+                mark("export")
             with _clock(times, "export"):
                 ordered, _ = _ordered(reader.records())
             if ordered != inputs[str(n)]["ordered"]:
@@ -403,6 +411,8 @@ def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None,
             with _clock(times, "aggregate"):
                 totals = _aggregate(reader)
             service = review.Service(session)
+            if show_progress:
+                mark("review")
             with _clock(times, "review"):
                 reviews = _ordered((key, service._input(key)) for key, *_ in review.sources(session.db, "both"))[0]
             if "ranked" in inputs[str(n)]:

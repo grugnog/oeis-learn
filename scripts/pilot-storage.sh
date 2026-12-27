@@ -3,6 +3,8 @@
 set -euo pipefail
 
 mode=pilot
+output_root=$HOME
+comparison_stage=
 comparison=()
 target=()
 tags=(oeis-learn:storage-pilot oeis-learn:hip)
@@ -48,18 +50,27 @@ PYTHON
     done
     exec 9<"$state/writer.lock"
     flock -sn 9 || { echo "Stop training before comparing the archive" >&2; exit 1; }
+    comparison_stage=comparison
     comparison=(--mount "type=bind,src=$state,dst=/source,readonly"
                 --mount "type=bind,src=$catalog,dst=/catalog,readonly")
-    tags=(oeis-learn:storage-comparison)
-    target=(--target storage-comparison)
     set -- "$1"
 fi
 runtime=()
 devices=()
-retry=()
+options=()
 previous=()
 if (( $# == 0 )); then
     repeat=2
+elif (( $# >= 2 )) && [[ $1 == --long-positions ]]; then
+    mode=long-positions
+    comparison_stage=$mode
+    repeat=1
+    options=("${@:2}")
+    output_root=$(realpath -e -- "${OEIS_STORAGE_ROOT:-$HOME}")
+    if [[ ! -d $output_root || ! -w $output_root || $output_root == *[,$'\n\r']* ]]; then
+        echo "Choose a writable OEIS_STORAGE_ROOT directory without commas or line breaks." >&2
+        exit 2
+    fi
 elif (( $# == 1 )) && [[ $1 == --compare-format6 ]]; then
     mode=compare-format6
     repeat=1
@@ -76,8 +87,13 @@ elif (( $# == 1 )) && [[ $1 == --live ]]; then
 elif (( $# == 1 )) && [[ $1 == --latency ]]; then
     repeat=17  # Six pairs give 102 routine saves and restores per arm.
 else
-    printf 'Usage: %s [--latency | --live | --hip-throughput | --hip-calibrate | --compare-format6 | --hip-trace [--compare-format6]]\n' "$0" >&2
+    printf 'Usage: %s [--latency | --live | --hip-throughput | --hip-calibrate | --long-positions N [N ...] | --compare-format6 | --hip-trace [--compare-format6]]\n' "$0" >&2
     exit 2
+fi
+
+if [[ -n $comparison_stage ]]; then
+    tags=(oeis-learn:storage-comparison)
+    target=(--target storage-comparison)
 fi
 
 if [[ -n ${OEIS_STORAGE_RETRY:-} ]]; then
@@ -93,7 +109,7 @@ if [[ -n ${OEIS_STORAGE_RETRY:-} ]]; then
         fi
         previous+=(--mount "type=bind,src=$source_dir/$name,dst=/previous/$name,readonly")
     done
-    retry=(--continue-from /previous)
+    options=(--continue-from /previous)
 fi
 
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -120,7 +136,7 @@ if [[ $(podman image inspect --format "$label" "$image") != "$revision" ]]; then
     exit 1
 fi
 
-work=$(mktemp -d "$HOME/oeis-storage-$mode.XXXXXXXX")
+work=$(mktemp -d "$output_root/oeis-storage-$mode.XXXXXXXX")
 printf 'Storage %s for %s\nWriting results to %s\n' "$mode" "$revision" "$work"
 run_storage_pilot() {
     local stage=$1
@@ -135,6 +151,9 @@ run_storage_pilot() {
     -e RAYON_NUM_THREADS=1 -e PYTHONHASHSEED=0 \
     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=sha256:$image" \
     --entrypoint /bin/bash "$image" -ec '
+        if [[ $2 == long-positions ]]; then
+            exec python3 -m scripts.storage_workstation /out/comparison --long-positions "${@:3}"
+        fi
         if [[ $2 == comparison ]]; then
             exec python3 -m scripts.storage_workstation /out/comparison --compare /source /catalog
         fi
@@ -154,18 +173,18 @@ run_storage_pilot() {
         python3 -m scripts.profile_storage /out/paced --repeat "$1"
         python3 -m scripts.compare_storage /out/paced --pilot > /out/summary.json
         cat /out/summary.json
-    ' pilot "$repeat" "$stage" "${retry[@]}"
+    ' pilot "$repeat" "$stage" "${options[@]}"
 }
 
-if (( ${#comparison[@]} )); then
+if [[ -n $comparison_stage ]]; then
     # Each stage has its own container. Never expose the stopped save to training.
     comparison_exit=0
-    run_storage_pilot comparison "${comparison[@]}" 2>&1 | tee "$work/comparison.log" || comparison_exit=$?
-    if (( comparison_exit >= 128 )); then exit "$comparison_exit"; fi
-    if [[ $mode == compare-format6 ]]; then
+    run_storage_pilot "$comparison_stage" "${comparison[@]}" 2>&1 | tee "$work/comparison.log" || comparison_exit=$?
+    if [[ $mode != hip-trace ]]; then
         python3 -B "$repo/scripts/storage_workstation.py" "$work" --pack "$comparison_exit"
         exit "$comparison_exit"
     fi
+    if (( comparison_exit >= 128 )); then exit "$comparison_exit"; fi
     trace_exit=0
     run_storage_pilot "$mode" "${devices[@]}" 2>&1 | tee "$work/pilot.log" || trace_exit=$?
     python3 -B "$repo/scripts/storage_workstation.py" "$work" --pack "$comparison_exit" "$trace_exit"
