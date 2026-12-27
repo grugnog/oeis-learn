@@ -144,15 +144,31 @@ For [table costs](capacity.md#cost-of-a-repeated-event), read
 `tables` values from the later ones and divide by the difference in
 event counts. Each table already includes its indexes. Subtract
 `indexes` for that table to isolate row pages. Reconcile the sum of
-table pages plus `reusable` with `image`, then add the allocated marker
-and segments for the first discovery image. Use `copies[0].discovery`
+table pages plus `reusable` with the logical `image`. Charge any
+difference between `allocated.image` and `image` separately. Sum
+`allocated.image`, `allocated.commits` and `allocated.segments` for
+the first discovery image. Use `copies[0].discovery`
 after a save so the fallback's shards stay separate. Missing `dbstat`
 leaves the attribution unknown. It does not invalidate the file totals.
 
-The optional 40,100 and 401,000 event cuts contain 482 and 4,820
-occurrences with missing rewrite history respectively. They are separate
-long studies. Check [duration and disk headroom](capacity.md#long-position-cuts)
-before scheduling either. The position distribution probe samples at most
+To reproduce the [single block comparison](capacity.md#one-block-of-40100-events),
+set `block_directory` to an unused directory path. Run both cuts with the same
+release wheel and keep other builds and tests off the host during timing.
+
+```bash
+export PYTHONPATH="$PWD/tests${PYTHONPATH:+:$PYTHONPATH}"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export RAYON_NUM_THREADS=1 PYTHONHASHSEED=0
+python -m scripts.profile_storage "$block_directory" --long-positions 2048 40100
+python -m scripts.storage_peak "$block_directory" --summarize \
+  --cases long-2048 long-40100
+```
+
+This stops at one 40,100-event block, including 482 occurrences with
+missing rewrite history. The 401,000-event comparison with 4,820
+such occurrences is a separate study. Check
+[duration and disk headroom](capacity.md#one-block-of-40100-events)
+before scheduling it. The position distribution probe samples at most
 2,048 evenly spaced row IDs. All evidence and ordering checks cover every
 event. These repeated cases cannot establish a fit for the workstation.
 

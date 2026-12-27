@@ -695,3 +695,11 @@ The [page costs](capacity.md#cost-of-a-repeated-event) and
 [paired operations](results.md#paired-operation-checks) cover these
 three tasks. Both layouts grew more slowly than format 6 on these small
 repeats. Keep T127 open for the larger fixture and held-out data.
+
+### T127 follow-up — One block of 40,100 events
+
+- [X] T192 [US2] Run the 2,048 and 40,100-event synthetic CPU cuts on the same release wheel using `scripts/profile_storage.py`. Check both installations against the independent importer and each other through replay and the next update. Reconcile discovery, whole-installation and peak costs in [capacity.md](capacity.md#one-block-of-40100-events) and compare operations in [results.md](results.md#one-block-of-40100-events). Stop before the 401,000-event comparison.
+
+The [reproduction command](quickstart.md#compare-long-histories-on-cpu)
+ends at one block. The ten-block and held-out comparisons remain under
+T127. The workstation and adoption holds are unchanged.

@@ -2,27 +2,28 @@
 
 ## Status on 2026-12-27
 
-**Keep the workstation on format 6.** [Phase 13](#phase-13--sharded-history-and-incremental-training)
-uses sharded Parquet for immutable detail with compact SQLite as the
-comparison control. The [earlier synthetic direct imports](capacity.md#direct-references-and-exact-template-keys) cut
+**Keep the workstation on format 6.** On [one synthetic block of 40,100 events](#one-block-of-40100-events),
+compact SQLite cut first-image discovery storage by **16.2%** versus
+format 6. SQLite with sharded Parquet saved **10.2%**. The hybrid's
+smaller working database gave it a **2.6% smaller total installation**
+than compact SQLite after two saves. SQLite had faster historical review
+and lower median donor latency. Neither layout has met the full storage,
+timing and recovery requirements. Preserve the stopped original, its
+complete dependencies and producer for rollback.
+
+Reuse matters. The [earlier synthetic direct imports](capacity.md#direct-references-and-exact-template-keys) cut
 candidate discovery bytes by 55–58% on the 9,049-event sample. Relative
 to the actual source, the hybrid was still 1.5% larger and SQLite was
-about 10% larger. Both small hybrid cases beat format 6, and SQLite added
-fewer bytes per extra occurrence than either alternative. The conclusions
-change with reuse. On the [latest repeated cuts](capacity.md#cost-of-a-repeated-event)
-both layouts grew more slowly than format 6. From 640 to 2,048 events
-SQLite added 483 bytes per event and the hybrid added 521, against
-538 for format 6. [Paired operations](#paired-operation-checks) showed
-faster receipt reads and slightly slower historical input reads. The
+about 10% larger. On the [small repeated cuts](capacity.md#cost-of-a-repeated-event)
+both layouts grew more slowly than format 6. [Paired operations](#paired-operation-checks)
+showed faster receipt reads and slightly slower historical input reads. The
 [projected Parquet reader](#repeated-release-comparison) cut review
-time by 61–83% against the previous wheel. Neither layout has met the
-full storage, timing and recovery requirements for production. Preserve the stopped original,
-its complete dependencies and producer for rollback.
+time by 61–83% against the previous wheel.
 
 | Decision | Evidence and remaining work |
 | --- | --- |
 | Writer | Both integrated writers passed the installed-reader and next-step tests. The native reader and range digests protect ordering and SQL publication. The reference checker still supplies decisions. Both layouts passed the [maintenance and activation checks](import.md#repacking-and-reactivation). Native proof preparation and release qualification remain open. |
-| SQLite and Parquet | [Allocation by cut](capacity.md#direct-references-and-exact-template-keys) includes the commit marker, indexes and all shards. The hybrid used less space. All three full reviews took longer on the hybrid. The estimated new-evidence allowance was zero throughout. |
+| SQLite and Parquet | [Allocation by cut](capacity.md#one-block-of-40100-events) includes the commit marker, indexes and all shards. The first-image ranking changed between 2,048 and 40,100 events. The allowance for additional evidence was zero throughout. |
 | DuckDB | Optional read-only checks on frozen copies matched the SQLite reader, including pending cases and multi-origin support. Duplicate joins and stale inventories failed closed. Startup, scan and spill costs remain unmeasured. No runtime dependency or adoption. |
 | Recovery | [Five-save measurements](recovery.md#five-saves-after-direct-import) support retaining standalone backups, serial rotation, full verification and two independent resume points. Range sharing saved steady space but increased peak save allocation. |
 | Release | The [v2 ledger](contracts/measurement.md#release-decision-record) rejects an incomplete, stale or substituted migration report. Its positive test uses constructed records. T082 requires a real, approved full conversion and cold restore, measured once and referenced by both training reviews. |
@@ -530,7 +531,99 @@ three pairs stayed between 93 and 98 ms. Both processes used about
 All four pairs count. The save median changed by −3.3% in elapsed
 time and −0.5% in CPU time. The source of the extra wait is unknown.
 
+### One block of 40,100 events
+
+The [CPU comparison](quickstart.md#compare-long-histories-on-cpu)
+used the `92558c3d` release wheel on a Linux VM with an Intel Xeon
+Platinum 8573C, a four-core quota, 16 GiB of memory, CPython 3.12.14,
+PyTorch 2.15.0+cpu and PyArrow 27.0. SQLite went first at 2,048 events.
+The hybrid went first at 40,100. Both used one worker, 128 rows per group,
+two groups per shard and request seed 10073. No builds or other tests
+ran alongside the measurements.
+
+At each size both installations matched the independent importer's
+ordered export, historical decisions, review order and expected
+restored state. At 40,100 events, 39,618 were reusable. The other 482
+kept their missing-history status without earning new credit. These
+are historical classifications. The live ledger had no pending checks.
+All 64 entries retained support. Both readers agreed on the review
+inputs, sampled records, aggregates, receipts, donors, executable replay
+of one supported entry and next unsaved optimizer update including RNG.
+The second save republished the restored learner before that update.
+
+Elapsed seconds per operation. Preview includes the checks and seal.
+Installation reuses the sealed stage and verifies it in a fresh process.
+Reopen then uses the current process. The host file cache was left
+warm. Review walks the ranked inputs and hashes them. No qualification
+workers or training loop ran during the timed reads.
+
+| Operation | 2,048 SQLite | 2,048 hybrid | 40,100 SQLite | 40,100 hybrid |
+| --- | ---: | ---: | ---: | ---: |
+| Preview | 33.334 | 36.275 | 680.891 | 667.615 |
+| Install | 7.326 | 6.571 | 76.432 | 78.111 |
+| Reopen | 0.172 | 0.181 | 2.508 | 2.117 |
+| Ordered export | 2.494 | 2.743 | 59.064 | 48.058 |
+| Metadata aggregate | 0.0039 | 0.0040 | 0.0798 | 0.0697 |
+| Full review inputs | 1.406 | 4.028 | 62.643 | 93.199 |
+| Next save | 0.161 | 0.189 | 2.701 | 2.350 |
+| Replay | 0.629 | 0.387 | 4.050 | 2.789 |
+
+The 40,100-event preview, install and reopen took 759.83 s on SQLite
+and 747.84 s on the hybrid. The observed 1.6% difference reversed the
+order at 2,048. Neither comparison establishes an import speed advantage.
+
+Shard modification times give a rough check on progressive write cost.
+The intervals from shards 1 to 51, 51 to 101 and 101 to 151 took 141,
+144 and 143 seconds for 50 shards of up to 256 events each. About 222 s of
+preview remained after shard 157. This includes verifying the copied
+publication, reconciling the target and sealing the stage. A forecast
+from shard production alone would miss about a third of preview.
+
+Median / nearest-rank p95 milliseconds on the 40,100-event copy.
+Calls per layout used identical requests. With eight pages, p95 is
+the largest observation.
+
+| Request | Calls | SQLite | Hybrid |
+| --- | ---: | ---: | ---: |
+| Random event | 50 | 1.782 / 2.226 | 2.705 / 3.725 |
+| 64 random events | 8 | 120.252 / 265.757 | 180.735 / 231.154 |
+| Active receipt | 50 | 0.700 / 1.416 | 0.583 / 0.941 |
+| Donor | 50 | 0.649 / 1.317 | 0.958 / 1.199 |
+
+**Implications.** Compact SQLite used the [smaller discovery image](capacity.md#one-block-of-40100-events)
+and had lower median point, page and donor latency. On the hybrid,
+the ordered export took 19% less elapsed time, but reconstructing
+review inputs took 49% more. The hybrid also had a smaller working
+database, lower observed peak and a shorter save. These operations
+occur at different frequencies. Adding the diagnostic times together
+would misrepresent training throughput.
+
+Review time per source event rose from 0.69 to 1.56 ms on SQLite and
+from 1.97 to 2.32 ms on the hybrid. The [SQLite reader](../../src/oeis_learn/evidence_store.py)
+can retain up to 16 eligible decoded groups. At 128 rows per group,
+2,048 events fit that count and 40,100 require at least 314 groups.
+The [Parquet reader](../../src/oeis_learn/evidence_parquet.py) retains
+one review projection. Cache misses are a plausible contributor.
+The run did not count them. If review becomes limiting, measure reuse
+in ranked order before changing the cache budget.
+
+Each size ran once per layout. The VM reported 2.7% aggregate CPU
+steal time during the command and 54 ms of cgroup throttling. The
+disk sampler ran in a separate process and traversed more files for
+the hybrid. These are diagnostic observations with warm host caches.
+They cannot decide SC-005, SC-008 or adoption. Keep compact SQLite as
+the control for the outstanding comparison. Prioritize representative
+inputs with varied reuse before extrapolating to the workstation.
+
 ## Installed validation
+
+At `92558c3d` the [single block study](#one-block-of-40100-events)
+and its 2,048-event baseline finished in 37 min 20 s combined.
+The 40,100-event case alone took 35 min 15 s. All ten focused tests
+passed after timing. They cover the streaming
+control against the expanded importer with and without missing history,
+charge reconciliation, independent saves, changed comparison settings
+and peak sampling with limited process visibility.
 
 The [T189–T191 CPU run](https://github.com/grugnog/oeis-learn/actions/runs/52169712854)
 passed 135 Rust workspace tests and 25 PyO3 library tests. The installed
@@ -629,8 +722,8 @@ Repeat the small direct chain on any replacement writer or layout.
 Verify full reporting, independent historical reads and rollback under
 the original producer. Before scaling, check the capacity model on
 representative cuts. The [401,000-event preflight](capacity.md#large-source-preflight)
-and [three installed sizes](capacity.md#long-position-cuts) did not
-establish a safe installation margin on the original volume.
+and [installed cuts through 40,100](capacity.md#one-block-of-40100-events)
+did not establish a safe installation margin on the original volume.
 Both full fixture installations and held-out cuts still need
 measurements through the next save. Absolute time through
 first cold restore remains unknown. T082 requires a separate decision.

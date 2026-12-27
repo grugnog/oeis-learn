@@ -79,8 +79,10 @@ writer. Preserve the operator hold on adoption and full migration.
   both installed layouts. Resolve the proposal and evaluation through
   the first reusable recipient. Preserve each attempt and recipient,
   including unavailable originals. Seek the full binary audit key.
-  Compare the installed operations with `bc066038` on identical inputs
-  before deciding whether a larger run is justified.
+  The [installed comparison with `bc066038`](results.md#paired-operation-checks)
+  preceded the [40,100-event CPU study](results.md#one-block-of-40100-events).
+  Keep first-image and two-save costs separate on larger cuts. The
+  working database and the recovery images favor different layouts.
 * Apply membership deltas to (entry, structure) choices in draw order,
   including origins changed by revocations. Maintain both qualification
   maxima over **all** live supports on the writer. Recompute on loss,
@@ -108,7 +110,7 @@ storage or sustained HIP throughput.
 | Scope | Present on the branch | Remaining proof or change |
 | --- | --- | --- |
 | [Sharded history and incremental training](results.md#phase-13--sharded-history-and-incremental-training) | The disposable hybrid reads bound donor selections directly. Both layouts use changed-key refresh, transaction-local maxima and the first-support shortcut. | Confirm the read mix, peak cost and two-save footprint on larger representative cuts. Historical review and donor latency remain concerns. |
-| [Direct migration experiments](import.md) | Paged native source ownership, two disposable integrated writers, verified chunk restart, installed readers, next-step parity, recovery, forecasts and optional DuckDB checks. | [Offline repack and catalog activation](import.md#repacking-and-reactivation) now cover installed CPU copies. The [installed sample comparison](capacity.md#sizing-installed-format-6-samples) found excess bytes in origin and audit tables. Test compact relationships, then finish native proof preparation and measure full allocation and timing on authorized cuts. |
+| [Direct migration experiments](import.md) | Paged native source ownership, two disposable integrated writers, verified chunk restart, installed readers, next-step parity, recovery, forecasts and optional DuckDB checks. [Offline repack and catalog activation](import.md#repacking-and-reactivation) cover installed CPU copies. | The [compact relationships](capacity.md#one-block-of-40100-events) reduced repeated-event growth. Finish native proof preparation and measure full allocation and timing on authorized cuts. |
 | Import control | [Paged source reads](../../src/oeis_learn/format6.py), ordered worker preparation, one writer, guarded append, [bounded multi-row audit and link writes](../../src/oeis_learn/migration_io.py), deferred secondary audit indexes and reuse of a completed stage. | The [repeated publication check](import.md#cost-of-a-repeated-offer) isolates offers and checks. Measure bulk encoding and index creation separately. Test ordered joins and the Rust engine against this optimized control. Committed mid-build resume is outstanding. |
 | Diagnostics | [Read-only estimate and reserves](capacity.md), indexed field sampling, paired CPU driver, [work and checkpoint diagnosis](validation.md), private group traces and independent learner replay. | Verify coverage before extrapolation. Qualify representative sustained demand, mature reads, peak costs and HIP performance. T022 remains open. |
 | Default execution | Sparse visible survivors, automatic retirement of work pages and gaps, borrowed SQLite values, [contiguous tensor hashing](../../src/oeis_learn/learning.py) with bounded fallback, standalone recent images and compressed older ranges. | Compare builds to isolate shared changes. Preserve byte identity and verify damage detection. No production throughput gain is established. |

@@ -763,6 +763,117 @@ margin. The earlier baseline job on another host finished the same
 three cases in 14.8, 36.4 and 89.5 seconds. Use the paired operation
 checks for performance comparisons. T127 and SC-002 remain open.
 
+#### One block of 40,100 events
+
+The [two CPU cuts](quickstart.md#compare-long-histories-on-cpu) at
+`92558c3d` repeated 64 results with 5,000 signed positions each. The
+40,100-event cut includes 482 occurrences with unavailable original
+rewrite history. It has two generations and no template keys. The
+[work checks](results.md#one-block-of-40100-events) cover every event.
+Only the position distribution probe uses a sample of 2,048 row IDs.
+
+Use the local 2,048-event baseline for growth. Compared with the
+[hosted run](https://github.com/grugnog/oeis-learn/actions/runs/52169712854/job/161322494049),
+the SQLite first image had one fewer 4 KiB page in the unique
+`evidence_objects(kind,digest)` index. The stored guest payload was
+40,689 bytes here versus 40,656 there. The work digests also differed
+between builds. Both layouts agreed within each build.
+
+**Allocated KiB.** The source includes archive and lineage. Each
+discovery image includes its own indexes, marker and required shards.
+The installed totals include the working files, learner, recovery
+and rollback. The sealed stage is separate. No fixed cost or extra
+fact allowance was deducted.
+
+| Events | Layout | Format 6 | First image | Next image | Installed | After save | Recovery after save | Stage |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | SQLite | 3,780 | 2,032 | 2,136 | 14,948 | 20,808 | 11,060 | 5,536 |
+| 2,048 | Hybrid | 3,780 | 1,980 | 2,084 | 14,488 | 20,296 | 10,952 | 5,484 |
+| 40,100 | SQLite | 24,232 | 20,300 | 20,404 | 71,940 | 96,068 | 47,596 | 23,804 |
+| 40,100 | Hybrid | 24,232 | 21,764 | 21,868 | 68,008 | 93,600 | 50,520 | 25,300 |
+
+At 40,100 events the 24,232 KiB source comprises 24,084 KiB of
+archive and 148 KiB of lineage. Compact SQLite uses 20,292 KiB for the
+database and 8 KiB for its marker. The hybrid uses 14,868 KiB for
+SQLite, 6,888 KiB for 157 shards and 8 KiB for its marker. This gives
+**618.8 bytes per event** for format 6, **518.4** for compact SQLite and
+**555.8** for the hybrid. Gross and adjusted first-image ratios coincide
+at 0.838 and 0.898 respectively.
+
+**Why the ranking changes.** At 2,048 events the hybrid saved 52 KiB
+on the first image. At 40,100 it cost 1,464 KiB more. After the next
+save, however, its working database and sidecars used 15,244 KiB
+against 20,668 KiB. That 5,424 KiB saving outweighs 2,924 KiB more
+for two independent recovery copies and 32 KiB more for other files.
+Both kept 27,668 KiB of rollback. The hybrid therefore saved 2,468 KiB
+(2.6%) overall, excluding the stage. Each checkpoint pays for its own
+shards. The working database does not need a third copy.
+
+**Growth over 38,052 additional events.** Subtract the two cuts on
+this host. Indexes below are separate from row pages. The interval
+includes the missing histories. It cannot isolate their cost.
+
+| Allocated bytes per additional event | SQLite | Hybrid |
+| --- | ---: | ---: |
+| Proposal rows | 83.1 | 83.1 |
+| Proposal indexes | 105.5 | 105.5 |
+| Audit rows | 88.5 | 86.9 |
+| Audit indexes | 66.5 | 66.5 |
+| Review order | 13.1 | 13.1 |
+| Evidence blocks and inventory in SQLite | 134.8 | 1.3 |
+| External shards | 0 | 175.9 |
+| Filesystem allocation beyond database pages | 0.1 | 0.1 |
+| **First discovery image** | **491.6** | **532.4** |
+| Format 6 | 550.4 | 550.4 |
+| Installed before next save | 1,533.7 | 1,440.3 |
+| Installed after next save | 2,025.3 | 1,972.7 |
+
+The table pages reconcile with the logical images. The free lists were
+empty. At 40,100 events each database image occupied one extra 4 KiB
+block beyond its logical size. The shards held 6,923,723 logical bytes
+in 7,053,312 allocated bytes. All are charged. The proposal and audit
+tables with indexes account for 70% of compact growth and 64% of hybrid
+growth. Their indexes alone add 172.0 bytes per event in either layout.
+The shared objects took no more pages. The additional cost of sharding
+comes mainly from the settled detail, which grew by about 177 bytes per
+event including its SQLite references versus 135 for SQLite blocks.
+
+**Peak above initial allocation.** Each figure is the high observed
+in that phase or interval, in MiB. The last column is the largest gap
+between samples in milliseconds. The stage stays on disk.
+
+| Events | Layout | Conversion | Next save | Through replay | Gap (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 2,048 | SQLite | 21.93 | 28.72 | 28.72 | 72.4 |
+| 2,048 | Hybrid | 21.16 | 26.17 | 26.17 | 78.1 |
+| 40,100 | SQLite | 113.39 | 120.05 | 136.78 | 123.5 |
+| 40,100 | Hybrid | 98.75 | 117.11 | 129.26 | 132.2 |
+
+At 40,100 events both maxima occurred after saving. The replay interval
+also includes opening the learner for the next update. Its high sample
+included 20,404 KiB and 13,704 KiB respectively classified as residual.
+These bytes count toward peak without assigning them to a specific
+operation. The VM did not expose child lists in procfs. Open, unlinked
+child files and short spikes may be missing. All peaks are lower bounds.
+
+**Scale sensitivity only.** The separate control took 14.3 and 268.6 s
+and peaked at 54.02 and 1,027.13 MiB of additional scratch. The driver
+released that scratch before running either candidate. The two
+complete cases took 125.5 and 2,114.7 s. Extending the latest interval
+linearly from 40,100 to 401,000 events gives about 5.8 hours for the
+whole diagnostic and 10 GiB of control scratch alone. The local volume
+had 3.4 GiB free after the build. Use a larger volume with room for the
+source, scratch and reserve before scheduling any larger comparison.
+
+The same calculation gives first images of 189.0 and 204.5 MiB against
+the [earlier measured source](#large-source-preflight) of 213.27 MiB.
+The hybrid has only about 4% projected headroom. Its first image at
+40,100 already exceeded the previous 20.5–20.8 MiB projection. Reuse,
+page allocation and index depth can change again. No 401,000-event
+comparison ran here. T127 and SC-002 still need that measurement and
+representative held-out inputs. These numbers cannot establish the
+full workstation cost.
+
 ### Feasibility before choosing a layout
 
 An isolated CPU run used the existing staged importer, one worker and a
