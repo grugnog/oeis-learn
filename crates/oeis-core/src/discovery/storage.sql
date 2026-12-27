@@ -27,21 +27,25 @@ CREATE TABLE evidence_blocks(
             AND shard_bytes IS NOT NULL AND shard_bytes>=stored_bytes))
 ) STRICT;
 CREATE TABLE evidence_occurrences(
-    ordinal INTEGER PRIMARY KEY, identity BLOB NOT NULL UNIQUE CHECK(length(identity)=32),
+    ordinal INTEGER PRIMARY KEY, identity BLOB NOT NULL CHECK(length(identity)=32),
     generation INTEGER NOT NULL, entry TEXT NOT NULL,
     representative INTEGER NOT NULL CHECK(representative IN (0,1)),
     status TEXT NOT NULL, reason TEXT NOT NULL, prefix INTEGER NOT NULL, matched INTEGER NOT NULL,
-    block INTEGER NOT NULL REFERENCES evidence_blocks, slot INTEGER NOT NULL,
+    block INTEGER NOT NULL REFERENCES evidence_blocks DEFERRABLE INITIALLY DEFERRED, slot INTEGER NOT NULL,
     binding INTEGER NOT NULL REFERENCES evidence_objects,
     proof INTEGER NOT NULL REFERENCES evidence_objects,
     -- One live attempt can qualify several recipients in a later epoch.
     proposal BLOB, evaluation BLOB,
     -- Indexed when selection is a shared object. A donor already has the binding.
     selection INTEGER REFERENCES evidence_objects,
-    UNIQUE(proposal,entry),
     CHECK ((proposal IS NULL) = (evaluation IS NULL)),
     CHECK ((proposal IS NULL) = (status!='reusable'))
 ) STRICT;
+-- Predicate expressions are the public text identities used by publication.
+-- Keep one tree per lookup dimension. NULL offers have no membership edge.
+CREATE UNIQUE INDEX evidence_identity ON evidence_occurrences(lower(hex(identity)));
+CREATE UNIQUE INDEX evidence_routes ON evidence_occurrences(lower(hex(proposal)),entry)
+    WHERE proposal IS NOT NULL;
 CREATE INDEX evidence_review ON evidence_occurrences(status,entry,ordinal);
 CREATE INDEX evidence_members ON evidence_occurrences(entry) WHERE representative;
 CREATE INDEX evidence_origins ON evidence_occurrences(evaluation,ordinal) WHERE evaluation IS NOT NULL;

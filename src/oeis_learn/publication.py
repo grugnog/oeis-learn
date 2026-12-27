@@ -155,7 +155,7 @@ class Publisher:
             raise ValueError("superseded publication epoch")
         return row[0]
 
-    def _link(self, batch, generation):
+    def _link(self, batch, generation, occurrence=None):
         revision, rules, page = _validate(batch, self.snapshot, self.epoch)
         if self.revision is not None and self.revision != revision:
             raise ValueError("incompatible catalog revision")
@@ -171,14 +171,27 @@ class Publisher:
                 self.db.execute("UPDATE discovery_totals SET shapes=shapes+1")
             self.db.execute("INSERT INTO evaluation_sizes VALUES(?,0,0)", (evaluation,))
         proposals = sorted(batch["proposals"], key=lambda p: (p["run"], p["cursor"], p["id"]))
+        normalized = projected and self.db.execute(
+            "SELECT version FROM active_publication WHERE singleton=1").fetchone() == (2,)
         for p in proposals:
             body = compact.project_offer(self.db, p, raw) if projected else encode(p).decode()
-            if _insert(self.db, "fitted_proposals", dict(id=p["id"], evaluation=evaluation, data=body),
-                       projected=projected):
-                # The relationship is the evaluation key. Never materialize
-                # every proposal × recipient edge in the work database.
-                self.db.execute("INSERT INTO origin_summary VALUES(?,?,?,?,?)",
-                                (p["id"], p["solver"], p["prompt"]["entry"], encode(p["origin"]).decode(), generation))
+            tags = encode(p["origin"]).decode()
+            if normalized:
+                owner = None
+                if occurrence is not None:
+                    ordinal, selection, owner_identity = occurrence
+                    owner = ordinal, selection
+                    if p["rng_ref"] == owner_identity:
+                        body = body.replace(f'"rng_ref":"{owner_identity}"', '"rng_ref":null')
+                added = _native.record_offer(self.db, p["id"], evaluation, generation,
+                                             (body, p["solver"], p["prompt"]["entry"], tags), owner)
+            else:
+                added = _insert(self.db, "fitted_proposals", dict(id=p["id"], evaluation=evaluation, data=body),
+                                projected=projected)
+                if added:
+                    self.db.execute("INSERT INTO origin_summary VALUES(?,?,?,?,?)",
+                                    (p["id"], p["solver"], p["prompt"]["entry"], tags, generation))
+            if added:
                 if p["solver"] == "reattest":
                     continue
                 n, = self.db.execute("""UPDATE evaluation_sizes SET proposals=proposals+1
@@ -219,7 +232,7 @@ class Publisher:
         """Return stable semantic receipts. Redelivery cannot undo withdrawal."""
         return self._publish(batch, withdraw)
 
-    def _publish(self, batch, withdraw, *, append=False, proof=None):
+    def _publish(self, batch, withdraw, *, append=False, proof=None, occurrence=None):
         with publication_transaction(self.db):
             withdrawals = sorted(set(withdraw))
             entries = set(batch["checks"]) if batch is not None else set()
@@ -233,7 +246,7 @@ class Publisher:
                 for verdict in withdrawals:
                     changed |= _native.withdraw_verdict(self.db, verdict, generation)
                 if batch is not None:
-                    proposal, page = self._link(batch, generation - 1)
+                    proposal, page = self._link(batch, generation - 1, occurrence)
                     if page is not None:
                         ids, existing, added, eligible = page.publish(
                             self.db, proposal, generation, append=append, proof=proof)

@@ -237,7 +237,7 @@ def _sample(source, width=32, *, scratch_dir=None):
     lineage = origin_bytes = unknown_layouts = missing_history = live_links = 0
     origins = Counter()
     if source.publisher:
-        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
         for table, body in (("historical_audits", "data"), ("recipient_verdicts", "result")):
             if table not in tables:
                 continue

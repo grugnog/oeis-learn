@@ -3,6 +3,7 @@
 pub(super) mod chunk;
 pub(super) mod current;
 mod legacy;
+pub(super) mod publish;
 
 use super::store::{python_row, sqlite_error, Store};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyTuple};

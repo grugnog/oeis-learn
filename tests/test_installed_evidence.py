@@ -113,6 +113,11 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
     # Inspect the physical rows independently of the canonical export.
     # Even the hybrid must answer active lookups using only SQLite.
     with closing(sqlite3.connect(stage/"work.sqlite")) as db:
+        derived = {"fitted_proposals", "origin_summary", "selection_history", "historical_audits", "attested_links"}
+        assert derived <= {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='view'")}
+        assert db.execute("SELECT count(*) FROM review_selections").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM proposal_keys WHERE owner IS NOT NULL").fetchone() == (4,)
+        assert db.execute("SELECT count(*) FROM evidence_occurrences").fetchone() == (5,)
         assert db.execute("""SELECT count(*) FROM fitted_evaluations e JOIN evidence_objects o
             ON o.id=json_extract(e.binding,'$.executable.wasm') AND o.kind='wasm'""").fetchone() == (4,)
         assert db.execute("""SELECT count(*) FROM fitted_proposals p JOIN evidence_objects o
@@ -372,12 +377,12 @@ def test_reject_changed_committed_prefix(stopped_publication, tmp_path, damage):
         next(scratch.glob("*.parquet")).write_bytes(b"changed")
     else:
         with closing(sqlite3.connect(scratch/"work.sqlite")) as db, db:
-            db.execute({"audit": "UPDATE historical_audits SET matched=0",
-                        "proposal": "UPDATE fitted_proposals SET data='{}'",
+            db.execute({"audit": "UPDATE evidence_occurrences SET matched=0",
+                        "proposal": "UPDATE proposal_keys SET generation=generation+1",
                         "module": "UPDATE fitted_evaluations SET binding=json_set(binding,'$.executable.wasm',-1)",
                         "body": "UPDATE evidence_objects SET payload=zeroblob(7) WHERE kind='offer'",
                         "coverage": "UPDATE recipient_verdicts SET result=json_set(result,'$.coverage',-1)",
-                        "projection": "UPDATE fitted_proposals SET data=json_set(data,'$.solver','review')",
+                        "projection": "UPDATE proposal_profiles SET solver='review'",
                         "append": "UPDATE migration_cut SET appending=1-appending",
                         "counters": "UPDATE evaluation_counts SET n=n+1",
                         "decision": "UPDATE migration_cut SET decisions='bad'"}[damage])

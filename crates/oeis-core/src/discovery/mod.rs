@@ -52,6 +52,15 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         migration::current::maintenance_digest,
         module
     )?)?;
+    module.add_function(wrap_pyfunction!(
+        migration::publish::install_occurrences,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(migration::publish::record_offer, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        migration::publish::record_occurrence,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(objects::create_evidence_store, module)?)?;
     module.add_function(wrap_pyfunction!(objects::intern_evidence, module)?)?;
     module.add_function(wrap_pyfunction!(objects::read_evidence, module)?)?;

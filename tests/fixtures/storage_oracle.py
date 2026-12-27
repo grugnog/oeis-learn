@@ -82,7 +82,7 @@ def capture(source):
         result.update(events=list(legacy(source)), credit=list(db.execute("SELECT * FROM solution_tags ORDER BY rowid")),
                       roots=list(db.execute("SELECT * FROM discovery_members ORDER BY rowid")))
     else:
-        names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
         bindings, offers, verdicts = db.publication_tables()
         logical = {"fitted_proposals": offers, "fitted_evaluations": bindings}
         result.update(events=list(db.execute("""SELECT id,generation,entry,representative,status,reason,
@@ -100,7 +100,7 @@ def capture(source):
                      "learning_baseline", "learning_supports", "learning_coverage", "origin_summary", "review_queue",
                      "revoked_proposals", "comparison_log", "rewrite_decisions", "proposal_templates"):
             if name in names:
-                columns = [col[1] for col in db.execute(f"PRAGMA table_info({name})")]
+                columns = [col[1] for col in db.execute(f"PRAGMA table_info({name})") if col[1] != "rowid"]
                 order = "rowid" if name in ("fitted_proposals", "membership_events") else ",".join(columns)
                 result[name] = [dict(zip(columns, row, strict=True)) for row in db.execute(
                     f"SELECT {','.join(columns)} FROM {logical.get(name, name)} ORDER BY {order}")]
@@ -243,6 +243,15 @@ def verify_format6_import(before, after):
         else:
             assert row[4] == "pending" and row[9] is None and audit not in links
     assert not links
+
+
+def historical_inventory(db):
+    """Raw producer fields. Keep null, absent and present values distinguishable."""
+    return {table: list(db.execute(f"SELECT * FROM {table} ORDER BY {order}"))
+            for table, order in (
+                ("info", "key"), ("generations", "id"), ("discovery_members", "generation,entry,structure"),
+                ("evidence_seals", "revision,entry,structure"), ("qualification_manifests", "generation"),
+                ("solution_tags", "revision,entry,structure"), ("proposal_templates", "period,digest"))}
 
 
 def source_graph(source):

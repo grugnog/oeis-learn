@@ -261,7 +261,13 @@ pub(super) fn append(db: &Connection, batch: &Batch) -> Result<()> {
     } else {
         // The working copy alone receives the extension. Never infer steps
         // before this boundary from the endpoints of aggregate-only saves.
-        db.execute_batch(SCHEMA)?;
+        if exists(db, "proposal_keys")? {
+            db.execute_batch(
+                &SCHEMA.replace("REFERENCES fitted_proposals", "REFERENCES proposal_keys"),
+            )?;
+        } else {
+            db.execute_batch(SCHEMA)?;
+        }
         db.execute_batch(if shared { SHARED } else { ORIGINAL })?;
         baseline(db, cursor.step, batch.consumed)?.0
     };

@@ -239,9 +239,9 @@ def restore_revocations(session):
         _, offers, _ = db.publication_tables()
         db.execute(f"""INSERT OR IGNORE INTO original_rechecks(proposal,witness,data)
             SELECT p.id,r.witness,json_set(p.data,'$.rewrite',
-                json(coalesce(s.history,json_extract(p.data,'$.rewrite'))))
-            FROM revoked_proposals r JOIN {offers} p ON p.id=r.proposal
-            LEFT JOIN selection_history s ON s.proposal=p.id""")
+                json(coalesce((SELECT history FROM selection_history WHERE proposal=p.id),
+                              json_extract(p.data,'$.rewrite'))))
+            FROM revoked_proposals r JOIN {offers} p ON p.id=r.proposal""")
         # Repairs must remain independently executable after a catalog switch.
         # Expand only the newly queued originals, never the whole archive.
         if reader is not None:

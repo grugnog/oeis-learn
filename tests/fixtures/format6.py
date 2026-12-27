@@ -88,7 +88,7 @@ def identity_check(prompt, pairs):
 
 
 def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, simplified=False,
-            generation=1, pool=None):
+            generation=1, pool=None, optional=False):
     guest = bytes(_native.guest_bytes())
     db.execute("INSERT OR IGNORE INTO guests VALUES(?,?)", (digest(guest), guest))
     binding, lineage, passed = identity_check(prompt, length if occurrence is None else list(occurrence.pairs()))
@@ -141,6 +141,10 @@ def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, si
             history.execute("INSERT OR IGNORE INTO rewrites VALUES(?,?)", (digest(data), data))
         origin = dict(attribution.historical(), reference=attribution.reference(entry, structure, args))
         extra = dict(storage_format=6, origin=origin, rewrite=dict(history_ref=digest(data)))
+        if optional and first:
+            extra.update(attempt=dict(cursor=generation, model_version=generation-1),
+                         threshold_observations=[dict(position=-3, matched=2)], rebuild_input=dict(version=1),
+                         loop_witness={"start": "-2", "sample": "é"}, loop_witness_policy=None)
         target = json.loads(_native.tokens(structure))
         if occurrence is not None:
             extra.update(attempt=occurrence.cursor)
@@ -217,7 +221,7 @@ def _shared_events(db, history, reader, seeds, count, generations):
     db.executemany("INSERT INTO clean_events VALUES (?,?,?,?,?,?)", repeat())
 
 
-def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=False, sample=None):
+def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=False, sample=None, optional=False):
     generations = 2
     if sample is not None:
         from .storage import sample_seeds
@@ -251,7 +255,7 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
         if shared:
             _shared_events(db, history, _native.CatalogReader(str(root)), seeds, shared, generations)
         else:
-            _events(db, history, prompt, length, additional, simplified=simplified)
+            _events(db, history, prompt, length, additional, simplified=simplified, optional=optional)
         torch.manual_seed(321)
         learner = learning.Learner("cpu")
         search = random.Random(321)
@@ -260,7 +264,7 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
         membership = audits = order = ""
         period = digest(sample)[:32] if sample else "fixture"
         observer = novelty.Novelty(dict(policy="observe", version="random-novelty/v3", template_period=period))
-        template_count = round(shared * 34837741 / 29970545) if sample else 0
+        template_count = round(shared * 34837741 / 29970545) if sample else 6 if optional else 0
         for n in range(1, generations+1):
             for i in range(observer.template_count, template_count*n//generations):
                 key = digest(f"{period}/{i}")

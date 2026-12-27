@@ -193,11 +193,20 @@ mod bindings {
             store.with_db(|db| {
                 // Keep committed repeats read-only. The sole writer holds this
                 // connection for the check and the single atomic staging write.
+                let query = if db
+                    .table_exists(Some("main"), "template_keys")
+                    .map_err(sqlite_error)?
+                {
+                    "SELECT 1 FROM template_keys
+                     WHERE period=(SELECT id FROM template_periods WHERE name=?1)
+                       AND key=CASE WHEN length(CAST(?2 AS BLOB))=64 AND length(?2)=64
+                                     AND ?2 NOT GLOB '*[^0-9a-f]*'
+                                    THEN unhex(?2) ELSE ?2 END AND generation<=?3"
+                } else {
+                    "SELECT 1 FROM proposal_templates WHERE period=? AND digest=? AND generation<=?"
+                };
                 let seen = db
-                    .prepare_cached(
-                        "SELECT 1 FROM proposal_templates
-                         WHERE period=? AND digest=? AND generation<=?",
-                    )
+                    .prepare_cached(query)
                     .map_err(sqlite_error)?
                     .exists(params![period, digest, generation])
                     .map_err(sqlite_error)?;

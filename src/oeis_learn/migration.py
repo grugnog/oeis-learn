@@ -551,7 +551,8 @@ def _index_history(db, progress):
     for_sort = migration_capacity.image_size(db)
     progress.check("audit_indexes", for_sort, sort=2*for_sort)
     progress.begin("audit_indexes")
-    _history_indexes(db)
+    if not _has(db, "proposal_keys"):
+        _history_indexes(db)
     for_sort = migration_capacity.image_size(db)
     progress.check("audit_order", for_sort, sort=2*for_sort)
     progress.begin("audit_order")
@@ -609,11 +610,14 @@ def _write(records, publisher, writer, progress, total, *, totals=None, proofs=N
                     or batch["proposals"][0]["rng_ref"] != data.get("comparison_owner", identity)
                     or batch["proposals"][0]["solver"] != "reattest"):
                 raise ValueError("incompatible prepared attestation")
-            history = encode(writer.selection(data["history"], proposal) if integrated else data["history"])
+            selection = writer.selection(data["history"], proposal, identity) if integrated else None
+            history = encode(selection if integrated else data["history"])
             progress.check("selection", migration_capacity.write_budget(len(history) + len(encode(batch))))
-            publication._insert(writer.db, "selection_history",
-                                dict(proposal=proposal, history=history.decode()))
-            verdict = writer.publish(publisher, batch, entry, proof=proofs[identity] if integrated else None)
+            if not integrated:
+                publication._insert(writer.db, "selection_history",
+                                    dict(proposal=proposal, history=history.decode()))
+            verdict = writer.publish(publisher, batch, entry, proof=proofs[identity] if integrated else None,
+                                     occurrence=selection)
             link = verdict, proposal, identity
         fields = _audit_fields(key, data, result, verdict)
         writer.add(fields, link)
@@ -767,19 +771,43 @@ def _reconcile(target, bundle):
                     "SELECT count(*) FROM historical_audits").fetchone()[0])
 
 
+def _key_pages(db, generation):
+    # The native store materializes a result at execute(). Page the exact
+    # primary tree by its typed key, including legacy text and embedded NULs.
+    cursor = (0, "")
+    while True:
+        rows = db.execute("""SELECT m.period,m.key,p.name,m.source_generation
+            FROM template_keys m JOIN template_periods p ON p.id=m.period
+            WHERE (m.period,m.key)>(?,?) AND m.generation<=?
+            ORDER BY m.period,m.key LIMIT ?""", (*cursor, generation, _READ_PAGE)).fetchall()
+        if not rows:
+            return
+        yield [(name, key.hex() if isinstance(key, bytes) else key, origin)
+               for _,key,name,origin in rows]
+        cursor = rows[-1][:2]
+
+
 def _templates(source, db, progress):
     args = (source.receipt["generation"],)
-    if source.publisher:
-        batches = _source_pages(source.db, """SELECT rowid,period,digest FROM proposal_templates
+    compact_keys = _has(db, "active_publication")
+    if compact_keys:
+        novelty.install_index(db)
+    if source.publisher and _has(source.db, "template_keys"):
+        batches = _key_pages(source.db, args[0])
+    elif source.publisher:
+        batches = _source_pages(source.db, """SELECT rowid,period,digest,generation FROM proposal_templates
             WHERE generation<=? AND rowid>=? ORDER BY rowid LIMIT ?""", args)
     else:
-        rows = source.db.execute("SELECT period,digest FROM proposal_templates WHERE generation<=?", args)
+        rows = source.db.execute("SELECT period,digest,generation FROM proposal_templates WHERE generation<=?", args)
         batches = iter(lambda: rows.fetchmany(_READ_PAGE), [])
     for batch in batches:
         size = sum(len(v.encode()) if isinstance(v, str) else len(v) if isinstance(v, bytes) else 8
                    for row in batch for v in row)
         progress.check("proposal_templates", migration_capacity.write_budget(size, len(batch)))
-        db.executemany("INSERT INTO proposal_templates VALUES(?,?,1)", batch)
+        if compact_keys:
+            novelty.import_templates(db, batch)
+        else:
+            db.executemany("INSERT INTO proposal_templates VALUES(?,?,1)", [r[:2] for r in batch])
     progress.check("proposal_templates", 0)
 
 

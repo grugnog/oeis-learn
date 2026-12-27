@@ -37,6 +37,48 @@ def check_estimate_size(period, blob):
         raise ValueError("template estimate and metadata exceed 64 KiB")
 
 
+def install_index(db):
+    """Install on an empty migration target. An activation starts a new save number line."""
+    if db.execute("SELECT 1 FROM proposal_templates LIMIT 1").fetchone():
+        raise ValueError("expected empty template history")
+    db.executescript("""
+        DROP TABLE proposal_templates;
+        CREATE TABLE template_periods(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE) STRICT;
+        CREATE TABLE template_keys(
+            period INTEGER NOT NULL REFERENCES template_periods,
+            key ANY NOT NULL CHECK(typeof(key)='text' OR (typeof(key)='blob' AND length(key)=32)),
+            source_generation INTEGER NOT NULL CHECK(source_generation>0),
+            generation INTEGER NOT NULL CHECK(generation>0), PRIMARY KEY(period,key)
+        ) WITHOUT ROWID, STRICT;
+        CREATE VIEW template_history AS
+            SELECT p.name AS period, CASE typeof(m.key) WHEN 'blob' THEN lower(hex(m.key)) ELSE m.key END AS digest,
+                   m.source_generation,m.generation FROM template_keys m JOIN template_periods p ON p.id=m.period;
+        CREATE VIEW proposal_templates AS SELECT period,digest,generation FROM template_history;
+        CREATE TRIGGER promote_template INSTEAD OF INSERT ON proposal_templates BEGIN
+            INSERT OR IGNORE INTO template_periods(name) VALUES(NEW.period);
+            INSERT OR IGNORE INTO template_keys
+              SELECT id, CASE WHEN length(CAST(NEW.digest AS BLOB))=64 AND length(NEW.digest)=64
+                              AND NEW.digest NOT GLOB '*[^0-9a-f]*'
+                              THEN unhex(NEW.digest) ELSE NEW.digest END, NEW.generation, NEW.generation
+                FROM template_periods WHERE name=NEW.period;
+        END;
+    """)
+
+
+def import_templates(db, rows):
+    # Do not use the live trigger. A duplicate in the authenticated input
+    # must be rejected even if the two copies name the same generation.
+    fields = []
+    for period, key, generation in rows:
+        if (not isinstance(period, str) or not isinstance(key, str)
+                or type(generation) is not int or generation < 1):
+            raise ValueError("invalid historical template")
+        fields.append((period, bytes.fromhex(key) if TEMPLATE_KEY.fullmatch(key) else key, generation))
+    db.executemany("INSERT OR IGNORE INTO template_periods(name) VALUES(?)", [(p,) for p in dict.fromkeys(r[0] for r in fields)])
+    db.executemany("""INSERT INTO template_keys
+        VALUES((SELECT id FROM template_periods WHERE name=?),?,?,1)""", fields)
+
+
 def template_term(period, key):
     # The table has unique keys. An order-independent commitment keeps save
     # work proportional to inserts and survives compaction to generation one.

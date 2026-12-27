@@ -7,7 +7,6 @@ from functools import partial
 from pathlib import Path
 import re
 import shutil
-import sqlite3
 import tempfile
 
 from . import _native, compact, evidence, evidence_store as store, migration, migration_capacity, publication, state
@@ -46,7 +45,6 @@ class Publication(AuditWriter):
     def __init__(self, db, target, progress):
         self.activation = target.publisher.epoch > 1
         super().__init__(db, append=not self.activation, progress=progress)
-        self.limit = min(self.limit, db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) // 12)
         self.publisher = publication.Publisher(db, target.snapshot, epoch=target.publisher.epoch,
                                                count=partial(count_evaluations, db))
         self.totals = migration.AuditTotals()
@@ -54,27 +52,39 @@ class Publication(AuditWriter):
         self.previous = ""
 
     def start(self):
-        migration.create_history(self.db, defer=True, indexed=True)
         compact.enable_active(self.db)
+        _native.install_occurrences(self.db)
         self.db.execute("""CREATE TABLE migration_cut(
             ordinal INTEGER PRIMARY KEY, chain BLOB, decisions TEXT, generation INTEGER,
             appending INTEGER CHECK(appending IN (0,1)), counters BLOB, seal TEXT) STRICT""")
 
-    def selection(self, history, proposal):
-        # All recipients of a live origin share its selection. The first
-        # *reusable* recipient owns it, even when the first audit was revoked.
+    def selection(self, history, proposal, identity):
+        # Multiple recipients of one origin share the first reusable selection.
+        first = self.totals.count + 1
         if self.activation:
-            row = self.db.execute("SELECT history FROM selection_history WHERE proposal=?", (proposal,)).fetchone()
-            if row:
-                return _selection(history, json.loads(row[0])["evidence_ordinal"])
-        return _selection(history, self.totals.count+1)
+            old = self.db.execute("""SELECT o.ordinal,lower(hex(o.identity)) FROM proposal_keys k
+                JOIN evidence_occurrences o ON o.ordinal=k.owner WHERE k.id=?""", (proposal,)).fetchone()
+            if old:
+                first, identity = old
+        return first, encode(_selection(history, 0)).decode(), identity
 
     def add(self, fields, link):
-        super().add(_project(fields, self.totals.count+1), link)
+        index = next(self.index)
+        ordinal = self.totals.count+1
+        if (index[0] != ordinal or index[1].hex() != fields[0] or index[2:9] != fields[1:8]
+                or (link and (index[13].hex() != link[1] or link[2] != fields[0]))):
+            raise ValueError("out-of-order occurrence")
+        raw = fields[8].encode()
+        self.progress.check("audit_rows", migration_capacity.write_budget(len(raw)))
+        _native.record_occurrence(self.db, index[:5], index[5:11], index[11:],
+                                  encode(projection(json.loads(raw), 0)).decode(), len(raw))
 
-    def publish_group(self, records, proofs):
+    def publish_group(self, records, proofs, index):
+        self.index = iter(index)
         migration._write((row[0] for row in records), self.publisher, self, self.progress, None,
                          totals=self.totals, proofs=proofs)
+        if next(self.index, None) is not None:
+            raise ValueError("missing occurrence")
 
     def _counters(self):
         return encode(dict(self.db.execute("SELECT key,n FROM evaluation_counts ORDER BY key")))
@@ -113,22 +123,23 @@ class Publication(AuditWriter):
         if not saved:
             raise ValueError("missing committed publication")
         fields = migration._audit_fields(key, data, result, saved[9])
-        if saved != _project(fields, ordinal):
+        if saved != (*_project(fields, ordinal), ordinal):
             raise ValueError("changed committed audit")
         if prepared is not None:
             batch, proposal = prepared
             try:
                 _, offers, _ = self.db.publication_tables()
-                link = self.db.execute(f"""SELECT a.verdict,p.id,p.evaluation,p.data,s.history FROM attested_links a
-                    JOIN {offers} p ON p.id=a.proposal JOIN selection_history s ON s.proposal=p.id
+                link = self.db.execute(f"""SELECT a.verdict,p.id,p.evaluation,p.data,
+                    (SELECT history FROM selection_history WHERE proposal=p.id) FROM attested_links a
+                    JOIN {offers} p ON p.id=a.proposal
                     WHERE a.audit=?""", (key[0],)).fetchone()
                 receipt, _ = self.publisher.verified_receipt(saved[9])
             except ValueError as exc:
                 raise ValueError(f"invalid active publication at occurrence {ordinal}") from exc
             first = ordinal
             if self.activation:
-                first, = self.db.execute("SELECT min(ordinal) FROM evidence_occurrences WHERE proposal=?",
-                                         (bytes.fromhex(proposal),)).fetchone()
+                first, = self.db.execute("SELECT min(ordinal) FROM evidence_occurrences "
+                                         "WHERE proposal IS NOT NULL AND lower(hex(proposal))=?", (proposal,)).fetchone()
             if link != (saved[9], proposal, batch["evaluation"], encode(batch["proposals"][0]).decode(),
                         encode(_selection(data["history"], first)).decode()):
                 raise ValueError("changed committed attestation")

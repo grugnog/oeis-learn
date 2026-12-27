@@ -7,16 +7,20 @@ use crate::training_seal::query_digest;
 use pyo3::{exceptions::PyValueError, prelude::*};
 use sha2::{Digest, Sha256};
 
+// An outer join against each public view materializes the *entire* prefix
+// per chunk in SQLite. Follow scalar references here. Hash values, never
+// private dictionary ids, and retain a row even when a parent is missing.
 const AUDITS: &str = "
-    SELECT a.*, l.verdict, l.proposal, p.evaluation, p.data, s.history, o.*,
-           v.entry,v.proposal,v.digest,v.result,r.prompt,r.source,
+    SELECT a.ordinal,a.identity,a.generation,a.entry,a.representative,a.status,a.reason,
+           a.prefix,a.matched,m.data,a.logical_bytes,a.proposal,a.evaluation,
+           k.id,k.evaluation,k.generation,k.owner,t.data,t.solver,t.entry,t.tags,t.selection,
+           v.id,v.entry,v.proposal,v.digest,v.result,r.prompt,r.source,
            e.revision,e.policy,e.rules,e.binding,e.target
-    FROM historical_audits a
-    LEFT JOIN attested_links l ON l.audit=a.id
-    LEFT JOIN fitted_proposals p ON p.id=l.proposal
-    LEFT JOIN selection_history s ON s.proposal=p.id
-    LEFT JOIN origin_summary o ON o.proposal=p.id
-    LEFT JOIN recipient_verdicts v ON v.id=l.verdict
+    FROM evidence_occurrences a
+    LEFT JOIN audit_profiles m ON m.id=a.profile
+    LEFT JOIN proposal_keys k ON k.id=lower(hex(a.proposal))
+    LEFT JOIN proposal_profiles t ON t.id=k.profile
+    LEFT JOIN recipient_verdicts v ON v.entry=a.entry AND v.evaluation=k.evaluation
     LEFT JOIN recipient_sources r ON r.entry=v.entry
     LEFT JOIN fitted_evaluations e ON e.id=v.evaluation
     WHERE a.ordinal>? AND a.ordinal<=? ORDER BY a.ordinal";
@@ -43,7 +47,7 @@ pub fn publication_chunk(
     py.detach(|| {
         db.with_db(|conn| {
             let mut digest = Sha256::new();
-            digest.update(b"migration/sql-range/v1");
+            digest.update(b"migration/sql-range/v2");
             digest.update(query_digest(conn, AUDITS, [previous, through]).map_err(sqlite_error)?);
             digest.update(
                 query_digest(conn, EVENTS, [start_generation, end_generation])

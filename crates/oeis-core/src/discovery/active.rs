@@ -38,7 +38,9 @@ pub(super) fn enabled(db: &Connection) -> Result<bool> {
     let version: i64 = db
         .prepare_cached("SELECT version FROM main.active_publication WHERE singleton=1")?
         .query_row([], |r| r.get(0))?;
-    if version != 1 {
+    if !matches!(version, 1 | 2)
+        || (version == 2) != db.table_exists(Some("main"), "proposal_keys")?
+    {
         return Err(invalid());
     }
     Ok(true)

@@ -382,3 +382,34 @@ def test_columnar_references_require_exact_bytes():
     columns.expand(encoded, "A", prompt, proof)
     assert encode(encoded) == expected
     assert encode(detail) == expected
+
+def test_complete_historical_inventory_survives_direct_install(catalog, tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from fixtures.format6 import stopped
+    from fixtures.storage_oracle import historical_inventory, legacy
+
+    old = stopped(catalog, tmp_path, optional=True)
+    with migration._read(old.state) as source:
+        records = list(legacy(source))
+        metadata = historical_inventory(source.db)
+    target, stage = tmp_path/"installed", tmp_path/"stage"
+    args = old.state, old.catalog, target
+    preview = migration.migrate(*args, stage=stage, layout="sqlite", rows=2)
+    migration.migrate(*args, preview["digest"], stage=stage)
+    with closing(sqlite3.connect(target/"history/epoch-0/archive.sqlite")) as original:
+        assert historical_inventory(original) == metadata
+    with migration._read(target) as active:
+        assert any(not r["key"][3] and not r["payload"]["qualification"]["eligible"] for r in records)
+        for ((key, data, _, _), guest, extra), r in zip(active.evidence.envelopes(), records, strict=True):
+            assert key == r["key"] and guest == r["guest"] and extra == r["original"][0]
+            assert data["binding"] == r["binding"] and data["history"] == r["history"]
+            assert data["qualification"] == r["payload"]["qualification"]
+            assert data["prompt"] == r["payload"]["prompt"]
+            present = json.loads(extra)
+            for field in ("threshold_observations", "rebuild_input", "loop_witness", "loop_witness_policy"):
+                assert (field in present) == bool(key[3])
+                if key[3]:
+                    assert present[field] == r["payload"][field]
+        assert list(active.db.execute("""SELECT period,digest,source_generation FROM template_history
+                                     ORDER BY period,digest""")) == metadata["proposal_templates"]

@@ -24,7 +24,7 @@ def storage_settings(layout, rows, shard_groups):
     from .evidence_store import DOMAIN as evidence_format, LIMIT
 
     settings = dict(layout=layout, rows=rows, shard_groups=shard_groups, bytes_per_group=LIMIT,
-                    build=_native.build_revision(), engine="ordered-publication/v3",
+                    build=_native.build_revision(), engine="ordered-publication/v4",
                     evidence_format=evidence_format, zlib=zlib.ZLIB_RUNTIME_VERSION)
     if layout == "parquet":
         import pyarrow

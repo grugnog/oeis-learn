@@ -22,7 +22,7 @@ from .migration_checks import ordered
 from .migration_io import Progress, locked_directory, write_marker
 from .tested import encode
 
-DOMAIN = "ordered-evidence/v5"
+DOMAIN = "ordered-evidence/v6"
 SHARD_GROUPS = 8
 LAYOUTS = ("inline", "shared", "sqlite", "parquet")
 INDEX = "index.sqlite"
@@ -225,7 +225,7 @@ def _commit(db, root, layout, number, first, chain, groups, fault, *, shard, sin
                     index.append((first+slot, *values[:8], number, slot, *values[8:]))
                     chain = _advance(chain, record, extra)
                 if sink is not None:
-                    sink.publish_group(records, {row[0][0]: row[-1]["proof"] for row in rows})
+                    sink.publish_group(records, {row[0][0]: row[-1]["proof"] for row in rows}, index)
                 raw = encode(rows)
                 if len(raw) > LIMIT:
                     raise ValueError("encoded block exceeds budget")
@@ -249,7 +249,8 @@ def _commit(db, root, layout, number, first, chain, groups, fault, *, shard, sin
                 location = None, None, None
             db.execute("INSERT INTO evidence_blocks VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                        (*info, digest, end, payload, *location))
-            db.executemany("INSERT INTO evidence_occurrences VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", index)
+            if sink is None:
+                db.executemany("INSERT INTO evidence_occurrences VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", index)
         if sink is not None:
             sink.commit(first-1, chain)
         fault("indexed")

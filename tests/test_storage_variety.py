@@ -140,3 +140,40 @@ def test_estimator_switch_can_lower_the_report_after_one_more_distinct_key():
     assert after[field] == estimate(high) == 113345
     assert after.pop(field)-before.pop(field) == -220
     assert before == after and before["variety"]["estimated"]
+
+def test_imported_templates_keep_their_first_generation_and_period(tmp_path):
+    from contextlib import closing
+    import pytest
+    from fixtures.storage_variety import LEGACY
+    from oeis_learn import _native, novelty
+
+    keys = (*LEGACY, "a"*64, "a"*64+"\0extra")
+    with closing(_native.Store(tmp_path/"history")) as db:
+        db.executescript("""
+            CREATE TABLE proposal_templates(period,digest,generation,PRIMARY KEY(period,digest));
+            CREATE TABLE templates(period,digest,PRIMARY KEY(period,digest));
+        """)
+        db.execute("BEGIN")
+        novelty.install_index(db)
+        rows = [(p, k, n+2) for p in ("one", "two") for n,k in enumerate(keys)]
+        novelty.import_templates(db, rows)
+        db.execute("COMMIT")
+        assert set(db.execute("SELECT period,digest,source_generation FROM template_history")) == set(rows)
+        assert {x[0] for x in db.execute("SELECT generation FROM proposal_templates")} == {1}
+        assert db.execute("SELECT count(*) FROM template_keys WHERE typeof(key)='blob'").fetchone() == (2,)
+        assert sum(1 for _ in db.execute("PRAGMA index_list(template_keys)")) == 1
+        for _, key, _ in rows:
+            assert not _native.record_template(db, "one", key, 1)
+        assert _native.record_template(db, "one", "b"*64, 1)
+        db.execute("BEGIN")
+        _native.promote_templates(db, 2)
+        db.execute("COMMIT")
+        assert db.execute("SELECT source_generation,generation FROM template_history WHERE digest=?",
+                          ("b"*64,)).fetchone() == (2, 2)
+        saved = dict(template_period="one", template_count=len(keys),
+                     template_digest=novelty.commitment("one", len(keys),
+                                                        sum(novelty.template_term("one", k) for k in keys)))
+        novelty.verify_templates(saved, db, 1)
+        db.execute("UPDATE template_keys SET key=? WHERE key=?", (b"z"*32, bytes.fromhex("a"*64)))
+        with pytest.raises(ValueError, match="membership"):
+            novelty.verify_templates(saved, db, 1)

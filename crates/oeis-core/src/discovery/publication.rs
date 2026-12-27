@@ -289,9 +289,12 @@ impl Page {
             (true, true) => Admission::Append,
             (true, false) => Admission::Reattest,
             (false, false) => Admission::Ordinary {
-                has_history: db
-                    .table_exists(None::<&str>, "historical_audits")
-                    .map_err(sqlite_error)?,
+                has_history: cached(
+                    db,
+                    "SELECT 1 FROM sqlite_schema WHERE name='historical_audits'",
+                )?
+                .exists([])
+                .map_err(sqlite_error)?,
             },
         };
         let mut ids = Vec::with_capacity(self.rows.len());
