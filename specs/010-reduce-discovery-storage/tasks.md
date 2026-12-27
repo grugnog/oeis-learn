@@ -687,6 +687,6 @@ Use the same small, disposable format-6 inputs before deciding whether
 to run a larger comparison. The held-out, workstation and adoption
 conditions stay in force.
 
-- [ ] T189 [US5] Account for first-image growth in the 64, 640 and 2,048-event installed saves by SQLite table, secondary index, unallocated space and external file. Identify the largest common costs and separate single-copy savings from rollback and next-save totals.
+- [X] T189 [US5] Account for first-image growth in the 64, 640 and 2,048-event installed saves by SQLite table, secondary index, unallocated space and external file. Identify the largest common costs and separate single-copy savings from rollback and next-save totals.
 - [ ] T190 [US2] Add regression coverage for compact repeats, distinct events, missing history and damage before reducing the measured cost in the shared publication path. Preserve every historical fact, deterministic selection, indexed access and independent recovery.
 - [ ] T191 [US5] Repeat both installations and compare work, growth, operation costs and recovery. Run all CPU groups, remove temporary instrumentation and record the results and remaining risks in the spec directory.

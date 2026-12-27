@@ -137,7 +137,7 @@ jobs:
   storage-costs:
     if: github.event.pull_request.number == 91 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == '010-reduce-discovery-storage'
     runs-on: ubuntu-latest
-    needs: wheel
+    needs: [rust, wheel]
     env:
       SPECIFY_FEATURE: 010-reduce-discovery-storage
       SPECIFY_FEATURE_DIRECTORY: specs/010-reduce-discovery-storage
@@ -147,6 +147,7 @@ jobs:
       MKL_NUM_THREADS: '1'
       RAYON_NUM_THREADS: '1'
       PYTHONHASHSEED: '0'
+      BASE_REV: bc066038f18dbf8a66cd74685536ec6a38573da7
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -167,7 +168,14 @@ jobs:
         with:
           name: cpu-wheel
           path: ${{ runner.temp }}/current
-      - name: Install the current CPU wheel and storage dependencies
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: bc066038f18dbf8a66cd74685536ec6a38573da7
+          path: previous
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Install the two wheels with one CPU dependency set
         shell: bash
         run: |
           set -eu
@@ -178,6 +186,9 @@ jobs:
           python -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu
           wheel=("$RUNNER_TEMP"/current/*.whl)
           python -m pip install -q "${wheel[0]}[test,test-storage]"
+          test "$(git -C previous rev-parse HEAD)" = "$BASE_REV"
+          CARGO_TARGET_DIR="$PWD/target" OEIS_CODE_REVISION="$BASE_REV" python -m pip wheel -q --no-deps -w "$RUNNER_TEMP/base-wheel" ./previous
+          python -m pip install -q --no-deps --target "$RUNNER_TEMP/base" "$RUNNER_TEMP"/base-wheel/*.whl
           z3_lib=$(python -c 'from pathlib import Path; import z3; print(Path(z3.__file__).parent / "lib")')
           echo "Z3_LIBRARY_PATH_OVERRIDE=$z3_lib" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$z3_lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
@@ -196,6 +207,9 @@ jobs:
           for probe in probe wasm_probe step_probe timing_probe; do
             python "$SPECIFY_FEATURE_DIRECTORY/$probe.py"
           done
+      - name: Verify the installed paths before comparison
+        run: |
+          python -m pytest -q -x tests/test_installed_evidence.py tests/test_storage_conversion.py::test_shared_live_origins_survive_two_compact_activations
       - name: Measure installed cuts including the control and the next save
         shell: bash
         run: |
@@ -228,3 +242,68 @@ jobs:
                   print("MATCH", json.dumps([case,layout,
                         hashlib.sha256(json.dumps(data["work"],sort_keys=True).encode()).hexdigest()]))
           PY
+      - name: Compare installed operations by build on identical stopped sources
+        shell: bash
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/ops.py" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          from statistics import median
+          import torch
+          from operation_probe import fixture_catalog, stopped, measure, migration, _native
+          from tempfile import TemporaryDirectory
+
+          torch.set_num_threads(1)
+          rev, pair = sys.argv[1], int(sys.argv[2])
+          assert _native.build_revision() == os.environ["BASE_REV" if rev=="base" else "GITHUB_SHA"]
+          for case in ("distinct", "repeated"):
+              shared = Path(os.environ["RUNNER_TEMP"]) / ("ops-"+case)
+              if not shared.exists():
+                  shared.mkdir()
+                  opts = dict(shared=640) if case=="repeated" else dict(length=40, additional=296)
+                  old = stopped(fixture_catalog(shared), shared, **opts)
+                  (shared/"catalog-location").write_text(str(old.catalog))
+              catalog = Path((shared/"catalog-location").read_text())
+              root = shared/rev
+              root.mkdir(exist_ok=True)
+              arms = ("compact", "parquet")
+              for arm in arms if pair%2 else arms[::-1]:
+                  if not pair:
+                      with TemporaryDirectory(dir=root) as folder:
+                          args = shared/"source", catalog, root/arm
+                          stage = Path(folder)/"stage"
+                          report = migration.migrate(*args, stage=stage, workers=1, rows=128, shard_groups=2,
+                                                     layout="sqlite" if arm=="compact" else arm)
+                          saved = migration.migrate(*args, report["digest"], stage=stage)
+                          assert saved["reconciled"] == report["expected"]
+                          proof = json.dumps([report["historical"],report["expected"]],sort_keys=True)
+                          if not (shared/"expected").exists():
+                              (shared/"expected").write_text(proof)
+                          assert (shared/"expected").read_text()==proof
+                  sample = measure(root,case,catalog,arm,pair)
+                  assert sample["copies"] == 2
+                  pin = shared/f"proof-{pair}"
+                  if not pin.exists():
+                      pin.write_text(sample["work"])
+                  assert pin.read_text() == sample["work"]
+                  clocks = {key:[len(vals),median(t[0] for t in vals),median(t[1] for t in vals)]
+                            for key,vals in sample["wall_cpu_ns"].items()}
+                  print("OPS",json.dumps([case,arm,rev,pair,sample["discovery_bytes"],sample["installed_bytes"],clocks]),flush=True)
+          PY
+          core=$(python -c 'import os; print(min(os.sched_getaffinity(0)))')
+          for pair in 0 1 2 3 4; do
+            order=(base current)
+            if (( pair % 2 == 0 )); then order=(current base); fi
+            for rev in "${order[@]}"; do
+              libs="$PYTHONPATH:$PWD/$SPECIFY_FEATURE_DIRECTORY"
+              if [[ "$rev" == base ]]; then libs="$RUNNER_TEMP/base:$libs"; fi
+              PYTHONPATH="$libs" taskset -c "$core" python -P "$RUNNER_TEMP/ops.py" "$rev" "$pair"
+            done
+          done
+      - name: Run PyO3-enabled library tests
+        shell: bash
+        run: |
+          set -eu
+          lib=$(python -c 'import sys; print(sys.base_prefix + "/lib")')
+          LIBRARY_PATH="$lib" LD_LIBRARY_PATH="$lib:$LD_LIBRARY_PATH" cargo test --locked -p oeis-core --features pyo3 --lib

@@ -350,7 +350,8 @@ def audit_data(db, raw, *, reader=None, identity=None, occurrence=None):
         if identity != owner and occurrence is None:
             # Point review needs the owner's comparisons. An ordered activation
             # already emits them with the owner, once per origin.
-            saved = db.execute("SELECT ordinal FROM historical_audits WHERE id=?", (owner,)).fetchone()
+            saved = db.execute("SELECT ordinal FROM evidence_occurrences WHERE identity=unhex(?)",
+                               (owner,)).fetchone()
             if not saved:
                 raise ValueError("missing historical original")
             original = reader.audit(saved[0])

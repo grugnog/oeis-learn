@@ -11,14 +11,14 @@ use sha2::{Digest, Sha256};
 // per chunk in SQLite. Follow scalar references here. Hash values, never
 // private dictionary ids, and retain a row even when a parent is missing.
 const AUDITS: &str = "
-    SELECT a.ordinal,a.identity,a.generation,a.entry,a.representative,a.status,a.reason,
-           a.prefix,a.matched,m.data,a.logical_bytes,a.proposal,a.evaluation,
+    SELECT a.ordinal,a.identity,a.generation,a.entry,a.representative,a.status,m.reason,
+           a.prefix,a.matched,m.data,a.logical_bytes,a.owner,
            k.id,s.evaluation,k.generation,k.owner,t.data,t.solver,t.entry,t.tags,t.selection,
            v.id,v.entry,v.proposal,v.digest,v.result,r.prompt,r.source,
            e.revision,e.policy,e.rules,e.binding,e.target
-    FROM evidence_occurrences a
+    FROM audit_events a
     LEFT JOIN audit_profiles m ON m.id=a.profile
-    LEFT JOIN proposal_keys k ON k.id=lower(hex(a.proposal))
+    LEFT JOIN proposal_keys k ON k.owner=a.owner
     LEFT JOIN proposal_profiles t ON t.id=k.profile
     LEFT JOIN evaluation_sizes s ON s.ref=k.target
     LEFT JOIN recipient_verdicts v ON v.entry=a.entry AND v.evaluation=s.evaluation
@@ -48,7 +48,7 @@ pub fn publication_chunk(
     py.detach(|| {
         db.with_db(|conn| {
             let mut digest = Sha256::new();
-            digest.update(b"migration/sql-range/v2");
+            digest.update(b"migration/sql-range/v3");
             digest.update(query_digest(conn, AUDITS, [previous, through]).map_err(sqlite_error)?);
             digest.update(
                 query_digest(conn, EVENTS, [start_generation, end_generation])

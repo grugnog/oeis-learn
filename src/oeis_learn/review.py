@@ -464,6 +464,7 @@ class Service:
             attempt = json.loads(saved[0])
             history = attempt["rewrite"]
             return dict(binding=history["original"], history=history, attempt=attempt)
+        reader = getattr(getattr(self.session, "points", None), "evidence", None)
         if source.startswith("current/"):
             # Earlier verdict-only leases cannot identify an original.
             # Never substitute whichever proposal happens to be current.
@@ -485,17 +486,19 @@ class Service:
             attempt = json.loads(saved[1])
             from .retained import selection_history
 
-            reader = getattr(getattr(self.session, "points", None), "evidence", None)
             binding = json.loads(saved[0])
             history = selection_history(saved[2], proposal, reader, binding=binding) if saved[2] else attempt["rewrite"]
             return dict(binding=binding, history=history, attempt=attempt, verdict=verdict)
-        saved = self.db.execute("""SELECT data,verdict,reason FROM historical_audits
-                                   WHERE id=?""", (source,)).fetchone()
+        # Seek the binary key in installed evidence. Keep the public check
+        # as well, so an alternate spelling cannot name the same receipt.
+        locate = ("AND rowid=(SELECT ordinal FROM evidence_occurrences WHERE identity=unhex(?1))"
+                  if reader is not None else "")
+        saved = self.db.execute(f"""SELECT data,verdict,reason FROM historical_audits
+                                    WHERE id=?1 {locate}""", (source,)).fetchone()
         if not saved or saved[2] == "revoked_proof":
             return None
         from .migration import audit_data
 
-        reader = getattr(getattr(self.session, "points", None), "evidence", None)
         data = audit_data(self.db, saved[0], identity=source, reader=reader)
         if data.get("revoked") or rewrite_failures.blocked(self.db, data.get("history")):
             return None

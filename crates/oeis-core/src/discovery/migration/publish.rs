@@ -7,8 +7,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 const SCHEMA: &str = r#"
--- Rename the empty parent first, so SQLite retargets all foreign keys,
+-- Both stores are empty. Replace the standalone projection before any
+-- tables refer to it. Rename the proposal parent to retarget all foreign keys,
 -- including membership and revocation. It remains the one lookup by id.
+DROP TABLE evidence_occurrences;
 ALTER TABLE fitted_proposals RENAME TO proposal_keys;
 -- The existing counter row already has one entry per evaluation. Give
 -- it an explicit durable integer key, stable across physical repacks.
@@ -22,8 +24,10 @@ ALTER TABLE proposal_keys ADD COLUMN target INTEGER NOT NULL REFERENCES evaluati
 CREATE INDEX proposals_by_evaluation ON proposal_keys(target);
 ALTER TABLE proposal_keys RENAME COLUMN data TO profile;
 ALTER TABLE proposal_keys ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE proposal_keys ADD COLUMN owner INTEGER REFERENCES evidence_occurrences(ordinal)
+ALTER TABLE proposal_keys ADD COLUMN owner INTEGER REFERENCES audit_events(ordinal)
     DEFERRABLE INITIALLY DEFERRED;
+-- Live offers have no imported selection owner and can share NULL.
+CREATE UNIQUE INDEX proposal_owner ON proposal_keys(owner);
 CREATE TABLE proposal_profiles(
     id INTEGER PRIMARY KEY, digest BLOB UNIQUE NOT NULL, data TEXT NOT NULL,
     solver TEXT NOT NULL, entry TEXT NOT NULL, tags TEXT NOT NULL, selection TEXT
@@ -50,7 +54,7 @@ CREATE VIEW fitted_proposals AS
     SELECT k.rowid AS rowid,k.id,s.evaluation,
       CASE WHEN k.owner IS NULL THEN t.data ELSE
         replace(t.data,'"rng_ref":null','"rng_ref":"' ||
-            (SELECT lower(hex(e.identity)) FROM evidence_occurrences e WHERE e.ordinal=k.owner) || '"')
+            (SELECT lower(hex(e.identity)) FROM audit_events e WHERE e.ordinal=k.owner) || '"')
       END AS data
     FROM proposal_keys k LEFT JOIN proposal_profiles t ON t.id=k.profile
     LEFT JOIN evaluation_sizes s ON s.ref=k.target;
@@ -67,22 +71,53 @@ CREATE TRIGGER save_selection INSTEAD OF INSERT ON selection_history BEGIN
     INSERT OR REPLACE INTO review_selections VALUES(NEW.proposal,NEW.history);
 END;
 
-CREATE TABLE audit_profiles(id INTEGER PRIMARY KEY, data TEXT NOT NULL UNIQUE) STRICT;
-ALTER TABLE evidence_occurrences ADD COLUMN profile INTEGER REFERENCES audit_profiles;
-ALTER TABLE evidence_occurrences ADD COLUMN logical_bytes INTEGER;
+-- Only the standalone writer needs two full identifiers per occurrence.
+-- An installed event points at the first reusable recipient of its offer.
+-- The public projections keep text ids and the block reader still gets bytes.
+CREATE TABLE audit_profiles(
+    id INTEGER PRIMARY KEY, reason TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(reason,data)
+) STRICT;
+CREATE TABLE audit_events(
+    ordinal INTEGER PRIMARY KEY, identity BLOB NOT NULL UNIQUE CHECK(length(identity)=32),
+    generation INTEGER NOT NULL, entry TEXT NOT NULL,
+    representative INTEGER NOT NULL CHECK(representative IN (0,1)),
+    status TEXT NOT NULL, prefix INTEGER NOT NULL, matched INTEGER NOT NULL,
+    block INTEGER NOT NULL REFERENCES evidence_blocks DEFERRABLE INITIALLY DEFERRED, slot INTEGER NOT NULL,
+    binding INTEGER NOT NULL REFERENCES evidence_objects,
+    proof INTEGER NOT NULL REFERENCES evidence_objects,
+    selection INTEGER REFERENCES evidence_objects,
+    owner INTEGER REFERENCES proposal_keys(owner) CHECK(owner BETWEEN 1 AND ordinal),
+    profile INTEGER NOT NULL REFERENCES audit_profiles, logical_bytes INTEGER NOT NULL,
+    CHECK ((owner IS NOT NULL) = (status='reusable'))
+) STRICT;
+CREATE UNIQUE INDEX evidence_routes ON audit_events(owner,entry) WHERE owner IS NOT NULL;
+CREATE INDEX evidence_members ON audit_events(entry) WHERE representative;
+
+-- Scalar projections let block, slot and watermark reads skip the joins.
+CREATE VIEW evidence_occurrences AS
+    SELECT o.ordinal,o.identity,o.generation,o.entry,o.representative,o.status,
+        (SELECT m.reason FROM audit_profiles m WHERE m.id=o.profile) AS reason,
+        o.prefix,o.matched,o.block,o.slot,o.binding,o.proof,
+        (SELECT unhex(k.id) FROM proposal_keys k WHERE k.owner=o.owner) AS proposal,
+        (SELECT unhex(s.evaluation) FROM proposal_keys k JOIN evaluation_sizes s ON s.ref=k.target
+            WHERE k.owner=o.owner) AS evaluation,
+        o.selection,o.profile,o.logical_bytes
+    FROM audit_events o;
 CREATE VIEW historical_audits AS
     SELECT lower(hex(o.identity)) AS id,o.generation,o.entry,o.representative,
-        o.status,o.reason,o.prefix,o.matched,
-        (SELECT replace(m.data,'"evidence_ordinal":0','"evidence_ordinal":'||o.ordinal)
-            FROM audit_profiles m WHERE m.id=o.profile) AS data,
-        (SELECT v.id FROM recipient_verdicts v
-           WHERE v.entry=o.entry AND v.evaluation=lower(hex(o.evaluation))) AS verdict,
+        o.status,m.reason,o.prefix,o.matched,
+        replace(m.data,'"evidence_ordinal":0','"evidence_ordinal":'||o.ordinal) AS data,
+        (SELECT v.id FROM proposal_keys k JOIN evaluation_sizes s ON s.ref=k.target
+            JOIN recipient_verdicts v ON v.entry=o.entry AND v.evaluation=s.evaluation
+            WHERE k.owner=o.owner) AS verdict,
         o.ordinal,o.logical_bytes,o.ordinal AS rowid
-    FROM evidence_occurrences o;
+    FROM audit_events o LEFT JOIN audit_profiles m ON m.id=o.profile;
 CREATE VIEW attested_links AS
-    SELECT v.id AS verdict,lower(hex(o.proposal)) AS proposal,lower(hex(o.identity)) AS audit
-    FROM evidence_occurrences o JOIN recipient_verdicts v
-    ON v.entry=o.entry AND v.evaluation=lower(hex(o.evaluation)) WHERE o.proposal IS NOT NULL;
+    SELECT v.id AS verdict,k.id AS proposal,lower(hex(o.identity)) AS audit
+    FROM audit_events o JOIN proposal_keys k ON k.owner=o.owner
+    JOIN evaluation_sizes s ON s.ref=k.target
+    JOIN recipient_verdicts v ON v.entry=o.entry AND v.evaluation=s.evaluation
+    WHERE o.owner IS NOT NULL;
 UPDATE active_publication SET version=2;
 "#;
 
@@ -209,17 +244,22 @@ pub fn record_occurrence(
     let (ordinal, id, generation, entry, representative) = key;
     let (status, reason, prefix, matched, block, slot) = decision;
     let (binding, proof, proposal, evaluation, selection) = refs;
+    if proposal.is_some() != evaluation.is_some() || proposal.is_some() != (status == "reusable") {
+        return Err(PyValueError::new_err("inconsistent attestation"));
+    }
     db.with_db(|conn| {
         require_writer(conn)?;
         conn.prepare_cached(
-            "INSERT INTO audit_profiles(data) VALUES(?) ON CONFLICT(data) DO NOTHING",
+            "INSERT INTO audit_profiles(reason,data) VALUES(?,?) ON CONFLICT(reason,data) DO NOTHING",
         )
         .map_err(sqlite_error)?
-        .execute([data])
+        .execute(params![reason, data])
         .map_err(sqlite_error)?;
         conn.prepare_cached(
-            "INSERT INTO evidence_occurrences VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-                              (SELECT id FROM audit_profiles WHERE data=?),?)",
+            "INSERT INTO audit_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,
+                (SELECT k.owner FROM proposal_keys k JOIN evaluation_sizes s ON s.ref=k.target
+                 WHERE k.id=lower(hex(?)) AND s.evaluation=lower(hex(?))),
+                (SELECT id FROM audit_profiles WHERE reason=? AND data=?),?)",
         )
         .map_err(sqlite_error)?
         .execute(params![
@@ -229,16 +269,16 @@ pub fn record_occurrence(
             entry,
             representative,
             status,
-            reason,
             prefix,
             matched,
             block,
             slot,
             binding,
             proof,
+            selection,
             proposal,
             evaluation,
-            selection,
+            reason,
             data,
             logical_bytes
         ])

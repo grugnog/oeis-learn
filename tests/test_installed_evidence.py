@@ -116,6 +116,10 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
                 EXCEPT SELECT lower(hex(proposal)),lower(hex(evaluation)) FROM evidence_occurrences
                 WHERE proposal IS NOT NULL""").fetchall() == []
         assert db.execute("SELECT count(*) FROM evidence_occurrences").fetchone() == (5,)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(audit_events)")}
+        assert "owner" in columns and columns.isdisjoint({"proposal", "evaluation"})
+        assert db.execute("""SELECT count(*) FROM audit_events
+            WHERE owner IS NOT NULL AND owner=ordinal""").fetchone() == (4,)
         assert db.execute("""SELECT count(*) FROM fitted_evaluations e JOIN evidence_objects o
             ON o.id=json_extract(e.binding,'$.executable.wasm') AND o.kind='wasm'""").fetchone() == (4,)
         assert db.execute("""SELECT count(*) FROM fitted_proposals p JOIN evidence_objects o
@@ -172,6 +176,11 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
             assert not any(item.startswith(("SCAN o ", "SCAN k", "SCAN review_selections"))
                            or "AUTOMATIC COVERING INDEX" in item for item in plan), plan
         assert inspected == {"history", "links"}
+        # An origin can support several recipients. Seek the origin, then the
+        # exact recipient without scanning all imported owners or verdicts.
+        plan = list(source.db.execute("""EXPLAIN QUERY PLAN
+            SELECT 1 FROM attested_links WHERE proposal=? AND verdict=?""", ("p", "v")))
+        assert not any("SCAN " in row[3] or "AUTOMATIC" in row[3] for row in plan), plan
     from oeis_learn.repack import repack
 
     for n in (1, 2):
@@ -219,6 +228,47 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
 
 
 @pytest.mark.parametrize("layout", ["sqlite", "parquet"])
+def test_repeated_attestations_keep_distinct_owners_and_missing_inputs(catalog, tmp_path, layout):
+    if layout == "parquet":
+        pytest.importorskip("pyarrow.parquet")
+    old = stopped(catalog, tmp_path, shared=66)
+    # Lose the first original, referenced twice. The second program also
+    # appears twice, with two independent offers for the same evaluation.
+    with closing(sqlite3.connect(old.state/"history/lineage.sqlite")) as history, history:
+        history.execute("DELETE FROM rewrites WHERE rowid=1")
+    stage = tmp_path/"preview"
+    args = old.state, old.catalog, tmp_path/"installed"
+    report = migration.migrate(*args, stage=stage, layout=layout, rows=32, shard_groups=1)
+    assert report["historical"]["missing_originals"] == 2
+    with closing(_native.Store(stage/"work.sqlite", readonly=True, immutable=True)) as db:
+        assert db.execute("""SELECT count(*),count(owner) FROM audit_events""").fetchone() == (66, 64)
+        assert db.execute("""SELECT count(*) FROM evidence_occurrences
+            WHERE reason='missing_history' AND proposal IS NULL AND evaluation IS NULL""").fetchone() == (2,)
+        assert db.execute("""SELECT count(DISTINCT o.identity),count(DISTINCT k.id),count(DISTINCT k.target)
+            FROM audit_events o JOIN proposal_keys k ON k.owner=o.owner
+            WHERE o.entry='A000002'""").fetchone() == (2, 2, 1)
+    migration.migrate(*args, report["digest"], stage=stage)
+    with migration._read(args[-1]) as installed:
+        reader = installed.evidence
+        records = list(reader.records())
+        assert reader.page([66, 1, 2, 65, 2]) == [records[i-1] for i in (66, 1, 2, 65, 2)]
+        assert sum(prepared is None for _, _, _, prepared in records) == 2
+        assert installed.publisher.verify() == report["expected"]["roots"]
+
+        # A valid foreign key for a different program must not redirect
+        # an occurrence, even when every ordinal and row count is intact.
+        installed.db.execute("BEGIN IMMEDIATE")
+        try:
+            installed.db.execute("""UPDATE audit_events SET owner=(
+                SELECT min(owner) FROM audit_events WHERE entry='A000002') WHERE entry='A000003'""")
+            assert not installed.db.execute("PRAGMA foreign_key_check").fetchall()
+            with pytest.raises(ValueError, match="changed|invalid"):
+                reader.verify()
+        finally:
+            installed.db.execute("ROLLBACK")
+
+
+@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
 def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch, layout):
     """Format 6 has no revocation table. Revoke an imported rewrite after installation."""
     if layout == "parquet":
@@ -263,7 +313,7 @@ def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch, layout)
                 select(1, "0"*64, binding)
             source.db.execute("BEGIN IMMEDIATE")
             try:
-                source.db.execute("UPDATE evidence_occurrences SET selection=proof WHERE ordinal=1")
+                source.db.execute("UPDATE audit_events SET selection=proof WHERE ordinal=1")
                 with pytest.raises(ValueError, match="selection"):
                     select(1, proposal, binding)
                 with pytest.raises(ValueError, match="projection"):
@@ -400,7 +450,7 @@ def test_reject_changed_committed_prefix(stopped_publication, tmp_path, damage):
         next(scratch.glob("*.parquet")).write_bytes(b"changed")
     else:
         with closing(sqlite3.connect(scratch/"work.sqlite")) as db, db:
-            db.execute({"audit": "UPDATE evidence_occurrences SET matched=0",
+            db.execute({"audit": "UPDATE audit_events SET matched=0",
                         "proposal": "UPDATE proposal_keys SET generation=generation+1",
                         "module": "UPDATE fitted_evaluations SET binding=json_set(binding,'$.executable.wasm',-1)",
                         "body": "UPDATE evidence_objects SET payload=zeroblob(7) WHERE kind='offer'",

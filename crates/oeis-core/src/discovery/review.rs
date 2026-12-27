@@ -193,14 +193,20 @@ fn history(
     } else {
         ""
     };
-    // The compact identity is indexed as lower(hex(identity)). SQLite
-    // scans the entire nullable side of a self LEFT JOIN on that view for
-    // each row. The unique scalar lookup can use the expression index.
+    // The installed store indexes the 32-byte identity. Seek that key
+    // before checking its exact public spelling. Expanded tables already
+    // index the text id. A self LEFT JOIN can scan the entire nullable side.
+    let locate = if exists(db, "audit_events")? {
+        "AND h.rowid=(SELECT ordinal FROM audit_events
+             WHERE identity=unhex(json_extract(a.data,'$.original_ref')))"
+    } else {
+        ""
+    };
     let mut statement = db.prepare_cached(&format!("WITH page AS MATERIALIZED (
             SELECT position,source FROM ({order}) WHERE position>:position ORDER BY position LIMIT :size),
         selected AS (
             SELECT page.position,a.*,coalesce(
-                (SELECT h.data FROM historical_audits h WHERE h.id=json_extract(a.data,'$.original_ref')),
+                (SELECT h.data FROM historical_audits h WHERE h.id=json_extract(a.data,'$.original_ref') {locate}),
                 a.data) AS original
             FROM page JOIN historical_audits a ON a.rowid=page.source)
         SELECT id,entry,

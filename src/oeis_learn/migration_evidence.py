@@ -132,14 +132,15 @@ class Publication(AuditWriter):
                 link = self.db.execute(f"""SELECT a.verdict,p.id,p.evaluation,p.data,
                     (SELECT history FROM selection_history WHERE proposal=?) FROM attested_links a
                     JOIN {offers} p ON p.id=a.proposal
-                    WHERE a.audit=?""", (proposal, key[0])).fetchone()
+                    WHERE a.proposal=?1 AND a.audit=?2 AND a.verdict=?3""",
+                    (proposal, key[0], saved[9])).fetchone()
                 receipt, _ = self.publisher.verified_receipt(saved[9])
             except ValueError as exc:
                 raise ValueError(f"invalid active publication at occurrence {ordinal}") from exc
             first = ordinal
             if self.activation:
-                first, = self.db.execute("SELECT min(ordinal) FROM evidence_occurrences "
-                                         "WHERE proposal IS NOT NULL AND lower(hex(proposal))=?", (proposal,)).fetchone()
+                first, = self.db.execute("""SELECT min(ordinal) FROM audit_events
+                    WHERE owner=(SELECT owner FROM proposal_keys WHERE id=?)""", (proposal,)).fetchone()
             if link != (saved[9], proposal, batch["evaluation"], encode(batch["proposals"][0]).decode(),
                         encode(_selection(data["history"], first)).decode()):
                 raise ValueError("changed committed attestation")
@@ -156,8 +157,8 @@ class Publication(AuditWriter):
             raise ValueError("changed publication cut")
         links = offers = self.totals.statuses["reusable"]
         if self.activation:
-            offers, = self.db.execute("""SELECT count(DISTINCT proposal) FROM evidence_occurrences
-                                        WHERE proposal IS NOT NULL""").fetchone()
+            offers, = self.db.execute("""SELECT count(DISTINCT owner) FROM audit_events
+                                        WHERE owner IS NOT NULL""").fetchone()
         for table, expected in (("historical_audits", ordinal), ("attested_links", links),
                                 ("fitted_proposals", offers), ("selection_history", offers)):
             if self.db.execute(f"SELECT count(*) FROM {table}").fetchone() != (expected,):

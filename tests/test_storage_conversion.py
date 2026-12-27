@@ -426,6 +426,12 @@ def test_shared_live_origins_survive_two_compact_activations(catalog, tmp_path, 
             assert sample["live_origin_recipient_links"] == (0 if n else len(live))
             if n:
                 assert source.evidence.report["events"] == len(expected)
+                # A revoked original can precede the first reusable recipient.
+                # Only recipients of a single offer share its selection owner.
+                groups = source.db.execute("""SELECT owner,min(ordinal),count(*),count(DISTINCT entry)
+                    FROM audit_events WHERE owner IS NOT NULL GROUP BY owner""").fetchall()
+                assert any(count > 1 for _, _, count, _ in groups)
+                assert all(owner == first and count == recipients for owner, first, count, recipients in groups)
                 review_order = list(review.sources(source.db, "both"))
                 if order is not None:
                     assert order == review_order
