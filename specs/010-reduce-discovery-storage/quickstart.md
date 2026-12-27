@@ -7,8 +7,10 @@ each checked task demonstrated. The [operator hold](validation.md#operator-decis
 keeps T022 and adoption open. The scoping probes, read-only estimate,
 [stopped sampling](capacity.md), [diagnostic commands](validation.md)
 and [private CPU trace](validation.md#trace-one-group-at-a-time) are
-available. The five-second probe is historical. Direct compact import,
-resume and reporting transition examples below describe future work.
+available. The [installed comparison](import.md#installed-publication)
+runs direct compact import and recovery on disposable CPU inputs. The
+five-second probe is historical. The release CLI examples for compact
+migration, resume and the reporting transition describe future work.
 Do not run the comparison matrix or a production conversion from this guide
 while their prerequisites are outstanding.
 
@@ -51,6 +53,7 @@ python -c 'from oeis_learn import _native; print(_native.build_revision())'
 cargo test --locked --workspace
 python -m pytest -q -n 0 \
   tests/test_migration.py tests/test_migration_fast.py tests/test_qualification_reuse.py \
+  tests/test_installed_evidence.py tests/test_storage_conversion.py \
   tests/test_publication.py tests/test_evaluation_recovery.py tests/test_proposal_receipts.py \
   tests/test_training_seal.py tests/test_review_recovery.py tests/test_rewrite_failures.py \
   tests/test_paired_recovery.py tests/test_checkpoint_timing.py tests/test_profile_accounting.py \

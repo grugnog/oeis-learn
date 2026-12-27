@@ -331,10 +331,13 @@ exercise existing supported formats and disposable trials. T090 includes
 No candidate has passed a performance or deployment gate. Carry these
 checks into the named implementation tasks on each new layout.
 
-- **T088** has a sealed v1 interruption, idempotent apply, two
-  physical rewrites and separate activation tests. Keep the integrated
-  chunk-resume, Spec 010 compaction and changed-evidence case open
-  until T037–T042 and the relevant layout checks exist.
+- **T088** now exercises two direct, installed layouts on small synthetic
+  inputs through T134–T136. This includes committed restart, exact apply
+  retry, the next learner update, independent recovery, two SQLite page
+  rewrites and later activation carrying a real revoked witness. Keep
+  the gate open for the complete selected-format repack and activation
+  chain under T037–T042. Page rewrites on test copies and an activation
+  that writes the control format do not qualify that chain.
 - **T114** covers the current paged v1 reader. The three-by-four
   fixture checks every review position, including three withdrawn
   occurrences, across two activations. Repeat it on the T040 reader.
@@ -408,11 +411,12 @@ optional PyArrow writer. T126 covers untimed aggregate equivalence.
 T128 covers forecast calculations and progress, with full duration
 unknown. No checkmark here authorizes migration or selects a layout.
 
-The native dictionary, paged source handoff and comparison-copy ledger
-advance T028–T031 and T037–T038. The existing checker still prepares
-proofs. The complete Rust loop, integrated reader and training restore
-remain open. T125 has private-copy and evidence replica tests. T129 has executable
-v2 rejection controls and still needs the actual T082 review.
+T134–T136 extend T028–T031 and T037–T041 to a private integrated
+preview, independent verification, install and training restore. The
+existing checker still prepares proofs. T125 now includes interruption,
+substitution and damage tests on these saves. The release CLI, native
+preparation, long-chain repair and retirement checks and operational
+rollback remain open. T129 still needs the actual T082 review.
 
 ### Establish the source and qualify the accounting
 
@@ -441,7 +445,7 @@ v2 rejection controls and still needs the actual T082 review.
 - [X] T134 [US2] Exercise a real format-6 publication through the existing staged migration in `tests/test_installed_evidence.py`. Commit the evidence, hot rows, ordered decisions and cut together. Authenticate and resume without repeating committed checks in `src/oeis_learn/migration.py` and `src/oeis_learn/evidence_store.py`.
 - [X] T135 [US4] Seal the layout, policy, ordered inventory and build. Exercise approved apply, interruption, substitution and stale pins. Bind recovery and stopped profile copies to the same independently readable evidence in `src/oeis_learn/state.py`, `src/oeis_learn/migration_stage.py` and `scripts/profile_capture.py`.
 - [X] T136 [US2] Resolve installed point, ordered and review reads, original repairs and donor lineage. Compare original export, target decisions, roots and the next CPU learning step to the independent importer. Check physical rewrites and changed catalog activation in `tests/test_installed_evidence.py` and `tests/test_storage_conversion.py`.
-- [ ] T137 [US1] Account for both installed layouts on the same small stopped cuts. Record reader behavior, hot versus immutable bytes, recovery costs, CPU validation and outstanding limits in `import.md` and `results.md`. Keep the selection and scale gates separate.
+- [X] T137 [US1] Account for both installed layouts on the same small stopped cuts. Record reader behavior, hot versus immutable bytes, recovery costs, CPU validation and outstanding limits in `import.md` and `results.md`. Keep the selection and scale gates separate.
 
 ### Scale and forecast
 

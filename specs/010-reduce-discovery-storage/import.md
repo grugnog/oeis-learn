@@ -2,12 +2,11 @@
 
 ## Scope and decision
 
-Keep the format-6 archive and its producing reader. No candidate is ready
-for installation. The data below measure the immutable input to ordered
-publication, including the prepared proof and the occurrence indexes. An
-installed save must also support live membership, learner continuation,
-review, repair, historical replay and recovery. These experiments cannot
-stand in for SC-002 or SC-005. No evidence allowance was taken.
+Keep the format-6 archive and its producing reader. The initial trials
+measure the immutable input to ordered publication. The [installed
+comparison](#installed-publication) includes the live publication and
+independent checkpoints on small synthetic copies. Neither study
+establishes SC-002 or SC-005. No evidence allowance was taken.
 
 The dedicated driver is isolated from training and the normal migration
 command. It reads the stopped source under the producer lock. The Python
@@ -381,11 +380,173 @@ one reopen. The cost of doing that at scale and the mix of repeated
 versus distinct evidence both matter. Do not select a deployment layout
 from these synthetic cuts.
 
+## Installed publication
+
+### Method and scope
+
+The integrated CPU comparison builds two fresh closed format-6 cuts.
+One has 301 events with distinct assignments. The other has 576
+occurrences over 64 shared results with 5,000 signed positions apiece.
+The separate reference importer supplies decisions and reconciliation
+roots. Neither candidate consumes its output. Run from the repository
+root with a release wheel, the optional storage test dependencies and
+an otherwise idle CPU. Reserve a new output path.
+
+```bash
+export PYTHONPATH="$PWD/tests${PYTHONPATH:+:$PYTHONPATH}"
+python -m scripts.profile_storage "$fresh_directory" --installed-pilot \
+    --repeat 2 --evidence-rows 128 --shard-groups 2
+python -m scripts.compare_storage "$fresh_directory" --evidence-pilot
+```
+
+The first command accepts no operator save. It builds all inputs under
+a temporary directory and retains only the design and raw observations.
+Each workload runs twice per layout, reversing the order on the second
+pair. Every arm starts a new interpreter. The install timer includes
+independent process validation, copies, rollback and activation.
+Restore opens a new archive session in the measuring interpreter. It
+can benefit from warmed OS pages. Point and page samples include
+reconstruction, with 50 point requests and eight 64-position requests
+per arm. Review enumerates the actual `both` order and resolves each
+input. Save publishes the same continuation a second time to exercise
+the other replica. The untimed next-step check compares the optimizer,
+draws, RNG states, resulting model and ordered learning receipt on a
+disposable writer. There is no live training comparison.
+
+### Persistence and readers
+
+1. The native reader takes ownership after the Python source preflight.
+   Bounded checks feed the same ordered publisher as the control. The
+   private sibling `.<stage>.preparing` holds one work image and any
+   shards. Both arms keep active membership, fitted offers and recipient
+   verdicts in SQLite. Searchable audit and selection fields point back
+   to the original occurrence. The control also keeps its compressed
+   blocks in SQLite. The hybrid seals a Parquet file per group of blocks.
+2. A commit includes the immutable references, searchable rows, links,
+   publication changes, counters, append state and ordered cursor. A
+   Rust range digest binds the SQL projections and membership events.
+   Resume verifies the chain, replays the sealed source stream up to the
+   cut and rebuilds the decision digest without rerunning those checks.
+   A failed last shard can be replaced only in this private workspace.
+3. Finalization reads the independent compact copy back against the
+   original source before indexing and sealing. It temporarily costs a
+   second compact image and another copy of the shards. There is no
+   expanded intermediate. The `migration/staged/v2` approval binds the
+   actual files, build, engine, codecs, shape, source, policy, catalog,
+   destination and decision roots. Applying it uses the reviewed bytes.
+4. Every installed recovery image owns its SQLite index. External
+   objects are copied by verified content address, alternating from the
+   actual parent. Each copy opens with its own slot, including on
+   fallback. Profile capture follows only the selected inventory and
+   pinned review ancestry. Read paths resolve a point for review and
+   refit, stream occurrences for activation and materialize an original
+   for a required repair before retiring the old publisher.
+
+### Correctness evidence
+
+`tests/test_installed_evidence.py` compares both installed saves with
+the control and a separate format-6 export. It checks pending and
+reusable evidence, the complete opening summary, repeated approval,
+ordered and duplicate point reads, replay, donor inputs, a real next
+CPU update and a moved profile copy. To compare the same update, the
+test saves before collecting the pending fit. Normal shutdown can
+collect that fit on either side of the checkpoint, changing the queue
+and allocation counters with identical optimizer state.
+
+A second test creates a real archived simplification, injects an
+incorrect normalization after install and carries the resulting
+revocation and repair into an extended catalog. Revocation is generated
+after installation because format 6 has no revocation table. The test
+replays the witness after activation. The control activation writer
+is still used for this next epoch. `tests/test_storage_conversion.py`
+rewrites the installed SQLite pages twice on copies and checks all
+logical records, positions and opening state. These are physical
+rewrite tests, separate from a release repack command.
+
+Faults cover pre-sync, post-sync, rename, uncommitted indexes, committed
+cuts, pre-seal and pre-activation. Tests reject changed pins, projections,
+counters, append state, proposals, decisions and shard bytes. Removing
+the original source and preview does not break the installed reader.
+Damage to the newest work image or external segment selects the other
+generation and its own assets.
+
+### Integrated measurements
+
+Run `ef9b841b` with PyArrow 27.0.0 on the four-CPU VM. The full paired
+diagnostic took about four minutes. All eight fresh installations agreed
+with the independent checker's ordered export and the original importer's
+decisions, counts and opening roots. The first case had 300 reusable
+occurrences and one pending. All 576 were reusable in the second. For
+each workload the four next-update digests agreed across both layouts
+and both orders. No physical equality of files was required.
+
+The first two rows are logical bytes. The remaining rows are allocated
+bytes at the named snapshot, using the median of the two observations.
+The installed directory includes the active database, recovery,
+rollback and ordinary operational files. The stage and old directory
+are separate. Recovery and rollback are already in the installed total.
+
+| Space in bytes | 301 SQLite | 301 hybrid | 576 SQLite | 576 hybrid |
+| --- | ---: | ---: | ---: | ---: |
+| First checkpoint SQLite image | 4,984,832 | 4,284,416 | 5,607,424 | 5,402,624 |
+| First checkpoint external segments | 0 | 84,294 | 0 | 108,601 |
+| Closed source directory with learner files | 8,568,832 | 8,568,832 | 10,113,024 | 10,113,024 |
+| Sealed stage | 8,536,064 | 7,921,664 | 9,201,664 | 9,105,408 |
+| Rollback | 5,046,272 | 5,046,272 | 6,590,464 | 6,590,464 |
+| First installed directory | 18,749,440 | 17,436,672 | 21,581,824 | 21,282,816 |
+| Recovery at second checkpoint | 17,147,904 | 15,921,152 | 18,395,136 | 18,206,720 |
+| Installed directory at second checkpoint | 27,670,528 | 25,743,360 | 31,133,696 | 30,740,480 |
+
+The first image plus one copy of the shards fell by **12.36%** on
+distinct assignments and **1.72%** with sharing. After the second save
+the installed directory fell by **6.96%** and **1.26%** respectively.
+Both independent copies were present. Shard lengths doubled to 168,588
+and 217,202 bytes. None of these whole-directory counts is the SC-002
+denominator. They include different numbers of copies, optimizer saves
+and fixed overhead. They cannot measure growth without matched empty
+layouts or a physical peak without concurrent volume observations.
+
+`dbstat` attributes 1,699,840 and 3,248,128 bytes to `fitted_proposals`
+including its indexes in each layout. The hybrid's fitted proposals,
+fitted evaluations and recipient verdicts together occupy 65.3% and
+64.0% of the first image plus shards. These remain in the existing
+representations to preserve fast active lookups and the independent
+training seal. On repeated results the proposal table alone costs
+about 5,639 bytes per occurrence on this cut. Before committing to a
+file format, test a compact active proposal projection with exact
+reconstruction of its signed inputs. Measure actual donor, review and
+replay costs as well as the write savings.
+
+All times below are elapsed milliseconds. Two observations per arm give
+a median and the observed range in parentheses. Point and page rows
+show pooled median and p95 for 100 and 16 requests per arm respectively.
+These percentiles describe this sample only.
+
+| Operation | 301 SQLite | 301 hybrid | 576 SQLite | 576 hybrid |
+| --- | ---: | ---: | ---: | ---: |
+| Prepare and seal | 6,354 (6,340–6,368) | 6,184 (5,904–6,463) | 14,571 (13,499–15,643) | 19,161 (18,421–19,901) |
+| Apply and verify | 6,410 (6,095–6,726) | 5,746 (5,559–5,934) | 6,729 (6,591–6,867) | 7,198 (6,764–7,631) |
+| Reopen | 112 (103–120) | 108 (100–116) | 122 (112–132) | 145 (135–155) |
+| Point, median / p95 | 2.69 / 5.01 | 3.94 / 5.70 | 4.06 / 6.48 | 6.14 / 8.81 |
+| Page, median / p95 | 48.4 / 60.1 | 57.1 / 130.4 | 158.5 / 503.2 | 192.3 / 404.3 |
+| Ordered export | 229 (217–240) | 261 (254–267) | 1,542 (1,428–1,655) | 1,866 (1,628–2,104) |
+| Resolve review inputs | 1,387 (1,133–1,641) | 1,395 (1,289–1,501) | 3,609 (3,355–3,864) | 4,553 (4,334–4,772) |
+| Second save | 177 (141–214) | 130 (125–135) | 143 (112–174) | 142 (115–170) |
+
+The hybrid used less space in both cases. It added 1.25–2.08 ms to
+median point reads. With shared results the hybrid spent more time on
+preview, export and review in both orders. On the distinct case the
+ranges overlap for preview and review. A source that shares results
+reduces the bytes left for Parquet to compress, while a point read still
+opens a row group and resolves the referenced objects. These are short
+CPU observations with substantial fixed startup costs. Keep both options
+under comparison and avoid extrapolating these rates to the workstation.
+
 ## Remaining evidence
 
-T022 still holds training comparisons and selection. The pre-publication
-store is a diagnostic copy. It lacks a complete installed generation,
-all historical scoring assets, a trained next-step comparison, paired
-checkpoint recovery, later activation and a measured peak through
-next save. No independent credit for new facts is claimed. Preserve the
-originals and leave the complete direct-install and release checks open.
+T022 still holds training comparisons and selection. Finish compact
+repack and later activation, long-chain replay, scoring, pinning and
+safe reclamation before rollout. A measured device peak through the next
+save must include both compact scratch images, journals, sort space,
+the original save, staged and installed assets, and transient copies.
+The tested cuts give no production duration or full-device fit claim.

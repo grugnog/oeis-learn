@@ -3,16 +3,16 @@
 ## Status on 2026-12-27
 
 **Keep format 6.** The [direct-import controls](import.md) establish
-source accounting, lossless reconstruction of prepared events on test
-cuts and restart of a private comparison copy. There is no approved
-installer, full conversion or change to training behavior.
+source accounting, verified restart and independent installation of
+both candidate layouts on small CPU fixtures. Production migration,
+selection and training changes remain on hold.
 
 | Decision | Evidence and remaining work |
 | --- | --- |
-| Writer | The native reader verifies bounded pages and order under a stopped lock. The reference checker still supplies decisions. Finish native preparation, integrated publication and direct restore under T030–T042 and T088. |
-| SQLite and Parquet | The [sharded pilot](import.md#final-reader-comparison) reduced evidence allocation by 60.7% on 301 distinct-assignment events and 15.6% on 576 repeated events against SQLite alone. Repeated growth was worse at 520 versus 472 bytes per event. Keep SQLite for frequent lookups. Continue evaluating sharded Parquet for settled evidence. |
+| Writer | Both integrated writers passed the installed-reader and next-step tests. The native reader and range digests protect ordering and SQL publication. The reference checker still supplies decisions. Native preparation, release repack and compact reactivation remain open. |
+| SQLite and Parquet | The [evidence-only trial](import.md#final-reader-comparison) saved 60.7% on 301 distinct-assignment events and 15.6% on 576 repeated events. The [installed comparison](import.md#integrated-measurements) saved 7.0% and 1.3% after two checkpoints. SQLite had faster point reads. Revisit the active representation before selecting a layout. |
 | DuckDB | Optional read-only checks on frozen copies matched the SQLite reader, including pending cases and multi-origin support. Duplicate joins and stale inventories failed closed. Startup, scan and spill costs remain unmeasured. No runtime dependency or adoption. |
-| Recovery | The evidence-only copies support independent fallback, relocation, interruption and pinned reads. Paired training recovery, verified repack and later activation remain open. |
+| Recovery | Installed saves passed independent fallback, relocation and stopped profile capture. Test long-lived pins, repair, scoring and reclamation across rotated generations before rollout. |
 | Release | The [v2 ledger](contracts/measurement.md#release-decision-record) rejects an incomplete, stale or substituted migration report. Its positive test uses constructed records. T082 requires a real, approved full conversion and cold restore, measured once and referenced by both training reviews. |
 
 ## What the CPU timings establish
@@ -27,11 +27,25 @@ batch reads also incurred a delay. Direct import and ordered replay
 varied with arm order. There is no established migration throughput
 winner. See [methods and timings](import.md#sharded-pilot).
 
-Before choosing, measure cold-body demand through the actual installed
-reader, including training continuation, review and historical lookup.
-Check the cost of authenticating all shards and the remaining budget
-on high-sharing histories. Keep the two most recent resumable saves
-independent and retain exact evidence for every generation.
+Eight independent installations at `ef9b841b` matched the ordered
+evidence, decision and continuation controls. On the shared case the
+hybrid's median review took 4.55 s against 3.61 s. Its first image plus
+segments saved only 96,199 bytes. Most storage remains in the live
+SQLite publication. The first opportunity is to avoid repeated full
+proposal bodies while preserving exact signed inputs and active
+lookups. The observed differences are useful for prioritization.
+Two pairs per workload cannot qualify a production change.
+
+## Installed validation
+
+The CPU release wheel at `ef9b841b` passed the CLI checks and the
+installed-guest check from outside the checkout. Cargo passed 135
+workspace tests with the lockfile. Pytest passed 1,198 parallel and
+45 serial cases, one offline AMD compilation check and five interpreter
+checks. The only warning was Triton 3.9's notice about the future FP
+fusion default. No HIP execution was requested. The timing panel
+completed before the test suites started. See the [installed
+procedure and measurements](import.md#installed-publication).
 
 ## Holds
 
@@ -42,10 +56,9 @@ CPU evidence comparison with SQLite as the control. Training comparisons,
 layout selection, release qualification, production migration and HIP
 runs remain on hold.
 
-Before scale-up, finish T088 on each viable arm. Compare the same
-authenticated format-6 source and exact reporting mode, including active
-lookup structures, order, next learner step and rollback. Recover a
-second independent copy. Then qualify the 401,000-event fixture and
-independent held-out cuts. File peaks need their full device charges
+Finish T088 on each viable arm with the selected compact repack and
+later activation writer. Preserve the installed tests and verify full
+reporting, independent historical reads and rollback under the original
+producer. Then qualify the 401,000-event fixture and held-out cuts. File peaks need their full device charges
 through the next save. Absolute time through first cold restore remains
 unknown. A useful provisional comparison cannot substitute for T082.

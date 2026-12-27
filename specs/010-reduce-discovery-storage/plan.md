@@ -55,7 +55,7 @@ a storage baseline.
 
 | Scope | Present on the branch | Remaining proof or change |
 | --- | --- | --- |
-| [Direct migration experiments](import.md) | Paged native source ownership, shared exact objects, isolated SQLite and Parquet writers, chunk restart, point reads, forecasts and an optional read-only DuckDB check. | Complete native proof and publication, integrate all active projections, verify a direct installation before scaling and measure the full allocation and timing on authorized cuts. |
+| [Direct migration experiments](import.md) | Paged native source ownership, two disposable integrated writers, verified chunk restart, installed readers, next-step parity, recovery, forecasts and optional DuckDB checks. | Finish native proof preparation, compact the remaining live data, verify later repack and activation, then measure the full allocation and timing on authorized cuts. |
 | Import control | [Paged source reads](../../src/oeis_learn/format6.py), ordered worker preparation, one writer, guarded append, [bounded multi-row audit and link writes](../../src/oeis_learn/migration_io.py), deferred secondary audit indexes and reuse of a completed stage. | Time duplicate publication, encoding and index creation separately. Test ordered joins and the Rust engine against this optimized control. Committed mid-build resume is outstanding. |
 | Diagnostics | [Read-only estimate and reserves](capacity.md), indexed field sampling, paired CPU driver, [work and checkpoint diagnosis](validation.md), private group traces and independent learner replay. | Verify coverage before extrapolation. Qualify representative sustained demand, mature reads, peak costs and HIP performance. T022 remains open. |
 | Default execution | Sparse visible survivors, automatic retirement of work pages and gaps, borrowed SQLite values, [contiguous tensor hashing](../../src/oeis_learn/learning.py) with bounded fallback, standalone recent images and compressed older ranges. | Compare builds to isolate shared changes. Preserve byte identity and verify damage detection. No production throughput gain is established. |
@@ -230,8 +230,9 @@ durability and rollback. Test sizing and fault handling locally first.
 Bring forward the relevant Phase 3 publication and recovery checks for
 external segments. Prioritize the [sharded Parquet experiment](import.md#sharded-pilot)
 with independent row-group and commit controls. Isolate evidence import,
-point reads, aggregates and replica costs. Measure installed review,
-training and complete recovery separately once authorized. Keep SQLite if
+point reads, aggregates and replica costs. The [installed pilot](import.md#installed-publication)
+adds review, an untimed next update and a second checkpoint. Measure
+training throughput and long-run recovery separately once authorized. Keep SQLite if
 both qualify and the split offers no meaningful advantage. Escalate a
 storage versus performance trade-off or failure of both arms.
 
