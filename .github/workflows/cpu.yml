@@ -133,3 +133,184 @@ jobs:
             sed -nE '/^(FAILED |ERROR |E +)/s/^/::error::/p' "$RUNNER_TEMP/pytest.log"
             exit 1
           fi
+
+  storage-review:
+    if: github.event.pull_request.number == 91 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == '010-reduce-discovery-storage'
+    runs-on: ubuntu-latest
+    needs: [rust, wheel]
+    env:
+      SPECIFY_FEATURE: 010-reduce-discovery-storage
+      SPECIFY_FEATURE_DIRECTORY: specs/010-reduce-discovery-storage
+      SPECIFY_FEATURE_NO_PERSIST: '1'
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      RAYON_NUM_THREADS: '1'
+      PYTHONHASHSEED: '0'
+      BASE_REV: fc0fe4cf513a22d77461879902ac689bc5877f9e
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve the approved feature and check the installation prerequisites
+        run: |
+          git rev-parse --git-dir
+          test -s .gitignore && test -s .dockerignore
+          bash .specify/scripts/bash/check-prerequisites.sh --json --require-tasks --include-tasks | tee "$RUNNER_TEMP/prerequisites.json"
+          jq -e '.FEATURE_DIR | endswith("/specs/010-reduce-discovery-storage")' "$RUNNER_TEMP/prerequisites.json"
+          ! grep -E '^- \[ \]' "$SPECIFY_FEATURE_DIRECTORY"/checklists/*.md
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: actions/download-artifact@v8
+        with:
+          name: cpu-wheel
+          path: ${{ runner.temp }}/current
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: fc0fe4cf513a22d77461879902ac689bc5877f9e
+          path: previous
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Install the two wheels with one CPU dependency set
+        shell: bash
+        run: |
+          set -eu
+          df -h .
+          python -m venv "$RUNNER_TEMP/env"
+          source "$RUNNER_TEMP/env/bin/activate"
+          echo "$RUNNER_TEMP/env/bin" >> "$GITHUB_PATH"
+          python -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          wheel=("$RUNNER_TEMP"/current/*.whl)
+          python -m pip install -q "${wheel[0]}[test,test-storage]"
+          test "$(git -C previous rev-parse HEAD)" = "$BASE_REV"
+          CARGO_TARGET_DIR="$PWD/target" OEIS_CODE_REVISION="$BASE_REV" python -m pip wheel -q --no-deps -w "$RUNNER_TEMP/base-wheel" ./previous
+          python -m pip install -q --no-deps --target "$RUNNER_TEMP/base" "$RUNNER_TEMP"/base-wheel/*.whl
+          z3_lib=$(python -c 'from pathlib import Path; import z3; print(Path(z3.__file__).parent / "lib")')
+          echo "Z3_LIBRARY_PATH_OVERRIDE=$z3_lib" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$z3_lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          echo "PYTHONPATH=$PWD/tests:$PWD" >> "$GITHUB_ENV"
+          python -I -c 'import os; from oeis_learn import _native; assert _native.build_revision() == os.environ["GITHUB_SHA"]'
+      - name: Check installed tools and run the four CPU probes
+        shell: bash
+        run: |
+          set -eu
+          bash -n scripts/pilot-storage.sh
+          bash -n scripts/run-hip.sh
+          python scripts/monitor-progress.py --help >/dev/null
+          for cli in diagnose_storage compare_storage profile_storage; do
+            python -BS -m "scripts.$cli" --help >/dev/null
+          done
+          for probe in probe wasm_probe step_probe timing_probe; do
+            python "$SPECIFY_FEATURE_DIRECTORY/$probe.py"
+          done
+      - name: Compare the exact same authenticated reviews in both orders
+        shell: bash
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/read.py" <<'PY'
+          import os, time, random, hashlib, json, sys
+          from pathlib import Path
+          from oeis_learn import _native, evidence_store as store
+          from oeis_learn.tested import encode
+          base = sys.argv[1] == "base"
+          rev = _native.build_revision()
+          assert rev == os.environ["BASE_REV" if base else "GITHUB_SHA"]
+          d = Path(os.environ["RUNNER_TEMP"])/"read"
+          root = d/"sealed"
+          if not d.exists():
+              from fixtures.catalog import fixture_catalog
+              from fixtures.format6 import stopped
+              d.mkdir()
+              old = stopped(fixture_catalog(d), d, shared=640)
+              seal = store.prepare(old.state, old.catalog, root, layout="parquet", rows=128, shard_groups=2)
+              (d/"pin").write_text(seal["digest"])
+          with store.Reader(root, (d/"pin").read_text()) as reader:
+              reader.verify()
+              expected = [hashlib.sha256(encode(row[:3])).digest() for row in reader.records()]
+              assert len(expected) == 640
+              proof = hashlib.sha256(b"".join(expected)).hexdigest()
+              if not (d/"proof").exists():
+                  (d/"proof").write_text(proof)
+              assert (d/"proof").read_text() == proof
+              order = list(range(1,641))
+              for pattern, seq in [("ordered",order),("shuffled",random.Random(47).sample(order,len(order))),("repeat",[5]*640)]:
+                  for n in seq:
+                      assert hashlib.sha256(encode(reader.audit(n))).digest() == expected[n-1]
+                  times = []
+                  for i in range(3):
+                      start, cpu = time.perf_counter_ns(), time.thread_time_ns()
+                      for n in seq:
+                          reader.audit(n)
+                      times.append([(time.perf_counter_ns()-start)/640000000, (time.thread_time_ns()-cpu)/640000000])
+                  print("AUDITS", json.dumps([rev,pattern,times,proof]), flush=True)
+          PY
+          core=$(python -c 'import os; print(min(os.sched_getaffinity(0)))')
+          for rev in base current current base; do
+            libs="$PYTHONPATH"
+            if [[ "$rev" == base ]]; then libs="$RUNNER_TEMP/base:$libs"; fi
+            PYTHONPATH="$libs" taskset -c "$core" python -P "$RUNNER_TEMP/read.py" "$rev"
+          done
+      - name: Measure installed cuts including the control and the next save
+        shell: bash
+        run: |
+          set -eu
+          export STUDY="$RUNNER_TEMP/positions"
+          python -m scripts.profile_storage "$STUDY" --long-positions 64 640 2048
+          python -m scripts.storage_peak "$STUDY" --summarize --cases long-64 long-640 long-2048 > "$RUNNER_TEMP/summary.json"
+          python - <<'PY'
+          from pathlib import Path
+          import json,os
+          folder = Path(os.environ["STUDY"])
+          summary = json.loads((folder.parent/"summary.json").read_text())
+          for case, layouts in summary["cases"].items():
+              raw = json.loads((folder/(case+".json")).read_text())
+              scratch, = raw["control"]["readings"]["control"].values()
+              print("CONTROL", json.dumps([case,raw["control"]["seconds"],scratch["additional"],scratch["max_gap_s"]]))
+              for layout, row in layouts.items():
+                  data = raw["arms"][layout]
+                  assert data["revision"] == os.environ["GITHUB_SHA"]
+                  peak, = row.pop("peaks").values()
+                  row.update(peak=peak["through_replay"],save_peak=peak["next_save"],conversion=peak["conversion"],
+                             gap=peak["max_gap_s"],deleted=peak["max_deleted"],visibility=list(peak["proc_gaps"]),
+                             timing={k:sum(x[0] for x in v)/1e9 for k,v in data["timing"].items()},
+                             shards=data["first"]["segment_count"])
+                  print("CUT", json.dumps([case,layout,row]))
+          PY
+      - name: Check full reader eviction, donor work and learner proofs
+        shell: bash
+        run: |
+          set -eu
+          for rows in 64 256; do
+            python "$SPECIFY_FEATURE_DIRECTORY/operation_probe.py" "$RUNNER_TEMP/probe-$rows" --sharded --rows "$rows" --shard-groups 2 --pairs 2
+          done
+          python - <<'PY'
+          from pathlib import Path
+          from collections import defaultdict
+          from statistics import median
+          import json,os
+          results = defaultdict(list)
+          for path in sorted(Path(os.environ["RUNNER_TEMP"]).glob("probe-*/*.json")):
+              row = json.loads(path.read_text())
+              assert row["revision"] == os.environ["GITHUB_SHA"]
+              if row["warmup"]:
+                  continue
+              for sample in row["samples"]:
+                  assert sample["copies"] == 2
+                  for clock in ("history", "history_miss", "donor"):
+                      key = (row["settings"]["rows"],row["case"],sample["arm"],clock)
+                      results[key].extend(x[0]/1e6 for x in sample["wall_cpu_ns"][clock])
+          assert len(results) == 24
+          for key, series in sorted(results.items()):
+              assert len(series) == 80
+              print("PROBE", json.dumps([*key,median(series),sorted(series)[75]]))
+          PY
+      - name: Run PyO3-enabled library tests
+        shell: bash
+        run: |
+          set -eu
+          lib=$(python -c 'import sys; print(sys.base_prefix + "/lib")')
+          LIBRARY_PATH="$lib" LD_LIBRARY_PATH="$lib:$LD_LIBRARY_PATH" cargo test --locked -p oeis-core --features pyo3 --lib
