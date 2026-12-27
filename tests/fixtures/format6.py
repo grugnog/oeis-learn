@@ -67,7 +67,7 @@ def identity_check(prompt, pairs):
     return binding, history, check
 
 
-def _events(db, history, prompt, length=32, additional=0, *, occurrence=None):
+def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, simplified=False):
     guest = bytes(_native.guest_bytes())
     db.execute("INSERT OR IGNORE INTO guests VALUES(?,?)", (digest(guest), guest))
     binding, lineage, passed = identity_check(prompt, length if occurrence is None else list(occurrence.pairs()))
@@ -99,7 +99,16 @@ def _events(db, history, prompt, length=32, additional=0, *, occurrence=None):
         package = json.loads(_native.frozen_package(structure, args))
         wasm = bytes(package["wasm"])
         original = dict(structure=structure, assignment=args, executable=package)
-        data = encode(dict(lineage, original=original)).encode()
+        if simplified and structure == IDENTITY:
+            from oeis_learn import rewrite
+
+            padded = "(program (return (add $index (int 0))))"
+            selected, selection = rewrite.select_bound(padded, [], json.loads(_native.frozen_package(padded, [])),
+                                                        guest, rules=_native.DISCOVERY_REWRITE_RULES)
+            assert selected == original and "add-zero" in selection["trace"]
+        else:
+            selection = dict(lineage, original=original)
+        data = encode(selection).encode()
         if occurrence is None or occurrence.outcome != "pending":
             history.execute("INSERT OR IGNORE INTO rewrites VALUES(?,?)", (digest(data), data))
         origin = dict(attribution.historical(), reference=attribution.reference(entry, structure, args))
@@ -167,7 +176,7 @@ def _shared_events(db, history, reader, seeds, count):
     db.executemany("INSERT INTO clean_events VALUES (?,?,?,?,?,?)", repeat())
 
 
-def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0):
+def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=False):
     if shared:
         from itertools import islice
         from .storage import occurrences
@@ -193,7 +202,7 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0):
         if shared:
             _shared_events(db, history, _native.CatalogReader(str(root)), seeds, shared)
         else:
-            _events(db, history, prompt, length, additional)
+            _events(db, history, prompt, length, additional, simplified=simplified)
         torch.manual_seed(321)
         learner = learning.Learner("cpu")
         search = random.Random(321)

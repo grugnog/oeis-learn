@@ -39,6 +39,7 @@ class Source:
     visible: object | None = None
     previous: object | None = None
     previous_root: Path | None = None
+    evidence: object | None = None
 
 
 def _asset(source, relative, progress=None):
@@ -137,7 +138,11 @@ def _current(root, stack, progress=None):
     receipt = dict(generation=row["generation"], checkpoint_digest=row["learner"], epoch=epoch,
                    archive_format="current", snapshot=config["snapshot"],
                    **{k: summary.get(k) for k in ("catalog_revision", "run_id", "model_version", "source_revision")})
-    source = Source(root, db, receipt, saved["bundle"], summary, {}, publisher=publisher)
+    source = Source(root, db, receipt, saved["bundle"], summary, {}, publisher=publisher, evidence=points.evidence)
+    if points.evidence is not None:
+        stack.enter_context(points.evidence)
+        for path, *_ in points.evidence.groups.files.values():
+            _asset(source, path.relative_to(root))
     directory = root / "prompts"
     if (directory / "projection.json").exists():
         manifest = matching.read_projection(directory, expected=config["snapshot"])
@@ -254,8 +259,25 @@ _ORIGINAL = ("attempt", "binding", "history", "origin", "model_version", "rule",
              "guest_sha256", "decision", "comparisons")
 
 
-def audit_data(db, raw):
+def audit_data(db, raw, *, reader=None, identity=None, records=None):
     data = json.loads(raw)
+    if "evidence_ordinal" in data:
+        if reader is None:
+            raise ValueError("missing installed evidence reader")
+        ordinal = data["evidence_ordinal"]
+        if records is not None:
+            position, record = next(records, (None, None))
+        else:
+            position, record = ordinal, reader.page([ordinal])[0]
+        if position != ordinal or record is None or record[0][0] != identity:
+            raise ValueError("wrong installed audit identity")
+        _, original, result, _ = record
+        from .migration_evidence import projection
+
+        restored = dict(original, checkpoint=result.get("checkpoint"), coverage=result["coverage"])
+        if data != projection(restored, ordinal):
+            raise ValueError("changed installed audit projection")
+        return restored
     if owner := data.pop("original_ref", None):
         row = db.execute("SELECT data FROM historical_audits WHERE id=?", (owner,)).fetchone()
         if not row:
@@ -306,9 +328,12 @@ def _active_events(source):
     previous = _has(db, "historical_audits")
     if previous:
         last = None
+        reader = getattr(source, "evidence", None)
+        records = enumerate(reader.records(), 1) if reader is not None else None
         for row in _source_rows(db, """SELECT rowid,id,generation,entry,representative,data,verdict
                 FROM historical_audits WHERE rowid>=? ORDER BY rowid LIMIT ?"""):
-            data, prior = audit_data(db, row[4]), row[5]
+            data = audit_data(db, row[4], reader=reader, identity=row[0], records=records)
+            prior = row[5]
             if prior:
                 if prior != last:
                     record, _ = source.publisher.verified_receipt(prior)
@@ -320,6 +345,8 @@ def _active_events(source):
                 data.update(qualification=check, prompt=record["prompt"],
                             revoked=revoked or data.get("revoked", False))
             yield row[:4], data, guest if data["guest_sha256"] == guest_id else b"", data.get("revoked", False)
+        if records is not None and next(records, None) is not None:
+            raise ValueError("missing historical audit")
     dependencies = _has(db, "selection_history")
     decisions = _has(db, "rewrite_decisions")
     for identity, gen, representative, revoked in _source_rows(db, """
@@ -354,7 +381,9 @@ def _active_events(source):
                 saved = db.execute("SELECT history FROM selection_history WHERE proposal=?",
                                    (proposal["id"],)).fetchone()
                 if saved:
-                    history = json.loads(saved[0])
+                    from .retained import selection_history
+
+                    history = selection_history(saved[0], proposal["id"], getattr(source, "evidence", None))
             data = dict(binding=record["binding"], prompt=record["prompt"], history=history,
                         origin=proposal["origin"], model_version=proposal["model_version"],
                         qualification=check, rule=record["rules"],
@@ -391,13 +420,15 @@ def provenance(data, index, recipient, fallback=0):
     return origin, version, attempted
 
 
-def create_history(db, *, defer=False):
-    db.execute("""CREATE TABLE historical_audits(
-        id TEXT PRIMARY KEY, generation INTEGER, entry TEXT, representative INTEGER,
-        status TEXT, reason TEXT, prefix INTEGER, matched INTEGER, data TEXT, verdict TEXT)""")
+def create_history(db, *, defer=False, indexed=False):
+    # An embedded evidence ordinal also stabilizes the review cursor across VACUUM.
+    ordinal = ", ordinal INTEGER PRIMARY KEY, logical_bytes INTEGER NOT NULL" if indexed else ""
+    db.execute(f"""CREATE TABLE historical_audits(
+        id TEXT {"NOT NULL UNIQUE" if indexed else "PRIMARY KEY"}, generation INTEGER, entry TEXT, representative INTEGER,
+        status TEXT, reason TEXT, prefix INTEGER, matched INTEGER, data TEXT, verdict TEXT{ordinal})""")
     db.execute("""CREATE TABLE attested_links(
         verdict TEXT REFERENCES recipient_verdicts, proposal TEXT REFERENCES fitted_proposals,
-        audit TEXT UNIQUE REFERENCES historical_audits, PRIMARY KEY(verdict,proposal)) WITHOUT ROWID""")
+        audit TEXT UNIQUE REFERENCES historical_audits(id), PRIMARY KEY(verdict,proposal)) WITHOUT ROWID""")
     if not defer:
         _history_indexes(db)
 
@@ -437,70 +468,95 @@ def _rebuild(source, target, reader, *, workers=None, progress=None):
         writer = AuditWriter(db, append=not source.publisher, progress=progress)
         records = ordered(_tasks(source, target), source, target, reader, workers, progress)
         with closing(records):
-            history = _write(records, target, writer, progress, total)
+            history = _write(records, target.publisher, writer, progress, total)
         writer.flush()
         if total is not None and total != history["events"]:
             raise ValueError("unreconciled format-6 event count")
-        for_sort = migration_capacity.image_size(db)
-        progress.check("audit_indexes", for_sort, sort=2*for_sort)
-        progress.begin("audit_indexes", last_committed_ordinal=0)
-        _history_indexes(db)
-        from .review import index_history
-
-        for_sort = migration_capacity.image_size(db)
-        progress.check("audit_order", for_sort, sort=2*for_sort)
-        progress.begin("audit_order")
-        index_history(db)
+        _index_history(db, progress)
         return history
 
 
-def _write(records, target, writer, progress, total):
-    reasons, statuses = Counter(), Counter()
-    decisions = hashlib.sha256()
-    reused_pairs = 0
-    for count, (key, data, result, prepared) in enumerate(records, 1):
+def _index_history(db, progress):
+    from .review import index_history
+
+    for_sort = migration_capacity.image_size(db)
+    progress.check("audit_indexes", for_sort, sort=2*for_sort)
+    progress.begin("audit_indexes")
+    _history_indexes(db)
+    for_sort = migration_capacity.image_size(db)
+    progress.check("audit_order", for_sort, sort=2*for_sort)
+    progress.begin("audit_order")
+    index_history(db)
+
+
+class AuditTotals:
+    def __init__(self):
+        self.reasons, self.statuses = Counter(), Counter()
+        self.decisions = hashlib.sha256()
+        self.pairs = self.count = 0
+
+    def add(self, fields):
+        self.decisions.update(encode(fields))
+        self.statuses[fields[4]] += 1
+        self.reasons[fields[5]] += 1
+        self.pairs += fields[6]
+        self.count += 1
+
+    def report(self):
+        reasons, statuses = self.reasons, self.statuses
+        return dict(events=self.count, classification=dict(statuses), reasons=dict(reasons),
+                    digest=self.decisions.hexdigest(), compatible_prefix_pairs=self.pairs,
+                    missing_originals=reasons["missing_history"], changed_splits=reasons["changed_split"],
+                    extensions=reasons["extension"] + reasons["legacy_cap"],
+                    quarantined=statuses["quarantined"])
+
+
+def _audit_fields(key, data, result, verdict):
+    data = dict(data, checkpoint=result.get("checkpoint"), coverage=result["coverage"])
+    owner = data.get("comparison_owner", key[0])
+    if owner != key[0]:
+        data["original_ref"] = owner
+        for field in _ORIGINAL:
+            data.pop(field, None)
+    return (*key, result["status"], result["reason"], result["prefix"], data["qualification"]["matched"],
+            encode(data).decode(), verdict)
+
+
+def _write(records, publisher, writer, progress, total, *, totals=None):
+    integrated = totals is not None
+    totals = totals or AuditTotals()
+    for key, data, result, prepared in records:
         start = time.monotonic()
         identity, _, entry, _ = key
-        previous = data["qualification"]
-        reused_pairs += result["prefix"]
-        status, reason = result["status"], result["reason"]
+        status = result["status"]
         verdict = link = None
         if (prepared is not None) != (status == "reusable"):
             raise ValueError("missing or unexpected prepared attestation")
         if prepared is not None:
             batch, proposal = prepared
-            if (data["revoked"] or rewrite_failures.blocked(target.db, data.get("history"))
+            if (data["revoked"] or rewrite_failures.blocked(writer.db, data.get("history"))
                     or batch["binding"] != data["binding"] or list(batch["checks"]) != [entry]
                     or len(batch["proposals"]) != 1 or batch["proposals"][0]["id"] != proposal
                     or batch["proposals"][0]["rng_ref"] != data.get("comparison_owner", identity)
                     or batch["proposals"][0]["solver"] != "reattest"):
                 raise ValueError("incompatible prepared attestation")
-            history = encode(data["history"])
+            history = encode(writer.selection(data["history"]) if integrated else data["history"])
             progress.check("selection", migration_capacity.write_budget(len(history) + len(encode(batch))))
-            publication._insert(target.db, "selection_history",
+            publication._insert(writer.db, "selection_history",
                                 dict(proposal=proposal, history=history.decode()))
-            verdict = writer.publish(target.publisher, batch, entry)
+            verdict = writer.publish(publisher, batch, entry)
             link = verdict, proposal, identity
-        data.update(checkpoint=result.get("checkpoint"), coverage=result["coverage"])
-        owner = data.get("comparison_owner", identity)
-        if owner != identity:
-            data["original_ref"] = owner
-            for field in _ORIGINAL:
-                data.pop(field, None)
-        fields = (*key, status, reason, result["prefix"], previous["matched"], encode(data).decode(), verdict)
+        fields = _audit_fields(key, data, result, verdict)
         writer.add(fields, link)
-        decisions.update(encode(fields))
-        reasons[reason] += 1
-        statuses[status] += 1
+        totals.add(fields)
         progress.timings["publication"] += time.monotonic() - start
-        progress.update(count, total, last_committed_ordinal=0, reusable=statuses["reusable"], pending=statuses["pending"],
-                        prefix_pairs=reused_pairs)
-    progress.update(statuses.total(), total, final=True, reusable=statuses["reusable"],
-                    pending=statuses["pending"], prefix_pairs=reused_pairs)
-    return dict(events=statuses.total(), classification=dict(statuses), reasons=dict(reasons),
-                digest=decisions.hexdigest(), compatible_prefix_pairs=reused_pairs, missing_originals=reasons["missing_history"],
-                changed_splits=reasons["changed_split"], extensions=reasons["extension"] + reasons["legacy_cap"],
-                quarantined=statuses["quarantined"])
+        if not integrated:
+            progress.update(totals.count, total, last_committed_ordinal=0, reusable=totals.statuses["reusable"],
+                            pending=totals.statuses["pending"], prefix_pairs=totals.pairs)
+    if not integrated:
+        progress.update(totals.count, total, final=True, reusable=totals.statuses["reusable"],
+                        pending=totals.statuses["pending"], prefix_pairs=totals.pairs)
+    return totals.report()
 
 
 def _pending(source, target):
@@ -658,7 +714,7 @@ def _templates(source, db, progress):
     progress.check("proposal_templates", 0)
 
 
-def _prepare(source, target, destination, archive_transfer, *, workers, progress):
+def _prepare(source, target, destination, archive_transfer, *, workers, progress, history=None):
     revision = target.snapshot["revision"]
     db, bundle = target.db, source.bundle
     summary = source.summary.copy()
@@ -671,8 +727,11 @@ def _prepare(source, target, destination, archive_transfer, *, workers, progress
     with compact.publication_transaction(db):
         if source.publisher:
             rewrite_failures.inherit_quarantine(source, target)
-        history = _rebuild(source, target, _native.CatalogReader(str(target.catalog)),
-                           workers=workers, progress=progress)
+        if history is None:
+            history = _rebuild(source, target, _native.CatalogReader(str(target.catalog)),
+                               workers=workers, progress=progress)
+        else:
+            _index_history(db, progress)
         target.worker.verifier.validate()
         progress.begin("pending_work")
         _templates(source, db, progress)
@@ -818,7 +877,8 @@ def _install(source, catalog, staged, destination, report, progress):
             with _read(destination, progress) as saved:
                 if saved.receipt["generation"] != 1:
                     raise ValueError("migration destination has advanced")
-                if (saved.publisher.verify() != report["expected"]["roots"]
+                if ((saved.evidence.report if saved.evidence else None) != report.get("storage", {}).get("inventory")
+                        or saved.publisher.verify() != report["expected"]["roots"]
                         or _continuation(saved.bundle) != report["expected"]["continuation"]):
                     raise ValueError("changed migration destination")
             return report["expected"]
@@ -870,7 +930,15 @@ def _predecessor(source, supplied, destination):
 
 
 def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_transfer=None,
-            previous_catalog=None, workers=None, progress=False, stage=None, estimate=False, reserve_bytes=0):
+            previous_catalog=None, workers=None, progress=False, stage=None, estimate=False, reserve_bytes=0,
+            layout=None, resume=False, rows=None, shard_groups=None, fault=lambda point: None):
+    # Compact stages are exercised only by the isolated CPU comparison. An
+    # approved stage supplies its own geometry and need not repeat these options.
+    if (layout is not None and (layout not in ("sqlite", "parquet") or not stage or estimate)
+            or resume and (layout is None or digest is not None)
+            or any(x is not None and (not layout or type(x) is not int or not 1 <= x < 2**63)
+                   for x in (rows, shard_groups))):
+        raise ValueError("invalid staged evidence layout or resume options")
     if workers is not None and (type(workers) is not int or workers < 1):
         raise ValueError("expected a positive migration worker count")
     progress = Progress(progress)
@@ -890,6 +958,8 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
     progress.guard = guard
     progress.role = "work" if digest is not None else "preview"
     with _read(root, progress) as source, ExitStack() as stack:
+        if layout and source.publisher:
+            raise ValueError("expected a stopped format-6 publication")
         _predecessor(source, previous_catalog, destination)
         migration_capacity.scratch_paths(source.previous_root)
         if stage is not None:
@@ -920,6 +990,9 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
         if reuse:
             report, stamps = migration_stage.approved(stage, source, catalog, destination, digest,
                                                       archive_transfer, progress)
+            if any(value is not None and report.get("storage", {}).get(name) != value
+                   for name, value in (("layout", layout), ("rows", rows), ("shard_groups", shard_groups))):
+                raise ValueError("incompatible approved evidence layout")
             _check_approval(report, digest)
             # Retry a completed or interrupted activation before copying work.
             installed = _install(source, catalog, None, destination, report, progress)
@@ -946,8 +1019,25 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
                 if _reconcile(target, source.bundle) != report["expected"]:
                     raise ValueError("staged continuation disagrees with preview")
             else:
+                history = None
+                if layout:
+                    from . import migration_evidence
+                    from .evidence_store import SHARD_GROUPS
+
+                    settings = migration_stage.storage_settings(layout, rows or 128, shard_groups or SHARD_GROUPS)
+                    context = dict(destination=str(destination), stage=str(stage), catalogs=catalogs,
+                                   archive_transfer=archive_transfer, state=str(source.root))
+                    with archive_reader.native_source(source) as native:
+                        history, inventory, scratch = migration_evidence.build(
+                            native, target, stage, context, settings, progress, workers, resume, fault, stack)
+                    # The native cursor owns a materialized result. Hand the
+                    # template stream back only after its source handles close.
+                    source.db = stack.enter_context(closing(archive_reader.immutable_image(root/"archive.sqlite")))
                 report, summary = _prepare(source, target, destination, archive_transfer,
-                                           workers=workers, progress=progress)
+                                           workers=workers, progress=progress, history=history)
+                if layout:
+                    report["storage"] = dict(**settings, inventory=inventory)
+                    report["storage_estimate_bytes"] += sum(size for size, _ in inventory["files"].values())
             if digest is not None:
                 _check_approval(report, digest)
                 progress.check("publish", 2*migration_capacity.image_size(target.db)
@@ -958,7 +1048,14 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
             if stage:
                 if catalogs != migration_stage.pins(source, catalog, progress):
                     raise ValueError("changed inputs during staged preview")
+                if layout:
+                    if any(state.RecoveryPoints.digest(source.root/name) != key for name, key in source.assets.items()):
+                        raise ValueError("changed stopped archive during migration")
+                    fault("before_seal")
                 migration_stage.seal(stage, work, source, summary, report, catalogs, progress)
+                if layout:
+                    migration_evidence.discard(scratch)
+                    fault("sealed")
             progress.begin("preview_complete", last_committed_ordinal=report["historical"]["events"] if stage else 0)
             return report
         report["reconciled"] = _install(source, catalog, work, destination, report, progress)

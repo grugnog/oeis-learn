@@ -436,6 +436,15 @@ v2 rejection controls and still needs the actual T082 review.
 
 ### Decide on matched evidence
 
+### Install both layouts on small disposable CPU copies
+
+- [X] T134 [US2] Exercise a real format-6 publication through the existing staged migration in `tests/test_installed_evidence.py`. Commit the evidence, hot rows, ordered decisions and cut together. Authenticate and resume without repeating committed checks in `src/oeis_learn/migration.py` and `src/oeis_learn/evidence_store.py`.
+- [X] T135 [US4] Seal the layout, policy, ordered inventory and build. Exercise approved apply, interruption, substitution and stale pins. Bind recovery and stopped profile copies to the same independently readable evidence in `src/oeis_learn/state.py`, `src/oeis_learn/migration_stage.py` and `scripts/profile_capture.py`.
+- [X] T136 [US2] Resolve installed point, ordered and review reads, original repairs and donor lineage. Compare original export, target decisions, roots and the next CPU learning step to the independent importer. Check physical rewrites and changed catalog activation in `tests/test_installed_evidence.py` and `tests/test_storage_conversion.py`.
+- [ ] T137 [US1] Account for both installed layouts on the same small stopped cuts. Record reader behavior, hot versus immutable bytes, recovery costs, CPU validation and outstanding limits in `import.md` and `results.md`. Keep the selection and scale gates separate.
+
+### Scale and forecast
+
 - [ ] T127 [US2] Drive T123 and T124 independently from the same format-6 source in `scripts/profile_storage.py`. Check export, order, target decisions and next learner step, then reconcile retained and peak bytes on the 401,000-event fixture and held-out cuts. After authorization, measure import, point and page reads, aggregate scans, review, save and restore under the [comparison protocol](contracts/measurement.md#sqlite-and-parquet). Charge indexes, temporary and small files, replicas and spill. Preserve any rejected layout's evidence.
 - [X] T128 [US1] Extend `src/oeis_learn/migration_capacity.py`, `src/oeis_learn/migration_io.py` and `scripts/profile_report.py` to project elapsed hours and unadjusted device peaks from representative phase observations. Test late slowdown, fixed costs, interruptions, unknown rates and progress beyond estimates in `tests/test_migration_capacity.py`. Report a range through first cold restore and separate next-save risk. Seek direction on unsupported or multi-day forecasts before a full run.
 - [ ] T129 [US5] Version the [release review](contracts/measurement.md#release-decision-record) in `scripts/compare_storage.py`. Require original source pins, direct-path proof, raw and adjusted accounting, absolute duration, recovery and layout disposition. Test v1 isolation and rejection of a hidden intermediate, stale inputs, substituted denominator or missing full-scale result in `tests/test_storage_comparison.py`. Keep subset readiness distinct from final acceptance. Bind T082 once across relevant reviews. Record the separate DuckDB decision and remaining holds in `specs/010-reduce-discovery-storage/results.md`.

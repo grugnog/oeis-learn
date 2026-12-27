@@ -1369,6 +1369,8 @@ if __name__ == "__main__":
                            help="authenticate a stopped fixture and enumerate reachable source dependencies")
     operation.add_argument("--migration-forecast", action="store_true",
                            help="forecast a direct migration from a private observations and volumes JSON file")
+    operation.add_argument("--installed-pilot", action="store_true",
+                           help="install, restore and check both evidence layouts on small CPU fixtures")
     operation.add_argument("--evidence-pilot", action="store_true",
                            help="paired CPU diagnostics on disposable synthetic format-6 inputs")
     operation.add_argument("--evidence-stage", nargs=3, metavar=("SOURCE", "CATALOG", "LAYOUT"),
@@ -1406,8 +1408,8 @@ if __name__ == "__main__":
     if (args.resume_evidence or args.evidence_forecast) and not args.evidence_stage:
         parser.error("evidence resume and progress options require --evidence-stage")
     if ((args.evidence_rows is not None or args.shard_groups is not None)
-            and not (args.evidence_stage or args.evidence_pilot)):
-        parser.error("evidence sizes require --evidence-stage or --evidence-pilot")
+            and not (args.evidence_stage or args.evidence_pilot or args.installed_pilot)):
+        parser.error("evidence sizes require --evidence-stage, --evidence-pilot or --installed-pilot")
     if args.continue_from and not (args.matrix or args.rate_calibration):
         parser.error("only paired campaigns support --continue-from")
     if args.waves is None:
@@ -1422,7 +1424,7 @@ if __name__ == "__main__":
     if (args.throughput or args.rate_calibration) and args.repeat is not None:
         parser.error("rate trials have a fixed number of repetitions")
     if args.repeat is None:
-        args.repeat = 17 if args.matrix else 6 if args.evidence_pilot else 1
+        args.repeat = 17 if args.matrix else 6 if args.evidence_pilot else 2 if args.installed_pilot else 1
     if args.growth_cut:
         from scripts.profile_capture import storage_snapshot
         metadata = json.loads(args.growth_cut.read_text())
@@ -1435,9 +1437,10 @@ if __name__ == "__main__":
     elif args.migration_forecast:
         from scripts.profile_report import migration_forecast
         print(json.dumps(migration_forecast(**json.loads(args.output.read_text())), sort_keys=True))
-    elif args.evidence_pilot:
+    elif args.evidence_pilot or args.installed_pilot:
         from scripts.evidence_pilot import run
-        print(json.dumps(run(args.output, pairs=args.repeat, rows=128 if args.evidence_rows is None else args.evidence_rows,
+        print(json.dumps(run(args.output, pairs=args.repeat, installed=args.installed_pilot,
+                             rows=128 if args.evidence_rows is None else args.evidence_rows,
                              shard_groups=2 if args.shard_groups is None else args.shard_groups)))
     elif args.evidence_queries:
         print(json.dumps(check_evidence_queries(args.output, args.evidence_queries), sort_keys=True))

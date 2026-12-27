@@ -645,6 +645,7 @@ def committed_files(state, *, warnings=None):
         if row is record or generation in pins:
             work = directory / row["work"]
             files.extend([work] if work.is_file() else checkpoint_pages.segments(work))
+            files.extend(points.evidence_paths(row))
             pins.discard(generation)
         if not pins:
             break

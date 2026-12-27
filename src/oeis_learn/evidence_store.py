@@ -1,10 +1,10 @@
-"""Direct, disposable evidence stores for sizing and recovery checks.
+"""Ordered evidence for direct format-6 migration and private layout comparisons.
 
 These copies preserve the input to ordered publication. Only an explicitly
 approved training release can use an installed publication for learning.
 """
 
-from collections import Counter
+from collections import Counter, deque
 from contextlib import closing, nullcontext
 from itertools import chain as sequence, islice
 from hashlib import sha256
@@ -17,7 +17,7 @@ import zlib
 
 from . import _native, archive_reader, compact, evidence, evidence_parquet, migration, migration_stage, publication, state
 from .migration_capacity import Guard, write_budget
-from .migration_checks import Checker
+from .migration_checks import ordered
 from .migration_io import Progress, locked_directory, write_marker
 from .tested import encode
 
@@ -181,7 +181,7 @@ def _projection(record, refs):
             bytes.fromhex(prepared[0]["evaluation"]) if prepared else None)
 
 
-def _commit(db, root, layout, number, first, chain, groups, fault, *, shard):
+def _commit(db, root, layout, number, first, chain, groups, fault, *, shard, sink=None):
     """Publish all the groups of one file and their indexes in a single transaction."""
     external = layout == "parquet"
     blocks = []
@@ -196,6 +196,8 @@ def _commit(db, root, layout, number, first, chain, groups, fault, *, shard):
                     values = _projection(record, refs)
                     index.append((first+slot, *values[:8], number, slot, *values[8:]))
                     chain = _advance(chain, record, extra)
+                if sink is not None:
+                    sink.publish_group(records)
                 raw = encode(rows)
                 if len(raw) > LIMIT:
                     raise ValueError("encoded block exceeds budget")
@@ -220,6 +222,8 @@ def _commit(db, root, layout, number, first, chain, groups, fault, *, shard):
             db.execute("INSERT INTO evidence_blocks VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                        (*info, digest, end, payload, *location))
             db.executemany("INSERT INTO evidence_occurrences VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", index)
+        if sink is not None:
+            sink.commit(first-1, chain)
         fault("indexed")
     fault("committed")
     return number-1, first-1, chain
@@ -301,7 +305,7 @@ def _validate(record, target):
         publication._validate(batch, target.publisher.snapshot, target.publisher.epoch)
 
 
-def _verify(db, root, layout, pins, shard_groups, *, inputs=None, target=None):
+def _verify(db, root, layout, pins, shard_groups, *, inputs=None, target=None, sink=None):
     if db.execute("PRAGMA foreign_key_check").fetchone() or db.execute("PRAGMA quick_check").fetchone() != ("ok",):
         raise ValueError("broken evidence references")
     chain = sha256(pins).digest()
@@ -317,10 +321,14 @@ def _verify(db, root, layout, pins, shard_groups, *, inputs=None, target=None):
                     if original != guest or extra != envelope or encode(task[:2]) != encode(record[:2]):
                         raise ValueError("source and committed event disagree")
                     _validate(record, target)
+                if sink is not None:
+                    sink.recover(record, total+1)
                 chain = _advance(chain, record, extra)
                 total += 1
             if chain != expected:
                 raise ValueError("changed committed range")
+            if sink is not None and (number % shard_groups == 0 or number == count):
+                sink.check_boundary(total, chain)
     if db.execute("SELECT count(*),coalesce(max(ordinal),0) FROM evidence_occurrences").fetchone() != (total, total):
         raise ValueError("missing committed ordinal")
     return total, count, chain
@@ -358,12 +366,23 @@ def _inputs(source, target):
         raise
 
 
-def _groups(tasks, checker, target, rows, progress):
-    timings = Counter()
+def _checked(tasks, source, target, workers, progress):
+    # Keep the original envelopes only as long as the bounded worker queue.
+    envelopes = deque()
+
+    def requests():
+        for task, guest, extra in tasks:
+            envelopes.append((guest, extra))
+            yield task
+
+    with closing(ordered(requests(), source, target, target.worker.verifier.reader, workers, progress)) as records:
+        for record in records:
+            yield record, *envelopes.popleft()
+
+
+def _groups(records, target, rows, progress):
     batch, size = [], 0
-    for task, guest, extra in tasks:
-        key, result, prepared = checker.check(task, timings)
-        record = key, task[1], result, prepared
+    for record, guest, extra in records:
         _validate(record, target)
         needed = len(encode(record)) + len(extra.encode())
         if needed > LIMIT:
@@ -383,34 +402,42 @@ def _groups(tasks, checker, target, rows, progress):
         yield batch
 
 
-def _build(db, root, source, target, pins, layout, rows, shard_groups, fault, resume, progress):
+def _build(db, root, source, target, pins, layout, rows, shard_groups, fault, resume, progress,
+           *, sink=None, workers=1):
     if not resume:
         with compact.publication_transaction(db):
             _native.create_evidence_store(db)
+            if sink is not None:
+                sink.start()
             db.execute("INSERT INTO evidence_session VALUES(1,?,?,?,0)", (DOMAIN, pins, layout))
     elif (not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='evidence_session'").fetchone()
           or db.execute("SELECT domain,pins,layout FROM evidence_session").fetchone() != (DOMAIN, pins, layout)):
         raise ValueError("changed evidence pins")
     tasks = _inputs(source, target)
-    expected, = source.db.execute("SELECT count(*) FROM clean_events").fetchone()
+    expected, = source.db.execute("SELECT count(*) FROM clean_events WHERE generation<=?",
+                                  (source.receipt["generation"],)).fetchone()
     progress.begin("checking_committed_blocks")
-    committed, number, chain = _verify(db, root, layout, pins, shard_groups, inputs=tasks, target=target)
+    committed, number, chain = _verify(db, root, layout, pins, shard_groups, inputs=tasks, target=target, sink=sink)
+    if sink is not None:
+        sink.validate_cut(committed)
     if layout == "parquet" and resume:
         # Only an unsealed, authenticated private stage can own this scratch name.
         (root / ".segment.tmp").unlink(missing_ok=True)
-    checker = Checker(target.index, target.snapshot, target.configuration["policy"], target.publisher.epoch,
-                      source.receipt["model_version"], target.worker.verifier.reader, source.previous)
-    progress.begin("preparing_evidence", events=committed)
-    batches = _groups(tasks, checker, target, rows, progress)
-    for batch in batches:
-        if number % shard_groups:
-            raise ValueError("incomplete committed shard")
-        chunk = sequence((batch,), islice(batches, shard_groups-1))
-        number, committed, chain = _commit(db, root, layout, number+1, committed+1, chain, chunk, fault,
-                                           shard=number//shard_groups+1)
-        progress.update(committed, expected)
+    progress.begin("preparing_evidence", events=committed, workers=workers, last_committed_ordinal=committed)
+    with closing(_checked(tasks, source, target, workers, progress)) as checked:
+        batches = _groups(checked, target, rows, progress)
+        for batch in batches:
+            if number % shard_groups:
+                raise ValueError("incomplete committed shard")
+            chunk = sequence((batch,), islice(batches, shard_groups-1))
+            number, committed, chain = _commit(db, root, layout, number+1, committed+1, chain, chunk, fault,
+                                               shard=number//shard_groups+1, sink=sink)
+            progress.update(committed, expected, last_committed_ordinal=committed)
     progress.begin("verifying_evidence", events=committed)
-    if committed != expected or _verify(db, root, layout, pins, shard_groups) != (committed, number, chain):
+    # Integrated imports verify the copied image and complete publication
+    # before sealing. Standalone experiments have only this single image.
+    if committed != expected or (sink is None and
+                                 _verify(db, root, layout, pins, shard_groups) != (committed, number, chain)):
         raise ValueError("unreconciled evidence")
     db.execute("UPDATE evidence_session SET completed=1")
     shards = (number+shard_groups-1)//shard_groups if layout == "parquet" else 0
@@ -489,23 +516,44 @@ class Reader:
         reader._open(report, paths)
         return reader
 
-    def _open(self, report, paths=None):
+    @classmethod
+    def embedded(cls, db, root, report, paths):
+        """The active work image owns the index and its connection."""
+        reader = cls.__new__(cls)
+        reader.root = root
+        reader._open(report, paths, db=db)
+        return reader
+
+    @classmethod
+    def bind(cls, db, source):
+        reader = cls.__new__(cls)
+        reader.root, reader.report, reader.layout = source.root, source.report, source.layout
+        reader.groups = evidence_parquet.Groups(reader.root, source.groups.files)
+        reader.db, reader.owns_db = db, False
+        return reader
+
+    def _open(self, report, paths=None, *, db=None):
         self.report = report
         self.layout = report["layout"]
         authenticated = {}
+        names = _paths(self.layout, report["shards"])
+        if db is not None:
+            next(names)  # index is part of the authenticated checkpoint
         if (report["domain"] != DOMAIN or self.layout not in LAYOUTS
-                or report["files"] != _inventory(self.root, _paths(self.layout, report["shards"]),
+                or report["files"] != _inventory(self.root, names,
                                                   authenticated=authenticated, paths=paths)):
             raise ValueError("changed evidence inventory")
         self.groups = evidence_parquet.Groups(self.root, authenticated)
-        self.db = _native.Store(authenticated[INDEX][0], readonly=True, immutable=True)
+        self.owns_db = db is None
+        self.db = _native.Store(authenticated[INDEX][0], readonly=True, immutable=True) if self.owns_db else db
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
         self.groups.close()
-        self.db.close()
+        if self.owns_db:
+            self.db.close()
 
     def _block(self, number, **kwargs):
         return _read_block(self.db, self.root, number, self.layout, groups=self.groups,

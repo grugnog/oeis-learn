@@ -233,11 +233,26 @@ def restore_revocations(session):
     db.execute("""CREATE INDEX IF NOT EXISTS pending_originals ON original_rechecks(completed)
                   WHERE NOT completed""")
     if db.execute("SELECT 1 FROM sqlite_schema WHERE name='fitted_proposals'").fetchone():
+        reader = getattr(getattr(session, "points", None), "evidence", None)
+        if reader is not None:
+            previous, = db.execute("SELECT coalesce(max(rowid),0) FROM original_rechecks").fetchone()
         db.execute("""INSERT OR IGNORE INTO original_rechecks(proposal,witness,data)
             SELECT p.id,r.witness,json_set(p.data,'$.rewrite',
                 json(coalesce(s.history,json_extract(p.data,'$.rewrite'))))
             FROM revoked_proposals r JOIN fitted_proposals p ON p.id=r.proposal
             LEFT JOIN selection_history s ON s.proposal=p.id""")
+        # Repairs must remain independently executable after a catalog switch.
+        # Expand only the newly queued originals, never the whole archive.
+        if reader is not None:
+            from .retained import selection_history
+
+            while rows := db.execute("""SELECT rowid,proposal,data FROM original_rechecks
+                    WHERE rowid>? AND json_type(data,'$.rewrite.evidence_ordinal') IS NOT NULL
+                    ORDER BY rowid LIMIT 64""", (previous,)).fetchall():
+                for previous, proposal, raw in rows:
+                    attempt = json.loads(raw)
+                    attempt["rewrite"] = selection_history(json.dumps(attempt["rewrite"]), proposal, reader)
+                    db.execute("UPDATE original_rechecks SET data=? WHERE proposal=?", (json.dumps(attempt), proposal))
     # Removing the last structural rule can select the v4 inventory.
     # Respect earlier revocations in that inventory before activating it.
     session.rules = tuple(session.configuration["rules"])

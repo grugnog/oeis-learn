@@ -126,7 +126,8 @@ def test_source_pages_stop_before_decoding_the_next_page(monkeypatch):
         assert list(rows) == [("-7",), ("later page",), (str((1 << 63)-1),)]
 
 
-def test_logical_opening_survives_two_physical_rewrites(stopped_publication, tmp_path):
+@pytest.mark.parametrize("layout", [None, "sqlite", "parquet"])
+def test_logical_opening_survives_two_physical_rewrites(stopped_publication, tmp_path, layout):
     """Change SQLite page layout on copies, without re-attesting a single occurrence."""
     import json
     import shutil
@@ -138,8 +139,11 @@ def test_logical_opening_survives_two_physical_rewrites(stopped_publication, tmp
 
     old = stopped_publication
     state = tmp_path/"v1"
-    preview = migration.migrate(old.state, old.catalog, state)
-    migration.migrate(old.state, old.catalog, state, preview["digest"])
+    if layout == "parquet":
+        pytest.importorskip("pyarrow.parquet")
+    stage = tmp_path/"preview" if layout else None
+    preview = migration.migrate(old.state, old.catalog, state, stage=stage, layout=layout)
+    migration.migrate(old.state, old.catalog, state, preview["digest"], stage=stage)
     initial = inventory(state)
     with CurrentArchive(old.catalog, state) as session:
         earlier = opening_digest(session)
@@ -170,6 +174,10 @@ def test_logical_opening_survives_two_physical_rewrites(stopped_publication, tmp
         with migration._read(work) as source:
             after = capture(source)
             compare(expected, after)
+            if layout:
+                assert list(source.evidence.records())
+                with migration._read(state) as pristine:
+                    assert list(migration._active_events(source)) == list(migration._active_events(pristine))
     assert all(inventory(state).get(p) == value for p, value in initial.items() if p.startswith("recovery/"))
 
 

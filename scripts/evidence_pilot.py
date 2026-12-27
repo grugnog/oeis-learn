@@ -1,4 +1,4 @@
-"""Counterbalanced CPU diagnostics on disposable format-6 cuts. No training or release decisions."""
+"""Counterbalanced CPU diagnostics on disposable format-6 cuts. No release decisions."""
 
 from collections import defaultdict
 from contextlib import contextmanager
@@ -116,17 +116,24 @@ def _prepare(root, output, arm, settings, **kwargs):
     return store.prepare(root/"source", root/"catalog", output, layout=arm, **settings, **kwargs)
 
 
-def _setup(root, settings):
+def _setup(root, settings, *, installed=False):
     from fixtures.catalog import fixture_catalog
     from fixtures.format6 import stopped
 
     inputs = {}
-    for n in (*GROWTH, REPEATED):
+    for n in ((GROWTH[-1], REPEATED) if installed else (*GROWTH, REPEATED)):
         folder = root/str(n)
         folder.mkdir()
         options = dict(shared=n) if n == REPEATED else dict(length=40, additional=n-5)
         stopped(fixture_catalog(folder), folder, **options)
         expected, prefixes = _oracle(folder, n)
+        if installed:
+            from oeis_learn import migration
+
+            control = migration.migrate(folder/"source", folder/"catalog", folder/"control")
+            inputs[n] = dict(ordered=expected, expected=control["expected"], historical=control["historical"],
+                             source=profile.format6_inventory(folder/"source")["source"], old=_space(folder/"source"))
+            continue
         if prefixes and prefixes[:-1] != [inputs[m]["ordered"] for m in GROWTH if m < n]:
             raise ValueError("growth cuts are not exact extensions")
         stages = {}
@@ -206,7 +213,82 @@ def _trial(root, inputs, arm, n, seed, settings):
                     revision=_native.build_revision())
 
 
-def run(output, *, pairs, rows=128, shard_groups=2):
+def _checkpoint_bytes(destination, stage, head):
+    """Count each resident file. Attribute pages only when dbstat is available."""
+    from contextlib import closing
+    import sqlite3
+
+    work = destination / "recovery" / head["work"]
+    with closing(sqlite3.connect(work.as_uri()+"?mode=ro&immutable=1", uri=True)) as db:
+        pages = None
+        if db.execute("SELECT 1 FROM pragma_module_list WHERE name='dbstat'").fetchone():
+            pages = dict(db.execute("""SELECT coalesce(s.tbl_name,d.name),sum(d.pgsize)
+                FROM dbstat d LEFT JOIN sqlite_schema s ON s.name=d.name GROUP BY 1"""))
+    return dict(installed=_space(destination), stage=_space(stage), rollback=_space(destination/"history"),
+                recovery=_space(destination/"recovery"), tables=pages, image=work.stat().st_size,
+                segments=sum(p.stat().st_size for p in (destination/"recovery").glob("*.parquet")))
+
+
+def _installed(root, inputs, arm, n, seed, settings):
+    """Time the real stopped-state importer. Use the trained fixture only for an unsaved next step."""
+    from contextlib import closing
+    from fixtures.storage_replay import learner_proof
+    from oeis_learn import migration, review
+    from oeis_learn.run import Run
+
+    old = root/str(n)
+    catalog = old/"catalog"
+    times = defaultdict(list)
+    rng = Random(seed)
+    indexes = [rng.randrange(1, n+1) for _ in range(50)]
+    requests = [[rng.randrange(1, n+1) for _ in range(64)] for _ in range(8)]
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        stage, destination = Path(tmp)/"stage", Path(tmp)/"installed"
+        args = old/"source", catalog, destination
+        with _clock(times, "preview"):
+            report = migration.migrate(*args, stage=stage, layout=arm, **settings)
+        with _clock(times, "install"):
+            saved = migration.migrate(*args, report["digest"], stage=stage)
+        if saved["reconciled"] != inputs[str(n)]["expected"] or report["historical"] != inputs[str(n)]["historical"]:
+            raise ValueError("installed publication differs from the independent importer")
+        with _clock(times, "restore"):
+            session = migration.CurrentArchive(catalog, destination)
+        with closing(session):
+            reader = session.points.evidence
+            first = _checkpoint_bytes(destination, stage, session.points.head)
+            points, pages = hashlib.sha256(), hashlib.sha256()
+            for ordinal in indexes:
+                with _clock(times, "point"):
+                    record, = reader.page([ordinal])
+                points.update(encode(record))
+            for request in requests:
+                with _clock(times, "page"):
+                    page = reader.page(request)
+                pages.update(encode(page))
+            with _clock(times, "export"):
+                ordered, _ = _ordered(reader.records())
+            if ordered != inputs[str(n)]["ordered"]:
+                raise ValueError("changed installed ordered export")
+            service = review.Service(session)
+            with _clock(times, "review"):
+                reviews = _ordered((key, service._input(key)) for key, *_ in review.sources(session.db, "both"))[0]
+            summary = session.saved["summary"]
+            with _clock(times, "save"):
+                session.publish(session.saved["bundle"], summary, lambda: summary["elapsed_seconds"])
+            second = _checkpoint_bytes(destination, stage, session.points.head)
+        # No active workers in any timed interval. Check the actual optimizer,
+        # selected examples and RNG at the same boundary before admitting work.
+        with closing(Run(catalog, destination, "cpu", fast_workers=1, solver_workers=1, check_workers=1)) as run:
+            last, = run.archive.db.execute("SELECT step FROM learning_state").fetchone()
+            proof = learner_proof(run.learner, run.learning_rng, run.archive.view, last+1, last)
+        work = dict(events=n, ordered=ordered, points=points.hexdigest(), pages=pages.hexdigest(),
+                    requests=profile.fingerprint([indexes, requests]), reviews=reviews, learner=proof,
+                    classification=report["historical"]["classification"], roots=report["expected"]["roots"])
+        return dict(timing=times, work=work, first=first, second=second, max_rss_kib=process_peak_kib(),
+                    revision=_native.build_revision())
+
+
+def run(output, *, pairs, rows=128, shard_groups=2, installed=False):
     """Keep complete observations. Never promote this diagnostic to a calibrated campaign."""
     if pairs < 2 or pairs % 2 or rows <= 0 or shard_groups <= 0:
         raise ValueError("expected positive group sizes and an even number of pairs")
@@ -219,8 +301,9 @@ def run(output, *, pairs, rows=128, shard_groups=2):
     settings = dict(rows=rows, shard_groups=shard_groups)
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         root = Path(tmp)
-        inputs = _setup(root, settings)
-        plan = dict(scope="CPU evidence diagnostic only", pairs=pairs, seed=SEED, settings=settings,
+        inputs = _setup(root, settings, installed=installed)
+        scope = "CPU installed evidence diagnostic" if installed else "CPU evidence diagnostic only"
+        plan = dict(scope=scope, pairs=pairs, seed=SEED, settings=settings,
                     inputs=inputs, environment=profile.environment(root, env), pyarrow=pyarrow.__version__,
                     driver=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), revision=_native.build_revision())
         (output/"design.json").write_bytes(encode(plan))
@@ -231,6 +314,8 @@ def run(output, *, pairs, rows=128, shard_groups=2):
                     for position in range(2):
                         arm = ARMS[(pair % 2) ^ position]
                         request = dict(root=str(root), inputs=inputs, arm=arm, n=n, seed=SEED+pair, settings=settings)
+                        if installed:
+                            request["installed"] = True
                         result = _child(request, env)
                         log.write(encode(dict(result, position=position, pair=pair, arm=arm,
                                               design=profile.fingerprint(plan))) + b"\n")
@@ -254,4 +339,5 @@ if __name__ == "__main__":
         print(json.dumps(_restore(Path(args["restore"]), args["ordinal"])))
     else:
         args["root"] = Path(args["root"])
-        print(json.dumps(_trial(**args)))
+        trial = _installed if args.pop("installed", False) else _trial
+        print(json.dumps(trial(**args)))

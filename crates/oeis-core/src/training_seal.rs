@@ -78,10 +78,18 @@ fn hash_row(hash: &mut Sha256, row: &Bound<'_, PyTuple>) -> PyResult<()> {
 }
 
 fn sql_digest(db: &Connection, query: &str) -> rusqlite::Result<[u8; 32]> {
+    query_digest(db, query, [])
+}
+
+pub(crate) fn query_digest(
+    db: &Connection,
+    query: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<[u8; 32]> {
     let mut segment = Sha256::new();
     let mut stmt = db.prepare_cached(query)?;
     let columns = stmt.column_count();
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query(params)?;
     while let Some(row) = rows.next()? {
         segment.update((columns as u64).to_le_bytes());
         for i in 0..columns {

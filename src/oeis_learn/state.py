@@ -227,6 +227,7 @@ class RecoveryPoints:
         self.range_workers = 1  # Only disposable storage trials select two.
         # A rejected head still reserves its number, but cannot be the parent.
         self.head = None
+        self.evidence = None
 
     @staticmethod
     def digest(path):
@@ -323,10 +324,14 @@ class RecoveryPoints:
         if model is not None and model["version"] != version:
             raise ValueError("learner version differs from checkpoint")
         with ExitStack() as stack:
+            staging = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=self.root)))
+            if self.evidence is not None or self.head and "evidence" in self.head:
+                from .evidence_snapshots import pair
+
+                pair(db, self.root, self.head, self.evidence, record, staging)
             with self.timing.span("freeze_ledger"):
                 token = db.freeze(n, version)
                 stack.callback(db.thaw, token)
-            staging = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=self.root)))
             with self.timing.span("sqlite_backup"):
                 db.backup_to(staging / "work", token)
             record["work"] = self._install(staging / "work")
@@ -636,6 +641,13 @@ class RecoveryPoints:
                     saved = self._load_learner(row, restoring=restoring) if require_learner else None
                     source = stack.enter_context(closing(_native.Store(image, readonly=True, immutable=True)))
                     publisher = self._verify_image(source, row, saved, parent, projection)
+                    publisher.evidence = None
+                    if "evidence" in row:
+                        from .evidence_snapshots import open_installed
+
+                        publisher.evidence = stack.enter_context(open_installed(source, self.root, row))
+                    elif source.execute("SELECT 1 FROM sqlite_schema WHERE name='evidence_session'").fetchone():
+                        raise ValueError("missing checkpoint evidence reference")
                 except (torch.OutOfMemoryError, torch.AcceleratorError, RecoveryUnavailable, PolicyChange):
                     raise
                 except self._damaged as error:
@@ -655,6 +667,19 @@ class RecoveryPoints:
                 yield row, publisher, reasons, saved
                 return
         raise NoValidRecoveryPoint(f"no valid recovery point: {reasons}")
+
+    def evidence_paths(self, row):
+        """Resolve only assets bound by the selected marker and its work image."""
+        if "evidence" not in row:
+            return []
+        from .evidence_snapshots import open_installed
+
+        with checkpoint_pages.readable(self.root / row["work"]) as image:
+            if self.digest(image) != row["work"]:
+                raise ValueError("corrupt work segment")
+            with closing(_native.Store(image, readonly=True, immutable=True)) as db:
+                with open_installed(db, self.root, row) as reader:
+                    return [path for path, *_ in reader.groups.files.values()]
 
     def record(self, generation=None, *, require_learner=True):
         with self._select(generation, require_learner=require_learner) as (row, _, reasons, _):
@@ -711,6 +736,12 @@ class RecoveryPoints:
     def restore(self, db, expected, *, projection=None):
         with self._select(restoring=True, expected=expected, projection=projection) as (row, owner, reasons, saved):
             db.restore_from(owner.db)
+            if owner.evidence is not None:
+                # Preserve the verified paths and stamps but start with a
+                # closed footer on the independent live connection.
+                from .evidence_store import Reader
+
+                self.evidence = Reader.bind(db, owner.evidence)
         if "summary" in saved:
             self.reconcile_clock(row, saved["summary"])
         self.head = row

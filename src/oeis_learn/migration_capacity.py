@@ -258,8 +258,11 @@ def _sample(source, width=32, *, scratch_dir=None):
                        JOIN origin_summary a ON a.proposal=p.id
                        WHERE v.rowid=? AND a.solver!='reattest' LIMIT 1""", (key,)).fetchone():
                     continue
-                entry, size = db.execute(f"SELECT entry,length(CAST({body} AS BLOB)) FROM {table} WHERE rowid=?",
-                                         (key,)).fetchone()
+                # A later catalog activation expands the indexed original. Charge
+                # the recorded logical length, not the small review projection.
+                length = ("logical_bytes" if table == "historical_audits" and "evidence_inventory" in tables
+                          else f"length(CAST({body} AS BLOB))")
+                entry, size = db.execute(f"SELECT entry,{length} FROM {table} WHERE rowid=?", (key,)).fetchone()
                 rows.append(size)
                 entries[entry] += 1
                 strata[table] += 1

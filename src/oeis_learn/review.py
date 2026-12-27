@@ -479,7 +479,10 @@ class Service:
             if not saved:
                 return None
             attempt = json.loads(saved[1])
-            history = json.loads(saved[2]) if saved[2] else attempt["rewrite"]
+            from .retained import selection_history
+
+            reader = getattr(getattr(self.session, "points", None), "evidence", None)
+            history = selection_history(saved[2], proposal, reader) if saved[2] else attempt["rewrite"]
             return dict(binding=json.loads(saved[0]), history=history, attempt=attempt, verdict=verdict)
         saved = self.db.execute("""SELECT data,verdict,reason FROM historical_audits
                                    WHERE id=?""", (source,)).fetchone()
@@ -487,7 +490,8 @@ class Service:
             return None
         from .migration import audit_data
 
-        data = audit_data(self.db, saved[0])
+        reader = getattr(getattr(self.session, "points", None), "evidence", None)
+        data = audit_data(self.db, saved[0], identity=source, reader=reader)
         if data.get("revoked") or rewrite_failures.blocked(self.db, data.get("history")):
             return None
         if saved[1]:

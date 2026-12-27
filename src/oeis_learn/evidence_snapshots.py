@@ -1,4 +1,4 @@
-"""Two independent, relocatable saves of private evidence, without learner state."""
+"""Independent replicas for private stores and installed immutable evidence."""
 
 from contextlib import contextmanager
 from hashlib import sha256
@@ -78,7 +78,8 @@ def _copy(source, paths, report, tmp):
             reused += size
             continue
         part = tmp/"part"
-        with (source/name).open("rb") as src, part.open("xb") as dst:
+        origin = source[name][0] if isinstance(source, dict) else source/name
+        with origin.open("rb") as src, part.open("xb") as dst:
             shutil.copyfileobj(src, dst)
             dst.flush()
             os.fsync(dst.fileno())
@@ -139,3 +140,40 @@ def save(source, directory, digest, *, fault=lambda point: None):
             state.fsync_directory(root)
             return dict(generation=generation, slot=slot, copied=copied, reused=reused,
                         marker_bytes=marker.stat().st_size)
+
+
+def inventory(db):
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='evidence_session'").fetchone():
+        return None
+    raw, = db.execute("SELECT data FROM evidence_inventory WHERE id=1").fetchone()
+    report = json.loads(raw)
+    domain, pins, layout, complete = db.execute(
+        "SELECT domain,pins,layout,completed FROM evidence_session").fetchone()
+    if (domain != store.DOMAIN or layout not in ("parquet", "sqlite") or complete != 1
+            or layout != report["layout"] or sha256(pins).hexdigest() != report["pins"]
+            or encode(report) != raw):
+        raise ValueError("inconsistent installed evidence inventory")
+    return report
+
+
+def open_installed(db, root, record):
+    report = inventory(db)
+    if report is None or record.get("evidence", {}).get("digest") != sha256(encode(report)).hexdigest():
+        raise ValueError("missing or changed installed evidence")
+    paths = _paths(root, report, record["evidence"]["slot"])
+    return store.Reader.embedded(db, root, report, paths)
+
+
+def pair(db, root, head, reader, record, tmp):
+    report = inventory(db)
+    if reader is None or report != reader.report:
+        raise ValueError("missing or changed live evidence")
+    digest = sha256(encode(report)).hexdigest()
+    if head and head.get("evidence", {}).get("digest") != digest:
+        raise ValueError("changed recovery evidence")
+    # After fallback the next generation number may skip a slot. Always
+    # alternate from the actual parent, never from the marker number.
+    slot = 1-head["evidence"]["slot"] if head else 0
+    paths = _paths(root, report, slot)
+    _copy(reader.groups.files, paths, report, tmp)
+    record["evidence"] = dict(slot=slot, digest=digest)

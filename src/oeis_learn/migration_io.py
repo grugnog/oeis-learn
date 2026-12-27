@@ -45,6 +45,7 @@ class Progress:
         self.samples = deque(maxlen=5)
         self.timings = Counter()
         self.root = None
+        self.scratch = None
         self.guard = None
         self.forecast = None
         self.role = "work"
@@ -91,8 +92,12 @@ class Progress:
             row["free_bytes"] = shutil.disk_usage(self.root).free
             row["work_bytes"] = self.image_bytes()
             row["sidecar_bytes"] = sum(p.stat().st_size for p in self.root.glob("current.sqlite-*"))
+            if self.scratch and self.scratch.is_dir():
+                row["scratch_bytes"] = sum(p.stat().st_size for p in self.scratch.iterdir() if p.is_file())
+                row["shard_bytes"] = sum(p.stat().st_size for p in (self.root/"shards").glob("*.parquet"))
             if fields.get("events"):
-                row["bytes_per_event"] = round(row["work_bytes"]/fields["events"], 2)
+                total = row["work_bytes"] + row.get("scratch_bytes", 0) + row.get("shard_bytes", 0)
+                row["bytes_per_event"] = round(total/fields["events"], 2)
         if self.guard:
             # Re-sample after the previous unit, including completed renames.
             self.guard.observe()

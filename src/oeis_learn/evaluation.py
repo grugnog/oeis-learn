@@ -411,6 +411,11 @@ class EvaluationWorker:
         return native_workers.frame_advance(lease, payload, staging=staging)
 
 
+def count_evaluations(db, **values):
+    db.executemany("""INSERT INTO evaluation_counts VALUES(?,?)
+        ON CONFLICT(key) DO UPDATE SET n=n+excluded.n""", ((k, n) for k, n in values.items() if n))
+
+
 class _ArchiveSession:
     """Own proposal admission, visible delivery and publication at one boundary."""
 
@@ -479,6 +484,8 @@ class _ArchiveSession:
             if restore:
                 record, self.saved, self.rejected = self.points.restore(
                     db, self.configuration, projection=(self.index, self.snapshot))
+                if self.points.evidence is not None:
+                    stack.enter_context(self.points.evidence)
                 self.generation = record["generation"]
             # Startup owns one native writer. Its live policy already applies to
             # both first starts and verified installations of the current image.
@@ -565,8 +572,7 @@ class _ArchiveSession:
         return count
 
     def count(self, **values):
-        self.db.executemany("""INSERT INTO evaluation_counts VALUES(?,?)
-            ON CONFLICT(key) DO UPDATE SET n=n+excluded.n""", ((k, n) for k, n in values.items() if n))
+        count_evaluations(self.db, **values)
 
     def _restore_originals(self, lease, veto=None, *, retain_audit=False):
         batch = matching.FittedBatch(self.index, self.snapshot, rules=(), policy=self.configuration["policy"])
@@ -1158,7 +1164,7 @@ class CurrentArchive(_ArchiveSession):
     def donor_parent(self, entry, structure):
         from . import retained
 
-        return retained.live_donor_parent(self.view, self.db, entry, structure)
+        return retained.live_donor_parent(self.view, self.db, entry, structure, self.points.evidence)
 
     def publish(self, bundle, progress, elapsed, *, reuse_learner=False):
         records = self.points._records()

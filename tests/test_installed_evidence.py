@@ -1,0 +1,266 @@
+"""End-to-end tests from a closed format-6 cut to an independent learner."""
+from contextlib import closing
+import json
+import shutil
+import sqlite3
+from unittest.mock import patch
+
+import pytest
+
+from fixtures.format6 import stopped
+from fixtures.storage_oracle import capture, compare, verify_format6_import
+from oeis_learn import _native, migration, review, state
+from oeis_learn.run import Run
+from oeis_learn.migration_checks import Checker
+from oeis_learn.tested import encode
+from scripts.profile_capture import committed_files
+
+
+def export(source):
+    result = capture(source)
+    if source.evidence is not None:
+        records = list(source.evidence.records())
+        histories = {r[3][1]: r[1]["history"] for r in records if r[3]}
+        for row in result["selection_history"]:
+            row["history"] = encode(histories[row["proposal"]]).decode()
+        expanded = []
+        for row, (key, data, decision, _) in zip(result["events"], records, strict=True):
+            assert row[:4] == key
+            data = dict(data, coverage=decision["coverage"], checkpoint=decision.get("checkpoint"))
+            expanded.append((*row[:8], encode(data).decode(), row[9]))
+        result["events"] = expanded
+    return result
+
+
+def opening(old, path):
+    with migration._read(path) as source:
+        events = list(migration._active_events(source))
+        order = list(review.sources(source.db, "both"))
+    with closing(Run(old.catalog, path, "cpu", fast_workers=1, solver_workers=1, check_workers=1)) as run:
+        service = review.Service(run.archive)
+        inputs = [service._input(key) for key, *_ in order]
+        for verdict, proposal in run.archive.db.execute("SELECT verdict,proposal FROM attested_links ORDER BY audit"):
+            inputs.append(service._input(f"current/{verdict}/{proposal}"))
+        inputs.extend(run.archive.donor_parent(*key) for key in run.archive.view.support)
+        before = run.learner.writer.version
+        run.update_learner(8, 8)
+        assert run.learner.writer.version > before
+        # Compare the same admission boundary. A worker can finish the
+        # outstanding fit on either side of an ordinary shutdown save.
+        with patch.object(run, "collect_results", return_value=0):
+            run.save()
+    with migration._read(path) as saved:
+        return (events, order, inputs, saved.publisher.verify(), migration._continuation(saved.bundle))
+
+
+@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
+def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
+    if layout == "parquet":
+        pytest.importorskip("pyarrow.parquet")
+    old = stopped_publication
+    oracle = tmp_path / "oracle"
+    ref = migration.migrate(old.state, old.catalog, oracle)
+    migration.migrate(old.state, old.catalog, oracle, ref["digest"])
+    with migration._read(oracle) as ref_source, migration._read(old.state) as source:
+        reference = export(ref_source)
+        original = capture(source)
+        verify_format6_import(original, reference)
+    baseline = opening(old, oracle)
+    args = old.state, old.catalog, tmp_path / "installed"
+    stage = tmp_path / "stage"
+    settings = dict(stage=stage, layout=layout, rows=2, shard_groups=2)
+
+    def interrupt(point):
+        if point == "committed":
+            raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        migration.migrate(*args, **settings, fault=interrupt)
+    assert not stage.exists() and not args[-1].exists()
+    with pytest.raises(ValueError, match="pins"):
+        migration.migrate(*args, **dict(settings, rows=1), resume=True)
+    checked = []
+    check = Checker.check
+
+    def observe(self, task, timings):
+        checked.append(task[0][0])
+        return check(self, task, timings)
+
+    with (patch.object(Checker, "check", observe),
+          patch.object(migration, "_rebuild", side_effect=AssertionError("expanded intermediate"))):
+        report = migration.migrate(*args, **settings, resume=True)
+    assert len(checked) == 1
+    assert report["historical"] == ref["historical"]
+    assert report["expected"] == ref["expected"]
+    assert report["stage"]["format"] == 2
+    assert len(list(stage.rglob("*.parquet"))) == (2 if layout == "parquet" else 0)
+    with pytest.raises(ValueError, match="layout"):
+        migration.migrate(*args, report["digest"], stage=stage, layout="sqlite" if layout == "parquet" else "parquet")
+    with patch.object(migration, "_prepare", side_effect=AssertionError("rebuilt stage")):
+        with patch.object(migration, "_verify", side_effect=InterruptedError):
+            with pytest.raises(InterruptedError):
+                migration.migrate(*args, report["digest"], stage=stage)
+            assert not args[-1].exists()
+        for _ in range(2):
+            result = migration.migrate(*args, report["digest"], stage=stage)
+            assert result["reconciled"] == report["expected"]
+    stage.rename(tmp_path / "sealed-offline")
+    old.state.rename(tmp_path / "source-offline")
+    moved = args[-1].rename(tmp_path / "moved")
+    with migration._read(moved) as source:
+        installed = export(source)
+        compare(reference, installed)
+        verify_format6_import(original, installed)
+        for event, (key, data, guest, extra) in zip(original["events"], source.evidence.originals(), strict=True):
+            assert key == event["key"] and data["binding"] == event["binding"]
+            assert (extra, guest) == (event["original"][0], event["guest"])
+        rows = list(source.db.execute("SELECT data FROM historical_audits ORDER BY rowid"))
+        assert [json.loads(row[0])["evidence_ordinal"] for row in rows] == list(range(1, 6))
+        assert source.evidence.page([5, 2, 5])[0] == source.evidence.page([5])[0]
+    assert opening(old, moved) == baseline
+    assert state.replay(old.catalog, moved, "A000001") == state.replay(old.catalog, oracle, "A000001")
+    # A profile clone carries a standalone selected generation. The production
+    # store retains an independent fallback even if the newest asset fails.
+    points = state.RecoveryPoints(moved)
+    head, paths = committed_files(moved)
+    clone = tmp_path/"clone"
+    for path in paths:
+        destination = clone/path.relative_to(moved)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, destination)
+    with migration.CurrentArchive(old.catalog, clone) as copy:
+        assert len(list(copy.points.evidence.records())) == 5
+    first, _ = points.record(1)
+    assert head["generation"] > 1
+    if layout == "parquet":
+        prior = points.evidence_paths(first)
+        newest = points.evidence_paths(head)
+        assert len(prior) == len(newest) == 2
+        assert all(not x.samefile(y) for x, y in zip(prior, newest, strict=True))
+        damage = newest[-1]
+    else:
+        damage = points.root/head["work"]
+    damage.write_bytes(b"bad")
+    with migration.CurrentArchive(old.catalog, moved) as session:
+        assert session.points.head == first
+        assert session.points.evidence.page([5])
+        assert session.rejected[0][0] == head["generation"]
+
+
+@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
+def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch, layout):
+    """Format 6 has no revocation table. Revoke an imported rewrite after installation."""
+    if layout == "parquet":
+        pytest.importorskip("pyarrow.parquet")
+    from fixtures.drivers import drain_checks
+    from fixtures.publication import IDENTITY
+    from oeis_learn import attribution, rewrite_failures
+    from oeis_learn.evaluation import unpack
+
+    old = stopped(catalog, tmp_path, length=64, simplified=True)
+    args = old.state, old.catalog, tmp_path/"installed"
+    stage = tmp_path/"stage"
+    report = migration.migrate(*args, stage=stage, layout=layout, rows=2, shard_groups=1, workers=2)
+    migration.migrate(*args, report["digest"], stage=stage)
+    entry = "A000001"
+    padded = "(program (return (add $index (int 0))))"
+    normalize = _native.normalize
+
+    def faulty(structure, rules, assignment):
+        result = json.loads(normalize(structure, rules, assignment))
+        if structure == padded and "add-zero" in rules:
+            result["structure"] = "(program (return (int 0)))"
+        return json.dumps(result)
+
+    with Run(old.catalog, args[-1], "cpu", fast_workers=1, solver_workers=1, check_workers=1) as run:
+        session = run.archive
+        parent = session.donor_parent(entry, IDENTITY)
+        assert parent["refit"]["structure"] == padded
+        with monkeypatch.context() as patcher:
+            patcher.setattr(_native, "normalize", faulty)
+            session.enqueue([dict(run="new", cursor=13, entry=entry, origin=attribution.origin("model"),
+                                  model_version=2, solver="fast", policy="fit", rng_ref="new/13",
+                                  structure=padded, assignment=[])])
+            drain_checks(session)
+        session.refresh()
+        saved, = session.db.execute("SELECT data FROM original_rechecks WHERE proposal=?",
+                                    (parent["proposal"],)).fetchone()
+        assert json.loads(saved)["rewrite"]["original"]["structure"] == padded
+
+    new = catalog({entry: [(n, n) for n in range(81)]}, name="longer", revision="longer")
+    dest = tmp_path/"activated"
+    stage = tmp_path/"activation"
+    options = dict(stage=stage, previous_catalog=old.catalog)
+    update = migration.migrate(args[-1], new, dest, **options)
+    assert update["historical"]["quarantined"] >= 1
+    assert update["historical"]["extensions"] >= 1
+    migration.migrate(args[-1], new, dest, update["digest"], **options)
+    with migration._read(dest) as active:
+        raw, = active.db.execute("""SELECT l.data FROM comparison_log l JOIN original_rechecks r
+                                   ON l.key=r.witness WHERE r.proposal=?""", (parent["proposal"],)).fetchone()
+        assert rewrite_failures.full_replay(unpack(raw))["disposition"] == "rejected"
+        unavailable, = active.db.execute("SELECT count(*) FROM historical_audits WHERE reason='revoked_proof'").fetchone()
+        assert unavailable >= 1
+
+
+@pytest.mark.parametrize("point", ["before_sync", "synced", "renamed", "indexed", "before_seal"])
+def test_incomplete_publication_is_private_and_recoverable(stopped_publication, tmp_path, point):
+    pytest.importorskip("pyarrow.parquet")
+    old = stopped_publication
+    args = old.state, old.catalog, tmp_path/"dest"
+    stage = tmp_path/"preview"
+    scratch = tmp_path/".preview.preparing"
+    settings = dict(stage=stage, layout="parquet", rows=2, shard_groups=1)
+
+    def interrupt(phase):
+        if phase == point:
+            raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        migration.migrate(*args, **settings, fault=interrupt)
+    assert not stage.exists() and not args[-1].exists()
+    with closing(sqlite3.connect(scratch/"work.sqlite")) as db:
+        expected = 5 if point == "before_seal" else 0
+        for table in ("evidence_occurrences", "historical_audits"):
+            assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (expected,)
+        assert db.execute("SELECT count(*) FROM attested_links").fetchone() == (4 if expected else 0,)
+    report = migration.migrate(*args, **settings, resume=True)
+    assert report["historical"]["events"] == 5
+    assert not scratch.exists()
+    shard = next((stage/"shards").iterdir())
+    shard.write_bytes(shard.read_bytes()[:-1])
+    with pytest.raises(ValueError, match="damaged"):
+        migration.migrate(*args, report["digest"], stage=stage)
+    assert not args[-1].exists()
+
+
+@pytest.mark.parametrize("damage", ["audit", "proposal", "decision", "shard", "append", "counters"])
+def test_reject_changed_committed_prefix(stopped_publication, tmp_path, damage):
+    layout = "parquet" if damage == "shard" else "sqlite"
+    if layout == "parquet":
+        pytest.importorskip("pyarrow.parquet")
+    old = stopped_publication
+    args = old.state, old.catalog, tmp_path/"dest"
+    stage = tmp_path/"preview"
+    scratch = tmp_path/".preview.preparing"
+    settings = dict(stage=stage, layout=layout, rows=2, shard_groups=1)
+
+    def interrupt(phase):
+        if phase == "committed":
+            raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        migration.migrate(*args, **settings, fault=interrupt)
+    if damage == "shard":
+        next(scratch.glob("*.parquet")).write_bytes(b"changed")
+    else:
+        with closing(sqlite3.connect(scratch/"work.sqlite")) as db, db:
+            db.execute({"audit": "UPDATE historical_audits SET matched=0",
+                        "proposal": "UPDATE fitted_proposals SET data='{}'",
+                        "append": "UPDATE migration_cut SET appending=1-appending",
+                        "counters": "UPDATE evaluation_counts SET n=n+1",
+                        "decision": "UPDATE migration_cut SET decisions='bad'"}[damage])
+    with patch.object(Checker, "check", side_effect=AssertionError("checked past bad cut")):
+        with pytest.raises(ValueError, match="changed|invalid"):
+            migration.migrate(*args, **settings, resume=True)
+    assert not stage.exists() and not args[-1].exists()
