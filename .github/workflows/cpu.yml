@@ -59,12 +59,15 @@ jobs:
       matrix:
         include:
           - suite: cpu
+            extras: test,test-storage
             select: not (serial or triton or triton_jit)
             workers: auto
           - suite: serial
+            extras: test
             select: serial
             workers: 0
           - suite: kernels
+            extras: test,test-kernels
             select: triton
             workers: auto
     env:
@@ -96,7 +99,7 @@ jobs:
           env -u LD_LIBRARY_PATH OEIS_EXPECT_REVISION="$GITHUB_SHA" python -I test_installed_guest.py
       - name: Install test dependencies
         env:
-          EXTRAS: ${{ matrix.suite == 'kernels' && 'test,test-kernels' || 'test' }}
+          EXTRAS: ${{ matrix.extras }}
         run: |
           wheel=("$RUNNER_TEMP"/dist/*.whl)
           python -m pip install "${wheel[0]}[$EXTRAS]"

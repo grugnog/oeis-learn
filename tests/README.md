@@ -9,6 +9,10 @@ install, refresh it with `python -m pip install -e '.[test]'` to install pytest-
 Run these groups one after another on a single host. The [CPU workflow](../.github/workflows/cpu.yml)
 uses separate runners so the groups can overlap. It builds one wheel for all
 Python jobs and reuses the native compiler fixture built by Cargo.
+The parallel job also installs the optional storage readers so that
+Parquet and DuckDB checks run. To include them locally, install the
+wheel with `[test,test-storage]` or run
+`python -m pip install -e '.[test,test-storage]'` in a development environment.
 
 Run `rustup toolchain install` from the repository root to use the same
 [compiler and WebAssembly target](../rust-toolchain.toml) as CI and the workstation
