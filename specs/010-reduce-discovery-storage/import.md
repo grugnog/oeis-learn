@@ -1036,6 +1036,149 @@ still reproduce the exact dependency bytes, and the cost of publishing
 small repeated offers. Keep full verification outside the learner. Avoid
 adding a second permanent expanded copy to hide these regressions.
 
+## Historical review and repeated publication
+
+The follow-up used the [same operation driver](operation_probe.py)
+on the installed release `61e237aa` and the earlier inputs. A CPU
+profile of 80 review lookups on the repeated case showed 240 JSON
+serializations and 562 native decompressions. Each single review
+retrieved all 64 occurrence projections for its block. It reconstructed
+the guest, proposal, publication and envelope, then recomputed a batch
+seal and charged the whole serialized record. The review dependency
+requires the original record and adjudication. Its caller already hashes
+the exact restored input.
+
+**Resolve just the requested occurrence.** The SQLite reader checks
+the block digest and requested slot, projected fields, object kinds and
+payload digests. It reconstructs the original and decision together.
+A recipient with a distinct comparison owner still checks that owner's
+original. Full export, install, activation and recovery retain the full
+verification path. Parquet uses its existing group reader.
+
+- Native splitting preserves raw JSON tokens. The per-reader cache holds
+  at most 16 blocks keyed by the exact compressed payload, length and row
+  count. A block over 128 KiB compressed or decoded, or over 128 rows,
+  takes the uncached path. These cutoffs affect reuse only. The requested
+  record is parsed afresh every time.
+- A validated signed run expands from at most 64 cached pages of 512
+  immutable decimal strings. Every caller receives a new list. Exceptional
+  position strings still use the lossless decoder. A conservative byte
+  bound skips a redundant serialization when a single audit clearly fits.
+  Near the budget the reader measures the exact bytes.
+- Tests compare the encoded review input to full reads, mutate prior
+  results, damage warmed objects and slots, exercise signed extremes
+  and verify the digest after eviction. No persistent copy or new
+  storage domain was introduced.
+
+**Redelivery.** The original profile of 40 compact publications recorded
+80 compressions and 80 dictionary calls. In the compact writer the
+dictionary and projected parents now compare immutable bytes before
+inserting. A small codec cache keeps up to 64 inputs of 256 through
+16,384 bytes and their packed bytes. Every transaction still checks
+the database. No row ID, verification result or withdrawal status comes
+from this cache. A complete live receipt identical to the verified
+incoming bytes needs no JSON coverage join. A differing result or
+imported reference still invokes the logical resolver. Supplement and
+conflict handling remain active.
+
+The installed tests reject a conflicting proposal under an existing
+identity, changed physical bytes and altered targets. They forbid
+parent inserts and repeated compression on a warm redelivery and
+exercise rollback and redelivery after withdrawal.
+
+### Repeated measurements
+
+The [CPU procedure](quickstart.md#check-individual-training-operations)
+used one warm-up and 16 pairs per case, with eight pairs in each order.
+The extra evicted-block pass repeats the same 40 review requests.
+It clears the compact block cache outside each call. Both arms keep
+the host page cache and the process active. This approximates scattered
+reads across a larger working set. It does not measure cold disk latency.
+
+As in the previous table, each time shows **expanded / compact**
+wall milliseconds. Each CPU ratio divides the sum of compact process
+time for an operation in one pair by its expanded counterpart. Report
+the median pair ratio and the medians for each order, reference first
+then compact first. Each case has 640 observations per read per arm,
+160 submissions, 320 calls to publish, 160 refreshes, 96 updates,
+16 opens and 16 saves. The nearest-rank p95 of 16 saves is the maximum.
+
+**301 mostly distinct events**
+
+| Operation | Median ms | p95 ms | CPU ratio | CPU by order |
+| --- | ---: | ---: | ---: | ---: |
+| Open | 115.994 / 130.570 | 204.135 / 175.788 | 1.165 | 1.038 / 1.246 |
+| Enqueue | 2.229 / 2.160 | 4.409 / 3.880 | 0.989 | 0.877 / 1.028 |
+| Publish | 2.762 / 2.429 | 8.179 / 8.245 | 1.005 | 0.937 / 1.023 |
+| Refresh | 0.856 / 1.065 | 2.366 / 1.739 | 0.826 | 0.846 / 0.826 |
+| Learning update | 15.641 / 15.648 | 26.498 / 24.366 | 0.973 | 0.965 / 0.986 |
+| Active receipt | 0.420 / 0.562 | 0.904 / 1.215 | 1.327 | 1.333 / 1.291 |
+| Donor with lineage | 0.343 / 0.489 | 0.831 / 1.178 | 1.349 | 1.287 / 1.412 |
+| Historical review | 0.142 / 0.344 | 0.396 / 0.850 | 2.235 | 2.326 / 2.211 |
+| Review after eviction | 0.090 / 0.534 | 0.275 / 0.974 | 5.055 | 4.922 / 5.733 |
+| Save | 93.549 / 99.322 | 369.804 / 147.448 | 1.040 | 0.933 / 1.246 |
+
+**640 repeated events**
+
+| Operation | Median ms | p95 ms | CPU ratio | CPU by order |
+| --- | ---: | ---: | ---: | ---: |
+| Open | 213.915 / 132.860 | 351.861 / 197.966 | 0.654 | 0.686 / 0.560 |
+| Enqueue | 2.677 / 2.541 | 3.961 / 4.194 | 0.986 | 1.001 / 0.885 |
+| Publish | 4.684 / 4.989 | 8.195 / 8.212 | 1.006 | 1.024 / 1.006 |
+| Refresh | 0.071 / 0.069 | 0.200 / 0.174 | 0.938 | 0.802 / 1.032 |
+| Learning update | 34.364 / 34.991 | 43.844 / 44.912 | 1.012 | 1.022 / 0.989 |
+| Active receipt | 0.495 / 0.635 | 0.958 / 1.084 | 1.296 | 1.238 / 1.323 |
+| Donor with lineage | 0.332 / 0.452 | 0.742 / 0.950 | 1.328 | 1.309 / 1.363 |
+| Historical review | 0.418 / 0.454 | 0.808 / 1.045 | 1.179 | 1.160 / 1.210 |
+| Review after eviction | 0.362 / 0.754 | 0.669 / 1.904 | 2.012 | 1.955 / 2.044 |
+| Save | 249.100 / 105.074 | 333.848 / 149.643 | 0.487 | 0.541 / 0.379 |
+
+### Cost of a repeated offer
+
+The two warm-ups and all 32 measured pairs agreed on the work.
+Every eviction reproduced the exact input. All observations, including
+slow calls, are included. To see where time went, split each set of
+20 publication calls into successive groups of four. Each group handles
+two origins of the same fit. Each origin delivers the offer first,
+then a check. Each cell shows the paired CPU ratio and the two order
+medians in parentheses. Each row has 80 calls per arm and workload.
+
+| Delivery | Distinct fixture | Repeated fixture |
+| --- | ---: | ---: |
+| First offer | 0.993 (1.036 / 0.987) | 1.131 (1.147 / 1.063) |
+| First check | 1.014 (0.972 / 1.029) | 1.008 (0.909 / 1.036) |
+| Second offer | 1.046 (0.956 / 1.067) | 1.044 (1.044 / 1.009) |
+| Second check | 0.906 (0.845 / 0.984) | 0.962 (1.029 / 0.906) |
+
+- **Publication** used less CPU in eight of 16 pairs on each case.
+  The middle half of the repeated ratios spanned approximately 0.96–1.08
+  (nearest ranks), versus 0.90–1.05 on distinct data. Repeated publication
+  moved from a 1.051 median CPU ratio to 1.006, with 1.033 when summing
+  all CPU time. The small offers still cost more. The larger second
+  checks did better, with some order dependence. The pooled median
+  falls between two very different call types, making it an unreliable
+  estimate of total cost. No reliable overall win is established.
+- **History** improved from 1.460 to 0.344 ms on distinct inputs and
+  from 2.194 to 0.454 ms on repeated ones, about 76% and 79% lower
+  respectively across runs. Relative to the matched expanded reader
+  the median gap was 0.202 and 0.036 ms. On evicting every block the
+  gaps grew to 0.444 and 0.392 ms. The expanded arm has no such cache.
+  Its second pass follows a different access pattern without donor
+  and receipt work between calls. Use the matched comparison for each
+  pass. A 16-block cache holds these small histories, so assuming warm
+  performance across a real archive would be optimistic.
+- **Routine work** remains close on these inputs. Summing the measured
+  enqueue, publish and refresh CPU per pair gives median ratios of 0.978
+  (0.920 / 0.991) and 0.988 (1.037 / 0.977). Learning updates differed
+  by a few percent at the median. Donor and receipt lookups still take
+  around 30–35% more CPU. Opens on distinct data remain slower, and the
+  direction for distinct saves varies by order. Repeated opens and saves
+  improved in both orders. The profile does not establish production
+  frequencies, end-to-end throughput or a pass on the mature-reader gate.
+
+For storage, see the [installed sample measurements](capacity.md#sizing-installed-format-6-samples).
+Keep the original operator save and the independent timing holds.
+
 ## Remaining evidence
 
 T022 still holds training comparisons and selection. Qualify the release

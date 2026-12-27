@@ -4,14 +4,15 @@
 
 **Keep format 6.** The [direct-import controls](import.md) establish
 source accounting, verified restart, installation, repacking and
-catalog reactivation on small CPU fixtures. Compact SQLite leads the
-comparison. Production migration, selection and training changes
-remain on hold.
+catalog reactivation on disposable CPU fixtures. **Both writers exceed
+format-6 allocation on the new samples.** Use compact SQLite to test
+a smaller representation of imported events. Production migration,
+selection and training changes remain on hold.
 
 | Decision | Evidence and remaining work |
 | --- | --- |
 | Writer | Both integrated writers passed the installed-reader and next-step tests. The native reader and range digests protect ordering and SQL publication. The reference checker still supplies decisions. Both layouts passed the [maintenance and activation checks](import.md#repacking-and-reactivation). Native proof preparation and release qualification remain open. |
-| SQLite and Parquet | [Compacting the active tables](import.md#compact-comparison) reduced installed allocation by 21.0–29.6% relative to the previous integrated builds. The additional hybrid saving was 8.8% on distinct inputs and 1.8% with repeated results. SQLite had faster donor, point and review reads in every pair. |
+| SQLite and Parquet | [Compacting the active tables](import.md#compact-comparison) reduced installed allocation by 21.0–29.6% relative to the previous integrated builds. On the [9,049-event sample](capacity.md#first-discovery-image) hybrid saved 3.6% of one image versus SQLite. Both still cost over twice the corresponding format-6 discovery bytes. |
 | DuckDB | Optional read-only checks on frozen copies matched the SQLite reader, including pending cases and multi-origin support. Duplicate joins and stale inventories failed closed. Startup, scan and spill costs remain unmeasured. No runtime dependency or adoption. |
 | Recovery | Installed saves passed independent fallback, relocation, stopped profile capture and historical scoring across three generations. Test long-lived pins, repair and safe reclamation before rollout. |
 | Release | The [v2 ledger](contracts/measurement.md#release-decision-record) rejects an incomplete, stale or substituted migration report. Its positive test uses constructed records. T082 requires a real, approved full conversion and cold restore, measured once and referenced by both training reviews. |
@@ -81,6 +82,34 @@ save. The complete 640-event exercise peaked at 123.55 MiB with the
 additional lookup index. The smaller repeated cut exposed sampling
 uncertainty of 2.34 MiB. Both runs support the same maintenance decision.
 
+## What drives storage now
+
+The [new samples](capacity.md#sizing-installed-format-6-samples) reproduce
+the observed position counts and vary sharing on stopped synthetic
+format-6 publications. They include exact template membership and the
+source indexes. Both installed writers matched the ordered records,
+decisions, review results, replay and learner continuation. On 2,048
+events the discovery images cost 1.68–1.69 times the source for SQLite
+and 1.43–1.44 times for hybrid. At archive-like result reuse the ratios
+rose to 2.48 and 2.39. Increasing result sharing helps the original
+format even more than it helps these writers.
+
+Across 7,001 additional occurrences, including template growth, the
+source added 803 bytes/event. SQLite added 2,925 and hybrid added
+3,038. The shared dictionary did not grow. Proposals, origin summaries,
+selection history, links and audits together cost **2,182 bytes per
+additional event** on either layout. The [table breakdown](capacity.md#marginal-cost-of-another-occurrence)
+points to duplicated relationships and indexes. Test storing each
+relationship once and using compact local keys before another layout
+comparison. Preserve public identities, verification, replay and every
+origin's separate withdrawal rights.
+
+The larger case used an extra 162.29 MiB on SQLite and 154.93 MiB on
+hybrid through the next save. The measured review passes took 5.50
+and 37.14 seconds respectively. These are [single observations](capacity.md#time-and-scale-sensitivity)
+with a fixed run order. Workstation fit, duration and real holdouts
+remain open. The current evidence does not justify a full run.
+
 ## Individual training costs
 
 The [matched CPU comparison](import.md#individual-training-operations)
@@ -98,12 +127,29 @@ inputs. Donor and receipt calls still cost roughly 0.10–0.16 ms extra
 at the median. A historical review input cost an extra 1.33–1.84 ms.
 These are separate call costs. Their production frequencies are unknown.
 
-**Keep compact SQLite provisional.** Prioritize the historical review
-reader and repeated publication. Verify the donor and receipt tails
-on realistic data. The CPU evidence does not show parity across all
-operations or qualify normal training throughput.
+The [follow-up at `61e237aa`](import.md#historical-review-and-repeated-publication)
+compared 16 fresh pairs per case after narrowing review and avoiding
+repeated writes. All 32 measured pairs agreed on the work. Median review
+time fell to 0.34 and 0.45 ms. Evicting each block raised those figures
+to 0.53 and 0.75 ms. On repeated input the median paired CPU overhead
+for publication narrowed from 5.1% to 0.6%, with variation across pairs.
+The second delivery can still cost more for a small offer. The aggregate
+evidence is consistent with similar costs for ordinary publication and
+learning. Donor and receipt reads, cache misses and opening largely
+distinct histories still need attention. No sustained training rate or
+mature lookup guarantee follows from these operation counts.
 
 ## Installed validation
+
+At `61e237aa`, the locked offline workspace passed 135 Rust tests and
+the PyO3-enabled library passed 25. The installed release wheel passed
+the command checks and the guest check outside the checkout. With
+DuckDB and PyArrow present, pytest passed 1,212 parallel cases, 45
+serial cases, one offline AMD compilation and five interpreted kernels
+(1,263 in total). Triton warned about its future floating-point fusion
+default. All four scoping probes passed. The isolated operation pairs
+and six sizing runs finished before the suites started. No HIP device
+was used.
 
 The installed release wheels at `dbb764b5` and `0a71e77c` each passed
 the command checks and the standalone guest check from outside the

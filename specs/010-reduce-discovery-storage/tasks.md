@@ -473,10 +473,10 @@ sharded comparison for parity. The T022 and T089 holds still apply.
 
 - [X] T146 [US5] Compare live inputs, publication, refresh, reads, donor lineage, learning and save costs on matched private copies. Keep historical review separate. Alternate order, verify identical work and repeat close measurements. Guard against pulling historical blocks into ordinary learner updates and saves. Record regressions and remaining uncertainty. This component check cannot clear T022.
 
-The [component results](import.md#interpretation-for-training) leave
-performance open. Carry the repeated publication cost and the extra
-donor, receipt and historical review work into T127 and T043. Measure
-the relevant call frequencies before estimating a training impact.
+The [component results](import.md#cost-of-a-repeated-offer) leave
+performance open. Carry cache misses, individual offers, donor and
+receipt work into T127 and T043. Measure the relevant call frequencies
+before estimating a training impact.
 Preserve the exact review input digest and both independent saves
 when evaluating narrower reads. SC-005, SC-007 and SC-008 remain open.
 
@@ -484,13 +484,18 @@ when evaluating narrower reads. SC-005, SC-007 and SC-008 remain open.
 
 - [X] T147 [US2] Profile historical reads in `operation_probe.py`. Exercise byte-identical review inputs, comparison owners, damaged objects, budgets and repeated reads before narrowing SQLite resolution in `src/oeis_learn/evidence_store.py` and `src/oeis_learn/migration.py`. Preserve the full verification and export paths.
 - [X] T148 [US3] Isolate repeated publication in `src/oeis_learn/publication.py`. Check redelivery, conflicting immutable bytes, rollback, distinct origins, supplements and withdrawal in `tests/test_installed_evidence.py` before reducing redundant work. Preserve independent verification on every delivery.
-- [ ] T149 [US5] Repeat the balanced isolated CPU comparisons in `operation_probe.py`, reconcile the work and report typical and tail costs by workload and order in `import.md`. Include receipt, donor and ordinary learning operations.
+- [X] T149 [US5] Repeat the balanced isolated CPU comparisons in `operation_probe.py`, reconcile the work and report typical and tail costs by workload and order in `import.md`. Include receipt, donor and ordinary learning operations.
 
 ### Scale and forecast
 
-- [ ] T150 [US1] Build closed format-6 calibration and skewed holdout fixtures from the [observed layout aggregates](capacity.md#checked-positions-in-the-stopped-source). Test the generator, measure both installed layouts, charge all required files and recovery copies, and separate raw bytes, sampled peaks and extrapolations. Record discrepancies and limits on applying synthetic results to the workstation. This diagnostic cannot replace T127 or authorize a migration.
-- [ ] T151 [US1] Run local installed CPU validation, document the sizing procedure and evidence, and update the remaining gates in `results.md`.
+- [X] T150 [US1] Build closed format-6 calibration and skewed holdout fixtures from the [observed layout aggregates](capacity.md#checked-positions-in-the-stopped-source). Test the generator, measure both installed layouts, charge all required files and recovery copies, and separate raw bytes, sampled peaks and extrapolations. Record discrepancies and limits on applying synthetic results to the workstation. This diagnostic cannot replace T127 or authorize a migration.
+- [X] T151 [US1] Run local installed CPU validation, document the sizing procedure and evidence, and update the remaining gates in `results.md`.
 
+The [installed sample results](capacity.md#sizing-installed-format-6-samples)
+leave the retention target unmet. Test the narrower relational keys
+and indexed reader work in T029, T034, T041 and T042 on the same
+disposable cuts before scaling. The synthetic cases cannot replace
+real held-out sources or the controlled fixture.
 
 - [ ] T127 [US2] Drive T123 and T124 independently from the same format-6 source in `scripts/profile_storage.py`. Check export, order, target decisions and next learner step, then reconcile retained and peak bytes on the 401,000-event fixture and held-out cuts. After authorization, measure import, point and page reads, aggregate scans, review, save and restore under the [comparison protocol](contracts/measurement.md#sqlite-and-parquet). Charge indexes, temporary and small files, replicas and spill. Preserve any rejected layout's evidence.
 - [X] T128 [US1] Extend `src/oeis_learn/migration_capacity.py`, `src/oeis_learn/migration_io.py` and `scripts/profile_report.py` to project elapsed hours and unadjusted device peaks from representative phase observations. Test late slowdown, fixed costs, interruptions, unknown rates and progress beyond estimates in `tests/test_migration_capacity.py`. Report a range through first cold restore and separate next-save risk. Seek direction on unsupported or multi-day forecasts before a full run.

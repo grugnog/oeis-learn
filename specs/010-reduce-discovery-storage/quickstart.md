@@ -67,6 +67,38 @@ test. [Interpretation and limitations](import.md#sampled-peak-storage)
 cover short-lived files and the separate free-space observation.
 No operator save, migration approval or HIP run is required.
 
+## Size the archive from observed aggregates
+
+Use the installed CPU wheel with PyArrow and the test fixtures. On
+Linux, point `fresh_directory` at a new directory. Keep the machine
+idle during the comparison.
+
+```bash
+PYTHONPATH="$PWD/tests${PYTHONPATH:+:$PYTHONPATH}" \
+  python -m scripts.storage_peak "$fresh_directory" --cases balanced skewed reuse
+```
+
+This uses the [workstation counts](capacity.md#checked-positions-in-the-stopped-source)
+to build synthetic format-6 inputs. It requires no operator save. Each
+case creates a separate temporary tree and private scratch. The default
+short peak exercise remains unchanged. To repeat one case, pass only
+its name under `--cases` and use a new directory.
+
+- `balanced` and `skewed` each have 2,048 events, 1,069 entries, 45
+  generations and 177 contiguous layouts. They differ in the frequency
+  and length of the runs.
+- `reuse` increases the balanced case to 9,049 events while keeping the
+  same number of results. It approximates archive-wide result sharing.
+- Each `*-inputs.json` pins the source, measured shape, ordered export
+  and independent import control before either layout runs. A completed
+  `<case>.json` includes `arms.sqlite` and `arms.parquet`. Inspect
+  `first.allocated`, `first.tables` and `second.installed` for the
+  image breakdown and resident total. Use `readings` for physical peaks.
+  Subtract the initial preview allocation **once** on each device.
+- Settings, eligibility, program diversity and locality limit the
+  interpretation. See the [sizing analysis](capacity.md#sizing-installed-format-6-samples).
+  The results cannot establish a workstation fit or authorize a conversion.
+
 ## Check individual training operations
 
 Use the installed CPU wheel and the same isolated setup as the peak
@@ -90,7 +122,11 @@ Each result file contains the two work digests and individual wall and
 process CPU nanoseconds in `wall_cpu_ns`. Check for the complete set of
 pairs. Compare each operation within each fixture, reporting both orders
 and the tail. Historical review and donor selection exercise different
-reads. Keep them separate. The probe excludes solver and worker time
+reads. Keep them separate. The additional `history_miss` timing repeats
+the same review requests with the reader's split-block cache cleared
+outside the measured calls. It checks every review result against its
+first digest. The OS page cache and decimal strings stay warm. Use
+`--pairs 16` for the latest comparison. The probe excludes solver and worker time
 and cannot estimate sustained training rates.
 
 ## Establish the comparison inputs

@@ -188,6 +188,253 @@ lengths and frequencies as synthetic. Include a skewed frequency variant,
 the existing 64-layout stress case and disjoint real holdouts. Evaluate
 both storage arms under the [same gates](contracts/measurement.md#sqlite-and-parquet).
 
+### Sizing installed format-6 samples
+
+The [CPU sizing command](quickstart.md#size-the-archive-from-observed-aggregates)
+at `61e237aa` asks two separate questions. How much does an installed
+image cost with many different results? How much more does it cost to
+keep publishing new occurrences of those results? Both writers start
+from the same format-6 input. The independent control runs in a separate
+temporary tree that closes before sampling. Its output never becomes a
+candidate input.
+
+**What the samples model.** The [catalog generator](../../tests/fixtures/storage.py)
+assigns every entry a consistent signed domain. Three of every four entries
+use short runs and the rest use long ones. The balanced case uses 275 or
+545 terms. The skewed case uses disjoint starts and assignments, with 230
+or 491 terms and a popular short run. Both sets of lengths were chosen
+using the observed marginal totals. The skewed case tests sensitivity
+to different frequencies. It cannot substitute for a blind holdout from
+the workstation.
+
+The [stopped format-6 builder](../../tests/fixtures/format6.py) writes
+real membership and order commitments across 45 generations, optimizer
+checkpoints, shared objects, lineage and exact proposal templates. The
+new cases include the event, membership, fingerprint, evidence and
+uniqueness indexes of the format-6 producer and its `WITHOUT ROWID`
+template key. Each entry has one result and one representative. Results
+share 596 programs, close to the archive's 1,972,589 programs per
+3,540,593 results. Each new attempt has a separate event and identity.
+Template counts follow 34,837,741 per 29,970,545 events with a 32-byte
+period and distinct 64-digit hex keys. These are synthetic keys.
+
+The 2,048-event cuts force at least 1,069 results to represent the
+observed entries. The longer cut holds those same 1,069 results and
+596 programs fixed and varies attempts and templates. Its 9,049 events
+give 8.46 events/result. Repartitioning the events over 45 generations
+changes individual seals. Use the difference to estimate average
+additional allocation, never as a byte-identical append experiment.
+
+**Limits on realism.** All bindings use one branch structure, the same
+WASM and a simple original selection. The stratified workstation inventory
+saw 255 distinct structures and 253 executable references among 256 sampled
+programs. It also counted 733,938 representatives overall, about 2.45%
+of events. Even the longer synthetic cut has 11.81%. Fewer structures,
+shorter lineage and repeated values can reduce costs. Many representatives,
+positive decisions and frequent indexes can increase them. Real fan-out,
+program complexity, missing proofs, negative decisions, template arrivals
+and history sharing are correlated in ways the aggregates cannot recover.
+The old [long and mostly distinct controls](import.md#compact-comparison)
+supply additional contrasts.
+
+**What is charged.** The source includes the archive, indexes, template
+membership and required lineage. The first independent installed discovery
+image includes the checkpoint SQLite file, its whole commit marker and
+all required shards, charged by allocated filesystem blocks. The marker
+also covers non-discovery metadata, so this slightly overcharges the
+candidate. No empty cost or incremental fact allowance is subtracted.
+Separate totals charge the live working image, recovery copies, learner,
+retained rollback and operational files. Sampling additionally includes
+the stage, temporary storage and open deleted files. Source and catalog
+remain on disk throughout. The 45 test learner checkpoints affect the
+starting allocation, never the source discovery denominator.
+
+Before each comparison the independent checker streams all ordered
+records and the existing importer produces the expected decisions and
+restore roots. Both candidates use one preparation worker, groups of
+at most 128 rows and 8 MiB, and two groups per commit. The second save
+republishes the restored learner. The comparison checks executable
+replay and an unsaved next optimizer step separately. This isolates
+storage and rotation from new arrivals. The earlier
+[trained-save exercise](import.md#sampled-peak-storage) covers a
+checkpoint after actual updates.
+
+#### Source verification
+
+Each generated source had one guest, one rule, 596 reachable histories
+and 1,845 distinct stored objects. There were no missing histories or
+unreferenced rows in the checked graph. The new source cases have
+1,282,048 allocated lineage bytes each. The format-6 archive itself
+occupies 6,955,008 bytes on balanced, 6,946,816 on skewed and
+12,574,720 on reuse. Every event had contiguous checked positions.
+The position totals describe one serialized field before source sharing.
+
+| Cut | Events | Templates | All position bytes | Distinct position bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Workstation probes | 2,048 | Unknown in sample | 3,987,026 | 418,819 |
+| Balanced | 2,048 | 2,381 | 3,982,985 | 418,461 |
+| Skewed | 2,048 | 2,381 | 3,988,799 | 417,545 |
+| Reuse | 9,049 | 10,519 | 17,604,653 | 418,461 |
+
+Ordered export SHA-256 values frozen before each candidate comparison
+appear below, in balanced, skewed and reuse order. The private
+`*-inputs.json` files include the corresponding decision and restore
+roots.
+
+```text
+da6fbdad911afbb0f18a3fdebdf53ab173b63175dd8b3ebb024d9a7154b4bbd6
+378bea0cbe2b16761da94cf9fdc337d2073beb0740962e9147f394bea34bc5b0
+a3683d57ccbc86c9d8a029f43f6a65d7f345f16137366a0fe27a0dc5d206976d
+```
+
+#### First discovery image
+
+**Neither installed layout meets the format-6 size objective on any
+sample.** The main cost is storing each re-attestation across multiple
+tables. Sharing the results and even all executable code did not remove
+that cost. Each arm reproduced the frozen ordered export, decisions and
+restore roots. The two arms also agreed on the review, lookup and
+learner digests, including the next update. All events were reusable.
+Source checks at the end of each case matched the original pins.
+
+Allocated bytes below include a single 8,192-byte commit marker.
+`D6` is the format-6 archive and lineage. `D10` is the independent
+discovery image described above. Hybrid means SQLite plus sharded
+Parquet. The new-evidence allowance `E` is zero because there is no
+independently attributable increment on these fixtures. The raw and
+adjusted ratios are therefore identical. These diagnostic results
+cannot qualify the [full retention test](contracts/measurement.md#format-6-comparison).
+
+| Case | D6 bytes | D10 bytes | D6/event | D10/event | D10/D6 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Balanced SQLite | 8,237,056 | 13,840,384 | 4,022.0 | 6,758.0 | 1.680 |
+| Balanced hybrid | 8,237,056 | 11,796,480 | 4,022.0 | 5,760.0 | 1.432 |
+| Skewed SQLite | 8,228,864 | 13,910,016 | 4,018.0 | 6,792.0 | 1.690 |
+| Skewed hybrid | 8,228,864 | 11,886,592 | 4,018.0 | 5,804.0 | 1.444 |
+| Reuse SQLite | 13,856,768 | 34,316,288 | 1,531.3 | 3,792.3 | 2.477 |
+| Reuse hybrid | 13,856,768 | 33,067,008 | 1,531.3 | 3,654.2 | 2.386 |
+
+The hybrid's first eight shards used 524,288 allocated bytes on
+each short cut, for 511,550 and 510,337 logical bytes. Its 36 shards
+on reuse used 2,318,336 allocated bytes for 2,260,363 logical bytes.
+The second save doubled those shard counts and allocations. The
+`dbstat` table and index totals reconciled to each SQLite file's
+logical length. On reuse, the SQLite-only first checkpoint occupied
+34,308,096 allocated bytes for 34,304,000 logical bytes. The extra
+4,096 bytes stay charged as a filesystem residual.
+
+#### Marginal cost of another occurrence
+
+The difference between balanced and reuse adds 7,001 events and
+8,138 exact template keys. Source growth is 5,619,712 bytes. SQLite
+growth is 20,475,904 bytes and hybrid growth is 21,270,528 bytes.
+That is **803 versus 2,925 and 3,038 bytes per additional event**.
+The hybrid's first-image saving shrinks from 14.8% to 3.6% as reuse
+rises. Even without fixed learner and recovery copies, both slopes
+are more than 3.6 times the source slope.
+
+| Additional bytes/event including indexes | SQLite | Hybrid |
+| --- | ---: | ---: |
+| Fitted proposals | 507.2 | 507.2 |
+| Origin summaries | 397.8 | 397.8 |
+| Selection history | 239.3 | 239.3 |
+| Attestation links | 470.4 | 470.4 |
+| Historical audits and order | 566.9 | 566.9 |
+| Evidence occurrences | 338.7 | 332.9 |
+| Evidence blocks | 138.1 | 1.2 |
+| External shards | 0.0 | 256.3 |
+| Exact template membership | 265.6 | 265.6 |
+| Shared object dictionary | 0.0 | 0.0 |
+| Remaining pages and allocation residual | 0.6 | 0.6 |
+
+Rounded rows may differ slightly from totals. The first five groups
+account for 2,182 bytes per additional event. The dictionary did
+exactly what was intended. Its allocation stayed at 4,509,696 bytes
+on SQLite and 2,240,512 bytes on hybrid while additional attempts
+accumulated. On reuse the four origin and link tables plus audits and
+order alone take 19,755,008 bytes in **each** arm. Even removing their
+entire cost, which would lose indispensable information, would leave
+the SQLite arm 704,512 bytes over the source.
+
+**Next design to test.** Give an imported occurrence one owner for
+its ordinal, origin and recipient relationship. Join the active view
+to that record by compact local keys and reconstruct stable public
+identities at the reader boundary. Today the same relationship
+appears in the occurrence, proposal, selection, origin, audit and
+link tables. Test removing duplicate fields and indexes together.
+Preserve per-origin withdrawals, exact ordered history, comparison
+owners and independent recovery. Also compare a single physical key
+for exact template membership against the current row plus unique
+index. Keep reporting exact for this comparison. Changing compression
+alone cannot reach the goal. Re-run the matched operations before
+choosing a new physical layout.
+
+#### Whole-run allocation and peaks
+
+Allocated bytes include both recovery copies after the second save.
+The installed total contains rollback and recovery. The stage remains
+separate. The source stays untouched. The first save is the installed
+migration checkpoint.
+
+| Case | Retained stage | First installed | After second save | Of which rollback | Of which recovery |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Balanced SQLite | 17,780,736 | 43,544,576 | 61,313,024 | 11,751,424 | 34,840,576 |
+| Balanced hybrid | 15,736,832 | 38,932,480 | 54,657,024 | 11,751,424 | 30,752,768 |
+| Skewed SQLite | 17,899,520 | 43,724,800 | 61,562,880 | 11,743,232 | 34,979,840 |
+| Skewed hybrid | 15,876,096 | 39,153,664 | 54,968,320 | 11,743,232 | 30,932,992 |
+| Reuse SQLite | 38,256,640 | 90,116,096 | 128,356,352 | 17,371,136 | 75,788,288 |
+| Reuse hybrid | 37,019,648 | 85,307,392 | 122,302,464 | 17,371,136 | 73,293,824 |
+
+Each peak in MiB below is the largest simultaneous sampled allocation
+in that phase minus the **same** initial allocation before preview on
+the one local device. No phases are added. Replay includes the later
+look-ahead check. The sample gaps show why these are lower bounds.
+The sampler counted up to 393,216 bytes of unlinked files in use.
+
+| Case | Preview | Install | Reopen | Reads | Save | Replay | Largest gap ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Balanced SQLite | 38.33 | 69.93 | 58.56 | 58.75 | 78.79 | 88.51 | 96 |
+| Balanced hybrid | 31.96 | 61.80 | 55.72 | 52.42 | 70.15 | 69.69 | 113 |
+| Skewed SQLite | 38.57 | 71.98 | 72.10 | 59.03 | 79.14 | 88.93 | 109 |
+| Skewed hybrid | 32.27 | 61.45 | 59.30 | 52.74 | 67.56 | 77.63 | 92 |
+| Reuse SQLite | 92.82 | 155.13 | 155.25 | 122.72 | 162.29 | 190.96 | 118 |
+| Reuse hybrid | 83.72 | 143.46 | 142.74 | 116.92 | 154.93 | 181.15 | 173 |
+
+#### Time and scale sensitivity
+
+These single observations in seconds are for context. SQLite ran
+first on each input. They are subject to filesystem cache, process
+startup, sampling overhead and neighbor effects. Reopen follows
+the independent verification during installation. Review includes
+enumeration, input resolution and hashing across the whole cut.
+
+| Case | Preview | Install | Reopen | Review | Save |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Balanced SQLite | 30.229 | 7.821 | 0.428 | 1.050 | 0.274 |
+| Balanced hybrid | 34.525 | 9.133 | 0.584 | 9.099 | 0.287 |
+| Skewed SQLite | 32.806 | 8.088 | 0.427 | 1.201 | 0.341 |
+| Skewed hybrid | 30.877 | 8.075 | 0.546 | 8.090 | 0.261 |
+| Reuse SQLite | 129.826 | 9.752 | 0.898 | 5.496 | 1.043 |
+| Reuse hybrid | 144.158 | 10.900 | 1.112 | 37.140 | 1.000 |
+
+At 29,970,545 events, **if** the reuse averages held, one discovery
+image would be 105.9 GiB for SQLite or 102.0 GiB for hybrid. Using
+the skewed averages gives 189.6 and 162.0 GiB. Similarly, straight
+multiplication of the reuse peak through save gives 525 and 501 GiB.
+These are sensitivities only. They multiply fixed costs, miss some
+transients and assume unchanged sharing, index depth and concurrency.
+They give no lower or upper workstation bound. Even the fastest
+observed single-worker preview per event would imply roughly 119 hours
+at full scale without any speedup. No late-work rate, full transfer
+or multi-worker scaling evidence supports a completion estimate.
+
+Keep the full migration on hold. Before a workstation decision, measure
+a smaller relational representation on the 401,000-event stress fixture
+and real closed cuts across generations and fan-out. Include rollback,
+actual device peaks, a new trained checkpoint and the intended growth
+horizon. Revisit the time projection with the operator before committing
+to a multi-day or unsupported run.
+
 ### Feasibility before choosing a layout
 
 An isolated CPU run used the existing staged importer, one worker and a
