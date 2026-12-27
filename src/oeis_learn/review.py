@@ -473,11 +473,11 @@ class Service:
             _, verdict, proposal = parts
             bindings, offers, _ = self.db.publication_tables()
             saved = self.db.execute(f"""SELECT e.binding,p.data,
-                (SELECT history FROM selection_history WHERE proposal=p.id) FROM current_support c
+                (SELECT history FROM selection_history WHERE proposal=?2) FROM current_support c
                 JOIN recipient_verdicts v ON v.id=c.verdict
                 JOIN {bindings} e ON e.id=v.evaluation
                 JOIN {offers} p ON p.evaluation=v.evaluation
-                WHERE c.verdict=+? AND p.id=+?
+                WHERE c.verdict=+?1 AND p.id=+?2
                 AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)""",
                 (verdict, proposal)).fetchone()
             if not saved:

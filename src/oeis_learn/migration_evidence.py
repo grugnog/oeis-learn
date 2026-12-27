@@ -130,9 +130,9 @@ class Publication(AuditWriter):
             try:
                 _, offers, _ = self.db.publication_tables()
                 link = self.db.execute(f"""SELECT a.verdict,p.id,p.evaluation,p.data,
-                    (SELECT history FROM selection_history WHERE proposal=p.id) FROM attested_links a
+                    (SELECT history FROM selection_history WHERE proposal=?) FROM attested_links a
                     JOIN {offers} p ON p.id=a.proposal
-                    WHERE a.audit=?""", (key[0],)).fetchone()
+                    WHERE a.audit=?""", (proposal, key[0])).fetchone()
                 receipt, _ = self.publisher.verified_receipt(saved[9])
             except ValueError as exc:
                 raise ValueError(f"invalid active publication at occurrence {ordinal}") from exc

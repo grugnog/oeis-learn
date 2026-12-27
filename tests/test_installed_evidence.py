@@ -161,6 +161,26 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
         rows = list(source.db.execute("SELECT data FROM historical_audits ORDER BY rowid"))
         assert [json.loads(row[0])["evidence_ordinal"] for row in rows] == list(range(1, 6))
         assert source.evidence.page([5, 2, 5])[0] == source.evidence.page([5])[0]
+        # Explain the actual native statements on the installed engine. The
+        # page and json_each may scan. A repeated pass over every occurrence
+        # or a transient index over every origin makes bounded pages quadratic.
+        source.db.trace(True)
+        assert list(review.sources(source.db, "both"))
+        statements = source.db.trace(False)
+        inspected = set()
+        for statement in statements:
+            if "WITH page AS MATERIALIZED" in statement:
+                parameters = dict(qualify=0, position=0, size=65)
+                inspected.add("history")
+            elif "FROM recipient_verdicts v JOIN fitted_proposals" in statement:
+                parameters = (1, 64, 0, 64, 64)
+                inspected.add("links")
+            else:
+                continue
+            plan = [row[3] for row in source.db.execute("EXPLAIN QUERY PLAN " + statement, parameters)]
+            assert not any(item.startswith(("SCAN o ", "SCAN k", "SCAN review_selections"))
+                           or "AUTOMATIC COVERING INDEX" in item for item in plan), plan
+        assert inspected == {"history", "links"}
     from oeis_learn.repack import repack
 
     for n in (1, 2):

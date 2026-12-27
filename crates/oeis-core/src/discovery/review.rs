@@ -193,12 +193,16 @@ fn history(
     } else {
         ""
     };
+    // The compact identity is indexed as lower(hex(identity)). SQLite
+    // scans the entire nullable side of a self LEFT JOIN on that view for
+    // each row. The unique scalar lookup can use the expression index.
     let mut statement = db.prepare_cached(&format!("WITH page AS MATERIALIZED (
             SELECT position,source FROM ({order}) WHERE position>:position ORDER BY position LIMIT :size),
         selected AS (
-            SELECT page.position,a.*,coalesce(h.data,a.data) AS original
-            FROM page JOIN historical_audits a ON a.rowid=page.source
-            LEFT JOIN historical_audits h ON h.id=json_extract(a.data,'$.original_ref'))
+            SELECT page.position,a.*,coalesce(
+                (SELECT h.data FROM historical_audits h WHERE h.id=json_extract(a.data,'$.original_ref')),
+                a.data) AS original
+            FROM page JOIN historical_audits a ON a.rowid=page.source)
         SELECT id,entry,
             CASE WHEN reason='revoked_proof' OR json_extract(data,'$.revoked') {blocked}
                    OR (verdict IS NOT NULL AND NOT EXISTS(
@@ -255,11 +259,16 @@ fn links(
     } else {
         ""
     };
-    let original = if exists(db, "selection_history")? {
-        "json_extract(coalesce((SELECT s.history FROM selection_history s WHERE s.proposal=p.id),
-                                  json_extract(p.data,'$.rewrite')),'$.original')"
+    // A correlated predicate on the compound selection view builds an
+    // automatic index over all origins for each page. With a bound key
+    // SQLite can seek both primary keys. Read it only for eligible links.
+    let mut selection = if exists(db, "selection_history")? {
+        Some(db.prepare_cached(
+            "SELECT json_extract(history,'$.original') IS NOT NULL
+             FROM selection_history WHERE proposal=? AND history IS NOT NULL",
+        )?)
     } else {
-        "json_extract(p.data,'$.rewrite.original')"
+        None
     };
     let first = cursor[index] + 1;
     let last = through[index].min(cursor[index].saturating_add(size));
@@ -270,7 +279,7 @@ fn links(
                     json_extract((SELECT config FROM replay_inputs WHERE id=1),'$.rules')
                   AND json_extract(p.data,'$.solver')!='reattest' {reviewed}
                   AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)
-             THEN CASE WHEN {original} IS NULL THEN 'unavailable' ELSE 'current' END
+             THEN json_extract(p.data,'$.rewrite.original') IS NOT NULL
              END AS eligible
         FROM recipient_verdicts v JOIN fitted_proposals p ON p.evaluation=v.evaluation
         JOIN fitted_evaluations e ON e.id=v.evaluation
@@ -285,10 +294,22 @@ fn links(
             cursor[4] = 0;
             return Ok(());
         };
-        if let Some(status) = row.get::<_, Option<String>>(5)? {
+        if let Some(fallback) = row.get::<_, Option<bool>>(5)? {
             let verdict: String = row.get(2)?;
             let proposal: String = row.get(3)?;
-            page.push((format!("current/{verdict}/{proposal}"), row.get(4)?, status));
+            let original = match &mut selection {
+                Some(query) => query
+                    .query_row([&proposal], |r| r.get::<_, bool>(0))
+                    .optional()?
+                    .unwrap_or(fallback),
+                None => fallback,
+            };
+            let status = if original { "current" } else { "unavailable" };
+            page.push((
+                format!("current/{verdict}/{proposal}"),
+                row.get(4)?,
+                status.into(),
+            ));
         }
         // Ineligible links also consume their turn and advance the cursor.
         cursor[index] = row.get::<_, i64>(0)? - 1;
