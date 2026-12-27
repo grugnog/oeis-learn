@@ -1,7 +1,7 @@
 """Counterbalanced CPU diagnostics on disposable format-6 cuts. No release decisions."""
 
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -113,6 +113,50 @@ def _oracle(root, count):
             migration.CurrentArchive(root/"catalog", Path(folder)/"oracle", epoch=1) as target:
         stream = ordered(migration._tasks(source, target), source, target, target.worker.verifier.reader, 1, Progress())
         return _ordered(stream, GROWTH if count != REPEATED else ())
+
+
+def streamed_control(root, count):
+    """Compute comparison pins on a disposable format-6 fixture. Never create a save."""
+    from oeis_learn import compact, evidence, migration, review
+    from oeis_learn.migration_checks import ordered
+    from oeis_learn.migration_io import AuditWriter, Progress
+
+    class RankingWriter(AuditWriter):
+        def add(self, fields, link):
+            # The ordinary importer hashes the original fields, including
+            # every checked index. Only its temporary SQL ranking projection
+            # can omit the long array. Keep coverage and selection intact.
+            data = json.loads(fields[8])
+            data["qualification"].pop("checked_indices", None)
+            super().add((*fields[:8], encode(data).decode(), fields[9]), link)
+
+    digest = hashlib.sha256()
+
+    def observed(records):
+        for record in records:
+            digest.update(encode(record))
+            yield record
+
+    progress = Progress()
+    with (tempfile.TemporaryDirectory(dir=root) as scratch, migration._read(root/"source") as source,
+          migration.CurrentArchive(root/"catalog", Path(scratch)/"oracle", epoch=1) as target):
+        if source.publisher or source.db.execute("SELECT count(*) FROM clean_events").fetchone() != (count,):
+            raise ValueError("wrong format or control event count")
+        with compact.publication_transaction(target.db), evidence.binding_cache():
+            migration.create_history(target.db, defer=True)
+            writer = RankingWriter(target.db, append=True, progress=progress)
+            records = ordered(migration._tasks(source, target), source, target, target.worker.verifier.reader,
+                              1, progress)
+            with closing(records):
+                history = migration._write(observed(records), target.publisher, writer, progress, count)
+            writer.flush()
+            if history["events"] != count:
+                raise ValueError("unreconciled control event count")
+        report, _ = migration._prepare(source, target, target.root, None, workers=1, progress=progress,
+                                       history=history)
+        ranked, _ = _ordered(review.sources(target.db, "both"))
+        return dict(ordered=digest.hexdigest(), expected=report["expected"], historical=report["historical"],
+                    ranked=ranked)
 
 
 def _prepare(root, output, arm, settings, **kwargs):
@@ -294,7 +338,6 @@ def _checkpoint_bytes(destination, stage, head):
 
 
 def _image_pages(work):
-    from contextlib import closing
     import sqlite3
 
     with closing(sqlite3.connect(work.absolute().as_uri()+"?mode=ro&immutable=1", uri=True)) as db:
@@ -316,7 +359,6 @@ def _image_pages(work):
 
 def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None, execute_program=True):
     """Use the trained fixture only for an unsaved next step. Execute known fixture programs only."""
-    from contextlib import closing
     from fixtures.storage_replay import learner_proof
     from oeis_learn import migration, review, state
     from oeis_learn.run import Run
@@ -363,6 +405,10 @@ def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None,
             service = review.Service(session)
             with _clock(times, "review"):
                 reviews = _ordered((key, service._input(key)) for key, *_ in review.sources(session.db, "both"))[0]
+            if "ranked" in inputs[str(n)]:
+                ranked, _ = _ordered(review.sources(session.db, "both"))
+                if ranked != inputs[str(n)]["ranked"]:
+                    raise ValueError("changed installed review order or eligibility")
             # Sample the same ordered support in each arm. A donor resolves
             # selection lineage, a receipt needs only the active publication.
             keys = sorted(session.view.support)
@@ -406,6 +452,8 @@ def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None,
                     donors=donors.hexdigest(), receipts=receipts.hexdigest(), replay=profile.fingerprint(replay),
                     replayed=len(replay), support_keys=len(keys), aggregate=profile.fingerprint(totals),
                     classification=report["historical"]["classification"], roots=report["expected"]["roots"])
+        if "ranked" in inputs[str(n)]:
+            work["ranked"] = ranked
         return dict(timing=times, work=work, first=first, second=second, max_rss_kib=process_peak_kib(),
                     revision=_native.build_revision())
 

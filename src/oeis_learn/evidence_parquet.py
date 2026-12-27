@@ -13,6 +13,8 @@ from .tested import encode
 COLUMNS = ("origin", "selection", "publication", "proposal")
 REFS = ("wasm", "guest", "binding", "layout", "qualification", "prompt", "proof")
 OPEN_SHARDS = 8
+REVIEW_BYTES = 4 << 20
+EXPORT_ONLY = ("extra", "guest", "publication", "proposal")
 
 
 def name(number):
@@ -132,8 +134,9 @@ def _row(entry, indexed):
     for field in ("rule", "revoked", "attempt", "model_version"):
         if entry[field] is not None:
             data[field] = entry[field]
-    detail = {k: json.loads(entry[k]) for k in COLUMNS if entry[k] is not None}
-    return [key, data, json.loads(entry["extra"]), detail, {k: entry[k] for k in REFS if entry[k] is not None}]
+    detail = {k: json.loads(entry[k]) for k in COLUMNS if entry.get(k) is not None}
+    extra = json.loads(entry["extra"]) if "extra" in entry else None
+    return [key, data, extra, detail, {k: entry[k] for k in REFS if entry.get(k) is not None}]
 
 
 def stamp(info):
@@ -164,15 +167,18 @@ def _open(path, expected, digest, verified):
 
 
 class Groups:
-    """Keep a bounded set of authenticated footers per reader, never decoded rows."""
+    """Keep authenticated footers and at most one bounded Arrow review projection per reader."""
 
     def __init__(self, root, files=None):
         self.root = root
         self.files = files
         self.opened = OrderedDict()
+        self.review = None
 
     def _discard(self, shard):
         if item := self.opened.pop(shard, None):
+            if self.review and self.review[0] is item[1]:
+                self.review = None
             item[1].close(force=True)  # The underlying OSFile is ours.
 
     def close(self):
@@ -204,7 +210,8 @@ class Groups:
         self.opened[shard] = key, image
         return image
 
-    def table(self, shard, group, expected_groups, size, digest, records, budget, compressed, *, columns=None):
+    def table(self, shard, group, expected_groups, size, digest, records, budget, compressed, *,
+              columns=None, review=False):
         try:
             image = self._image(shard, size, digest)
         except BaseException:
@@ -217,13 +224,25 @@ class Groups:
             raise ValueError("inconsistent row group or budget")
         if sum(info.column(i).total_compressed_size for i in range(info.num_columns)) != compressed:
             raise ValueError("wrong row group length")
-        return image.read_row_group(group, columns=columns, use_threads=False)
+        if not review:
+            return image.read_row_group(group, columns=columns, use_threads=False)
+        # Check the path, digest and all indexed sizes even on a hit. Only
+        # retain immutable Arrow buffers. Each caller gets fresh Python values.
+        if self.review and self.review[0] is image and self.review[1] == group:
+            return self.review[2]
+        self.review = None
+        fields = [field for field in image.schema_arrow.names if field not in EXPORT_ONLY]
+        table = image.read_row_group(group, columns=fields, use_threads=False)
+        if table.get_total_buffer_size() <= REVIEW_BYTES:
+            self.review = image, group, table
+        return table
 
-    def read(self, shard, group, expected_groups, size, digest, entries, slots, budget, compressed):
-        table = self.table(shard, group, expected_groups, size, digest, len(entries), budget, compressed)
+    def read(self, shard, group, expected_groups, size, digest, records, entries, slots, budget, compressed, *, review):
+        table = self.table(shard, group, expected_groups, size, digest, records, budget, compressed, review=review)
         if len(slots) == 1:
             # A point lookup can use a zero-copy view and skip Arrow's gather kernel.
             table = table.slice(slots[0], 1)
-        elif slots != range(len(entries)):
+        elif slots != range(records):
             table = table.take(slots)
-        return [_row(row, entries[i]) for i, row in zip(slots, table.to_pylist(), strict=True)]
+        indexed = entries if len(slots) == 1 else (entries[i] for i in slots)
+        return [_row(row, entry) for row, entry in zip(table.to_pylist(), indexed, strict=True)]

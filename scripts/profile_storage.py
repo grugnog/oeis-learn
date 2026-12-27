@@ -13,6 +13,7 @@ import time
 from collections import Counter
 from contextlib import contextmanager
 
+LONG_CUTS = (64, 640, 2048, 40100, 401000)
 LIVE_VARIANTS = ("original", "receipts", "steps", "combined", "combined-parallel")
 
 
@@ -1416,6 +1417,8 @@ if __name__ == "__main__":
                            help="authenticate a stopped fixture and enumerate reachable source dependencies")
     operation.add_argument("--migration-forecast", action="store_true",
                            help="forecast a direct migration from a private observations and volumes JSON file")
+    operation.add_argument("--long-positions", type=int, nargs="+", choices=LONG_CUTS,
+                           help="compare both installed layouts on fresh synthetic 5,000-position cuts")
     operation.add_argument("--installed-pilot", action="store_true",
                            help="install, restore and check both evidence layouts on small CPU fixtures")
     operation.add_argument("--evidence-pilot", action="store_true",
@@ -1486,6 +1489,11 @@ if __name__ == "__main__":
     elif args.migration_forecast:
         from scripts.profile_report import migration_forecast
         print(json.dumps(migration_forecast(**json.loads(args.output.read_text())), sort_keys=True))
+    elif args.long_positions:
+        from scripts.storage_peak import run_cases
+        if len(set(args.long_positions)) != len(args.long_positions) or args.repeat != 1:
+            parser.error("one observation per long-position cut and private directory")
+        run_cases(args.output, [f"long-{n}" for n in args.long_positions])
     elif args.evidence_pilot or args.installed_pilot:
         from scripts.evidence_pilot import run
         print(json.dumps(run(args.output, pairs=args.repeat, installed=args.installed_pilot,

@@ -317,7 +317,7 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
         slots = range(n)
     if any(i < 0 or i >= n for i in slots):
         raise ValueError("wrong evidence slot")
-    point = layout == "sqlite" and not full and len(slots) == 1
+    point = layout in ("sqlite", "parquet") and not full and len(slots) == 1
     if audit is not None and (not point or first+slots[0] != audit):
         raise ValueError("wrong evidence projection")
     lo, hi = (first+slots[0],)*2 if point else (first, first+n-1)
@@ -330,7 +330,10 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
     if layout == "parquet":
         count = _group_count(number, blocks, shard_groups, shard, group)
         with (nullcontext(groups) if groups else closing(evidence_parquet.Groups(root))) as source:
-            rows = source.read(shard, group, count, shard_bytes, digest, entries, slots, 2*LIMIT, size)
+            rows = source.read(shard, group, count, shard_bytes, digest, n, entries, slots, 2*LIMIT, size,
+                               review=audit is not None)
+        if audit is not None and len(encode(rows)) > length:
+            raise ValueError("oversized review projection")
         if full and len(encode(rows)) != length:
             raise ValueError("changed evidence length")
     else:
@@ -733,7 +736,7 @@ class Reader:
         """Recover the review dependency. Publication and guest belong to full verification."""
         if type(budget) is not int or not 0 <= budget <= LIMIT:
             raise ValueError("invalid audit budget")
-        if self.layout != "sqlite":
+        if self.layout not in ("sqlite", "parquet"):
             return self.page([ordinal], budget=budget)[0][:3]
         if type(ordinal) is not int or not 1 <= ordinal <= self.report["events"]:
             raise ValueError("missing occurrence")
@@ -763,7 +766,12 @@ class Reader:
         result = {}
         for block, positions in found.items():
             sizes = []
-            records, _ = self._block(block, slots=[p[1] for p in positions], sizes=sizes)
+            # Bind the requested ordinals to this block before looking up
+            # projections by slot. A corrupted slot can name another valid row.
+            first = positions[0][0] - positions[0][1]
+            if any(first + slot != ordinal for ordinal, slot in positions):
+                raise ValueError("inconsistent page slots")
+            records, _ = self._block(block, first_expected=first, slots=[p[1] for p in positions], sizes=sizes)
             for (ordinal, _), (record, _, _), size in zip(positions, records, sizes, strict=True):
                 budget -= size * repeats[ordinal]
                 if budget < 0:

@@ -14,7 +14,7 @@ import time
 import tracemalloc
 
 from scripts.profile_report import process, storage_cut
-from scripts.profile_storage import open_deleted
+from scripts.profile_storage import LONG_CUTS, open_deleted
 
 _PROC = Path("/proc")
 
@@ -283,20 +283,36 @@ def trial(root, case):
 
 
 SAMPLES = ("balanced", "skewed", "reuse")
+LONG = {f"long-{n}": n for n in LONG_CUTS}
 
 
 def sample(root, case):
-    """Size installed cuts independently of the short and 5,000-position controls."""
+    """Build either archive-shaped samples or repeated 5,000-position controls."""
     from fixtures.catalog import fixture_catalog
     from fixtures.format6 import stopped
 
-    # 1,069 results at the full archive's observed 8.46 events per result.
-    count = 9049 if case == "reuse" else 2048
+    if case in LONG:
+        count, shape = LONG[case], None
+    else:
+        # 1,069 results at the full archive's observed 8.46 events per result.
+        count = 9049 if case == "reuse" else 2048
+        shape = "skewed" if case == "skewed" else "balanced"
     folder = root/str(count)
     folder.mkdir()
-    stopped(fixture_catalog(folder), folder, shared=count,
-            sample="skewed" if case == "skewed" else "balanced")
-    return installed_cut(root, case, count)
+    stopped(fixture_catalog(folder), folder, shared=count, sample=shape)
+    return installed_cut(root, case, count, reverse=case in LONG and LONG_CUTS.index(count) % 2 == 1)
+
+
+def check_long_cut(case, source, pins):
+    """The repeated control deliberately lacks 482 rewrite originals per complete block."""
+    n = LONG[case]
+    graph = source["graph"]
+    missing = {40100: 482, 401000: 4820}.get(n, 0)
+    if (graph["events"] != n or graph["missing"] != missing or graph["representatives"] != 64
+            or graph["results"] != 64 or graph["programs"] != 64 or graph["unreferenced"]
+            or pins["historical"]["events"] != n or pins["historical"]["missing_originals"] != missing
+            or not pins["ranked"]):
+        raise ValueError("wrong long-position control")
 
 
 def installed_cut(root, case, count, *, captured=False, reverse=False, record=None):
@@ -306,21 +322,33 @@ def installed_cut(root, case, count, *, captured=False, reverse=False, record=No
 
     folder = root/str(count)
     state = folder/"source"
+    controlled = case in LONG and not captured
     inventory = profile.format6_inventory(state)
     if inventory["graph"]["events"] != count or inventory["graph"]["unreferenced"]:
         raise ValueError("incomplete sample or unreachable dependencies")
     with migration._read(state) as source:
         # Original rowids can be millions apart even in a tiny diagnostic copy.
         keys = [k for k, in source.db.execute("SELECT rowid FROM clean_events ORDER BY rowid")] if captured else None
-        layouts = profile.checked_layouts(source.db, probes=count, rowids=keys)
-    ordered, _ = pilot._oracle(folder, count)
-    with tempfile.TemporaryDirectory(dir=root) as scratch:
-        control = migration.migrate(state, folder/"catalog", Path(scratch)/"reference", workers=1 if captured else None)
-    pins = dict(ordered=ordered, expected=control["expected"], historical=control["historical"])
+        layouts = profile.checked_layouts(source.db, probes=min(count, 2048) if controlled else count, rowids=keys)
+    if controlled:
+        print(f"{case} | streaming independent control", file=sys.stderr, flush=True)
+        with observe({"trial": root}) as (mark, control_reads):
+            mark("control")
+            started = time.monotonic()
+            pins = pilot.streamed_control(folder, count)
+            control_seconds = time.monotonic()-started
+        check_long_cut(case, inventory, pins)
+    else:
+        ordered, _ = pilot._oracle(folder, count)
+        with tempfile.TemporaryDirectory(dir=root) as scratch:
+            control = migration.migrate(state, folder/"catalog", Path(scratch)/"reference", workers=1 if captured else None)
+        pins = dict(ordered=ordered, expected=control["expected"], historical=control["historical"])
     settings = dict(rows=128, shard_groups=2, workers=1)
     design = dict(case=case, events=count, source=inventory, positions=layouts, settings=settings,
                   oracle=pins, seed=pilot.SEED, bounds="sampled lower bounds" if captured else
                   "synthetic, sampled lower bounds")
+    if controlled:
+        design["control"] = dict(seconds=control_seconds, readings=control_reads)
     if not captured:
         with (root.parent/f"{case}-inputs.json").open("x") as stream:
             json.dump(design, stream, indent=2)
@@ -330,7 +358,7 @@ def installed_cut(root, case, count, *, captured=False, reverse=False, record=No
         print(f"{case} {arm} | checking {count} events against the frozen control", file=sys.stderr, flush=True)
         with observe({"trial": root}) as (mark, readings):
             def phase(name):
-                if captured:
+                if captured or controlled:
                     print(f"{case} {arm} | {name}", file=sys.stderr, flush=True)
                 mark(name)
 
@@ -339,6 +367,9 @@ def installed_cut(root, case, count, *, captured=False, reverse=False, record=No
         if bool(result["first"]["segment_count"]) != (arm == "parquet"):
             raise ValueError("wrong installed storage layout")
         results[arm] = dict(result, readings=readings, peaks=peak_summary(readings))
+        if controlled:
+            with (root.parent/f"{case}-{arm}.json").open("x") as stream:
+                json.dump(results[arm], stream, indent=2)
         if record:
             record(design, arm, results[arm])
     pilot.match(*results.values())
@@ -372,22 +403,36 @@ def peak_summary(readings):
     return results
 
 
-def summarize(directory):
-    """Reduce matched installed diagnostics, including the original pre-range sizing files."""
+def summarize(directory, selected=SAMPLES):
+    """Reduce matching cases from one fixture family, including older sizing files."""
     from scripts.profile_storage import fingerprint
 
     cases = {}
-    for case in SAMPLES:
+    long = tuple(selected) != SAMPLES
+    if long:
+        if not selected or any(case not in LONG for case in selected):
+            raise ValueError("expected only long-position cuts")
+        selected = sorted(selected, key=LONG.get)
+    for case in selected:
         report = json.loads((directory/f"{case}.json").read_text())
         source, arms, n = report["source"], report["arms"], report["events"]
         if (report["case"] != case or source["format"] != 6 or source["graph"]["events"] != n or not n
-                or source["graph"]["missing"] or source["graph"]["unreferenced"]
+                or (not long and source["graph"]["missing"]) or source["graph"]["unreferenced"]
                 or set(arms) != {"sqlite", "parquet"}
                 or source["inventory"] != fingerprint({k: v for k, v in source.items() if k != "inventory"})
                 or arms["sqlite"]["work"] != arms["parquet"]["work"]
                 or arms["sqlite"]["work"]["events"] != n
                 or arms["sqlite"]["work"]["ordered"] != report["oracle"]["ordered"]):
             raise ValueError("unmatched installed comparison")
+        if long:
+            pins = report["oracle"]
+            check_long_cut(case, source, pins)
+            work = arms["sqlite"]["work"]
+            if (arms["sqlite"]["revision"] != arms["parquet"]["revision"] or work["ranked"] != pins["ranked"]
+                    or work["roots"] != pins["expected"]["roots"]
+                    or work["classification"] != pins["historical"]["classification"]
+                    or not work["replayed"] or not (work["learner"] or {}).get("next_step")):
+                raise ValueError("missing installed proof")
         files = source["files"]
         roles = ["archive", "lineage"] if source["graph"]["history"] else ["archive"]
         if (len({(f["device"], f["inode"]) for f in files}) != len(files)
@@ -415,13 +460,24 @@ def summarize(directory):
                                     stage=first["stage"]["allocated"], installed=first["installed"]["allocated"],
                                     after_save=second["installed"]["allocated"], recovery=second["recovery"]["allocated"],
                                     rollback=second["rollback"]["allocated"], peaks=peak_summary(row["readings"]))
+            if long:
+                copies = second["copies"]
+                if (len(first["copies"]) != 1 or len(copies) != 2 or copies[1] != first["copies"][0]
+                        or copies[0]["generation"] != copies[1]["generation"]+1
+                        or copies[0]["discovery"] != second["discovery_bytes"] or copies[1]["discovery"] != d10
+                        or any(c["shared"] for c in copies)
+                        or any(sum(c["additional"] for c in cut["copies"]) + cut["unreferenced_recovery_bytes"]
+                               != cut["recovery"]["allocated"] for cut in (first, second))):
+                    raise ValueError("unreconciled recovery pair")
+                cases[case][arm]["second_discovery"] = copies[0]["discovery"]
     marginal = {}
-    for arm, last in cases["reuse"].items():
-        first = cases["balanced"][arm]
-        growth = last["events"] - first["events"]
-        if growth <= 0:
-            raise ValueError("expected a larger reuse cut")
-        marginal[arm] = {k: (last[k]-first[k])/growth for k in ("d6", "d10", "installed", "after_save")}
+    if len(selected) > 1:
+        for arm, last in cases[selected[-1]].items():
+            first = cases[selected[0]][arm]
+            growth = last["events"] - first["events"]
+            if growth <= 0:
+                raise ValueError("expected a larger reuse cut")
+            marginal[arm] = {k: (last[k]-first[k])/growth for k in ("d6", "d10", "installed", "after_save")}
     return dict(basis="Gross synthetic cuts, zero fixed deductions or evidence credit, sampled peaks only",
                 cases=cases, marginal_per_event=marginal)
 
@@ -499,17 +555,23 @@ def recovery_trial(root, churn):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--summarize", action="store_true", help="read three existing installed sizing cuts")
-    parser.add_argument("--cases", nargs="+", choices=("64", "640", "distinct", "recovery-1", "recovery-8", *SAMPLES), default=["64", "640", "distinct"])
+    parser.add_argument("--summarize", action="store_true", help="reduce existing installed sizing cuts")
+    default = ("64", "640", "distinct")
+    parser.add_argument("--cases", nargs="+", choices=(*default, "recovery-1", "recovery-8", *SAMPLES, *LONG))
     args = parser.parse_args()
-    if args.summarize:
-        print(json.dumps(summarize(args.output), indent=2))
-        return
-    if len(set(args.cases)) != len(args.cases):
+    if args.cases and len(set(args.cases)) != len(args.cases):
         parser.error("use each case once per private directory")
-    output = args.output.resolve()
+    if args.summarize:
+        print(json.dumps(summarize(args.output, tuple(args.cases or SAMPLES)), indent=2))
+    else:
+        run_cases(args.output, args.cases or default)
+
+
+def run_cases(output, cases):
+    output = output.resolve()
     output.mkdir(mode=0o700, parents=True)
-    for case in args.cases:
+    for case in cases:
+        start = time.monotonic()
         print(f"Observing {case} on a fresh copy", file=sys.stderr, flush=True)
         with tempfile.TemporaryDirectory(dir=output) as folder:
             root = Path(folder)
@@ -520,6 +582,7 @@ def main():
             env = dict(os.environ, TMPDIR=str(scratch), SQLITE_TMPDIR=str(scratch))
             subprocess.run([sys.executable, "-m", "scripts.storage_peak", "--trial", str(root), case],
                            env=env, check=True)
+        print(f"{case} complete in {time.monotonic()-start:.1f}s", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":
@@ -529,7 +592,7 @@ if __name__ == "__main__":
         if case.startswith("recovery-"):
             report = recovery_trial(folder, int(case.split("-")[1]))
         else:
-            report = sample(folder, case) if case in SAMPLES else trial(folder, case)
+            report = sample(folder, case) if case in SAMPLES or case in LONG else trial(folder, case)
         with (folder.parent/f'{report["case"]}.json').open("x") as stream:
             json.dump(report, stream, indent=2)
     else:

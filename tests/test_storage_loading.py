@@ -147,13 +147,16 @@ def test_evidence_detail_controls_resolve_only_the_requested_row(stopped_publica
             store.copy_verified(path, path, report["digest"])
 
 
-def test_sqlite_review_resolves_only_its_original_and_decision(stopped_publication, tmp_path, monkeypatch):
+@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
+def test_review_resolves_only_its_original_and_decision(stopped_publication, tmp_path, monkeypatch, layout):
     from oeis_learn import _native, evidence_store as store
     from oeis_learn.tested import encode
 
     old = stopped_publication
+    if layout == "parquet":
+        pytest.importorskip("pyarrow")
     path = tmp_path/"review"
-    report = store.prepare(old.state, old.catalog, path, layout="sqlite", rows=3)
+    report = store.prepare(old.state, old.catalog, path, layout=layout, rows=3)
     with store.Reader(path, report["digest"]) as reader:
         expected = [encode(record[:3]) for record in reader.records()]
         load = _native.read_evidence
@@ -170,7 +173,8 @@ def test_sqlite_review_resolves_only_its_original_and_decision(stopped_publicati
             record[1]["qualification"]["checked_indices"].clear()
             record[1]["binding"]["executable"]["wasm"].clear()
             record[1]["history"] = None
-        assert reader._split.cache_info().hits > 0
+        if layout == "sqlite":
+            assert reader._split.cache_info().hits > 0
         assert "proof" in kinds and not kinds.intersection({"publication", "proposal", "guest"})
         for invalid in (0, True, 6):
             with pytest.raises(ValueError):
@@ -180,14 +184,17 @@ def test_sqlite_review_resolves_only_its_original_and_decision(stopped_publicati
         assert encode(reader.audit(1, budget=len(expected[0]))) == expected[0]
 
     # Warm reads must still authenticate the current payload and projections.
-    with closing(_native.Store(path/"index.sqlite")) as db:
-        reader = store.Reader.bind(db, reader)
+    with closing(_native.Store(path/"index.sqlite")) as db, store.Reader.bind(db, reader) as reader:
         reader.audit(1)
         for change in (
             "UPDATE evidence_occurrences SET matched=matched+1 WHERE ordinal=1",
             "UPDATE evidence_occurrences SET slot=1 WHERE ordinal=1",
             "UPDATE evidence_objects SET payload=x'72' WHERE kind='binding'",
-            "UPDATE evidence_blocks SET payload=zeroblob(length(payload)) WHERE id=1",
+            ("UPDATE evidence_blocks SET payload=zeroblob(length(payload)) WHERE id=1" if layout == "sqlite"
+             else "UPDATE evidence_blocks SET digest=zeroblob(32) WHERE id=1"),
+            "UPDATE evidence_blocks SET stored_bytes=stored_bytes+1 WHERE id=1",
+            "UPDATE evidence_blocks SET records=records+1 WHERE id=1",
+            "UPDATE evidence_blocks SET payload_bytes=1 WHERE id=1",
         ):
             db.execute("BEGIN")
             db.execute(change)
@@ -195,6 +202,60 @@ def test_sqlite_review_resolves_only_its_original_and_decision(stopped_publicati
                 reader.audit(1)
             db.execute("ROLLBACK")
             assert encode(reader.audit(1)) == expected[0]
+
+        # A valid adjacent slot must not redirect a request to its neighbour.
+        db.execute("BEGIN")
+        db.execute("UPDATE evidence_occurrences SET slot=1 WHERE ordinal=1")
+        for page in ([1], [3, 1], [1, 1, 4]):
+            with pytest.raises(ValueError):
+                reader.page(page)
+        db.execute("ROLLBACK")
+
+
+def test_parquet_review_reuses_one_bounded_authenticated_projection(stopped_publication, tmp_path, monkeypatch):
+    pq = pytest.importorskip("pyarrow.parquet")
+    from oeis_learn import evidence_parquet, evidence_store as store
+
+    root = tmp_path/"columnar"
+    old = stopped_publication
+    report = store.prepare(old.state, old.catalog, root, layout="parquet", rows=3, shard_groups=2)
+    with store.Reader(root, report["digest"]) as reader:
+        expected = [record[:3] for record in reader.records()]
+        reads = []
+        read = pq.ParquetFile.read_row_group
+
+        def observe(image, group, *, columns=None, use_threads):
+            reads.append((group, columns))
+            return read(image, group, columns=columns, use_threads=use_threads)
+
+        monkeypatch.setattr(pq.ParquetFile, "read_row_group", observe)
+        for n in (1, 3, 2, 5, 4, 1):
+            assert reader.audit(n) == expected[n-1]
+        assert [group for group, _ in reads] == [0, 1, 0]
+        for _, columns in reads:
+            assert {"selection", "proof", "guest_sha256"}.issubset(columns)
+            assert not {"extra", "publication", "proposal", "guest"}.intersection(columns)
+
+        # Page access and full verification must still use all columns.
+        reads.clear()
+        assert reader.page([2])[0][:3] == expected[1]
+        reader.verify()
+        assert reads == [(0, None), (0, None), (1, None)]
+        reader.groups.close()
+        with monkeypatch.context() as m:
+            m.setattr(evidence_parquet, "REVIEW_BYTES", 1)
+            reads.clear()
+            reader.audit(1)
+            reader.audit(2)
+            assert len(reads) == 2
+
+        reader.audit(1)
+        path = root/evidence_parquet.name(1)
+        replacement = tmp_path/"replacement"
+        replacement.write_bytes(b"!" + path.read_bytes()[1:])
+        replacement.replace(path)
+        with pytest.raises(ValueError, match="shard digest"):
+            reader.audit(1)
 
 
 def test_bad_location_and_oversized_block_never_resume(tmp_path, stopped_publication, monkeypatch):

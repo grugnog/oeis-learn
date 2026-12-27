@@ -660,3 +660,14 @@ changes. Do not run timed trials alongside builds, other tests or agents.
 - [X] T182 [US5] Exercise `operation_probe.py` on installed compact and hybrid saves with selectable group and shard sizes. Preserve the expanded comparison. Check work, reordered trials, learner proof, independent restore and allocation. Check that the diagnostic trace counts actual rows refreshed.
 - [X] T183 [US5] Compare the integrated changes with the pinned build on isolated CPU fixtures including first support, sparse and concentrated winners, bursts and redelivery. Repeat close results in both orders, investigate regressions, and separate donor, active, summary and historical costs. Record limitations in `results.md`.
 - [X] T184 [US4] Run the installed CPU suites in `tests/README.md`, native checks, recovery, analytical joins, CLI and offline kernels. Update the plan and quickstart, remove temporary code and document remaining rollout conditions.
+
+### T127 follow-up — Review and controlled sizing
+
+These CPU checks advance the open Phase 11 comparison on disposable
+format-6 sources. Production selection, workstation migration and the
+sustained comparison retain their existing prerequisites.
+
+- [X] T185 [US2] Test exact review, mutation isolation, limits, page redirection, index and shard substitution on both layouts in `tests/test_storage_loading.py`. Project only the historical review fields and bound authenticated group reuse in `evidence_store.py` and `evidence_parquet.py`. Retain full activation, export and integrity checks.
+- [X] T186 [US2] In `scripts/storage_peak.py` and `scripts/evidence_pilot.py` make the long-position fixture comparison practical without retaining a third, expanded history. Prove independent control parity with the original importer on safe cuts, including missing histories. Preserve separate sources for held-out evidence.
+- [ ] T187 [US5] Compare mixed and ordered reads against the previous wheel. Measure both installed layouts on increasing long-position cuts with identical inputs, independent proofs, first and second save allocation and simultaneous peak samples. Record limitations and the capacity and duration implications for the large fixture.
+- [ ] T188 [US4] Run the local CPU groups in `tests/README.md` against the pinned build, document reproducible commands and exceptions, and update the remaining gates in `results.md`.

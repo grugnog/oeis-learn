@@ -827,3 +827,55 @@ def test_installed_sizing_reduces_legacy_and_current_cuts(tmp_path):
     path.write_text(json.dumps(report))
     with pytest.raises(ValueError, match="allocation"):
         summarize(tmp_path)
+
+def test_long_position_sizing_requires_exact_work_and_two_independent_saves(tmp_path):
+    import json
+    from scripts.profile_storage import fingerprint
+    from scripts.storage_peak import summarize
+
+    case = "long-401000"
+    n = 401000
+    files = [dict(device=1, inode=2, role="archive", allocated=200000),
+             dict(device=1, inode=3, role="lineage", allocated=100)]
+    graph = dict(events=n, missing=4820, unreferenced={}, history=64, representatives=64, results=64, programs=64)
+    source = dict(format=6, graph=graph, files=files)
+    source["inventory"] = fingerprint(source)
+    counts = dict(reusable=n-4820, pending=4820)
+    oracle = dict(ordered="export", ranked="rank", expected=dict(roots="roots"),
+                  historical=dict(events=n, missing_originals=4820, classification=counts))
+    work = dict(events=n, ordered="export", ranked="rank", roots="roots", classification=counts,
+                replayed=1, learner=dict(next_step="next"))
+    sample = {"disk": dict(first=dict(allocated=100, free=20000), last=dict(allocated=5000),
+                           peak=dict(allocated=12000), max_deleted=300, min_free=5000, max_gap_s=.1)}
+    arms = {}
+    for layout in ("sqlite", "parquet"):
+        amount = 500 if layout == "parquet" else 0
+        copies = [dict(discovery=1000+amount, additional=4000, generation=i, shared=0) for i in (2, 1)]
+        first = dict(allocated=dict(image=900, segments=amount, commits=100), segment_count=amount//500,
+                     stage=dict(allocated=2100), installed=dict(allocated=5000), recovery=dict(allocated=4000),
+                     unreferenced_recovery_bytes=0, copies=copies[1:], discovery_bytes=1000+amount)
+        second = dict(stage=first["stage"], installed=dict(allocated=9100), rollback=dict(allocated=1000),
+                      recovery=dict(allocated=8000), copies=copies, discovery_bytes=1000+amount,
+                      unreferenced_recovery_bytes=0)
+        arms[layout] = dict(work=work, revision="same", first=first, second=second,
+                            readings=dict(preview=sample, save=sample))
+    report = dict(case=case, source=source, events=n, oracle=oracle, arms=arms)
+
+    def measure():
+        (tmp_path/f"{case}.json").write_text(json.dumps(report))
+        return summarize(tmp_path, (case,))
+
+    assert measure()["cases"][case]["parquet"]["second_discovery"] == 1500
+    for record, key, value, error in (
+        (oracle["historical"], "missing_originals", 0, "control"),
+        (work, "ranked", "changed", "proof"),
+        (work, "learner", None, "proof"),
+        (arms["sqlite"], "revision", "other", "proof"),
+        (copies[0], "shared", 100, "recovery pair"),
+        (copies[1], "additional", 0, "recovery pair"),
+    ):
+        previous = record[key]
+        record[key] = value
+        with pytest.raises(ValueError, match=error):
+            measure()
+        record[key] = previous

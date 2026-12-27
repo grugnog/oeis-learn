@@ -473,3 +473,31 @@ def test_diagnostic_failures_and_expiry_cannot_change_the_next_update(tmp_path):
         for key in ("receipts", "qualification", "feedback", "counters", "reviews", "steps", "learner"):
             with pytest.raises(AssertionError):
                 compare(reference["semantic"], dict(replay["semantic"], **{key: None}))
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_streamed_control_matches_expanded_importer(catalog, tmp_path, missing):
+    from contextlib import closing
+    import sqlite3
+
+    from fixtures.format6 import stopped
+    from oeis_learn import review
+    from scripts import evidence_pilot as pilot
+
+    old = stopped(catalog, tmp_path, shared=65) if not missing else stopped(catalog, tmp_path)
+    if missing:
+        with closing(sqlite3.connect(old.state/"history/lineage.sqlite")) as db, db:
+            db.execute("DELETE FROM rewrites WHERE rowid=1")
+    count = 5 if missing else 65
+    ordered, _ = pilot._oracle(tmp_path, count)
+    destination = tmp_path/"expanded"
+    full = migration.migrate(old.state, old.catalog, destination, workers=1)
+    assert full["historical"]["missing_originals"] == int(missing)
+    migration.migrate(old.state, old.catalog, destination, full["digest"], workers=1)
+    with migration._read(destination) as source:
+        ranked, _ = pilot._ordered(review.sources(source.db, "both"))
+
+    # Neither layout is a dependency of the comparison control.
+    pins = pilot.streamed_control(tmp_path, count)
+    assert pins == dict(ordered=ordered, expected=full["expected"], historical=full["historical"], ranked=ranked)
+    with pytest.raises(ValueError, match="count"):
+        pilot.streamed_control(tmp_path, count+1)
