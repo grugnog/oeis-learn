@@ -7,7 +7,7 @@ import shutil
 import sqlite3
 import tempfile
 
-from . import _native, archive_reader, migration_capacity, state
+from . import _native, archive_reader, checkpoint_pages, migration_capacity, state
 from .migration_io import locked_directory, write_marker
 
 
@@ -16,6 +16,10 @@ def _inventory(root):
     directories = [root]
     while directories:
         for path in directories.pop().iterdir():
+            # Local diagnostic examples are never a portable dependency.
+            # Skip the name itself, without opening or following its target.
+            if path == root / "attempt-samples":
+                continue
             if path.is_symlink() or not (path.is_dir() or path.is_file()):
                 raise ValueError("indirect or special file in stopped save")
             if path.is_dir():
@@ -34,25 +38,6 @@ def _pinned(root):
         return set()
     with closing(archive_reader.immutable_image(inbox)) as db:
         return {generation for generation, in db.execute("SELECT DISTINCT generation FROM request_scope")}
-
-
-def _verify(points):
-    markers = points._records()
-    if not markers:
-        raise ValueError("missing stopped checkpoints")
-    rows = {}
-    for i, marker in enumerate(markers):
-        generation = int(marker.name[:16])
-        with points._select(generation, require_learner=i < 2) as (row, publisher, _, _):
-            if publisher.evidence is not None:
-                publisher.evidence.verify()
-            if i >= 2:
-                if points.learner_path(row).exists():
-                    points._load_learner(row)
-                else:
-                    points._read_compact(row, points.scoring_path(row))
-            rows[marker] = row
-    return rows
 
 
 def _digest(path):
@@ -97,7 +82,7 @@ def _copy(source, target, files, skip, guard):
 
 
 def repack(source, destination, *, page_size=None, fault=lambda phase: None):
-    """Rewrite both standalone work images without changing any logical generation."""
+    """Rewrite standalone images or preserve a sealed split inventory byte for byte."""
     source, dest = Path(source).absolute(), Path(destination).absolute()
     if (source.resolve() != source or dest.resolve() != dest or dest.exists() or dest.is_symlink()
             or dest.is_relative_to(source) or source.is_relative_to(dest)):
@@ -108,19 +93,23 @@ def repack(source, destination, *, page_size=None, fault=lambda phase: None):
     temp, sort = migration_capacity.scratch_paths(source, dest)
     guard = migration_capacity.Guard(dict(work=dest.parent, temp=sort, python_temp=temp))
     old = state.RecoveryPoints(source)
-    with archive_reader.stopped(source, current=True), tempfile.TemporaryDirectory(dir=dest.parent) as folder:
+    with (archive_reader.stopped(source, current=True), checkpoint_pages.pin(old.root),
+          tempfile.TemporaryDirectory(dir=dest.parent) as folder):
         files = _inventory(source)
-        records = _verify(old)
-        # Older compressed images keep their original addresses and parent chain.
-        recent = list(records)[:2]
+        records = dict(reversed(old.verified_history()[0]))
+        # An ongoing transition may have a split head and a standalone
+        # fallback. Keep both addresses, including the sealed parent pointer.
+        recent = [] if any("ranges" in row for row in records.values()) else list(records)[:2]
         images = {old.root/records[m]["work"] for m in recent}
         if len(images) != len(recent) or any(not p.is_file() for p in images):
             raise ValueError("expected independent standalone checkpoints")
         cut = Path(folder)/"cut"
         new = state.RecoveryPoints(cut)
         new.root.mkdir(parents=True)
-        pinned = _pinned(source)
+        pinned = _pinned(source) if recent else set()
         _copy(source, cut, files, images.union(recent), guard)
+        if not recent:
+            fault("image")
         changed = {}
         for marker in reversed(recent):
             row = records[marker].copy()
@@ -143,13 +132,21 @@ def repack(source, destination, *, page_size=None, fault=lambda phase: None):
             write_marker(part, row)
             part.rename(new.root/f'{row["generation"]:016d}-{new.digest(part)}.commit')
             fault("image")
-        if len(_verify(new)) != len(records):
-            raise ValueError("missing repacked generations")
-        for directory, _, _ in os.walk(cut, topdown=False):
+        verified = _inventory(cut)
+        directories = {cut}
+        for file in verified:
+            directories.update(cut / path for path in file.parents)
+        for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
             state.fsync_directory(directory)
+        with checkpoint_pages.pin(new.root):
+            if len(new.verified_history()[0]) != len(records):
+                raise ValueError("missing repacked generations")
+        if not recent and verified != files:
+            raise ValueError("changed split recovery inventory")
         fault("verified")
         with locked_directory(dest.parent):
-            if dest.exists() or dest.is_symlink() or files != _inventory(source):
+            if (dest.exists() or dest.is_symlink() or files != _inventory(source)
+                    or verified != _inventory(cut)):
                 raise ValueError("changed source or repack destination")
             cut.rename(dest)
             state.fsync_directory(dest.parent)

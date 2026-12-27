@@ -352,6 +352,10 @@ def _phases(image, assets, learner, prompts, staged, *, journal=0):
     """Additional bytes relative to OLD. A rename never needs a second copy."""
     stage = image + learner + prompts if staged else 0
     installed = 2*image + learner + prompts + assets
+    # The very next save creates the fallback pair. Later rotations must
+    # retain that pair until the replacement commit is durable. Allow one
+    # full range rewrite plus the scoring export before retiring old files.
+    rotation = installed + 2*(image + learner) + journal
     # Keep the last resumable image until the independent working copy
     # has become the durable stage. The rename incurs no third image.
     private = image if staged else 0
@@ -363,6 +367,8 @@ def _phases(image, assets, learner, prompts, staged, *, journal=0):
         "rollback_copy": dict(stage=stage, work=installed),
         "restore": dict(stage=stage, work=installed+image, temp=image, python_temp=image),
         "next_save": dict(stage=stage, work=installed+image+learner+journal),
+        "rotation": dict(stage=stage, work=rotation),
+        "maintenance": dict(stage=stage, work=rotation+image+learner, python_temp=image),
     }
     if not staged:
         steps["apply_rebuild"] = dict(work=image+prompts+journal, temp=2*image)
@@ -392,14 +398,28 @@ def _status(values):
     return next((s for s in ("insufficient", "unknown") if s in values), "fit")
 
 
+def _pinned_assets(source):
+    """Existing pins already reduce free space. A rollback copies each name."""
+    seen, pins, copies = set(), Counter(), {}
+    for name in source.assets:
+        info = (source.root/name).stat()
+        where = info.st_dev, info.st_ino
+        if where not in seen:
+            seen.add(where)
+            pins[str(info.st_dev)] += info.st_blocks * 512
+        copies[name] = info.st_size
+    return copies, pins
+
+
 def assess(source, catalog, guard, *, staged, hours=24):
     """Return planning scenarios, never a migration receipt or an approval."""
     from . import _native, evidence, matching
+    from .tested import encode
 
     start = time.monotonic()
     matching._inputs(catalog)
     revision = _native.CatalogReader(str(catalog)).revision
-    assets = {name: (source.root / name).stat().st_size for name in source.assets}
+    assets, pins = _pinned_assets(source)
     rollback = sum(assets.values())
     scratch_dir = Path(tempfile.gettempdir()).resolve()
     # Never create scratch files in the catalog or either source. Leave
@@ -422,7 +442,15 @@ def assess(source, catalog, guard, *, staged, hours=24):
     templates = sample["template_bytes"] + 32*sample["templates"]
     central = 2*MIB + 2*templates + count * (2*sample["mean"] + overhead + 4096)
     upper = 8*MIB + 4*templates + count * (6*sample["largest"] + overhead + 16384)
-    learner = learner_size(source)
+    # Exact historical keys survive the transition. The old bundle is
+    # already charged, so add the observer only when seeding a new one.
+    observer = source.converted or source.bundle["random_proposals"]
+    registers = len(observer.get("template_variety", b""))
+    receipt = len(encode(source.reporting)) if source.reporting else 0
+    sample["reporting"] = dict(method=observer.get("template_method", "exact"),
+                               historical_key_bytes=sample["template_bytes"], estimator_bytes=registers,
+                               transition_bytes=receipt)
+    learner = learner_size(source) + (registers if source.converted else 0) + receipt
     if source.publisher:
         central = max(central, sample["source_image_bytes"])
         upper = max(upper, 4*sample["source_image_bytes"])
@@ -455,20 +483,24 @@ def assess(source, catalog, guard, *, staged, hours=24):
     for device, volume in guard.volumes.items():
         by_phase = {name: group.get(device, {}) for name, group in phases.items()}
         free = margins[device]
-        peaks = {name: max((n for phase, n in row.items() if phase != "next_save"), default=0)
+        peaks = {name: max((n for phase, n in row.items()
+                            if phase not in ("next_save", "rotation", "maintenance")), default=0)
                  for name, row in by_phase.items()}
         saves = {name: row.get("next_save", 0) for name, row in by_phase.items()}
+        maintenance = {name: max(row.get("rotation", 0), row.get("maintenance", 0))
+                       for name, row in by_phase.items()}
         # A read-only source on a separate full volume needs no new allocation.
         can_write = bool(peaks["upper"] or saves["upper"])
         volumes[device] = dict(**volume, phases=by_phase, event_budgets=budgets.get(device, {}),
                                conversion_bytes=peaks, next_save_bytes=saves,
+                               source_pinned_bytes=pins[device], maintenance_bytes=maintenance,
+                               maintenance_margin_bytes=free-maintenance["upper"],
                                margin_bytes=free-peaks["upper"], next_save_margin_bytes=free-saves["upper"],
                                conversion=verdict(peaks["lower"], None if reasons else peaks["upper"], free) if can_write else "fit",
                                next_save=verdict(saves["lower"], None if reasons else saves["upper"], free) if saves["upper"] else "fit")
-    limiting = min(volumes, key=lambda d: volumes[d]["initial_free"] - volumes[d]["reserve"]
-                   - volumes[d]["next_save_bytes"]["lower"] if volumes[d]["next_save_bytes"]["upper"] else math.inf)
-    training = horizon(volumes[limiting]["initial_free"]-volumes[limiting]["reserve"],
-                       volumes[limiting]["next_save_bytes"]["lower"], None, hours=hours)
+    limiting = min(volumes, key=lambda d: margins[d] - volumes[d]["maintenance_bytes"]["lower"]
+                   if volumes[d]["maintenance_bytes"]["upper"] else math.inf)
+    training = horizon(margins[limiting], volumes[limiting]["maintenance_bytes"]["lower"], None, hours=hours)
     training.update(reason="need comparable post-install allocation, rotation and burst measurements",
                     limiting_scenario_device=limiting)
     blocked = blockers(source)

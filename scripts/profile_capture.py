@@ -196,7 +196,14 @@ def locked(state, catalog, out):
                 raise ValueError("Profile already running") from exc
             if any(p.is_symlink() for p in out.rglob("*")):
                 raise ValueError("Redirected output")
-            yield
+            # The host can hold the same inventory lock as the learner
+            # without importing its native extension or torch.
+            inventory = os.open(state / "recovery", os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(inventory, fcntl.LOCK_SH)
+                yield
+            finally:
+                os.close(inventory)
         finally:
             os.close(fd)
 
@@ -600,7 +607,7 @@ def _review_pins(points, head):
     points.head = head
     session = SimpleNamespace(points=points, generation=head["generation"])
     pins = set()
-    with (checkpoint_pages.readable(points.root / head["work"]) as image,
+    with (checkpoint_pages.readable(points.root / head["work"], header=head.get("ranges")) as image,
           closing(archive_reader.immutable_image(image)) as db):
         epoch, = db.execute("SELECT epoch FROM discovery_epoch").fetchone()
         jobs, scans = review.exists(db, "review_jobs"), review.exists(db, "review_scans")
@@ -619,7 +626,6 @@ def _review_pins(points, head):
 
 def committed_files(state, *, warnings=None):
     """Copy the selected pair and the work and ancestry needed by pending reviews."""
-    from oeis_learn import checkpoint_pages
     from oeis_learn.state import RecoveryPoints
 
     directory, prompts = state / "recovery", state / "prompts"
@@ -643,8 +649,7 @@ def committed_files(state, *, warnings=None):
         marker, = markers[generation]
         files.append(marker)
         if row is record or generation in pins:
-            work = directory / row["work"]
-            files.extend([work] if work.is_file() else checkpoint_pages.segments(work))
+            files.extend(points.work_paths(row))
             files.extend(points.evidence_paths(row))
             pins.discard(generation)
         if not pins:
@@ -681,7 +686,8 @@ def current_identity(state, record, *, verification=None):
     from oeis_learn import checkpoint_pages, archive_reader
 
     work = state / "recovery" / record["work"]
-    with checkpoint_pages.readable(work) as path, closing(archive_reader.immutable_image(path)) as db:
+    with (checkpoint_pages.readable(work, header=record.get("ranges")) as path,
+          closing(archive_reader.immutable_image(path)) as db):
         work_bytes = path.stat().st_size
         snapshot, epoch, generation = db.execute(
             "SELECT snapshot,epoch,generation FROM discovery_epoch").fetchone()

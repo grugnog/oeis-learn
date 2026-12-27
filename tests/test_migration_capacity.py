@@ -28,10 +28,31 @@ def test_cli_estimate_stays_read_only(stopped_publication, tmp_path, monkeypatch
     assert report["sample"]["events"] == report["sample"]["sampled"] == 5
     assert report["sample"]["distinct_layouts"] >= 2
     assert report["training"]["status"] == "unknown"
+    assert report["sample"]["reporting"]["method"] == "exact"
+    assert report["sample"]["reporting"]["estimator_bytes"] == 0
     assert report["conversion"] in {"fit", "insufficient", "unknown"}
     assert report["volumes"] and report["next_save"] in {"fit", "insufficient", "unknown"}
     with pytest.raises(SystemExit):
         main([*args, "--preview"])
+
+
+def test_estimated_reporting_keeps_old_keys_and_adds_registers(catalog, tmp_path):
+    from fixtures.format6 import stopped
+
+    old = stopped(catalog, tmp_path, optional=True)
+    args = old.state, old.catalog, tmp_path/"new"
+    options = dict(stage=tmp_path/"stage", estimate=True)
+    exact = migration.migrate(*args, **options)
+    estimated = migration.migrate(*args, **options, template_count="estimated")
+    method = estimated["sample"]["reporting"]
+    assert method["method"] == "hll-v1" and method["estimator_bytes"] > 0
+    assert method["historical_key_bytes"] == exact["sample"]["template_bytes"] > 0
+    device = str(tmp_path.stat().st_dev)
+    before, after = (report["volumes"][device] for report in (exact, estimated))
+    extra = method["estimator_bytes"] + method["transition_bytes"]
+    assert after["next_save_bytes"]["central"] - before["next_save_bytes"]["central"] == 3 * extra
+    assert after["source_pinned_bytes"] == sum((old.state/name).stat().st_blocks*512 for name in exact["assets"])
+    assert after["maintenance_bytes"]["central"] > after["next_save_bytes"]["central"]
 
 
 def test_sample_skips_holes_and_includes_skew():
@@ -285,6 +306,8 @@ def test_peak_charges_open_scratch_once_and_keeps_simultaneous_totals(tmp_path):
         with os.fdopen(os.dup(fd.fileno()), "wb"):
             removed = capture(root, os.getpid())[key]
             assert removed["deleted"] == allocated
+            assert removed["categories"]["open_deleted"]["allocated"] == allocated
+            assert sum(group["allocated"] for group in removed["categories"].values()) == removed["allocated"]
             assert removed["allocated"] == before["allocated"]
             assert removed["logical"] == before["logical"]
     assert capture(root, os.getpid())[key]["deleted"] == 0
@@ -297,3 +320,67 @@ def test_peak_charges_open_scratch_once_and_keeps_simultaneous_totals(tmp_path):
     assert result["copy"][key]["peak"]["allocated"] == cost*2
     assert result["restore"][key]["additional"] == 0
     assert result["restore"][key]["last"]["allocated"] == cost
+
+
+def test_split_checkpoint_inventory_charges_repeated_ranges_and_two_slots(catalog, tmp_path, monkeypatch):
+    from oeis_learn.evaluation import CurrentArchive
+    from scripts.evidence_pilot import _checkpoint_bytes
+
+    root = catalog({"A000001": [(i, i) for i in range(30)]})
+    base, stage = tmp_path/"state", tmp_path/"stage"
+    stage.mkdir()
+    (stage/"sealed").write_bytes(b"stage")
+    with CurrentArchive(root, base) as session:
+        points = session.points
+        points.split = True
+        session.db.execute("CREATE TABLE measurements(value BLOB)")
+        session.db.execute("CREATE INDEX measured ON measurements(value)")
+        session.db.execute("INSERT INTO measurements VALUES(zeroblob(360000))")
+        for _ in range(3):
+            session.publish({}, {}, lambda: 0)
+        original = type(points).work_paths
+        def repeated(instance, row):
+            paths = original(instance, row)
+            return [*paths, paths[-1]]
+        monkeypatch.setattr(type(points), "work_paths", repeated)
+        image = _checkpoint_bytes(base, stage, points.head)
+        assert image["image"] >= 720000
+        if image["indexes"] is not None:
+            assert image["indexes"]["measured"] >= 360000
+        assert image["stage"]["allocated"] == (stage/"sealed").stat().st_blocks*512
+        paths = points.work_paths(points.head)
+        assert len(paths) > len(set(paths))
+        assert image["allocated"]["image"] == sum(p.stat().st_blocks*512 for p in set(paths))
+        assert [row["generation"] for row in image["copies"]] == [3, 2, 1]
+        assert image["copies"][0]["discovery"] == image["discovery_bytes"]
+        assert image["copies"][0]["slot"] != image["copies"][1]["slot"]
+        assert image["copies"][2]["shared"] > 0
+        assert sum(row["additional"] for row in image["copies"]) == image["recovery"]["allocated"]
+        fallback = points.learner_path(points.history()[-2][1])
+        saved = fallback.rename(tmp_path/"original")
+        fallback.hardlink_to(points.learner_path(points.head))
+        with pytest.raises(ValueError, match="dependent recovery pair"):
+            _checkpoint_bytes(base, stage, points.head)
+        saved.replace(fallback)
+        paths[-1].unlink()
+        with pytest.raises(ValueError, match="range"):
+            _checkpoint_bytes(base, stage, points.head)
+
+
+def test_capacity_keeps_both_copies_during_maintenance_and_rotation():
+    from scripts.profile_report import growth_forecast
+
+    data = capacity._phases(100, 20, 4, 5, True, journal=10)
+    # Stage, live file, two recovery images and the in-progress replacement
+    # coexist until verification. Keep the prior learner images as well.
+    assert data["rotation"]["stage"] == 109
+    assert data["rotation"]["work"] >= 4*100 + 20 + 3*4 + 5 + 10
+    assert data["maintenance"]["work"] >= data["rotation"]["work"]
+    rows = []
+    for i in range(2):
+        row = dict(growth=4, transient=6, per_unit={"active_hours": None}, free=100,
+                   residual=0, categories={"stage": 4})
+        rows.append(dict(run="r", build="b", policy="p", catalog="c", layout="sqlite", mix="m",
+                         start=i, end=i+1, volumes={"d": row}))
+    assert growth_forecast(rows, {"d": 0})["status"] == "unknown"
+    assert growth_forecast(rows, {"d": 91})["status"] == "insufficient"

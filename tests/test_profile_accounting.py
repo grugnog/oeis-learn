@@ -701,3 +701,105 @@ def test_checked_layout_sample_follows_results_and_reports_only_counts(tmp_path)
     (tmp_path / "archive.sqlite-wal").write_bytes(b"pending")
     with pytest.raises(ValueError, match="standalone"):
         profile_storage.stopped_databases(tmp_path, layouts=True)
+
+
+def test_retention_charges_pins_once_even_across_roles(tmp_path):
+    from scripts.profile_report import storage_cut, storage_interval
+
+    state, stage = tmp_path/"state", tmp_path/"stage"
+    for directory in (stage, state/"recovery"/"pages"/"replica-0", state/"attempt-samples", state/"history"):
+        directory.mkdir(parents=True)
+    files = [state/"current.sqlite", state/"current.sqlite-wal", state/"history"/"old",
+             state/"attempt-samples"/"example", state/"recovery"/"pages"/"replica-0"/"part",
+             stage/"retained"]
+    for i, path in enumerate(files, 1):
+        path.write_bytes(b"x" * (i*4096))
+    alias = stage/"shared"
+    alias.hardlink_to(files[4])
+    cost = [path.stat().st_blocks*512 for path in files]
+
+    def cut(n):
+        row = storage_cut(dict(state=state, stage=stage), pins=[files[4], alias, files[5]])
+        return dict(row, run="r", build="b", policy="p", catalog="c", layout="sqlite", mix="m",
+                    phase="retired", end_ns=n, work=dict(saves=n, active_seconds=n))
+
+    first = cut(1)
+    device, = first["volumes"]
+    volume = first["volumes"][device]
+    assert volume["allocated"] == sum(cost)
+    assert volume["pinned"] == cost[4] + cost[5] and first["aliases"] == 1
+    assert volume["categories"]["attempt-samples"]["allocated"] == cost[3]
+    assert volume["categories"]["replica-0"]["allocated"] == cost[4]
+    files[0].rename(state/"attempt-samples"/"relabeled")
+    second = cut(2)
+    interval = storage_interval(first, second, {device: sum(cost) + 100})["volumes"][device]
+    assert interval["growth"] == 0 and interval["reclaimable"] is None
+    assert interval["classes"]["discovery"]["after"] == 0
+    assert interval["pinned"] == cost[4] + cost[5]
+    second["volumes"][device]["categories"]["stage"]["allocated"] += cost[4]
+    with pytest.raises(ValueError, match="inventory"):
+        storage_interval(first, second, {device: sum(cost) + 100})
+    with pytest.raises(ValueError, match="pin"):
+        storage_cut(dict(state=state), pins=[files[5]])
+    files[4].unlink()
+    with pytest.raises(ValueError, match="pin"):
+        cut(3)
+
+
+def test_observed_peak_preserves_baseline_through_retirement():
+    from scripts.storage_peak import peak_summary
+
+    def reading(start, peak, end, deleted):
+        return {"d": dict(first=dict(allocated=start, free=900), last=dict(allocated=end),
+                          peak=dict(allocated=peak), max_deleted=deleted, max_gap_s=.2, min_free=500)}
+
+    phases = dict(preview=reading(100, 270, 160, 0), install=reading(160, 300, 260, 22),
+                  save=reading(260, 420, 350, 10), replay=reading(350, 470, 340, 5))
+    result = peak_summary(phases)["d"]
+    assert result["conversion"] == 200 and result["next_save"] == 320
+    assert result["through_replay"] == 370 and result["max_deleted"] == 22
+    assert result["phases"]["save"] == 320 and result["peak_device_delta"] == 400
+    phases["save"]["d"]["peak"]["allocated"] = 270
+    with pytest.raises(ValueError, match="peak"):
+        peak_summary(phases)
+
+
+def test_installed_sizing_reduces_legacy_and_current_cuts(tmp_path):
+    import json
+    from scripts.profile_storage import fingerprint
+    from scripts.storage_peak import SAMPLES, summarize
+
+    for case in SAMPLES:
+        n = 30 if case == "reuse" else 10
+        files = [dict(device=1, inode=2, role="archive", allocated=n*100),
+                 dict(device=1, inode=3, role="lineage", allocated=100)]
+        graph = dict(events=n, missing=0, unreferenced={}, history=1)
+        source = dict(format=6, graph=graph, files=files)
+        source["inventory"] = fingerprint(source)
+        arms = {}
+        for layout in ("sqlite", "parquet"):
+            amount = 500 if layout == "parquet" else 0
+            allocation = dict(image=n*75, segments=amount, commits=100)
+            first = dict(allocated=allocation, recovery=dict(allocated=4000), segment_count=amount//500,
+                         stage=dict(allocated=2100), installed=dict(allocated=5000))
+            if case == "reuse":
+                first["discovery_bytes"] = sum(allocation.values())
+            second = dict(stage=first["stage"], recovery=dict(allocated=8000),
+                          rollback=dict(allocated=1000), installed=dict(allocated=9100))
+            sample = {"disk": dict(first=dict(allocated=100, free=20000), last=dict(allocated=5000),
+                                   peak=dict(allocated=12000), max_deleted=300, min_free=5000, max_gap_s=.1)}
+            arms[layout] = dict(work=dict(events=n, ordered="verified"), first=first, second=second,
+                                readings=dict(preview=sample, save=sample))
+        path = tmp_path/f"{case}.json"
+        report = dict(case=case, source=source, events=n, oracle=dict(ordered="verified"), arms=arms)
+        path.write_text(json.dumps(report))
+    result = summarize(tmp_path)
+    assert result["marginal_per_event"]["sqlite"]["d10"] == 75
+    assert result["marginal_per_event"]["parquet"]["d6"] == 100
+    assert result["cases"]["balanced"]["parquet"]["d10"] == 1350
+    assert result["cases"]["reuse"]["sqlite"]["d6"] == 3100
+    assert result["cases"]["reuse"]["sqlite"]["peaks"]["disk"]["through_replay"] == 11900
+    arms["parquet"]["first"]["segment_count"] = 0
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="allocation"):
+        summarize(tmp_path)

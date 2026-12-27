@@ -368,3 +368,99 @@ raise AssertionError('optimizer did not run')
         assert restored.writer.version == 1
         restored.update_learner(1)
         assert restored.writer.version == 2
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_recovery_defers_retirement_for_readers_and_partial_inventory(catalog, tmp_path, monkeypatch, split):
+    from oeis_learn.evaluation import CurrentArchive
+
+    root = catalog({"A000001": [(n, n) for n in range(30)]})
+    source = tmp_path/"source"
+    with CurrentArchive(root, source) as live:
+        points = live.points
+        points.split = split
+        live.publish({}, {}, lambda: 0)
+        first = points.head
+        live.publish({}, {}, lambda: 0)
+        with points.publication(1) as (_, owner), points.publication(2):
+            live.publish({}, {}, lambda: 0)
+            assert points.cleanup() is None
+            assert owner.verify() == first["inputs"]["roots"]
+            files = points.work_paths(first)
+            assert split or files == [points.root/first["work"]]
+    marker = points._records()[-1]
+    missing = marker.rename(tmp_path/"saved")
+    assert points.cleanup() is None and all(file.is_file() for file in files)
+    missing.rename(marker)
+    original = type(marker).iterdir
+
+    def interrupted(path):
+        for file in original(path):
+            yield file
+            if path == points.root:
+                raise InterruptedError("lost inventory")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(marker), "iterdir", interrupted)
+        assert points.cleanup() is None and all(file.is_file() for file in files)
+    assert points.cleanup() is not None
+    assert points.cleanup() == 0
+    if not split:
+        assert not files[0].exists()
+    assert points.record(1)[0] == first
+
+
+def test_split_repack_is_portable_and_excludes_diagnostics(catalog, tmp_path, monkeypatch):
+    import errno
+    from oeis_learn import repack, review, state
+    from oeis_learn.evaluation import CurrentArchive
+    from fixtures.admission import proposal
+    from fixtures.drivers import drain_checks
+
+    root = catalog({"A000001": [(n, n) for n in range(30)]})
+    source, destination = tmp_path/"source", tmp_path/"portable"
+    with CurrentArchive(root, source) as live:
+        live.points.split = True
+        live.enqueue([proposal()])
+        drain_checks(live)
+        live.refresh()
+        live.publish({}, {}, lambda: 0)
+    with CurrentArchive(root, source) as live:
+        review.checkpoint(live)
+        review.checkpoint(live)
+        originals = [live.points.record(n)[0] for n in (1, 2, 3)]
+        before = state.replay(root, source, "A000001", generation=1)
+    samples = source/"attempt-samples"
+    samples.mkdir()
+    (samples/"private").write_bytes(b"optional")
+    (samples/"redirect").symlink_to(tmp_path)
+    with monkeypatch.context() as patch:
+        def no_space(*args):
+            raise OSError(errno.ENOSPC, "full disk")
+
+        patch.setattr(repack.shutil, "copyfile", no_space)
+        with pytest.raises(OSError, match="full disk"):
+            repack.repack(source, destination)
+        assert not destination.exists() and (samples/"private").is_file()
+    repack.repack(source, destination)
+    source.rename(tmp_path/"offline")
+    assert not (destination/"attempt-samples").exists()
+    assert state.replay(root, destination, "A000001", generation=1) == before
+    points = RecoveryPoints(destination)
+    assert [points.record(n)[0] for n in (1, 2, 3)] == originals
+    markers = points._records()
+    missing = markers[-1].rename(tmp_path/"old")
+    with pytest.raises(ValueError, match="incomplete"):
+        repack.repack(destination, tmp_path/"bad")
+    missing.rename(markers[-1])
+    for damaged, expected in ((2, 3), (3, 2)):
+        marker = markers[3-damaged]
+        data = marker.read_bytes()
+        marker.write_bytes(b"broken")
+        assert points.record()[0]["generation"] == expected
+        assert points.cleanup() is None
+        marker.write_bytes(data)
+        learner = points.learner_path(originals[damaged-1])
+        held = learner.rename(tmp_path/"learner")
+        assert points.record()[0]["generation"] == expected
+        held.rename(learner)

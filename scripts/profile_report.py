@@ -1258,11 +1258,26 @@ def kineto(path, window):
 
 def storage_category(role, parts):
     """Assign one owner to each file. Keep the cheap HIP time series separate."""
+    if role == "trial":
+        # The installed sizing pilot uses private temporary parents for the
+        # stage and NEW. Preserve the source, catalog and scratch separately.
+        if len(parts) >= 3 and parts[1] in {"source", "catalog", "stage", "installed"}:
+            return storage_category("state" if parts[1] == "installed" else parts[1], parts[2:])
+        return "scratch" if parts[0] == "scratch" else "residual"
     first, name = parts[0], parts[-1]
     if role != "state":
         return role
+    if first == "recovery":
+        if len(parts) > 2 and parts[1] == "pages":
+            if name.endswith(".json"):
+                return "manifests"
+            return parts[2] if parts[2] in ("replica-0", "replica-1") else "ranges"
+        if name.endswith(".parquet"):
+            return "segments"
+        if name.endswith(".commit"):
+            return "commits"
     if first in {"recovery", "history", "cold", "models", "prompts", "visible-index",
-                 "operations", "progress", "records", "rollback", "stage"}:
+                 "operations", "progress", "records", "rollback", "stage", "attempt-samples"}:
         return first
     if name.endswith(("-wal", "-shm", "-journal")):
         return "sidecars"
@@ -1277,10 +1292,18 @@ def storage_category(role, parts):
     return "residual"
 
 
-def storage_cut(roots, work=None, *, seen=None):
+def storage_cut(roots, work=None, *, seen=None, pins=()):
     """Full stopped cut. First declared owner wins across overlapping roots."""
     seen, volumes = set() if seen is None else seen, {}
     aliases = links = vanished = allocated = logical = 0
+    # A pin is a constraint on release, never an additional allocation.
+    pinned = set()
+    for path in pins:
+        path = Path(path)
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("missing or indirect pinned file")
+        info = path.stat()
+        pinned.add((info.st_dev, info.st_ino))
 
     def fail(error):
         nonlocal vanished
@@ -1320,7 +1343,7 @@ def storage_cut(roots, work=None, *, seen=None):
                     except FileNotFoundError:
                         vanished += 1
                         continue
-                    volumes[device] = dict(categories={}, free=fs.f_bavail * fs.f_frsize,
+                    volumes[device] = dict(categories={}, free=fs.f_bavail * fs.f_frsize, pinned=0,
                                            logical=0, allocated=0, files=0)
                 volume = volumes[device]
                 category = storage_category(role, path.relative_to(root).parts)
@@ -1329,8 +1352,14 @@ def storage_cut(roots, work=None, *, seen=None):
                     row["files"] += 1
                     row["allocated"] += info.st_blocks * 512
                     row["logical"] += info.st_size
+                if identity in pinned:
+                    pinned.remove(identity)
+                    volume["pinned"] += info.st_blocks * 512
+                    group["pinned"] = group.get("pinned", 0) + info.st_blocks * 512
                 allocated += info.st_blocks * 512
                 logical += info.st_size
+    if pinned:
+        raise ValueError("pin outside the measured inventory")
     return dict(allocated=allocated, logical=logical, volumes=volumes, aliases=aliases,
                 symlinks=links, vanished=vanished, work=work or {},
                 per_unit={k: allocated/n if n and n > 0 else None for k, n in (work or {}).items()},
@@ -1355,17 +1384,28 @@ def storage_interval(before, after, peaks):
     for device, last in after["volumes"].items():
         first = before["volumes"][device]
         growth = last["allocated"] - first["allocated"]
+        if type(peaks.get(device)) is not int:
+            raise ValueError("missing device peak")
         transient = peaks[device] - max(last["allocated"], first["allocated"])
         if transient < 0:
             raise ValueError("missed observed peak")
         def sizes(cut):
-            return Counter({k: v["allocated"] for k, v in cut["categories"].items()})
-        delta = sizes(last)
-        delta.subtract(sizes(first))
+            values = Counter({k: v["allocated"] for k, v in cut["categories"].items()})
+            if (any(type(n) is not int or n < 0 for n in values.values())
+                    or values.total() != cut["allocated"]
+                    or sum(v.get("pinned", 0) for v in cut["categories"].values()) != cut.get("pinned", 0)
+                    or any(not 0 <= v.get("pinned", 0) <= v["allocated"] for v in cut["categories"].values())):
+                raise ValueError("inconsistent allocation or pin inventory")
+            return values
+        old, new = sizes(first), sizes(last)
+        classes = {k: dict(before=old[k], after=new[k]) for k in sorted(old.keys() | new.keys())}
+        delta = new.copy()
+        delta.subtract(old)
         disposable = delta["tested"] + delta["executions"] + delta["cache"]
         # Cache growth does not imply returned blocks. Charge all retained
         # bytes until an actual retirement or eviction is observed.
         result["volumes"][device] = dict(growth=growth, categories=dict(delta), transient=transient,
+                                         classes=classes, pinned=last.get("pinned"),
                                          cache_growth=disposable, reclaimable=None, retained=growth,
                                          free=last["free"], residual=first["free"]-last["free"]-growth,
                                          per_unit={k: growth/n if n else None for k, n in work.items()})
@@ -1389,6 +1429,8 @@ def growth_forecast(intervals, reserves, hours=24):
         rates = [r["per_unit"]["active_hours"] for r in data]
         hourly = max(rates) if all(n and math.isfinite(n) and n > 0 for n in rates) else None
         rotation = max(r["transient"] for r in data)
+        if type(reserves.get(device)) is not int or reserves[device] < 0:
+            raise ValueError("invalid device reserve")
         margin = end["free"] - reserves[device] - rotation
         next_save = margin - max(0, max(r["growth"] for r in data))
         crossing = 0 if next_save < 0 else margin / hourly if hourly else None

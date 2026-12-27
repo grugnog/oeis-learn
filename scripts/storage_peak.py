@@ -13,7 +13,7 @@ import tempfile
 import time
 import tracemalloc
 
-from scripts.profile_report import storage_cut
+from scripts.profile_report import process, storage_cut
 from scripts.profile_storage import open_deleted
 
 
@@ -50,11 +50,15 @@ def capture(roots, pid):
     for proc in _family(pid):
         try:
             for info in open_deleted(proc, roots.values(), seen):
+                if str(info.st_dev) not in volumes:
+                    raise ValueError("unlinked file on an unobserved device")
                 row = volumes[str(info.st_dev)]
                 row["deleted"] += info.st_blocks * 512
-                row["allocated"] += info.st_blocks * 512
-                row["logical"] += info.st_size
-                row["files"] += 1
+                group = row["categories"].setdefault("open_deleted", dict(files=0, logical=0, allocated=0))
+                for item in (row, group):
+                    item["allocated"] += info.st_blocks * 512
+                    item["logical"] += info.st_size
+                    item["files"] += 1
         except (FileNotFoundError, ProcessLookupError):
             continue
     return volumes
@@ -66,11 +70,14 @@ def _sample(roots, pid, pipe):
     rows = {}
     phase = None
     previous = time.monotonic()
+    written = None
     while True:
         transition = phase is None or pipe.poll(.01)
         requested = pipe.recv() if transition else phase
         snapshot = capture(roots, pid)
         now = time.monotonic()
+        if transition:
+            current = process(pid)[-1].get("write_bytes")
         for label in ([phase, requested] if transition else [phase]):
             if label is None:
                 continue
@@ -86,6 +93,12 @@ def _sample(roots, pid, pipe):
                 if sample["allocated"] > r["peak"]["allocated"]:
                     r["peak"] = sample
                 r["additional"] = r["peak"]["allocated"] - r["first"]["allocated"]
+                if transition and label == phase:
+                    # /proc reports writes by process, with no device split.
+                    r["process_written_bytes"] = (current-written if current is not None and written is not None
+                                                   and current >= written and len(snapshot) == 1 else None)
+        if transition:
+            written = current
         previous = now
         if requested is None:
             break
@@ -212,7 +225,8 @@ def trial(root, case):
         for name in ("first", "second", "verify_repack"):
             mark(name)
             points = state.RecoveryPoints(source)
-            images.append([(points.root / points._marker(m)["work"]).stat().st_size for m in points._records()])
+            images.append([row["ranges"]["bytes"] if "ranges" in row else (points.root/row["work"]).stat().st_size
+                           for _, row in reversed(points.history())])
             if name != "verify_repack":
                 dest = roles[name]/"save"
                 repack(source, dest)
@@ -273,20 +287,102 @@ def sample(root, case):
     results = {}
     for arm in pilot.ARMS:
         print(f"{case} {arm} | checking {count} events against the frozen control", file=sys.stderr, flush=True)
-        with observe({"work": root}) as (mark, readings):
+        with observe({"trial": root}) as (mark, readings):
             result = pilot._installed(root, {str(count): pins}, arm, count, pilot.SEED, settings, mark=mark)
-        results[arm] = dict(result, readings=readings)
+        results[arm] = dict(result, readings=readings, peaks=peak_summary(readings))
     pilot.match(*results.values())
     if profile.format6_inventory(old.state)["source"] != inventory["source"]:
         raise ValueError("format-6 source changed during comparison")
     return dict(design, arms=results)
 
 
+def peak_summary(readings):
+    """Compare simultaneous samples with the same initial cut, never a sum of phase maxima."""
+    initial = readings["preview"]
+    if any(group.keys() != initial.keys() for group in readings.values()):
+        raise ValueError("changed peak devices")
+    results = {}
+    for device, start in initial.items():
+        rows = {phase: group[device] for phase, group in readings.items()}
+        base = start["first"]["allocated"]
+        peaks = {}
+        for name, row in rows.items():
+            total = row["peak"]["allocated"]
+            if total < max(row["first"]["allocated"], row["last"]["allocated"]):
+                raise ValueError("inconsistent peak sample")
+            peaks[name] = total - base
+        conversion = max(n for name, n in peaks.items() if name not in ("save", "replay"))
+        results[device] = dict(phases=peaks, conversion=conversion, next_save=peaks["save"],
+                               through_replay=max(peaks.values()), initial=base,
+                               peak_device_delta=start["first"]["free"]-min(r["min_free"] for r in rows.values()),
+                               max_deleted=max(r["max_deleted"] for r in rows.values()),
+                               max_gap_s=max(r["max_gap_s"] for r in rows.values()))
+    return results
+
+
+def summarize(directory):
+    """Reduce matched installed diagnostics, including the original pre-range sizing files."""
+    from scripts.profile_storage import fingerprint
+
+    cases = {}
+    for case in SAMPLES:
+        report = json.loads((directory/f"{case}.json").read_text())
+        source, arms, n = report["source"], report["arms"], report["events"]
+        if (report["case"] != case or source["format"] != 6 or source["graph"]["events"] != n or not n
+                or source["graph"]["missing"] or source["graph"]["unreferenced"]
+                or set(arms) != {"sqlite", "parquet"}
+                or source["inventory"] != fingerprint({k: v for k, v in source.items() if k != "inventory"})
+                or arms["sqlite"]["work"] != arms["parquet"]["work"]
+                or arms["sqlite"]["work"]["events"] != n
+                or arms["sqlite"]["work"]["ordered"] != report["oracle"]["ordered"]):
+            raise ValueError("unmatched installed comparison")
+        files = source["files"]
+        roles = ["archive", "lineage"] if source["graph"]["history"] else ["archive"]
+        if (len({(f["device"], f["inode"]) for f in files}) != len(files)
+                or sorted(f["role"] for f in files) != roles):
+            raise ValueError("missing or duplicated source charge")
+        d6 = sum(f["allocated"] for f in files)
+        cases[case] = {}
+        for arm, row in arms.items():
+            first, second = row["first"], row["second"]
+            # The first installed cut has exactly one marker and its own
+            # shards. Older captures have no per-generation inventory.
+            allocation = first["allocated"]
+            d10 = sum(allocation.values())
+            if (set(allocation) != {"image", "segments", "commits"}
+                    or any(type(v) is not int or v < 0 for v in allocation.values())
+                    or not allocation["image"] or not allocation["commits"]
+                    or bool(allocation["segments"]) != bool(first["segment_count"])
+                    or not 0 < d10 <= first["recovery"]["allocated"] or d6 <= 0
+                    or d10 != first.get("discovery_bytes", d10)
+                    or bool(first["segment_count"]) != (arm == "parquet")
+                    or first["stage"] != second["stage"]):
+                raise ValueError("inconsistent installed allocation")
+            cases[case][arm] = dict(events=n, d6=d6, d10=d10, extra=0, source_per_event=d6/n,
+                                    target_per_event=d10/n, extra_per_event=0, raw=d10/d6, adjusted=d10/d6,
+                                    stage=first["stage"]["allocated"], installed=first["installed"]["allocated"],
+                                    after_save=second["installed"]["allocated"], recovery=second["recovery"]["allocated"],
+                                    rollback=second["rollback"]["allocated"], peaks=peak_summary(row["readings"]))
+    marginal = {}
+    for arm, last in cases["reuse"].items():
+        first = cases["balanced"][arm]
+        growth = last["events"] - first["events"]
+        if growth <= 0:
+            raise ValueError("expected a larger reuse cut")
+        marginal[arm] = {k: (last[k]-first[k])/growth for k in ("d6", "d10", "installed", "after_save")}
+    return dict(basis="Gross synthetic cuts, zero fixed deductions or evidence credit, sampled peaks only",
+                cases=cases, marginal_per_event=marginal)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--summarize", action="store_true", help="read three existing installed sizing cuts")
     parser.add_argument("--cases", nargs="+", choices=("64", "640", "distinct", *SAMPLES), default=["64", "640", "distinct"])
     args = parser.parse_args()
+    if args.summarize:
+        print(json.dumps(summarize(args.output), indent=2))
+        return
     if len(set(args.cases)) != len(args.cases):
         parser.error("use each case once per private directory")
     output = args.output.resolve()

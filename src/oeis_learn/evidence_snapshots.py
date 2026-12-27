@@ -128,32 +128,71 @@ def save(source, directory, digest, *, fault=lambda point: None):
             os.replace(tmp/"seal", marker)
             state.fsync_directory(root)
             fault("installed")
-            # Retire superseded receipts before reclaiming any of their objects.
+            result = dict(generation=generation, slot=slot, copied=copied, reused=reused,
+                          marker_bytes=marker.stat().st_size)
+            # A missing or invalid inventory can never authorize reclamation.
+            # Finish the entire walk before the first destructive operation.
+            keep.update(paths.values())
+            try:
+                if _commits(root, writing=True) != [marker, *commits]:
+                    return result
+                for item in [marker, *commits]:
+                    with _newest(root, [item])[-1]:
+                        pass
+                obsolete = [part for part in root.iterdir() if part not in keep and OBJECT.fullmatch(part.name)]
+                if any(p.is_symlink() or not p.is_file() or p.stat().st_nlink != 1 for p in obsolete):
+                    return result
+            except (OSError, ValueError):
+                return result
+            fault("before_retire")
             for old in commits:
                 if old not in keep:
                     old.unlink()
             state.fsync_directory(root)
-            keep.update(paths.values())
-            for part in root.iterdir():
-                if part not in keep and OBJECT.fullmatch(part.name):
-                    part.unlink()
+            fault("retired")
+            for part in obsolete:
+                part.unlink()
             state.fsync_directory(root)
-            return dict(generation=generation, slot=slot, copied=copied, reused=reused,
-                        marker_bytes=marker.stat().st_size)
+            return result
 
 
 def inventory(db):
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='evidence_session'").fetchone():
         return None
-    raw, = db.execute("SELECT data FROM evidence_inventory WHERE id=1").fetchone()
+    saved = db.execute("SELECT data FROM evidence_inventory WHERE id=1").fetchone()
+    session = db.execute("SELECT domain,pins,layout,completed FROM evidence_session").fetchone()
+    if not saved or not session:
+        raise ValueError("missing installed evidence inventory")
+    raw, = saved
     report = json.loads(raw)
-    domain, pins, layout, complete = db.execute(
-        "SELECT domain,pins,layout,completed FROM evidence_session").fetchone()
+    domain, pins, layout, complete = session
     if (domain != store.DOMAIN or layout not in ("parquet", "sqlite") or complete != 1
             or layout != report["layout"] or sha256(pins).hexdigest() != report["pins"]
             or encode(report) != raw):
         raise ValueError("inconsistent installed evidence inventory")
+    # Ordinals are unique integer primary keys. Count plus both ends proves
+    # that the indexed archive covers precisely 1..N before the live tail.
+    events = report["events"]
+    bounds = db.execute("""SELECT (SELECT count(*) FROM evidence_occurrences),
+        (SELECT coalesce(min(ordinal),0) FROM evidence_occurrences),
+        (SELECT coalesce(max(ordinal),0) FROM evidence_occurrences),
+        (SELECT count(*) FROM evidence_blocks)""").fetchone()
+    if type(events) is not int or bounds != (events, int(events > 0), events, report["blocks"]):
+        raise ValueError("changed sealed evidence boundary")
     return report
+
+
+def tail(db):
+    """Pin live cursor positions in the same frozen image as sealed ordinals."""
+    # All four rowid lookups use the rightmost index leaf. Full evidence
+    # payloads remain authenticated by the ordered ranges and work digest.
+    receipts, verdicts, comparisons, rewrites, steps = db.execute("""
+        SELECT (SELECT coalesce(max(rowid),0) FROM proposals_seen),
+               (SELECT coalesce(max(rowid),0) FROM recipient_verdicts),
+               (SELECT coalesce(max(rowid),0) FROM comparison_log),
+               (SELECT coalesce(max(rowid),0) FROM rewrite_decisions),
+               (SELECT step FROM learning_state)""").fetchone()
+    return dict(receipts=receipts, verdicts=verdicts, comparisons=comparisons, rewrites=rewrites, steps=steps)
 
 
 def open_installed(db, root, record):
@@ -161,6 +200,10 @@ def open_installed(db, root, record):
     if report is None or record.get("evidence", {}).get("digest") != sha256(encode(report)).hexdigest():
         raise ValueError("missing or changed installed evidence")
     paths = _paths(root, report, record["evidence"]["slot"])
+    if "ranges" in record or "through" in record["evidence"]:
+        through = record["evidence"].get("through")
+        if type(through) is not int or through != report["events"]:
+            raise ValueError("changed sealed evidence boundary")
     return store.Reader.embedded(db, root, report, paths)
 
 
@@ -175,5 +218,6 @@ def pair(db, root, head, reader, record, tmp):
     # alternate from the actual parent, never from the marker number.
     slot = 1-head["evidence"]["slot"] if head else 0
     paths = _paths(root, report, slot)
-    _copy(reader.groups.files, paths, report, tmp)
-    record["evidence"] = dict(slot=slot, digest=digest)
+    copied = _copy(reader.groups.files, paths, report, tmp)
+    record["evidence"] = dict(slot=slot, digest=digest, through=report["events"])
+    return copied

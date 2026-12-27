@@ -1,6 +1,6 @@
 """Counterbalanced CPU diagnostics on disposable format-6 cuts. No release decisions."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 import hashlib
 import json
@@ -16,6 +16,7 @@ import time
 from oeis_learn import _native, evidence_store as store, evidence_snapshots as snapshots
 from oeis_learn.tested import encode
 from scripts import profile_storage as profile
+from scripts.profile_report import storage_cut
 
 ARMS = ("sqlite", "parquet")
 GROWTH = (261, 271, 281, 291, 301)
@@ -33,8 +34,10 @@ def _clock(times, name):
 
 
 def _space(root):
-    stats = [p.stat() for p in root.rglob("*") if p.is_file()]
-    return dict(length=sum(s.st_size for s in stats), allocated=sum(512*s.st_blocks for s in stats))
+    cut = storage_cut({"work": root})
+    if cut["symlinks"] or cut["vanished"]:
+        raise ValueError("incomplete evidence inventory")
+    return dict(length=cut["logical"], allocated=cut["allocated"])
 
 
 def _ordered(records, cuts=()):
@@ -213,29 +216,102 @@ def _trial(root, inputs, arm, n, seed, settings):
                     revision=_native.build_revision())
 
 
+def _recovery_copies(points, head):
+    """Walk newest first. Shared references in older generations cost nothing twice."""
+    copies, pins, seen = [], set(), set()
+    for marker, row in reversed(points.history()):
+        if not copies and any(row.get(k) != head.get(k) for k in ("generation", "work", "ranges", "evidence")):
+            raise ValueError("changed inventory head")
+        work = set(points.work_paths(row))
+        assets = set(points.evidence_paths(row))
+        learner = points.learner_path(row) if len(copies) < 2 else points.scoring_path(row)
+        classes = dict(image=work, segments=assets, commits={marker}, learner={learner})
+        amounts = Counter()
+        shared = 0
+        current = set()
+        for name, paths in classes.items():
+            for path in paths:
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError("missing recovery dependency")
+                info = path.stat()
+                identity = info.st_dev, info.st_ino
+                if identity in current or (len(copies) == 1 and identity in seen):
+                    raise ValueError("duplicated charge or dependent recovery pair")
+                current.add(identity)
+                pins.add(path)
+                size = info.st_blocks * 512
+                amounts[name] += size
+                if identity in seen:
+                    shared += size
+        seen.update(current)
+        copies.append(dict(generation=row["generation"], slot=row.get("ranges", {}).get("slot"),
+                           evidence_slot=row.get("evidence", {}).get("slot"),
+                           discovery=amounts.total()-amounts["learner"], allocated=dict(amounts),
+                           shared=shared, additional=amounts.total()-shared))
+    return copies, pins
+
+
 def _checkpoint_bytes(destination, stage, head):
-    """Count each resident file. Attribute pages only when dbstat is available."""
+    """Reconcile the decoded image, each independently readable copy and the entire cut."""
+    from oeis_learn import checkpoint_pages, state
+
+    points = state.RecoveryPoints(destination)
+    with checkpoint_pages.pin(points.root):
+        copies, pins = _recovery_copies(points, head) if "generation" in head else ([], set())
+        with checkpoint_pages.readable(points.root/head["work"], header=head.get("ranges")) as work:
+            pages, indexes, objects, reusable = _image_pages(work)
+            length = work.stat().st_size
+            stored = copies[0]["allocated"]["image"] if copies else work.stat().st_blocks*512
+        roots = {"state": destination}
+        if stage is not None and (copies or stage.exists()):
+            roots["stage"] = stage
+        cut = storage_cut(roots, pins=pins)
+        if cut["symlinks"] or cut["vanished"]:
+            raise ValueError("incomplete installed inventory")
+
+    def subtotal(*names):
+        rows = [group for v in cut["volumes"].values() for k, group in v["categories"].items() if k in names]
+        return dict(length=sum(v["logical"] for v in rows), allocated=sum(v["allocated"] for v in rows))
+
+    staged = subtotal("stage")
+    installed = dict(length=cut["logical"]-staged["length"], allocated=cut["allocated"]-staged["allocated"])
+    recovery = subtotal("recovery", "segments", "commits", "ranges", "manifests", "replica-0", "replica-1")
+    residual = recovery["allocated"]-sum(row["additional"] for row in copies)
+    if residual < 0:
+        raise ValueError("recovery inventory overlaps other files")
+    segments = subtotal("segments")
+    # Preserve the historical fields. These count ALL resident shards and
+    # markers, so only the first cut can use their sum as a single image.
+    blocks = dict(image=stored, segments=segments["allocated"], commits=subtotal("commits")["allocated"])
+    return dict(objects=objects, installed=installed, stage=staged, rollback=subtotal("history", "rollback"),
+                recovery=recovery, tables=pages, indexes=indexes, image=length, reusable=reusable,
+                segments=segments["length"], segment_count=sum(
+                    v["categories"].get("segments", {}).get("files", 0) for v in cut["volumes"].values()),
+                allocated=blocks, copies=copies, discovery_bytes=copies[0]["discovery"] if copies else None,
+                working=subtotal("discovery", "sidecars"), diagnostics=subtotal("attempt-samples"),
+                unreferenced_recovery_bytes=residual if copies else None,
+                volumes=cut["volumes"])
+
+
+def _image_pages(work):
     from contextlib import closing
     import sqlite3
 
-    work = destination / "recovery" / head["work"]
-    with closing(sqlite3.connect(work.as_uri()+"?mode=ro&immutable=1", uri=True)) as db:
-        pages = None
+    with closing(sqlite3.connect(work.absolute().as_uri()+"?mode=ro&immutable=1", uri=True)) as db:
+        pages = indexes = None
         if db.execute("SELECT 1 FROM pragma_module_list WHERE name='dbstat'").fetchone():
-            pages = dict(db.execute("""SELECT coalesce(s.tbl_name,d.name),sum(d.pgsize)
-                FROM dbstat d LEFT JOIN sqlite_schema s ON s.name=d.name GROUP BY 1"""))
-        objects = {k: [n, size] for k, n, size in db.execute(
-            "SELECT kind,count(*),sum(length(payload)) FROM evidence_objects GROUP BY kind")}
-    recovery = destination / "recovery"
-    segments = [p.stat() for p in recovery.glob("*.parquet")]
-    # First image has one commit and one set of shards. At the next cut
-    # commits and shards include both generations. Keep the work file separate.
-    blocks = dict(image=work.stat().st_blocks, segments=sum(s.st_blocks for s in segments),
-                  commits=sum(p.stat().st_blocks for p in recovery.glob("*.commit")))
-    return dict(objects=objects, installed=_space(destination), stage=_space(stage), rollback=_space(destination/"history"),
-                recovery=_space(recovery), tables=pages, image=work.stat().st_size,
-                segments=sum(s.st_size for s in segments), segment_count=len(segments),
-                allocated={name: n*512 for name, n in blocks.items()})
+            pages, indexes = Counter(), {}
+            for name, table, kind, size in db.execute("""SELECT d.name,coalesce(s.tbl_name,d.name),s.type,sum(d.pgsize)
+                    FROM dbstat d LEFT JOIN sqlite_schema s ON s.name=d.name GROUP BY d.name"""):
+                pages[table] += size
+                if kind == "index":
+                    indexes[name] = size  # Included in the owning table's total.
+        objects = {}
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='evidence_objects'").fetchone():
+            objects = {k: [n, size] for k, n, size in db.execute(
+                "SELECT kind,count(*),sum(length(payload)) FROM evidence_objects GROUP BY kind")}
+        reusable = db.execute("PRAGMA freelist_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
+    return pages, indexes, objects, reusable
 
 
 def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None):

@@ -819,3 +819,199 @@ def test_missing_search_state_falls_back_but_pinned_scoring_survives(catalog, tm
     with closing(Run(root, path, "cpu", **options)) as restored:
         assert restored.archive.generation == restored.writer.version == 1
         assert restored.archive.rejected == status["recovery_warnings"]
+
+
+@pytest.mark.parametrize("broken", [0, 1])
+def test_five_split_checkpoints_independent_ranges_relocated_and_pinned(catalog, tmp_path, broken):
+    import shutil
+    from oeis_learn import checkpoint_pages, state
+    from fixtures.admission import proposal
+
+    root = catalog({ENTRY: [(i, i) for i in range(30)]})
+    base = tmp_path/"source"
+    with CurrentArchive(root, base) as session:
+        points = session.points
+        points.split = True
+        session.db.execute("CREATE TABLE immutable_data(value BLOB)")
+        session.db.execute("INSERT INTO immutable_data VALUES(randomblob(360000))")
+        for i in range(1, 6):
+            session.enqueue([proposal(i)])
+            drain_checks(session)
+            session.refresh()
+            session.publish({}, {}, lambda: 0)
+            assert points.head["ranges"]["slot"] == (i-1) % 2
+            assert points.head["tail"]["receipts"] == i
+        assert points.head["ranges"]["reused"] > 0
+        for i in range(1, 6):
+            row, _ = points.record(i)
+            assert not (points.root/row["work"]).exists()
+            with points.publication(i) as (_, publisher):
+                assert publisher.db.execute("SELECT count(*) FROM proposals_seen").fetchone() == (i,)
+    moved = tmp_path/"moved"
+    shutil.move(base, moved)
+    points = state.RecoveryPoints(moved)
+    recent = [points.record(generation)[0] for generation in (5, 4)]
+    assets = [list(checkpoint_pages.segments(points.root/row["work"])) for row in recent]
+    assert set(assets[0]).isdisjoint(assets[1])
+    assert all(p.stat().st_nlink == 1 for p in assets[0]+assets[1])
+    # Reading a sealed image pins its ranges while cleanup is attempted.
+    with checkpoint_pages.pin(points.root):
+        assert points.cleanup() is None
+    orphan = assets[0][1].with_name("b"*64)
+    orphan.write_bytes(b"uncommitted")
+    foreign = points.root/"pages"/"notes"
+    foreign.write_text("operator")
+    assert points.cleanup() == len(b"uncommitted")
+    assert not orphan.exists() and points.cleanup() == 0 and foreign.is_file()
+    assets[broken][1].write_bytes(b"damaged")
+    assert points.record()[0]["generation"] == (4 if not broken else 5)
+    assert points.cleanup() is None
+
+
+@pytest.mark.parametrize("point", ["before_range", "after_range", "manifest", "before_rotation",
+                                    "before_marker", "marker_synced"])
+def test_failed_range_write_does_not_advance_checkpoint(tmp_path, catalog, monkeypatch, point):
+    import errno
+    from oeis_learn import state
+
+    root = catalog({ENTRY: [(i, i) for i in range(30)]})
+    base = tmp_path/"state"
+    with CurrentArchive(root, base) as session:
+        points = session.points
+        points.split = True
+        for _ in range(2):
+            session.publish({}, {}, lambda: 0)
+        def fail(phase):
+            if phase == point:
+                raise OSError(errno.ENOSPC, "scratch full")
+
+        points.range_fault = fail
+        with pytest.raises(OSError, match="scratch full"):
+            session.publish({}, {}, lambda: 0)
+    points = state.RecoveryPoints(base)
+    assert points.record()[0]["generation"] == 2
+    assert points.record(1)[0]["generation"] == 1
+    assert points.cleanup() is not None and points.cleanup() == 0
+
+
+def test_identical_work_has_independent_manifests_and_verified_reuse(catalog, tmp_path):
+    from oeis_learn import checkpoint_pages
+    from oeis_learn.timing import CoordinatorTiming
+
+    root = catalog({ENTRY: [(n, n) for n in range(30)]})
+    timing = CoordinatorTiming("summary")
+    with CurrentArchive(root, tmp_path/"history", timing=timing) as session:
+        points = session.points
+        points.split = True
+        first, second, third = [session.save({}) for _ in range(3)]
+        assert first["work"] == second["work"] == third["work"]
+        a, b, c = map(points.work_paths, (first, second, third))
+        assert a == c and set(a).isdisjoint(b)
+        assert third["ranges"]["reused"] == sum(p.stat().st_size for p in set(c[1:]))
+        assert timing.counters["range_reused_bytes"] == third["ranges"]["reused"]
+        assert timing.counters["range_written_bytes"] == sum(p.stat().st_size for p in set(a[1:]+b[1:]))
+        assert {"archive_ranges", "verify_ranges", "range_sync"} <= timing.totals.keys()
+        assert points.cleanup() == 0
+        b[0].write_bytes(b"{}")
+        assert points.record()[0] == third
+        with pytest.raises(ValueError, match="manifest"):
+            checkpoint_pages.verify_cut(points.root/second["work"], second["ranges"])
+        assert points.cleanup() is None
+
+
+def test_partial_range_and_interrupted_cleanup_leave_both_commits(catalog, tmp_path, monkeypatch):
+    import errno
+    from oeis_learn import checkpoint_pages
+
+    root = catalog({ENTRY: [(i, i) for i in range(30)]})
+    with CurrentArchive(root, tmp_path/"trial") as session:
+        points = session.points
+        points.split = True
+        points.range_workers = 2
+        for _ in range(2):
+            session.publish({}, {}, lambda: 0)
+        session.db.execute("CREATE TABLE large_tail(payload BLOB)")
+        session.db.execute("INSERT INTO large_tail VALUES(randomblob(440000))")
+        stage = checkpoint_pages._stage_range
+
+        def truncate(path, data):
+            path.write_bytes(b"partial")
+            raise OSError(errno.ENOSPC, "partial segment")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(checkpoint_pages, "_stage_range", truncate)
+            with pytest.raises(OSError, match="partial segment"):
+                session.publish({}, {}, lambda: 0)
+        assert checkpoint_pages._stage_range is stage
+
+        def stop(phase):
+            if phase == "manifest":
+                raise InterruptedError("after sync")
+
+        points.range_fault = stop
+        with pytest.raises(InterruptedError):
+            session.publish({}, {}, lambda: 0)
+        assert points.record()[0]["generation"] == 2
+        assert points.record(1)[0]["generation"] == 1
+        unlink = Path.unlink
+
+        def interrupted(path, *args, **kwargs):
+            unlink(path, *args, **kwargs)
+            if path.parent.name == "replica-0":
+                raise InterruptedError("after unlink")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", interrupted)
+            assert points.cleanup() is None
+        assert points.cleanup() is not None and points.cleanup() == 0
+        assert points.record()[0]["generation"] == 2
+        assert points.record(1)[0]["generation"] == 1
+        points.range_fault = lambda phase: None
+        session.publish({}, {}, lambda: 0)
+        assert points.record()[0]["generation"] == 3
+
+
+def test_split_old_failure_and_first_step_survive_single_range_loss(tmp_path, catalog):
+    from random import Random
+    from fixtures.admission import proposal
+    from fixtures.drivers import FittedReplay
+    from oeis_learn import checkpoint_pages, compact, training_snapshot
+
+    root = catalog({ENTRY: [(i, i) for i in range(30)]})
+    path = tmp_path/"history"
+    failure = dict(proposal(90), assignment=None)
+    with FittedReplay(root, path) as live:
+        compact.enable_live_trial(live.db, receipts=True, steps=True)
+        points = live.points
+        points.split = True
+        live.enqueue([failure, proposal(1)])
+        drain_checks(live)
+        list(live.deliveries())
+        rows = []
+        for version in range(3):
+            view = live.publisher.training()
+            ticket, _ = view.sample_batch(Random(version), (1,), version)
+            assert view.apply(ticket, version, lambda: None)
+            rows.append(live.save({}))
+        step = training_snapshot.learning_step(live.db, 1)
+        blob, = live.db.execute("SELECT failed FROM proposals_seen WHERE failed IS NOT NULL").fetchone()
+        assert blob and step
+    for damaged, intact in ((2, 3), (3, 2)):
+        row = rows[damaged-1]
+        with points.publication(damaged) as (_, owner):
+            size, = owner.db.execute("PRAGMA page_size").fetchone()
+            pages = [n for n, in owner.db.execute("""SELECT rootpage FROM sqlite_schema
+                      WHERE name IN ('learning_steps','proposals_seen')""")]
+            assert len(pages) == 2
+        files = points.work_paths(row)[1:]
+        for page in pages:
+            component = files[(page-1) * size // checkpoint_pages.PAGE_BYTES]
+            original = component.rename(tmp_path/"fault")
+            with FittedReplay(root, path, restore=True) as restored:
+                assert restored.points.head == rows[intact-1]
+                assert restored.db.execute("SELECT failed FROM proposals_seen WHERE failed IS NOT NULL").fetchone() == (blob,)
+                assert training_snapshot.learning_step(restored.db, 1) == step
+                assert restored.enqueue([failure]) == 0
+                with pytest.raises(ValueError, match="conflicting"):
+                    restored.enqueue([dict(failure, rng_ref="different")])
+            original.rename(component)

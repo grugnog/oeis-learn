@@ -225,6 +225,8 @@ class RecoveryPoints:
         self.root = Path(root) / "recovery"
         self.timing = timing or CoordinatorTiming()
         self.range_workers = 1  # Only disposable storage trials select two.
+        self.split = False
+        self.range_fault = lambda point: None
         # A rejected head still reserves its number, but cannot be the parent.
         self.head = None
         self.evidence = None
@@ -234,14 +236,19 @@ class RecoveryPoints:
         with path.open("rb") as f:
             return hashlib.file_digest(f, "sha256").hexdigest()
 
-    def _records(self):
+    def _records(self, *, strict=False):
         if self.root.is_symlink():
             raise ValueError("indirect recovery directory")
         try:
             # glob suppresses directory read errors. A denied directory is
             # not evidence that this is a new study.
-            return sorted((p for p in self.root.iterdir() if
-                           re.fullmatch(r"[0-9]{16}-[0-9a-f]{64}\.commit", p.name)), reverse=True)
+            markers = []
+            for path in self.root.iterdir():
+                if re.fullmatch(r"[0-9]{16}-[0-9a-f]{64}\.commit", path.name):
+                    markers.append(path)
+                elif strict and path.name.endswith(".commit"):
+                    raise ValueError("unexpected recovery marker")
+            return sorted(markers, reverse=True)
         except FileNotFoundError:
             return []
 
@@ -320,21 +327,48 @@ class RecoveryPoints:
         elif self.head and "step_history" in self.head:
             raise ValueError("lost learning step history")
         version = (summary or {}).get("model_version")
+        observer = bundle.get("bundle", {}).get("random_proposals") or {}
+        report = (summary or {}).get("random_proposals") or {}
+        if ("template_method" in observer or "template_variety" in observer
+                or "estimated_canonical_submissions" in report or "variety" in report):
+            from .novelty import Novelty
+
+            Novelty.restore(observer, report)
         model = bundle.get("bundle", {}).get("learner")
         if model is not None and model["version"] != version:
             raise ValueError("learner version differs from checkpoint")
         with ExitStack() as stack:
             staging = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=self.root)))
+            split = self.split or self.head and "ranges" in self.head
+            stack.enter_context(checkpoint_pages.pin(self.root))
             if self.evidence is not None or self.head and "evidence" in self.head:
                 from .evidence_snapshots import pair
 
-                pair(db, self.root, self.head, self.evidence, record, staging)
+                with self.timing.span("evidence_pair"):
+                    copied, reused = pair(db, self.root, self.head, self.evidence, record, staging)
+                    if self.timing.enabled:
+                        self.timing.counters["evidence_written_bytes"] += copied
+                        self.timing.counters["evidence_reused_bytes"] += reused
             with self.timing.span("freeze_ledger"):
                 token = db.freeze(n, version)
                 stack.callback(db.thaw, token)
             with self.timing.span("sqlite_backup"):
                 db.backup_to(staging / "work", token)
-            record["work"] = self._install(staging / "work")
+            if split:
+                from .evidence_snapshots import tail
+
+                # The live owner rejects every query until thaw. Read the
+                # boundary from exactly the backup being sealed.
+                with closing(_native.Store(staging / "work", readonly=True, immutable=True)) as frozen:
+                    record["tail"] = tail(frozen)
+                # Alternate from the actual fallback, even when an unreadable
+                # generation reserved a number between this pair.
+                slot = 1-self.head["ranges"]["slot"] if self.head and "ranges" in self.head else 0
+                with self.timing.span("archive_ranges"):
+                    record["work"], record["ranges"] = checkpoint_pages.freeze(
+                        staging/"work", self.root, slot, self.range_workers, self.range_fault, timing=self.timing)
+            else:
+                record["work"] = self._install(staging / "work")
             # Old archives with an embedded summary need a one-time rewrite.
             if reuse_learner and self.head and "summary" in self.head:
                 record["learner"] = self.head["learner"]
@@ -355,27 +389,36 @@ class RecoveryPoints:
                     else:
                         record["compact_weights_sha256"] = compact_weights_digest(model)
             with self.timing.span("rotate"):
+                if split:
+                    self.range_fault("before_rotation")
                 retire = self._compact(record, staging)
             # Sample after both large images are installed. The commit carries
             # the final interval without rewriting either image.
             if getattr(self, "clock_at_commit", None):
                 record["discovery_clock"] = self.clock_at_commit()
             with self.timing.span("commit_generation"):
+                if split:
+                    self.range_fault("before_marker")
                 marker = staging / "commit"
                 raw = json.dumps(record, allow_nan=False, sort_keys=True).encode()
                 name = db.prepare_marker(token, marker, raw)
                 fsync_directory(self.root)
+                if split:
+                    self.range_fault("marker_synced")
                 os.replace(marker, self.root / name)
                 fsync_directory(self.root)
             self.head = record
-            # A failed commit must leave both complete predecessors intact.
-            if retire:
-                try:
-                    for path in retire:
-                        path.unlink()
-                    fsync_directory(self.root)
-                except OSError as exc:
-                    print(f"Checkpoint cleanup interrupted ({exc})", file=sys.stderr)
+        # Never upgrade a reader's shared lock in place. Recheck the whole
+        # inventory after taking the exclusive lock on this side of commit.
+        if retire:
+            try:
+                with self.timing.span("retire"), checkpoint_pages.pin(self.root, exclusive=True):
+                    history = self.history()
+                    if history[-1][1] != record:
+                        raise ValueError("changed recovery head")
+                    self._retire(history, set(retire))
+            except self._damaged as exc:
+                print(f"Checkpoint cleanup deferred ({exc})", file=sys.stderr)
         return record
 
     def _compact(self, record, staging):
@@ -397,9 +440,10 @@ class RecoveryPoints:
                 raise ValueError("changed fallback checkpoint")
             with self.timing.span("verify_new"):
                 learner = self._load_learner(record)
-                with closing(_native.Store(self.root / record["work"], readonly=True, immutable=True)) as image:
+                with (checkpoint_pages.readable(self.root/record["work"], header=record.get("ranges")) as frozen,
+                      closing(_native.Store(frozen, readonly=True, immutable=True)) as image):
                     self._verify_image(image, record, learner, self.head, None)
-            if work not in (self.head["work"], record["work"]):
+            if "ranges" not in prior and work not in (self.head["work"], record["work"]):
                 path = self.root / work
                 with self.timing.span("archive_ranges"):
                     if checkpoint_pages.archive(path, retire=False, workers=self.range_workers, timing=self.timing):
@@ -411,6 +455,7 @@ class RecoveryPoints:
                 retire.append(old)
         except self._damaged as exc:
             print(f"Kept historical checkpoint assets ({exc})", file=sys.stderr)
+            return []
         return retire
 
     def _export_model(self, row, staging):
@@ -556,7 +601,7 @@ class RecoveryPoints:
                     raise ValueError("inconsistent compact learner digest")
 
     def _marker(self, path):
-        if path.is_symlink():
+        if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
             raise ValueError("indirect recovery marker")
         raw = path.read_bytes()
         if hashlib.sha256(raw).hexdigest() != path.stem[17:]:
@@ -568,12 +613,111 @@ class RecoveryPoints:
                 or row["generation"] <= 0 or row["generation"] != int(path.stem[:16])):
             raise ValueError("invalid recovery point")
         self._check_inputs(row["inputs"])
+        if (("ranges" in row) != ("tail" in row)
+                or "ranges" in row and not isinstance(row["ranges"], dict)):
+            raise ValueError("invalid recovery ranges")
         if "learner_replica" in row and row["learner_replica"] is not True:
             raise ValueError("invalid learner replica slot")
         for name in ("work", "learner"):
             if not re.fullmatch("[0-9a-f]{64}", row[name]):
                 raise ValueError(f"invalid {name} address")
         return row
+
+    def work_paths(self, row):
+        """Enumerate in logical order. Repeated ranges denote repeated bytes."""
+        work = self.root / row["work"]
+        if "ranges" in row:
+            return list(checkpoint_pages.segments(work, header=row["ranges"]))
+        if work.is_symlink():
+            raise ValueError("indirect recovery work")
+        return [work] if work.is_file() else list(checkpoint_pages.segments(work))
+
+    def history(self):
+        """Only a complete, linear publication can authorize retirement or repack."""
+        markers = self._records(strict=True)
+        if not markers or int(markers[0].name[:16]) != len(markers):
+            raise ValueError("incomplete recovery inventory")
+        rows, previous = [], None
+        for n, marker in enumerate(reversed(markers), 1):
+            row = self._marker(marker)
+            if row["generation"] != n or row.get("parent") != previous:
+                raise ValueError("incomplete recovery ancestry")
+            previous = [n, row["work"]]
+            rows.append((marker, row))
+        return rows
+
+    def _retire(self, history, pending=None):
+        """Release a superseded copy only after its replacement is readable."""
+        recent = [row for _, row in history[-2:]]
+        keep = {self.learner_path(row) for _, row in history if "compact_weights_sha256" not in row}
+        for row in recent:
+            keep.add(self.learner_path(row))
+            keep.update(self.work_paths(row))
+        retire = set()
+        for _, row in history[:-2]:
+            image = self.root / row["work"]
+            learner = self.learner_path(row)
+            if ("ranges" not in row and image not in keep and image.is_file()
+                    and (pending is None or image in pending)
+                    and (self.root / "pages" / (row["work"] + ".json")).exists()):
+                checkpoint_pages.materialize(image)
+                retire.add(image)
+            if (learner not in keep and learner.is_file() and (pending is None or learner in pending)
+                    and self._compact_path(row).exists()):
+                self._read_compact(row, self._compact_path(row))
+                retire.add(learner)
+        if pending is not None and retire != pending:
+            raise ValueError("changed recovery inventory")
+        removed = 0
+        try:
+            for path in retire:
+                removed += path.stat().st_size
+                path.unlink()
+        finally:
+            fsync_directory(self.root)
+        return removed
+
+    def verified_history(self):
+        """Verify an entire pinned inventory for cleanup or portable export.
+
+        The caller holds a shared or exclusive pin over the whole walk. Do
+        not reacquire it per generation while holding an exclusive lock.
+        """
+        history = self.history()
+        keep, recent = set(), set()
+        for i, (_, expected) in enumerate(reversed(history)):
+            with self._select(expected["generation"], require_learner=i < 2, _pinned=True) as verified:
+                row, publisher, _, _ = verified
+                if row != expected:
+                    raise ValueError("changed recovery inventory")
+                paths = self.work_paths(row)
+                keep.update(paths)
+                if publisher.evidence is not None:
+                    publisher.evidence.verify()
+                    paths.extend(path for path, *_ in publisher.evidence.groups.files.values())
+                learner = self.learner_path(row)
+                if i < 2:
+                    paths.append(learner)
+                    if not recent.isdisjoint(paths) or any(path.stat().st_nlink != 1 for path in paths):
+                        raise ValueError("expected independent recovery checkpoints")
+                    recent.update(paths)
+                elif learner.exists():
+                    self._load_learner(row)
+                else:
+                    self._read_compact(row, self.scoring_path(row))
+        if history != self.history():
+            raise ValueError("changed recovery inventory")
+        return history, keep
+
+    def cleanup(self):
+        """Incomplete profile clones, damaged assets and readers all defer cleanup."""
+        try:
+            with checkpoint_pages.pin(self.root, exclusive=True):
+                history, keep = self.verified_history()
+                reclaimed = checkpoint_pages.reclaim(self.root, keep) if "ranges" in history[-1][1] else 0
+                return reclaimed + self._retire(history)
+        except self._damaged:
+            return None
 
     def _parent(self, row, markers):
         if row.get("parent") is None:
@@ -589,9 +733,21 @@ class RecoveryPoints:
             return None
         if len(prior) != 1:
             raise ValueError("ambiguous recovery parent")
-        parent = self._marker(prior[0])
+        try:
+            parent = self._marker(prior[0])
+        except ValueError:
+            # Each image authenticates its entire history. Loss of its
+            # fallback marker cannot make the independent head unreadable.
+            # An intact but conflicting parent must still be rejected.
+            if (not prior[0].is_symlink() and prior[0].is_file()
+                    and self.digest(prior[0]) != prior[0].stem[17:]):
+                return None
+            raise
         if parent["work"] != digest:
             raise ValueError("changed recovery parent")
+        for asset in ("ranges", "evidence"):
+            if asset in parent and (asset not in row or parent[asset]["slot"] == row[asset]["slot"]):
+                raise ValueError("recovery generations must use independent replicas")
         return parent
 
     def _verify_image(self, db, row, saved, parent, projection):
@@ -599,6 +755,11 @@ class RecoveryPoints:
         from .training_snapshot import verify_steps
 
         db.verify_ledger()
+        if "ranges" in row:
+            from .evidence_snapshots import tail
+
+            if row.get("tail") != tail(db):
+                raise ValueError("changed working tail")
         config = row["inputs"]["configuration"]
         snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
         publisher = Publisher(db, snapshot, epoch) if snapshot == config["snapshot"] else None
@@ -614,7 +775,8 @@ class RecoveryPoints:
         return publisher
 
     @contextmanager
-    def _select(self, generation=None, *, require_learner=True, restoring=False, expected=None, projection=None):
+    def _select(self, generation=None, *, require_learner=True, restoring=False, expected=None, projection=None,
+                _pinned=False):
         """Keep the verified immutable image open until its reader or installer finishes."""
         from .allocation import PolicyChange
 
@@ -635,7 +797,13 @@ class RecoveryPoints:
                     if expected is not None and row["inputs"]["configuration"] != expected:
                         raise RecoveryUnavailable("checkpoint configuration or catalog changed")
                     parent = self._parent(row, markers)
-                    image = stack.enter_context(checkpoint_pages.readable(self.root / row["work"]))
+                    if not _pinned:
+                        stack.enter_context(checkpoint_pages.pin(self.root))
+                    work = self.root / row["work"]
+                    if ("ranges" not in row and not work.is_file()
+                            and not (self.root / "pages" / (work.name + ".json")).is_file()):
+                        raise ValueError("missing work segment")
+                    image = stack.enter_context(checkpoint_pages.readable(work, header=row.get("ranges")))
                     if self.digest(image) != row["work"]:
                         raise ValueError("corrupt work segment")
                     saved = self._load_learner(row, restoring=restoring) if require_learner else None
@@ -674,7 +842,7 @@ class RecoveryPoints:
             return []
         from .evidence_snapshots import open_installed
 
-        with checkpoint_pages.readable(self.root / row["work"]) as image:
+        with checkpoint_pages.readable(self.root / row["work"], header=row.get("ranges")) as image:
             if self.digest(image) != row["work"]:
                 raise ValueError("corrupt work segment")
             with closing(_native.Store(image, readonly=True, immutable=True)) as db:
