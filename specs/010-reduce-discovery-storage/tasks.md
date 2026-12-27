@@ -454,8 +454,8 @@ control. The live release, scale and workstation gates stay separate.
 
 - [X] T138 [US2] Extend `tests/test_installed_evidence.py` and the logical export in `tests/fixtures/storage_oracle.py` to distinguish active bytes from exact reader results. Require unchanged seals, order, links, live additions and learner continuation on both layouts.
 - [X] T139 [US2] Share executable bytes and repeated proposal, binding and recipient proof data on the private SQLite publication in `src/oeis_learn/publication.py` and `crates/oeis-core/src/discovery/`. Preserve indexed selectors, canonical ordering and exact resolution without reading external shards for active lookups.
-- [ ] T140 [US4] Exercise missing, misdirected and damaged references, transaction rollback, restart, physical rewrite, recovery and revocation. Check both readers and checkpoint evidence against the original importer. Run the full local CPU suites.
-- [ ] T141 [US1] Repeat the counterbalanced integrated CPU comparison using `scripts/profile_storage.py` and `scripts/compare_storage.py`. Include donor, review and replay, charge shared objects once, and document the new costs, uncertainty and outstanding gates in `import.md` and `results.md`.
+- [X] T140 [US4] Exercise missing, misdirected and damaged references, transaction rollback, restart, physical rewrite, recovery and revocation. Check both readers and checkpoint evidence against the original importer. Run the full local CPU suites.
+- [X] T141 [US1] Repeat the counterbalanced integrated CPU comparison using `scripts/profile_storage.py` and `scripts/compare_storage.py`. Include donor, review and replay, charge shared objects once, and document the new costs, uncertainty and outstanding gates in `import.md` and `results.md`.
 
 ### Scale and forecast
 

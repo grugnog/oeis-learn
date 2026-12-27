@@ -516,8 +516,8 @@ checkpoint. Transient device errors still propagate.
 
 ### Integrated measurements
 
-The original two-pair run used `ef9b841b` with PyArrow 27.0.0 on the four-CPU VM. The full paired
-diagnostic took about four minutes. All eight fresh installations agreed
+The original two-pair run used `ef9b841b` with PyArrow 27.0.0 on
+the four-CPU VM. The full paired diagnostic took about four minutes. All eight fresh installations agreed
 with the independent checker's ordered export and the original importer's
 decisions, counts and opening roots. The first case had 300 reusable
 occurrences and one pending. All 576 were reusable in the second. For
@@ -584,6 +584,136 @@ reduces the bytes left for Parquet to compress, while a point read still
 opens a row group and resolves the referenced objects. These are short
 CPU observations with substantial fixed startup costs. Keep both options
 under comparison and avoid extrapolating these rates to the workstation.
+
+### Compact comparison
+
+**Compacting the common SQLite publication saved more space than
+switching the immutable evidence to Parquet.** On the repeated case
+it removed 9,089,024 allocated bytes from each installed directory
+after the second checkpoint. Choosing Parquet saved another 393,216
+bytes. The smaller difference came with higher donor and review costs.
+
+The command above ran at `8f51c92f`. The four-CPU VM used PyArrow
+27.0.0, 128 events per group and two groups per commit. Four alternating
+pairs per case gave 16 fresh installations in 7 min 28 s. No correctness
+suite or other timing trial ran alongside the measurements. The source
+inventories, ordered records, classification and expected reconciliation
+for both fixtures matched `ef9b841b`. All previously recorded work
+fields matched for the eight common runs. Within the repeat comparison
+every paired work digest agreed, including the added receipt, donor
+and executable replay checks. The next learner update agreed across
+all eight installations per fixture.
+
+#### Storage
+
+First image means one recovery SQLite file and its own shards, in
+logical bytes. Installed means all files allocated under the destination
+after the second checkpoint. It includes the working database, both
+recovery copies, learner state, rollback and operational files. It
+excludes the original and stage. Values are medians. The changes compare
+each arm with its own previous build on the same source.
+
+| Fixture and evidence layout | First image before | First image now | Saved | Installed before | Installed now | Saved |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 301 SQLite | 4,984,832 | 3,047,424 | 38.9% | 27,670,528 | 21,860,352 | 21.0% |
+| 301 hybrid | 4,368,710 | 2,431,243 | 44.3% | 25,743,360 | 19,931,136 | 22.6% |
+| 576 SQLite | 5,607,424 | 2,580,480 | 54.0% | 31,133,696 | 22,044,672 | 29.2% |
+| 576 hybrid | 5,511,225 | 2,484,281 | 54.9% | 30,740,480 | 21,651,456 | 29.6% |
+
+The first hybrid images contain 2,347,008 and 2,375,680 SQLite bytes
+plus 84,235 and 108,601 external bytes. External lengths double after
+the second checkpoint. Relative to compact SQLite, the hybrid saves
+20.2% and 3.7% on one image and 8.8% and 1.8% on the installed totals.
+On the repeated cut, the second checkpoint uses 2,686,976 bytes in
+the SQLite control. The hybrid uses a 2,482,176-byte SQLite file plus
+108,601 bytes of shards dedicated to that checkpoint.
+
+The following page totals come from `dbstat` on the first closed image.
+Each table includes its indexes. Both layouts have the same active
+pages. The shared dictionary also holds historical evidence and grows
+by the same amount in each layout. Its pages are already in the image.
+
+| Page owner | 301 before | 301 now | 576 before | 576 now |
+| --- | ---: | ---: | ---: | ---: |
+| Fitted proposals | 1,699,840 | 163,840 | 3,248,128 | 299,008 |
+| Fitted evaluations | 647,168 | 188,416 | 147,456 | 49,152 |
+| Recipient verdicts | 503,808 | 299,008 | 131,072 | 86,016 |
+| Dictionary, SQLite | 831,488 | 1,089,536 | 294,912 | 356,352 |
+| Dictionary, hybrid | 167,936 | 425,984 | 163,840 | 225,280 |
+
+The 300 reusable distinct offers reference 300 bodies totalling
+221,653 payload bytes. The 576 repeated offers reference 64 bodies
+totalling 49,234 bytes. The two fixtures use four and one distinct
+WASM payloads respectively. Neither a table-only saving nor a whole
+directory ratio to the old format-6 source establishes SC-002. The
+trial lacks matched empty cuts and a device-level transient peak.
+
+#### Read and write costs
+
+Elapsed milliseconds. Each single-operation cell is a median with the
+observed range in parentheses. Each point, receipt and donor cell is a
+pooled median and p95 over 200 requests. Pages use 32 requests of 64
+positions. Replay re-executed 300 verdicts per distinct run and one
+per repeated run. Compare replay times within a fixture.
+
+| Operation | 301 SQLite | 301 hybrid | 576 SQLite | 576 hybrid |
+| --- | ---: | ---: | ---: | ---: |
+| Prepare and seal | 5,750 (5,216–7,128) | 5,844 (5,651–6,201) | 13,096 (12,439–14,038) | 13,423 (13,356–14,405) |
+| Apply and verify | 5,790 (5,402–6,732) | 6,038 (5,538–6,235) | 6,086 (5,589–6,397) | 5,277 (5,121–5,657) |
+| Reopen | 126 (112–145) | 133 (110–226) | 132 (125–143) | 120 (111–133) |
+| Active receipt | 0.91 / 1.99 | 0.92 / 1.50 | 0.93 / 1.62 | 0.96 / 1.57 |
+| Donor with lineage | 3.27 / 5.31 | 4.23 / 6.28 | 4.25 / 6.35 | 5.29 / 7.44 |
+| Evidence point | 2.69 / 4.17 | 3.87 / 5.87 | 3.72 / 5.16 | 4.77 / 7.68 |
+| Evidence page | 48.21 / 57.43 | 56.26 / 117.01 | 131.75 / 408.62 | 130.12 / 185.14 |
+| Ordered export | 224 (202–310) | 224 (209–288) | 1,189 (1,156–1,230) | 1,519 (1,408–1,679) |
+| Resolve review inputs | 1,101 (1,005–1,330) | 1,362 (1,284–1,481) | 2,839 (2,610–3,326) | 3,439 (3,254–4,046) |
+| Second save | 103 (91–115) | 113 (106–234) | 136 (96–141) | 165 (111–204) |
+| Executable replay | 5,432 (5,238–6,395) | 5,216 (4,983–5,624) | 611 (556–632) | 531 (492–567) |
+
+SQLite had lower donor, point and review medians in all eight pairs.
+The receipt medians differ by less than 0.04 ms. A donor also resolves
+original selection evidence. For the hybrid, that can require a separate
+Parquet row-group read. On repeated inputs the hybrid installed and
+replayed faster in each pair. Export and the second save took longer.
+
+The pooled page medians on repeated inputs were similar. SQLite had
+one 341–463 ms page request in each run, raising its p95. Process CPU
+covered at least 97% of each long request. Several ranges overlap,
+including preparation. The earlier build ran separately, so changes
+in its timings cannot be attributed to compaction alone.
+
+#### Page latency follow-up
+
+After the full CPU suite, a separate diagnostic repeated the shared
+fixture with the first two seeds (10073 and 10074) and both orders.
+Each fresh interpreter ran `scripts.evidence_pilot._installed` on a
+new private copy. An external `gc.callbacks` observer recorded start
+and stop times for generation 2 with `perf_counter_ns`, the operation
+and the request number. It did not change collector settings. All four
+work records matched the corresponding uninstrumented runs.
+
+| Evidence layout | Seed | Full collection during pages | Page elapsed | Collection share |
+| --- | ---: | ---: | ---: | ---: |
+| SQLite | 10073 | 215.5 ms on page 8 | 343.8 ms | 62.7% |
+| SQLite | 10074 | 192.3 ms on page 8 | 319.3 ms | 60.2% |
+| Hybrid | Both | None observed | Page ranges 124–265 ms | 0% |
+
+Each SQLite page collection reclaimed 214 objects. The SQLite reviews
+also had full collections lasting 235.1 and 214.6 ms respectively.
+Neither reclaimed any objects.
+All four previews had full collections. This explains most of two slow
+requests in the follow-up. It does not identify the cause of every
+long request in the main panel or predict the collector schedule during
+training. Keep the original timings intact.
+
+#### Working recommendation
+
+Keep the compact publication for further testing. Carry SQLite forward
+as the working control. The hybrid remains useful for movable history
+and distinct evidence, with a cost for single-record access. Before
+choosing a layout, measure how often bodies repeat, how often each
+reader runs and the peak space needed while the stage, rollback,
+work and recovery files coexist.
 
 ## Remaining evidence
 

@@ -10,7 +10,7 @@ selection and training changes remain on hold.
 | Decision | Evidence and remaining work |
 | --- | --- |
 | Writer | Both integrated writers passed the installed-reader and next-step tests. The native reader and range digests protect ordering and SQL publication. The reference checker still supplies decisions. Native preparation, release repack and compact reactivation remain open. |
-| SQLite and Parquet | The [evidence-only trial](import.md#final-reader-comparison) saved 60.7% on 301 distinct-assignment events and 15.6% on 576 repeated events. The [installed comparison](import.md#integrated-measurements) saved 7.0% and 1.3% after two checkpoints. SQLite had faster point reads. Revisit the active representation before selecting a layout. |
+| SQLite and Parquet | [Compacting the active tables](import.md#compact-comparison) reduced installed allocation by 21.0–29.6% relative to the previous integrated builds. The additional hybrid saving was 8.8% on distinct inputs and 1.8% with repeated results. SQLite had faster donor, point and review reads in every pair. |
 | DuckDB | Optional read-only checks on frozen copies matched the SQLite reader, including pending cases and multi-origin support. Duplicate joins and stale inventories failed closed. Startup, scan and spill costs remain unmeasured. No runtime dependency or adoption. |
 | Recovery | Installed saves passed independent fallback, relocation and stopped profile capture. Test long-lived pins, repair, scoring and reclamation across rotated generations before rollout. |
 | Release | The [v2 ledger](contracts/measurement.md#release-decision-record) rejects an incomplete, stale or substituted migration report. Its positive test uses constructed records. T082 requires a real, approved full conversion and cold restore, measured once and referenced by both training reviews. |
@@ -27,25 +27,41 @@ batch reads also incurred a delay. Direct import and ordered replay
 varied with arm order. There is no established migration throughput
 winner. See [methods and timings](import.md#sharded-pilot).
 
-Eight independent installations at `ef9b841b` matched the ordered
-evidence, decision and continuation controls. On the shared case the
-hybrid's median review took 4.55 s against 3.61 s. Its first image plus
-segments saved only 96,199 bytes. Most storage remains in the live
-SQLite publication. The first opportunity is to avoid repeated full
-proposal bodies while preserving exact signed inputs and active
-lookups. The observed differences are useful for prioritization.
-Two pairs per workload cannot qualify a production change.
+The [first integrated runs](import.md#integrated-measurements) at
+`ef9b841b` added the active publication, reducing the hybrid's
+installed saving to 7.0% and 1.3% after two checkpoints. Most of the
+remaining space in the recovery images went to repeated active rows.
+
+At `8f51c92f` the same publication used local references for modules,
+offers and imported coverage. All 16 installations matched the
+independent checks. The first complete image shrank 38.9–54.9%
+relative to its earlier layout, including dictionary growth and
+external shards. After two checkpoints, active compaction saved about
+5.81 MB and 9.09 MB on the two cases. Choosing Parquet saved a further
+1.93 MB and 0.39 MB. These are small, synthetic inputs with fixed
+costs. They give no production growth or capacity result.
+
+The hybrid added about 1 ms to each median donor lookup. Active
+receipt medians were within 0.04 ms. On repeated results the hybrid
+had faster install and executable replay, while SQLite had faster
+export, review and second saves. SQLite had a longer tail on repeated
+page requests. A [separate diagnostic](import.md#page-latency-follow-up)
+measured full Python garbage collection during two slow page reads,
+accounting for 60–63% of their elapsed time. Keep compact SQLite
+as the control and defer selection until the real occurrence mix,
+read frequency and peak are measured.
+See [paired timings and distributions](import.md#read-and-write-costs).
 
 ## Installed validation
 
-The CPU release wheel at `ef9b841b` passed the CLI checks and the
+The CPU release wheel at `8f51c92f` passed the CLI checks and the
 installed-guest check from outside the checkout. Cargo passed 135
-workspace tests with the lockfile. Pytest passed 1,198 parallel and
+workspace tests with the lockfile. Pytest passed 1,203 parallel and
 45 serial cases, one offline AMD compilation check and five interpreter
-checks. The only warning was Triton 3.9's notice about the future FP
-fusion default. No HIP execution was requested. The timing panel
-completed before the test suites started. See the [installed
-procedure and measurements](import.md#installed-publication).
+checks, 1,254 in total. The only warning was Triton 3.9's notice
+about the future floating-point fusion default. No HIP code ran.
+The main timing panel completed before the test suites started.
+See the [installed procedure and measurements](import.md#installed-publication).
 
 ## Holds
 
