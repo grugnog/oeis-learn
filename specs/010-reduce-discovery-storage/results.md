@@ -9,8 +9,11 @@ candidate discovery bytes by 55–58% on the 9,049-event sample. Relative
 to the actual source, the hybrid was still 1.5% larger and SQLite was
 about 10% larger. Both small hybrid cases beat format 6, and SQLite added
 fewer bytes per extra occurrence than either alternative. The conclusions
-change with reuse. On the [long-position cuts](capacity.md#long-position-cuts)
-both layouts grew faster than format 6 as events repeated. The
+change with reuse. On the [latest repeated cuts](capacity.md#cost-of-a-repeated-event)
+both layouts grew more slowly than format 6. From 640 to 2,048 events
+SQLite added 483 bytes per event and the hybrid added 521, against
+538 for format 6. [Paired operations](#paired-operation-checks) showed
+faster receipt reads and slightly slower historical input reads. The
 [projected Parquet reader](#repeated-release-comparison) cut review
 time by 61–83% against the previous wheel. Neither layout has met the
 full storage, timing and recovery requirements for production. Preserve the stopped original,
@@ -445,7 +448,98 @@ saved only 52 KiB over compact SQLite here. Both added more bytes per
 repeated event than the source. Keep both experimental and investigate
 the shared costs before scheduling a long trial.
 
+## T127 — Repeated event storage
+
+The [page breakdown](capacity.md#cost-of-a-repeated-event) identified
+duplicate links in both layouts. The [installed writer](../../crates/oeis-core/src/discovery/migration/publish.rs)
+now records the first reusable recipient's ordinal as the owner of a
+proposal. A second recipient of that proposal can share the owner.
+A new attempt with the same fitted program retains its own identity.
+The original comparison owner can differ from the first reusable
+recipient. A withdrawn or unavailable original stays in the archive.
+
+The owner and recipient form a unique route. Foreign keys bind both
+directions of the link. The deferred direction closes in the same
+transaction as the block. A live proposal can have a null owner. This
+costs a small index entry for each such proposal and allows SQLite
+to enforce the reference on imported events. The existing audit
+profiles also share repeated reasons. The database reconstructs
+the exact proposal and evaluation identifiers for the reader.
+
+Point queries seek the full 32-byte audit identity and check its
+canonical spelling. Review pages use the existing persisted order.
+The former status, entry and ordinal index did not supply that order.
+Building the final status counts now scans the rows once. The standalone
+evidence experiment still needs its own identifiers because it has no
+active publication. New private stages pin `ordered-publication/v6`.
+The SQL range seal binds each owner and the resolved public identities.
+The application uses bundled SQLite. An external SQL client reading
+the installed `evidence_occurrences` view needs SQLite 3.41 or later
+for the built-in `unhex` function.
+
+### Paired operation checks
+
+The [hosted job](https://github.com/grugnog/oeis-learn/actions/runs/52169712854/job/161322494049)
+installed release wheels from `bc066038` and `b862a3e2` (the test
+merge of `6f832356`). The [temporary workflow](https://github.com/grugnog/oeis-learn/blob/6f832356bbfc31f09b9ff25b464ea7dec31afe66/.github/workflows/cpu.yml#L137)
+used the existing [operation probe](operation_probe.py) on one CPU core.
+Each build installed both layouts from the same stopped source per case,
+with 128 rows per group and two groups per shard. Cases used 301 events
+with distinct programs or 640 events repeating 64 programs. Each trial
+started with a fresh copy. The warm-up and four measured rounds agreed
+on decisions, roots, inputs, receipts and all six learner updates.
+All 40 copies had two recovery points after saving.
+
+The builds alternated which ran first. The layout order also alternated.
+Times below are milliseconds per call, previous → updated. Each cell
+uses the median of the four within-round medians. Calls are per build,
+case and layout after warm-up. Eviction cleared the application readers.
+The host file cache remained warm.
+
+| Operation | Calls | Distinct SQLite | Distinct hybrid | Repeated SQLite | Repeated hybrid |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Open | 4 | 600.03 → 599.33 | 594.75 → 594.38 | 102.25 → 100.20 | 102.33 → 100.12 |
+| Receipt | 160 | 0.531 → 0.453 | 0.590 → 0.500 | 0.532 → 0.505 | 0.569 → 0.537 |
+| Donor | 160 | 0.456 → 0.377 | 0.748 → 0.691 | 0.428 → 0.407 | 0.705 → 0.714 |
+| Historical input | 160 | 0.250 → 0.257 | 0.948 → 0.963 | 0.310 → 0.320 | 1.053 → 1.065 |
+| Input after eviction | 160 | 0.545 → 0.554 | 1.191 → 1.196 | 0.708 → 0.714 | 1.298 → 1.306 |
+| Save | 4 | 94.77 → 93.82 | 91.09 → 90.98 | 95.50 → 94.27 | 97.27 → 94.01 |
+| Enqueue | 40 | 1.658 → 1.664 | 1.682 → 1.683 | 1.804 → 1.836 | 1.809 → 1.819 |
+| Publish | 80 | 1.281 → 1.265 | 1.256 → 1.258 | 2.777 → 2.770 | 2.774 → 2.775 |
+| Refresh | 40 | 0.169 → 0.164 | 0.171 → 0.164 | 0.057 → 0.058 | 0.057 → 0.058 |
+| Learner update | 24 | 10.83 → 10.71 | 11.26 → 10.84 | 24.75 → 24.15 | 24.34 → 23.71 |
+
+Relative changes below are the median of the four paired changes.
+Receipt times fell by 4.8–14.8%. Donor reads improved in three cells
+and cost 1.5% more on the repeated hybrid. Publication ranged from
+1.3% faster to 0.1% slower. Learner updates took 1.8–3.2% less time.
+These small samples do not establish a training throughput gain.
+
+Warm historical lookups cost 1.8–3.7% more. After eviction the penalty
+was 0.3–1.8%. The full 2,048-event metadata aggregate now resolves
+proposal and evaluation IDs through the owner. It took 3.4–3.5 ms
+versus 0.9–1.0 ms on the baseline host. These measurements
+used different hosts, so the cost of the extra lookups is uncertain.
+The installed query-plan tests check indexed origin and route lookups.
+Retain the space saving for the next comparison and track larger
+review and aggregate reads there.
+
+One repeated hybrid pair took 262 and 329 ms to save, while the other
+three pairs stayed between 93 and 98 ms. Both processes used about
+66 ms of CPU on the slow pair. Both also took longer to reopen.
+All four pairs count. The save median changed by −3.3% in elapsed
+time and −0.5% in CPU time. The source of the extra wait is unknown.
+
 ## Installed validation
+
+The [T189–T191 CPU run](https://github.com/grugnog/oeis-learn/actions/runs/52169712854)
+passed 135 Rust workspace tests and 25 PyO3 library tests. The installed
+wheel passed 1,306 parallel checks including DuckDB and Parquet, 45 serial
+checks including recovery under pressure, one offline AMD compilation
+and five Triton interpreter checks. The comparison runner first repeated
+four CPU probes and 25 focused checks. The [image smoke test](https://github.com/grugnog/oeis-learn/actions/runs/52169712831)
+also passed. The cloud shell failed during startup, so validation used
+GitHub-hosted CPU runners. No HIP trial or workstation migration ran.
 
 For T187–T188 the original cloud executor failed to reconnect during
 the release rebuild. [GitHub's CPU runners](https://github.com/grugnog/oeis-learn/actions/runs/52165329358)

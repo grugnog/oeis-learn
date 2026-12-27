@@ -139,6 +139,16 @@ differs, `changed` identifies the differences. The individual results and
 matched intervals remain available. The affected rates and overall slope
 are empty. Keep raw samples and process visibility warnings.
 
+For [table costs](capacity.md#cost-of-a-repeated-event), read
+`arms.<layout>.first` in each completed case. Subtract the earlier
+`tables` values from the later ones and divide by the difference in
+event counts. Each table already includes its indexes. Subtract
+`indexes` for that table to isolate row pages. Reconcile the sum of
+table pages plus `reusable` with `image`, then add the allocated marker
+and segments for the first discovery image. Use `copies[0].discovery`
+after a save so the fallback's shards stay separate. Missing `dbstat`
+leaves the attribution unknown. It does not invalidate the file totals.
+
 The optional 40,100 and 401,000 event cuts contain 482 and 4,820
 occurrences with missing rewrite history respectively. They are separate
 long studies. Check [duration and disk headroom](capacity.md#long-position-cuts)

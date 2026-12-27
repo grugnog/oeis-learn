@@ -74,6 +74,13 @@ writer. Preserve the operator hold on adoption and full migration.
   Compare against the previous release wheel at `fc0fe4cf` and compact
   SQLite. Keep control digesting, audit ordering and learner parity
   independent of candidate storage.
+* For [repeated events](capacity.md#cost-of-a-repeated-event), charge
+  indexes to their owning tables and compare the incremental bytes on
+  both installed layouts. Resolve the proposal and evaluation through
+  the first reusable recipient. Preserve each attempt and recipient,
+  including unavailable originals. Seek the full binary audit key.
+  Compare the installed operations with `bc066038` on identical inputs
+  before deciding whether a larger run is justified.
 * Apply membership deltas to (entry, structure) choices in draw order,
   including origins changed by revocations. Maintain both qualification
   maxima over **all** live supports on the writer. Recompute on loss,

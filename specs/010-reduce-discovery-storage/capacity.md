@@ -667,6 +667,102 @@ working set changes, and the sampled device peaks were non-monotonic.
 Do not use the retained slopes to approve a device. Keep T127 open for
 both large installations and representative held-out inputs.
 
+#### Cost of a repeated event
+
+T189 repeated the [three small cases](quickstart.md#compare-long-histories-on-cpu)
+on a [separate CPU runner](https://github.com/grugnog/oeis-learn/actions/runs/52168824773/job/161319362457).
+All six first images matched the earlier allocation exactly. The page
+counts below come from the decoded first image. Subtract the 640-event
+totals from the 2,048-event totals and divide by 1,408. Each index is
+removed from its parent's row cost before listing it separately. The
+SQLite page total includes internal and unused space on allocated pages.
+The only other files in the first discovery image are the commit marker
+and, for the hybrid, the required shards.
+
+The two layouts shared 546.9 bytes of growth per event before the change.
+The occurrence table accounted for 360.7 of those bytes, including 197.8
+in three indexes. The proposal keys and their indexes added 174.5 and
+the persisted review order added 11.6. The shared dictionary holding
+the 64 long signed position lists needed no additional pages.
+
+The [new installation](https://github.com/grugnog/oeis-learn/actions/runs/52169712854/job/161322494049)
+at `b862a3e2` used the same recipe as the baseline at `199c80ab`.
+These are GitHub's test merges of `6f832356` and `fbaa3939` respectively.
+The source sizes, independent decisions and full work digests matched
+at every cut. The new [owner link](results.md#paired-operation-checks)
+saves space in every copy of the publication. The 64 original results
+were all available. The separate missing-history regression removes
+one original used by two events.
+
+| Additional allocated bytes per event, 640 to 2,048 | Prior SQLite | New SQLite | Prior hybrid | New hybrid |
+| --- | ---: | ---: | ---: | ---: |
+| Occurrence rows without indexes | 162.9 | 87.3 | 162.9 | 84.4 |
+| Audit ID index | 75.6 | 43.6 | 75.6 | 43.6 |
+| Recipient route index | 93.1 | 20.4 | 93.1 | 20.4 |
+| Status and entry index | 29.1 | 0 | 29.1 | 0 |
+| Proposal keys with unchanged indexes | 174.5 | 174.5 | 174.5 | 174.5 |
+| New proposal owner index | 0 | 11.6 | 0 | 11.6 |
+| Persisted review order | 11.6 | 11.6 | 11.6 | 11.6 |
+| SQLite blocks | 133.8 | 133.8 | 0 | 0 |
+| Parquet shards | 0 | 0 | 174.5 | 174.5 |
+| **First discovery image** | **680.7** | **482.9** | **721.5** | **520.7** |
+| **Format 6** | **538.2** | **538.2** | **538.2** | **538.2** |
+| Whole installation after next save | 2,580.4 | 1,986.9 | 2,528.0 | 1,925.8 |
+
+Values round separately. The representative index, profile pages and
+marker did not grow. The free list was empty. SQLite stores a selection
+reference on each event while Parquet stores selections in the shards.
+The new event tables differed by one allocated page at 2,048 events.
+The full allocation after saving includes two independent checkpoints,
+the working database and rollback. On this interval it grew 23.0% more
+slowly with SQLite and 23.8% more slowly with the hybrid.
+
+The earlier 64 to 640 interval gave 490.7 and 512.0 bytes per new
+event against 547.6 in format 6. Over 64 to 2,048 events, SQLite fell
+from 681.3 to 485.2 and the hybrid from 716.4 to 518.2 against 540.9.
+The hybrid held the smaller total at 2,048 events by 56 KiB, down from
+120 KiB at 64. SQLite grew more slowly in both intervals.
+
+Allocated sizes below use **KiB** except the last two columns, which
+show the additional peak in **MiB** above the initial allocation. The
+first and next images each include a single discovery publication. The
+recovery column is part of the after-save total. The sealed stage is
+separate. No allowance was deducted for additional evidence.
+
+| Events | Layout | Format 6 | First image | Next image | Installed | After save | Recovery | Stage | Conversion peak | Save peak |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | SQLite | 2,732 | 1,096 | 1,200 | 12,024 | 16,948 | 9,184 | 4,596 | 17.37 | 24.39 |
+| 64 | Hybrid | 2,732 | 976 | 1,080 | 11,764 | 16,568 | 8,944 | 4,476 | 16.11 | 23.91 |
+| 640 | SQLite | 3,040 | 1,372 | 1,476 | 12,884 | 18,084 | 9,736 | 4,872 | 18.63 | 25.77 |
+| 640 | Hybrid | 3,040 | 1,264 | 1,368 | 12,556 | 17,648 | 9,520 | 4,764 | 17.98 | 25.24 |
+| 2,048 | SQLite | 3,780 | 2,036 | 2,140 | 14,952 | 20,816 | 11,064 | 5,536 | 21.94 | 29.10 |
+| 2,048 | Hybrid | 3,780 | 1,980 | 2,084 | 14,488 | 20,296 | 10,952 | 5,480 | 19.75 | 27.16 |
+
+The observed high through replay equaled the save peak in every case.
+Sample gaps reached 45 ms. Visibility of open files in child processes
+was incomplete during installation except for SQLite at 2,048 events.
+The 640-event SQLite run also had a gap during replay. Treat these
+peaks as lower bounds. The independent control peaked separately at
+54.04 MiB of scratch on the largest cut.
+
+The new complete cuts took 19.9, 49.6 and 117.5 seconds. Extending
+each adjacent interval with its own intercept gives these sensitivities
+for both installations together. Image estimates refer to each layout
+alone. Add setup, control scratch and device headroom separately.
+
+| Events | Elapsed time | Control scratch | First SQLite image | First hybrid image |
+| ---: | ---: | ---: | ---: | ---: |
+| 40,100 | 33–35 min | ~1 GiB | 19.5–19.8 MiB | 20.5–20.8 MiB |
+| 401,000 | 5.4–5.8 h | ~10 GiB | 185.7–188.7 MiB | 196.7–200.1 MiB |
+
+Both larger estimates now fall below the measured 213 MiB format-6
+source at 401,000 events. The later interval leaves only 17.5 bytes
+per event of headroom for the hybrid. Wider integer keys, B-tree
+occupancy, missing history and a different working set can erase that
+margin. The earlier baseline job on another host finished the same
+three cases in 14.8, 36.4 and 89.5 seconds. Use the paired operation
+checks for performance comparisons. T127 and SC-002 remain open.
+
 ### Feasibility before choosing a layout
 
 An isolated CPU run used the existing staged importer, one worker and a
