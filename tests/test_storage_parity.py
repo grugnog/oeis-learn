@@ -281,6 +281,26 @@ def test_source_graph_counts_history_references_and_rejects_changed_bytes(stoppe
         source_graph(source)
 
 
+def test_signed_sample_preserves_program_and_result_sharing(catalog, tmp_path):
+    from scripts.profile_storage import checked_layouts, format6_inventory
+    from fixtures.format6 import stopped
+
+    old = stopped(catalog, tmp_path, sample="balanced", shared=2048)
+    inventory = format6_inventory(old.state)
+    assert inventory["templates"] == round(2048 * 34837741 / 29970545)
+    graph = inventory["graph"]
+    assert graph["events"] == 2048
+    assert graph["results"] == graph["representatives"] == 1069
+    assert graph["programs"] == graph["history"] == 596
+    assert not graph["missing"] and not graph["unreferenced"]
+    with migration._read(old.state) as source:
+        sample = checked_layouts(source.db)
+        assert sample["generations"] == source.receipt["generation"] == 45
+        assert sample["distinct_layouts"] == 177 and sample["entries"] == 1069
+        assert sample["events"] == {"contiguous": 2048}
+        assert sample["position_json_bytes"]["all"] == 3982985
+
+
 def test_shared_publication_keeps_occurrences_instead_of_expanding_results(catalog, tmp_path):
     from fixtures.format6 import stopped
     from scripts.profile_storage import format6_inventory

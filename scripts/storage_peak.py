@@ -241,10 +241,51 @@ def trial(root, case):
                 changed=changed["historical"], bounds="sampled lower bounds on private allocated file bytes")
 
 
+SAMPLES = ("balanced", "skewed", "reuse")
+
+
+def sample(root, case):
+    """Size installed cuts independently of the short and 5,000-position controls."""
+    from fixtures.catalog import fixture_catalog
+    from fixtures.format6 import stopped
+    from oeis_learn import migration
+    from scripts import evidence_pilot as pilot, profile_storage as profile
+
+    # 1,069 results at the full archive's observed 8.46 events per result.
+    count = 9049 if case == "reuse" else 2048
+    folder = root/str(count)
+    folder.mkdir()
+    old = stopped(fixture_catalog(folder), folder, shared=count,
+                  sample="skewed" if case == "skewed" else "balanced")
+    inventory = profile.format6_inventory(old.state)
+    with migration._read(old.state) as source:
+        layouts = profile.checked_layouts(source.db, probes=count)
+    ordered, _ = pilot._oracle(folder, count)
+    with tempfile.TemporaryDirectory(dir=root) as scratch:
+        control = migration.migrate(old.state, old.catalog, Path(scratch)/"reference")
+    pins = dict(ordered=ordered, expected=control["expected"], historical=control["historical"])
+    settings = dict(rows=128, shard_groups=2, workers=1)
+    design = dict(case=case, events=count, source=inventory, positions=layouts, settings=settings,
+                  oracle=pins, seed=pilot.SEED, bounds="synthetic, sampled lower bounds")
+    with (root.parent/f"{case}-inputs.json").open("x") as stream:
+        json.dump(design, stream, indent=2)
+
+    results = {}
+    for arm in pilot.ARMS:
+        print(f"{case} {arm} | checking {count} events against the frozen control", file=sys.stderr, flush=True)
+        with observe({"work": root}) as (mark, readings):
+            result = pilot._installed(root, {str(count): pins}, arm, count, pilot.SEED, settings, mark=mark)
+        results[arm] = dict(result, readings=readings)
+    pilot.match(*results.values())
+    if profile.format6_inventory(old.state)["source"] != inventory["source"]:
+        raise ValueError("format-6 source changed during comparison")
+    return dict(design, arms=results)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--cases", nargs="+", choices=("64", "640", "distinct"), default=["64", "640", "distinct"])
+    parser.add_argument("--cases", nargs="+", choices=("64", "640", "distinct", *SAMPLES), default=["64", "640", "distinct"])
     args = parser.parse_args()
     if len(set(args.cases)) != len(args.cases):
         parser.error("use each case once per private directory")
@@ -266,7 +307,8 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--trial"]:
         folder = Path(sys.argv[2])
-        report = trial(folder, sys.argv[3])
+        case = sys.argv[3]
+        report = sample(folder, case) if case in SAMPLES else trial(folder, case)
         with (folder.parent/f'{report["case"]}.json').open("x") as stream:
             json.dump(report, stream, indent=2)
     else:

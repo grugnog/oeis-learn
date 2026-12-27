@@ -106,8 +106,8 @@ def _oracle(root, count):
     from oeis_learn.migration_checks import ordered
     from oeis_learn.migration_io import Progress
 
-    with migration._read(root/"source") as source, migration.CurrentArchive(
-            root/"catalog", root/"oracle", epoch=1) as target:
+    with tempfile.TemporaryDirectory(dir=root) as folder, migration._read(root/"source") as source, \
+            migration.CurrentArchive(root/"catalog", Path(folder)/"oracle", epoch=1) as target:
         stream = ordered(migration._tasks(source, target), source, target, target.worker.verifier.reader, 1, Progress())
         return _ordered(stream, GROWTH if count != REPEATED else ())
 
@@ -226,12 +226,19 @@ def _checkpoint_bytes(destination, stage, head):
                 FROM dbstat d LEFT JOIN sqlite_schema s ON s.name=d.name GROUP BY 1"""))
         objects = {k: [n, size] for k, n, size in db.execute(
             "SELECT kind,count(*),sum(length(payload)) FROM evidence_objects GROUP BY kind")}
+    recovery = destination / "recovery"
+    segments = [p.stat() for p in recovery.glob("*.parquet")]
+    # First image has one commit and one set of shards. At the next cut
+    # commits and shards include both generations. Keep the work file separate.
+    blocks = dict(image=work.stat().st_blocks, segments=sum(s.st_blocks for s in segments),
+                  commits=sum(p.stat().st_blocks for p in recovery.glob("*.commit")))
     return dict(objects=objects, installed=_space(destination), stage=_space(stage), rollback=_space(destination/"history"),
-                recovery=_space(destination/"recovery"), tables=pages, image=work.stat().st_size,
-                segments=sum(p.stat().st_size for p in (destination/"recovery").glob("*.parquet")))
+                recovery=_space(recovery), tables=pages, image=work.stat().st_size,
+                segments=sum(s.st_size for s in segments), segment_count=len(segments),
+                allocated={name: n*512 for name, n in blocks.items()})
 
 
-def _installed(root, inputs, arm, n, seed, settings):
+def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None):
     """Time the real stopped-state importer. Use the trained fixture only for an unsaved next step."""
     from contextlib import closing
     from fixtures.storage_replay import learner_proof
@@ -247,17 +254,21 @@ def _installed(root, inputs, arm, n, seed, settings):
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         stage, destination = Path(tmp)/"stage", Path(tmp)/"installed"
         args = old/"source", catalog, destination
+        mark("preview")
         with _clock(times, "preview"):
             report = migration.migrate(*args, stage=stage, layout=arm, **settings)
+        mark("install")
         with _clock(times, "install"):
             saved = migration.migrate(*args, report["digest"], stage=stage)
         if saved["reconciled"] != inputs[str(n)]["expected"] or report["historical"] != inputs[str(n)]["historical"]:
             raise ValueError("installed publication differs from the independent importer")
+        mark("restore")
         with _clock(times, "restore"):
             session = migration.CurrentArchive(catalog, destination)
         with closing(session):
             reader = session.points.evidence
             first = _checkpoint_bytes(destination, stage, session.points.head)
+            mark("reads")
             points, pages = hashlib.sha256(), hashlib.sha256()
             for ordinal in indexes:
                 with _clock(times, "point"):
@@ -287,9 +298,11 @@ def _installed(root, inputs, arm, n, seed, settings):
                     parent = session.donor_parent(*key)
                 donors.update(encode(parent))
             summary = session.saved["summary"]
+            mark("save")
             with _clock(times, "save"):
                 session.publish(session.saved["bundle"], summary, lambda: summary["elapsed_seconds"])
             second = _checkpoint_bytes(destination, stage, session.points.head)
+        mark("replay")
         with _clock(times, "replay"):
             replay = state.replay(catalog, destination, keys[0][0])
         if not replay or any(row["outcome"] != "pass" for row in replay):

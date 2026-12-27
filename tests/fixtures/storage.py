@@ -11,6 +11,7 @@ class Occurrence:
     binding: int | None
     length: int
     outcome: str
+    start: int | None = None
 
     @property
     def name(self):
@@ -18,7 +19,7 @@ class Occurrence:
 
     def pairs(self):
         """Immutable target, even for a failed fit. Each entry has its own signed domain."""
-        start = -self.length // 2 - self.entry
+        start = -self.length // 2 - self.entry if self.start is None else self.start
         for index in range(start, start + self.length):
             yield index, index
 
@@ -74,11 +75,27 @@ def occurrences(case, count=None, *, length=40, seed=10):
         yield Occurrence(i + 1, entry, binding, n, outcome)
 
 
-def layout_sample(*, skew=False):
-    """Only the aggregate cardinalities are observed. Lengths and frequencies are synthetic."""
-    runs = [tuple(map(str, range(-i, 300 + i))) for i in range(177)]
-    for i in range(2048):
-        group = i % len(runs)
-        if skew and i >= len(runs) and i % 4:
+def sample_seeds(*, skew=False):
+    """One consistent signed catalog per case. Only marginal counts and byte totals were observed."""
+    # Three short runs per long one. The skewed cut has disjoint starts,
+    # bindings and a popular short run. Both keep all 177 distinct layouts.
+    short, long = (230, 491) if skew else (275, 545)
+    for entry in range(1069):
+        block, within = divmod(entry, 4)
+        if within == 3:
+            group = 88 + block % 89
+        elif skew and entry >= 118 and within < 2:
             group = 0
-        yield i % 45 + 1, f"A{i % 1069 + 1:06d}", runs[group]
+        else:
+            group = (entry-block) % 88
+        # 596 programs for 1,069 results approximates the archive-wide ratio.
+        binding = (10000 if skew else 0) + entry % 596
+        yield Occurrence(entry+1, entry, binding, short if group < 88 else long,
+                         "eligible", -1-group-(256 if skew else 0))
+
+
+def layout_sample(*, skew=False):
+    seeds = list(sample_seeds(skew=skew))
+    for i in range(2048):
+        item = seeds[i % len(seeds)]
+        yield 1+i*45//2048, item.name, tuple(str(index) for index, _ in item.pairs())

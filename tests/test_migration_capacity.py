@@ -241,6 +241,22 @@ def test_migration_forecast_charges_late_work_fixed_phases_and_real_peaks():
     assert progress.forecast_fields(9999)["estimate_overrun_s"] > 0
 
 
+def test_installed_sizing_includes_small_files_and_both_commit_markers(tmp_path):
+    from scripts.evidence_pilot import _checkpoint_bytes
+
+    recovery = tmp_path / "recovery"
+    recovery.mkdir()
+    with closing(sqlite3.connect(recovery/"head")) as db:
+        db.execute("CREATE TABLE evidence_objects(kind,payload)")
+    for name in ("one.commit", "two.commit", "first.parquet", "second.parquet", "learner"):
+        (recovery/name).write_bytes(b"x")
+    data = _checkpoint_bytes(tmp_path, tmp_path/"stage", dict(work="head"))
+    assert data["segment_count"] == data["segments"] == 2
+    for kind, pattern in (("image", "head"), ("segments", "*.parquet"), ("commits", "*.commit")):
+        assert data["allocated"][kind] == sum(p.stat().st_blocks*512 for p in recovery.glob(pattern))
+    assert data["recovery"]["allocated"] == sum(data["allocated"].values()) + (recovery/"learner").stat().st_blocks*512
+
+
 def test_peak_charges_open_scratch_once_and_keeps_simultaneous_totals(tmp_path):
     import os
     from scripts.storage_peak import capture, observe

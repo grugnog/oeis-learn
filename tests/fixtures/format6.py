@@ -20,7 +20,7 @@ from .publication import BRANCH, IDENTITY
 from .seals import format6_rows
 
 
-SCHEMA = """
+_TABLES = """
 PRAGMA user_version=6;
 CREATE TABLE info(key TEXT PRIMARY KEY,value);
 CREATE TABLE generations(id INTEGER PRIMARY KEY,format,bundle,digest,counts,summary,membership);
@@ -35,7 +35,27 @@ CREATE TABLE evidence_seals(revision,entry,structure,digest);
 CREATE TABLE solution_tags(revision,entry,structure,first_solution,record);
 CREATE TABLE qualification_manifests(generation INTEGER PRIMARY KEY,digest);
 CREATE TABLE discovery_members(generation,entry,structure,audit_id);
-CREATE TABLE proposal_templates(period,digest,generation);
+"""
+
+SCHEMA = _TABLES + "CREATE TABLE proposal_templates(period,digest,generation);"
+
+# Match the format-6 search keys and WITHOUT ROWID template membership on
+# sizing inputs. Other controls deliberately allow damaged or duplicate rows.
+_SAMPLE_SCHEMA = _TABLES + """
+CREATE INDEX clean_object_lookup ON clean_objects(fingerprint);
+CREATE UNIQUE INDEX program_key ON clean_programs(structure,rule,wasm,assignment,literals,target);
+CREATE UNIQUE INDEX result_key ON clean_results(entry,program,prompt,verdict);
+CREATE INDEX clean_event_generation ON clean_events(generation,id,representative);
+CREATE INDEX clean_event_entry ON clean_events(entry,generation);
+CREATE INDEX clean_event_result ON clean_events(result);
+CREATE UNIQUE INDEX seal_key ON evidence_seals(revision,entry,structure);
+CREATE UNIQUE INDEX tag_key ON solution_tags(revision,entry,structure);
+CREATE UNIQUE INDEX member_key ON discovery_members(generation,entry,structure);
+CREATE UNIQUE INDEX member_structure ON discovery_members(entry,structure);
+CREATE UNIQUE INDEX current_member_audit ON discovery_members(audit_id);
+CREATE INDEX discovery_member_order ON discovery_members(generation);
+CREATE TABLE proposal_templates(period TEXT,digest TEXT,generation INTEGER,
+                                PRIMARY KEY(period,digest)) WITHOUT ROWID;
 """
 
 
@@ -67,7 +87,8 @@ def identity_check(prompt, pairs):
     return binding, history, check
 
 
-def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, simplified=False):
+def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, simplified=False,
+            generation=1, pool=None):
     guest = bytes(_native.guest_bytes())
     db.execute("INSERT OR IGNORE INTO guests VALUES(?,?)", (digest(guest), guest))
     binding, lineage, passed = identity_check(prompt, length if occurrence is None else list(occurrence.pairs()))
@@ -85,7 +106,8 @@ def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, si
     rows.extend((2, BRANCH, [cutoff, str(i+3)], passed, 0) for i in range(additional))
     if occurrence is not None:
         passed.pop("possible_extension", None)
-        rows = [(1, BRANCH, occurrence.offered()["assignment"], passed, int(occurrence.cursor <= 64))]
+        first = pool is not None or occurrence.cursor <= 64
+        rows = [(generation, BRANCH, occurrence.offered()["assignment"], passed, int(first))]
     entry, revision = prompt["entry"], prompt["revision"]
     terms = encode(prompt["terms"])
     rules = json.dumps(binding["executable"]["rules"], sort_keys=True)
@@ -93,8 +115,13 @@ def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, si
     db.execute("INSERT OR IGNORE INTO rules VALUES(?,?,?)", (rule, digest(guest), rules))
 
     def store(raw):
+        if pool is not None and raw in pool:
+            return pool[raw]
         fp = hashlib.blake2b(raw if isinstance(raw, bytes) else raw.encode(), digest_size=16).digest()
-        return db.execute("INSERT INTO clean_objects VALUES(NULL,?,?)", (fp, raw)).lastrowid
+        ref = db.execute("INSERT INTO clean_objects VALUES(NULL,?,?)", (fp, raw)).lastrowid
+        if pool is not None:
+            pool[raw] = ref
+        return ref
 
     for generation, structure, args, check, first in rows:
         package = json.loads(_native.frozen_package(structure, args))
@@ -123,9 +150,12 @@ def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, si
                        prompt=prompt["terms"], qualification=check)
         key = digest(encode([entry, structure, rule, digest(wasm), encode(payload)]))
         literals = encode(package["literals"])
-        program = db.execute("INSERT INTO clean_programs VALUES(NULL,?,?,?,?,?,?)",
-                             (store(structure), rule, store(wasm), store(encode(args)), store(literals),
-                              store(encode(target)))).lastrowid
+        fields = store(structure), rule, store(wasm), store(encode(args)), store(literals), store(encode(target))
+        program = pool.get(fields) if pool is not None else None
+        if program is None:
+            program = db.execute("INSERT INTO clean_programs VALUES(NULL,?,?,?,?,?,?)", fields).lastrowid
+            if pool is not None:
+                pool[fields] = program
         held, band = check["held_out"], check["band"]
         result = db.execute("INSERT INTO clean_results VALUES(NULL,?,?,?,?,?,?,?)",
                             (entry, program, store(terms), store(encode(check)), held, band,
@@ -140,11 +170,21 @@ def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, si
                        (revision, entry, structure, int(structure == BRANCH), encode(origin)))
 
 
-def _shared_events(db, history, reader, seeds, count):
+def _shared_events(db, history, reader, seeds, count, generations):
     """Reuse exactly one program/result per signed run. Only attempts change."""
     from .storage_oracle import legacy
+    # Keep the original two-generation stress control unchanged. The sample
+    # shares clean objects and programs as well as results and history.
+    pool = {} if generations > 2 else None
+
+    def generation(i):
+        if pool is None:
+            return 1 if i < len(seeds) else 2
+        return 1+i*generations//count
+
     for event in seeds:
-        _events(db, history, json.loads(reader.prompt(event.name)), occurrence=event)
+        _events(db, history, json.loads(reader.prompt(event.name)), occurrence=event,
+                generation=generation(event.cursor-1), pool=pool)
     # Read the templates once. Cache the exact escaped tail for the long qualification
     # array so the 401,000-event fixture has bounded memory and construction work.
     rows = db.execute("SELECT result,extra FROM clean_events ORDER BY rowid").fetchall()
@@ -172,18 +212,26 @@ def _shared_events(db, history, reader, seeds, count):
             identity.update(middle)
             identity.update(encode(encode(rewrite))[1:-1].encode())
             identity.update(end)
-            yield identity.hexdigest(), 2, entry, result, encode(dict(extra, rewrite=rewrite)), 0
+            yield identity.hexdigest(), generation(i), entry, result, encode(dict(extra, rewrite=rewrite)), 0
 
     db.executemany("INSERT INTO clean_events VALUES (?,?,?,?,?,?)", repeat())
 
 
-def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=False):
-    if shared:
+def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=False, sample=None):
+    generations = 2
+    if sample is not None:
+        from .storage import sample_seeds
+        if sample not in ("balanced", "skewed") or shared < 1069 or additional or simplified:
+            raise ValueError("invalid signed sample")
+        seeds = list(sample_seeds(skew=sample == "skewed"))
+        generations = 45
+    elif shared:
         from itertools import islice
         from .storage import occurrences
         if shared < 64 or additional:
             raise ValueError("expected at least 64 shared occurrences")
         seeds = list(islice(occurrences("legacy"), 64))
+    if shared:
         length = seeds[0].length
         targets = {item.name: list(item.pairs()) for item in seeds}
     else:
@@ -197,11 +245,11 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
     with (closing(sqlite3.connect(path / "archive.sqlite")) as db, db,
           closing(sqlite3.connect(path / "history/lineage.sqlite")) as history, history,
           torch.random.fork_rng(devices=[])):
-        db.executescript(SCHEMA)
-        db.executemany("INSERT INTO info VALUES(?,?)", [("revision", revision), ("head", "2")])
+        db.executescript(_SAMPLE_SCHEMA if sample else SCHEMA)
+        db.executemany("INSERT INTO info VALUES(?,?)", [("revision", revision), ("head", str(generations))])
         history.execute("CREATE TABLE rewrites(id TEXT PRIMARY KEY, data BLOB)")
         if shared:
-            _shared_events(db, history, _native.CatalogReader(str(root)), seeds, shared)
+            _shared_events(db, history, _native.CatalogReader(str(root)), seeds, shared, generations)
         else:
             _events(db, history, prompt, length, additional, simplified=simplified)
         torch.manual_seed(321)
@@ -210,7 +258,15 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
         sampling = random.Random(search.getrandbits(64))
         inputs, labels = learning.targets([json.loads(_native.tokens(IDENTITY))], "cpu")
         membership = audits = order = ""
-        for n in (1, 2):
+        period = digest(sample)[:32] if sample else "fixture"
+        observer = novelty.Novelty(dict(policy="observe", version="random-novelty/v3", template_period=period))
+        template_count = round(shared * 34837741 / 29970545) if sample else 0
+        for n in range(1, generations+1):
+            for i in range(observer.template_count, template_count*n//generations):
+                key = digest(f"{period}/{i}")
+                db.execute("INSERT INTO proposal_templates VALUES(?,?,?)", (period, key, n))
+                observer.template_sum += novelty.template_term(period, key)
+                observer.template_count += 1
             members = db.execute("SELECT entry,structure FROM discovery_members WHERE generation=? ORDER BY 1,2", (n,))
             membership = digest(f"{membership}/{n}\n" + "".join(encode(row) + "\n" for row in members))
             events = db.execute("SELECT id,representative FROM clean_events WHERE generation=? ORDER BY id", (n,))
@@ -229,14 +285,13 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
             job = dict(cursor=1, prompt=prompt, structure=IDENTITY, subset=list(range(16)),
                        origin=attribution.origin("unknown"))
             pending = dict(learn_due=True, submitted=n - 1, worker_failures=0, parent_blocks=[],
-                           parent_format="visible-parents/v1", jobs=[("fast", job)] if n == 2 else [],
+                           parent_format="visible-parents/v1", jobs=[("fast", job)] if n == generations else [],
                            pending_training_examples=n - 1)
             rng = dict(search=search.getstate(), learning=sampling.getstate(), torch=torch.get_rng_state(), hip=None)
             bundle = dict(format=1, archive_format=6, generation=n, revision=revision, membership_digest=membership,
                           qualification_membership=audits, admission_order=order, learner=model, rng=rng,
                           catalog_order_cursor=(entry, 0, n - 1), pending_search=pending, best_visible={},
-                          random_proposals=novelty.Novelty(dict(policy="observe", version="random-novelty/v3",
-                                                               template_period="fixture")).snapshot())
+                          random_proposals=observer.snapshot())
             filename = path / f"generation-{n:08d}.pt"
             with filename.open("wb") as stream:
                 stream.write(b"OEISLEARN\0\0\0\0\1")
@@ -255,14 +310,16 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
                           qualified_entries_by_band={"20-99": int(length < 100), "100-999": int(100 <= length < 1000),
                                                      "1000-10001": int(length >= 1000)})
             if shared:
-                counts.update(verified_structures=len(seeds), sequences_solved=len(seeds), solved_full=len(seeds))
-                counts["qualified_entries_by_band"]["1000-10001"] = len(seeds)
-            if n == 2:
+                solved, = db.execute("SELECT count(*) FROM discovery_members WHERE generation<=?", (n,)).fetchone()
+                counts.update(verified_structures=solved, sequences_solved=solved, solved_full=solved)
+                band = "100-999" if sample else "1000-10001"
+                counts["qualified_entries_by_band"][band] = solved
+            if n == generations:
                 seal = format6_rows(db)
                 counts["training_seal"] = digest(f"ordered-training/v1/{checkpoint}/{seal}")
             summary = dict(counts, elapsed_seconds=float(n), new_full_solves_per_hour=counts["solved_full"] * 3600 / n)
             db.execute("INSERT INTO generations VALUES(?,1,?,?,?,?,?)",
                        (n, filename.name, checkpoint, encode(counts), encode(summary), membership))
         with torch.no_grad():
-            score = dict(score=evidence._probe(learner, revision), model_version=2, compact_weights_sha256=weights)
+            score = dict(score=evidence._probe(learner, revision), model_version=generations, compact_weights_sha256=weights)
         return SimpleNamespace(catalog=root, state=path, score=score)
