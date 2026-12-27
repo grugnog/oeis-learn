@@ -21,11 +21,14 @@ semantics. Compare these decisions and training outcomes to the pinned
 release. Measure storage against the actual [format-6 source](baseline.md#production-source-and-comparison-roles).
 The earlier 75% reduction goal against expanded output is superseded.
 
-**Prioritize useful training per hour.** Optimize active storage and
-checkpoint cost together. Every new layout must survive save, restore,
-withdrawal and replay. Start the independent [variety reporting](#phase-2b--bound-variety-reporting)
-work on the reference while preparing the compact layout. It addresses
-growth after publication. The template copy runs after the main rebuild.
+**Next, separate working state and permanent evidence.** The
+[installed results](capacity.md#marginal-cost-of-another-occurrence)
+put repeated relationships first. Follow [Phase 12](tasks.md#phase-12--retention-and-archive-layout)
+on the installed CPU fixtures before scaling Phase 11. Use the
+[retention policy](contracts/retention.md) to determine what must
+remain queryable. Expiring optional diagnostics affects future live
+growth only. Keep the separate [variety experiment](#phase-2b--bound-variety-reporting)
+out of the primary comparison.
 
 The proposed short answer to the catalog question is **yes for a completed
 visible screen**. Store the exact catalog and evaluation identity, completion
@@ -71,7 +74,7 @@ a storage baseline.
 | Storage | One SQLite writer and shared exact data model. Compare compressed SQLite blocks and indexed immutable Parquet segments. Evaluate DuckDB separately for read-only aggregates. |
 | Tests | Cargo, installed-wheel pytest, legacy fixture, independent direct WASM comparisons, deterministic replay, injected failures, matched CPU and workstation runs. |
 | Scale | 29,970,545 legacy events, 5,000-position stress layouts, uncapped longer files, thousands of recipients per program and hundreds of thousands of pending recipients. |
-| Goals | SC-001–011. Match or beat format-6 storage for equivalent evidence. Aim to migrate in hours and fit the device through the next save. Require elapsed time ≤103%, checks and learning rates ≥97%, and CPU per unit, p95 loads, saves and restore ≤105% of the reference under their respective confidence bounds. Separately qualify diagnostic error, storage and cleanup. |
+| Goals | SC-001–012. Match or beat format-6 storage for equivalent evidence. Aim to migrate in hours and fit the device through the next save. Require elapsed time ≤103%, checks and learning rates ≥97%, and CPU per unit, p95 loads, saves and restore ≤105% of the reference under their respective confidence bounds. Separately qualify diagnostic error, storage and cleanup. |
 | Constraints | Preserve one-action restart, prior saves, exact evidence, scheduling, ordered releases, training and checkpoint cadence. Only explicitly versioned distinct-template reporting may change precision. |
 
 ## Constitution Check
@@ -97,7 +100,7 @@ evidence in the [validation contract](contracts/measurement.md).
 - [Specification](spec.md), [quality checklist](checklists/requirements.md)
   and [work breakdown](tasks.md).
 - [Measurements and decisions](research.md), [logical records](data-model.md),
-  [migration and recovery contract](contracts/storage.md),
+  [retention policy](contracts/retention.md), [migration and recovery contract](contracts/storage.md),
   [Rust importer and relational layout](contracts/native.md),
   [performance gates](contracts/measurement.md) and [validation guide](quickstart.md).
 
@@ -111,6 +114,41 @@ evidence in the [validation contract](contracts/measurement.md).
 | Reporting | `src/oeis_learn/novelty.py`, `run.py`, `evaluation.py`, `publication.py`, `attribution.py`, `crates/oeis-core/src/discovery/admission.rs` and a native variety codec. |
 | Recovery and readers | Native store/recovery, `state.py`, `checkpoint_pages.py`, listings, replay, review, related results, rewrite repair, training snapshots and profile clones. |
 | Validation | `tests/fixtures/`, `tests/test_*.py`, native unit tests, isolated benchmark driver and results under this feature. |
+
+## Retention and archive design
+
+Implement the [new phase](tasks.md#phase-12--retention-and-archive-layout)
+as independently testable increments across the delivery sequence below.
+
+1. Freeze the [format-5 field inventory](contracts/retention.md#the-historical-minimum)
+   and verify a direct format-6 export, including optional and uncommon
+   fields. Keep generation evidence, models for scoring, exact template
+   membership and independent recovery. Compare semantic contents against
+   the original producer and eligibility against the current oracle.
+2. Replace repeated imported proposals and their projections with
+   [direct references](contracts/retention.md#one-event-one-record).
+   Begin with the SQLite pilot. Produce current-policy decisions from
+   the same checker. Resolve a logical proposal lazily from the original
+   occurrence, its selection and the new decision. Keep non-derivable
+   differences explicitly. Re-run the matched operation and sizing
+   controls before moving immutable blocks outside the working database.
+3. Separate the append-only record from working state. Compare the
+   compact standalone control with indexed immutable segments, including
+   sharded Parquet. The working set contains live changes and the indexes
+   needed by actual readers. Checkpoint a sealed range and active tail at
+   one cut. Reuse unchanged segments independently in each recovery store.
+   Measure one discovery image, the live database, both replicas, rollback
+   and actual simultaneous peaks separately.
+4. In parallel with schema design, classify future operational records.
+   Record aggregate outcomes in the writer transaction, use compact
+   [failure receipts](contracts/retention.md#failed-deliveries) and sample
+   only optional details outside that transaction. Exercise expiry using
+   a test clock. Retain the exact old reader for existing commitments.
+   No cleanup of the operator's files follows from this plan.
+5. Compare the gains from schema, archive reuse and diagnostic policy
+   separately. Verify the same authorization and measurement boundaries
+   as Phase 11. Reuse existing probes and incident tests. Keep the
+   production path unchanged until applicable gates pass.
 
 ## Delivery sequence
 
@@ -200,7 +238,7 @@ approvals must leave the original untouched.
    directly from the sealed stage. Keep the existing destination lock,
    verification and rollback guarantees.
 6. Prove idempotent installation from format 6. Reorganize the resulting
-   Spec 010 storage twice under the same policy, preserving failed and
+   Spec 010 storage twice under the same policy, preserving failure receipts,
    zero-hit attempts, pending work, chronological positions, review
    cursors and earlier checkpoints. Then activate a changed catalog
    separately. This tests maintenance on the selected format. No upgrade
@@ -228,7 +266,7 @@ to seed the experiment. Compare whole indexed images and the full
 Predeclare the sizes and workload mix. Preserve equivalent outputs,
 durability and rollback. Test sizing and fault handling locally first.
 Bring forward the relevant Phase 3 publication and recovery checks for
-external segments. Prioritize the [sharded Parquet experiment](import.md#sharded-pilot)
+external segments. Use the [sharded Parquet experiment](import.md#sharded-pilot)
 with independent row-group and commit controls. Isolate evidence import,
 point reads, aggregates and replica costs. The [installed pilot](import.md#installed-publication)
 also measures review, donor and receipt reads, executable replay and a
@@ -271,12 +309,13 @@ first. The production source stays intact throughout.
 
 1. Factor successful proposals into one record per cursor plus reusable
    immutable evidence. Preserve explicit searchable fields for support,
-   review, withdrawal, donors and first-use queries. Keep the existing failed
-   receipt and retry semantics. Measure compact keys and remove a redundant
-   projection only after all its read plans have an equivalent. Share
-   binding, origin, prompt and rewrite subfields. Keep a narrow indexed
-   receipt for each failed fit and a reference to exact compressed retry
-   bytes. Compare them on redelivery. Never replace chronology with totals.
+   review, withdrawal, donors and first-use queries. Preserve existing
+   receipts. Measure compact keys and remove a redundant projection
+   only after all its read plans have an equivalent. Share
+   binding, origin, prompt and rewrite subfields. Use the
+   [new receipt contract](contracts/retention.md#failed-deliveries)
+   only for new terminal failures without assignments. Preserve order
+   and duplicate detection independently of optional samples.
 2. Preserve the sparse visible screen. Try compact survivor pages and a
    bounded completed-screen cache only where profiling shows additional
    cross-restart savings. Require cache eviction, cold restart and new origin
@@ -295,7 +334,7 @@ first. The production source stays intact throughout.
    combined. Preserve independently releasable import changes even if the
    live changes fail.
 
-**Exit** SC-003–005, SC-007–009 and SC-011, including real disk saves, deferred
+**Exit** SC-003–005, SC-007–009 and SC-011–012, including real disk saves, deferred
 work reconciliation, mature reads and representative workstation validation.
 
 ### Phase 2b — Bound variety reporting
@@ -308,8 +347,9 @@ work reconciliation, mature reads and representative workstation validation.
    diagnostic changes. Protect the existing repeat sample version.
 2. Add the [approved transition](contracts/storage.md#reporting-transition).
    Verify the original exact commitment while seeding from committed
-   keys. Bind the result to stage, approval, restore and first summary.
-   Avoid per-key writes, promotion and rescanning for estimated periods.
+   keys. Retain the original exact membership once in the archive.
+   Bind the result to stage, approval, restore and first summary.
+   Avoid new per-key writes and rescanning for estimated periods.
    Preserve exact reopens and storage maintenance on Spec 010. Never
    infer prior membership from the count. Keep the unchanged predecessor
    with its original reader.
@@ -335,7 +375,7 @@ work per image during rotation as prior history grows with fixed new work.
 For the split layout, reuse the Phase 1 segment design to test two
 independently verified stores for immutable evidence. Keep support indexes, active obligations, recent writes and
 references to archived payloads in the working set. Seal settled
-qualification, rewrite, failed-delivery and training detail outside the
+qualification, rewrite, required receipt and training detail outside the
 frequently copied image. Reuse unchanged segments within each store.
 Publish the transitive inventory with the paired marker and protect
 readers during compaction. Include reused learner files, recovery
@@ -366,7 +406,8 @@ per required metric with a reason. A regression or inconclusive result
 blocks that deployment. Keep an independently proven diagnostic available.
 
 **Post-design review** The additional checks preserve the constitution's
-five principles. The suggested storage experiments retain exact visible
+five principles. Only new, unneeded diagnostic inputs can become unavailable.
+The suggested storage experiments retain exact visible
 feedback, full original verification and replayable history. Moving work
 outside the measurement window or reducing checks would violate these
 constraints. An estimated observer has no path into training decisions.

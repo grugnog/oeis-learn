@@ -4,7 +4,7 @@
 
 **Created** 2026-12-25
 
-**Updated** 2026-12-27 · Direct format-6 migration agreed. Release acceptance remains open.
+**Updated** 2026-12-27 · Retention and direct format-6 migration. Release acceptance remains open.
 
 **Input** Fit historical discovery and continued training on the workstation.
 Can we remember which catalog a program was checked against and retain just
@@ -49,16 +49,23 @@ operate on Spec 010 saves.
 
 ## What the run retains
 
-| Class | What the operator can rely on | When space can be reclaimed |
-| --- | --- | --- |
-| Active state | Current support, learner, optimizer, random state, search position, retry identities and unfinished work resume together. | Superseded copies may retire after durable publication and a check of every retained dependency. |
-| Scientific history | Every attempt and outcome stays recoverable in order, including failed fits, unsuccessful checks, originals, rewrites, attribution, withdrawals and ordered training inputs. | Keep evidence indefinitely. Share identical content and retire redundant copies only when all readers and recovery points remain protected. |
-| Diagnostics and temporary work | Only the count of distinct normalized independent draws may become an estimate. Observed repeats, fitted structure counts and scientific results stay exact. | Bound that estimate and replaceable caches. Retire completed scratch work once its results and obligations are durable. |
+The [retention policy](contracts/retention.md) uses format 5 as the
+minimum scientific record. The source remains format 6. Every recorded
+qualification survives, including failures and partial matches. A solver
+that produces no assignment has no qualification result.
 
-An operator can still investigate an unsuccessful attempt and replay
-older evidence under the policy that produced it. Keep prior saves and
-the source archive intact. Charge the space and time of historical reads,
-backups, moves and recovery to the design that needs them.
+| Class | What the operator can rely on | Lifetime |
+| --- | --- | --- |
+| Scientific history | Every original occurrence and qualification, executable, source, rules, origin, rewrite and witness. Keep existing template membership, historical summaries, scoring and replay. | Permanent, with lossless sharing. |
+| Current and historical decisions | Changed verification, suppliers, credits, withdrawals, repairs, ordered learning references, delivery identities and outcomes. | Keep the minimum exact record required to replay evidence, resolve retries and support future changes. |
+| Active state | Search, learner, optimizer, RNG, work in progress, obligations, grants and visible feedback. | Until durable settlement or transfer and release by every owner. Preserve two independent restart points. |
+| Routine operational statistics | Exact totals for attempts, failures, retries and reuse, with bounded timing distributions. | Preserve summaries by generation. Avoid a permanent activity log for each event. |
+| Optional diagnostic samples | Selected new failed-fit inputs and transient debugging context. | Up to 24 hours by default. Allow the operator to change the window or turn it off. |
+
+Only a separately approved change to independent draw variety may
+estimate a previously exact statistic. An expired or unsampled diagnostic
+cannot establish any fact about a program. Preserve earlier saves,
+protected evidence and inputs required for search-policy reviews.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -143,6 +150,10 @@ and separately activate a changed catalog on the resulting Spec 010 save.
    the compact save, **then** no expanded intermediate save is built or
    consumed. An abandoned preview or prior approval cannot be resumed
    or applied as the new migration.
+8. **Given** many historical attempts supporting one result, **when**
+   replaying or withdrawing one, **then** retain its original identity and
+   order, recover its exact lineage and leave independent support intact.
+   A new save need only record changes to settled evidence.
 
 ### User Story 3 - Keep training growth proportional to new evidence (Priority P1)
 
@@ -180,12 +191,18 @@ reward and subsequent model update to the reference. Change one input at a time.
    unrelated history grows, **then** the answer keeps its order and
    multiplicity. Loading details is confined to requested records and
    their dependencies.
-7. **Given** a settled failed fit, **when** its temporary work has retired
-   and the run restarts, **then** its exact inputs remain retrievable.
-   Redelivery has no effect and a changed delivery is rejected.
+7. **Given** a newly settled attempt without an assignment, **when** its
+   diagnostic is missing or expired, **then** the correct count and receipt
+   survive. Redelivery has no effect and a changed delivery is rejected.
+   Existing exact receipts still require the original bytes.
 8. **Given** two draws of the same structure with different fitted constants,
    **when** reporting variety, **then** count the fitted structure once
    and distinguish both attempts, bindings and outcomes.
+9. **Given** identical arrivals, **when** examples are enabled, disabled,
+   full, expired or inaccessible, **then** the run produces the same
+   counts, obligations, proposals, qualification results and next update.
+   Losing optional detail never authorizes deletion of a program, a
+   counterexample or an unresolved task.
 
 ### User Story 4 - Preserve recovery as history grows (Priority P1)
 
@@ -269,8 +286,8 @@ from before the change and compare all search and training decisions.
 **Acceptance Scenarios**
 
 1. **Given** a save with exact counts, **when** previewing a transition,
-   **then** show its scope, loss of individual diagnostic membership queries,
-   accuracy limits and rollback. Reject changed membership even at equal
+   **then** show its scope, loss of individual membership queries for
+   future estimated draws, accuracy limits and rollback. Reject changed membership even at equal
    counts. Reopening or reorganizing a Spec 010 save keeps its
    existing method.
 2. **Given** an approved transition, **when** resuming the same reporting
@@ -326,9 +343,10 @@ from before the change and compare all search and training decisions.
   domain with identical immutable inputs and rules. Preserve survivors, gaps,
   exclusion counts by reason and unfinished checks. Outside a completed screen,
   absence never proves a miss.
-- **FR-007** Retain exact attempt identity, order, delivery conflicts, original
-  and selected programs, lineage, scores, donor and rewrite evidence, independent
-  support and settled outcomes, including ineligible ones. Share repeated values.
+- **FR-007** Retain exact attempt identity, order and outcome. For fitted
+  programs preserve original and selected forms, lineage, scores, donor and
+  rewrite evidence, independent support and every qualification outcome.
+  Share repeated values. Detect conflicting redelivery even without samples.
 - **FR-008** Preserve equal-work search, training, pending obligations, review,
   withdrawal and replay. Retain all visible origin feedback after mismatches
   and the boundary shielding reserved evidence.
@@ -369,20 +387,35 @@ from before the change and compare all search and training decisions.
   across an explicitly approved reporting change. Preserve the earlier
   count and verification record. An unchanged conversion retains the
   original method. A reporting change grants no new authority over evidence.
-- **FR-018** Keep settled evidence separately reusable across saves.
-  Retain exact failed deliveries, qualification failures, ordered training
-  records and rewrite history. A portable save includes all dependencies.
-  Protect two independent recent recovery points and every retained reader.
-- **FR-019** Limit automatic pruning to replaceable data, reconciled work
-  and surplus copies proven safe to retire. Measure space recovered, work
-  repeated, deferred cleanup and impact on training. Uncertainty blocks
-  retirement. Never weaken duplicate detection or discard outstanding work.
+- **FR-018** Keep settled history separately reusable across saves.
+  Preserve the [historical minimum](contracts/retention.md#the-historical-minimum)
+  and new evidence needed for operation, historical replay and scoring.
+  A portable save includes all required dependencies. Protect both recent
+  recovery points and every pinned reader.
+- **FR-019** Reclaim only replaceable data, reconciled work, expired
+  optional samples and unneeded copies. Verify ownership before retirement.
+  Record space recovered, recomputation and deferred work. Uncertainty
+  blocks retirement. Outstanding work and scientific evidence never expire.
+- **FR-020** Preserve existing delivery commitments. For new terminal fits
+  without an assignment, keep a compact receipt and update exact statistics
+  once. Keep raw inputs for as long as any owner needs them. Validate
+  retries independently of capture or expiry.
+- **FR-021** Offer bounded, optional diagnostic examples. Show effective
+  duration, sampling, omissions and deferred cleanup. Disabling capture
+  must leave ordinary monitoring, explicit profiling, reproducible policy
+  reviews, restart, attribution and all learning decisions intact.
+- **FR-022** Separate immutable discovery history from mutable state.
+  Permit current support to refer directly to historical events. Preserve
+  logical relationships, stable identities, ordering and independent
+  withdrawals without requiring a full new proposal per imported event.
 
 ### Key Entities
 
 - **Screen** records the precise visible domain checked for one program, the
   surviving entries and whether the answer is complete.
 - **Attempt** represents one independent proposal with its origin and outcome.
+- **Diagnostic sample** is an optional, short-lived example of a routine
+  event whose loss cannot affect a decision or prevent replay of evidence.
 - **Evidence and occurrence** distinguish reusable facts from each event,
   its chronology, recipients and later changes in standing.
 - **Recovery point** binds the learner and outstanding work to their complete
@@ -419,8 +452,9 @@ changing the target or closing the work.
 - **SC-003** Reduce retained discovery growth per attempt by at least 50% on
   the repeated-fit workload and 25% on the mixed workload, with at most 5%
   growth on the all-unique control. Report whole-run space and growth per hour.
-- **SC-004** Recover every original fact exactly. Require zero differences
-  from the target-policy decisions on identical inputs, including pending
+- **SC-004** Recover all source facts and required operational records
+  exactly. Require zero differences from the target-policy decisions
+  on identical inputs, including pending
   checks, withdrawals and next deterministic learning steps. Explain each
   change in standing from format 6. Zero duplicate events, double credits
   or leaked reserved information. Retry and repeated compaction leave
@@ -464,6 +498,13 @@ changing the target or closing the work.
   for that generation. Repeating cleanup at the same cut retires nothing
   further. Show retained, reused, reclaimed and peak bytes including
   independent copies. Apply SC-006 to any replacement backup strategy.
+- **SC-012** On identical arrivals with default, disabled, changed and
+  exhausted sampling, lose zero required records, count each event once
+  and preserve the same decisions and next learner state. Zero examples
+  written when off. Return zero expired examples. Show bounded capture
+  across restarts and idempotent cleanup. Inject diagnostic failure and
+  recover with the entire diagnostic store absent. Measure capture cost
+  separately from savings on permanent storage.
 
 ## Assumptions
 
@@ -475,7 +516,7 @@ training growth need measurement. Only the distinct independent-template
 diagnostic may change precision. Keep scientific retention, search,
 target eligibility rules, model, hardware and checkpoint cadence fixed
 across candidate comparisons. Individual membership
-in the old diagnostic set remains available from the unchanged old save.
+in any pre-transition exact set remains available in retained history.
 Use the existing training schedule. Compare useful rates only on windows
 that actually exercise both checks and learning. A zero reference rate
 requires a longer or different representative workload. A 24-hour horizon

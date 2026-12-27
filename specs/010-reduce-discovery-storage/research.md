@@ -78,9 +78,16 @@ re-attestation. Use that transition on the shared structure record.
 Counting dictionary rows would include historical objects loaded in
 advance. Counting current winners would lose withdrawn structures.
 [Admission](../../crates/oeis-core/src/discovery/admission.rs) compares
-failed delivery bytes as well as their digest. Keep authenticated exact
-compressed bytes off the frequent read path. A digest alone cannot
-restore them. Do not introduce a time limit on failed attempts.
+failed delivery bytes as well as their digest. Keep that guarantee
+for existing receipts. The [Phase 12 decision](contracts/retention.md#failed-deliveries)
+changes what future terminal no-assignment attempts retain. A digest
+cannot recover an arbitrary failed input. Keep the actual inputs of
+any evidence, unresolved work or policy review.
+
+The [latest measured import](capacity.md#marginal-cost-of-another-occurrence)
+is entirely positive. Its dominant costs are repeated origin, proposal,
+selection, link and audit rows. A shorter diagnostic window cannot
+resolve that problem. Measure one occurrence with derived links first.
 
 **Reuse immutable history.** First consolidate inside the compact
 database. Then benchmark independently replicated, sealed history against

@@ -29,6 +29,15 @@ preserves pending and parked state, requests, original ordinal watermarks,
 reporting method and every retained generation. Exercise this maintenance
 on the resulting save without requiring a new operator command.
 
+## Attempt samples
+
+Apply the [retention policy](retention.md) to new training writes.
+`run --attempt-sample-hours H` controls examples independently of
+template reporting, progress logging or a profile. A missing sample
+is never a missing receipt. Exclude optional examples from required
+files, model roots, migration and recovery. Include their physical cost
+in diagnostics and whole-run accounting.
+
 ## Reporting transition
 
 This option affects [variety reporting](../data-model.md#variety) alone.
@@ -42,14 +51,15 @@ period implicitly at restart, upgrade or compaction.
    verified cut and state to the staged approval. A capacity estimate
    neither creates a new reporting period nor authorizes activation.
 2. Seed the approved period once using the [native contract](native.md#variety-accounting).
-   Keep the exact baseline and its commitment. Skip copying exact keys
-   for the converted diagnostic. Do not add the baseline to the estimate.
+   Keep the exact baseline, its commitment and the original keys with
+   period and generation in sealed history. Do not duplicate those keys
+   in the live estimator. Do not add the baseline to the estimate.
    Preserve prior reports and every exact-mode checkpoint that needs its
    own membership. Repeated conversion of estimated input preserves its
    verified state without attempting to manufacture old keys.
 3. Preview names the source and target methods, period, original count,
-   validation limits, the loss of per-template diagnostic membership in
-   the new period representation and the rollback path. Activate only the
+   validation limits, the loss of individual membership lookup for
+   subsequent estimated draws and the rollback path. Activate only the
    reviewed bytes. Bind a separate reporting-state digest to reconciliation,
    recovery and exports. The current optimizer continuation digest alone
    omits the random proposal observer.
@@ -215,7 +225,7 @@ The operator approved two independently resumable recent checkpoints on
 of just the selected pair for a profile serves a different purpose. A
 portable historical archive carries the catalog, authenticated markers,
 work images or all required ranges, evidence and policy history, replay
-and step inputs, prompts, original payloads and scoring weights. Verify
+and step inputs, prompts, required originals and scoring weights. Verify
 the moved tree away from the predecessor and any migration stage.
 Older generations need exact evidence, replay, inspection and scoring.
 Retire an older optimizer only after validating the compact model and
@@ -227,10 +237,12 @@ every layout independent of the optional SC-006 saving.
 Keep the normal frozen backup and two standalone recent images as the
 control. Compare a compact database alone with separate sealed historical
 objects in two independently verified stores, one for each recent pair.
-Keep an indexed receipt and explicit ordinal in active state. Resolve
-failed retries to the exact original compressed bytes, including the old
-codec, before accepting redelivery. Archive immutable qualification,
-rewrite and training detail with its original dependencies. Keep active
+Keep indexed receipt lookup and explicit ordinals. Verify
+[failed deliveries](retention.md#failed-deliveries) under their recorded
+version. Existing failed receipts require exact compressed bytes and
+their original codec. Samples are outside both recovery inventories.
+Archive immutable qualification, rewrite and training detail with
+its original dependencies. Keep active
 support, queues and unanswered work available to the writer.
 
 Write new segments privately, authenticate, sync and publish their

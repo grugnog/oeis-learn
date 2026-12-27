@@ -57,6 +57,34 @@ before collecting comparison data. Keep raw private inputs off the branch.
   new and reused work separately. A zero denominator is unavailable.
   Show both fixed-work growth and fixed-time growth at achieved throughput.
 
+## Retention comparison
+
+Use the [retention policy](retention.md) and the same scientific work
+for every arm. Record policy version, settings, source scope and which
+old payloads are required. Keep independent full inputs for the test
+oracle outside the timed application. Recompute expected receipts from
+those inputs. Reject dropped admissions, counters, wrong outcomes or
+changed order even if a new representation no longer stores raw failures.
+
+| Question | Isolated comparison and required observations |
+| --- | --- |
+| Does normalization help the import? | Repeat `balanced`, `skewed` and `reuse` from [the same sources](../capacity.md#sizing-installed-format-6-samples). Compare installed SQLite before and after direct references. Reconcile active tables, immutable data, exceptions and all indexes. Compare total and additional bytes per occurrence. Repeat exact ordered exports, donor, receipt, withdrawal, both review orders, cold reads and the next update. Include a separate non-reusable case. |
+| Does separating history improve saves? | Hold logical representation fixed. Compare the compact standalone image and independently replicated append-only segments through the existing five-save and high-churn controls. Charge writes, reads, verification, old and new ranges at once, unlinked files, both stores, portable copies, cold restore and maintenance. Report single-image retention separately from peak space. |
+| What does the new receipt save? | Keep schema and input mix fixed. Compare existing full failures with new protected or compact receipts on repeated and unique failures, mixed arrivals, success, retry and fan-out. Include insert, collision, read, seal and restart cost. Report actual failure share. No savings from optional live diagnostics count toward SC-002. |
+| What does capture cost? | Repeat the new receipt run with samples disabled, default, changed on restart, expired and at capacity. Test stopped time, backward and forward clock changes, partial writes, permissions, pressure and loss of the whole optional store. Charge its writes and allocation separately. Include a second cleanup at the same cut. |
+
+Check format-5 field coverage in the input oracle. Preserve available
+exact template history even when separately testing an estimated observer.
+Keep the initial diagnostic budget adjustable on evidence. A missed
+sample or estimate cannot stop a run. A lost required record fails
+qualification of the build.
+
+Use the [individual operation procedure](../quickstart.md#check-individual-training-operations)
+before any larger study. Alternate order, keep the timed process isolated
+and repeat close results. Compare medians, tails, work digests and both
+orders. At T022 the existing holds still apply. A held release comparison
+never blocks collecting these authorized isolated observations.
+
 ## Format-6 comparison
 
 SC-002 supersedes the former 75% reduction relative to the expanded
@@ -387,7 +415,8 @@ applicable threshold that remains unmet after normal troubleshooting.
 | SC-008 | Upper 95% bound and both order ratios ≤1.05 for p95 point and donor-page latency separately on mature saves, cold and warm, with exact outputs. |
 | SC-009 | No approval from a missing save, changed work, altered result, incomplete pair, insufficient samples, uncalibrated host or order disagreement. |
 | SC-010 | Estimator and metadata ≤64 KiB per active period. Exact zero. At least 95 of 100 seeds within 3% relative error in each nonempty cell. Identical results across resumed and uninterrupted processing. All other exact outputs and decisions agree. |
-| SC-011 | No lost records, obligations or reachable dependencies under cleanup, pin races, interrupted retirement and relocation. Damage each recent copy separately and recover the newest intact generation exactly. A second cleanup at the same cut retires nothing. Include high churn and review-only generations with reused learner data. |
+| SC-011 | No lost required records, obligations or reachable dependencies under cleanup, pin races, interrupted retirement and relocation. Damage each recent copy separately and recover the newest intact generation exactly. A second cleanup at the same cut retires nothing. Include high churn and review-only generations with reused learner data. |
+| SC-012 | On the retention matrix, zero required records lost, zero counter or outcome discrepancies, zero expired examples returned and zero examples written when off. Verify the configured budget across restarts and unchanged scientific state on diagnostic failure. |
 
 ## Decision rules
 
@@ -471,7 +500,7 @@ comparison-only store as an installed cut.
 | --- | --- |
 | Each deployment component, reusing common evidence for identical builds and cuts | `calibration`, `parity`, `peak`, `equal_work`, `cpu`, `save_restore`, `live_rates`, `mature_reads`, `endurance`, `portable_recovery`, `rollback` |
 | `importer` | Shared v2 host review for format-6 storage and direct duration, plus `install_time` on matched subsets and `verified_install` |
-| `live` | `live_slopes` for every reuse mix |
+| `live` | `live_slopes` for every reuse mix and SC-012 retention evidence within `parity` and `portable_recovery` for the selected receipt policy |
 | `backup` | `backup_peak` for an optional replacement |
 | `observer` | `live_slopes`, `accuracy`, `reporting_approval` |
 | `combined` | Union of all selected gates on the actual integration build |

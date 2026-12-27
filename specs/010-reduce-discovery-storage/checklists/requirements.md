@@ -33,6 +33,13 @@ measurements remain open in the [task list](../tasks.md).
 
 ## Review notes
 
+**Phase 12 design review, 2026-12-27.** The
+[retention policy](../contracts/retention.md) protects the historical
+minimum and every qualification. New diagnostic examples are optional.
+SC-012 tests failure receipts and sampling separately from the storage
+gates. Earlier tests of byte-for-byte failed delivery still apply
+to existing receipts. No production policy has changed.
+
 **Direct migration review, 2026-12-27.** The original format-6 publication
 determines historical fidelity and storage. Check current decisions
 and training under the target rules separately. The [comparison](../contracts/measurement.md#format-6-comparison)
@@ -81,5 +88,8 @@ checklist items after these revisions.
 | FR-014, FR-015 | Matched work, sustained rates and operator decisions on unresolved thresholds | T015–T022, T043, T058, T066, T078, T081–T082, T128–T129 | SC-001–SC-011 |
 | FR-016 | Bounded estimates, explicit labels and exact fitted structure counts | T067–T069, T071–T072, T074–T078 | SC-003–SC-005, SC-007, SC-010 |
 | FR-017 | Verified transition, previous period, no implicit precision change | T067, T070–T074, T076–T078, T083 | SC-004, SC-009, SC-010 |
-| FR-018 | Exact failed delivery, cold evidence, portable history and independent copies | T036, T041, T046, T051–T056, T059–T066, T080, T125 | SC-004–SC-006, SC-008, SC-011 |
-| FR-019 | Owner-safe retirement, cache loss, replay cost and repeated cleanup | T044–T046, T050–T051, T057–T060, T065–T066, T080, T125 | SC-001, SC-004, SC-007–SC-008, SC-011 |
+| FR-018 | Required failure payloads, cold evidence, portable history and independent copies | T036, T041, T046, T051–T056, T059–T066, T080, T125, T152, T159–T165 | SC-004–SC-006, SC-008, SC-011 |
+| FR-019 | Owner-safe retirement, cache loss, replay cost and repeated cleanup | T044–T046, T050–T051, T057–T060, T065–T066, T080, T125, T162–T165, T170 | SC-001, SC-004, SC-007–008, SC-011–012 |
+| FR-020 | Receipt versions, late retries, exact totals and conflicts | T166, T168–T169, T172–T174 | SC-003–004, SC-011–012 |
+| FR-021 | Disabled, expired, missing or over-budget samples and unaffected monitoring | T167–T168, T170–T175 | SC-001, SC-004, SC-012 |
+| FR-022 | Direct historical support, archive placement, physical copies and parity | T152–T165, T173–T175 | SC-001–002, SC-004–006, SC-008, SC-011 |

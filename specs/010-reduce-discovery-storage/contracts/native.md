@@ -73,10 +73,17 @@ below describe possible replacements for the current physical representation.
 | `binding` | Shape, module, rule set, assignment and literals. | Stable binding ID. Identical WASM can serve different constants, histories or guests. A module hit alone cannot establish equivalent execution. |
 | `snapshot`, `source`, `prompt`, `layout` | Immutable catalog and split, authenticated source identity, exact ordered visible pairs and legacy checked positions. | Share identical layouts independently of entry. Retain entry-specific source proof. Preserve prior positions when a catalog changes. |
 | `evaluation` | Binding, policy, rules, snapshot, epoch and cached searchable preference fields. | Index public identity and stable supplier preference. Keep canonical tie breakers equivalent to the former text ordering. |
-| `attempt`, `selection` | Cursor, receipt, ordinal, evaluation, origin, prompt and selection references. Original, proposed and selected binding IDs may coincide. | Unique run/cursor, evaluation plus ordinal, rewrite version and dependencies. Preserve overlays, failed payloads, donor inputs, tags and RNG references. |
+| `attempt`, `selection` | Cursor, receipt, ordinal, evaluation, origin, prompt and selection references. Original, proposed and selected binding IDs may coincide. | Unique run/cursor, evaluation plus ordinal, rewrite version and dependencies. Preserve overlays, required originals, [versioned receipts](retention.md#failed-deliveries), donor inputs, tags and RNG references. |
 | `verdict`, `proof` | Per-evaluation recipient decision with eligibility and coverage columns. Variable evidence in a shared proof. | Unique evaluation/entry and index the reverse lookup. Keep the first supplier, failures, exceptions, conflicts and supplements. |
 | `audit`, `attested_link` | Ordered historical event with generation, entry, old proof, status, reason, matched and coverage counts, representative, owner and result links. | Index review status/entry, active verdicts and representatives. Preserve unique audit and verdict/proposal constraints. |
 | `change`, `use`, `work` | Existing ordered membership events, training occurrences and active obligations. | Refer to parents by ID. Preserve individual step lookups and exact queue accounting. |
+
+For imported history use the [occurrence as the owner](retention.md#one-event-one-record).
+A proposal is a logical view of that event and its attestation. Verify
+the original and derived bytes, keep exact exceptions and enforce the
+same uniqueness and supplier constraints across imported and live rows.
+Do not require five physical relations to express one support edge.
+Only keep an additional projection when measured reads justify it.
 
 Most fitted proposals and recipient verdicts relate **through evaluation**.
 For 100 attempts and 1,000 recipients store the 100 and the 1,000 facts,
@@ -175,6 +182,7 @@ estimated mode bypass both [per-key admission and promotion](../../../crates/oei
 Avoid a register scan on every draw. Profile the normalization, update
 and reporting costs separately. Seed conversion by streaming keys
 through the existing exact verifier and estimator in the same read.
+Retain the sealed historical keys independently of the live observer.
 Commit the estimate only on successful authentication. On interruption
 repeat the bounded-memory scan or resume from a verified boundary.
 

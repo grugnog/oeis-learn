@@ -13,8 +13,8 @@ It compares the same compact SQLite publication with either SQLite
 evidence or immutable Parquet shards. It includes active receipt,
 donor and replay checks. The [peak storage exercise](#observe-compact-saves-on-cpu)
 adds repack and catalog activation. The five-second probe is historical.
-The release CLI examples for compact migration, resume and the reporting
-transition describe future work.
+The release CLI examples for compact migration, resume, diagnostic
+samples and the reporting transition describe future work.
 Do not run the comparison matrix or a production conversion from this guide
 while their prerequisites are outstanding.
 
@@ -230,9 +230,14 @@ oeis-learn run --catalog "$CATALOG" --state "$new" --device cpu --run-seconds 60
 oeis-learn run --catalog "$CATALOG" --state "$new" --device cpu --run-seconds 60
 ```
 
-For US3, redeliver an archived failed attempt after recovery. An exact
-retry adds nothing and a changed payload fails. For US4, move a complete
-export without OLD, stage or caches. Restore both recent pairs separately,
+For US3, test the [retention matrix](contracts/measurement.md#retention-comparison)
+on identical inputs. Run the future default and `--attempt-sample-hours 0`
+on separate disposable states. Advance a test clock, restart and remove
+the optional samples. Redeliver both an old failed attempt and a new
+failure receipt. An exact retry adds nothing and a changed delivery fails.
+Retain old payloads, pending work, every qualification and the next update.
+
+For US4, move a complete export without OLD, stage or caches. Restore both recent pairs separately,
 including a review-only save. Test losing either replica on separate copies.
 Pin a historical reader during cleanup, then repeat cleanup at the same cut.
 Verify no reachable bytes were removed, no further deletion occurs and a

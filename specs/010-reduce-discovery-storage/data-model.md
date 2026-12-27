@@ -3,10 +3,13 @@
 These names describe logical records. Physical layouts compete under the
 [measurement contract](contracts/measurement.md). Reconstruct every original
 field, including absent versus null, decimal strings and ordered arrays.
-Keep public identities stable across storage changes. The only lossy
-operation is a separately approved change of variety reporting. It never
-applies to an evidence field or ordinary compaction. A reference is local
-to its verified store. Index and cache contents are never authority for proof.
+Keep public identities stable across storage changes. Optional samples
+are outside the authoritative record. New terminal failure receipts
+commit to the delivery without promising reconstruction of raw inputs.
+Ordinary compaction never discards a recorded fact. Only a separately
+approved variety transition may change the precision of a statistic.
+References are local to a verified store. Index and cache contents are
+never authority for proof.
 
 ## Capacity
 
@@ -40,7 +43,7 @@ claims such as prompt, revision, source and policy on reuse.
 | --- | --- |
 | `Variety.context` | Keep the original normalization version, pre-fit context bytes, bounded repeat sample and counters. Feed the identical original draw to fitting. No diagnostic read may change RNG, selection, assignment, attribution or credit. |
 | `Variety.method` | Separate method version, period, deterministic key encoding, precision, rounding and update rules. Exact saves keep their original membership and commitment. In estimated mode retain bounded registers, count estimate and accuracy description. The committed estimator state and metadata together meet SC-010. No growing set of per-draw keys for this metric. |
-| `Variety.transition` | For an approved exact-to-estimated change retain the original period, generation, verified distinct total and membership commitment. Bind source, target method, result state and change report to stage approval and recovery. Include only that period through the committed cut. An initialized new period has no inherited members. |
+| `Variety.transition` | For an approved exact-to-estimated change retain the original period, generation, verified distinct total, original exact keys and membership commitment. Bind source, target method, result state and change report to stage approval and recovery. Include only that period through the committed cut. An initialized new period has no inherited members. |
 | `Variety.report` | Scope, method version, estimate flag, value, validation limits and optional exact value at transition. Keep historical exact values distinct. Never silently place an estimate in an exact field. Reports and checkpoints agree at the same cut. |
 
 Exact → verified staged estimate → approved estimated period. Reopening
@@ -72,13 +75,14 @@ alone neither settles an origin nor completes recipient checks.
 
 | Field | Invariant |
 | --- | --- |
-| `Attempt.delivery` | One run and cursor, stable proposal ID, frozen delivery digest and codec version, outcome and exact failed payload where required. Exact duplicate is idempotent. Conflicting delivery fails. Preserve legacy checks over compressed bytes. |
-| `Attempt.order` | Immutable insertion ordinal, generation, model version, RNG reference, origin, solver, tags and visible score including match mask and errors after the first mismatch. Preserve independent attempts sharing a program, including zero-hit outcomes. |
+| `Attempt.delivery` | One authenticated run/cursor, stable ID, outcome, ordering and versioned commitment. Compare compressed bytes and digest for old failures. For a new terminal no-assignment receipt bind codec, encoded length and delivery digest. Preserve all active retry inputs. Identical redelivery adds nothing, changed delivery fails. See [failed deliveries](contracts/retention.md#failed-deliveries). |
+| `Attempt.order` | Immutable insertion ordinal and generation per receipt. For fitted attempts retain model version, RNG reference, origin, solver, tags and visible score including match mask and errors after the first mismatch. Preserve independent attempts sharing a program, including zero-hit outcomes. |
 | `Attempt.lineage` | Original, proposed and selected bindings, rewrite version, trace, disposition and scopes, comparison owner, donor, optional history overlay and missing-original state. Keep separate reasons and permissions. |
-| `Attempt.evaluation` | Link successful fits to the evaluation identity shared across origins. Track failed fits and solver handoffs separately. Retain all per-origin deliveries and pending scores, including on screen reuse. |
+| `Attempt.evaluation` | Link successful fits to the evaluation identity shared across origins. Track failed fits and solver handoffs separately. Retain all per-origin receipts and pending scores, including on screen reuse. |
 
-The existing delivery digest covers compressed canonical bytes. Preserve the
-old verifier for old attempts. New digest domains must declare their encoding.
+Keep any failed input referenced by a review or active owner, irrespective
+of sampling. The existing delivery digest covers compressed canonical
+bytes. Preserve the old verifier for old attempts. New digest domains must declare their encoding.
 An indexed projection must reproduce solver, origin, rewrite dependencies,
 selection and supplier order without a full decode during routine queries.
 
@@ -150,18 +154,26 @@ See [storage contract](contracts/storage.md).
 | Field | Invariant |
 | --- | --- |
 | `Retention.location` | A stable logical ID resolves via a verified inventory to kind, codec, length, digest and ordered segments. For external files include schema, ordinal bounds and row-group locations in the verified cut. Distinguish active work, sealed evidence, replicas, diagnostics, disposable cache and scratch. Never infer authority from a path or age. |
-| `Retention.replicas` | Each recent pair has a complete independently readable copy of every dependency, including reused learner bytes and archived failed payloads. No shared failure of one stored component can invalidate both. Preserve reachability of earlier generations and readers. |
+| `Retention.replicas` | Each recent pair has a complete independently readable copy of every dependency, including reused learner bytes and any required failed payloads. No shared failure of one stored component can invalidate both. Preserve reachability of earlier generations and readers. |
 | `Retention.retirement` | A durable cut binds outcomes, outstanding owners and pins. Under exclusive inventory access recheck reachability from all saves, readers, stages, exports and running work before retirement. A missing, corrupt or stale inventory defers deletion. Repeating cleanup is idempotent. |
 | `Retention.accounting` | Per class and device record before and after allocation, referenced and replicated bytes, new writes, reclaimed versus reusable space, over-budget pinned bytes, deferred work and observed recomputation. Include maintenance through durable cleanup and the next cold read. |
 
-Active → settled and verified → sealed and referenced. Only superseded
-physical copies or disposable work may reach retirement. Never prune a
-scientific fact, including an unsuccessful attempt. Retiring a scratch
-page cannot erase its remaining gap or retry owner.
+Active → settled and verified → sealed and referenced. Release operational
+scratch only after durable settlement or transfer of every obligation.
+Optional samples expire independently. A failed qualification is evidence.
+An incomplete screen cannot be retired as a miss.
 
 Every retained generation remains reconstructible without walking a
 chain of mutable parents. Same-policy compaction preserves exact chronological
 state. Policy activation deliberately creates a new epoch after reassessment.
+
+## Diagnostic
+
+| Field | Invariant |
+| --- | --- |
+| `Diagnostic.totals` | Once per committed event, retain exact counts by generation and bounded categories, with defined units, denominators and an unknown category. Distinguish attempts, fits, checks, retries, errors and dropped observations. Sampling cannot feed scientific counters. |
+| `Diagnostic.window` | Per invocation, a nonnegative integer number of hours, default 24. Zero disables capture. Record UTC expiry at capture. A restart cannot renew the deadline or reset the hourly budget. |
+| `Diagnostic.sample` | Optional allowlisted visible context only, outside the authoritative state. Apply the [shared hourly byte budget](contracts/retention.md#optional-runtime-capture), expose omissions and drop expired samples. No dependencies, training RNG or eligibility decisions. |
 
 ## Comparison
 
