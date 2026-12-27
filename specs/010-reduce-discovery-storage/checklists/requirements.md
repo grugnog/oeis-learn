@@ -33,6 +33,14 @@ measurements remain open in the [task list](../tasks.md).
 
 ## Review notes
 
+**Direct migration review, 2026-12-27.** The original format-6 publication
+determines historical fidelity and storage. Check current decisions
+and training under the target rules separately. The [comparison](../contracts/measurement.md#format-6-comparison)
+bounds the allowance for new evidence and charges every byte at peak.
+The [layout decision](../plan.md#layout-decision) and optional aggregate
+queries have separate outcomes. [Phase 11](../tasks.md#phase-11--direct-format-6-migration)
+remains open. No full-size test, timing campaign or migration is authorized.
+
 **Retention review, 2026-12-26.** All 16 checks pass for the revised scope.
 The earlier assumption of unchanged reporting conflicted with estimating
 variety. US6 and FR-016–017 isolate that change from the existing exact
@@ -60,18 +68,18 @@ checklist items after these revisions.
 
 | Requirements | Primary evidence | Tasks | Outcomes |
 | --- | --- | --- | --- |
-| FR-001, FR-002 | Device reconciliation, stratified sampling, held-out peaks and forced pressure | T008–T014, T079–T080 | SC-001 |
-| FR-003, FR-004 | Complete canonical export, reassessment, ordering, old seals and direct comparison | T004–T005, T023, T026–T036, T041–T043 | SC-002, SC-004 |
-| FR-005 | Resume, changed pins, v1 isolation, activation, repack and rollback | T024–T025, T037–T043, T060, T070, T073, T082 | SC-001, SC-002, SC-004 |
+| FR-001, FR-002 | Device reconciliation, stratified sampling, held-out peaks and forced pressure | T008–T014, T079–T080, T120–T122, T128 | SC-001 |
+| FR-003, FR-004 | Complete canonical export, reassessment, ordering, old seals and direct comparison | T004–T005, T023, T026–T036, T041–T043, T120–T124, T127 | SC-002, SC-004 |
+| FR-005 | Direct import, resume, changed pins, v1 isolation, activation and rollback | T024–T025, T037–T043, T060, T070, T073, T082, T088, T125, T127, T129 | SC-001, SC-002, SC-004 |
 | FR-006 | Empty, unresolved, changed inputs, cache eviction and cold replay | T044, T049–T050 | SC-003, SC-004 |
 | FR-007, FR-008 | Delivery, support, edits, scoring, credit, review and repair | T045–T048, T051–T058 | SC-003, SC-004 |
-| FR-009 | Damage, independent recovery, pins and reclamation | T059–T066, T080 | SC-004, SC-006, SC-011 |
-| FR-010 | Matched baseline, performance gates and combined release | T001–T007, T015–T022, T043, T058, T061, T066, T076–T078, T081–T083 | SC-001–SC-011 |
-| FR-011 | Binary equality, binding identity and bounded reads | T023, T028–T034, T047, T052–T055 | SC-002–SC-005, SC-008 |
-| FR-012 | Next save, available time and unknown growth | T009, T012–T014, T080, T082 | SC-001 |
-| FR-013 | Conversion repeated without policy change versus reassessment | T025, T039–T043, T060, T070, T073–T074 | SC-004 |
-| FR-014, FR-015 | Matched work, sustained rates and operator decisions on unresolved thresholds | T015–T022, T043, T058, T066, T078, T081–T082 | SC-001–SC-011 |
+| FR-009 | Damage, independent recovery, pins and reclamation | T059–T066, T080, T125 | SC-004, SC-006, SC-011 |
+| FR-010 | Matched baseline, performance gates and combined release | T001–T007, T015–T022, T043, T058, T061, T066, T076–T078, T081–T083, T122, T126–T129 | SC-001–SC-011 |
+| FR-011 | Binary equality, binding identity and bounded reads | T023, T028–T034, T047, T052–T055, T121, T123–T124, T127 | SC-002–SC-005, SC-008 |
+| FR-012 | Next save, available time and unknown growth | T009, T012–T014, T080, T082, T128 | SC-001 |
+| FR-013 | Same-policy compaction and separate reassessment after migration | T025, T039–T043, T060, T070, T073–T074, T088 | SC-004 |
+| FR-014, FR-015 | Matched work, sustained rates and operator decisions on unresolved thresholds | T015–T022, T043, T058, T066, T078, T081–T082, T128–T129 | SC-001–SC-011 |
 | FR-016 | Bounded estimates, explicit labels and exact fitted structure counts | T067–T069, T071–T072, T074–T078 | SC-003–SC-005, SC-007, SC-010 |
 | FR-017 | Verified transition, previous period, no implicit precision change | T067, T070–T074, T076–T078, T083 | SC-004, SC-009, SC-010 |
-| FR-018 | Exact failed delivery, cold evidence, portable history and independent copies | T036, T041, T046, T051–T056, T059–T066, T080 | SC-004–SC-006, SC-008, SC-011 |
-| FR-019 | Owner-safe retirement, cache loss, replay cost and repeated cleanup | T044–T046, T050–T051, T057–T060, T065–T066, T080 | SC-001, SC-004, SC-007–SC-008, SC-011 |
+| FR-018 | Exact failed delivery, cold evidence, portable history and independent copies | T036, T041, T046, T051–T056, T059–T066, T080, T125 | SC-004–SC-006, SC-008, SC-011 |
+| FR-019 | Owner-safe retirement, cache loss, replay cost and repeated cleanup | T044–T046, T050–T051, T057–T060, T065–T066, T080, T125 | SC-001, SC-004, SC-007–SC-008, SC-011 |

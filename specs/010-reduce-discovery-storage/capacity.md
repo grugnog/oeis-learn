@@ -1,5 +1,10 @@
 # Stopped storage diagnostic
 
+The production source is the stopped **Spec 007 format-6** publication.
+The existing diagnostic reports the current importer’s scenarios. Rerun
+the estimate with measured parameters for each proposed layout before
+making a capacity decision. The earlier preview never completed.
+
 Use a stopped disposable source with the same stage and destination you
 would use for preview. Use a fresh directory name for each. From the
 workstation installation with this branch's wheel, run
@@ -151,6 +156,38 @@ index describes visible layouts only. Neither report counts complete
 qualification layouts or proves a bound on expanded history. No further
 device run was needed for these figures.
 
+### Checked positions in the stopped source
+
+On 2026-12-27 the operator supplied the aggregate result of
+`--checked-layouts` on the workstation. All 2,048 evenly spaced rowid
+probes produced readable events, covering 1,069 entries and 45 generations.
+The verdict size limit was 1,048,576 bytes. No missing, oversized or
+unreadable result was reported.
+
+| Observed in the sample | Value |
+| --- | ---: |
+| Contiguous checked-position lists | 2,048 of 2,048 |
+| Distinct ordered lists | 177 |
+| Total position JSON bytes across events | 3,987,026 |
+| Position JSON bytes counting each distinct list once | 418,819 |
+| Difference before references, indexes and framing | 3,568,207 bytes (89.50%) |
+
+This compares repeated serialization of one field with storing a single
+copy of each list. Format 6 already shares result objects. The 89.50%
+figure cannot be applied to the archive or to the full migrated state.
+Rowid gaps may bias the seeks. The sample does not identify the frequency
+of each list, the tails of the length distribution or the sharing of
+rewrite history.
+
+First compare signed start and count inline against an interned layout
+ID for canonical consecutive strings. A short inline run may beat an
+extra lookup. Retain a lossless exception path for arbitrary positions.
+For the calibration case use 2,048 occurrences and 177 distinct contiguous
+layouts across 1,069 entries and 45 generations. Report any generated
+lengths and frequencies as synthetic. Include a skewed frequency variant,
+the existing 64-layout stress case and disjoint real holdouts. Evaluate
+both storage arms under the [same gates](contracts/measurement.md#sqlite-and-parquet).
+
 ### Feasibility before choosing a layout
 
 An isolated CPU run used the existing staged importer, one worker and a
@@ -173,14 +210,13 @@ Reproduce with `fixtures.format6.stopped`, lengths 40 and 5,000 and
 `additional` values 0, 32, 128, 384. Use `migration.migrate` with a new
 stage, then charge `work.sqlite` allocated blocks. Successive differences
 are 17,408, 18,517 and 17,984 bytes/event at 40 positions and 51,584,
-52,821 and 52,208 at 5,000. The corresponding last-interval quarter-size
-targets are 4,496 and 13,052 bytes/event for the work image. These are
-design inputs. The SC-002 comparison still requires matched full retained
-cost, all external assets and the specified 401,000-event mix.
+52,821 and 52,208 at 5,000. The earlier quarter-size targets of 4,496 and
+13,052 bytes/event measured against this expanded image are retired.
+[SC-002](contracts/measurement.md#format-6-comparison) now uses the
+authenticated format-6 discovery inventory including dependent history.
 
 #### Where the bytes went
 
-The reference for the 75% goal is the **existing expanded v1 import**.
 The stopped format-6 archive, the expanded v1 database and the proposed
 compact database are three distinct representations. The third has no
 measured slope yet. To separate expansion from file rotation, repeat
@@ -286,9 +322,10 @@ The next sizing comparison should include the full payload and access
 indexes for both bounded compressed blocks in SQLite and Parquet segments
 with a SQLite lookup index. Test point reads and interrupted recovery
 before considering an external store. No format or new dependency has
-been selected. The workstation reports do not measure the mix of checked
-positions. If needed, get aggregate statistics from a **stopped**
-format-6 archive with no training, device work or full page census.
+been selected. The [workstation position sample](#checked-positions-in-the-stopped-source)
+now measures this mix on one cut. For reproducibility, the command below
+collects aggregates on a **stopped** format-6 archive with no training,
+device work or full page census. No repeat is requested.
 
 ```bash
 python3 -B -m scripts.profile_storage --checked-layouts "${OEIS_RUN:-$HOME/oeis-state}"
@@ -322,12 +359,12 @@ tables. The indexed dry write cannot bound all publication and work
 expansion. The diagnostic therefore keeps an unsupported upper bound
 unknown even after sampling every event. A known shortage takes priority.
 
-**Design implication.** Compare per-device peaks alongside retained
-slopes before scaling. Test reducing temporary copies, bounded journal
-checkpoints and retirement of an approved stage after verified install
-before considering a separate immutable evidence store. Keep rollback
-and both resumable pairs throughout. Any removal of an approved stage
-remains a separate operator decision.
+**Design implication.** Measure both SQLite blocks and indexed Parquet
+segments on bounded copies first. Compare temporary copies, journal
+checkpoints, independent recovery replicas and the effect of retaining
+the approved stage. Show phase costs and a range of hours through cold
+restore. Keep rollback and both resumable pairs protected. Removal of an
+approved stage remains a separate operator decision.
 
 ### Continued growth on the installed layout
 

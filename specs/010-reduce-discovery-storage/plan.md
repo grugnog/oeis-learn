@@ -1,17 +1,25 @@
 # Implementation Plan — Reduce discovery storage
 
-**Branch** `010-reduce-discovery-storage` · **Updated** 2026-12-26 · [Specification](spec.md)
+**Branch** `010-reduce-discovery-storage` · **Updated** 2026-12-27 · [Specification](spec.md)
 
 **Input** [Workstation observations and code review](research.md) against
 [merged main](https://github.com/grugnog/oeis-learn/tree/14ddde5e363f8194d209e4d03cd57ccc47c42614).
 
 ## Summary
 
-**The stopped import is the first proposed capacity release.** Preserve compact format-6 objects through
-publication and keep each event as an ordered record of references and
-decisions. Then use the same representation for repeated live proposals.
-Measure peak space including recovery at every step. Keep the selected Rust
-coordinator and its current saving strategy as the control.
+**Migrate once from Spec 007 format 6 directly to Spec 010.** Production
+still uses the original format-6 save. The Spec 008 preview stopped
+before activation. Keep its [observations](research.md#two-observations-from-the-stopped-format-6-preview)
+as failure evidence. An expanded Spec 008 or 009 archive is neither
+required nor produced along the candidate path. Preserve the old save,
+its producing build and catalogs for rollback.
+
+Authenticate original evidence and share unchanged objects across events.
+Use Spec 008 discovery and verification rules when deciding current
+support. Preserve the Spec 009 coordinator, learner, search and recovery
+semantics. Compare these decisions and training outcomes to the pinned
+release. Measure storage against the actual [format-6 source](baseline.md#production-source-and-comparison-roles).
+The earlier 75% reduction goal against expanded output is superseded.
 
 **Prioritize useful training per hour.** Optimize active storage and
 checkpoint cost together. Every new layout must survive save, restore,
@@ -36,7 +44,12 @@ time. Calibrate first and withhold a decision when the data are noisy.
 
 The [layout](probe.py), [binary WASM](wasm_probe.py), [learning
 step](step_probe.py) and timing probes run now without touching a save.
-The existing format stays active pending qualification.
+Keep format 6 untouched pending authorization and qualification.
+
+Follow the [direct import tasks](tasks.md#phase-11--direct-format-6-migration)
+alongside Phase 1. The existing controls below remain usable for their
+stated purpose. Recheck any decision that used the expanded archive as
+a storage baseline.
 
 ## Implementation status
 
@@ -54,10 +67,10 @@ The existing format stays active pending qualification.
 | --- | --- |
 | Project | Local Linux training CLI and isolated workers on CPU and HIP. Use the pinned [toolchain](../../rust-toolchain.toml), [native extension](../../crates/oeis-core/Cargo.toml) and [Python environment](../../pyproject.toml). |
 | Runtime | Rust 2021, PyO3, rusqlite with the bundled SQLite, Wasmtime, CPython 3.12+ and PyTorch. Keep one owner for writes and one SQLite library per file per process. |
-| Storage | Mutable work database and journal, immutable evidence, paired recovery, read-only source and catalogs. Try typed rows, local IDs, canonical bytes and existing codecs before adding dependencies. |
+| Storage | One SQLite writer and shared exact data model. Compare compressed SQLite blocks and indexed immutable Parquet segments. Evaluate DuckDB separately for read-only aggregates. |
 | Tests | Cargo, installed-wheel pytest, legacy fixture, independent direct WASM comparisons, deterministic replay, injected failures, matched CPU and workstation runs. |
 | Scale | 29,970,545 legacy events, 5,000-position stress layouts, uncapped longer files, thousands of recipients per program and hundreds of thousands of pending recipients. |
-| Goals | SC-001–011. Fit the device through the next save. Require elapsed time ≤103%, checks and learning rates ≥97%, and CPU per unit, p95 loads, saves and restore ≤105% of the reference under their respective confidence bounds. Separately qualify diagnostic error, storage and cleanup. |
+| Goals | SC-001–011. Match or beat format-6 storage for equivalent evidence. Aim to migrate in hours and fit the device through the next save. Require elapsed time ≤103%, checks and learning rates ≥97%, and CPU per unit, p95 loads, saves and restore ≤105% of the reference under their respective confidence bounds. Separately qualify diagnostic error, storage and cleanup. |
 | Constraints | Preserve one-action restart, prior saves, exact evidence, scheduling, ordered releases, training and checkpoint cadence. Only explicitly versioned distinct-template reporting may change precision. |
 
 ## Constitution Check
@@ -107,7 +120,9 @@ the operator** before advancing or deciding to drop the change. Follow the
 
 ### Phase 0 — Establish the reference and the capacity limit
 
-1. Freeze the current release, test corpus, settings and arrival orders.
+1. Pin the format-6 source, producer, catalog, required history and
+   [storage denominator](contracts/measurement.md#format-6-comparison).
+   Freeze the target-policy control, test corpus, settings and arrival orders.
    Capture a cold start, steady training, pressure, drain, five saves, restore,
    activation and failure recovery. Record space as well as time.
 2. Break down allocations by file, table, index and repeated field. Compare
@@ -119,9 +134,10 @@ the operator** before advancing or deciding to drop the change. Follow the
 3. Sample a stopped input before rebuilding. Show which device fills first
    at each phase and when to stop. Give the operator this diagnostic even
    if every subsequent optimization is rejected.
-4. Distinguish activation from repack before estimating. Report clear
-   activation blockers early. Include capacity for the next save and
-   measured continued growth over a stated horizon, initially 24 hours.
+4. Distinguish direct migration from later Spec 010 catalog activation
+   and maintenance. Report operation-specific blockers early. Include
+   capacity for the next save and measured continued growth over a stated
+   horizon, initially 24 hours.
    Keep these outcomes distinct when training data are unavailable.
 5. Calibrate the paired tests on the intended host. Exercise controlled
    delays, changed work, missing saves, order effects, zero completions
@@ -145,6 +161,15 @@ adoption remain blocked pending the applicable gates and operator direction.
 
 ### Phase 1 — Compact stopped import and prove installation (first capacity release)
 
+**Input boundary.** Require the format-6 publication, its generation
+bundle, original and target catalog identities and every referenced model
+or lineage dependency. Verify memberships, seals and the operator's source cut.
+Run the pinned control separately on safe subsets. It supplies expected
+target-policy decisions and comparable import time. Never chain its
+output into a candidate. Fail a direct-path test if it creates or reads
+an expanded intermediate, even transiently. Unsupported sources or
+approvals must leave the original untouched.
+
 1. Add a versioned reader and a canonical logical export before changing writes.
    Preserve legacy verification and ordinals. Build a differential oracle that
    catches changed bytes, order, owners and intermediate decisions.
@@ -153,16 +178,14 @@ adoption remain blocked pending the applicable gates and operator direction.
    publication loop, with binary WASM, narrow foreign keys and page-oriented
    resolution. Retain Python CLI, Torch loading and installation orchestration.
    Compare same-layout Rust and Python before combining changes.
-3. Implement the dictionary **inside the working database first**. Hash and
-   store authenticated raw objects once, map source IDs, and stream occurrence
-   references into narrow indexed rows. Test whole qualifications, factored
-   layouts and selective cold compression individually. Preserve explicit
-   exceptions when links can be represented by shared evaluation ownership.
-   The [local cold-history size comparison](capacity.md#compression-of-settled-evidence)
-   makes compressed SQLite blocks and indexed Parquet segments worth
-   comparing on a complete, indexed cut. Reconcile disk peaks and
-   dependencies before selecting a representation. A physical split
-   still requires the recovery checks in Phase 3.
+3. Build a common representation of immutable facts, ordered occurrences
+   and target decisions. Map source IDs to authenticated content, keeping
+   exceptions to shared ownership explicit. For checked positions, compare
+   an inline signed start and count with dictionary reuse. Check canonical
+   expansion byte for byte. Preserve an exact fallback for gaps, enormous
+   integers and noncanonical strings. Use the [workstation sample](capacity.md#checked-positions-in-the-stopped-source)
+   alongside skewed and all-unique cases. Run both [layout trials](#layout-decision)
+   on these records with all access structures present.
 4. Profile duplicate lookups, evidence encoding, hashing, band changes, page
    writes and index builds independently. Compare ordered multi-row insertion,
    staged set-based joins and a bounded per-entry summary. Retain conflict,
@@ -173,19 +196,66 @@ adoption remain blocked pending the applicable gates and operator direction.
    reconcile and verify a fresh restore before issuing approval. Install
    directly from the sealed stage. Keep the existing destination lock,
    verification and rollback guarantees.
-6. Test both legacy migration and current epoch activation. Introduce a
-   separate same-policy repack for existing paired saves. It must include
-   zero-hit attempts, failures, pending work and prior checkpoints. Do not
-   rely on walking verdicts for this conversion. Check a second repack.
+6. Prove idempotent installation from format 6. Reorganize the resulting
+   Spec 010 storage twice under the same policy, preserving failed and
+   zero-hit attempts, pending work, chronological positions, review
+   cursors and earlier checkpoints. Then activate a changed catalog
+   separately. This tests maintenance on the selected format. No upgrade
+   path from unshipped paired saves or new operator command is required.
 7. Replace large immutable result collections with ordered bounded reads
    before they spill to another database. Compare per-cut review ordering
    for full and qualification-only scans. Test sparse ordinals and partial
    cursors. Charge sort and temporary space even for unlinked files.
 
-**Exit** SC-001, SC-002, SC-004 and comparable import/restore performance.
-Run the full archive only after capacity is demonstrated. If copies still
-dominate the peak, move the immutable-history part of Phase 3 forward and
-repeat the whole gate before workstation use.
+#### Layout decision
+
+Keep all candidates on the same SQLite transaction owner for active
+support, mutable work, occurrence order, lookup indexes and the durable
+migration cursor. Write each candidate directly from the same format-6
+cut. Exercise them independently on disposable copies.
+
+| Candidate | Settled detail | What might change the decision |
+| --- | --- | --- |
+| SQLite | Normalized objects and bounded compressed blocks, with direct record lookup. | Record-level latency, block read amplification, WAL and checkpoint copying. |
+| SQLite with Parquet | Ordered immutable segments with stable IDs, indexed row-group locations and a verified inventory. | Segment publication, random reads, partial groups, file count, cold dependencies, two complete recovery copies and cleanup. |
+
+Use the [measured audit exports](capacity.md#compression-of-settled-evidence)
+to seed the experiment. Compare whole indexed images and the full
+[measurement matrix](contracts/measurement.md#sqlite-and-parquet).
+Predeclare the sizes and workload mix. Preserve equivalent outputs,
+durability and rollback. Test sizing and fault handling locally first.
+Bring forward the relevant Phase 3 publication and recovery checks for
+external segments. Once timing is authorized, isolate import, point
+reads, aggregates, review, training and recovery costs. Keep SQLite if
+both qualify and the split offers no meaningful advantage. Escalate a
+storage versus performance trade-off or failure of both arms.
+
+**Optional analytics.** On a verified, frozen cut, compare native
+aggregates with a private DuckDB process that attaches a read-only SQLite
+snapshot and joins it to the manifest's Parquet segments. Validate
+generation and coverage summaries against the same independent oracle.
+Keep DuckDB and its SQLite extension outside training, migration, recovery
+and evidence verification. Measure setup, query cost, memory and spill.
+Decide on this convenience separately from the storage choice.
+
+#### Capacity and time decision
+
+Use [SC-002 accounting](contracts/measurement.md#format-6-comparison) on
+the 401,000-event workload and representative held-out format-6 subsets.
+Report raw and comparable bytes per occurrence. Only measured additional
+scientific facts can adjust the comparison. All bytes count at peak.
+Measure the phases of [direct migration](contracts/measurement.md#direct-migration-time)
+from opening the source to first verified cold restore. Check a range
+of elapsed hours against late rates and real copy, index and seal costs.
+Discuss an unsupported or multi-day forecast before booking the workstation.
+Never turn the planning estimate into a runtime cutoff.
+
+**Exit** Require SC-001, SC-002, SC-004, SC-011 and the applicable
+import and restore performance gates. Qualify the chosen arm on subsets
+before requesting a single authorized operator-scale direct migration.
+Use its measured time, storage and next save for full-scale sign-off.
+If copies dominate, address that cost and recheck the peaks on subsets
+first. The production source stays intact throughout.
 
 ### Phase 2a — Reduce live writes without slowing discovery
 
@@ -230,8 +300,9 @@ work reconciliation, mature reads and representative workstation validation.
    Verify the original exact commitment while seeding from committed
    keys. Bind the result to stage, approval, restore and first summary.
    Avoid per-key writes, promotion and rescanning for estimated periods.
-   Preserve normal exact reopens and repacks. Never infer prior membership
-   from the count. Keep old readers and the unchanged predecessor.
+   Preserve exact reopens and storage maintenance on Spec 010. Never
+   infer prior membership from the count. Keep the unchanged predecessor
+   with its original reader.
 3. Independently replace the fitted shape set with a first-publication
    marker on each shared structure per epoch. Reconcile the exact count
    against all published evaluations, including withdrawals. This step
@@ -251,8 +322,8 @@ requirement on the standalone path regardless of optional backup savings.
 Verify existing recovery on each compact representation, including
 corruption of old learning references and interrupted compaction. Measure
 work per image during rotation as prior history grows with fixed new work.
-Build a candidate with two independently verified stores for immutable
-evidence. Keep support indexes, active obligations, recent writes and
+For the split layout, reuse the Phase 1 segment design to test two
+independently verified stores for immutable evidence. Keep support indexes, active obligations, recent writes and
 references to archived payloads in the working set. Seal settled
 qualification, rewrite, failed-delivery and training detail outside the
 frequently copied image. Reuse unchanged segments within each store.
@@ -273,6 +344,10 @@ Record the decision, remaining limits, instructions and retained artifacts.
 
 ### Phase 4 — Verify the combined release
 
+Reuse the selected direct-import output for subsequent restore and save
+checks. Never repeat full migration for each build or require a full
+expanded comparison run. Use separate disposable matched cuts for live
+timing, with the [existing HIP evidence and holds](validation.md).
 Compare held-out fixed-work and fixed-duration runs on fresh and mature
 states. Measure the whole run and final third with identical settings.
 Check rates, tails and saved outcomes independently. Use the [decision

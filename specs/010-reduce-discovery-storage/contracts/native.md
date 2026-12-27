@@ -7,7 +7,8 @@ Keep the operator interface, file coordination and Torch bundle handling in
 Python. The proposed path is a **batch engine**, with no Python object,
 serialization round trip or language callback per event in the final hot loop.
 The [reference implementation](../../../src/oeis_learn/migration.py) remains
-available for differential tests and older formats during rollout.
+a differential control on bounded copies of the same format-6 input.
+Keep the producing reader separately for original evidence and rollback.
 
 | Owner | Proposed responsibilities |
 | --- | --- |
@@ -40,6 +41,21 @@ and revalidate the file identity. Preserve the standalone, symlink, journal
 and WAL checks in [archive_reader.py](../../../src/oeis_learn/archive_reader.py).
 Use a separate process for the Python oracle. Keep mutable destination access
 in the existing native store, including any compatibility SQL.
+
+## Frozen analytical reads
+
+Run optional DuckDB queries in an isolated process on a verified snapshot.
+Use a pinned, locally available SQLite extension, attach the closed
+database with `(TYPE SQLITE, READ_ONLY)` and give `read_parquet` the exact
+file list from that cut's committed inventory. Skip the hybrid query on
+the SQLite-only arm. No extension download or live attachment is needed.
+Join by the verified store and stable occurrence keys. Check cardinality
+before aggregating by generation, policy or coverage. Exercise repeated
+recipients and revisions to catch accidental multiplication. Compare
+counts, missing values and exact totals to the application reader.
+Keep the same restrictions on withheld evidence. Report unavailable
+tools or disagreements separately. The normal resolver must handle
+point reads, verification and restart without a query engine.
 
 ## Candidate relational layout
 
@@ -167,7 +183,7 @@ where [publication](../../../src/oeis_learn/publication.py) currently
 inserts into `fitted_shapes`. Update the shared structure's first-use
 marker and aggregate in the same transaction as first publication.
 Validate against distinct published structures after rollback, concurrent
-retries, activation and repack. Remove the duplicate set only after parity.
+retries, activation and same-policy compaction. Remove the duplicate set only after parity.
 
 ## Bound the cost of mature reads
 
@@ -209,10 +225,12 @@ retries, activation and repack. Remove the duplicate set only after parity.
   Test exact local IDs being deliberately permuted to expose ordering bugs.
 - Port the reader and verifier first in shadow tests. Next port reassessment
   and preparation. Port publication by sharing the native live primitives.
-  Finish legacy conversion before adding current-source activation and repack.
+  Complete direct format-6 conversion first. Exercise compaction and
+  later catalog activation on the resulting Spec 010 saves.
   Verify chunked and uninterrupted runs independently.
-- Compare the current implementation, compact SQL under the existing control
-  loop, native migration with equivalent logical layout, and combined changes.
+- Compare engines on a common layout first. Compare [SQLite and
+  Parquet](measurement.md#sqlite-and-parquet) using the same reader,
+  writer ownership, inputs and verification policies.
   Include conversion plus indexes, sealing, validation, installation and
   restore. Keep current binary and the original stopped input for rollback.
   Adopt the native path only on full parity and a repeatable time advantage.

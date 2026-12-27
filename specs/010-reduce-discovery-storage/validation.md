@@ -13,12 +13,22 @@ allows isolated CPU sizing, import and recovery on disposable copies
 migration on hold. Import needs separate fit, parity, install and timing
 evidence. Check live performance, reporting and recovery independently.
 
+### Which evidence carries forward
+
+The [format-6 comparison](contracts/measurement.md#format-6-comparison)
+supersedes the old expanded-output slope for SC-002. Keep the earlier
+measurements as diagnostics. They cannot qualify either compact layout.
+Use the original publication for evidence and byte counts, independent
+format-6 imports for target decisions and equivalent post-activation
+fixtures for training. [Phase 11](tasks.md#phase-11--direct-format-6-migration)
+adds the missing direct comparisons and release checks.
+
 ## What the convergence controls establish
 
 | Check | Local evidence | Outstanding decision or proof |
 | --- | --- | --- |
 | Import capacity | [Workstation census, CPU imports, scratch and forecast](capacity.md) and `tests/test_migration_capacity.py` | Remeasure the chosen format at each scale, with every copy, index, rollback and next save. |
-| Import correctness | `tests/test_storage_parity.py` drives legacy and live readers. `tests/test_storage_conversion.py` checks approved v1 retry, two physical SQLite rewrites and two separate activations. | A v1 retry after sealing cannot demonstrate a middle commit, interrupted v2 resume or the compact repack command. T088 stays open through T037–T042. |
+| Import correctness | `tests/test_storage_parity.py` drives legacy and live readers. `tests/test_storage_conversion.py` checks approved v1 retry, two physical SQLite rewrites and two separate activations. | T088 still needs a direct import with interrupted v2 resume, independent restore, two same-policy compactions and a separate catalog activation on the resulting save. |
 | Recovery | [Standalone pairs and trial inventory](recovery.md), moved review saves, replay, scoring, independent damage and fallback | Repeat every fault on any compact or split representation. T116 still needs authorized isolated comparisons before selecting or removing trials. |
 | Training and reporting | `tests/test_storage_comparison.py` checks independent receipts, replay, CPU attribution, ordinary decoded arrivals, retry, scope and malformed inputs. `tests/test_variety_observer.py` checks a disposable transition and resumed draws. | Small synthetic cases cannot qualify production demand. T073–T074 own operator activation. The current exact default remains in force. |
 | Release | [Independent component decisions](contracts/measurement.md#release-decision-record), including missing and inconclusive evidence | Apply to the selected combination and repeat the relevant fault checks. There is no release decision on these controls alone. |
@@ -32,7 +42,7 @@ endpoints, gaps and a later page changed after the first row was read.
 The native SQL cursor can spool the result before returning. Limit
 the query itself and resume by ordinal. Count the first verified
 receipt and all later lookups separately. Reuse these checks on the
-future native current-source reader in T040.
+future native reader for later Spec 010 activations in T040.
 
 ### Local checks, 2026-12-26 to 2026-12-27 UTC
 
@@ -601,6 +611,11 @@ checks installed files and actual pins. An A/B claim requires the pinned
 `14ddde5e` release and a distinct candidate. Unknown, earlier, incomplete
 and changed designs cannot qualify. Record every exclusion. Never pool
 different hosts, builds, ages, devices or arrival patterns.
+
+The stopped-copy option measures live training on equivalent activated
+states. Supply paired test fixtures readable by the respective builds.
+Do not pass the production format-6 archive to this harness. The direct
+migration has its own [timing protocol](contracts/measurement.md#direct-migration-time).
 
 For a separate stopped-copy study replace `--burst-waves 576` with
 `--stopped "$cuts"` and choose one sufficient `--waves` count for both

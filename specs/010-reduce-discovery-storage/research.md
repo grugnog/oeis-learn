@@ -13,8 +13,10 @@ would leave much of the import unchanged. Confirm the ranking with the
 destination and the small new-layout replay measure different things.
 Inspect event and index pages together, then separate nested occurrence
 metadata, template membership and already-shared results and programs.
-The [current sampler](../../scripts/profile_storage.py) takes a prefix
-of each table. Consecutive events can share one entry and generation,
+The original sampler took a prefix of each table. The [later position
+sample](capacity.md#checked-positions-in-the-stopped-source) uses seeks
+across the source and remains sensitive to gaps in row IDs.
+Consecutive events can share one entry and generation,
 and sorted template keys can share a period. Use stratified windows and
 measure repeated subfields. Never multiply a prefix mean by the full row
 count or infer a missed check from an event count. Keep private profiles
@@ -92,8 +94,11 @@ saves as well as new training generations. See the
 
 The operator reported about 35 GiB of source data and 29,970,545 events.
 These are readings from the revised preview, before Spec 009 merged.
-The workstation archive is unavailable here. Compare future candidates
-to the pinned merged build on the same host and data.
+The operator confirmed that migration never completed. The production
+save remains on Spec 007 format 6. Use [matched format-6 storage](contracts/measurement.md#format-6-comparison)
+for future comparisons. The pinned merged build supplies target decisions
+and a timing control on safe subsets. The operator's near-month estimate
+is historical context. The two readings alone cannot predict completion.
 
 | Rebuild counter | First sample | Second sample | Change |
 | --- | ---: | ---: | ---: |

@@ -1,8 +1,11 @@
 # Operator, migration and recovery contract
 
-This describes the proposed interface. The [reference commands](../../../README.md#format-boundary)
-remain the control. This branch also implements the [estimate](../capacity.md).
-Resume, repack and the reporting transition below remain planned.
+The proposed operator path goes directly from a stopped Spec 007
+format-6 publication to a new Spec 010 save. Keep the original and its
+reader for rollback. The [reference commands](../../../README.md#format-boundary)
+and [existing estimate](../capacity.md) support controls on disposable
+copies. Compact import, committed resume and the reporting transition
+remain planned. A production migration needs explicit authorization.
 
 ## Operations
 
@@ -12,25 +15,26 @@ Resume, repack and the reporting transition below remain planned.
 | `migrate --preview --stage PATH` | Prepare a fresh private stage. Check capacity first. A complete preview returns the digest, impacts, blockers and storage report. |
 | `migrate --preview --stage PATH --resume` | New explicit continuation of a compatible incomplete stage. Validate pins, committed chunks and free space before proceeding. |
 | `migrate --apply DIGEST --stage PATH` | Recheck approval and inputs, install only sealed bytes, verify in a fresh process and atomically activate. An exact retry does no duplicate work. |
-| `migrate --repack` with one of the above modes | Proposed stopped current-save storage conversion with no policy, catalog, epoch, generation or learning change. Use a fresh destination. Reject legacy input and conflicting activation options. |
-| `migrate --template-count estimated` | Proposed opt-in change to the distinct independent-template statistic on a new staged activation. Include it in estimate, preview, resume and apply. Reject it with repack, unstaged activation or an old approval. Omission preserves the source method. |
+| `migrate --template-count estimated` | Proposed opt-in change to the distinct independent-template statistic on a new staged activation. Include it in estimate, preview, resume and apply. Reject it with unstaged activation, ordinary maintenance or an old approval. Omission preserves the source method. |
 
-Keep existing unstaged behavior for compatibility. It requires a second
-preparation at apply. Direct workstation guidance to staged use. Retain
-`--workers`, `--previous-catalog`, archive-transfer settings, JSON stdout
-and optional progress on stderr. Continue using the [existing drain and
-review rules](../../008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore)
-for epoch activation. Repacking must preserve pending and parked state,
-requests, original ordinal watermarks and every retained generation.
-Activation reassesses old evidence under a new epoch. Neither operation
-changes the original save. Mixing source formats is an error.
+Keep `--workers`, `--previous-catalog`, archive-transfer settings, JSON
+stdout and optional progress on stderr. Require a staged conversion and
+one approved installation. Reject mixed sources, unshipped paired inputs
+and old stage approvals. Never prepare an expanded intermediate.
+
+For later catalog changes on Spec 010, apply the [drain and review
+rules](../../008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore).
+Activation reassesses evidence under a new epoch. Same-policy compaction
+preserves pending and parked state, requests, original ordinal watermarks,
+reporting method and every retained generation. Exercise this maintenance
+on the resulting save without requiring a new operator command.
 
 ## Reporting transition
 
 This option affects [variety reporting](../data-model.md#variety) alone.
 Keep the existing exact path and old readers. Only a qualified release
 may initialize a new run in estimated mode. Never change an existing
-period implicitly at restart, upgrade or repack.
+period implicitly at restart, upgrade or compaction.
 
 1. Validate the old checkpoint, generation, active period, exact count
    and commitment over eligible keys. Exclude future rows and other
@@ -60,22 +64,27 @@ period implicitly at restart, upgrade or repack.
 ## Check whether activation can proceed
 
 Before expensive reconstruction, use a pure read of the authenticated
-source. For a current run report definite activation blockers such as
+format-6 publication. Check the producing version, receipt, checkpoint
+and original assets. Defer prompt compatibility and checks requiring
+target state to their authoritative phase. For a later Spec 010 catalog
+activation, report definite blockers such as
 outstanding requests, queued or sent review, unretired work, visible
 deliveries and outstanding visible order. Keep the existing reason names.
-A format-6 source has different checks. Defer prompt compatibility and
-other checks requiring the target to their authoritative phase.
+Keep these drain requirements specific to the source and operation.
 
 `--estimate` reports this information without creating a stage or calling
 the mutating pending-work transfer. A blocked estimate advises how to
 drain or cancel through existing controls. A new activation preview with
 a definite blocker should return an actionable blocked report before
-rebuilding, with no approval digest. Retain the existing preview behavior
-on the legacy path. Recheck at the definitive transfer and at apply, even
-after an earlier clear estimate. `--repack` preserves these queues and
-does not use activation-only drain conditions.
+rebuilding, with no approval digest. Recheck at the definitive transfer
+and at apply, even after an earlier clear estimate. Preserve queues during
+same-policy compaction.
 
 ## Capacity and progress
+
+Publish both [format-6 storage comparisons](measurement.md#format-6-comparison)
+and the [time forecast](measurement.md#direct-migration-time). Base
+capacity on the full physical inventory including any new evidence.
 
 - Account for actual mounted devices, grouping paths that share one.
   Include OLD, retained rollback copy, catalogs, stage, NEW, prompts, history,
@@ -136,7 +145,7 @@ Never infer training growth from historical import bytes per event.
    guards, safe path restrictions, destination lock and same-device stage rule.
 2. Introduce a separate stage domain, proposed `migration/staged/v2`.
    Never accept an old digest for different bytes or interpretation.
-   A sealed v1 stage stays with its matching original build and options.
+   A sealed v1 stage stays with its matching build as a test control.
    An unfinished v1 work directory has no verified continuation point.
    Report that a fresh preview is necessary. Never modify either in place.
 3. Replace the spanning private transaction with bounded atomic units.
@@ -167,10 +176,25 @@ Never infer training growth from historical import bytes per event.
    the installed receipt and roots. Reject unrelated or advanced destinations.
    Leave the previous run and original binary available for rollback.
 
+### External segment publication
+
+For the Parquet comparison, bound private segments by rows and bytes.
+Validate and hash each closed file, sync it, rename it into the private
+inventory and sync its directory before committing any reference. The
+same SQLite transaction publishes the segment identity, schema, length,
+hash, ordinal range, row-group locations, lookup keys and durable cursor.
+A crash before commit may leave an orphan. Only committed inventory
+entries authorize reads. Reclaim orphans after checking all readers,
+stages and checkpoints. Never discover data by a directory scan.
+After commit, missing, truncated or substituted files block resume or
+restore of that copy. Exercise both crash windows and an independent
+fallback. Include partial groups, orphans and both copies at peak.
+
 ## Seals and consumers
 
 The [existing training seal](../../../crates/oeis-core/src/training_seal.rs)
-reads whole physical rows for several tables. Preserve old readers. Define a
+reads whole physical rows for several tables. Preserve the original
+reader for the format-6 source. Define a
 versioned logical stream for new evidence with stable public IDs, ordinals,
 canonical metadata and exact expanded content. Independently seal the object
 inventory and reference relationships. Reject broken references, tampered

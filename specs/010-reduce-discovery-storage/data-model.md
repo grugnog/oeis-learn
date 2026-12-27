@@ -5,7 +5,7 @@ These names describe logical records. Physical layouts compete under the
 field, including absent versus null, decimal strings and ordered arrays.
 Keep public identities stable across storage changes. The only lossy
 operation is a separately approved change of variety reporting. It never
-applies to an evidence field or an ordinary repack. A reference is local
+applies to an evidence field or ordinary compaction. A reference is local
 to its verified store. Index and cache contents are never authority for proof.
 
 ## Capacity
@@ -14,9 +14,10 @@ to its verified store. Index and cache contents are never authority for proof.
 | --- | --- |
 | `Capacity.scope` | Identify run, build, storage and policy versions, devices, measured phase, time window, inputs, sample strata, counts and excluded data. |
 | `Capacity.bytes` | Per device and phase, record logical, allocated, reclaimable, reserved, temporary, retained and extra peak bytes with bounds and confidence limitations. Unknown remains explicit. |
+| `Capacity.import` | Pin the format-6 occurrence range and dependencies, the layout and the matching empty images. Keep D6, D10, the evidence and bound for E, both [ratios](contracts/measurement.md#format-6-comparison) and raw totals. Record elapsed hours by phase, forecast ranges and observed peak through the next save separately. |
 | `Capacity.work` | Record attempts by fit and origin, unique evaluations, screens, recipients resolved or reused, pending work, pairs, updates, saves, active and wall time. Use consistent start and end cuts. |
 | `Capacity.horizon` | Report immediate conversion, next save and continued training separately. Record duration, observed growth, overhead at rotation, reserve, first limiting volume and uncertainty. An unsupported forecast stays unknown. |
-| `Capacity.blockers` | Give the requested operation, definite early blockers and checks deferred to authenticated inputs. Queue drain requirements apply to policy activation. Repacking must carry that work unchanged. |
+| `Capacity.blockers` | Give the requested operation, definite early blockers and checks deferred to authenticated inputs. Queue drain requirements apply to policy activation. Compaction within Spec 010 must carry that work unchanged. |
 
 ## Object
 
@@ -24,7 +25,7 @@ to its verified store. Index and cache contents are never authority for proof.
 | --- | --- |
 | `Object.identity` | Domain, schema version, canonical length and digest over exact logical content. A duplicate must resolve identically. Conflicting content, type or length fails closed. Map a source ID only after authenticating its owner and scope. |
 | `Object.payload` | Versioned lossless representation, decoded length, checksum and bounded reader. Support raw bytes, shared values and optional compression. Preserve originals, WASM bytes, assignments, rules, prompts, targets, histories and retries. |
-| `Object.layout` | Exact checked index strings in original order. A tagged run may encode canonical contiguous positions with exact signed start and count. Use original strings for gaps, extremes or unsupported runs. Never assume zero start, fixed width or the current catalog. Match original canonical bytes and digest on expansion. |
+| `Object.layout` | Exact checked index strings in original order. For canonical contiguous positions compare inline signed start and count with a reference to the same exact layout. Use original strings for gaps, extremes or unsupported runs. Never assume zero start, fixed width or the current catalog. Match original canonical bytes and digest on expansion. |
 | `Object.shape` | Exact structure identity and first published use per epoch. Count once on publishing the first evaluation, including re-attestation. Loading history, repeated bindings and withdrawal cannot add or subtract a first use. Rebuild independently from all published evaluations. |
 
 Use one immutable object per identical value selected for sharing. Map local
@@ -43,7 +44,7 @@ claims such as prompt, revision, source and policy on reuse.
 | `Variety.report` | Scope, method version, estimate flag, value, validation limits and optional exact value at transition. Keep historical exact values distinct. Never silently place an estimate in an exact field. Reports and checkpoints agree at the same cut. |
 
 Exact → verified staged estimate → approved estimated period. Reopening
-or repacking preserves the method. Reprocessing an estimated period
+or compaction preserves the method. Reprocessing an estimated period
 preserves the exact register state. Missing, malformed or altered state
 blocks activation or selects a valid fallback. Recover exact historical
 reporting from the producing save. An estimate cannot recreate membership.
@@ -86,7 +87,7 @@ selection and supplier order without a full decode during routine queries.
 | Field | Invariant |
 | --- | --- |
 | `Occurrence.order` | Stable source event ID, explicit monotone ordinal, generation, epoch, recipient, historical representative and predecessor. Retain original order and review watermarks across rebuilds. |
-| `Occurrence.evidence` | References to the authenticated original, prompt, source identity, policy, layout, previous qualification, selection history, comparison owner and any overlay. Preserve unavailable and revoked states explicitly. |
+| `Occurrence.evidence` | References to the authenticated original, prompt, source identity, policy, layout, previous qualification, selection history, comparison owner and any overlay. Preserve unavailable and revoked states explicitly. Keep the original format-6 finding intact even if the target policy requires further work or withdraws credit. |
 | `Occurrence.decision` | Reuse status and reason, compatible prefix, coverage count and digest, next checkpoint, retries, obligations, repair and attestation links. Store searchable fields without duplicating nested originals. |
 
 Many occurrences may reference one object. Preserve provenance and cardinality
@@ -127,8 +128,8 @@ extension cannot satisfy this test. Only the visible projection reaches edits.
 
 | Field | Invariant |
 | --- | --- |
-| `Stage.pins` | Domain version, operation, source receipt and authenticated assets, builds, destination, policy, current and predecessor catalog inventories and originals, inbox, options and storage format. Revalidate on resume and apply. |
-| `Stage.chunk` | Phase, source key and ordinal range, durable high-water mark, append eligibility, dependency state, counts, byte totals, object references and logical digest. Commit atomically with the corresponding rows. Checkpoints occur at deterministic safe boundaries. |
+| `Stage.pins` | Domain version, operation, source format, receipt, frozen dependency inventory, builds, destination, policy, current and predecessor catalog inventories and originals, inbox, options and storage layout. Direct import requires a format-6 publication. Revalidate on resume and apply. |
+| `Stage.chunk` | Phase, source key and ordinal range, durable high-water mark, append eligibility, dependency state, counts, byte totals, object references and logical digest. Commit atomically with the corresponding rows and the inventory of any durable external segments. Checkpoints occur at deterministic safe boundaries. |
 | `Stage.seal` | Complete ordered logical roots and immutable file manifest including sizes and hashes, bound to pins, operator report and approval domain. Exclude rate samples and incidental timing. Only a verified complete stage can be installed. |
 
 **State transitions** Private → building → indexed → reconciled → restore-tested
@@ -148,7 +149,7 @@ See [storage contract](contracts/storage.md).
 
 | Field | Invariant |
 | --- | --- |
-| `Retention.location` | A stable logical ID resolves via a verified inventory to kind, codec, length, digest and ordered segments. Distinguish active work, sealed evidence, replicas, diagnostics, disposable cache and scratch. Never infer authority from a path or age. |
+| `Retention.location` | A stable logical ID resolves via a verified inventory to kind, codec, length, digest and ordered segments. For external files include schema, ordinal bounds and row-group locations in the verified cut. Distinguish active work, sealed evidence, replicas, diagnostics, disposable cache and scratch. Never infer authority from a path or age. |
 | `Retention.replicas` | Each recent pair has a complete independently readable copy of every dependency, including reused learner bytes and archived failed payloads. No shared failure of one stored component can invalidate both. Preserve reachability of earlier generations and readers. |
 | `Retention.retirement` | A durable cut binds outcomes, outstanding owners and pins. Under exclusive inventory access recheck reachability from all saves, readers, stages, exports and running work before retirement. A missing, corrupt or stale inventory defers deletion. Repeating cleanup is idempotent. |
 | `Retention.accounting` | Per class and device record before and after allocation, referenced and replicated bytes, new writes, reclaimed versus reusable space, over-budget pinned bytes, deferred work and observed recomputation. Include maintenance through durable cleanup and the next cold read. |
@@ -159,13 +160,14 @@ scientific fact, including an unsuccessful attempt. Retiring a scratch
 page cannot erase its remaining gap or retry owner.
 
 Every retained generation remains reconstructible without walking a
-chain of mutable parents. Same-policy repacking preserves exact chronological
+chain of mutable parents. Same-policy compaction preserves exact chronological
 state. Policy activation deliberately creates a new epoch after reassessment.
 
 ## Comparison
 
 | Field | Invariant |
 | --- | --- |
+| `Comparison.source` | Distinguish original format-6 facts, independent target decisions and matched live controls. Bind both import layouts to the same authenticated cut, ordered occurrences and target catalog. Reject an expanded intermediate as an input or storage denominator. |
 | `Comparison.design` | Freeze workload and starting-state identity, host, builds, settings, units, repetition count, required metrics and margins before candidate timing. Identify pair, arm and actual order uniquely. |
 | `Comparison.work` | Keep each run's inputs, offered and completed work, queue balance, outcomes, learning steps, save identities, maintenance and final reconciliation. Record mismatches before computing ratios. |
 | `Comparison.samples` | Preserve raw positive monotonic durations per operation, wall and CPU clocks, counter deltas and cache state with their parent run. Missing, reset or non-finite values cannot be treated as zero. A measured zero completion count remains visible. |

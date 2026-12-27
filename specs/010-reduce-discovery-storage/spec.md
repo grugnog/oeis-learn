@@ -4,7 +4,7 @@
 
 **Created** 2026-12-25
 
-**Updated** 2026-12-26 · Retention policy agreed. Release acceptance remains open.
+**Updated** 2026-12-27 · Direct format-6 migration agreed. Release acceptance remains open.
 
 **Input** Fit historical discovery and continued training on the workstation.
 Can we remember which catalog a program was checked against and retain just
@@ -12,13 +12,40 @@ the matches? Preserve the science and restart behavior. Show whether a
 smaller save can sustain or improve the rate of useful work, including
 when a researcher resumes a mature run.
 
-**Goal** An operator can estimate the space needed before starting a long
-import, finish it once and continue training with much slower disk growth.
-A researcher can still explain every decision and reproduce a saved run.
-The numerical targets below are proposed acceptance criteria. A claim
-of equal performance needs a bounded comparison. A claim of improvement
-needs a demonstrated gain. Implementation and measurements on the full
-workstation save are outstanding.
+**Goal** Move the stopped Spec 007 format-6 archive directly into Spec
+010, ready to continue discovery with Spec 008 verification and Spec 009
+coordination. Aim to finish in hours, preserve every scientific fact and
+keep the cost of storing the same evidence at or below format 6. The
+operator needs a reliable space and time forecast before starting.
+
+## Production boundary
+
+The workstation still holds the original 29,970,545-event save. Its
+earlier conversion stopped during preview. The projected 1.60 TiB working
+image and the operator's estimate of nearly a month describe the failed
+approach. Neither is a measured full conversion or an acceptance baseline.
+
+| Question | Evidence to use |
+| --- | --- |
+| What must survive and how much space does it take today? | The authenticated format-6 save, its original policies, dependent history and producing build. Preserve that save for rollback. |
+| What should be eligible after activation? | Apply the newer verification rules to the same source and target catalog. Compare the decisions with independently checked outcomes on safe subsets. |
+| Can training keep pace? | Compare equivalent work under the same verification rules and coordinator on fresh and mature runs. |
+
+There is no production Spec 008 or 009 save to upgrade. No step may
+require one, even as temporary output. Existing small examples from
+those releases remain useful for checking behavior. After the direct
+migration, ordinary recovery, maintenance and later catalog changes
+operate on Spec 010 saves.
+
+## Acceptance at a glance
+
+| Decision | Proof required |
+| --- | --- |
+| Can the migration preserve the science? | Restore each original occurrence under its own rules. Separately check the new eligibility, outstanding work and next training decisions (SC-004). |
+| Is the new representation compact enough? | Match or beat format 6 per equivalent event. Publish the raw total and justify any allowance for new evidence. Count every byte at peak through the next save (SC-001, SC-002). |
+| Which layout should proceed? | Compare one database with a design that keeps immutable history separately indexed on the same source cuts. Test the same queries, restart, damage and relocation. Decide separately whether an optional analysis tool helps (see the [layout decision](plan.md#layout-decision)). |
+| Is the workstation run justified? | Verify comparable import times and forecast hours including installation and cold restore. Review multi-day or uncertain forecasts first. Only the approved full run can establish its actual cost (SC-005). |
+| Can training adopt it? | Check live growth, useful work, latency, recovery and the separate optional changes against the [success criteria](#success-criteria-mandatory). A compact import alone cannot establish training performance. |
 
 ## What the run retains
 
@@ -28,18 +55,19 @@ workstation save are outstanding.
 | Scientific history | Every attempt and outcome stays recoverable in order, including failed fits, unsuccessful checks, originals, rewrites, attribution, withdrawals and ordered training inputs. | Keep evidence indefinitely. Share identical content and retire redundant copies only when all readers and recovery points remain protected. |
 | Diagnostics and temporary work | Only the count of distinct normalized independent draws may become an estimate. Observed repeats, fitted structure counts and scientific results stay exact. | Bound that estimate and replaceable caches. Retire completed scratch work once its results and obligations are durable. |
 
-An operator can still investigate an unsuccessful attempt or restore an
-older save. This change authorizes neither expiry of old saves nor cleanup
-of the source archive. Charge the space and time of historical reads,
+An operator can still investigate an unsuccessful attempt and replay
+older evidence under the policy that produced it. Keep prior saves and
+the source archive intact. Charge the space and time of historical reads,
 backups, moves and recovery to the design that needs them.
 
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Know whether the run will fit (Priority P1)
 
-A stopped archive of about 35 GiB holds nearly 30 million events. An operator
-wants a useful warning before a preview consumes days of compute and fills the
-disk. During training they need to see which costs will keep growing.
+The stopped archive database alone occupies about 35 GiB. Its history
+takes additional space. The operator needs a warning before a preview
+consumes days of compute or fills the disk, and a way to tell which
+costs will keep growing during training.
 
 **Why this priority** The observed growth could exhaust the device during
 the rebuild alone. Optimizing a small component could leave the problem intact.
@@ -66,21 +94,27 @@ cluster of unusually long records and with a nearly full device.
    **then** distinguish measured totals from projections. Report gaps in
    sampling across generations, repeated and unique data, and any history
    required outside the active save.
+6. **Given** the original and migrated forms of the same events, **when**
+   reviewing cost, **then** show the cost of carrying forward the same
+   evidence, genuinely new verification facts, total retained bytes and
+   peak space separately. Give a duration range and its basis.
 
 ### User Story 2 - Bring forward the historical archive once (Priority P1)
 
 The operator needs to carry the original evidence into a new save. Thousands
 of events may share the same index sequence, prompt, program or history.
-Preserve every occurrence while avoiding unnecessary copies within and
-across subsequent conversions.
+Preserve every occurrence while sharing identical content across the
+import, later checkpoints and catalog changes.
 
 **Why this priority** 39,618 of the last 40,100 observed events qualified for
 reuse. Removing failed comparisons would leave this cost largely intact.
 
-**Independent Test** Import a stopped legacy save and a stopped current save
-with shared and unique histories, partial evidence and revoked support.
-Compare each reconstructed event to the original and every decision to the
-existing import policy. Install, restore and repeat on a changed catalog.
+**Independent Test** Start with only a stopped format-6 fixture, its
+dependencies and the target catalog. Exercise repeated and unique
+histories, partial evidence and revoked support. Compare every recovered
+source fact under its original policy and every new decision under the
+target policy. Interrupt, resume, install and restore. Continue training
+and separately activate a changed catalog on the resulting Spec 010 save.
 
 **Acceptance Scenarios**
 
@@ -94,13 +128,21 @@ existing import policy. Install, restore and repeat on a changed catalog.
    it reuses the approved work, validates the installed save independently
    and leaves the source unchanged. Any changed input or mismatched approval
    prevents installation.
-4. **Given** a stopped current run with pending work and failed attempts,
-   **when** only its storage changes, **then** the catalog, rules, generation,
-   review positions, pending work and next decisions remain identical.
-   Repeating the conversion preserves the same logical event count.
+4. **Given** a Spec 010 save with pending work and failed attempts,
+   **when** its storage is reorganized twice, **then** the catalog, rules,
+   generations, review positions, pending work, chronological evidence
+   and next decisions stay identical. No new occurrence is created.
 5. **Given** a different catalog, **when** activating its rules, **then**
    reassess each affected claim, distinguish newly required checks from
    completed ones and leave earlier evidence replayable.
+6. **Given** a capped format-6 success, **when** later terms are available,
+   **then** preserve the earlier result and record the exact remaining
+   checks. Grant current credit only after authenticated coverage meets
+   the target rules. Record a later failure independently.
+7. **Given** only the original source, **when** preparing and installing
+   the compact save, **then** no expanded intermediate save is built or
+   consumed. An abandoned preview or prior approval cannot be resumed
+   or applied as the new migration.
 
 ### User Story 3 - Keep training growth proportional to new evidence (Priority P1)
 
@@ -188,9 +230,9 @@ could hide a growing queue, slower saves or long waits for the next update.
 Users pay for the complete run, including waits, storage maintenance and
 recovery. A storage gain alone cannot justify a slower training loop.
 
-**Independent Test** Compare the current release to itself and to controlled
-changes that delay work, leave checks pending or omit a save. Repeat on a
-populated save. Verify that only comparable runs can support a decision.
+**Independent Test** Compare the pinned target release to itself and
+to controlled changes that delay work, leave checks pending or omit a
+save. Repeat on a populated save. Verify that only comparable runs can support a decision.
 
 **Acceptance Scenarios**
 
@@ -229,7 +271,8 @@ from before the change and compare all search and training decisions.
 1. **Given** a save with exact counts, **when** previewing a transition,
    **then** show its scope, loss of individual diagnostic membership queries,
    accuracy limits and rollback. Reject changed membership even at equal
-   counts. A normal reopen or storage-only repack keeps the existing method.
+   counts. Reopening or reorganizing a Spec 010 save keeps its
+   existing method.
 2. **Given** an approved transition, **when** resuming the same reporting
    period, **then** include the verified earlier draws exactly once, retain
    the exact count at transition and label subsequent estimates. Earlier
@@ -267,15 +310,18 @@ from before the change and compare all search and training decisions.
 - **FR-002** Estimate peak additional space per device before the long rebuild,
   disclose uncertainty, monitor phase progress and stop before a known reserve
   violation. Report unavailable estimates explicitly.
-- **FR-003** Preserve exact original evidence and logical order for every
-  historical occurrence while sharing repeated immutable values. Preserve
-  eligibility, bands, review, attribution, counters and repair outcomes.
+- **FR-003** Preserve every format-6 occurrence, its original evidence,
+  order, eligibility, bands, attribution, counters and repair history
+  under the producing policy. Share repeated values. Record new
+  decisions, obligations and credit separately under the target policy.
 - **FR-004** Preserve authenticated full-source checks, signed indices, every
   published pair, stops, retries and coverage. A changed, partial or unavailable
   source cannot gain eligibility through storage reuse.
-- **FR-005** Support stopped legacy format 6 and current paired saves. A new
-  preview must support verified restart, explicit approval, installation without
-  rebuilding decisions, independent restore and rollback. Isolate older approvals.
+- **FR-005** Convert a stopped format-6 save directly into a new Spec 010
+  destination. Require authenticated restart of an interrupted preview,
+  explicit approval, installation without rebuilding, independent restore
+  and rollback to the untouched source and its producing version. Reject
+  incompatible sources, stages and approvals before doing expensive work.
 - **FR-006** A visible miss can be inferred only inside a proven completed
   domain with identical immutable inputs and rules. Preserve survivors, gaps,
   exclusion counts by reason and unfinished checks. Outside a completed screen,
@@ -291,18 +337,22 @@ from before the change and compare all search and training decisions.
   unchanged. Preserve exact historical inspection, evidence replay and
   scoring across all generations, portable copies and the existing restart
   action. Reclaim only demonstrably unreachable data.
-- **FR-010** Evaluate each storage change against the unchanged baseline at equal
-  work including backlog drain, durable saves and maintenance. Keep a safe
-  fallback for changes that fail the performance or recovery criteria.
+- **FR-010** Compare retained discovery storage with the matched format-6
+  source. Account for new verification facts separately. Measure the
+  whole migration from source authentication through first verified
+  cold restore.
+  Compare ongoing training at equal work under the same rules, including
+  backlog drain, durable saves and maintenance. Preserve rollback.
 - **FR-011** Keep the exact executable bytes once per distinct shared program.
   Bind each use to its original constants, rules and execution environment.
   A listing or progress report must avoid loading unrelated executables.
 - **FR-012** Include the next routine save and a stated period of continued
   training in the capacity assessment. Identify the limiting device, reserve,
   uncertainty and time to the next space constraint.
-- **FR-013** Distinguish a storage-only conversion from a change of catalog
-  or rules. Preserve every logical record and generation in the first case.
-  In the second, authenticate earlier evidence before granting current credit.
+- **FR-013** The initial migration and later catalog or rule changes
+  authenticate earlier evidence before granting current credit. Preserve
+  every logical record and generation when reorganizing Spec 010 storage
+  without changing policy. Retrying installation never reassesses evidence.
 - **FR-014** Compare fresh and mature runs, ordinary and burst arrivals,
   cold and warm reads, and earlier and later intervals separately. Measure
   completions, applied learning steps, waiting and pending work. Reject
@@ -358,23 +408,34 @@ changing the target or closing the work.
   upper estimate, including the next save. The training horizon must be
   supported by measured growth or explicitly unknown. Under injected
   pressure, zero partial installations or lost saves.
-- **SC-002** On the agreed positive-heavy legacy fixture, reduce retained
-  discovery bytes per imported event by at least 75% versus the reference.
-  The full 29,970,545-event run must also fit every measured phase with its
-  reserve intact before recommending it for the workstation.
+- **SC-002** For the same ordered events, the installed discovery bytes
+  per event must be at most **100% of format 6** after accounting only
+  for independently measured, additional scientific facts required by
+  the newer rules. Count all indexes and dependencies. Publish both raw
+  and adjusted results on the 401,000-event fixture, held-out source
+  subsets and the full archive. The unadjusted peak must fit each device
+  with its reserve through installation, restore and the next save.
+  See the [accounting rules](contracts/measurement.md#format-6-comparison).
 - **SC-003** Reduce retained discovery growth per attempt by at least 50% on
   the repeated-fit workload and 25% on the mixed workload, with at most 5%
   growth on the all-unique control. Report whole-run space and growth per hour.
-- **SC-004** Across fixed inputs, zero missing or extra events, changed
-  decisions, lost obligations, double credits, leaked reserved information or
-  changes in the next deterministic training steps. A second storage-only
-  conversion adds zero logical occurrences. Every recovery test passes.
+- **SC-004** Recover every original fact exactly. Require zero differences
+  from the target-policy decisions on identical inputs, including pending
+  checks, withdrawals and next deterministic learning steps. Explain each
+  change in standing from format 6. Zero duplicate events, double credits
+  or leaked reserved information. Retry and repeated compaction leave
+  counts unchanged. Every recovery test passes.
 - **SC-005** Demonstrate a one-sided 95% upper bound of 1.03 or less on the
   ratio of candidate to reference elapsed time for equal training work through
   drain and save. Limit increases in coordinator CPU per unit of work, 95th
   percentile save pause and restore time to 5% each. Report migration time
-  separately and require no slowdown on comparable imports. Apply these
-  limits separately to fresh and mature runs on the intended hardware.
+  separately. Require no slowdown on comparable imports of the same
+  format-6 subsets. Before the full migration, project elapsed hours
+  using measured early and late rates plus all remaining phases. Report
+  actual hours through verified installation and first cold restore.
+  Escalate a projected multi-day run for review before committing the
+  workstation. Apply the training limits separately to fresh and mature
+  runs on the intended hardware.
 - **SC-006** For the optional checkpoint change, reduce peak incremental save
   space by at least 30% on the five-save workload with all recovery guarantees
   intact. Keep the existing backup strategy active pending any operator decision.
@@ -406,11 +467,14 @@ changing the target or closing the work.
 
 ## Assumptions
 
-The operator can keep a stopped source and supply its authenticated catalog.
+The operator can keep the stopped format-6 source, its dependencies,
+producer and authenticated catalog. Preserve all history available from
+that source. No operation can recreate state that was never recorded.
 The reported archive size is approximate. Actual per-device space, data mix and
 training growth need measurement. Only the distinct independent-template
-diagnostic may change precision. Scientific retention, search, eligibility,
-model, hardware and checkpoint cadence stay fixed. Individual membership
+diagnostic may change precision. Keep scientific retention, search,
+target eligibility rules, model, hardware and checkpoint cadence fixed
+across candidate comparisons. Individual membership
 in the old diagnostic set remains available from the unchanged old save.
 Use the existing training schedule. Compare useful rates only on windows
 that actually exercise both checks and learning. A zero reference rate

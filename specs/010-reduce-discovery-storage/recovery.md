@@ -12,6 +12,12 @@ bundles may retire only after verification. The ordinary profile clone
 is a selected working pair with review pins. It cannot replace the
 portable archive.
 
+For direct import, preserve the original format-6 publication, dependent
+history and producing build as the rollback option. Verify the new
+installation in isolation from its stage and the original. Establish
+two independently resumable Spec 010 pairs before retiring any fallback.
+An old scoring bundle cannot supply missing optimizer state.
+
 The standalone implementation used to share a digest-named learner
 between adjacent offline review saves. A hard link shares that failure
 mode. Filesystem clones can share extents. Reserializing can consume
@@ -39,7 +45,8 @@ newest commit.
 | Binary delivery receipts | Disposable trial from `a315a5d9` and `0dd91ce0` | Measure ordinal, index, retry and damage costs alone |
 | Shared learning boundary | Disposable trial from `0dd91ce0` | Verify ordered prefix, withdrawals and support in isolation |
 | Parallel range writing | Disposable trial from `7c081f98` | Compare one and two writers on the same layout and recovery cut |
-| Two immutable stores | Proposed in Phase 3 | Prove all transitive dependencies, independent copies, interruption and cleanup |
+| SQLite blocks and indexed Parquet segments | Planned [direct import comparison](plan.md#layout-decision) | Test tampering, truncation, relocation, interrupted commit, first cold restore and ordinary read parity on each layout |
+| Two immutable stores | Required for a split layout, tested during import and Phase 3 | Include each replica at peak. Exercise [orphan handling](contracts/storage.md#external-segment-publication), independent damage and pinned cleanup |
 
 The ordinary creator has no trial marker. Experimental layouts use an
 explicit version, receipt representation and learning boundary. A missing

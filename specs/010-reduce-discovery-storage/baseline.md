@@ -1,5 +1,19 @@
 # Reference freeze
 
+## Production source and comparison roles
+
+**2026-12-27.** The operator confirmed that production is still on
+Spec 007 format 6. Use its authenticated source cut, required lineage
+and exact representation as the [storage reference](contracts/measurement.md#format-6-comparison).
+Keep its producing revision and binaries with the source for rollback.
+No Spec 008 or 009 upgrade completed. The interrupted preview provides
+diagnostic observations only. The [layout sample](capacity.md#checked-positions-in-the-stopped-source)
+supplies calibration data, separate from held-out acceptance.
+
+The build below supplies the newer verification behavior, subset
+importer control and matched live training reference. Its database is
+never an input to production migration or the denominator for SC-002.
+
 ## Original CPU control, 2026-12-25
 
 T001–T007 at `66e4d8e8` and the subsequent calibration recorded the

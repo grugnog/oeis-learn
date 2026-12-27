@@ -7,8 +7,8 @@ each checked task demonstrated. The [operator hold](validation.md#operator-decis
 keeps T022 and adoption open. The scoping probes, read-only estimate,
 [stopped sampling](capacity.md), [diagnostic commands](validation.md)
 and [private CPU trace](validation.md#trace-one-group-at-a-time) are
-available. The five-second probe is historical. Resume, repack, compact
-activation and reporting transition examples below describe future work.
+available. The five-second probe is historical. Direct compact import,
+resume and reporting transition examples below describe future work.
 Do not run the comparison matrix or a production conversion from this guide
 while their prerequisites are outstanding.
 
@@ -34,9 +34,12 @@ though its geometric mean is below 1.00. Compare to the [reference
 observations](research.md). Exact local timings vary. The probes establish
 neither full-save performance nor capacity.
 
-## Establish a production baseline
+## Establish the comparison inputs
 
-Use two clean installations, one at `14ddde5e` and one at the candidate.
+Preserve the stopped format-6 publication and its producing build.
+Use them to authenticate original evidence, count the full discovery
+footprint and test rollback. For target decisions and training, use two
+clean installations, one at `14ddde5e` and one at the candidate.
 Follow the [CPU setup and test groups](../../tests/README.md#cpu) and
 [coordinator validation](../009-migrate-coordinator-to-rust/quickstart.md).
 Check the installed build in each environment. Use identical pinned guests,
@@ -55,17 +58,21 @@ python -m pytest -q -n 0 \
 ```
 
 Use the [existing preview and install exercise](../008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore)
-on a small stopped format-6 fixture. Record the source manifest, logical
-outcomes, stage, bytes, device peaks and fresh restore. Keep the digests
-and binaries separate by build. Do not extrapolate the small fixture to the
-entire archive.
+only as an independent control on bounded format-6 fixtures. Record the
+source manifest, logical decisions, stage, bytes, device peaks and fresh
+restore. Start each candidate separately from the same format-6 input.
+Never give it the control output, a v1 stage or a previous approval.
+The [checked-position sample](capacity.md#checked-positions-in-the-stopped-source)
+informs fixtures. It cannot establish full-archive compression.
 
 ## Validate the candidate after implementation
 
 The [read-only estimate](capacity.md) is available on this branch.
-The **resume**, **repack** and **template-count** examples remain planned.
-Set `OLD` and `CATALOG` to a stopped disposable source and its
-authenticated catalog. Set `WORK` to a private directory with ample space.
+Run the [layout comparison](contracts/measurement.md#sqlite-and-parquet)
+on two fresh disposable copies. The **resume** and **template-count**
+examples remain planned. Set `OLD` to a stopped format-6 fixture and
+`CATALOG` to the authenticated target catalog. Supply the original catalog
+when required by the pinned migration options. Set `WORK` to a private directory with ample space.
 Use the same shell for subsequent steps.
 
 ```bash
@@ -82,7 +89,10 @@ oeis-learn migrate "${args[@]}" --estimate
    result on the normal fixture. Compare actual peaks to the forecast.
    Test a known activation blocker before spending time on a rebuild.
    Compare immediate fit, the next save and the stated training horizon.
-   Missing growth data must leave that last estimate unknown.
+   Missing growth data must leave that last estimate unknown. Verify the
+   [format-6 ratios](contracts/measurement.md#format-6-comparison) and
+   retain the full physical peak. Once timing is authorized, include all
+   phases through the first verified cold restore in the duration.
 2. **US2** Start a preview and interrupt after a reported committed chunk.
    Confirm OLD is unchanged and NEW absent. Repeat with changed inputs on
    a disposable copy and require rejection. Resume the unmodified fixture.
@@ -100,14 +110,17 @@ blockers. Supply the exact digest from the complete reviewed report.
 ```bash
 oeis-learn migrate "${args[@]}" --apply "${PREVIEW:?set the reviewed digest}"
 oeis-learn status --state "$new"
-oeis-learn score-model --state "$new" --generation 1
+oeis-learn score-model --state "$new" --generation "${GENERATION:?set a retained generation}"
 ```
 
 Repeat apply before training to verify an idempotent result. Compare with an
 uninterrupted control. Move the candidate to a clean test location without
-access to OLD or stage, retaining the normal catalog. Repeat separately
-with a current fixture, including `--repack` on **all** calls for the
-same-policy exercise. Use the fixture's retained generation for repack.
+access to OLD or stage, retaining the normal catalog. Verify each original
+fact against format 6. Compare new eligibility, remaining checks and
+next learning decisions with the target control. Exercise two same-policy
+compactions in the Spec 010 test fixture, then a separate catalog
+activation. Test external inventory faults and independent copies for
+the split layout. Cross-check optional analytics on a frozen copy.
 
 3. **US3** Run the fixed arrival, empty-screen, fan-out and withdrawal cases.
    Compare logical records, next draws and applied steps. Collect binary
@@ -157,14 +170,17 @@ oeis-learn migrate "${options[@]}" --apply "${VARIETY_PREVIEW:?set the reviewed 
 oeis-learn status --state "$trial/new"
 ```
 
-Compare with an exact control, staged restart, second repack and a
+Compare with an exact control, staged restart, repeated compaction and a
 duplicate-heavy continuation. Expect unchanged draws and exact statistics.
 Reject a same-count substitution, wrong approval or corrupt estimate.
 Check the [accuracy matrix](contracts/measurement.md#validate-bounded-reporting)
-independently. Neither an older approval nor a storage-only repack
-authorizes this change.
+independently. This change requires its own explicit approval.
 
 ## US5 — Decide whether the candidate keeps pace
+
+Use equivalent post-activation training fixtures for this comparison.
+Keep the direct format-6 import measurements separate. T022 still holds
+candidate timing and adoption.
 
 1. Run a reference/reference calibration. Freeze the balanced sample
    count, workload, cache definitions and exclusion rules. Reject a
