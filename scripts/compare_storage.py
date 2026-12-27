@@ -933,6 +933,50 @@ def direct_review(scope, record):
         return False
 
 
+RETENTION = {
+    "control": dict(terminal=False, hours=0, mode="normal"),
+    "disabled": dict(terminal=True, hours=0, mode="normal"),
+    "default": dict(terminal=True, hours=24, mode="normal"),
+    **{mode: dict(terminal=True, hours=24, mode=mode)
+       for mode in ("changed", "expired", "full", "absent", "inaccessible")},
+}
+
+
+def retention_review(cases, revision=None):
+    """Match admissions, counters and next learner across all capture policies."""
+    import re
+    from scripts.profile_workload import is_digest
+
+    try:
+        if set(cases) != set(RETENTION):
+            return False
+        control = cases["control"]
+        revision = control["revision"] if revision is None else revision
+        if (not re.fullmatch("[0-9a-f]{40}", revision)
+                or not all(is_digest(control[k]) for k in ("work", "source"))):
+            return False
+        for name, settings in RETENTION.items():
+            row = cases[name]
+            info = row["diagnostics"]
+            if (row["settings"] != settings or row["revision"] != revision
+                    or any(row[k] != control[k] for k in ("work", "source"))
+                    or any(info[k] != control["diagnostics"][k] for k in ("failures", "deliveries"))
+                    or not 0 < info["failures"] < info["deliveries"]
+                    or info["cleanup_stable"] is not True or info["expired_visible"] != 0
+                    or type(info["written"]) is not int or info["written"] < 0
+                    or settings["hours"] == 0 and info["written"] != 0
+                    or name == "default" and not info["written"]):
+                return False
+            for clock in ("cpu_ns", "elapsed_ns"):
+                for stage in ("admit", "retry", "read", "save", "restore"):
+                    value = row[clock][stage]
+                    if type(value) is not int or value <= 0:
+                        return False
+        return True
+    except INVALID:
+        return False
+
+
 def required_gates(scope, component):
     """Reviewed component and integration evidence. The matrix covers only part of this set."""
     gates = {"peak", "parity", "equal_work", "cpu", "save_restore", "mature_reads", "live_rates",
@@ -1004,6 +1048,9 @@ def release_record(directory):
                 if not all(isinstance(attempt[k], str) and (not number or attempt[k].strip())
                            for k in ("fix", "response")):
                     return "unexplained retest"
+                if (component in ("live", "combined") and gate in ("parity", "save_restore")
+                        and not retention_review(report["measurements"].get("retention", {}), builds[component])):
+                    return "missing or unmatched retention evidence"
                 if gate == "install_time":
                     result = report["measurements"]
                     orders = result["orders"]

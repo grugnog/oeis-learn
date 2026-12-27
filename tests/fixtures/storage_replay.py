@@ -381,7 +381,7 @@ def live_trial(base, variant, repeats, updates):
     from oeis_learn import compact, training_snapshot
     from oeis_learn.run import Run
 
-    if variant not in ("original", "receipts", "steps", "combined", "combined-parallel"):
+    if variant not in ("original", "receipts", "steps", "combined", "combined-parallel", "split", "split-parallel"):
         raise ValueError("unknown live trial")
     if not 1 <= repeats <= 4 or updates < 1:
         raise ValueError("need 1–4 copies per fit and positive updates")
@@ -392,7 +392,9 @@ def live_trial(base, variant, repeats, updates):
     with Run(root, state, "cpu", **options) as run:
         if variant != "original":
             compact.enable_live_trial(run.archive.db, receipts=variant != "steps", steps=variant != "receipts")
-        run.archive.points.range_workers = 2 if variant == "combined-parallel" else 1
+        split = variant.startswith("split")
+        run.archive.points.split = split
+        run.archive.points.range_workers = 2 if variant.endswith("-parallel") else 1
         trace.attach(run)
         timing = run.timing
         timing.switch(timing.phase)
@@ -447,7 +449,8 @@ def live_trial(base, variant, repeats, updates):
         cuts = []
         for number in range(1, 6):
             marker, _ = points.record(number, require_learner=number >= 4)
-            if (points.root / marker["work"]).is_file() != (number >= 4):
+            if (("ranges" in marker) != split
+                    or (points.root / marker["work"]).is_file() != (number >= 4 and not split)):
                 raise ValueError("unexpected standalone image inventory")
             cuts.append((marker["inputs"]["roots"], marker["step_history"]))
         first = training_snapshot.learning_step(archive.db, 1)
@@ -457,14 +460,16 @@ def live_trial(base, variant, repeats, updates):
             raise ValueError("live replay changed a root or dropped a step")
         training = dict(steps=steps, fresh=fresh, attempts=attempts, chain=digest([cuts, first, last]),
                         learner=proof["learning"], rng=proof["rng"])
-        image_bytes = (points.root / points.head["work"]).stat().st_size
+        image_bytes = points.head["ranges"]["bytes"] if split else (points.root / points.head["work"]).stat().st_size
         recovery_bytes = sum(p.stat().st_blocks * 512 for p in points.root.rglob("*") if p.is_file())
     finally:
         resumed.close()
     return dict(variant=variant, training=training, wall=wall, cpu=cpu, restore=restore, outside_save_ns=outside,
                 image_bytes=image_bytes, recovery_bytes=recovery_bytes,
                 save_ns=[s["end_ns"] - s["start_ns"] for s in saves],
-                checkpoint_phases=[s["phases"] for s in saves])
+                checkpoint_phases=[s["phases"] for s in saves],
+                checkpoint_counts={k: v for k, v in timing.counters.items()
+                                   if k.endswith(("_written_bytes", "_reused_bytes"))})
 
 
 def variety_trial(base, variant, count, history):
@@ -1009,6 +1014,12 @@ if __name__ == "__main__":
         report = grow_entry(base, **settings)
     elif sys.argv[2] == "variety":
         report = variety_trial(base, **settings)
+    elif sys.argv[2] == "retention":
+        from fixtures.storage_replay import retention_replay
+        from fixtures.storage_oracle import digest
+        report = retention_replay(base, **settings)
+        report["work"] = digest(report.pop("semantic"))
+        report["save_ns"] = [report["elapsed_ns"]["save"]]
     elif sys.argv[2] == "live":
         report = live_trial(base, **settings)
     else:
@@ -1079,3 +1090,194 @@ def arrival_control(base, catalog, *, pages, period):
                     drain_and_save_ns=end-active_end)
     finally:
         resumed.close()
+
+
+def retention_replay(base, *, terminal=True, hours=24, mode="normal"):
+    """Disposable CPU trace with independent admission and WASM oracles.
+
+    Durations cover the local operations only. Oracle construction, direct
+    execution, fixture damage and learner look-ahead are outside those spans.
+    """
+    from contextlib import closing, contextmanager
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from fixtures.admission import proposal
+    from fixtures.catalog import fixture_catalog
+    from fixtures.drivers import drain_checks
+    from fixtures.evaluation import evaluate
+    from fixtures.storage_oracle import digest, retention_deliveries, verify_deliveries
+    from oeis_learn import attempt_samples, compact, review
+    from oeis_learn.run import Run
+
+    if mode not in ("normal", "changed", "full", "expired", "absent", "inaccessible"):
+        raise ValueError("unknown diagnostic case")
+    elapsed_ns, cpu_ns = {}, {}
+
+    @contextmanager
+    def measure(name):
+        wall, cpu = time.monotonic_ns(), time.process_time_ns()
+        yield
+        cpu_ns[name] = time.process_time_ns() - cpu
+        elapsed_ns[name] = time.monotonic_ns() - wall
+
+    base.mkdir(parents=True, exist_ok=True)
+    rows = {"A000001": [(i, i + (i == 3)) for i in range(40)],
+            "A000002": [(i, i) for i in range(40)],
+            "A000003": [(i, i + (i == 27)) for i in range(40)]}
+    prompts = {key: [[str(i), str(v)] for i, v in terms[:20]] for key, terms in rows.items()}
+    catalog = fixture_catalog(base)(rows)
+    state = base / "state"
+    state.mkdir()
+    folder = state / "attempt-samples"
+    now = 2000000000
+    resume_hours = hours + 7 if mode == "changed" else hours
+    options = dict(seed=831, fast_workers=1, solver_workers=1, check_workers=1)
+    # Non-monotone cursors, independent origins, two retries, one old-style
+    # failure, a missed screen, an origin near miss and a hidden counterexample.
+    failed = dict(proposal(8, solver="solver"), assignment=None, terminal_reason="inconsistent")
+    fit = proposal(1)
+    arrivals = [failed, fit, dict(failed, cursor=7, terminal_reason="invalid_source"),
+                proposal(6, "(program (return (int 7)))"), dict(proposal(5), assignment=None),
+                dict(fit, cursor=2, entry="A000002"), failed]
+    retries = [failed, fit]
+    trace = Trace()
+    if mode == "inaccessible":
+        folder.write_bytes(b"not a directory")
+    if mode == "full":
+        # A valid but exhausted UTC bucket, including its JSONL terminator.
+        store = attempt_samples.Examples(state, hours, clock=lambda: now)
+        store.observe([dict(failed, prompt=dict(entry="A000001", terms=prompts["A000001"]))])
+        bucket, = folder.glob("*.jsonl")
+        bucket.write_bytes(bucket.read_bytes()[:-1].ljust(attempt_samples.BUDGET - 1) + b"\n")
+
+    def samples_size():
+        files = list(folder.glob("*.jsonl")) if folder.is_dir() else []
+        return (sum(p.stat().st_size for p in files),
+                sum(p.stat().st_blocks * 512 for p in files + ([folder] if folder.is_dir() else [])))
+
+    clock = SimpleNamespace(time=lambda: now)
+    with patch.object(attempt_samples, "time", clock), closing(
+            Run(catalog, state, "cpu", attempt_sample_hours=hours, **options)) as run:
+        archive = run.archive
+        if terminal:
+            compact.enable_live_trial(archive.db, receipts=True, terminal=True)
+        trace.attach(run)
+        wire = list(retention_deliveries(arrivals + retries, prompts, "pinned-fixture", archive.rules))
+        expected = {}
+        for is_failure, raw in wire:
+            delivery = json.loads(raw)
+            if not is_failure:
+                expected[delivery["id"]] = evaluate(
+                    catalog, delivery["rewrite"]["selected"]["executable"], [delivery["prompt"]["entry"]])
+        initial_bytes, _ = samples_size()
+        with measure("admit"):
+            accepted = [archive.enqueue([row]) for row in arrivals]
+        if accepted != [0, 1, 0, 1, 0, 1, 0]:
+            raise ValueError("changed admission or retry")
+        feedback = []
+        deliveries = archive.deliveries
+
+        def visible():
+            for proposals, delta in deliveries():
+                feedback.append(([p["id"] for p in proposals], delta))
+                yield proposals, delta
+
+        with measure("check"), patch.object(archive, "deliveries", visible):
+            drain_checks(archive)
+            run.accept_results([])
+        if [ids for ids, _ in feedback] != [[key] for key in expected]:
+            raise ValueError("lost or reordered visible feedback")
+        for (identity,), delta in feedback:
+            reference = expected[identity]
+            if any(delta[field] != reference[field] for field in ("origins", "survivors")):
+                raise ValueError("visible feedback differs from direct execution")
+        with measure("learn"):
+            run.update_learner(1)
+        with measure("save"):
+            run.save()
+        written = archive.attempt_samples.report()
+        file_bytes, allocated = samples_size()
+        if file_bytes != initial_bytes + written["bytes"]:
+            raise ValueError("unaccounted sample writes")
+        before = dict(archive.db.execute("SELECT * FROM evaluation_counts"))
+        opening = verify_deliveries(archive.db, wire[:len(arrivals)])
+        if (before.get("failed_fits") != 3 or before.get("arrivals") != 3
+                or before.get("no_assignment.solver.inconsistent") != 1
+                or before.get("no_assignment.solver.invalid_source") != 1
+                or before.get("no_assignment.fast.unknown") != 1):
+            raise ValueError("incorrect committed event counts")
+        review_cut = review.watermark(archive.db)
+        review_rows = list(review.sources(archive.db, "both", through=review_cut))
+
+    if mode == "absent":
+        folder.rename(base / "detached-samples")
+    if mode == "expired":
+        now += hours * 3600
+    with patch.object(attempt_samples, "time", clock):
+        with measure("restore"):
+            resumed = Run(catalog, state, "cpu", attempt_sample_hours=resume_hours, **options)
+        with closing(resumed):
+            archive, db = resumed.archive, resumed.archive.db
+            if archive.rejected or archive.generation != 1:
+                raise ValueError("lost recovery generation")
+            store = archive.attempt_samples
+            with measure("retry"):
+                redelivered = [archive.enqueue([row]) for row in retries]
+                for changed in (dict(failed, terminal_reason="invalid_operation"), dict(failed, rng_ref="other")):
+                    try:
+                        archive.enqueue([changed])
+                    except ValueError as exc:
+                        if "conflicting proposal" not in str(exc):
+                            raise
+                    else:
+                        raise ValueError("accepted a changed delivery")
+            with measure("read"):
+                offers = list(db.execute("SELECT id,evaluation,data FROM fitted_proposals ORDER BY rowid"))
+                checks = list(db.execute("SELECT * FROM recipient_verdicts ORDER BY rowid"))
+                proof = [archive.publisher.verdict(row[0]) for row in checks]
+                pins = list(review.sources(db, "both", through=review_cut))
+                counts = dict(db.execute("SELECT * FROM evaluation_counts"))
+                steps = list(db.execute("SELECT * FROM learning_steps ORDER BY step"))
+            if (any(redelivered) or counts != before or opening != verify_deliveries(db, wire)
+                    or review_cut != review.watermark(db) or pins != review_rows or not pins
+                    or not steps or archive.ledger.pending() or archive.feedback_ready()):
+                raise ValueError("retry or restoration changed required work")
+            if {key: raw.encode() for key, _, raw in offers} != {
+                    json.loads(raw)["id"]: raw for is_failure, raw in wire if not is_failure}:
+                raise ValueError("changed fitted evidence")
+            wanted = {entry: check for outcome in expected.values() for entry, check in outcome["checks"].items()}
+            if [row[2] for row in checks] != sorted(wanted):
+                raise ValueError("changed qualification recipients")
+            for row, verdict in zip(checks, proof, strict=True):
+                record = wanted[row[2]]
+                if {key: verdict["check"][key] for key in record} != record:
+                    raise ValueError("qualification differs from direct execution")
+            with measure("cleanup"):
+                store.sweep()
+                sizes = samples_size()
+                store.sweep()
+            active = store.rows()
+            stable = sizes == samples_size()
+            expired = sum(row["expires"] <= now for row in active)
+            if (expired or not stable or mode in ("absent", "expired", "inaccessible") and active
+                    or not hours and written["bytes"] or store.report()["captured"]):
+                raise ValueError("incorrect sample lifetime or retry capture")
+            if mode == "changed" and any(row["expires"] != row["captured"] + hours * 3600 for row in active):
+                raise ValueError("restart renewed a diagnostic")
+            # Check the complete saved search continuation before taking the
+            # disposable extra learner step. Read all support references in order.
+            semantic = dict(receipts=digest(opening), offers=digest(offers), qualification=digest([checks, proof]),
+                            feedback=digest(feedback), counters=counts, retries=redelivered,
+                            reviews=digest([archive.generation, review_cut, pins]), steps=digest(steps),
+                            continuation=digest(resumed.capture()), roots=archive.publisher.verify())
+            semantic["learner"] = trace.verify_learner(resumed)
+            if semantic["roots"] != semantic["learner"]["replay"]:
+                raise ValueError("replayed publication roots differ")
+            diagnostics = dict(written=written["captured"], bytes=written["bytes"], allocated=allocated,
+                               hours=hours, resumed_hours=resume_hours, visible=len(active), expired_visible=expired,
+                               cleanup_stable=stable, failures=counts["failed_fits"], deliveries=len(opening),
+                               budget_per_hour=written["budget_per_hour"], omitted=written["omitted"],
+                               deferred_cleanup=written["deferred_cleanup"] or store.report()["deferred_cleanup"])
+    return dict(source=digest(wire), semantic=semantic, diagnostics=diagnostics,
+                elapsed_ns=elapsed_ns, cpu_ns=cpu_ns)

@@ -325,3 +325,85 @@ def source_graph(source):
         raise ValueError("event outside publication")
     return dict(events=events, representatives=representatives, missing=missing, order=order.hexdigest(),
                 unreferenced=unused, **counts)
+
+
+def _delivery_key(run, cursor):
+    """Frame proposal/v1 independently of the native proposer and admission reader."""
+    def field(raw):
+        return len(raw).to_bytes(8, "big") + raw
+    return hashlib.sha256(b"oeis-id\x01" + field(b"proposal/v1") + (2).to_bytes(8, "big")
+                          + field(run.encode()) + field(str(cursor).encode())).hexdigest()
+
+
+def retention_deliveries(arrivals, prompts, revision, rules):
+    """Build the expected wire from the supplied trace, before any insertion.
+
+    Each fixture arrival is one publication. The frozen compiler and selection
+    policy are shared, but none of the batch, proposal, receipt or state readers.
+    """
+    from oeis_learn import _native, evidence, rewrite
+
+    for item in arrivals:
+        delivery = dict(item)
+        entry = delivery.pop("entry")
+        delivery["prompt"] = dict(entry=entry, revision=revision, terms=prompts[entry])
+        delivery["id"] = _delivery_key(item["run"], item["cursor"])
+        failed = item["assignment"] is None
+        if not failed:
+            source, assignment = item["structure"], item["assignment"]
+            package = json.loads(_native.frozen_package(source, assignment))
+            guest = _native.guest_bytes()
+            binding, lineage = rewrite.select_bound(source, assignment, package, guest, rules=rules)
+            original = bytes(evidence.binding_identity(source, assignment, json.dumps(package), guest))
+            lineage.update(selected=binding, preconditions=dict(
+                assignment=assignment, rules=package["rules"], original=hashlib.sha256(original).hexdigest()))
+            delivery["rewrite"] = lineage
+        yield failed, json.dumps(delivery, separators=(",", ":"), sort_keys=True, allow_nan=False).encode()
+
+
+def verify_deliveries(db, trace):
+    """Reject lost, altered, duplicated or reordered commitments in either layout."""
+    import zlib
+
+    marker = db.execute("SELECT 1 FROM sqlite_schema WHERE name='storage_trial'").fetchone()
+    version, binary = (db.execute("SELECT version,receipts FROM storage_trial").fetchone()
+                       if marker else (0, 0))
+    if version not in (0, 1, 2) or version == 2 and binary != 1:
+        raise ValueError("unsupported delivery version")
+    expected, unique, logical = [], {}, []
+    reduced = {"inconsistent", "invalid_source", "invalid_operation", "resource_exhausted",
+               "indeterminate", "unsupported", "timeout"}
+    for event in trace:
+        failed, wire = event[:2]
+        generation = event[2] if len(event) == 3 else 0
+        message = json.loads(wire)
+        run, cursor = message["run"], message["cursor"]
+        key = _delivery_key(run, cursor)
+        if message.get("id") != key or type(failed) is not bool:
+            raise ValueError("invalid delivery identity")
+        if key in unique:
+            if unique[key] != (failed, wire):
+                raise ValueError("changed delivery in trace")
+            continue
+        unique[key] = failed, wire
+        data = zlib.compress(wire, 1)
+        stamp = hashlib.sha256(data)
+        reason = message.get("terminal_reason")
+        compactable = (failed and "assignment" in message and message["assignment"] is None
+                       and not {"rewrite", "executable"}.intersection(message)
+                       and message.get("solver") in ("fast", "solver") and reason in reduced)
+        reduced_row = version == 2 and compactable
+        ordinal = len(unique)
+        row = (ordinal, bytes.fromhex(key) if binary else key,
+               stamp.digest() if binary else stamp.hexdigest(), data if failed and not reduced_row else None)
+        if version == 2:
+            row += (2 if reduced_row else int(failed), len(data),
+                    reason if reduced_row else None, run if reduced_row else None,
+                    cursor if reduced_row else None, generation)
+        expected.append(row)
+        logical.append((ordinal, generation, key, run, cursor, failed, reason, len(data), stamp.hexdigest()))
+    extra = ",codec,encoded_bytes,outcome,run,cursor,generation" if version == 2 else ""
+    rows = list(db.execute(f"SELECT rowid,id,digest,failed{extra} FROM proposals_seen ORDER BY rowid"))
+    if rows != expected:
+        raise ValueError("missing, reordered or altered delivery receipt")
+    return logical

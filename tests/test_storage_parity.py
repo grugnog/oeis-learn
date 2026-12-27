@@ -413,3 +413,58 @@ def test_complete_historical_inventory_survives_direct_install(catalog, tmp_path
                     assert present[field] == r["payload"][field]
         assert list(active.db.execute("""SELECT period,digest,source_generation FROM template_history
                                      ORDER BY period,digest""")) == metadata["proposal_templates"]
+
+
+def test_receipt_oracle_rejects_omissions_and_changed_outcomes(tmp_path):
+    from contextlib import closing
+    from fixtures.admission import proposal
+    from fixtures.storage_oracle import retention_deliveries, verify_deliveries
+    from oeis_learn import _native, compact
+
+    entries = {"A000001": [["0", "1"]]}
+    a = dict(proposal(2), assignment=None, terminal_reason="inconsistent")
+    b = dict(a, cursor=1, terminal_reason="invalid_operation")
+    trace = list(retention_deliveries([a, b, a], entries, "r", ()))
+    with closing(_native.Store(tmp_path / "work")) as db:
+        db.initialize_work()
+        compact.enable_live_trial(db, receipts=True, terminal=True)
+        with compact.publication_transaction(db):
+            messages = [(json.loads(raw)["id"], raw) for _, raw in trace]
+            assert _native.admit_proposals(db, messages, True) == [True, True, False]
+        verified = verify_deliveries(db, trace)
+        assert [entry[4] for entry in verified] == [2, 1]
+        for mutation in (trace[:1], trace[1:], [(False, trace[0][1]), trace[1]],
+                         list(retention_deliveries([dict(a, terminal_reason="timeout"), b], entries, "r", ()))):
+            with pytest.raises(ValueError, match="delivery"):
+                verify_deliveries(db, mutation)
+        for change in ("DELETE FROM proposals_seen WHERE ordinal=2",
+                       "UPDATE proposals_seen SET outcome='invalid_source' WHERE ordinal=1"):
+            db.execute("BEGIN")
+            db.execute(change)
+            with pytest.raises(ValueError, match="delivery"):
+                verify_deliveries(db, trace)
+            with pytest.raises(ValueError, match="layout"):
+                db.initialize_work()
+            db.execute("ROLLBACK")
+
+
+def test_diagnostic_failures_and_expiry_cannot_change_the_next_update(tmp_path):
+    from fixtures.storage_replay import retention_replay
+
+    reference = retention_replay(tmp_path / "old", terminal=False, hours=0)
+    assert reference["diagnostics"]["written"] == 0
+    for name in ("off", "normal", "changed", "full", "expired", "absent", "inaccessible"):
+        replay = retention_replay(tmp_path / name, hours=0 if name == "off" else 24,
+                                  mode="normal" if name == "off" else name)
+        assert replay["source"] == reference["source"]
+        compare(reference["semantic"], replay["semantic"])
+        detail = replay["diagnostics"]
+        assert detail["failures"] == 3 and detail["deliveries"] == 6
+        assert detail["expired_visible"] == 0 and detail["cleanup_stable"]
+        assert (detail["written"] == 0) == (name in ("off", "full", "inaccessible"))
+        assert (detail["visible"] == 0) == (name in ("off", "expired", "absent", "inaccessible"))
+        assert detail["deferred_cleanup"] == (name == "inaccessible")
+        assert detail["omitted"] + detail["written"] == detail["failures"]
+        for key in ("receipts", "qualification", "feedback", "counters", "reviews", "steps", "learner"):
+            with pytest.raises(AssertionError):
+                compare(reference["semantic"], dict(replay["semantic"], **{key: None}))

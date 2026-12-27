@@ -18,9 +18,7 @@ LIVE_VARIANTS = ("original", "receipts", "steps", "combined", "combined-parallel
 
 def live_space(state, *, fallback=False, generations=5):
     """Account for the disposable state after the replay process has stopped."""
-    from contextlib import closing
     import re
-    import sqlite3
 
     root = state / "recovery"
     if state.is_symlink() or root.is_symlink():
@@ -49,7 +47,7 @@ def live_space(state, *, fallback=False, generations=5):
             role = "images"
         elif path in learners:
             role = "learners"
-        elif path.parent == root / "pages":
+        elif (root / "pages") in path.parents:
             role = "manifests" if path.suffix == ".json" else "ranges"
         elif path.parent == root:
             role = "models" if path.match("model-*.pt") else "markers" if path in markers else "other"
@@ -67,6 +65,17 @@ def live_space(state, *, fallback=False, generations=5):
     if fallback:
         return result
     image = root / rows[-1]["work"]
+    if "ranges" in rows[-1]:
+        from oeis_learn import checkpoint_pages
+        with checkpoint_pages.readable(image, header=rows[-1]["ranges"]) as copy:
+            return _live_tables(copy, result)
+    return _live_tables(image, result)
+
+
+def _live_tables(image, result):
+    from contextlib import closing
+    import sqlite3
+
     uri = image.absolute().as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
@@ -896,11 +905,11 @@ def summarize_live(reference, row):
                 **{k: row[k] for k in ("wall", "cpu", "restore", "peak_bytes", "image_bytes", "recovery_bytes")})
 
 
-def live_trials(output, rounds, repeats, updates):
+def live_trials(output, rounds, repeats, updates, *, ranges=False):
     """Run one arm at a time. Retain diagnostics privately, including failures."""
     if rounds < 1 or updates < 1:
         raise ValueError("need positive rounds and updates")
-    variants = LIVE_VARIANTS
+    variants = ("combined", "split", "split-parallel") if ranges else LIVE_VARIANTS
     output.mkdir(mode=0o700)
     env = live_env()
     reference = None
@@ -923,6 +932,29 @@ def live_trials(output, rounds, repeats, updates):
                       file=out, flush=True)
                 os.fsync(out.fileno())
                 print(json.dumps(dict(variant=variant, iteration=iteration, diagnostic=result)), flush=True)
+
+
+def retention_trials(output, rounds):
+    """Alternate the order, on independent copies of one deterministic delivery trace."""
+    from scripts.compare_storage import RETENTION, retention_review
+
+    if rounds < 1:
+        raise ValueError("need positive rounds")
+    output.mkdir(mode=0o700)
+    with (output / "retention.jsonl").open("x") as out:
+        for iteration in range(rounds):
+            cases = {}
+            for name in (reversed(RETENTION) if iteration % 2 else RETENTION):
+                settings = RETENTION[name]
+                with private_scratch(output) as temp:
+                    row = measure(sys.executable, Path(temp), "retention", settings=settings, env=live_env())
+                cases[name] = dict(row, settings=settings, iteration=iteration)
+                print(json.dumps(dict(cases[name], case=name), allow_nan=False), file=out, flush=True)
+                os.fsync(out.fileno())
+                print(json.dumps(dict(case=name, iteration=iteration, cpu_ns=row["cpu_ns"],
+                                      peak_bytes=row["peak_bytes"])), flush=True)
+            if not retention_review(cases):
+                raise ValueError("changed retention workload, receipts, scope or learner")
 
 
 def variety_trials(output, rounds, count, history):
@@ -1394,6 +1426,8 @@ if __name__ == "__main__":
     operation.add_argument("--throughput", action="store_true", help="check timed demand in six reference cases")
     operation.add_argument("--rate-calibration", action="store_true", help="preflight then pair six A/A rate cases")
     operation.add_argument("--live-trial", action="store_true", help="diagnose live layouts across five saves")
+    operation.add_argument("--range-trial", action="store_true", help="compare standalone and replicated images")
+    operation.add_argument("--retention-trial", action="store_true", help="compare failure receipts and samples")
     operation.add_argument("--variety-trial", action="store_true", help="compare independent-draw diagnostics")
     parser.add_argument("--draw-count", type=int, default=32)
     parser.add_argument("--history-keys", type=int, default=1024)
@@ -1482,8 +1516,10 @@ if __name__ == "__main__":
         print(json.dumps(database_cut(args.output), sort_keys=True))
     elif args.trace_groups:
         diagnose_groups(args.output.resolve(), args.waves, args.accelerator, rounds=args.repeat)
-    elif args.live_trial:
-        live_trials(args.output.resolve(), args.repeat, args.copies, args.updates)
+    elif args.live_trial or args.range_trial:
+        live_trials(args.output.resolve(), args.repeat, args.copies, args.updates, ranges=args.range_trial)
+    elif args.retention_trial:
+        retention_trials(args.output.resolve(), args.repeat)
     elif args.variety_trial:
         variety_trials(args.output.resolve(), args.repeat, args.draw_count, args.history_keys)
     elif args.throughput or args.rate_calibration:

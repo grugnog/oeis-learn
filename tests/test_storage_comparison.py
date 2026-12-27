@@ -561,7 +561,7 @@ def test_live_trial_through_five_real_checkpoints(tmp_path):
     from scripts.profile_storage import measure, live_env, summarize_live
 
     reference = None
-    for variant in ("original", "combined-parallel"):
+    for variant in ("original", "combined-parallel", "split"):
         root = tmp_path / variant
         root.mkdir()
         row = measure(sys.executable, root, "live", env=live_env(),
@@ -571,12 +571,17 @@ def test_live_trial_through_five_real_checkpoints(tmp_path):
         result = summarize_live(reference, row)
         assert result["steps_hour"] > 0 and result["checks_hour"] > 0
         assert row["training"]["attempts"] == 80 and row["training"]["steps"] >= 5
-        assert row["recovery_bytes"] >= row["image_bytes"] * 2
+        assert row["recovery_bytes"] > 0 and row["image_bytes"] > 0
         assert all(x > 0 for x in row["save_ns"])
         assert len(row["checkpoint_phases"]) == 5
         assert all("verify_ranges" in phases for phases in row["checkpoint_phases"][2:])
         assert sum(row["outside_save_ns"].values()) + sum(row["save_ns"]) == round(row["wall"] * 1e9)
-        assert row["space"]["allocated"]["images"] > 0
+        allocation = row["space"]["allocated"]
+        if variant == "split":
+            assert not allocation.get("images")
+            assert all("verify_ranges" in phases for phases in row["checkpoint_phases"])
+        else:
+            assert allocation["images"] >= row["image_bytes"] * 2
         assert row["space"]["allocated"]["ranges"] > 0
         assert row["space"]["allocated"]["models"] > 0
 
@@ -1083,6 +1088,34 @@ print(json.dumps([result, elapsed]))
     assert charged["inclusive_cpu_ns"] == process + workers
 
 
+def retention_evidence(revision):
+    from scripts.compare_storage import RETENTION
+
+    return {key: dict(source="0"*64, work="1"*64, revision=revision, settings=settings,
+                      cpu_ns=dict.fromkeys(("admit", "retry", "read", "save", "restore"), 10),
+                      elapsed_ns=dict.fromkeys(("admit", "retry", "read", "save", "restore"), 20),
+                      diagnostics=dict(written=int(settings["hours"] > 0), expired_visible=0,
+                                       cleanup_stable=True, failures=10, deliveries=12))
+            for key, settings in RETENTION.items()}
+
+
+def test_retention_evidence_rejects_omissions_changed_work_and_optional_writes():
+    from scripts.compare_storage import retention_review
+
+    revision = "a"*40
+    for field, value in (("source", "4"*64), ("work", "8"*64), ("revision", "b"*40),
+                         ("settings", {}), ("cpu_ns", {}), ("written", 1), ("expired_visible", 1),
+                         ("cleanup_stable", False), ("failures", 11), ("deliveries", 13)):
+        cases = retention_evidence(revision)
+        assert retention_review(cases, revision)
+        row = cases["disabled"]
+        (row if field in row else row["diagnostics"])[field] = value
+        assert not retention_review(cases, revision)
+    cases = retention_evidence(revision)
+    del cases["expired"]
+    assert not retention_review(cases, revision)
+
+
 def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_path):
     import hashlib
     import json
@@ -1109,6 +1142,8 @@ def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_pat
     def bind(component, target, gate, decision="within margin"):
         report = dict(scope=spec, target=target, component=component, gate=gate,
                       decision=decision, measurements={"cut": "private-reviewed-evidence"})
+        if component in ("combined", "live") and gate in ("save_restore", "parity"):
+            report["measurements"]["retention"] = retention_evidence(spec["builds"][component])
         if gate == "install_time":
             value = .98 if decision == "improved" else 1.
             report["measurements"] = dict(calibration=False, metric="import", pairs=12, draws=10000,
