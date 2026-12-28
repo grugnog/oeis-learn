@@ -2,6 +2,7 @@
 
 import argparse
 from collections import deque
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import re
 import shutil
 from statistics import median
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -170,12 +172,14 @@ def _runtime(row, count, width, target):
     return item
 
 
-def _forecast(cases, target=_EVENTS, *, target_results=None, samples=None):
+def _forecast(cases, target=None, *, target_results=None, samples=None):
     """Keep subset observations separate from production bounds on the real learner."""
     from oeis_learn.migration_capacity import direct_forecast
 
-    if target_results is None and target == _EVENTS:
-        target_results = _RESULTS
+    if target is None:
+        target = _EVENTS
+        if target_results is None:
+            target_results = _RESULTS
     if target <= 0 or target_results is not None and not 0 < target_results <= target:
         raise ValueError("invalid forecast population")
     result = {}
@@ -228,17 +232,29 @@ def _build():
     return dict(build=build, pyarrow=pyarrow.__version__, image=os.environ.get("OEIS_IMAGE_DIGEST"))
 
 
-def _comparison(output, root, state, catalog, size, held_out):
+def _comparison(output, root, state, catalog, size, held_out, rehearsal=False):
     from fixtures.format6_cut import capture
     from scripts import evidence_pilot, storage_peak
 
     installed = _build()
     started = time.monotonic()
+    if rehearsal:
+        from oeis_learn.migration_capacity import Guard
+        from scripts import profile_storage, storage_rehearsal
+        volume, = Guard({"work": root}).readings().values()
     print(f"Sampling up to {size} spread events and {size} additional occurrences", flush=True)
-    cuts = capture(state, catalog, root, size=size, seed=evidence_pilot.SEED, held_out=held_out)
+    cuts = capture(state, catalog, root, size=size, seed=evidence_pilot.SEED, held_out=held_out, rehearsal=rehearsal)
     result = dict(samples=cuts, **installed, capture_seconds=time.monotonic()-started, cases={}, matched=False,
                   scope="Sampled format-6 evidence, test optimizer, warm OS cache possible. No production fit decision.")
     report = output/"storage.json"
+    forecast = {}
+    if rehearsal:
+        population = cuts["spread"]["population"]
+        total, distinct = population["events"], population["results"]
+        forecast = dict(target=total, target_results=distinct if 0 < distinct <= total else None)
+        result["capacity"] = storage_rehearsal.capacity(root, population, volume=volume)
+        largest = next(reversed(cuts))
+        result["recovery"] = dict(case=largest, completed=False)
     _write(report, result)
     for name, sample in cuts.items():
         count = sample["events"]
@@ -250,6 +266,8 @@ def _comparison(output, root, state, catalog, size, held_out):
             case.update(source_bytes=sum(f["allocated"] for f in source["files"]), graph=source["graph"],
                         templates=source["templates"], positions=design["positions"], settings=design["settings"],
                         source_digest=source["source"], oracle=design["oracle"])
+            if rehearsal:
+                case["control"] = design["control"]
             if row["revision"] != installed["build"]["revision"] or row["work"]["events"] != count:
                 raise ValueError("changed installed wheel or work")
             case["arms"][arm] = row
@@ -259,7 +277,9 @@ def _comparison(output, root, state, catalog, size, held_out):
             if any(p["proc_gaps"] for p in row["peaks"].values()):
                 print(f"{name} {arm} | incomplete /proc access, peak may miss open deleted files", flush=True)
 
-        storage_peak.installed_cut(root, name, count, captured=True, reverse=name == "reuse", record=record)
+        probe = storage_rehearsal.sample_reads if rehearsal and name == largest else None
+        storage_peak.installed_cut(root, name, count, captured=True, reverse=name == "reuse", record=record,
+                                   rehearsal=rehearsal, show_progress=rehearsal, read_probe=probe)
         case["summary"] = _summary(case)
         case["matched"] = True
         _write(report, result)
@@ -267,14 +287,29 @@ def _comparison(output, root, state, catalog, size, held_out):
             print(f"{name} {arm} | {item['discovery_bytes']:,} discovery bytes, "
                   f"{item['installed_after_save']:,} installed after save", flush=True)
     result["growth"] = _growth(result["cases"])
-    result["forecast"] = _forecast(result["cases"], samples=cuts)
+    result["forecast"] = _forecast(result["cases"], samples=cuts, **forecast)
+    if rehearsal:
+        def save_recovery(row):
+            result["recovery"].update(row)
+            result["elapsed_seconds"] = time.monotonic()-started
+            _write(report, result)
+
+        save_recovery({})
+        print(f"{largest} | private interruption, reserve, resume, recovery and rollback", flush=True)
+        case = result["cases"][largest]
+        folder = root/str(cuts[largest]["events"])
+        commits = case["arms"]["parquet"]["migration"]["commits"]
+        storage_rehearsal.recover(folder, case["oracle"], case["settings"], commits=len(commits),
+                                  record=save_recovery)
+        if profile_storage.format6_inventory(folder/"source")["source"] != case["source_digest"]:
+            raise ValueError("sample changed during recovery")
     result["matched"] = True
     result["elapsed_seconds"] = time.monotonic()-started
     _write(report, result)
     return result
 
 
-def compare(output, state, catalog, *, size=256, held_out=False):
+def compare(output, state, catalog, *, size=256, held_out=False, rehearsal=False):
     """Put every spill, temporary install and restore on the measured device."""
     output = output.resolve()
     state, catalog = state.absolute(), catalog.absolute()
@@ -286,7 +321,7 @@ def compare(output, state, catalog, *, size=256, held_out=False):
     try:
         with tempfile.TemporaryDirectory(dir=output) as folder:
             with patch.dict(os.environ, TMPDIR=folder, SQLITE_TMPDIR=folder), patch.object(tempfile, "tempdir", folder):
-                return _comparison(output, Path(folder), state, catalog, size, held_out)
+                return _comparison(output, Path(folder), state, catalog, size, held_out, rehearsal)
     except Exception as exc:
         # Include the failing catalog dependency and paths. Unrelated exceptions
         # can contain raw source values and stay in the local log.
@@ -299,12 +334,11 @@ def compare(output, state, catalog, *, size=256, held_out=False):
         raise
 
 
-def _monitor(output, case, command, env):
-    """Keep the sampler independent and show liveness even during long reads without counters."""
-    from scripts.profile_report import process
-
+def _monitor(output, case=None, command=None, env=None):
+    """Show liveness for a local child or a container log piped through the host."""
     started = time.monotonic()
-    stage = f"{case} | building fixture"
+    stage = f"{case} | building fixture" if case else "Opening stopped format-6 comparison"
+    labels = (case+" ",) if case else ("Sampling ", "spread ", "reuse ")
     stopped = threading.Event()
     tail = deque(maxlen=12)
 
@@ -316,6 +350,9 @@ def _monitor(output, case, command, env):
 
     def heartbeat():
         while not stopped.wait(60):
+            if child is None:
+                status()
+                continue
             try:
                 cpu = process(child.pid)[-1]["cpu_s"]
                 status(f" | CPU {cpu:.0f}s")
@@ -323,13 +360,20 @@ def _monitor(output, case, command, env):
                 status()
 
     status()
-    with (output/"progress.jsonl").open("a") as log, subprocess.Popen(
-            command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+    with ExitStack() as stack:
+        child = log = None
+        stream = sys.stdin
+        if command is not None:
+            from scripts.profile_report import process
+            log = stack.enter_context((output/"progress.jsonl").open("a"))
+            child = stack.enter_context(subprocess.Popen(command, env=env, text=True,
+                                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+            stream = child.stdout
         timer = threading.Thread(target=heartbeat)
         timer.start()
         try:
-            for line in child.stdout:
-                if line.startswith(case+" "):
+            for line in stream:
+                if line.startswith(labels):
                     stage = line.strip()
                     status()
                     row = {}
@@ -342,7 +386,7 @@ def _monitor(output, case, command, env):
                         tail.append(line)
                         print(line, end="", flush=True)
                         continue
-                    if "events" in row:
+                    if type(row.get("events")) is int:
                         detail = f" | {row['phase']} {row['events']:,}"
                         if row.get("total_events"):
                             detail += f"/{row['total_events']:,}"
@@ -351,9 +395,10 @@ def _monitor(output, case, command, env):
                         if "phase_eta_s" in row:
                             detail += f", ~{row['phase_eta_s']}s left in phase"
                         status(detail)
-                print(json.dumps(dict(case=case, stage=stage, seconds=time.monotonic()-started,
-                                      progress=row)), file=log, flush=True)
-            if child.wait():
+                if log is not None:
+                    print(json.dumps(dict(case=case, stage=stage, seconds=time.monotonic()-started,
+                                          progress=row)), file=log, flush=True)
+            if child is not None and child.wait():
                 raise RuntimeError(f"{stage} exited {child.returncode}\n{''.join(tail)}")
         finally:
             stopped.set()
@@ -431,13 +476,20 @@ def main():
     parser.add_argument("output", type=Path)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--compare", nargs=2, type=Path, metavar=("STOPPED_FORMAT6", "CATALOG"))
-    parser.add_argument("--held-out", action="store_true",
-                        help="Sample up to 1,024 fresh results, excluding prior calibration results and templates")
+    sampling = parser.add_mutually_exclusive_group()
+    sampling.add_argument("--held-out", action="store_true",
+                          help="Sample up to 1,024 fresh results, excluding prior calibration results and templates")
+    sampling.add_argument("--rehearse", action="store_true",
+                          help="Compare larger private samples excluding both controls, then exercise recovery")
     mode.add_argument("--long-positions", type=int, nargs="+", metavar="EVENTS")
+    mode.add_argument("--display", action="store_true", help="Show container progress from standard input")
     mode.add_argument("--pack", nargs="+", type=int, metavar="EXIT", help="storage exit and optional trace exit")
     args = parser.parse_args()
-    if args.held_out and not args.compare:
-        parser.error("--held-out requires --compare")
+    if (args.held_out or args.rehearse) and not args.compare:
+        parser.error("sampling options require --compare")
+    if args.display:
+        _monitor(args.output)
+        return
     if args.pack:
         if len(args.pack) > 2:
             parser.error("expected storage exit and optional trace exit")
@@ -446,7 +498,8 @@ def main():
     if args.long_positions:
         long_positions(args.output, args.long_positions)
         return
-    compare(args.output, *args.compare, size=1024 if args.held_out else 256, held_out=args.held_out)
+    compare(args.output, *args.compare, size=16_384 if args.rehearse else 1024 if args.held_out else 256,
+            held_out=args.held_out, rehearsal=args.rehearse)
 
 
 if __name__ == "__main__":

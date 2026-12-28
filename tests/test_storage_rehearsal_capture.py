@@ -138,6 +138,12 @@ def test_rehearsal_refuses_overlap_and_repeated_template_scans(stopped_publicati
     with pytest.raises(ValueError, match="template index"):
         format6_cut.capture(old.state, old.catalog, tmp_path/"unindexed", rehearsal=True)
     assert not (tmp_path/"unindexed").exists()
+    with closing(sqlite3.connect(old.state/"archive.sqlite")) as db:
+        db.execute("CREATE UNIQUE INDEX template_keys ON proposal_templates(period,digest)")
+    population = {}
+    with format6_cut.pinned(old.state, old.catalog, population=population):
+        # A real format-6 publication can lack the summary counter.
+        assert population["templates"] == 1
 
 
 def test_catalog_dependencies_fit_small_sqlite_parameter_limits(catalog, tmp_path):

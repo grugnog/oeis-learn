@@ -394,7 +394,7 @@ class _ImportClock(Progress):
 
 
 def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None, execute_program=True,
-               show_progress=False, measure_phases=False):
+               show_progress=False, measure_phases=False, read_probe=None):
     """Use the trained fixture only for an unsaved next step. Execute known fixture programs only."""
     from fixtures.storage_replay import learner_proof
     from oeis_learn import migration, review, state
@@ -505,6 +505,10 @@ def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None,
                       revision=_native.build_revision())
         if measure_phases:
             result["migration"] = observation
+        if read_probe is not None:
+            mark("scattered")
+            with closing(migration.CurrentArchive(catalog, destination)) as restored:
+                result["reads"], work["scattered"] = read_probe(restored, seed)
         return result
 
 

@@ -2,10 +2,81 @@
 
 ## Current command map
 
-The [401,000-event study and independent sample](results.md#reconciliation-of-the-two-workstation-reviews)
-have completed. Keep the original reports. The workstation commands below
-document reproduction. Local development needs neither a new capture nor
-access to the training save.
+Keep the [401,000-event study and both earlier workstation samples](results.md#reconciliation-of-the-two-workstation-reviews).
+The next workstation step is the private rehearsal below. Earlier commands
+remain here for reproduction. Local development needs no training save.
+
+### Rehearse on the stopped workstation
+
+Leave training stopped. From a clean checkout of
+`010-reduce-discovery-storage` on the workstation, run
+
+```bash
+git pull --ff-only && ./scripts/pilot-storage.sh --compare-format6 --rehearse
+```
+
+Use the same stopped format-6 publication and catalog as the two earlier
+reviews. The defaults use `$HOME/oeis-state` and its managed catalog,
+falling back to `$HOME/oeis-corpus-001`. Keep any existing `OEIS_RUN` and
+`OEIS_CATALOG` overrides for those inputs. The launcher checks the image
+revision and runs the CPU comparison in Podman with read-only inputs,
+no network and no accelerator. Only capture holds the shared source lock.
+It reads SQLite counts, samples and catalog dependencies and stats the
+learner files. It never loads the operator's learner. Every write,
+interruption and simulated failure uses the disposable workspace.
+
+Allow roughly **15–30 minutes** plus image setup. Scaling the prior
+55.5 seconds for 862 and 1,724 events by the 16-fold increase in probe
+count gives about 15 minutes. The independent restart, scattered reads
+and source census add work. Exclusions, reuse, eligibility, disk cache
+and system load can move this substantially. There is no time cutoff.
+An ETA on the console applies to the current phase.
+
+Upload the printed `$HOME/oeis-storage-compare-format6.*/review.zip`.
+Keep the local `comparison.log` for troubleshooting. A normal failure
+still packages completed measurements and a redacted traceback. The
+script removes private samples on normal exit, including handled errors.
+An external kill can leave scratch in the private output directory.
+Rerunning the command creates a fresh output directory. The planned
+resume happens inside the rehearsal.
+
+#### Reading the rehearsal
+
+1. Require zero `storage_exit`, null `trace_exit`, overall and per-case
+   `matched` and `recovery.completed`. Check ordered work, classification,
+   rank, restore, next learner proof where eligible and independence of
+   both copies. A useful partial result can still identify the next fix.
+2. Compare each earlier review's publication and sampled row digests
+   against `samples.spread` fields `publication`, `calibration_rows` and
+   `held_out_rows`. Seed 10075 excludes entire prior results and template
+   keys. It takes up to 16,384 stratified event seeks and adds up to
+   that many sibling occurrences in the second cut. The two new cuts
+   share results. Check actual counts, holes, coverage, missing rewrites,
+   occupancy and support before drawing conclusions. No siblings means
+   no marginal cost estimate. No support means no donor comparison.
+3. Compare one discovery image, installed storage, retained stage and
+   measured peak through the second save separately. Compare the
+   [compact model](capacity.md#phase-16--read-only-compact-estimates)
+   with the new samples before applying it to the full census. Include
+   the original save, rollback, temporary space, learner, prompts and
+   reserve on the intended volumes. Keep unbounded costs explicit.
+4. Use the uninterrupted arms for timings. Review commit rates and
+   residual phases, sample bias and possible order effects. Investigate
+   the extra read timings in the context of actual training frequency.
+   Fresh application readers can share the OS and SQLite caches. These
+   measurements cannot replace the paired cold-process controls.
+5. For the largest cut, verify a strict committed prefix and positive
+   resumed work, the reserve refusal, both independent restores, and a
+   reopened rollback copy. A one-commit sample can test a sealed prefix
+   but supplies no evidence for processing a remaining suffix.
+
+Retain the sharded candidate if the real distribution supports its
+installed space advantage and operational costs. Prefer compact SQLite
+if it meets the requirements with less total cost and simpler operation.
+If coverage, capacity or correctness is unresolved, keep the producing
+format-6 system. A matched rehearsal alone cannot qualify a release,
+approve a full migration or clear [T022](validation.md#phase-16-reassessment-of-t022).
+Bring the evidence and remaining trade-offs to the operator first.
 
 ### Before scheduling a full migration
 

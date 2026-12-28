@@ -9,8 +9,8 @@ comparison=()
 target=()
 options=()
 tags=(oeis-learn:storage-pilot oeis-learn:hip)
-if [[ $# == 2 && $1 == --compare-format6 && $2 == --held-out ]]; then
-    options=(--held-out)
+if [[ $# == 2 && $1 == --compare-format6 && ( $2 == --held-out || $2 == --rehearse ) ]]; then
+    options=("$2")
     set -- "$1"
 fi
 if [[ $# == 1 && $1 == --compare-format6 ]] ||
@@ -91,7 +91,7 @@ elif (( $# == 1 )) && [[ $1 == --live ]]; then
 elif (( $# == 1 )) && [[ $1 == --latency ]]; then
     repeat=17  # Six pairs give 102 routine saves and restores per arm.
 else
-    printf 'Usage: %s [--latency | --live | --hip-throughput | --hip-calibrate | --long-positions N [N ...] | --compare-format6 [--held-out] | --hip-trace [--compare-format6]]\n' "$0" >&2
+    printf 'Usage: %s [--latency | --live | --hip-throughput | --hip-calibrate | --long-positions N [N ...] | --compare-format6 [--held-out | --rehearse] | --hip-trace [--compare-format6]]\n' "$0" >&2
     exit 2
 fi
 
@@ -183,7 +183,12 @@ run_storage_pilot() {
 if [[ -n $comparison_stage ]]; then
     # Each stage has its own container. Never expose the stopped save to training.
     comparison_exit=0
-    run_storage_pilot "$comparison_stage" "${comparison[@]}" 2>&1 | tee "$work/comparison.log" || comparison_exit=$?
+    display=(cat)
+    if [[ ${options[0]:-} == --rehearse ]]; then
+        display=(python3 -B "$repo/scripts/storage_workstation.py" "$work" --display)
+    fi
+    run_storage_pilot "$comparison_stage" "${comparison[@]}" 2>&1 | tee "$work/comparison.log" |
+        "${display[@]}" || comparison_exit=$?
     if [[ $mode != hip-trace ]]; then
         python3 -B "$repo/scripts/storage_workstation.py" "$work" --pack "$comparison_exit"
         exit "$comparison_exit"

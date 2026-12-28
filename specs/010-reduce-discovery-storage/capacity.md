@@ -1233,6 +1233,33 @@ until measured on representative inputs.
 
 ### Reproducing the component estimates
 
+The [workstation rehearsal](quickstart.md#rehearse-on-the-stopped-workstation)
+reports a separate `capacity` object for the output volume. Read initial
+free bytes before copying the samples. Use SQLite's B-tree counts for
+events and results. Use the exact saved template count or count the tree
+once when the counter is absent. Unreachable rows can bias the estimate.
+The rollback charge includes the current archive and learner, plus any
+lineage database and compact model that the importer would copy. Earlier
+checkpoints and other retained files still occupy their original space.
+They already affect free space. No original asset is credited as free.
+
+For this command, assume occupied groups of 128 except the last group.
+Use the original learner and inventory lengths as proxies in both cases.
+The `low_sharing` case isolates an increase to one result per event with
+a second image of journal space. The fully authenticated CLI estimate
+above also varies group occupancy, learner and prompt sizes. Keep these
+assumptions separate. The private cut's stage and optimizer are test
+assets. They cannot measure the real optimizer's converted size.
+
+For an out-of-sample check, evaluate `compact_scenario` using each cut's
+event, result and template counts and the observed allocation for the
+rollback, prompts and first learner. Compare projected `after_save` with
+the second installed image plus the stage. Compare the maximum projected
+additional bytes up to and including `next_save` with the observed
+maximum of `conversion` and `next_save` on the same device. A sample
+exceeding the scenario is evidence of underestimation. A lower sampled
+peak cannot prove safety.
+
 The [two nested cuts](results.md#reconciliation-of-the-two-workstation-reviews)
 at `3bea6980` held 689 results constant across 862 and 1,724 events.
 Use the first installed recovery's `tables` and `indexes` from

@@ -319,7 +319,8 @@ def check_long_cut(case, source, pins):
         raise ValueError("wrong long-position control")
 
 
-def installed_cut(root, case, count, *, captured=False, reverse=False, record=None, show_progress=False):
+def installed_cut(root, case, count, *, captured=False, reverse=False, record=None, show_progress=False,
+                  rehearsal=False, read_probe=None):
     """Measure both installed publications against the same independent control."""
     from oeis_learn import migration
     from scripts import evidence_pilot as pilot, profile_storage as profile
@@ -336,14 +337,15 @@ def installed_cut(root, case, count, *, captured=False, reverse=False, record=No
         # Original rowids can be millions apart even in a tiny diagnostic copy.
         keys = [k for k, in source.db.execute("SELECT rowid FROM clean_events ORDER BY rowid")] if captured else None
         layouts = profile.checked_layouts(source.db, probes=min(count, 2048) if controlled else count, rowids=keys)
-    if controlled:
+    if controlled or rehearsal:
         print(f"{case} | streaming independent control", file=sys.stderr, flush=True)
         with observe({"trial": root}) as (mark, control_reads):
             mark("control")
             started = time.monotonic()
             pins = pilot.streamed_control(folder, count, show_progress=show_progress)
             control_seconds = time.monotonic()-started
-        check_long_cut(case, inventory, pins)
+        if controlled:
+            check_long_cut(case, inventory, pins)
     else:
         ordered, _ = pilot._oracle(folder, count)
         with tempfile.TemporaryDirectory(dir=root) as scratch:
@@ -353,7 +355,7 @@ def installed_cut(root, case, count, *, captured=False, reverse=False, record=No
     design = dict(case=case, events=count, source=inventory, positions=layouts, settings=settings,
                   oracle=pins, seed=pilot.SEED, bounds="sampled lower bounds" if captured else
                   "synthetic, sampled lower bounds")
-    if controlled:
+    if controlled or rehearsal:
         # Receipts bind the exact catalog, including the fixture writer's SQLite file layout.
         catalog = profile.allocation(folder/"catalog/inventory.sqlite", "catalog")
         design["fixture"] = dict(sqlite=sqlite3.sqlite_version, inventory_sha256=catalog["sha256"])
@@ -373,7 +375,7 @@ def installed_cut(root, case, count, *, captured=False, reverse=False, record=No
 
             result = pilot._installed(root, {str(count): pins}, arm, count, pilot.SEED, settings,
                                       mark=phase, execute_program=not captured, show_progress=show_progress,
-                                      measure_phases=captured or controlled)
+                                      measure_phases=captured or controlled, read_probe=read_probe)
         if bool(result["first"]["segment_count"]) != (arm == "parquet"):
             raise ValueError("wrong installed storage layout")
         results[arm] = dict(result, readings=readings, peaks=peak_summary(readings))
@@ -405,9 +407,10 @@ def peak_summary(readings):
             if total < max(row["first"]["allocated"], row["last"]["allocated"]):
                 raise ValueError("inconsistent peak sample")
             peaks[name] = total - base
-        conversion = max(n for name, n in peaks.items() if name not in ("save", "replay"))
+        conversion = max(n for name, n in peaks.items() if name not in ("save", "replay", "scattered"))
+        replay = max(n for name, n in peaks.items() if name != "scattered")
         results[device] = dict(phases=peaks, conversion=conversion, next_save=peaks["save"],
-                               through_replay=max(peaks.values()), initial=base,
+                               through_replay=replay, initial=base,
                                proc_gaps={k: r["proc_gaps"] for k, r in rows.items() if r.get("proc_gaps")},
                                peak_device_delta=start["first"]["free"]-min(r["min_free"] for r in rows.values()),
                                max_deleted=max(r["max_deleted"] for r in rows.values()),

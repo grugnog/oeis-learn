@@ -20,9 +20,10 @@ tasks cover their original scope only. The [five-save comparisons](live.md)
 and [calibration](validation.md) provide diagnostic evidence. They do
 not qualify a candidate. Keep the format-6 source and its producing reader.
 
-**Local validation.** [Phase 15](#phase-15--sharded-history-training-reads-and-migration-readiness)
-builds on the [installed CPU comparisons](results.md#installed-validation)
-and [two workstation reviews](results.md#reconciliation-of-the-two-workstation-reviews).
+**Local validation.** [Phase 16](#phase-16--qualify-the-next-migration-rehearsal)
+builds on the [installed CPU comparisons](results.md#installed-validation),
+[two workstation reviews](results.md#reconciliation-of-the-two-workstation-reviews)
+and [Phase 15](#phase-15--sharded-history-training-reads-and-migration-readiness).
 Earlier checkmarks remain scoped to their own evidence. The outstanding
 workstation and acceptance tasks below are separate.
 
@@ -785,9 +786,9 @@ adoption, GPU training run or broad engine comparison in this phase.
 - [X] T209 [P] [US1] Replace the generic estimate for compact layouts with per-layout accounting for occurrence and result reuse, groups, indexes, replicas, real source and learner assets, staging, scratch, reserves and next save. Exercise both layouts and unknown cases on CPU. Keep estimates read-only and show uncertainty.
 - [X] T210 [P] [US5] Update the comparison and release checks to report historical point and donor tail latency without a fixed percentage veto. Preserve exact work, sample quality, calibration and every other limit. Reassess earlier calibration evidence and classify unresolved criteria. Test noisy and incomplete controls.
 - [X] T211 [P] [US2] Build a larger reproducible format-6 sample from the stopped publication. Exclude entire results and templates from both earlier cuts. Bound capture work, verify closure and handle small or sparse populations explicitly. Preserve existing sample protocols.
-- [ ] T212 [US3] Investigate scattered donor and historical reads against the pinned CPU evidence. Measure exact ordered random reads with low locality on the new path. Keep changes only where justified. Report request counts, cold and warm tails, work digests and limitations separately from training.
-- [ ] T213 [US4] On the larger private cut, force an interruption after a committed prefix, exercise the real reserve guard, resume, compare against the uninterrupted control, reopen, save, test rollback and independent fallback after damage. Protect source and catalog and keep fault injection confined to disposable data.
-- [ ] T214 [US2] Combine measurement and rehearsal in one CPU-only workstation command with shared locks, read-only inputs, progress, preserved partial reports, a compact allowlisted ZIP and an ETA. Test command routing, failure paths and a real local dry run. Document how to make the final layout and migration decision from the returned evidence.
+- [X] T212 [US3] Investigate scattered donor and historical reads against the pinned CPU evidence. Measure exact ordered random reads with low locality on the new path. Keep changes only where justified. Report request counts, cold and warm tails, work digests and limitations separately from training.
+- [X] T213 [US4] On the larger private cut, force an interruption after a committed prefix, exercise the real reserve guard, resume, compare against the uninterrupted control, reopen, save, test rollback and independent fallback after damage. Protect source and catalog and keep fault injection confined to disposable data.
+- [X] T214 [US2] Combine measurement and rehearsal in one CPU-only workstation command with shared locks, read-only inputs, progress, preserved partial reports, a compact allowlisted ZIP and an ETA. Test command routing, failure paths and a real local dry run. Document how to make the final layout and migration decision from the returned evidence.
 - [ ] T215 [US5] Validate the installed build on all local CPU groups, probes, CLI, native and offline kernel checks. Review the diff, record evidence, remove temporary experiments and publish to the PR. Hand off only the workstation rehearsal. Leave T082 and adoption on hold.
 
 T208 precedes the three independent tasks. Start behavior changes with

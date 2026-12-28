@@ -67,6 +67,11 @@ measure the cost of restarting separately from uninterrupted timing.
 Use both build orders for comparisons where applicable. A single
 workstation rehearsal cannot select a release.
 
+Use the [workstation rehearsal](quickstart.md#rehearse-on-the-stopped-workstation)
+to collect the two samples, compact projections, independent oracle,
+read diagnostics and recovery evidence together. The [prior controls](validation.md#phase-16-reassessment-of-t022)
+remain useful without repeating a GPU test.
+
 The operator relaxed SC-008. Investigate cold and warm tails and
 access frequency. Preserve exact bounded reads, independent recovery,
 training rates, CPU, save and restore requirements. Resolve the

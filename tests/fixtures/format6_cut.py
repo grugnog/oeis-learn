@@ -70,9 +70,13 @@ def pinned(state, catalog, *, population=None):
                     JOIN pragma_index_info(i.name) d ON d.seqno=1 AND d.name='digest'
                     WHERE NOT i.partial LIMIT 1""").fetchone():
                 raise ValueError("expected a template index on (period,digest) for bounded sampling")
+            elif type(templates) is not int or templates <= 0:
+                # Some summaries omit this counter. Count the B-tree once,
+                # without loading the learner or enumerating template keys.
+                templates, = db.execute("SELECT count(*) FROM proposal_templates").fetchone()
             population.update(events=db.execute("SELECT count(*) FROM clean_events").fetchone()[0],
                               results=db.execute("SELECT count(*) FROM clean_results").fetchone()[0],
-                              templates=templates if type(templates) is int and templates >= 0 else None,
+                              templates=templates,
                               rollback=sum(pins[p][2] for p in (*images[:2], learner, model) if pins[p]),
                               learner=pins[learner][2], prompts=pins[images[2]][2])
         yield db, history, inventory, receipt
