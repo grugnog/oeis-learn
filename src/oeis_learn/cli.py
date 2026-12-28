@@ -144,7 +144,7 @@ def _dispatch(argv):
     migrate.add_argument("--resume", action="store_true",
                          help="verify and continue a partial compact preview (default layout sqlite)")
     migrate.add_argument("--workers", type=positive_integer, metavar="N",
-                         help="format-6 proof workers (default two for 4096+ events, one otherwise)")
+                         help="proof workers for staged preparation (default one)")
     migrate.add_argument("--progress", action=argparse.BooleanOptionalAction, default=True,
                          help="emit migration phases and progress to stderr (default on)")
     migrate.add_argument("--template-count", choices=["estimated"],

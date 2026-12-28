@@ -88,10 +88,7 @@ fn image_digest(conn: &Connection) -> rusqlite::Result<Vec<u8>> {
     digest_selected(conn, |_| true)
 }
 
-fn digest_selected(
-    conn: &Connection,
-    include: impl Fn(&str) -> bool,
-) -> rusqlite::Result<Vec<u8>> {
+fn digest_selected(conn: &Connection, include: impl Fn(&str) -> bool) -> rusqlite::Result<Vec<u8>> {
     let mut hash = Sha256::new();
     hash.update(b"maintenance/rows/v1");
     for sql in [
@@ -154,7 +151,10 @@ pub fn import_index_digest(py: Python<'_>, db: &Store) -> PyResult<Vec<u8>> {
     py.detach(|| {
         db.with_db(|conn| {
             digest_selected(conn, |name| {
-                !matches!(name, "migration_ranges" | "template_periods" | "template_keys")
+                !matches!(
+                    name,
+                    "migration_ranges" | "template_periods" | "template_keys"
+                )
             })
             .map_err(sqlite_error)
         })

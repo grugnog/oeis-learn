@@ -799,7 +799,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::workers::binding::register(module)?;
     crate::discovery::register(module)?;
     module.add_class::<crate::related::RelatedIndex>()?;
-    module.add_function(wrap_pyfunction!(crate::training_seal::legacy_seals, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        crate::training_seal::legacy_seals,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(
         crate::training_seal::training_seal,
         module

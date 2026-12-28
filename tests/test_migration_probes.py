@@ -39,11 +39,21 @@ def test_verified_sampling_retirement(catalog, tmp_path, monkeypatch):
     monkeypatch.setattr(operator, "_build", lambda: {"build": "local"})
     old = src.state/"generation-00000002.pt"
     original = hashlib.sha256(old.read_bytes()).digest()
-    report = operator.run("preflight", src.state, src.catalog, work, retire_loop_probes=True)
+    blocked = tmp_path/"blocked"
+    blocked.mkdir()
+    first = operator.run("preflight", src.state, src.catalog, blocked)
+    assert first["capacity"]["blockers"] == {"drain_loop_probes": 1}
+    assert not (blocked/"preflight-pins.json").exists()
+    result = operator.run("prepare-if-ready", src.state, src.catalog, work,
+                          rehearsal=first["rehearsal"], retire_loop_probes=True)
+    assert result["operation"] == "prepared"
+    with zipfile.ZipFile(work/"review.zip") as evidence:
+        report = json.loads(evidence.read("preflight.json"))
+    assert report["automatic_preparation"]["allowed"] and report["rehearsal"] == first["rehearsal"]
     loops = report["capacity"]["loop_probes"]
     assert not report["capacity"]["blockers"] and loops["waiting"] == 1 and not loops["dispatched"]
     assert loops["retired"] and len(loops["digest"]) == 64
-    operator.run("prepare", src.state, src.catalog, work)
+    assert operator.run("prepare", src.state, src.catalog, work)["digest"] == result["digest"]
     stage = json.loads((work/"stage"/"preview.json").read_bytes())
     assert stage["pending"]["loop_probes"] == loops and not stage["pending"]["blockers"]
     assert hashlib.sha256(old.read_bytes()).digest() == original

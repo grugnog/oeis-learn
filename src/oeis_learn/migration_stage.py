@@ -301,7 +301,8 @@ def approved(stage, source, catalog, destination, digest, archive_transfer, prog
     if "storage" in report:
         storage = report["storage"]
         actual = {k: v for k, v in storage.items() if k != "inventory"}
-        if (source.publisher and source.evidence is None or storage["layout"] != storage["inventory"]["layout"]
+        if (not source.staged_source
+                or storage["layout"] != storage["inventory"]["layout"]
                 or actual != storage_settings(storage["layout"], storage["rows"], storage["shard_groups"])):
             raise ValueError("incompatible migration build or source")
     if (details["format"] != (2 if "storage" in report else 1)

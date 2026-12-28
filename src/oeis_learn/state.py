@@ -614,8 +614,10 @@ class RecoveryPoints:
                 fsync_directory(self.root)
                 self._remember(n)
                 fsync_directory(self.root)
-            self.head = record
-            self._remember_validation(record)
+            # Retain the immutable JSON representation. The live writer
+            # can own tuples or reuse mutable parts of the submitted report.
+            self.head = json.loads(raw)
+            self._remember_validation(self.head)
         # Never upgrade a reader's shared lock in place. Recheck the whole
         # inventory after taking the exclusive lock on this side of commit.
         if retire:
@@ -804,7 +806,7 @@ class RecoveryPoints:
         if "summary" in row:
             if "summary" in saved or not isinstance(saved.get("bundle"), dict):
                 raise ValueError("inconsistent learner publication")
-            saved["summary"] = dict(row["summary"])
+            saved["summary"] = json.loads(json.dumps(row["summary"]))
         elif "summary" not in saved:
             return saved  # Work-only checkpoints carry no training summary.
         summary, bundle = saved["summary"], saved["bundle"]

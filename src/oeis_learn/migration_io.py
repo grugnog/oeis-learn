@@ -151,7 +151,7 @@ class Progress:
         now = time.monotonic()
         if self.credit < cost or now >= self.refresh or phase not in self.charged:
             self.charged.add(phase)
-            budget = write_budget(size)
+            budget = max(cost, write_budget(size))
             self.check(phase, budget)
             self.credit, self.refresh = budget, now+1
         self.credit -= cost

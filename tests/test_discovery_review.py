@@ -123,7 +123,8 @@ def test_migrated_fit_drains_and_training_advances(stopped_publication, tmp_path
 
     old = stopped_publication
     new = tmp_path / "active"
-    args = ["migrate", "--state", str(old.state), "--catalog", str(old.catalog), "--destination", str(new)]
+    args = ["migrate", "--state", str(old.state), "--catalog", str(old.catalog),
+            "--destination", str(new), "--stage", str(tmp_path/"stage")]
     capsys.readouterr()
     assert main([*args, "--preview"]) == 0
     digest = json.loads(capsys.readouterr().out)["digest"]

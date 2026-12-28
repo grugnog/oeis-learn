@@ -200,7 +200,8 @@ def test_hidden_revision_cannot_select_refit_parent(catalog, tmp_path):
     assert results[0] == results[1]
 
 
-def test_malformed_fit_queue_restores_predecessor(catalog, tmp_path):
+def test_malformed_fit_queue_restores_predecessor(catalog, tmp_path, monkeypatch):
+    from fixtures.drivers import corrupt_publication
     from contextlib import closing
     root = catalog({"A000001": [(i, i) for i in range(40)]})
     path = tmp_path / "state"
@@ -208,7 +209,7 @@ def test_malformed_fit_queue_restores_predecessor(catalog, tmp_path):
         run.save()
         bundle = run.capture()
         bundle["pending_search"]["ready_fits"] = [{}]
-        run.archive.publish(bundle, run.progress(), run.elapsed)
+        corrupt_publication(run, bundle, monkeypatch)
     from oeis_learn.state import saved_status
     assert saved_status(path)["save_generation"] == 1
     with closing(Run(root, path, "cpu", **CURRENT)) as run:

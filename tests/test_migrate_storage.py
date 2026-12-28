@@ -312,6 +312,10 @@ esac
     assert runs[2].endswith("scripts.migrate_storage apply " + "b"*64)
     assert invoke("--prepare-if-ready", "a"*64).returncode == 17
     assert (tmp_path/"calls").read_text().splitlines()[-1].endswith("scripts.migrate_storage prepare-if-ready " + "a"*64)
+    assert invoke("--retire-loop-probes", "--prepare-if-ready", "a"*64).returncode == 17
+    assert (tmp_path/"calls").read_text().splitlines()[-1].endswith(
+        "scripts.migrate_storage prepare-if-ready " + "a"*64 + " --retire-loop-probes")
+    assert invoke("--retire-loop-probes", "--apply", str(work), "b"*64).returncode == 2
 
 
 @pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGINT"])
@@ -355,3 +359,41 @@ def test_driver_and_dependency_fail_closed(monkeypatch):
     monkeypatch.setattr(pa, "__version__", "unexpected")
     monkeypatch.setattr(cli, "_dispatch", lambda args: evidence_parquet.backend())
     assert cli.main([]) == 2
+
+
+@pytest.mark.parametrize("signum", ["SIGTERM", "SIGINT"])
+def test_operator_signal_after_committed_shard_resumes(signum, stopped_publication, run, tmp_path):
+    import sys
+
+    old = stopped_publication
+    work = tmp_path/"work"
+    run()
+    environment = dict(os.environ, OEIS_SOURCE_PATH=str(old.state), OEIS_CATALOG_PATH=str(old.catalog),
+                       OEIS_WORK_PATH=str(work))
+    # Remap the three container mount points onto the disposable publication.
+    # The handler, actual SQL commits and shard renames all run in the child.
+    driver = """
+from pathlib import Path
+import os, signal
+from scripts import migrate_storage as operator
+mounts = {k: Path(os.environ['OEIS_'+v+'_PATH'])
+          for k,v in [('/source','SOURCE'),('/catalog','CATALOG'),('/out','WORK')]}
+operator.Path = lambda name: mounts.get(name, Path(name))
+operator._build = lambda: dict(build=dict(revision='test'), image='sha256:test', pyarrow='27')
+begin = operator.migration_io.Progress.begin
+def pause(self, phase, **kw):
+    begin(self, phase, **kw)
+    if phase == 'copy_publication':
+        signal.raise_signal(signal.SIGNAL)
+operator.migration_io.Progress.begin = pause
+operator.main()
+"""
+    result = subprocess.run([sys.executable, "-c", driver.replace("SIGNAL", signum), "prepare"],
+                            capture_output=True, text=True, env=environment)
+    assert result.returncode == 130, result.stderr
+    with zipfile.ZipFile(work/"review.zip") as archive:
+        status = json.loads(archive.read("status.json"))
+        assert status["phase"] == "copy_publication" and status["last_committed_ordinal"] == 5
+    assert not (work/"new").exists()
+    resumed = run("prepare")
+    assert resumed["resumed"] and resumed["events"] == 5

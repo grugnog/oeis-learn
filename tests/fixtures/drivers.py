@@ -5,6 +5,19 @@ from oeis_learn.evaluation import _ArchiveSession, group_payload
 from oeis_learn.obligations import WorkPressure
 
 
+def corrupt_publication(run, bundle, monkeypatch):
+    """Prove writer rejection, then simulate a pre-validation save for the reader."""
+    import pytest
+
+    prior = run.archive.points.record()[0]
+    with pytest.raises((ValueError, RuntimeError)):
+        run.archive.publish(bundle, run.progress(), run.elapsed)
+    assert run.archive.points.record()[0] == prior
+    with monkeypatch.context() as patch:
+        patch.setattr(run.archive.points, "_verify_new", lambda row: None)
+        run.archive.publish(bundle, run.progress(), run.elapsed)
+
+
 class FittedReplay(_ArchiveSession):
     """Drive a single stage with explicit recovery and small resource limits."""
 

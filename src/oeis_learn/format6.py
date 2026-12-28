@@ -4,6 +4,7 @@ These checks authenticate the old receipts. Historical membership, including
 a match at the former cap, does not establish current eligibility.
 """
 
+from collections import Counter
 import hashlib
 import json
 import re
@@ -77,6 +78,71 @@ def publication(db, generation=None):
                    run_id=status["run_id"], model_version=status["model_version"],
                    source_revision=status.get("source_revision"))
     return receipt, status, bundle
+
+
+def validate_counters(db, summary, snapshot):
+    """The producer seals the training snapshot but stores summaries separately.
+
+    Earlier partial exports can omit this entire statistics family. Never
+    accept a partially missing family, or infer counters for such an export.
+    The two covering indexes give the publication sizes without expanding
+    every historical verdict again.
+    """
+    from . import attribution
+
+    if not ({"qualification_stop_reasons", "qualification_bands"} & summary.keys()
+            or snapshot and {"stops", "bands"} & snapshot.keys()):
+        return
+    if (not snapshot or snapshot.get("stops") != summary.get("qualification_stop_reasons")
+            or snapshot.get("bands") != summary.get("qualification_bands")
+            or any(len(snapshot.get(key, ())) != summary.get(name)
+                   for key, name in (("matches", "full_matches"), ("extensions", "possible_extensions")))):
+        raise ValueError("inconsistent training snapshot counters")
+    volumes = dict(db.execute("SELECT generation,count(*) FROM clean_events GROUP BY generation"))
+    entries, members = Counter(), Counter()
+    seen = set()
+    for n, entry, first, record in db.execute("""SELECT m.generation,m.entry,t.first_solution,t.record
+            FROM discovery_members m LEFT JOIN solution_tags t
+            ON (t.revision,t.entry,t.structure)=(?,m.entry,m.structure)
+            ORDER BY m.generation,m.rowid""", (summary["catalog_revision"],)):
+        if first != int(entry not in seen):
+            raise ValueError("inconsistent first solution marker or missing saved solution tags")
+        tags = json.loads(record)
+        attribution.validate(tags)
+        if "audit_lane" in tags and (tags["route"] != attribution.CROSS
+                                     or tags["audit_lane"] not in ("general", "reserved")):
+            raise ValueError("invalid legacy solution audit lane")
+        entries[n] += first
+        members[n] += 1
+        seen.add(entry)
+
+    events = programs = solved = 0
+    previous = {}
+    ordered = False
+    for n, raw in db.execute("SELECT id,summary FROM generations ORDER BY id"):
+        fields = json.loads(raw)
+        events += volumes.get(n, 0)
+        programs += members[n]
+        solved += entries[n]
+        # Format 6 predates ordered snapshots. A different older producer
+        # can lack that field before the first sealed generation. The head
+        # seal still authenticates the entire archive, including this prefix.
+        ordered |= ("training_seal" in fields or fields.get("source_revision") == summary.get("source_revision"))
+        if ordered and not re.fullmatch(r"[0-9a-f]{64}", fields.get("training_seal") or ""):
+            raise ValueError(f"missing format-6 training seal at generation {n}")
+        for key, count in (("qualification_stop_reasons", events), ("qualification_bands", events),
+                           ("qualified_entries_by_band", solved)):
+            totals = fields.get(key)
+            if (not isinstance(totals, dict) or any(type(x) is not int or x < 0 for x in totals.values())
+                    or sum(totals.values()) != count
+                    or any(totals.get(k, 0) < v for k, v in previous.get(key, {}).items())):
+                raise ValueError(f"inconsistent format-6 {key} counters at generation {n}")
+        bands = fields["qualified_entries_by_band"]
+        if (fields["verified_structures"] != programs or fields["sequences_solved"] != solved
+                or fields["solved_short"] != bands.get("20-99")
+                or fields["solved_full"] != solved - fields["solved_short"]):
+            raise ValueError(f"inconsistent format-6 solution counters at generation {n}")
+        previous = fields
 
 
 def load_checkpoint(path, digest):

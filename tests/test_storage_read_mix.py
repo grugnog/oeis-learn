@@ -22,7 +22,10 @@ def test_training_reads_and_cold_control(tmp_path, transfer):
     assert work["submissions"] == sum(work[k] for k in ("model", "independent", "edit", "archive_transfer"))
     assert work["transfer_refits"] + work["transfer_mutations"] == work["archive_transfer"]
     assert work["transfer_refits"] == sqlite["reads"]["edit"]["donor"]
-    assert bool(sqlite["reads"]["edit"]["selection"]) == transfer
+    # Transfers here select unchanged donors. Their authenticated empty
+    # trace needs no historical refit. Cold simplified reads below still do.
+    assert sqlite["reads"]["edit"]["selection"] == 0
+    assert bool(sqlite["reads"]["edit"]["donor"]) == transfer
     frequency = sqlite["per_1000_submissions"]
     assert frequency["selection"] == 1000 * sqlite["reads"]["edit"]["selection"] / work["submissions"]
     assert frequency["audit"] == frequency["page"] == 0

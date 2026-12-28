@@ -377,7 +377,10 @@ def validate_ready_fits(db, index, snapshot, fits, run, ordinal, seen, version, 
     # A completed fit is the original program. Current rewrite selection
     # still belongs to admission, after restoring any rule revocations.
     batch = FittedBatch(index, snapshot, rules=())
+    required = {"cursor", "assignment", "run", "model_version", "structure", "policy"}
     for fit in fits:
+        if not isinstance(fit, dict) or not required.issubset(fit):
+            raise ValueError("incomplete saved fit")
         cursor, assignment = fit["cursor"], fit["assignment"]
         if (fit["run"] != run or type(cursor) is not int or not 0 < cursor <= ordinal
                 or cursor in seen or fit["model_version"] > version

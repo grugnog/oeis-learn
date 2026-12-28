@@ -17,15 +17,17 @@ QUERY = "(program (return (add (param.get p0) $index)))"
 
 @pytest.fixture
 def search(catalog, tmp_path):
-    import torch
-    from oeis_learn.learning import Learner
+    from contextlib import closing
+    from oeis_learn.run import Run
 
     root = catalog({"A000001": [(i, -i) for i in range(42)],
                     "A000002": [(i, i) for i in range(40)],
                     "A000003": [(i, i) for i in range(40)],
                     "A000004": [(i, i if i != 27 else -i) for i in range(40)]})
     state = tmp_path / "state"
-    with FittedReplay(root, state, slice_limit=32, rules=[]) as session:
+    with closing(Run(root, state, "cpu", seed=51, fast_workers=1, solver_workers=1, check_workers=1)) as run:
+        session = run.archive
+        session.rules = []
         session.enqueue([dict(run="fixture", cursor=i, entry="A000001", solver="fast",
                               model_version=0, policy="fixed", origin=attribution.origin("model"),
                               rng_ref=f"seed/{i}", structure=structure, assignment=assignment)
@@ -34,11 +36,9 @@ def search(catalog, tmp_path):
                          ), 1)])
         drain_checks(session)
         assert session.publisher.training().entry_ids == ["A000002", "A000003"]
-        session.save({})  # fixed-input replay without a learner
-        with torch.random.fork_rng():
-            torch.manual_seed(51)
-            session.save(dict(bundle=dict(learner=Learner("cpu").capture())),
-                         summary=dict(model_version=0, save_generation=2))
+        session.generation = session.save({})["generation"]  # fixed-input replay without a learner
+        session.refresh()
+        run.save()  # Complete scoring publication, including the independent training summary.
         session.publisher.publish(withdraw=[row[0] for row in session.db.execute(
             "SELECT verdict FROM current_support WHERE entry='A000002'")])
         session.save({})

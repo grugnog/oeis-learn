@@ -338,7 +338,9 @@ if [ "$1" = build ]; then exit {build_status}; fi
     assert options[options.index("--name") + 1] == env.get("OEIS_CONTAINER", "oeis-discovery")
     assert [options[i+1] for i, arg in enumerate(options) if arg == "--device"] == ["/dev/kfd", render_node or "/dev/dri/renderD128"]
     assert "--detach" in options
+    assert (state/".scratch").is_dir() and not (state/".scratch").is_symlink()
     assert [options[i+1] for i, arg in enumerate(options) if arg == "-e"] == [
+        "TMPDIR=/state/.scratch", "SQLITE_TMPDIR=/state/.scratch",
         f"OEIS_CODE_REVISION={revision}", "OEIS_IMAGE_DIGEST=sha256:built"]
     assert "--runtime=crun" in options and "--userns=keep-id" in options
     assert [arg for arg in options if arg.startswith("--group-add")] == ["--group-add=keep-groups"]

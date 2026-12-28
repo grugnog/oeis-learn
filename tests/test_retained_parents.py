@@ -188,7 +188,9 @@ def test_rollback_after_duplicate_spanning_blocks(catalog, tmp_path, monkeypatch
 
         with monkeypatch.context() as patch:
             patch.setattr(retained, "capture", broken)
-            owner.save()
+            with pytest.raises(ValueError, match="incompatible visible parent references"):
+                owner.save()
+            assert owner.archive.generation == 1
     with closing(Run(root, state, "cpu")) as owner:
         assert owner.archive.generation == 1 and not owner.parents
 

@@ -610,7 +610,8 @@ def _build(db, root, source, target, pins, layout, rows, shard_groups, fault, re
           or db.execute("SELECT domain,pins,layout FROM evidence_session").fetchone() != (DOMAIN, pins, layout)):
         raise ValueError("changed evidence pins")
     if source.publisher:
-        expected = source.evidence.report["events"] + _native.live_occurrences(source.db)
+        imported = source.evidence.report["events"] if source.evidence is not None else 0
+        expected = imported + _native.live_occurrences(source.db)
     else:
         expected, = source.db.execute("SELECT count(*) FROM clean_events WHERE generation<=?",
                                       (source.receipt["generation"],)).fetchone()

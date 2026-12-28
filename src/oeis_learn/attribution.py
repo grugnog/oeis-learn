@@ -225,14 +225,16 @@ class CurrentDiscovery:
         # The owner is single-threaded and reporting makes no writes.
         # Advance by the immutable membership rowid to avoid staging the
         # whole publication when rebuilding counters after a cold start.
+        after = self.cursor
         while rows := self.db.execute("""
                 SELECT m.rowid, v.entry, m.kind, p.solver, p.entry,
                        CASE WHEN m.kind='first_current' THEN p.tags END,
                        CASE WHEN m.kind='first_current' THEN json_extract(v.result,'$.matched') END
                 FROM membership_events m JOIN recipient_verdicts v ON m.verdict=v.id
                 JOIN origin_summary p ON m.proposal=p.proposal
-                WHERE m.rowid>? ORDER BY m.rowid LIMIT 256""", (self.cursor,)).fetchall():
+                WHERE m.rowid>? ORDER BY m.rowid LIMIT 256""", (after,)).fetchall():
             yield from rows
+            after = rows[-1][0]
 
     def report(self):
         from .qualification import current_band

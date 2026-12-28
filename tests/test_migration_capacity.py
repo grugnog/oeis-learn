@@ -581,3 +581,56 @@ def test_capacity_keeps_both_copies_during_maintenance_and_rotation():
                          start=i, end=i+1, volumes={"d": row}))
     assert growth_forecast(rows, {"d": 0})["status"] == "unknown"
     assert growth_forecast(rows, {"d": 91})["status"] == "insufficient"
+
+
+def test_progress_bounds_filesystem_work_and_rechecks_large_rows(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+    from oeis_learn import migration_io
+
+    now = [10.]
+    monkeypatch.setattr(migration_io.time, "monotonic", lambda: now[0])
+    free = [1 << 30]
+    reads = []
+
+    def available(path):
+        reads.append(path)
+        return free[0]
+
+    monkeypatch.setattr(capacity, "available", available)
+    progress = migration_io.Progress()
+    progress.guard = capacity.Guard({"work": tmp_path})
+    for _ in range(1000):
+        progress.debit("selection", 128)
+        progress.debit("audit_rows", 128)
+    progress.update(1000, 1000, final=True)
+    assert not capsys.readouterr().err
+    assert 2 < len(reads) < 40
+    before = len(reads)
+    now[0] += 2
+    progress.debit("selection", 128)
+    assert len(reads) == before + 1
+    progress.debit("audit_rows", 1 << 20)
+    assert progress.credit >= 0
+    free[0] = 1
+    with pytest.raises(ValueError, match="insufficient space"):
+        progress.debit("audit_rows", 1 << 20)
+
+    progress.root = tmp_path
+    progress.scratch = tmp_path / "scratch"
+    progress.scratch.mkdir()
+    (progress.scratch / "work.sqlite").write_bytes(b"abc")
+    progress.scratch_shards = 1100
+    progress.shard_bytes = 2100
+    progress.enabled = True
+    scan = migration_io.os.scandir
+
+    def bounded_scan(path):
+        assert Path(path) != progress.scratch
+        return scan(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(migration_io.os, "scandir", bounded_scan)
+        progress.begin("copy", events=2)
+    row = json.loads(capsys.readouterr().err)
+    assert row["scratch_bytes"] == 1103 and row["shard_bytes"] == 2100
+    assert row["bytes_per_event"] == 1601.5

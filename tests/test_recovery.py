@@ -35,7 +35,7 @@ def test_checkpoint_and_migration_digest_keep_original_tensor_bytes(monkeypatch)
             original.update(json.dumps((group, key, str(value.dtype), tuple(value.shape))).encode() + b"\0")
             original.update(original_bytes(value))
     bundle = dict(learner=dict(optimizer=model), rng={}, catalog_order_cursor=[0], pending_search={})
-    raw = json.dumps([model, {}, [0], {}, None], separators=(",", ":"),
+    raw = json.dumps([model, {}, [0], {}, None, None, []], separators=(",", ":"),
                      default=lambda t: [str(t.dtype), list(t.shape), hashlib.sha256(original_bytes(t)).hexdigest()])
     continuation = hashlib.sha256(raw.encode()).hexdigest()
     for fallback in (False, True):
@@ -211,15 +211,11 @@ def test_semantic_fallback_rebuilds_learner_and_search(catalog, tmp_path, fault,
             job = dict(cursor=1, prompt=prompt, subset=[999], model_version=2, origin=origin("model"),
                        structure="(program (return $index))")
             bad["pending_search"]["jobs"] = [("fast", job)]
-        with monkeypatch.context() as patch:
-            if fault != "unreadable_work":
-                with pytest.raises((ValueError, RuntimeError)):
-                    run.archive.publish(bad, run.progress(), run.elapsed)
-                assert run.archive.points.record()[0] == prior
-                # Reproduce an old writer which could publish this invalid
-                # second save. Keep the independent reader fallback control.
-                patch.setattr(run.archive.points, "_verify_new", lambda row: None)
+        if fault == "unreadable_work":
             run.archive.publish(bad, run.progress(), run.elapsed)
+        else:
+            from fixtures.drivers import corrupt_publication
+            corrupt_publication(run, bad, monkeypatch)
         damaged = run.archive.points.record(require_learner=False)[0]
         if fault == "unreadable_work":
             (run.archive.points.root / damaged["work"]).write_bytes(b"torn")

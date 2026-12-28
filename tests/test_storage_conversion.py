@@ -135,9 +135,12 @@ def test_logical_opening_survives_two_physical_rewrites(stopped_publication, tmp
     state = tmp_path/"v1"
     if layout == "parquet":
         pytest.importorskip("pyarrow.parquet")
+    # Keep the expanded oracle as a repack-only control. Public activation
+    # requires a compact stage and never dispatches this older writer.
     stage = tmp_path/"preview" if layout else None
-    preview = migration.migrate(old.state, old.catalog, state, stage=stage, layout=layout)
-    migration.migrate(old.state, old.catalog, state, preview["digest"], stage=stage)
+    convert = migration.migrate if layout else migration._convert
+    preview = convert(old.state, old.catalog, state, stage=stage, layout=layout)
+    convert(old.state, old.catalog, state, preview["digest"], stage=stage)
     initial = inventory(state)
     with CurrentArchive(old.catalog, state) as session:
         earlier = opening_digest(session)
@@ -584,7 +587,7 @@ def test_estimation_requires_an_explicit_stage_and_preserves_its_cut(catalog, tm
     old = stopped(catalog, tmp_path, optional=True)
     args = old.state, old.catalog, tmp_path / "opt-in"
     stage = tmp_path / "approved"
-    with pytest.raises(ValueError, match="staged"):
+    with pytest.raises(ValueError, match="--stage"):
         migration.migrate(*args, template_count="estimated")
     forecast = migration.migrate(*args, estimate=True, stage=stage, template_count="estimated")
     assert forecast["reporting"]["baseline_count"] == 6 and not stage.exists()

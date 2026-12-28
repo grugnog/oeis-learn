@@ -175,3 +175,72 @@ def test_approved_stage_uses_source_byte_proof_without_rewalking_rows(stopped_pu
         db.execute("UPDATE solution_tags SET first_solution=0")
     with pytest.raises(ValueError, match="stale approved"):
         migration.migrate(*args, report["digest"], stage=stage, inspect_only=True)
+
+
+@pytest.mark.parametrize("change", ["older", "head", "band", "tags", "seal", "partial", "preseal", None])
+def test_snapshot_and_cumulative_format6_statistics(catalog, tmp_path, change):
+    # The full producer records counters in the authenticated snapshot and
+    # in each generation's separately stored public summary.
+    def capture(db, bundle):
+        bundle["training_snapshot"] = dict(stops={"source_end": 4, "mismatch": 1},
+            bands={"20-99": 4, "below-20": 1}, matches=["A000001"], extensions=["A000001"])
+
+    old = stopped(catalog, tmp_path, customize=capture)
+    with closing(sqlite3.connect(old.state/"archive.sqlite")) as db, db:
+        for n, raw in db.execute("SELECT id,summary FROM generations ORDER BY id").fetchall():
+            item = json.loads(raw)
+            item.update(qualification_stop_reasons={"source_end": n*2, "mismatch": 1},
+                        qualification_bands={"20-99": n*2, "below-20": 1},
+                        full_matches=1, possible_extensions=1)
+            if n == 1:
+                item["training_seal"] = "a"*64
+                if change == "older":
+                    item["qualification_stop_reasons"]["source_end"] = 3
+                if change == "seal":
+                    item["training_seal"] = ""
+                if change == "preseal":
+                    item.pop("training_seal")
+                    item["source_revision"] = "before-ordered-snapshots"
+            elif change == "head":
+                item["qualification_stop_reasons"] = {"source_end": 3, "mismatch": 2}
+            elif change == "band":
+                item["qualification_bands"] = {"20-99": 3, "below-20": 2}
+            elif change == "partial":
+                del item["qualification_stop_reasons"]
+            if change == "tags":
+                db.execute("UPDATE solution_tags SET first_solution=0")
+                # Recompute the seal to exercise the semantic check independently.
+                from fixtures.seals import format6_rows
+                from hashlib import sha256
+                digest, = db.execute("SELECT digest FROM generations WHERE id=?", (n,)).fetchone()
+                item["training_seal"] = sha256(f"ordered-training/v1/{digest}/{format6_rows(db)}".encode()).hexdigest()
+            counts = {k: v for k, v in item.items() if k not in ("elapsed_seconds", "new_full_solves_per_hour")}
+            db.execute("UPDATE generations SET counts=?,summary=? WHERE id=?",
+                       (json.dumps(counts), json.dumps(item), n))
+    if change in (None, "preseal"):
+        with migration._read(old.state) as source:
+            assert source.summary["full_matches"] == 1
+    else:
+        with pytest.raises(ValueError, match="counters|training seal|solution"):
+            with migration._read(old.state):
+                pass
+
+
+def test_private_repair_is_distinct_from_an_external_request(tmp_path):
+    from oeis_learn import review
+
+    report = dict(expected=dict(original_repairs=1), target=dict(snapshot="epoch"))
+    with closing(review.controls(tmp_path)) as db:
+        review.request(db, review.REPAIRS, tmp_path, "epoch", "both", "follow", 1, 64 << 20)
+    migration._installation_mailbox(tmp_path, tmp_path, report)
+    for column, changed in (("requested", "paused"), ("workers", 2), ("snapshot", "other")):
+        with closing(review.controls(tmp_path)) as db:
+            original, = db.execute(f"SELECT {column} FROM requests").fetchone()
+            db.execute(f"UPDATE requests SET {column}=?", (changed,))
+        with pytest.raises(ValueError, match="inbox changed"):
+            migration._installation_mailbox(tmp_path, tmp_path, report)
+        with closing(review.controls(tmp_path)) as db:
+            db.execute(f"UPDATE requests SET {column}=?", (original,))
+    report["expected"]["original_repairs"] = 0
+    with pytest.raises(ValueError, match="inbox changed"):
+        migration._installation_mailbox(tmp_path, tmp_path, report)

@@ -120,7 +120,8 @@ def test_switch_check_detects_pre_save_divergence(restart_catalog, tmp_path, mon
             return save(run)
 
         monkeypatch.setattr(Run, "save", drop)
-        failure = "lost buffered work"
+        # Publication must reject the orphaned proposal before a decoder switch.
+        failure = "visible history outside buffered proposals"
     else:
         release = Run.release_page
 

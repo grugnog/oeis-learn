@@ -207,14 +207,13 @@ def recover(folder, pins, settings, *, commits, record, progress=True):
         report["copies"] = _reopen(catalog, destination, pins)
         record(report)
 
-        # A stopped format-6 reader needs a writer lock. Supply it only on
-        # this test copy of the retained predecessor, never on the original.
+        # Relocate the complete retained predecessor. No missing files
+        # may be supplied by the rehearsal or by the original publication.
         retained_root = destination/"history"/"epoch-0"
         assets = preview["rollback"]["assets"]
         if any((retained_root/key).samefile(source/key) for key in assets):
             raise ValueError("dependent rollback files")
         rollback = retained_root.rename(root/"rollback")
-        (rollback/"writer.lock").touch(exist_ok=False)
         with migration._read(rollback) as restored:
             if restored.assets != assets:
                 raise ValueError("changed rollback image")
