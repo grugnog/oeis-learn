@@ -84,6 +84,7 @@ pub(super) struct Recorder {
     offset: u64,
     bytes: u64,
     count: usize,
+    consecutive_start: Option<i64>,
     start: usize,
     before: usize,
     previous: String,
@@ -104,6 +105,19 @@ impl Recorder {
                     || self.bytes.saturating_add(line.len() as u64) > CHUNK_BYTES)
             {
                 self.close()?;
+            }
+            // Prove the position run from every parsed source pair, never from
+            // the endpoints or the imported claims. A gap or overflow makes
+            // the ordinary chunk reader authoritative for this whole file.
+            if self.count == 0 {
+                self.consecutive_start = i64::try_from(i).ok();
+            } else if let Some(first) = self.consecutive_start {
+                let expected = i64::try_from(self.count)
+                    .ok()
+                    .and_then(|n| first.checked_add(n));
+                if expected.is_none() || expected != i64::try_from(i).ok() {
+                    self.consecutive_start = None;
+                }
             }
             self.count = self.count.checked_add(1).ok_or("pair count overflow")?;
             self.before += usize::from(i < offset);
@@ -175,6 +189,7 @@ struct Directory {
     key: Vec<u8>,
     original: Original,
     receipt: SourceReceipt,
+    consecutive_start: Option<i64>,
     chunks: Arc<[ChunkReceipt]>,
     bytes: usize,
 }
@@ -204,6 +219,7 @@ impl Directory {
 
 pub struct PublishedSource {
     receipt: SourceReceipt,
+    consecutive_start: Option<i64>,
     chunks: Arc<[ChunkReceipt]>,
     original: Option<Original>,
     first: usize,
@@ -267,11 +283,18 @@ impl Catalog {
                 .unwrap()
                 .iter()
                 .find(|hit| Some(&hit.original) == original.as_ref() && hit.key == key)
-                .map(|hit| (hit.receipt.clone(), Arc::clone(&hit.chunks)));
-            if let Some((receipt, chunks)) = hit {
+                .map(|hit| {
+                    (
+                        hit.receipt.clone(),
+                        Arc::clone(&hit.chunks),
+                        hit.consecutive_start,
+                    )
+                });
+            if let Some((receipt, chunks, consecutive_start)) = hit {
                 self.validate_object(id, &p)?;
                 return Ok(PublishedSource {
                     receipt,
+                    consecutive_start,
                     chunks,
                     original,
                     first: 0,
@@ -328,6 +351,7 @@ impl Catalog {
                 next_unpublished: file.next_unpublished,
             },
             chunks: recorder.chunks.into(),
+            consecutive_start: recorder.consecutive_start,
             original,
             first: 0,
             decoded,
@@ -358,6 +382,7 @@ impl Catalog {
                 key,
                 original: original.clone(),
                 receipt: source.receipt.clone(),
+                consecutive_start: source.consecutive_start,
                 chunks: source.chunks.clone(),
                 bytes,
             }
@@ -368,6 +393,23 @@ impl Catalog {
 }
 
 impl PublishedSource {
+    /// Only the unchanged, authenticated original can use this projection.
+    /// The caller still checks the file stamp before returning the receipt.
+    #[cfg(feature = "pyo3")]
+    pub(crate) fn position_prefix(&self, claims: &[String], limit: usize) -> Option<usize> {
+        let start = self.consecutive_start?;
+        if !self.receipt.verified_end || limit > self.receipt.count {
+            return None;
+        }
+        for (ordinal, claim) in claims.iter().take(limit).enumerate() {
+            let expected = start.checked_add(i64::try_from(ordinal).ok()?)?;
+            if identity::decimal(claim).is_err() || claim.parse::<i64>() != Ok(expected) {
+                return Some(ordinal);
+            }
+        }
+        Some(limit.min(claims.len()))
+    }
+
     pub fn receipt(&self) -> &SourceReceipt {
         &self.receipt
     }
@@ -428,6 +470,29 @@ impl PublishedSource {
 }
 
 #[test]
+fn position_runs_require_every_signed_index_to_fit_and_agree() {
+    let scan = |indices: &[i128]| {
+        let mut record = Recorder::default();
+        for &i in indices {
+            let row = format!("{i} 1\n");
+            record
+                .observe(
+                    row.as_bytes(),
+                    parse_pair(&row).unwrap().as_ref(),
+                    &IBig::from(0),
+                )
+                .unwrap();
+        }
+        record.consecutive_start
+    };
+    assert_eq!(scan(&[-2, -1, 0, 1]), Some(-2));
+    assert_eq!(scan(&[-2, 0, 1]), None);
+    let last = i128::from(i64::MAX);
+    assert_eq!(scan(&[last, last + 1]), None);
+    assert_eq!(scan(&[last + 1]), None);
+}
+
+#[test]
 fn committed_ranges_bind_ordinals_offsets_and_predecessors() {
     let mut record = Recorder::default();
     let count = 2 * CHUNK_PAIRS + 1;
@@ -439,6 +504,7 @@ fn committed_ranges_bind_ordinals_offsets_and_predecessors() {
             .unwrap();
     }
     record.close().unwrap();
+    assert_eq!(record.consecutive_start, Some(0));
     let ranges = &record.chunks;
     assert_eq!(ranges.len(), 3);
     assert_eq!(ranges[0].start, 0);

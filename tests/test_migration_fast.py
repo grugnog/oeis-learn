@@ -110,6 +110,58 @@ def test_batch_limits_and_representative_index():
         assert "historical_reps" in db.execute("EXPLAIN QUERY PLAN " + query, ("absent",)).fetchone()[-1]
 
 
+@pytest.mark.parametrize("indices", [
+    [], ["-"+"9"*5000, "-10", "-9", "0", "2", "9"*5000], ["-2", "-10"],
+    ["0", "0"], ["1", "3", "2"], ["-0"], ["+1"], ["01"], ["١"], ["1", True], [None],
+])
+def test_native_position_order_matches_format6(indices):
+    try:
+        ordered = qualification.increasing_indices(indices)
+    except ValueError:
+        with pytest.raises(ValueError, match="invalid qualification integer"):
+            _native.migration_indices_increase(indices)
+    else:
+        assert _native.migration_indices_increase(indices) is ordered
+
+
+def test_authenticated_position_run_checks_every_claim(stopped_publication):
+    old = stopped_publication
+    with migration._read(old.state) as source:
+        key, data, guest, _ = next(migration._legacy_events(source))
+        reader = _native.CatalogReader(str(old.catalog))
+        q = data["qualification"]
+        binding = evidence.frozen_binding(data["binding"], guest)
+        positions = list(q["checked_indices"])
+
+        def count(claim):
+            return json.loads(reader.source_prefix(
+                key[2], data["prompt"], q["source_id"], len(positions), bytes(binding), "[]", claim))[1]
+
+        assert count(positions) == len(positions)
+        assert count(positions[:-1]) == len(positions)-1
+        for invalid in ("001", "+1", "-0", "4", "9"*5000):
+            assert count([positions[0], invalid, *positions[2:]]) == 1
+        assert count(positions) == len(positions)
+
+
+def test_repeated_rules_reuse_only_authenticated_guest_digest(stopped_publication, monkeypatch):
+    original = hashlib.sha256
+    guest = bytes(_native.guest_bytes())
+    hashes = []
+
+    def checked(value=b""):
+        if value == guest:
+            hashes.append(len(value))
+        return original(value)
+
+    with migration._read(stopped_publication.state) as source:
+        monkeypatch.setattr(hashlib, "sha256", checked)
+        events = list(migration._legacy_events(source, batch_size=1))
+        assert len(events) == 5
+        assert {data["guest_sha256"] for _, data, _, _ in events} == {original(guest).hexdigest()}
+        assert hashes == [len(guest)]
+
+
 def test_only_validated_positions_survive_reassessment(stopped_publication, monkeypatch):
     old = stopped_publication
     calls = []

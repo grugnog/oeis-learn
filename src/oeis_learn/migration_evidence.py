@@ -34,11 +34,6 @@ def projection(data, ordinal):
     return result
 
 
-def _project(fields, ordinal):
-    small = projection(json.loads(fields[8]), ordinal)
-    return (*fields[:8], encode(small).decode(), fields[9], ordinal, len(fields[8].encode()))
-
-
 class Publication(AuditWriter):
     """Keep review positions and publication links in the evidence transaction."""
 
@@ -68,16 +63,18 @@ class Publication(AuditWriter):
                 first, identity = old
         return first, encode(_selection(history, 0)).decode(), identity
 
-    def add(self, fields, link):
+    def add_occurrence(self, fields, link, audit):
         index = next(self.index)
         ordinal = self.totals.count+1
         if (index[0] != ordinal or index[1].hex() != fields[0] or index[2:9] != fields[1:8]
                 or (link and (index[13].hex() != link[1] or link[2] != fields[0]))):
             raise ValueError("out-of-order occurrence")
-        raw = fields[8].encode()
-        self.progress.check("audit_rows", migration_capacity.write_budget(len(raw)))
+        # fields[8] is canonical ASCII JSON. Project from its source instead
+        # of decoding the entire checked position list for a few SQL fields.
+        size = len(fields[8])
+        self.progress.check("audit_rows", migration_capacity.write_budget(size))
         _native.record_occurrence(self.db, index[:5], index[5:11], index[11:],
-                                  encode(projection(json.loads(raw), 0)).decode(), len(raw))
+                                  encode(projection(audit, 0)).decode(), size)
 
     def publish_group(self, records, proofs, index):
         self.index = iter(index)
@@ -122,8 +119,9 @@ class Publication(AuditWriter):
         saved = self.db.execute("SELECT * FROM historical_audits WHERE ordinal=?", (ordinal,)).fetchone()
         if not saved:
             raise ValueError("missing committed publication")
-        fields = migration._audit_fields(key, data, result, saved[9])
-        if saved != (*_project(fields, ordinal), ordinal):
+        fields, audit = migration._audit_fields(key, data, result, saved[9])
+        small = encode(projection(audit, ordinal)).decode()
+        if saved != (*fields[:8], small, fields[9], ordinal, len(fields[8]), ordinal):
             raise ValueError("changed committed audit")
         if prepared is not None:
             batch, proposal = prepared

@@ -37,14 +37,14 @@ def _wire(binding):
     return (bytes(module["wasm"]), encode(dict(binding, executable={k: v for k, v in module.items() if k != "wasm"})))
 
 
-def _factor(item, binding):
+def _factor(item, binding_bytes):
     """Keep presence explicit. Missing, null and unequal programs remain distinct."""
     if not isinstance(item, dict):
         return item, []
     fields = item.copy()
     names = []
     for name in _BINDING_FIELDS:
-        if name in fields and encode(fields[name]) == encode(binding):
+        if name in fields and encode(fields[name]) == binding_bytes:
             names.append(name)
             del fields[name]
     return fields, names
@@ -74,8 +74,21 @@ def _unpack(value, budget):
     return value[1:]
 
 
-def _advance(chain, record, extra):
-    return sha256(chain + encode([record, extra])).digest()
+def _advance(chain, encoded, extra):
+    # Exact framing of encode([record, extra]). The budget check already
+    # encoded the entire record. The original envelope is a JSON *string*.
+    digest = sha256(chain)
+    digest.update(b"[")
+    digest.update(encoded)
+    digest.update(b",")
+    digest.update(encode(extra))
+    digest.update(b"]")
+    return digest.digest()
+
+
+# A guest is shared across many events but too large for the small object
+# codec cache. Store only pure byte transformations, never an id or verdict.
+_pack_guest = lru_cache(maxsize=2)(compact.pack_object)
 
 
 def _split(record, guest, extra, layout):
@@ -102,13 +115,14 @@ def _split(record, guest, extra, layout):
         extra = [envelope, names]
     shared = dict(wasm=wasm, guest=guest, binding=meta, **positions, qualification=encode(qualification),
                   prompt=encode(prompt), proof=encode(result))
-    detail = dict(selection=_factor(history, binding))
+    binding_bytes = encode(binding)
+    detail = dict(selection=_factor(history, binding_bytes))
     if "origin" in data:
         detail["origin"] = data.pop("origin")
     if prepared is not None:
         batch, proposal = prepared
         body = batch.copy()
-        if encode(body.pop("binding")) != encode(binding):
+        if encode(body.pop("binding")) != binding_bytes:
             raise ValueError("changed publication binding")
         offer, = body.pop("proposals")
         offer = offer.copy()
@@ -119,7 +133,7 @@ def _split(record, guest, extra, layout):
             raise ValueError("invalid attestation run identity")
         del offer["id"], offer["rng_ref"], body["seal"], body["evaluation"]
         if "rewrite" in offer:
-            offer["rewrite"] = _factor(offer["rewrite"], binding)
+            offer["rewrite"] = _factor(offer["rewrite"], binding_bytes)
         detail.update(publication=body, proposal=offer)
     if layout == "parquet":
         if prepared is not None:
@@ -136,7 +150,8 @@ def _split(record, guest, extra, layout):
         shared.update({k: encode(v) for k, v in detail.items()})
         detail = {}
     if layout in ("sqlite", "parquet"):
-        shared = {k: compact.pack_object(v) for k, v in shared.items()}
+        shared = {k: _pack_guest(v) if k == "guest" and len(v) <= 256 << 10 else compact.pack_object(v)
+                  for k, v in shared.items()}
     return shared, [list(key), data, extra, detail]
 
 
@@ -220,13 +235,13 @@ def _fields(key, data, result, refs, proposal, evaluation):
             proposal, evaluation, refs.get("selection"))
 
 
-def _commit(db, root, layout, number, first, chain, groups, fault, *, shard, sink=None):
+def _commit(db, root, layout, number, first, groups, fault, *, shard, sink=None):
     """Publish all the groups of one file and their indexes in a single transaction."""
     external = layout == "parquet"
     blocks = []
     with compact.publication_transaction(db):
         with (evidence_parquet.writer(root, shard, fault) if external else nullcontext()) as append:
-            for group, records in enumerate(groups):
+            for group, (records, chain) in enumerate(groups):
                 rows, index = [], []
                 for slot, (record, guest, extra) in enumerate(records):
                     shared, item = _split(record, guest, extra, layout)
@@ -234,7 +249,6 @@ def _commit(db, root, layout, number, first, chain, groups, fault, *, shard, sin
                     rows.append([*item, refs])
                     values = _projection(record, refs)
                     index.append((first+slot, *values[:8], number, slot, *values[8:]))
-                    chain = _advance(chain, record, extra)
                 if sink is not None:
                     sink.publish_group(records, {row[0][0]: row[-1]["proof"] for row in rows}, index)
                 raw = encode(rows)
@@ -299,7 +313,7 @@ def _group_count(number, blocks, shard_groups, shard, group):
 
 def _read_block(db, root, number, layout, *, first_expected=None, slots=None, groups=None,
                 shard_groups=SHARD_GROUPS, blocks=1, decode_guest=None, sizes=None,
-                split=None, audit=None, budget=LIMIT):
+                split=None, audit=None, budget=LIMIT, prior_chain=None):
     row = db.execute("""SELECT first_ordinal,records,payload_bytes,stored_bytes,digest,chain,
                                CASE WHEN length(payload)<=? THEN payload END, length(payload),
                                shard,group_no,shard_bytes FROM evidence_blocks WHERE id=?""",
@@ -368,13 +382,18 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
         record, guest, extra = _join(item, objects, entry[11], entry[12])
         if (first+i, *_projection(record, item[-1]), i) != entry:
             raise ValueError("changed evidence projection")
-        size = len(encode(record))
+        encoded = encode(record)
+        size = len(encoded)
+        if prior_chain is not None:
+            prior_chain = _advance(prior_chain, encoded, extra)
         if sizes is not None:
             sizes.append(size)
         left -= size + len(extra.encode())
         if left < 0:
             raise ValueError("evidence block exceeds decoded budget")
         result.append((record, guest, extra))
+    if prior_chain is not None and prior_chain != chain:
+        raise ValueError("changed committed range")
     return result, chain
 
 
@@ -398,8 +417,8 @@ def _verify(db, root, layout, pins, shard_groups, *, inputs=None, target=None, s
     count, = db.execute("SELECT count(*) FROM evidence_blocks").fetchone()
     with (nullcontext(pinned) if pinned is not None else closing(evidence_parquet.Groups(root))) as groups:
         for number in range(1, count+1):
-            records, expected = _read_block(db, root, number, layout, first_expected=total+1,
-                                            groups=groups, shard_groups=shard_groups, blocks=count)
+            records, chain = _read_block(db, root, number, layout, first_expected=total+1, prior_chain=chain,
+                                         groups=groups, shard_groups=shard_groups, blocks=count)
             for record, guest, extra in records:
                 if inputs is not None:
                     task, original, envelope = next(inputs, (None, None, None))
@@ -408,10 +427,7 @@ def _verify(db, root, layout, pins, shard_groups, *, inputs=None, target=None, s
                     _validate(record, target)
                 if sink is not None:
                     sink.recover(record, total+1)
-                chain = _advance(chain, record, extra)
                 total += 1
-            if chain != expected:
-                raise ValueError("changed committed range")
             if sink is not None and (number % shard_groups == 0 or number == count):
                 sink.check_boundary(total, chain)
     if db.execute("SELECT count(*),coalesce(max(ordinal),0) FROM evidence_occurrences").fetchone() != (total, total):
@@ -469,26 +485,32 @@ def _checked(tasks, source, target, workers, progress):
             yield record, *envelopes.popleft()
 
 
-def _groups(records, target, rows, progress):
+def _groups(records, target, rows, progress, chain):
     batch, size = [], 0
     for record, guest, extra in records:
-        _validate(record, target)
-        needed = len(encode(record)) + len(extra.encode())
+        # Standalone copies have no publication boundary. Integrated imports
+        # validate the envelope and receipt inside the same transaction as
+        # the links in migration._write and Publisher._link.
+        if target is not None:
+            _validate(record, target)
+        encoded = encode(record)
+        needed = len(encoded) + len(extra.encode())
         if needed > LIMIT:
             raise ValueError("record exceeds evidence block budget")
         if batch and size+needed > LIMIT:
             progress.check("evidence_chunk", write_budget(size, len(batch)))
-            yield batch
+            yield batch, chain
             batch, size = [], 0
+        chain = _advance(chain, encoded, extra)
         batch.append((record, guest, extra))
         size += needed
         if len(batch) == rows:
             progress.check("evidence_chunk", write_budget(size, len(batch)))
-            yield batch
+            yield batch, chain
             batch, size = [], 0
     if batch:
         progress.check("evidence_chunk", write_budget(size, len(batch)))
-        yield batch
+        yield batch, chain
 
 
 def _build(db, root, source, target, pins, layout, rows, shard_groups, fault, resume, progress,
@@ -517,12 +539,12 @@ def _build(db, root, source, target, pins, layout, rows, shard_groups, fault, re
         (root / ".segment.tmp").unlink(missing_ok=True)
     progress.begin("preparing_evidence", events=committed, workers=workers, last_committed_ordinal=committed)
     with closing(_checked(tasks, source, target, workers, progress)) as checked:
-        batches = _groups(checked, target, rows, progress)
+        batches = _groups(checked, target if sink is None else None, rows, progress, chain)
         for batch in batches:
             if number % shard_groups:
                 raise ValueError("incomplete committed shard")
             chunk = sequence((batch,), islice(batches, shard_groups-1))
-            number, committed, chain = _commit(db, root, layout, number+1, committed+1, chain, chunk, fault,
+            number, committed, chain = _commit(db, root, layout, number+1, committed+1, chunk, fault,
                                                shard=number//shard_groups+1, sink=sink)
             progress.update(committed, expected, last_committed_ordinal=committed)
     progress.begin("verifying_evidence", events=committed)

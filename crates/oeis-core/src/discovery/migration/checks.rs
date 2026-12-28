@@ -2,9 +2,29 @@
 //! reader already compares the two ordered sources in Rust. Keep only
 //! borrowed references to the potentially large proof and retry history.
 use pyo3::{
+    exceptions::PyValueError,
     prelude::*,
     types::{PyDict, PyList},
 };
+
+/// Check the historical strings without materializing another list or
+/// imposing a machine integer limit on a sparse layout.
+#[pyfunction]
+pub fn migration_indices_increase(indices: &Bound<'_, PyList>) -> PyResult<bool> {
+    let invalid = || PyValueError::new_err("invalid qualification integer");
+    let mut previous: Option<Bound<'_, PyAny>> = None;
+    for item in indices.iter() {
+        let text = item.extract::<&str>().map_err(|_| invalid())?;
+        crate::identity::decimal(text).map_err(|_| invalid())?;
+        if let Some(old) = &previous {
+            if !super::super::evidence::before(old.extract::<&str>()?, text) {
+                return Ok(false);
+            }
+        }
+        previous = Some(item);
+    }
+    Ok(true)
+}
 
 #[pyfunction]
 pub fn assess_prefix<'py>(

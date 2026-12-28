@@ -293,7 +293,7 @@ def _legacy_records(source, pages, batch_size):
             structure, payload = reader.read(row)
             members += representative
             wasm, assignment = reader.raw[wasm_id], payload["assignment"]
-            rules, guest = reader.assets(rule)
+            rules, guest, guest_id = reader.assets(rule)
             _native.validate_frozen(structure, assignment, wasm, payload["literals"])
             if json.loads(_native.tokens(structure)) != payload["target"]:
                 raise ValueError("incompatible archived target")
@@ -306,7 +306,7 @@ def _legacy_records(source, pages, batch_size):
             data = dict(binding=binding, history=history, prompt=payload["prompt"],
                         qualification=payload["qualification"], rule=rule,
                         attempt=payload.get("attempt"), origin=payload.get("origin"),
-                        guest_sha256=hashlib.sha256(guest).hexdigest())
+                        guest_sha256=guest_id)
             if "model_version" in payload:
                 data["model_version"] = payload["model_version"]
             yield ((identity, gen, entry, representative), data, guest, False), row[4]
@@ -607,8 +607,9 @@ def _audit_fields(key, data, result, verdict):
         data["original_ref"] = owner
         for field in _ORIGINAL:
             data.pop(field, None)
-    return (*key, result["status"], result["reason"], result["prefix"], data["qualification"]["matched"],
-            encode(data).decode(), verdict)
+    fields = (*key, result["status"], result["reason"], result["prefix"], data["qualification"]["matched"],
+              encode(data).decode(), verdict)
+    return fields, data
 
 
 def _write(records, publisher, writer, progress, total, *, totals=None, proofs=None):
@@ -638,8 +639,11 @@ def _write(records, publisher, writer, progress, total, *, totals=None, proofs=N
             verdict = writer.publish(publisher, batch, entry, proof=proofs[identity] if integrated else None,
                                      occurrence=selection)
             link = verdict, proposal, identity
-        fields = _audit_fields(key, data, result, verdict)
-        writer.add(fields, link)
+        fields, audit = _audit_fields(key, data, result, verdict)
+        if integrated:
+            writer.add_occurrence(fields, link, audit)
+        else:
+            writer.add(fields, link)
         totals.add(fields)
         progress.timings["publication"] += time.monotonic() - start
         if not integrated:
@@ -853,8 +857,9 @@ def _prepare(source, target, destination, archive_transfer, *, workers, progress
         else:
             _index_history(db, progress)
         target.worker.verifier.validate()
-        progress.begin("pending_work")
+        progress.begin("proposal_templates")
         _templates(source, db, progress)
+        progress.begin("pending_work")
         step = summary["training_metrics"].get("optimizer_steps", 0)
         db.execute("UPDATE learning_state SET step=?,version=?", (step, summary["model_version"]))
         pending = _pending(source, target)
@@ -1075,7 +1080,8 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
         raise ValueError("invalid staged evidence layout or resume options")
     if workers is not None and (type(workers) is not int or workers < 1):
         raise ValueError("expected a positive migration worker count")
-    progress = Progress(progress)
+    if not isinstance(progress, Progress):
+        progress = Progress(progress)
     progress.begin("validate_source")
     root, catalog = Path(state_path).resolve(), Path(catalog_path).resolve()
     destination = Path(destination_path)

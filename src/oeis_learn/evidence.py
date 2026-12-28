@@ -293,7 +293,7 @@ def reassess(reader, entry, prompt, binding, previous, *, previous_prompt, previ
         return decision("missing_history")
     if not prompt or not previous_prompt or tuple(map(tuple, prompt)) != tuple(map(tuple, previous_prompt)):
         return decision("changed_split")
-    if guest != _native.guest_bytes() or history.get("guest_sha256") != identity_digest(guest):
+    if guest != _native.guest_bytes() or history.get("guest_sha256") != _native.GUEST_SHA256:
         return decision("changed_guest")
     if previous_binding != binding:
         return decision("changed_execution")

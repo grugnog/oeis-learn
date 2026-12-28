@@ -13,7 +13,8 @@ from decimal import Decimal
 
 import torch
 
-from .qualification import encode, increasing_indices, integer_key
+from ._native import migration_indices_increase as increasing_indices
+from .qualification import encode, integer_key
 
 MAGIC = b"OEISLEARN\0"
 TRAINING_VERSION = "ordered-training/v1"
@@ -44,7 +45,7 @@ def read_assets(db, key, guests):
         if guest is None or hashlib.sha256(guest[0]).hexdigest() != guest_id:
             raise ValueError("missing or changed archived guest")
         guests[guest_id] = guest[0]
-    return json.loads(payload), guests[guest_id]
+    return json.loads(payload), guests[guest_id], guest_id
 
 
 def publication(db):

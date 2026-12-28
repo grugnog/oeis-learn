@@ -707,3 +707,32 @@ T127. The workstation and adoption holds are unchanged.
 ### T127 follow-up — Prepare the workstation comparison
 
 - [X] T193 [US2] Expose the synthetic long-position comparison through `scripts/pilot-storage.sh` using the existing revision-pinned comparison image. Keep operator paths and GPU devices out of the container. Check space, show progress and package completed evidence on success or failure. [Validate the launcher and both layouts](results.md#installed-validation) on small CPU inputs. Document the [401,000-event command](quickstart.md#run-the-401000-event-comparison-on-the-hip-workstation) without starting it.
+
+## Phase 14 — Direct migration CPU cost and representative sampling
+
+**Decision, 2026-12-28.** The operator authorized isolated CPU migration
+timing on disposable inputs, including the engine and worker probes below.
+Keep the ongoing 401,000-event diagnostic at `6d6f29ee`. No edits on
+the workstation, real-source run, training comparison, threshold change,
+layout selection or production migration. Keep T022, T043 and T082 open.
+
+- [X] T194 [US2] Profile a direct format-6 import at the PR head. Separate reading, checks, evidence encoding, publication and verification on repeated long positions and low-sharing inputs. Freeze the same-layout control and comparison method before timing.
+- [X] T195 [US2] Add differential and damage tests for repeated work in the shared import path. Remove redundant validation, serialization and hashing where the exact dependencies permit it. Bound reuse, preserve occurrence identities, original bytes, failures and every decision.
+- [X] T196 [US2] Move measured costly per-event work into the Rust migration path used by both installed writers. Compare against the pinned reader and verifier, including interrupted and malformed inputs. Preserve independent restore, order, cancellation, stage pins and rollback.
+- [ ] T197 [US5] Measure direct imports with 1, 2, 4 and 8 workers in isolation. Compare matched releases on identical inputs in both orders, check exact outputs, record startup, CPU, wall, late rates and memory limits. Repeat close comparisons and explain any negative result. Keep exploratory measurements separate from T035 and release qualification.
+- [ ] T198 [US1] Prepare reproducible held-out format-6 sampling and phase forecasts. Exercise locally on disposable copies, report coverage and uncertainty, include indexing, install, cold restore and peak through the next save. Leave real observations for a separate decision.
+- [ ] T199 [US4] Record results, reproducible commands and remaining limits. Remove one-off instrumentation and unused branches. Run the installed CPU suites, native tests, recovery, CLI and offline probes from `tests/README.md`. Check the final diff and publish to the existing PR.
+
+Run T194 first. Test before implementation in T195–T196 and T198.
+Keep T197 free of profiling, builds and other test activity. Finish with
+T199. No private samples or machine logs belong on the branch.
+
+Timing protocol frozen after the separate call profiles. Use the installed
+format-6 pilot on identical stopped cuts (640 repeated long results and
+1,069 balanced events), rows 128, two groups per commit. Compare the
+unchanged 92558c3d release (identical application sources at 6d6f29ee)
+and the new wheel in opposite orders with one worker on SQLite. Check both
+writers against the original ordered control and learner proof. Sweep
+1/2/4/8 in both directions on the shared SQLite path. Use new processes
+and disposable destinations, isolate all timed work and distinguish preview,
+install and restore. Record first and later commits and worker overhead.

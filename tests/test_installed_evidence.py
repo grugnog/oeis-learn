@@ -1,5 +1,6 @@
 """End-to-end tests from a closed format-6 cut to an independent learner."""
 from contextlib import closing
+import hashlib
 import json
 import shutil
 import sqlite3
@@ -31,6 +32,36 @@ def export(source):
             expanded.append((*row[:8], encode(data).decode(), row[9]))
         result["events"] = expanded
     return result
+
+
+def test_occurrence_chain_retains_exact_json_framing():
+    previous = b"p"*32
+    record = [["identity", 12, "A", False], {"t": "Ω", "f": -0.0}, {}, None]
+    for extra in ('{}', '{ "extra": "Ω" }', r'{"s":"\n"}'):
+        expected = hashlib.sha256(previous+encode([record, extra])).digest()
+        assert evidence_store._advance(previous, encode(record), extra) == expected
+
+
+@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
+def test_bad_receipt_cannot_be_published_or_resumed(stopped_publication, tmp_path, layout):
+    if layout == "parquet":
+        pytest.importorskip("pyarrow.parquet")
+    old = stopped_publication
+    args = old.state, old.catalog, tmp_path/"installed"
+    settings = dict(stage=tmp_path/"stage", layout=layout, rows=2, shard_groups=1)
+    check = Checker.check
+
+    def damage(self, task, timings):
+        key, result, prepared = check(self, task, timings)
+        if prepared:
+            prepared[0]["seal"] = "broken"
+        return key, result, prepared
+
+    with patch.object(Checker, "check", damage), pytest.raises(ValueError, match="damaged receipt"):
+        migration.migrate(*args, **settings)
+    assert not args[-1].exists() and not settings["stage"].exists()
+    report = migration.migrate(*args, **settings, resume=True)
+    assert report["historical"]["events"] == 5
 
 
 def opening(old, path):
