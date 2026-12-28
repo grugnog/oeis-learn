@@ -428,6 +428,170 @@ def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch, layout)
         assert unavailable >= 1
 
 
+def test_multi_group_resume_rebuilds_only_the_uncommitted_shard(catalog, tmp_path):
+    """Three full groups, followed by a short shard with groups of two and one."""
+    parquet = pytest.importorskip("pyarrow.parquet")
+    old = stopped(catalog, tmp_path, additional=4)
+    frozen = inventory(old.state)
+    args = old.state, old.catalog, tmp_path/"dest"
+    stage, scratch = tmp_path/"preview", tmp_path/".preview.preparing"
+    settings = dict(stage=stage, layout="parquet", rows=2, shard_groups=3)
+    with migration._read(old.state) as source:
+        keys = [row["key"] for row in capture(source)["events"]]
+    check = Checker.check
+    checked = []
+
+    def observe(self, task, timings):
+        checked.append(task[0])
+        if point == "between_groups" and task[0] == keys[-1]:
+            raise InterruptedError
+        return check(self, task, timings)
+
+    def stop(phase):
+        if phase == point:
+            raise InterruptedError
+
+    # Keep restarting the very same import. The unfinished file is disposable,
+    # including after rename and after the index inserts but before commit.
+    for index, point in enumerate(("committed", "between_groups", "synced", "renamed", "indexed", "committed")):
+        checked.clear()
+        with patch.object(Checker, "check", observe), pytest.raises(InterruptedError):
+            migration.migrate(*args, **settings, fault=stop, resume=bool(index))
+        assert checked == (keys[6:] if index else keys[:6])
+        assert not stage.exists() and not args[-1].exists()
+        cuts = [(6,), (9,)] if index and point == "committed" else [(6,)]
+        with closing(sqlite3.connect(scratch/"work.sqlite")) as db:
+            assert db.execute("SELECT ordinal FROM migration_cut ORDER BY ordinal").fetchall() == cuts
+            for table in ("evidence_occurrences", "historical_audits"):
+                assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == cuts[-1]
+            assert db.execute("SELECT count(*) FROM attested_links").fetchone() == (cuts[-1][0]-1,)
+            assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        first = scratch/"events-0000000000000001.parquet"
+        if not index:
+            prefix = first.read_bytes()
+        assert first.read_bytes() == prefix
+        if point != "committed":
+            orphan = scratch/(".segment.tmp" if point in ("between_groups", "synced")
+                              else "events-0000000000000002.parquet")
+            assert orphan.is_file()
+            orphan.write_bytes(b"not a committed group")
+
+    with patch.object(Checker, "check", side_effect=AssertionError("repeated qualification")):
+        report = migration.migrate(*args, **settings, resume=True)
+    assert inventory(old.state) == frozen and not scratch.exists()
+    assert report["historical"]["events"] == 9
+    paths = sorted((stage/"shards").iterdir())
+    assert len(paths) == 2 and paths[0].read_bytes() == prefix
+    for path, groups in zip(paths, ([[1, 2], [3, 4], [5, 6]], [[7, 8], [9]]), strict=True):
+        with parquet.ParquetFile(path) as image:
+            assert [image.read_row_group(i, columns=["ordinal"])["ordinal"].to_pylist()
+                    for i in range(image.num_row_groups)] == groups
+
+
+def test_independent_shards_after_relocation_and_fallback(catalog, tmp_path):
+    pytest.importorskip("pyarrow.parquet")
+    old = stopped(catalog, tmp_path, additional=4)
+    stage, dest = tmp_path/"preview", tmp_path/"dest"
+    args = old.state, old.catalog, dest
+    before = inventory(old.state)
+    with migration._read(old.state) as source:
+        original = capture(source)
+    report = migration.migrate(*args, stage=stage, layout="parquet", rows=2, shard_groups=3)
+    assert migration.migrate(*args, report["digest"], stage=stage)["reconciled"] == report["expected"]
+    stage.rename(tmp_path/"preview-offline")
+    rollback = old.state.rename(tmp_path/"old-offline")
+    moved = dest.rename(tmp_path/"moved")
+    retained = moved/"history/epoch-0"
+    assert inventory(retained) == report["rollback"]["assets"]
+    assert all(not (rollback/name).samefile(retained/name) for name in report["rollback"]["assets"])
+    with migration._read(moved) as installed:
+        verify_format6_import(original, export(installed))
+        records = list(installed.evidence.records())
+
+    def save(session):
+        summary = session.saved["summary"]
+        session.publish(session.saved["bundle"], summary, lambda: summary["elapsed_seconds"], reuse_learner=True)
+        return session.points.head
+
+    with migration.CurrentArchive(old.catalog, moved) as session:
+        first = session.points.head
+        second = save(session)
+    points = state.RecoveryPoints(moved)
+    prior, latest = points.evidence_paths(first), points.evidence_paths(second)
+    assert len(prior) == len(latest) == 2
+    assert all(not a.samefile(b) for a, b in zip(prior, latest, strict=True))
+    assert not points.learner_path(first).samefile(points.learner_path(second))
+
+    # Each pair must stand alone. Two incomplete sets cannot be spliced
+    # together, even if their union still contains every required shard.
+    missing = prior[0].rename(tmp_path/"missing")
+    with migration.CurrentArchive(old.catalog, moved) as session:
+        assert session.points.head == second and list(session.points.evidence.records()) == records
+    broken = latest[-1]
+    broken.write_bytes(bytes(broken.stat().st_size))
+    with pytest.raises(state.NoValidRecoveryPoint):
+        points.record()
+    missing.rename(prior[0])
+    with migration.CurrentArchive(old.catalog, moved) as session:
+        assert session.points.head == first and session.rejected[0][0] == second["generation"]
+        assert list(session.points.evidence.records()) == records
+        assert migration._continuation(session.saved["bundle"]) == report["expected"]["continuation"]
+        repaired = save(session)
+    assert repaired["generation"] == 3 and repaired["parent"] == [1, first["work"]]
+    assert points.evidence_paths(repaired) == latest
+    assert points.record(1)[0] == first
+    prior[-1].write_bytes(b"lost")
+    with migration.CurrentArchive(old.catalog, moved) as session:
+        assert session.points.head == repaired and list(session.points.evidence.records()) == records
+    assert inventory(rollback) == before
+    with migration._read(rollback) as source:
+        compare(original, capture(source))
+
+
+def test_interrupted_install_rechecks_cold_groups(stopped_publication, tmp_path):
+    """The stage approval stays intact while the pending installation changes."""
+    pytest.importorskip("pyarrow.parquet")
+    old = stopped_publication
+    destination, stage = tmp_path/"dest", tmp_path/"preview"
+    args = old.state, old.catalog, destination
+    report = migration.migrate(*args, stage=stage, layout="parquet", rows=2, shard_groups=2)
+    approved = inventory(stage)
+    with patch.object(migration, "_verify", side_effect=InterruptedError), pytest.raises(InterruptedError):
+        migration.migrate(*args, report["digest"], stage=stage)
+    assert not destination.exists()
+    points = state.RecoveryPoints(tmp_path/".dest.migrating")
+    marker, = points._records()
+    row = points._marker(marker)
+    # Reseal just the outer work file and checkpoint. The immutable shards,
+    # active membership, occurrence counts and approval are all unchanged.
+    image = points.root/row["work"]
+    with closing(sqlite3.connect(image)) as db, db:
+        db.execute("UPDATE evidence_blocks SET group_no=0 WHERE id=2")
+    row["work"] = points.digest(image)
+    image.rename(points.root/row["work"])
+    marker.write_bytes(encode(row))
+    marker.rename(points.root/f'{row["generation"]:016d}-{points.digest(marker)}.commit')
+    with pytest.raises(ValueError, match="wrong shard location"):
+        migration.migrate(*args, report["digest"], stage=stage)
+    assert not destination.exists() and inventory(stage) == approved
+
+
+def test_install_retry_requires_an_independent_rollback_copy(stopped_publication, tmp_path):
+    old = stopped_publication
+    destination, stage = tmp_path/"dest", tmp_path/"preview"
+    args = old.state, old.catalog, destination
+    report = migration.migrate(*args, stage=stage, layout="sqlite")
+    migration.migrate(*args, report["digest"], stage=stage)
+    retained = destination/"history/epoch-0/archive.sqlite"
+    original = retained.rename(tmp_path/"independent")
+    retained.hardlink_to(old.state/"archive.sqlite")
+    assert inventory(destination/"history/epoch-0") == report["rollback"]["assets"]
+    with pytest.raises(ValueError, match="retained migration evidence"):
+        migration.migrate(*args, report["digest"], stage=stage)
+    original.replace(retained)
+    assert migration.migrate(*args, report["digest"], stage=stage)["reconciled"] == report["expected"]
+
+
 @pytest.mark.parametrize("point", ["before_sync", "synced", "renamed", "indexed", "before_seal"])
 def test_incomplete_publication_is_private_and_recoverable(stopped_publication, tmp_path, point):
     pytest.importorskip("pyarrow.parquet")

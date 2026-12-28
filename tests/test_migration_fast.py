@@ -162,6 +162,39 @@ def test_repeated_rules_reuse_only_authenticated_guest_digest(stopped_publicatio
         assert hashes == [len(guest)]
 
 
+def test_frozen_validation_is_scoped_to_exact_inputs_and_one_read(catalog, tmp_path, monkeypatch):
+    from fixtures.format6 import stopped
+
+    old = stopped(catalog, tmp_path, shared=130)
+    validate = _native.validate_frozen
+    calls = []
+
+    def record(*args):
+        calls.append(args)
+        return validate(*args)
+
+    monkeypatch.setattr(_native, "validate_frozen", record)
+    with migration._read(old.state) as source:
+        for run in (1, 2):
+            assert sum(1 for _ in migration._legacy_events(source)) == 130
+            assert len(calls) == run*64
+
+        # Change the fitted values for an otherwise identical, already
+        # verified program after the source reader has checked its digest.
+        read = format6.DirectReader.read
+
+        def damaged(self, row):
+            structure, payload = read(self, row)
+            if payload["attempt"] == 65:
+                payload["assignment"] = ["1"]
+            return structure, payload
+
+        monkeypatch.setattr(format6.DirectReader, "read", damaged)
+        with pytest.raises(ValueError):
+            list(migration._legacy_events(source))
+        assert len(calls) == 3*64+1
+
+
 def test_only_validated_positions_survive_reassessment(stopped_publication, monkeypatch):
     old = stopped_publication
     calls = []

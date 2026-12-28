@@ -780,3 +780,74 @@ did not establish a safe installation margin on the original volume.
 Both full fixture installations and held-out cuts still need
 measurements through the next save. Absolute time through
 first cold restore remains unknown. T082 requires a separate decision.
+
+## Phase 15 — Workstation evidence and CPU protocol
+
+### Reconciliation of the two workstation reviews
+
+Recomputed the controlled summary and the held-out sample summaries, growth
+and forecasts from the uploaded JSON. The 401,000-event run at `6d6f29ee`
+took 9,434 seconds including the small control and oracle. The held-out
+run at `3bea6980` took 55.5 seconds excluding image setup. Both used one
+checker, 128 rows per group, two groups per commit and PyArrow 27.
+Neither measures sustained training. They predate the changes below.
+
+| Input | Format 6 bytes | SQLite discovery bytes | Hybrid discovery bytes | Installed after second save, SQLite / hybrid MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 401,000 controlled | 223,703,040 | 201,551,872 | 217,526,272 | 800.66 / 779.46 |
+| 862 spread | 6,696,960 | 3,555,328 | 2,531,328 | 27.62 / 24.43 |
+| 1,724 including siblings | 11,370,496 | 5,746,688 | 3,362,816 | 38.60 / 31.24 |
+
+Both meet the size target on these inputs without allowances. Each
+discovery figure counts one image with required commits and segments.
+Installed totals include the working copy, rollback, learners and both
+independent saves. Sealed staging is separate. Observed extra peaks
+through replay were 1,188/1,127, 34.7/34.0 and 53.5/38.5 MiB, respectively.
+Sampling gives lower bounds. Some process descriptors were inaccessible
+on the controlled run and the larger SQLite sample.
+
+The controlled run had 64 results, 396,180 reusable occurrences and
+4,820 pending with missing history. Both arms matched the independent
+order, rank, classification, roots and each other's complete work,
+including executable replay and the next optimizer step.
+Preview plus install took 3,376/3,392 s. Publication verification and
+stage restoration together accounted for 1,222/1,188 s. The run
+predates the [direct CPU changes](import.md#direct-import-cpu-work-2026-12-28).
+
+Both new samples match the stopped publication and both original
+row-set digests from `2db350cf`. The sampler excluded the 233 original
+results and 595 template keys. The two new cuts share 689 results and
+607 entries across 45 generations. Their rowid thirds were 296/282/284
+and 1,138/293/293. The second includes the first and intentionally adds
+early siblings. Neither captures full fan-out. Recorded order, decisions,
+evidence, membership, learning, lookup results, reopened export after
+second save and next-step proof matched. Real programs were not executed
+again. Of 1,724 occurrences, 126 were reusable, 721 had incomplete
+coverage, eight stopped at the old cap and 869 had main-entry evidence
+only. There were no quarantines. Counts are per occurrence.
+
+The larger sample needed 8.68/8.58 s through installation. Median donor
+latency was 0.199/0.406 ms, receipt 0.207/0.252 ms and historical lookup
+0.472/0.848 ms. Full review took 317/1,045 ms. All 100 paired donor
+requests across the two cuts favored SQLite. Both studies ran each
+configuration once. Reversing order across different inputs cannot
+establish timing equivalence. The larger cut's SQLite object table
+fell from 3,764,224 to 1,056,768 bytes with 565,248 allocated bytes of
+shards. Extra history and templates cost 5,422/2,542/965 bytes per added
+occurrence in format 6, SQLite and hybrid respectively. This diversity
+makes the hybrid the leading candidate for further tests. Keep SQLite
+as the control and all adoption gates open.
+
+### Local protocol
+
+Freeze application control `3bea6980`. Use disposable direct format-6
+copies, seed 10073, one checker, 128 rows per group. Compare the
+hybrid with 2, 8 and 32 groups per shard and compact SQLite at 2.
+Use 2,048 mixed events for sizing and reads, 640 long and 1,069 balanced
+for import diagnostics. Preserve each ordered oracle, support, donor
+requests, receipts, saved stream and next learner proof. Separate first
+access with empty reader caches from repeats. Keep the host page cache
+uncontrolled. Run in both orders on an otherwise idle executor, isolate
+profiles from timing, collect CPU and wall time, and repeat close calls.
+Count training requests separately. Do not convert diagnostic medians
+into release confidence bounds.

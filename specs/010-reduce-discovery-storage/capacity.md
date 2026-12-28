@@ -1104,3 +1104,92 @@ after learning and after retirement. Compare logical and allocated bytes
 with the device minimum as an independent cross-check. Concurrent writers
 can make the device delta disagree with the file total. The original
 two five-event measurements above predate this change.
+
+## Phase 15 — Sensitivity to reuse in the stopped archive
+
+**Full-volume fit and elapsed time remain unknown.** The two workstation
+reviews cover a small fraction of the [earlier census](#what-the-stopped-archive-tells-us).
+The 512-event calibration covers 0.00171% of occurrences and 0.00658% of
+results. The 1,724-event holdout covers 0.00575% and 0.01946%. Their
+respective averages of 2.20 and 2.50 events per result fall well short
+of 8.46 in the census. The [source and work checks](results.md#reconciliation-of-the-two-workstation-reviews)
+explain why the two cuts within each review are correlated. The builds
+also differ. Fit each pair separately.
+
+### Retained space
+
+The [reducer](../../scripts/storage_workstation.py) uses the increase in
+allocated bytes divided by added occurrences at a constant result count.
+This slope `m` includes changes to origins, templates, pages and shard
+boundaries. For each measured component with `B` spread bytes, `n` events,
+`r` results and assumed fixed cost `F`, assign the residual
+`q = (B − F − m × n) / r` to results. Then evaluate
+`F + m × 29,970,545 + q × 3,540,593`. A negative slope or residual
+invalidates this scenario. The residual can still contain fixed pages.
+Neither pair independently identifies a per-result cost.
+
+Hold the 3,514,368 bytes of rollback beyond the sample source fixed.
+Assume one 3,526,656-byte test learner in the stage and one in each
+recovery image. The following conditional amounts are GiB (2³⁰ bytes).
+Totals include the stage once, rollback once, all installed files and
+one recovery at installation or two after saving. Discovery is inside
+recovery. The original stopped files are already present.
+
+| Review and layout | First discovery | Stage | Rollback | Two recoveries | Total at install | Total after save | Save growth |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 → 512 SQLite | 78.11 | 88.21 | 147.65 | 157.74 | 404.61 | 488.52 | 83.91 |
+| 256 → 512 hybrid | 40.28 | 50.38 | 147.65 | 82.08 | 282.31 | 328.39 | 46.08 |
+| 862 → 1,724 SQLite | 77.49 | 87.05 | 161.02 | 155.49 | 413.43 | 492.80 | 79.37 |
+| 862 → 1,724 hybrid | 35.06 | 44.62 | 161.02 | 70.64 | 276.63 | 313.57 | 36.94 |
+
+Keeping the observed bytes per occurrence unchanged instead gives
+93.04 / 54.45 GiB for the first SQLite / hybrid discovery image from
+the larger holdout. Neither projection measures the actual rollback
+inventory, trained bundles, pending work, heavy fan-out or index depth.
+On that cut, the largest sampled extra allocations through save were
+54,001,664 / 40,366,080 bytes. Take the larger of conversion and save on
+each device. Adding maxima or multiplying them to infer a safe limit
+would misstate coexistence. Journals, sorts, private restores and the
+next save still need peak measurements against current device reserves.
+
+### Wall time through installation
+
+The calibration recorded only outer preview and install wall clocks
+(3.64 / 3.72 seconds on 256, 4.64 / 5.14 seconds on 512). It has no
+late rate. The held-out build also recorded exclusive phases. Below,
+scale each phase by the ratio of census events to sample events. The
+last two columns give **total hours** under two assumptions about the
+fresh-process restore inside installation. All other phases, including
+authentication, templates, indexing, sealing and rollback copy, scale
+with event count in both totals.
+
+| Holdout | Evidence preparation h | Publication verification h | Stage restoration h | Total with restore fixed | Total with restore scaled |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 862 SQLite | 17.38 | 6.85 | 1.78 | 38.01 | 58.99 |
+| 862 hybrid | 20.14 | 7.19 | 1.91 | 40.93 | 61.79 |
+| 1,724 SQLite | 16.08 | 6.36 | 2.51 | 31.48 | 41.91 |
+| 1,724 hybrid | 14.85 | 6.44 | 2.61 | 30.86 | 41.41 |
+
+Commit intervals are inside preparation. A separate reopen and save
+fall outside the total. Using the fastest and slowest full commits on
+1,724 events while scaling the residual phases gives 35.67–55.64 h and
+36.56–52.50 h respectively. The last commit may drain prefetched work.
+These scenarios leave nonlinear scaling, cold caches, interruptions,
+retry costs and the duration of continued training unresolved. Review
+the multi-day scenarios with the operator before any full run.
+
+To reproduce on either successful private review with the installed
+CPU package, supply the path as `REVIEW` from the repository root.
+
+```bash
+python -B - "$REVIEW" <<'PY'
+import json, sys, zipfile
+from scripts.storage_workstation import _forecast
+
+with zipfile.ZipFile(sys.argv[1]) as review:
+    assert json.loads(review.read("status.json"))["storage_exit"] == 0
+    data = json.loads(review.read("comparison/storage.json"))
+assert data["matched"] and all(c["matched"] for c in data["cases"].values())
+print(json.dumps(_forecast(data["cases"], samples=data["samples"]), indent=2))
+PY
+```

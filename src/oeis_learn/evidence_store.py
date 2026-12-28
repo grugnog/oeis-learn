@@ -214,10 +214,7 @@ def _join(row, objects, proposal, evaluation, *, audit=False):
     if isinstance(extra, list):
         envelope, names = extra
         extra = encode(dict(envelope, **{k: data[k] for k in names})).decode()
-    guest = raw("guest")
-    if sha256(guest).hexdigest() != data["guest_sha256"]:
-        raise ValueError("changed guest")
-    return (tuple(key), data, decision, prepared), guest, extra
+    return (tuple(key), data, decision, prepared), raw("guest"), extra
 
 
 def _projection(record, refs):
@@ -313,7 +310,7 @@ def _group_count(number, blocks, shard_groups, shard, group):
 
 def _read_block(db, root, number, layout, *, first_expected=None, slots=None, groups=None,
                 shard_groups=SHARD_GROUPS, blocks=1, decode_guest=None, sizes=None,
-                split=None, audit=None, budget=LIMIT, prior_chain=None):
+                split=None, audit=None, budget=LIMIT, prior_chain=None, inputs=None):
     row = db.execute("""SELECT first_ordinal,records,payload_bytes,stored_bytes,digest,chain,
                                CASE WHEN length(payload)<=? THEN payload END, length(payload),
                                shard,group_no,shard_bytes FROM evidence_blocks WHERE id=?""",
@@ -375,14 +372,27 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
         objects[key] = kind, value
     if audit is not None:
         return _review_input(rows[0], entries[0], objects, audit, slots[0], budget, length+LIMIT-left)
+    # All occurrences of one object in this block use the same verified
+    # bytes. Check each occurrence's claim against that object's digest.
+    guests = {k: sha256(v).hexdigest() for k, (kind, v) in objects.items() if kind == "guest"}
     result = []
     left = LIMIT
     for i, item in zip(slots, rows, strict=True):
         entry = entries[0 if point else i]
         record, guest, extra = _join(item, objects, entry[11], entry[12])
+        if guests[item[-1]["guest"]] != record[1]["guest_sha256"]:
+            raise ValueError("changed guest")
         if (first+i, *_projection(record, item[-1]), i) != entry:
             raise ValueError("changed evidence projection")
         encoded = encode(record)
+        if inputs is not None:
+            task, original, envelope = next(inputs, (None, None, None))
+            # The record is [key,data,decision,publication]. Include the
+            # separator to compare the entire canonical source pair exactly
+            # (Python equality would accept false for 0 or 0.0 for -0.0).
+            if (task is None or original != guest or extra != envelope
+                    or not encoded.startswith(encode((task[0], task[1]))[:-1] + b",")):
+                raise ValueError("source and committed event disagree")
         size = len(encoded)
         if prior_chain is not None:
             prior_chain = _advance(prior_chain, encoded, extra)
@@ -418,12 +428,9 @@ def _verify(db, root, layout, pins, shard_groups, *, inputs=None, target=None, s
     with (nullcontext(pinned) if pinned is not None else closing(evidence_parquet.Groups(root))) as groups:
         for number in range(1, count+1):
             records, chain = _read_block(db, root, number, layout, first_expected=total+1, prior_chain=chain,
-                                         groups=groups, shard_groups=shard_groups, blocks=count)
-            for record, guest, extra in records:
+                                         groups=groups, shard_groups=shard_groups, blocks=count, inputs=inputs)
+            for record, _, _ in records:
                 if inputs is not None:
-                    task, original, envelope = next(inputs, (None, None, None))
-                    if original != guest or extra != envelope or encode(task[:2]) != encode(record[:2]):
-                        raise ValueError("source and committed event disagree")
                     _validate(record, target)
                 if sink is not None:
                     sink.recover(record, total+1)
@@ -723,7 +730,7 @@ class Reader:
             raise ValueError("wrong selection slot")
         count = _group_count(number, self.report["blocks"], self.report["shard_groups"], shard, group)
         table = self.groups.table(shard, group, count, shard_bytes, digest, n, 2*LIMIT, size,
-                                  columns=["ordinal", "identity", "selection"])
+                                  selection=True)
         if table["ordinal"][slot].as_py() != ordinal or table["identity"][slot].as_py() != identity:
             raise ValueError("wrong installed selection identity")
         raw = table["selection"][slot].as_py()

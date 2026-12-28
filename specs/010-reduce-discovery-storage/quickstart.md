@@ -2,9 +2,10 @@
 
 ## Current command map
 
-For the [401,000-event storage comparison](#run-the-401000-event-comparison-on-the-hip-workstation),
-use the synthetic CPU command. The [short HIP trace and real archive sample](#compare-real-format-6-samples-and-trace-hip)
-use a separate command.
+The [401,000-event study and independent sample](results.md#reconciliation-of-the-two-workstation-reviews)
+have completed. Keep the original reports. The workstation commands below
+document reproduction. Local development needs neither a new capture nor
+access to the training save.
 
 The [dated controls](baseline.md#changes-since-the-freeze) identify what
 each checked task demonstrated. The [operator hold](validation.md#operator-decision)
@@ -278,8 +279,8 @@ work checks use the files directly. Keep the usual container permissions.
 
 ### Collect an independent format-6 sample
 
-Use this only after the current large comparison finishes and the operator
-elects to take a fresh sample. This CPU command needs the same stopped
+Use this only when the operator elects to take a fresh sample.
+This CPU command needs the same stopped
 publication and catalog as the original 256-position comparison.
 
 ```bash
@@ -300,6 +301,24 @@ including fresh-process restore. The OS page cache can still be warm.
 The `forecast` section shows [sensitivity to the workload](validation.md#held-out-storage-samples)
 and explicitly lists missing full-size measurements. It cannot approve a
 production conversion or select a storage layout.
+
+## Count historical reads during training
+
+From the checkout, install the CPU wheel with the storage test dependencies.
+Use a separate process per policy. Both commands create temporary saves.
+
+```bash
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export PYTHONPATH="$PWD/tests:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+python specs/010-reduce-discovery-storage/read_probe.py --pages 16
+python specs/010-reduce-discovery-storage/read_probe.py --pages 16 --no-transfer
+```
+
+Compare the two layouts **within** each policy. Check actual submissions,
+updates, checkpoints and next-step proof. A donor can call selection,
+so adding those counts double counts requests. The deliberate cold and
+warm controls run after restore. The read counters and worker ordering
+belong only to this untimed test.
 
 ## Check individual training operations
 

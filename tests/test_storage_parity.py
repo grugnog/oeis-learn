@@ -317,6 +317,69 @@ def test_shared_publication_keeps_occurrences_instead_of_expanding_results(catal
 
 
 @pytest.mark.parametrize("layout", ["sqlite", "parquet"])
+def test_checked_source_uses_each_canonical_record_and_shared_guest_once(tmp_path, layout, monkeypatch):
+    from contextlib import closing
+    from oeis_learn import _native, evidence_store as store
+
+    if layout == "parquet":
+        pytest.importorskip("pyarrow.parquet")
+    pins, guest = b"pins", b"fixture guest"
+    data = dict(binding=dict(executable=dict(wasm=[0, 255])), guest_sha256=hashlib.sha256(guest).hexdigest(),
+                history=None, prompt=[], qualification=dict(matched=0), origin={"key": ["☃", False, -0.0]})
+    decision = dict(status="pending", reason="unfinished", prefix=0)
+    rows = [(((f"{i:064x}", 1, "A", 0), data, decision, None), guest, " {}") for i in (1, 2)]
+    inputs = [(record[:2]+(None,), raw, extra) for record, raw, extra in rows]
+    calls = Counter()
+    encode = store.encode
+
+    def counted(value):
+        if isinstance(value, tuple) and len(value) == 2 and value[1] == data:
+            calls["source"] += 1
+        return encode(value)
+
+    def hashed(value=b""):
+        if value == guest:
+            calls["guest"] += 1
+        return hashlib.sha256(value)
+
+    with closing(_native.Store(tmp_path/"index.sqlite")) as db:
+        _native.create_evidence_store(db)
+        groups = store._groups(rows, None, 2, store.Progress(), hashlib.sha256(pins).digest())
+        _, _, chain = store._commit(db, tmp_path, layout, 1, 1, groups, lambda _: None, shard=1)
+
+        def verify(source):
+            return store._verify(db, tmp_path, layout, pins, 1, inputs=iter(source))
+
+        with monkeypatch.context() as m:
+            m.setattr(store, "encode", counted)
+            m.setattr(store, "sha256", hashed)
+            assert verify(inputs) == (2, 1, chain)
+            assert calls == {"source": 2, "guest": 1}
+
+        task, _, extra = inputs[1]
+        # Python equality alone misses these changes in the canonical bytes.
+        changed = dict(data, origin={"key": ["☃", 0, 0.0]})
+        assert changed == data
+        for replacement in (((task[0], changed, None), guest, extra),
+                            (task, guest, "{}"), (task, b"wrong", extra), inputs[0]):
+            with pytest.raises(ValueError, match="source and committed event disagree"):
+                verify([inputs[0], replacement])
+        with pytest.raises(ValueError, match="source and committed event disagree"):
+            verify(inputs[:1])
+        join = store._join
+
+        def wrong_claim(*args, **kwargs):
+            record, raw, extra = join(*args, **kwargs)
+            if record[0] == rows[1][0][0]:
+                record[1]["guest_sha256"] = "0"*64
+            return record, raw, extra
+
+        monkeypatch.setattr(store, "_join", wrong_claim)
+        with pytest.raises(ValueError, match="changed guest"):
+            verify(inputs)
+
+
+@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
 def test_evidence_layout_fallback_and_field_presence(tmp_path, layout):
     from contextlib import closing
     from oeis_learn import _native, evidence_store as store

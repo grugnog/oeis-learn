@@ -79,6 +79,103 @@ def test_cut_forecast_separates_late_slowdown_partial_groups_and_missing_coverag
     assert cut["interior_events_s"] == 512/6 and cut["after_commits_s"] == 1
 
 
+def _forecast_pair():
+    # A stopped sample has two results on both cuts. The earlier recorder
+    # retained only outer wall/CPU pairs in ns, not migration phases.
+    cases = {}
+    for name, events in (("spread", 4), ("reuse", 6)):
+        source = 10*events+8
+        discovery = 5*events+4
+        rollback = source+50
+        stage = discovery+100+events
+        copies = []
+        row = dict(timing=dict(preview=[[2_000_000_000, 1]], install=[[3_000_000_000, 1]],
+                               restore=[[8_000_000_000, 1]], save=[[250_000_000, 1]]),
+                   peaks={"test": dict(conversion=600, next_save=550)})
+        for generation, cut in enumerate(("first", "second"), 1):
+            copies = [dict(allocated=dict(learner=100), discovery=discovery, additional=discovery+100), *copies]
+            recovery = generation*(discovery+100)
+            row[cut] = dict(installed=dict(allocated=rollback+recovery+3*events),
+                            rollback=dict(allocated=rollback), stage=dict(allocated=stage),
+                            recovery=dict(allocated=recovery), copies=copies, discovery_bytes=discovery)
+        cases[name] = dict(graph=dict(events=events, results=2), settings=dict(rows=1, shard_groups=2),
+                           arms={"sqlite": row}, source_bytes=source)
+    return cases
+
+
+def test_census_mix_changes_occurrences_and_results_independently():
+    cases = _forecast_pair()
+    plan = storage_workstation._forecast(cases, target=40, target_results=5)["sqlite"]
+    cut = plan["cuts"]["reuse"]
+    assert cut["coverage"]["events_per_result"] == 3
+    assert cut["coverage"]["event_fraction"] == .15 and cut["coverage"]["result_fraction"] == .4
+    assert cut["observed_machine_s"] == 5 and cut["phase_s"] is None
+    assert cut["next_save_s"] == .25
+    assert cut["through_save_bytes"] == {"test": 600}
+    assert cut["retained_bytes"]["after_save"] == 140+118+268+18
+    assert "publication" in plan["machine"]["unknown"] and plan["machine"]["review"]
+    assert plan["machine"]["upper_hours"] is None and plan["peak_upper_bytes"] is None
+    assert plan["fit"] == "unknown"
+    mix = plan["census_mix"]
+    assert mix["events_per_result"] == 8
+    assert mix["per_event_bytes"]["discovery"] == 5
+    assert mix["per_result_bytes"]["discovery"] == 2
+    # Only one retained stage, one rollback and one learner per recovery
+    # copy. The existing source and discovery image are not additional.
+    expected = mix["retained_bytes"]
+    assert expected["discovery"] == 210 and expected["stage"] == 350
+    assert expected["rollback"] == 470 and expected["first_recovery"] == 310
+    assert expected["both_recoveries"] == 620
+    assert expected["after_install"] == 350+470+310+120
+    assert expected["after_save"] == 350+470+620+120
+    assert expected["next_save_growth"] == 310
+
+
+def test_missing_or_incompatible_cuts_keep_full_volume_unknown():
+    cases = _forecast_pair()
+    row = cases["reuse"]["arms"]["sqlite"]
+    row["peaks"] = {"a": dict(conversion=512), "b": dict(next_save=800)}
+    row["timing"].pop("install")
+    row.pop("second")
+    plan = storage_workstation._forecast(cases)["sqlite"]
+    cut = plan["cuts"]["reuse"]
+    assert not cut["through_save_bytes"] and cut["observed_machine_s"] is None
+    assert cut["conversion_bytes"] == {"a": 512} and cut["next_save_bytes"] == {"b": 800}
+    assert plan["census_mix"] is None and plan["fit"] == "unknown"
+    assert plan["next_save_upper_bytes"] is plan["peak_upper_bytes"] is plan["machine"]["upper_hours"] is None
+    cases = _forecast_pair()
+    cases["reuse"]["arms"]["sqlite"]["revision"] = "another-build"
+    assert storage_workstation._forecast(cases)["sqlite"]["census_mix"] is None
+    cases = _forecast_pair()
+    cases["reuse"]["graph"]["results"] = 3
+    with pytest.raises(ValueError, match="nested"):
+        storage_workstation._forecast(cases)
+
+
+def test_phase_scaling_charges_fresh_restore_once_and_keeps_save_separate():
+    case = _forecast_pair()["spread"]
+    row = case["arms"]["sqlite"]
+    row["migration"] = dict(preview=dict(preparing_evidence=1.5, audit_order=.5),
+                            install=dict(restore_stage=1, fresh_restore=2),
+                            commits=[dict(events=2, seconds=.5), dict(events=2, seconds=.75)])
+    plan = storage_workstation._forecast({"spread": case}, target=40)["sqlite"]
+    cut = plan["cuts"]["spread"]
+    assert cut["phase_s"]["install.fresh_restore"] == 2
+    assert sum(cut["phase_s"].values()) == cut["observed_machine_s"] == 5
+    assert cut["proportional_phase_hours"]["preview.audit_order"] == 5/3600
+    assert cut["proportional_phase_hours"]["install.restore_stage"] == 10/3600
+    assert cut["fixed_restore_hours"] == 32/3600
+    assert plan["census_mix"] is None and plan["fit"] == "unknown"
+    row["migration"]["install"].pop("fresh_restore")
+    partial = storage_workstation._forecast({"spread": case}, target=40)["sqlite"]
+    assert "fixed_restore_hours" not in partial["cuts"]["spread"]
+    assert "sensitivity_hours" not in partial["cuts"]["spread"]
+    assert "cold_restore" in partial["machine"]["unknown"]
+    row["migration"]["commits"][0]["seconds"] = 5
+    with pytest.raises(ValueError, match="preparing_evidence"):
+        storage_workstation._forecast({"spread": case})
+
+
 def test_stratified_sample_preserves_occurrences_and_bootstrap_inputs(catalog, tmp_path):
     old = stopped(catalog, tmp_path, shared=130)
     with closing(sqlite3.connect(old.state/"archive.sqlite")) as db, db:

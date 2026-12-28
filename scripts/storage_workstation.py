@@ -54,54 +54,167 @@ def _growth(cases):
                 scope="Same results, including different origins, templates, shard and page boundaries")
 
 
-def _forecast(cases, target=29_970_545):
+# Earlier stopped archive census, not counts inferred from the pilot.
+_EVENTS, _RESULTS = 29_970_545, 3_540_593
+
+
+def _retained(row):
+    """The stage coexists with the install. Rollback and recovery are inside it."""
+    first, second = row["first"], row.get("second")
+    if not second:
+        return None
+    if (len(first["copies"]) != 1 or len(second["copies"]) != 2 or second["copies"][1] != first["copies"][0]
+            or first["stage"] != second["stage"] or first["rollback"] != second["rollback"]):
+        raise ValueError("inconsistent retained copies")
+    stage = first["stage"]["allocated"]
+    rollback = first["rollback"]["allocated"]
+    initial = first["installed"]["allocated"]
+    saved = second["installed"]["allocated"]
+    recovery = first["recovery"]["allocated"]
+    both = second["recovery"]["allocated"]
+    if min(initial-recovery-rollback, saved-both-rollback, both-recovery) < 0:
+        raise ValueError("inconsistent retained bytes")
+    return dict(discovery=first["discovery_bytes"], stage=stage, rollback=rollback,
+                first_recovery=recovery, both_recoveries=both,
+                after_install=stage+initial, after_save=stage+saved, next_save_growth=saved-initial)
+
+
+def _census_mix(cases, cuts, arm, events, results):
+    """Two nested cuts identify a slope for siblings, not an independent result cost."""
+    if "reuse" not in cases or not results:
+        return None
+    small, large = cases["spread"], cases["reuse"]
+    n = small["graph"]["events"]
+    added = large["graph"]["events"]-n
+    shared = small["graph"].get("results")
+    if added <= 0 or shared != large["graph"].get("results"):
+        raise ValueError("expected a nested sample sharing the result set")
+    if (not shared or not all(cuts[k]["retained_bytes"] for k in ("spread", "reuse"))
+            or small["settings"] != large["settings"]
+            or small["arms"][arm].get("revision") != large["arms"][arm].get("revision")):
+        return None
+
+    def fixed(case):
+        # Assume one test bundle in the stage and each recovery root.
+        # The extra format-6 bundle is already part of the rollback charge.
+        row = case["arms"][arm]
+        rollback = row["first"]["rollback"]["allocated"]-case["source_bytes"]
+        newest, oldest = (c["allocated"]["learner"] for c in row["second"]["copies"])
+        return dict(discovery=0, rollback=rollback, stage=oldest, first_recovery=oldest,
+                    both_recoveries=oldest+newest, after_install=rollback+2*oldest,
+                    after_save=rollback+2*oldest+newest)
+
+    constant = fixed(small)
+    if constant != fixed(large) or min(constant.values()) < 0:
+        return None
+    a, b = (cuts[k]["retained_bytes"] for k in ("spread", "reuse"))
+    per_event, per_result, retained = {}, {}, {}
+    for key, base in constant.items():
+        delta = b[key]-a[key]
+        residual = (a[key]-base)*added-delta*n
+        if min(delta, residual) < 0:
+            # Page boundaries or changes in mix can break this linear model.
+            return None
+        per_event[key] = delta/added
+        per_result[key] = residual/(added*shared)
+        retained[key] = base+round((delta*events*shared+residual*results)/(added*shared))
+    retained["next_save_growth"] = retained["after_save"]-retained["after_install"]
+    return dict(events_per_result=events/results, fixed_bytes=constant, per_event_bytes=per_event,
+                per_result_bytes=per_result, retained_bytes=retained,
+                scope="Conditional on unchanged sibling costs including templates and origins. "
+                "Scale all remaining bytes per result except fixed test bundles. No transient costs.")
+
+
+def _runtime(row, count, width, target):
+    """Keep enclosing wall clocks, exclusive phases and nested commits separate."""
+    clocks = row.get("timing", {})
+    duration = (sum(clocks[k][0][0] for k in ("preview", "install"))/1e9
+                if clocks.get("preview") and clocks.get("install") else None)
+    item = dict(observed_machine_s=duration, next_save_s=clocks["save"][0][0]/1e9 if clocks.get("save") else None,
+                phase_s=None, full_commits=None)
+    timing = row.get("migration")
+    if not timing:
+        # Calibration measured only the enclosing wall and CPU clocks in ns.
+        return item
+    seconds = {f"{step}.{k}": v for step in ("preview", "install") for k, v in timing.get(step, {}).items()}
+    item["phase_s"] = seconds
+    item["proportional_phase_hours"] = {k: v*target/count/3600 for k, v in seconds.items()}
+    if "preview.preparing_evidence" not in seconds:
+        return item
+    restore = seconds.get("install.fresh_restore")
+    if restore is not None:
+        item["fixed_restore_hours"] = ((sum(seconds.values())-restore)*target/count+restore)/3600
+    commits = timing.get("commits")
+    if commits is None:
+        return item
+    if sum(c["events"] for c in commits) != count:
+        raise ValueError("missing migration commits")
+    committed = sum(c["seconds"] for c in commits)
+    if committed > seconds["preview.preparing_evidence"]:
+        raise ValueError("commit time exceeds preparing_evidence")
+    # A final partial group contributes to the observed time only.
+    full = [c["events"]/c["seconds"] for c in commits if c["events"] == width and c["seconds"] > 0]
+    item["full_commits"] = len(full)
+    if len(full) < 2:
+        return item
+    # The last full group may drain work prepared by the pool.
+    middle = full[1:-1]
+    item.update(first_events_s=full[0], late_events_s=full[-1],
+                interior_events_s=len(middle)/sum(1/r for r in middle) if middle else None,
+                after_commits_s=seconds["preview.preparing_evidence"]-committed)
+    if restore is not None:
+        other = sum(seconds.values())-committed
+        item["sensitivity_hours"] = {
+            label: [(target/rate + other*factor)/3600 for rate in (max(full), min(full))]
+            for label, factor in (("fixed_residual", 1), ("proportional_residual", target/count))}
+    return item
+
+
+def _forecast(cases, target=_EVENTS, *, target_results=None, samples=None):
     """Keep subset observations separate from production bounds on the real learner."""
     from oeis_learn.migration_capacity import direct_forecast
 
+    if target_results is None and target == _EVENTS:
+        target_results = _RESULTS
+    if target <= 0 or target_results is not None and not 0 < target_results <= target:
+        raise ValueError("invalid forecast population")
     result = {}
     for arm in cases["spread"]["arms"]:
-        cuts, early, late = {}, [], []
+        cuts = {}
         for name, case in cases.items():
-            count = case["graph"]["events"]
+            graph = case["graph"]
+            count, distinct = graph["events"], graph.get("results")
             row = case["arms"][arm]
-            timing = row["migration"]
-            commits = timing["commits"]
-            if sum(c["events"] for c in commits) != count:
-                raise ValueError("missing migration commits")
+            sample = (samples or {}).get(name, {})
+            positions = case.get("positions", {})
+            coverage = dict(events=count, results=distinct, events_per_result=count/distinct if distinct else None,
+                            event_fraction=count/target,
+                            result_fraction=distinct/target_results if distinct and target_results else None,
+                            generations=positions.get("generations"), entries=positions.get("entries"),
+                            layouts=positions.get("distinct_layouts"), checked=positions.get("sampled"),
+                            rowid_thirds=sample.get("rowid_thirds"), largest_result_group=sample.get("largest_result_group"),
+                            missing=graph.get("missing"), classification=row.get("work", {}).get("classification"))
             width = case["settings"]["rows"] * case["settings"]["shard_groups"]
-            full = [c["events"]/c["seconds"] for c in commits if c["events"] == width and c["seconds"] > 0]
-            item = cuts[name] = dict(
-                discovery_bytes_per_event=row["first"]["discovery_bytes"]/count,
-                projected_discovery_if_unchanged_bytes=(row["first"]["discovery_bytes"]*target+count-1)//count,
-                conversion_bytes={d: p["conversion"] for d, p in row["peaks"].items()},
-                next_save_bytes={d: p["next_save"] for d, p in row["peaks"].items()},
-                full_commits=len(full))
-            if len(full) < 2:
-                continue
-            # A final partial group has different fixed costs. Charge it in
-            # measured wall time but never treat it as a mature full group.
-            early.append(full[0])
-            late.append(full[-1])
-            # A pool can drain already-prepared work in the last group.
-            # Report the intervening throughput and charge teardown too.
-            middle = full[1:-1]
-            item.update(first_events_s=full[0], late_events_s=full[-1],
-                        interior_events_s=len(middle)/sum(1/r for r in middle) if middle else None,
-                        after_commits_s=timing["preview"]["preparing_evidence"]-sum(c["seconds"] for c in commits))
-            other = (sum(timing["preview"].values()) + sum(timing["install"].values())
-                     - sum(c["seconds"] for c in commits))
-            # Sensitivity to all residual work, including index builds,
-            # verification, sealing, installation and fresh-process restore.
-            # Neither assumption bounds nonlinear work or full-volume space.
-            item["sensitivity_hours"] = {
-                label: [(target/rate + other*factor)/3600 for rate in (max(full), min(full))]
-                for label, factor in (("fixed_residual", 1), ("proportional_residual", target/count))}
+            peaks = row.get("peaks", {})
+            conversion = {d: p["conversion"] for d, p in peaks.items() if p.get("conversion") is not None}
+            save = {d: p["next_save"] for d, p in peaks.items() if p.get("next_save") is not None}
+            discovery = row["first"]["discovery_bytes"]
+            cuts[name] = dict(
+                coverage=coverage, retained_bytes=_retained(row), discovery_bytes_per_event=discovery/count,
+                projected_discovery_if_unchanged_bytes=(discovery*target+count-1)//count,
+                conversion_bytes=conversion, next_save_bytes=save,
+                through_save_bytes={d: max(conversion[d], save[d]) for d in conversion if d in save},
+                **_runtime(row, count, width, target))
         phases = {}
-        if len(late) == len(cases):
-            phases["publication"] = dict(total=target, completed=0, early=early, late=late)
-        result[arm] = dict(target_events=target, cuts=cuts, machine=direct_forecast(phases),
-                           peak_upper_bytes=None, scope="Conditional rates only. Sampled peaks are lower bounds. "
-                           "Full data mix, residual phase scaling and simultaneous device upper bounds are unknown.")
+        if all("late_events_s" in cut for cut in cuts.values()):
+            phases["publication"] = dict(total=target, completed=0, early=[c["first_events_s"] for c in cuts.values()],
+                                         late=[c["late_events_s"] for c in cuts.values()])
+        result[arm] = dict(target_events=target, target_results=target_results, cuts=cuts,
+                           census_mix=_census_mix(cases, cuts, arm, target, target_results),
+                           machine=direct_forecast(phases), fit="unknown",
+                           peak_upper_bytes=None, next_save_upper_bytes=None,
+                           scope="Conditional rates only. Sampled peaks are lower bounds. Full data mix, "
+                           "residual phase scaling and simultaneous device upper bounds are unknown.")
     return result
 
 
@@ -154,7 +267,7 @@ def _comparison(output, root, state, catalog, size, held_out):
             print(f"{name} {arm} | {item['discovery_bytes']:,} discovery bytes, "
                   f"{item['installed_after_save']:,} installed after save", flush=True)
     result["growth"] = _growth(result["cases"])
-    result["forecast"] = _forecast(result["cases"])
+    result["forecast"] = _forecast(result["cases"], samples=cuts)
     result["matched"] = True
     result["elapsed_seconds"] = time.monotonic()-started
     _write(report, result)

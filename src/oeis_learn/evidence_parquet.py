@@ -14,6 +14,8 @@ COLUMNS = ("origin", "selection", "publication", "proposal")
 REFS = ("wasm", "guest", "binding", "layout", "qualification", "prompt", "proof")
 OPEN_SHARDS = 8
 REVIEW_BYTES = 4 << 20
+SELECTION_BYTES = 4 << 20
+SELECTION_GROUPS = 32
 EXPORT_ONLY = ("extra", "guest", "publication", "proposal")
 
 
@@ -167,18 +169,22 @@ def _open(path, expected, digest, verified):
 
 
 class Groups:
-    """Keep authenticated footers and at most one bounded Arrow review projection per reader."""
+    """Keep projections only while their authenticated file is open in this reader."""
 
     def __init__(self, root, files=None):
         self.root = root
         self.files = files
         self.opened = OrderedDict()
         self.review = None
+        self.selections = OrderedDict()
+        self.selection_bytes = 0
 
     def _discard(self, shard):
         if item := self.opened.pop(shard, None):
             if self.review and self.review[0] is item[1]:
                 self.review = None
+            for key in [k for k in self.selections if k[0] == shard]:
+                self.selection_bytes -= self.selections.pop(key).get_total_buffer_size()
             item[1].close(force=True)  # The underlying OSFile is ours.
 
     def close(self):
@@ -211,7 +217,7 @@ class Groups:
         return image
 
     def table(self, shard, group, expected_groups, size, digest, records, budget, compressed, *,
-              columns=None, review=False):
+              selection=False, review=False):
         try:
             image = self._image(shard, size, digest)
         except BaseException:
@@ -224,8 +230,23 @@ class Groups:
             raise ValueError("inconsistent row group or budget")
         if sum(info.column(i).total_compressed_size for i in range(info.num_columns)) != compressed:
             raise ValueError("wrong row group length")
+        if selection:
+            # Only immutable column buffers cross requests. The caller checks
+            # the exact slot and proposal, then restores a fresh donor history.
+            key = shard, group
+            if key in self.selections:
+                self.selections.move_to_end(key)
+                return self.selections[key]
+            table = image.read_row_group(group, columns=["ordinal", "identity", "selection"], use_threads=False)
+            size = table.get_total_buffer_size()
+            if size <= SELECTION_BYTES:
+                while len(self.selections) >= SELECTION_GROUPS or self.selection_bytes + size > SELECTION_BYTES:
+                    self.selection_bytes -= self.selections.popitem(last=False)[1].get_total_buffer_size()
+                self.selections[key] = table
+                self.selection_bytes += size
+            return table
         if not review:
-            return image.read_row_group(group, columns=columns, use_threads=False)
+            return image.read_row_group(group, use_threads=False)
         # Check the path, digest and all indexed sizes even on a hit. Only
         # retain immutable Arrow buffers. Each caller gets fresh Python values.
         if self.review and self.review[0] is image and self.review[1] == group:

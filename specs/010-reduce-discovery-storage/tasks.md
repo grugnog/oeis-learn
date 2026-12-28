@@ -742,3 +742,25 @@ include the additional 2,048-event sweep and two extra pairs for the
 close one- and two-checker result. The [local rehearsal](validation.md#local-held-out-rehearsal-2026-12-28)
 and [validation record](results.md#installed-validation) close this phase.
 T035 and T127 retain their formal comparisons and real-source requirements.
+
+## Phase 15 — Sharded history, training reads and migration readiness
+
+**Boundary.** Use the stopped-sample and controlled results to prioritize
+SQLite with sharded Parquet for investigation. Keep compact SQLite as a
+control. Use disposable CPU copies, the unchanged rules and the earlier
+authorization for isolated CPU timing. No new production default, release
+qualification, workstation run, conversion or adoption in this phase.
+
+- [X] T200 [US5] Reconcile the 401,000-event and held-out format-6 reviews with the original calibration selection. Record work, eligibility, installed and recovery bytes, operation costs, source differences and limitations in the spec. Freeze the local comparison protocol at `3bea6980`.
+- [X] T201 [P] [US1] Exercise the coverage and full-volume forecast on both real samples in `scripts/storage_workstation.py` and `tests/test_storage_workstation.py`. Separate occurrence and result reuse, phase scaling, rollback, staging, recovery, next save and unknown peak or runtime terms. Check that missing evidence cannot approve installation.
+- [X] T202 [P] [US4] Exercise interrupted multi-group shard publication, resume, fresh install, independent recovery, tampering and rollback on private copies. Extend the relevant migration and installed recovery tests. Fix verified defects without weakening integrity or enabling a full conversion.
+- [X] T203 [P] [US3] Instrument a representative, deterministic CPU training replay outside production. Count historical reads by purpose and frequency relative to actual work including edits, transfer, saves and updates. Compare the same requests and outcomes on both layouts. Exercise a fallback where the ordinary mix misses cold operations.
+- [ ] T204 [US2] Test authenticated donor selection reuse in memory or indexed SQLite against selective reads, including cold misses, eviction, damage, identity and mutation isolation. Keep only a justified optimization with bounded cost. Preserve exact refit inputs.
+- [ ] T205 [US2] Profile migration verification and stage restoration on both layouts. Add regression and corruption checks before removing measured redundant work. Preserve independent verification, continuation, ordering and source checks.
+- [ ] T206 [US5] With no competing jobs, compare small row groups in larger shards, active and cold reads, replay, migration, file counts, recovery, save costs and the pinned control. Repeat close comparisons in reverse order. Record CPU noise, negative results and the limits of generalization.
+- [ ] T207 [US4] Rehearse readiness and document the remaining production checks and operator decision, including disk reserves, retry and rollback. Remove temporary experiments. Run all local CPU groups, native and offline checks on the installed build, review the diff and publish to the existing PR. Stop before full migration.
+
+T200 precedes the design and timing decisions. T201–T203 can use
+independent files. Start each change with a failing or differential check.
+Finish T204–T205 before T206. Keep builds, correctness checks and all
+other workloads outside timed trials. T207 closes only this local phase.

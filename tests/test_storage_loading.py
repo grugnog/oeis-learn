@@ -347,7 +347,7 @@ def test_parquet_donor_reads_only_the_matching_selection(stopped_publication, tm
                 history = retained.selection_history(raw, proposal, reader, binding=data["binding"])
                 assert history == data["history"] and history["original"] is data["binding"]
                 history["trace"].append("caller mutation")
-            assert reads == [(g, ["ordinal", "identity", "selection"]) for g in (0, 0, 1, 0, 0)]
+            assert reads == [(g, ["ordinal", "identity", "selection"]) for g in (0, 0, 1)]
 
         # Repair without a bound donor and verification still use the complete record.
         assert retained.selection_history(raw, proposal, reader) == data["history"]
@@ -394,8 +394,55 @@ def test_parquet_donor_reads_only_the_matching_selection(stopped_publication, tm
         monkeypatch.setattr(pq.ParquetFile, "read_row_group", damaged)
         for encoded in (None, b"{}", b"[1,[]]", b"[{},null]", b'[{},["guest"]]',
                         b'[{},["original","original"]]', b'[{"original":null},["original"]]'):
+            live.groups.close()
             with pytest.raises(ValueError):
                 select(2)
+
+
+def test_donor_projection_budget_and_eviction(stopped_publication, tmp_path, monkeypatch):
+    pq = pytest.importorskip("pyarrow.parquet")
+    from oeis_learn import evidence_parquet, evidence_store as store
+
+    old = stopped_publication
+    root = tmp_path/"columnar"
+    report = store.prepare(old.state, old.catalog, root, layout="parquet", rows=1, shard_groups=5)
+    with store.Reader(root, report["digest"]) as reader:
+        records = list(reader.records())
+        reads = []
+        read = pq.ParquetFile.read_row_group
+
+        def observe(image, group, **kwargs):
+            table = read(image, group, **kwargs)
+            reads.append((group, table.get_total_buffer_size()))
+            return table
+
+        def select(n):
+            _, data, _, (_, proposal) = records[n-1]
+            assert reader.selection(n, proposal, data["binding"]) == data["history"]
+
+        monkeypatch.setattr(pq.ParquetFile, "read_row_group", observe)
+        for n in (1, 2, 1, 2):
+            select(n)
+        assert [g for g, _ in reads] == [0, 1]
+        reader.groups.close()
+        with monkeypatch.context() as m:
+            m.setattr(evidence_parquet, "SELECTION_GROUPS", 2)
+            reads.clear()
+            for n in (1, 2, 1, 4, 1, 2):
+                select(n)
+            assert [g for g, _ in reads] == [0, 1, 3, 1]
+        reader.groups.close()
+        monkeypatch.setattr(evidence_parquet, "SELECTION_BYTES", max(n for _, n in reads))
+        reads.clear()
+        for n in (1, 1, 2, 2, 1):
+            select(n)
+        assert [g for g, _ in reads] == [0, 1, 0]
+        reader.groups.close()
+        monkeypatch.setattr(evidence_parquet, "SELECTION_BYTES", 1)
+        reads.clear()
+        select(1)
+        select(1)
+        assert len(reads) == 2
 
 
 def test_parquet_donor_reuses_only_recent_unchanged_shards(stopped_publication, tmp_path, monkeypatch):
@@ -423,8 +470,8 @@ def test_parquet_donor_reuses_only_recent_unchanged_shards(stopped_publication, 
 
         for ordinal in (1, 2, 1, 4):
             select(ordinal)
-        first, second, again, fourth = images
-        assert first is again and second.closed and not first.closed and not fourth.closed
+        first, second, fourth = images
+        assert second.closed and not first.closed and not fourth.closed
         with store.Reader.bind(reader.db, reader) as rebound:
             select(1, rebound)
             assert images[-1] is not first

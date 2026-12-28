@@ -54,6 +54,28 @@ alongside Phase 1. The existing controls below remain usable for their
 stated purpose. Recheck any decision that used the expanded archive as
 a storage baseline.
 
+## Phase 15 — Preparing the sharded candidate
+
+The [workstation results](results.md#reconciliation-of-the-two-workstation-reviews)
+favor compact SQLite on repeated synthetic discovery bytes and the
+hybrid on diverse real histories and whole-installation size. Proceed
+with immutable Parquet history as the leading candidate. Keep active
+state and transactional ownership in SQLite. Use the compact SQLite
+writer as a control. The comparison cannot approve conversion.
+
+* Separate the [sensitivity to reuse](capacity.md#phase-15--sensitivity-to-reuse-in-the-stopped-archive)
+  from the actual volume reserve. Count staging, rollback, both saves
+  and transient allocations independently.
+* Count historical reads during real CPU edits and learning. Check cold
+  operations separately. Investigate bounded reuse within an authenticated
+  reader before adding a second persisted representation for donors.
+* Vary groups per shard at a fixed 128 rows per group. Test committed
+  prefix recovery, incomplete shards and independent rollback. Profile
+  the complete ordered verification and stage restoration passes before
+  optimizing them. Repeat the same control checks after each change.
+* Keep T022 and the production release conditions unchanged. The operator
+  must review the multi-day scenarios before scheduling the full migration.
+
 ## Phase 13 — Sharded history and incremental training
 
 Keep mutable support, training, exact occurrence keys and checkpoint control

@@ -11,6 +11,7 @@ import time
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import chain
 from pathlib import Path
 
@@ -277,6 +278,9 @@ def _legacy_events(source, *, pages=None, batch_size=128):
 def _legacy_records(source, pages, batch_size):
     generation, revision = source.receipt["generation"], source.receipt["catalog_revision"]
     reader = format6.DirectReader(source.db, revision)
+    # Identical fitted programs recur across recipients. Only a successful
+    # reconstruction of these exact inputs can be reused within this pass.
+    validate = lru_cache(maxsize=128)(_native.validate_frozen)
     if pages is None:
         rows = source.db.execute(format6.DIRECT_EVENTS, (generation, revision, generation))
     members = 0
@@ -294,7 +298,16 @@ def _legacy_records(source, pages, batch_size):
             members += representative
             wasm, assignment = reader.raw[wasm_id], payload["assignment"]
             rules, guest, guest_id = reader.assets(rule)
-            _native.validate_frozen(structure, assignment, wasm, payload["literals"])
+            literals = payload["literals"]
+            if (type(assignment) is not list or type(literals) is not list
+                    or not all(type(x) is str for x in chain(assignment, literals))):
+                raise ValueError("invalid archived assignment or literals")
+            # Oversized programs still validate, without pinning their bytes
+            # for the lifetime of the source cursor.
+            if len(wasm) + len(structure) + sum(map(len, chain(assignment, literals))) <= 64 << 10:
+                validate(structure, tuple(assignment), wasm, tuple(literals))
+            else:
+                _native.validate_frozen(structure, assignment, wasm, literals)
             if json.loads(_native.tokens(structure)) != payload["target"]:
                 raise ValueError("incompatible archived target")
             binding = dict(structure=structure, assignment=assignment, executable=dict(
@@ -986,16 +999,28 @@ def _retained(source, stage, progress):
     progress.update(copied, total, unit="bytes", final=True)
 
 
-def _compatible(path, report):
+def _compatible(path, report, progress):
     marker = path / "migration.json"
     if (path.is_symlink() or marker.is_symlink() or not marker.is_file()
             or marker.read_bytes() != encode(report)):
         raise ValueError("incompatible migration destination")
     for relative, expected in report["rollback"]["assets"].items():
         retained = path / "history" / f'epoch-{report["source"]["epoch"]}' / relative
-        if (not retained.resolve().is_relative_to(path) or retained.is_symlink()
-                or state.RecoveryPoints.digest(retained) != expected):
+        if (not retained.is_relative_to(path) or retained.resolve() != retained or not retained.is_file()
+                or retained.stat().st_nlink != 1 or state.RecoveryPoints.digest(retained) != expected):
             raise ValueError("damaged retained migration evidence")
+    # A retry can find a private installation left before the fresh restore
+    # or a published one left after rename. Neither copy has the stage's
+    # file digests. Bind its own work image and cold groups to the approval.
+    with _read(path, progress) as saved:
+        if saved.receipt["generation"] != 1:
+            raise ValueError("migration destination has advanced")
+        if ((saved.evidence.report if saved.evidence else None) != report.get("storage", {}).get("inventory")
+                or saved.publisher.verify() != report["expected"]["roots"]
+                or _continuation(saved.bundle) != report["expected"]["continuation"]):
+            raise ValueError("changed migration destination")
+        if saved.evidence is not None:
+            saved.evidence.verify()
 
 
 def _install(source, catalog, staged, destination, report, progress):
@@ -1004,17 +1029,10 @@ def _install(source, catalog, staged, destination, report, progress):
     partial = destination.with_name("." + destination.name + ".migrating")
     with locked_directory(destination.parent) as directory:
         if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
-            _compatible(destination, report)
-            with _read(destination, progress) as saved:
-                if saved.receipt["generation"] != 1:
-                    raise ValueError("migration destination has advanced")
-                if ((saved.evidence.report if saved.evidence else None) != report.get("storage", {}).get("inventory")
-                        or saved.publisher.verify() != report["expected"]["roots"]
-                        or _continuation(saved.bundle) != report["expected"]["continuation"]):
-                    raise ValueError("changed migration destination")
+            _compatible(destination, report, progress)
             return report["expected"]
         if partial.exists() or partial.is_symlink():
-            _compatible(partial, report)
+            _compatible(partial, report, progress)
         elif staged is None:
             return None
         else:

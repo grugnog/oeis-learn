@@ -215,8 +215,11 @@ def build(source, target, stage, context, settings, progress, workers, resume, f
     progress.begin("verify_publication", events=report["events"], last_committed_ordinal=report["events"])
     check = Publication(target.db, target, progress)
     originals = store._inputs(source, target)
-    total, blocks, chain = store._verify(target.db, root, report["layout"], pins, report["shard_groups"],
-                                         inputs=originals, target=target, sink=check)
+    # Use a fresh, bounded cache for this independent pass. No validation
+    # result from preparation may carry over to the copied publication.
+    with evidence.binding_cache():
+        total, blocks, chain = store._verify(target.db, root, report["layout"], pins, report["shard_groups"],
+                                             inputs=originals, target=target, sink=check)
     check.validate_cut(total)
     if (next(originals, None) is not None or check.previous != sink.previous
             or (total, blocks, chain.hex()) != (report["events"], report["blocks"], report["chain"])):
