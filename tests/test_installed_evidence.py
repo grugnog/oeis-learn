@@ -42,6 +42,16 @@ def test_occurrence_chain_retains_exact_json_framing():
         assert evidence_store._advance(previous, encode(record), extra) == expected
 
 
+def test_repeated_layout_must_still_match_independent_source(stopped_publication, tmp_path):
+    old = stopped_publication
+    wrong = _native.pack_positions(b'["-1","0","1"]')
+    with patch.object(_native, "pack_positions", return_value=wrong):
+        with pytest.raises(ValueError, match="source and committed event disagree"):
+            migration.migrate(old.state, old.catalog, tmp_path/"installed", stage=tmp_path/"stage",
+                              layout="sqlite", rows=2, shard_groups=2)
+    assert not (tmp_path/"stage").exists()
+
+
 @pytest.mark.parametrize("layout", ["sqlite", "parquet"])
 def test_bad_receipt_cannot_be_published_or_resumed(stopped_publication, tmp_path, layout):
     if layout == "parquet":

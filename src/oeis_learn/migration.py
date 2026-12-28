@@ -73,6 +73,8 @@ def _format6(root, stack, progress=None):
     count, maximum = db.execute("SELECT count(*),max(id) FROM generations").fetchone()
     if count != maximum or count != generation or filename != f"generation-{generation:08d}.pt":
         raise ValueError("incomplete format-6 save, restore it with its producing revision first")
+    if progress and progress.guard:
+        progress.guard.check("source_load", {"python_temp": (root / filename).stat().st_size})
     bundle = format6.load_checkpoint(root / filename, receipt["checkpoint_digest"])
     source = Source(root, db, dict(receipt, archive_format=6, epoch=0), bundle, summary, {})
     _asset(source, "archive.sqlite", progress)
@@ -86,11 +88,15 @@ def _format6(root, stack, progress=None):
             or any(bundle.get(key) != summary.get(key) for key in ("clean_source", "rebuild_source"))):
         raise ValueError("incompatible format-6 checkpoint or summary")
     format6.validate_members(db, generation)
+    if progress:
+        progress.begin("validate_order")
     format6.validate_order(db, generation, bundle)
     manifest = db.execute("SELECT digest FROM qualification_manifests WHERE generation=?", (generation,)).fetchone()
     if membership != bundle["membership_digest"] or manifest != (bundle["qualification_membership"],):
         raise ValueError("incompatible saved discovery or qualification membership")
     if summary.get("training_seal"):
+        if progress:
+            progress.begin("validate_training")
         rows = _native.training_seal(db)
         seal = hashlib.sha256(f'{format6.TRAINING_VERSION}/{receipt["checkpoint_digest"]}/{rows}'.encode())
         if seal.hexdigest() != summary["training_seal"]:
@@ -235,6 +241,8 @@ def _read(root, progress=None, *, template_count=None):
         raise ValueError("mixed archive formats in stopped source")
     with archive_reader.stopped(root, current=current), ExitStack() as stack:
         source = _current(root, stack, progress) if current else _format6(root, stack, progress)
+        if progress:
+            progress.begin("validate_references")
         if source.db.execute("PRAGMA foreign_key_check").fetchone():
             raise ValueError("broken archived reference")
         saved = source.bundle["learner"]
@@ -249,6 +257,8 @@ def _read(root, progress=None, *, template_count=None):
         saved = source.bundle["random_proposals"]
         observer = novelty.Novelty.restore(saved, source.summary.get("random_proposals"))
         if observer.variety is None:
+            if progress:
+                progress.begin("validate_templates")
             seed = _native.TemplateVariety(observer.period) if template_count else None
             novelty.verify_templates(saved, source.db, source.receipt["generation"], seed=seed)
             if seed is not None:
@@ -1081,7 +1091,12 @@ def _predecessor(source, supplied, destination):
 def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_transfer=None,
             previous_catalog=None, workers=None, progress=False, stage=None, estimate=False, reserve_bytes=0,
             layout=None, resume=False, rows=None, shard_groups=None, fault=lambda point: None,
-            template_count=None):
+            template_count=None, check_inputs=None, inspect_only=False):
+    """Check optional operator pins under the same locks as the requested operation."""
+    if inspect_only and (digest is None or stage is None):
+        raise ValueError("inspection requires a sealed stage digest")
+    if check_inputs is not None and stage is None:
+        raise ValueError("input pins require a staged migration")
     if template_count is not None:
         if template_count != "estimated" or stage is None:
             raise ValueError("estimated template reporting requires a staged migration")
@@ -1089,8 +1104,7 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
             layout = layout or "sqlite"
     if resume and layout is None:
         layout = "sqlite"
-    # Compact stages are exercised only by the isolated CPU comparison. An
-    # approved stage supplies its own geometry and need not repeat these options.
+    # An approved stage supplies its own geometry and need not repeat these options.
     if (layout is not None and (layout not in ("sqlite", "parquet") or not stage)
             or resume and (estimate or digest is not None)
             or any(x is not None and (not layout or type(x) is not int or not 1 <= x < 2**63)
@@ -1127,6 +1141,8 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
             _installed_assets(source, verify=False)
         capacity_options = dict(staged=stage is not None, layout=layout, rows=rows, shard_groups=shard_groups)
         if estimate:
+            if check_inputs is not None:
+                check_inputs(source, migration_stage.pins(source, catalog, progress))
             progress.begin("estimate")
             forecast = migration_capacity.assess(source, catalog, guard, **capacity_options)
             if source.reporting:
@@ -1151,7 +1167,7 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
                 if forecast["conversion"] == "insufficient":
                     raise ValueError("insufficient space for staged conversion, run --estimate for device limits")
                 stage.parent.mkdir(parents=True, exist_ok=True)
-        if digest is not None:
+        if digest is not None and not inspect_only:
             destination.parent.mkdir(parents=True, exist_ok=True)
         reuse = stage is not None and digest is not None
         if reuse:
@@ -1161,6 +1177,10 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
             if any(value is not None and report.get("storage", {}).get(name) != value
                    for name, value in (("layout", layout), ("rows", rows), ("shard_groups", shard_groups))):
                 raise ValueError("incompatible approved evidence layout")
+            if check_inputs is not None:
+                check_inputs(source, report["stage"]["catalogs"])
+            if inspect_only:
+                return report
             _check_approval(report, digest)
             # Retry a completed or interrupted activation before copying work.
             installed = _install(source, catalog, None, destination, report, progress)
@@ -1169,6 +1189,8 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
                 return dict(report, reconciled=installed)
         elif stage is not None:
             catalogs = migration_stage.pins(source, catalog, progress)
+            if check_inputs is not None:
+                check_inputs(source, catalogs)
         parent = destination.parent if digest is not None else stage.parent if stage else None
         directory = stack.enter_context(tempfile.TemporaryDirectory(dir=parent))
         work = Path(directory) / "import"

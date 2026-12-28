@@ -1,0 +1,244 @@
+"""Exercise the operator boundary on stopped disposable format-6 saves."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import zipfile
+from contextlib import closing
+
+import pytest
+
+from oeis_learn import migration, migration_capacity
+from scripts import migrate_storage as operator
+
+
+@pytest.fixture
+def run(stopped_publication, tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow.parquet")
+    old = stopped_publication
+    work = tmp_path/"work"
+    work.mkdir()
+    monkeypatch.setattr(operator, "_build", lambda: dict(build=dict(revision="test"), image="sha256:test",
+                                                         pyarrow="27"))
+
+    def call(action="preflight", digest=None, **options):
+        return operator.run(action, old.state, old.catalog, work, digest=digest, **options)
+
+    return call
+
+
+def snapshot(path):
+    return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in path.rglob("*") if p.is_file()}
+
+
+def test_read_only_preflight(run, stopped_publication, tmp_path, monkeypatch):
+    old = stopped_publication
+    before = snapshot(old.state), snapshot(old.catalog)
+    monkeypatch.setattr(migration, "CurrentArchive", lambda *a, **kw: pytest.fail("created target"))
+    monkeypatch.setattr(migration, "_prepare", lambda *a, **kw: pytest.fail("started conversion"))
+    report = run()
+    assert report["operation"] == "preflight" and "digest" not in report
+    assert report["capacity"]["sample"]["events"] == 5
+    assert sum(report["capacity"]["source_bytes"].values()) == report["capacity"]["rollback_bytes"]
+    assert report["capacity"]["conversion"] == "unknown"
+    assert report["capacity"]["training"]["status"] == "unknown"
+    assert report["settings"] == dict(layout="parquet", rows=128, shard_groups=8, workers=1)
+    assert len(report["publication"]) == 64
+    assert report["files"]["shards"] == 1
+    assert report["duration"]["upper_bound_hours"] is None
+    work = tmp_path/"work"
+    assert {f.name for f in work.iterdir()} == {"preflight-pins.json", "review.zip"}
+    with zipfile.ZipFile(work/"review.zip") as review:
+        assert review.namelist() == ["preflight.json"]
+        data = review.read("preflight.json")
+        assert json.loads(data) == report
+        for private in (str(old.state), str(old.catalog), "checkpoint_digest", "run_id", "source_revision"):
+            assert private.encode() not in data
+    assert before == (snapshot(old.state), snapshot(old.catalog))
+    with pytest.raises(ValueError, match="fresh"):
+        run()
+
+
+def test_resumable_preparation_and_separate_install(run, stopped_publication, tmp_path, monkeypatch, capsys):
+    old = stopped_publication
+    before = snapshot(old.state), snapshot(old.catalog)
+    work = tmp_path/"work"
+    stage, new = work/"stage", work/"new"
+    with pytest.raises(ValueError, match="preflight"):
+        run("prepare")
+    report = run()
+    device, = (v for v in report["capacity"]["volumes"].values() if "work" in v["roles"])
+    reserve = device["reserve"]
+    # Retry after a near-full disk must preserve the original absolute reserve.
+    with monkeypatch.context() as m:
+        m.setattr(migration_capacity, "available", lambda path: reserve+1)
+        with pytest.raises(ValueError, match="insufficient space"):
+            run("prepare")
+    assert not stage.exists() and not new.exists()
+
+    original = migration.migrate
+
+    def interrupt(point):
+        if point == "committed":
+            raise InterruptedError("cut after commit")
+
+    with monkeypatch.context() as m:
+        m.setattr(migration, "migrate", lambda *a, **k: original(*a, fault=interrupt, **k))
+        with pytest.raises(InterruptedError, match="cut after commit"):
+            run("prepare")
+    assert (work/".stage.preparing"/"owner").is_file()
+    assert not new.exists()
+    with monkeypatch.context() as m:
+        m.setattr(operator, "_build", lambda: dict(build=dict(revision="changed"), image="sha256:test",
+                                                  pyarrow="27"))
+        with pytest.raises(ValueError, match="preflight"):
+            run("prepare")
+    prepared = run("prepare", progress=True)
+    rows = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.startswith("{")]
+    for phase in ("checking_committed_blocks", "verify_publication"):
+        assert any(r["phase"] == phase and r.get("events") == r.get("total_events") == 5 for r in rows)
+    assert prepared["resumed"] and not new.exists()
+    digest = prepared["digest"]
+    assert digest == json.loads((stage/"preview.json").read_bytes())["digest"]
+    assert run("prepare")["digest"] == digest
+    assert not new.exists()
+    for wrong in (None, "", "0"*64):
+        with pytest.raises(ValueError, match="digest"):
+            run("apply", wrong)
+    shard, = (stage/"shards").glob("*.parquet")
+    data = shard.read_bytes()
+    shard.write_bytes(data[:-1])
+    for action, arg in (("prepare", None), ("apply", digest)):
+        with pytest.raises(ValueError, match="damaged"):
+            run(action, arg)
+    assert not new.exists()
+    shard.write_bytes(data)
+    assert run("apply", digest)["operation"] == "installed"
+    assert run("apply", digest)["digest"] == digest
+    rollback = new/"history"/"epoch-0"/"archive.sqlite"
+    assert rollback.read_bytes() == (old.state/"archive.sqlite").read_bytes()
+    assert not rollback.samefile(old.state/"archive.sqlite")
+    assert before == (snapshot(old.state), snapshot(old.catalog))
+
+
+def test_migration_requires_unchanged_inputs(run, stopped_publication, tmp_path):
+    old = stopped_publication
+    work = tmp_path/"work"
+    with (old.state/"writer.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(ValueError, match="stopped"):
+            run()
+    assert not (work/"preflight-pins.json").exists()
+    run()
+    (work/"stage").symlink_to(old.state)
+    with pytest.raises(ValueError, match="indirect"):
+        run("prepare")
+    (work/"stage").unlink()
+    (work/"new").mkdir()
+    with pytest.raises(ValueError, match="destination"):
+        run("prepare")
+    (work/"new").rmdir()
+    # Harmless whitespace changes the authenticated bytes of the catalog.
+    with (old.catalog/"snapshot.json").open("a") as stream:
+        stream.write(" ")
+    with pytest.raises(ValueError, match="preflight"):
+        run("prepare")
+    assert not (work/".stage.preparing").exists()
+
+
+def test_operator_pressure_is_reported_without_authority(run, monkeypatch, tmp_path):
+    monkeypatch.setattr(migration_capacity, "blockers", lambda source: {"drain_loop_probes": 1})
+    report = run()
+    assert report["capacity"]["blockers"] == {"drain_loop_probes": 1}
+    assert not (tmp_path/"work"/"preflight-pins.json").exists()
+    with pytest.raises(ValueError, match="preflight"):
+        run("prepare")
+
+
+def test_operator_rejects_changed_rollback_even_with_matching_receipt(run, stopped_publication, tmp_path):
+    run()
+    # Changing user metadata in a valid database keeps the publication identity.
+    # The independent archive digest must still prevent reusing the preflight.
+    with closing(sqlite3.connect(stopped_publication.state/"archive.sqlite")) as db:
+        db.execute("PRAGMA application_id=37")
+    with pytest.raises(ValueError, match="preflight"):
+        run("prepare")
+    assert not (tmp_path/"work"/".stage.preparing").exists()
+
+
+def test_failed_preflight_keeps_only_aggregate_failure_context(tmp_path):
+    try:
+        raise ValueError("private raw evidence")
+    except ValueError as error:
+        operator.failure_review(tmp_path, error, "validate_membership")
+    with zipfile.ZipFile(tmp_path/"review.zip") as archive:
+        data = archive.read("status.json")
+        assert b"private raw evidence" not in data
+        assert json.loads(data)["phase"] == "validate_membership"
+        assert json.loads(data)["error"] == "ValueError"
+
+
+def test_launcher_uses_private_cpu_volume_and_read_only_inputs(tmp_path):
+    repo = Path(__file__).resolve().parents[1]
+    state, catalog = tmp_path/"oeis-state", tmp_path/"managed catalog"
+    for folder, names in ((state, ["archive.sqlite", "writer.lock"]),
+                          (catalog, ["inventory.sqlite", "snapshot.json"])):
+        folder.mkdir()
+        for name in names:
+            (folder/name).touch()
+    (state/"launch.json").write_text(json.dumps(dict(state=str(state), history=str(state/"history"),
+                                                     catalog=str(catalog))))
+    podman = tmp_path/"podman"
+    podman.write_text("""#!/bin/bash
+echo "$*" >> "$HOME/calls"
+case "$1" in
+  image) if [[ $4 == *Id* ]]; then echo sha256:abc; else echo "$REV"; fi ;;
+  run) echo '{"phase":"validate_source"}'; exit 17 ;;
+  *) exit 2 ;;
+esac
+""")
+    podman.chmod(0o755)
+    env = dict(os.environ, HOME=str(tmp_path), PATH=f"{tmp_path}:{os.environ['PATH']}",
+               REV=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=repo).strip())
+    env = {k: v for k, v in env.items() if not k.startswith("OEIS_")}
+
+    def invoke(*args, **updates):
+        return subprocess.run(["bash", str(repo/"scripts/migrate-storage.sh"), *args], cwd=tmp_path,
+                              capture_output=True, text=True, env={**env, **updates}, timeout=15)
+
+    assert invoke("--apply", str(tmp_path)).returncode
+    assert invoke("--preflight", OEIS_STORAGE_ROOT=str(state)).returncode
+    assert invoke("--prepare", str(state)).returncode
+    with (state/"writer.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert invoke("--preflight").returncode
+    assert not (tmp_path/"calls").exists()
+    proc = invoke("--preflight")
+    assert proc.returncode == 17, proc.stderr
+    work, = tmp_path.glob("oeis-migration.*")
+    cmd, = (s for s in (tmp_path/"calls").read_text().splitlines() if s.startswith("run "))
+    assert "--network=none" in cmd and "--device" not in cmd
+    assert f"src={state},dst=/source,readonly" in cmd and f"src={catalog},dst=/catalog,readonly" in cmd
+    assert "dst=/state" not in cmd and f"src={work},dst=/out" in cmd
+    assert "scripts.migrate_storage" in cmd and "preflight" in cmd and "apply" not in cmd
+    assert "TMPDIR=/out" in cmd and "SQLITE_TMPDIR=/out" in cmd
+    assert "validate_source" in proc.stdout
+    assert (work/"review.zip").is_file()
+    with zipfile.ZipFile(work/"review.zip") as archive:
+        assert json.loads(archive.read("status.json"))["exit"] == 17
+    # Only the real guest authenticates the pins. Exercise host routing
+    # with a stand-in marker and a digest supplied by the operator.
+    assert invoke("--prepare", str(work)).returncode == 2
+    (work/"preflight-pins.json").write_text("{}")
+    with (work/"operator.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert invoke("--prepare", str(work)).returncode == 1
+    assert invoke("--apply", str(work), "no").returncode == 2
+    assert invoke("--prepare", str(work)).returncode == 17
+    assert invoke("--apply", str(work), "b"*64).returncode == 17
+    runs = [line for line in (tmp_path/"calls").read_text().splitlines() if line.startswith("run ")]
+    assert len(runs) == 3 and runs[1].endswith("scripts.migrate_storage prepare")
+    assert runs[2].endswith("scripts.migrate_storage apply " + "b"*64)

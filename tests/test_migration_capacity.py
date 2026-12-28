@@ -70,32 +70,80 @@ def test_compact_estimate_prices_requested_stage_without_building_it(stopped_pub
 
 
 def test_compact_estimate_charges_reuse_and_partial_groups_independently():
-    # Same 689 results on the nested 3bea6980 cuts. Each count comes from
-    # the installed image's own page inventory including secondary indexes.
+    # Keep the earlier 3bea6980 image as a check outside the new fit.
     inputs = dict(events=1724, results=689, templates=2003, rollback=14_884_864,
-                  learner=3_526_656, prompts=729_088)
+                  learner=3_526_656, prompts=729_088, shard_groups=2)
     sqlite = capacity.compact_scenario("sqlite", **inputs)
     hybrid = capacity.compact_scenario("parquet", **inputs)
     for case, image, indexes in ((sqlite, 5_738_496, 983_040), (hybrid, 2_789_376, 811_008)):
         sizes = case["bytes"]
-        assert sizes["image"] == image and sizes["indexes"] == indexes
+        assert sizes["image"] == pytest.approx(image, rel=.10)
+        assert sizes["indexes"] == pytest.approx(indexes, rel=.10)
         assert case["groups"] == 14 and case["last_group_rows"] == 60
-        assert sizes["stage"] > image + sizes["segments"] + inputs["learner"]
+        assert sizes["stage"] > sizes["image"] + sizes["segments"] + inputs["learner"]
         assert sizes["after_install"] == sizes["stage"] + sizes["installed"]
         assert sizes["after_save"] > sizes["after_install"] + sizes["recovery"]
-        assert sizes["both_recoveries"] >= 2*(image + sizes["segments"] + inputs["learner"])
-        assert sizes["working"] == image + 98_304
-        assert case["phases"]["seal"] == dict(preview=image+sizes["segments"], stage=sizes["stage"])
+        assert sizes["both_recoveries"] >= 2*sizes["recovery"]
+        assert sizes["working"] == sizes["image"] + 98_304
+        assert case["phases"]["seal"] == dict(preview=sizes["image"]+sizes["segments"], stage=sizes["stage"])
         assert sum(case["phases"]["next_save"].values()) == sizes["after_save"] + sizes["journal"]
         stress = capacity.compact_scenario(case["layout"], low_sharing=True, **inputs)
-        assert stress["results"] == 1724 and stress["bytes"]["image"] > image
+        assert stress["results"] == 1724 and stress["bytes"]["image"] > sizes["image"]
     assert sqlite["shards"] == sqlite["bytes"]["segments"] == 0
     assert hybrid["shards"] == 7 and hybrid["bytes"]["segments"] >= 552_927
-    partial = capacity.compact_scenario("parquet", group_rows=64, shard_groups=8, **inputs)
+    partial = capacity.compact_scenario("parquet", group_rows=64, **dict(inputs, shard_groups=8))
     assert partial["groups"] == 27 and partial["last_group_rows"] == 60
     assert partial["shards"] == 4 and partial["last_shard_groups"] == 3
     assert partial["bytes"]["segments"] > hybrid["bytes"]["segments"]
     assert all(v["status"] == "unknown" for v in (sqlite, hybrid, partial))
+
+
+@pytest.mark.parametrize("layout,events,tables,indexes,discovery,retained,peak", [
+    ("sqlite",  9_061,  5_826, 1_227, 30_724_096, 206_917_632, 206_639_104),
+    ("parquet", 9_061,  2_918, 1_006, 19_709_952, 159_764_480, 159_764_480),
+    ("sqlite", 18_122, 11_135, 1_891, 57_057_280, 376_307_712, 376_029_184),
+    ("parquet", 18_122, 4_047, 1_434, 30_535_680, 263_184_384, 262_905_856),
+])
+def test_compact_projection_against_nested_workstation_cuts(layout, events, tables, indexes,
+                                                            discovery, retained, peak):
+    # Allocated bytes from 5d47f928. The installed table inventory includes
+    # its secondary indexes, the migration receipt lists each shard twice.
+    templates, rollback, prompts = ((10_525, 66_306_048, 3_284_992) if events == 9_061 else
+                                    (21_048, 126_615_552, 5_156_864))
+    case = capacity.compact_scenario(layout, events=events, results=5_077, templates=templates,
+                                     rollback=rollback, learner=3_526_656, prompts=prompts, shard_groups=2)
+    sizes = case["bytes"]
+    assert sizes["tables"] == 4096*tables and sizes["indexes"] == 4096*indexes
+    assert sizes["template_keys"] == 4096*(121 if events == 9_061 else 239)
+    manifest = 0 if layout == "sqlite" else (8192 if events == 9_061 else 16384)
+    assert sizes["stage"] == sizes["recovery"] + prompts + manifest
+    assert sizes["other"] == 81_920 + manifest
+    assert sizes["image"] + sizes["segments"] + sizes["marker"] == pytest.approx(discovery, rel=.025)
+    assert sizes["after_save"] == pytest.approx(retained, rel=.01)
+    through = max(sum(v.values()) for k, v in case["phases"].items() if k not in ("rotation", "maintenance"))
+    assert through >= peak and case["status"] == "unknown"
+    assert not case["reuse_extrapolated"]
+
+
+def test_workstation_census_preserves_uncertainty_across_geometry_and_skew():
+    population = dict(events=29_970_545, results=3_540_593, templates=34_837_741, rollback=70_439_096_438,
+                      learner=1_666_435_641, prompts=2_130_874_368)
+    comparison = capacity.compact_scenario("parquet", **population, shard_groups=2)
+    operator = capacity.compact_scenario("parquet", **population, shard_groups=8)
+    stress = capacity.compact_scenario("parquet", **population, shard_groups=8, low_sharing=True)
+    assert operator["groups"] == comparison["groups"] == 234_145
+    assert operator["shards"] == 29_269 and comparison["shards"] == 117_073
+    assert operator["last_group_rows"] == 113 and operator["last_shard_groups"] == 1
+    for field in ("inventory", "after_save"):
+        assert operator["bytes"][field] < comparison["bytes"][field]
+    assert operator["bytes"]["segments"] <= comparison["bytes"]["segments"]
+    margin = 439_933_403_136 - 43_993_340_314
+    assert sum(operator["phases"]["restore"].values()) < margin < sum(stress["phases"]["restore"].values())
+    assert operator["reuse_extrapolated"] and operator["status"] == stress["status"] == "unknown"
+    many_keys = capacity.compact_scenario("parquet", **dict(population, templates=2*population["templates"]),
+                                          shard_groups=8)
+    assert many_keys["bytes"]["tables"] == operator["bytes"]["tables"]
+    assert many_keys["bytes"]["template_keys"] > operator["bytes"]["template_keys"]
 
 
 def test_compact_estimate_routes_scratch_and_only_fails_on_definite_shortage(stopped_publication, tmp_path):

@@ -131,6 +131,35 @@ def test_census_mix_changes_occurrences_and_results_independently():
     assert expected["next_save_growth"] == 310
 
 
+def test_census_mix_replaces_sample_rollback_and_all_test_learners():
+    cases = _forecast_pair()
+    population = dict(events=40, results=5, learner=1_000, rollback=6_000)
+    samples = {"spread": {"population": population}}
+    plan = storage_workstation._forecast(cases, target=40, target_results=5, samples=samples)["sqlite"]
+    mix = plan["census_mix"]
+    assert mix["per_event_bytes"]["rollback"] == mix["per_result_bytes"]["rollback"] == 0
+    assert mix["fixed_bytes"]["rollback"] == 6_000
+    assert mix["fixed_bytes"]["after_save"] == 6_000+3*1_000
+    expected = mix["retained_bytes"]
+    assert expected["discovery"] == 210 and expected["stage"] == 1_250
+    assert expected["rollback"] == 6_000 and expected["first_recovery"] == 1_210
+    assert expected["both_recoveries"] == 2_420
+    assert expected["after_install"] == 1_250+6_000+1_210+120
+    assert expected["after_save"] == 1_250+6_000+2_420+120
+    assert expected["next_save_growth"] == 1_210
+    assert plan["cuts"]["reuse"]["retained_bytes"]["rollback"] == 118
+    assert plan["fit"] == "unknown" and plan["peak_upper_bytes"] is None
+
+
+@pytest.mark.parametrize("change", [dict(events=39), dict(results=4), dict(learner=None),
+                                    dict(rollback=999), dict(learner=True)])
+def test_census_mix_rejects_incomplete_or_unrelated_population(change):
+    population = dict(events=40, results=5, learner=1_000, rollback=6_000) | change
+    plan = storage_workstation._forecast(_forecast_pair(), target=40, target_results=5,
+                                         samples={"spread": {"population": population}})["sqlite"]
+    assert plan["census_mix"] is None and plan["fit"] == "unknown"
+
+
 def test_missing_or_incompatible_cuts_keep_full_volume_unknown():
     cases = _forecast_pair()
     row = cases["reuse"]["arms"]["sqlite"]

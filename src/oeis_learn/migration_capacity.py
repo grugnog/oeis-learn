@@ -366,29 +366,32 @@ def _ceil(n, d):
     return (n+d-1)//d
 
 
+# At 5d47f928 both cuts retained the same results. The second doubled
+# event count by adding siblings. See capacity.md for the page inventory.
+_SPREAD, _SHARED = 9_061, 5_077
+
+
 def _compact_pages(layout, events, results, templates, groups, shards):
-    """Installed dbstat pages on the two 3bea6980 cuts. See capacity.md."""
+    """Project the installed tables and secondary indexes separately."""
     def project(roots, spread, siblings):
-        # Adding 862 siblings at constant result count gives an occurrence
-        # slope. Remove the fixed pages before assigning the rest to results.
         delta = siblings - spread
         residual = spread - roots - delta
-        return roots + _ceil(delta*events*689 + residual*results*862, 862*689)
+        return roots + _ceil(delta*events*_SHARED + residual*results*_SPREAD, _SPREAD*_SHARED)
 
     # Exclude exact keys, group directory, its index and the embedded file
     # inventory from these projections. Each has its own scaling variable.
     if layout == "sqlite":
-        tables, indexes = project(58, 645, 1078), project(53, 176, 239)
+        tables, indexes = project(58, 5_826, 11_135), project(53, 1_226, 1_890)
     else:
-        tables, indexes = project(58, 381, 458), project(53, 155, 197)
-    # Measured on 3,133 groups and 1,567 files. Inline compressed
-    # payloads add 28 pages per 862 occurrences on the real sibling cut.
+        tables, indexes = project(58, 2_918, 4_047), project(53, 1_005, 1_433)
+    # Retain a root per tree. The 3,133-group control provides the larger
+    # directory and inventory. At 142 groups inline payloads cost 662−5 pages.
     indexes += max(1, _ceil(11*groups, 3133))
-    blocks = max(1, _ceil(76*groups, 3133))
-    if layout == "sqlite" and events:
-        blocks += 2 + _ceil(28*events, 862)
+    blocks = 1 + _ceil(75*groups, 3133)
+    if layout == "sqlite":
+        blocks += _ceil(657*events, 2*_SPREAD)
     pages = dict(tables=tables, indexes=indexes, group_table=blocks,
-                 template_keys=max(1, _ceil(23*templates, 2003)), inventory=max(1, _ceil(42*shards, 1567)))
+                 template_keys=1 + _ceil(238*templates, 21_048), inventory=1 + _ceil(41*shards, 1567))
     return {key: value*4096 for key, value in pages.items()}
 
 
@@ -398,12 +401,12 @@ def _segments(events, groups, shards, width, shard_groups, block_size):
         return 0
     # Skeletons with one and two groups in the installed PyArrow schema
     # measured 3,895 and 7,207 bytes. Apportion remaining physical content
-    # of the held-out seven files to rows. No loop over the full archive.
+    # of the larger sibling cut to rows. No loop over the full archive.
     header, metadata = 583, 3312
-    data = 552_927 - 7*header - 14*metadata
+    data = 6_926_019 - 71*header - 142*metadata
 
     def allocated(n, g):
-        length = header + g*metadata + _ceil(n*data, 1724)
+        length = header + g*metadata + _ceil(n*data, 2*_SPREAD)
         return _ceil(length, block_size)*block_size
 
     full = shards-1
@@ -427,6 +430,8 @@ def compact_scenario(layout, *, events, results, templates, rollback, learner, p
                                                        or not int(bool(events)) <= results <= events)):
         raise ValueError("invalid compact capacity inputs")
     unique = events if low_sharing or results is None else results
+    extrapolated = (None if results is None or not events else
+                    not _SPREAD*unique <= events*_SHARED <= 2*_SPREAD*unique)
     groups = _ceil(events, width)
     commits = _ceil(groups, shard_groups)
     shards = commits if layout == "parquet" else 0
@@ -438,16 +443,19 @@ def compact_scenario(layout, *, events, results, templates, rollback, learner, p
     # Each checkpoint has both. Count the marker, sidecars, request inbox,
     # execution/cache files and the measured first-save increase separately.
     marker = 8192
+    # Both preview.json and migration.json carry each shard twice, in the
+    # evidence inventory and in the digest map for the sealed stage.
+    manifest = _ceil(218*shards, block_size)*block_size
     working = image + 98_304
-    other = 81_920
+    other = 81_920 + manifest
     recovery = image + segments + learner + marker
-    stage = image + segments + learner + prompts + marker
+    stage = recovery + prompts + manifest
     installed = rollback + working + prompts + other + recovery
     both = 2*recovery + 106_496
     saved = installed - recovery + both + 106_496 + 180_224
     journal = (2 if low_sharing else 1)*image
     sizes.update(image=image, segments=segments, working=working, learner=learner, prompts=prompts,
-                 marker=marker, other=other, stage=stage, rollback=rollback, recovery=recovery,
+                 marker=marker, manifest=manifest, other=other, stage=stage, rollback=rollback, recovery=recovery,
                  both_recoveries=both, installed=installed, after_install=stage+installed,
                  after_save=stage+saved, journal=journal)
     # Retain the resumable image and its shards until sealing the private
@@ -466,7 +474,8 @@ def compact_scenario(layout, *, events, results, templates, rollback, learner, p
         rotation=dict(stage=stage, work=rotation),
         maintenance=dict(stage=stage, work=rotation+image+learner, python_temp=image))
     return dict(layout=layout, status="unknown", events=events, result_rows=results, results=unique,
-                templates=templates, low_sharing=low_sharing, rows=rows, shard_groups=shard_groups,
+                templates=templates, low_sharing=low_sharing, reuse_extrapolated=extrapolated,
+                rows=rows, shard_groups=shard_groups,
                 group_rows=width, groups=groups, last_group_rows=events-(groups-1)*width if groups else 0,
                 commits=commits, shards=shards, last_shard_groups=groups-(shards-1)*shard_groups if shards else 0,
                 group_occupancy=events/(rows*groups) if groups else None,
@@ -612,9 +621,14 @@ def assess(source, catalog, guard, *, staged, hours=24, layout=None, rows=None, 
         cases.update({k: v["phases"] for k, v in details["scenarios"].items()})
         images = {k: v["bytes"]["image"] for k, v in details["scenarios"].items()}
         budgets = {}  # No single image multiplier for a mix of shards and SQLite.
-        basis = "3bea6980 installed pages and shards, source lengths for group occupancy, inventory as prompt proxy"
+        basis = "5d47f928 installed pages and shards, source lengths for group occupancy, inventory as prompt proxy"
         reasons = ["result rows may include unreferenced results, encoded group occupancy and page density may differ",
                    "pending work, converted learner, prompts, journal, restore scratch and save growth lack bounds"]
+        reuse = details["scenarios"]["central"]["reuse_extrapolated"]
+        if reuse is None:
+            reasons.append("no measured result mix, assuming one result per occurrence")
+        elif reuse:
+            reasons.append("events per result outside the 1.78 to 3.57 workstation calibration range")
     else:
         overhead = math.ceil((sample["dry_index_bytes"] +
                               max(0, sample["dry_page_bytes"]-sample["dry_payload_bytes"])) /

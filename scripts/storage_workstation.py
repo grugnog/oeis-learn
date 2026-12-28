@@ -81,7 +81,7 @@ def _retained(row):
                 after_install=stage+initial, after_save=stage+saved, next_save_growth=saved-initial)
 
 
-def _census_mix(cases, cuts, arm, events, results):
+def _census_mix(cases, cuts, arm, events, results, *, population=None):
     """Two nested cuts identify a slope for siblings, not an independent result cost."""
     if "reuse" not in cases or not results:
         return None
@@ -96,24 +96,42 @@ def _census_mix(cases, cuts, arm, events, results):
             or small["arms"][arm].get("revision") != large["arms"][arm].get("revision")):
         return None
 
-    def fixed(case):
-        # Assume one test bundle in the stage and each recovery root.
-        # The extra format-6 bundle is already part of the rollback charge.
-        row = case["arms"][arm]
-        rollback = row["first"]["rollback"]["allocated"]-case["source_bytes"]
-        newest, oldest = (c["allocated"]["learner"] for c in row["second"]["copies"])
+    def fixed(rollback, oldest, newest):
         return dict(discovery=0, rollback=rollback, stage=oldest, first_recovery=oldest,
                     both_recoveries=oldest+newest, after_install=rollback+2*oldest,
                     after_save=rollback+2*oldest+newest)
 
-    constant = fixed(small)
-    if constant != fixed(large) or min(constant.values()) < 0:
-        return None
+    def observed(case):
+        row = case["arms"][arm]
+        rollback = row["first"]["rollback"]["allocated"]
+        if population is None:
+            # Earlier reviews provided only the sampled format-6 source.
+            rollback -= case["source_bytes"]
+        newest, oldest = (c["allocated"]["learner"] for c in row["second"]["copies"])
+        return fixed(rollback, oldest, newest)
+
+    left, right = observed(small), observed(large)
+    if population is None:
+        if left != right or min(left.values()) < 0:
+            return None
+        constant = left
+        scope = "Sampled source scaled with discovery, fixed test bundles."
+    else:
+        # Remove both private rollback images and every test bundle before
+        # fitting. The original rollback inventory already includes the head.
+        if (not isinstance(population, dict)
+                or any(type(population.get(k)) is not int for k in ("events", "results", "rollback", "learner"))
+                or population["events"] != events or population["results"] != results
+                or not 0 < population["learner"] <= population["rollback"]):
+            return None
+        constant = fixed(population["rollback"], population["learner"], population["learner"])
+        scope = "Original rollback once, head size as a proxy in the stage and each recovery."
     a, b = (cuts[k]["retained_bytes"] for k in ("spread", "reuse"))
     per_event, per_result, retained = {}, {}, {}
     for key, base in constant.items():
-        delta = b[key]-a[key]
-        residual = (a[key]-base)*added-delta*n
+        spread = a[key]-left[key]
+        delta = b[key]-right[key]-spread
+        residual = spread*added-delta*n
         if min(delta, residual) < 0:
             # Page boundaries or changes in mix can break this linear model.
             return None
@@ -123,8 +141,8 @@ def _census_mix(cases, cuts, arm, events, results):
     retained["next_save_growth"] = retained["after_save"]-retained["after_install"]
     return dict(events_per_result=events/results, fixed_bytes=constant, per_event_bytes=per_event,
                 per_result_bytes=per_result, retained_bytes=retained,
-                scope="Conditional on unchanged sibling costs including templates and origins. "
-                "Scale all remaining bytes per result except fixed test bundles. No transient costs.")
+                scope=f"{scope} Conditional on unchanged sibling costs including templates and origins. "
+                "Scale residuals per result. No transient costs.")
 
 
 def _runtime(row, count, width, target):
@@ -214,7 +232,8 @@ def _forecast(cases, target=None, *, target_results=None, samples=None):
             phases["publication"] = dict(total=target, completed=0, early=[c["first_events_s"] for c in cuts.values()],
                                          late=[c["late_events_s"] for c in cuts.values()])
         result[arm] = dict(target_events=target, target_results=target_results, cuts=cuts,
-                           census_mix=_census_mix(cases, cuts, arm, target, target_results),
+                           census_mix=_census_mix(cases, cuts, arm, target, target_results,
+                                                  population=(samples or {}).get("spread", {}).get("population")),
                            machine=direct_forecast(phases), fit="unknown",
                            peak_upper_bytes=None, next_save_upper_bytes=None,
                            scope="Conditional rates only. Sampled peaks are lower bounds. Full data mix, "
@@ -334,10 +353,12 @@ def compare(output, state, catalog, *, size=256, held_out=False, rehearsal=False
         raise
 
 
-def _monitor(output, case=None, command=None, env=None):
+def _monitor(output, case=None, command=None, env=None, *, migration=None):
     """Show liveness for a local child or a container log piped through the host."""
     started = time.monotonic()
     stage = f"{case} | building fixture" if case else "Opening stopped format-6 comparison"
+    if migration:
+        stage = f"{migration} | opening stopped format-6 publication"
     labels = (case+" ",) if case else ("Sampling ", "spread ", "reuse ")
     stopped = threading.Event()
     tail = deque(maxlen=12)
@@ -386,7 +407,23 @@ def _monitor(output, case=None, command=None, env=None):
                         tail.append(line)
                         print(line, end="", flush=True)
                         continue
-                    if type(row.get("events")) is int:
+                    if migration:
+                        stage = f"{migration} | {row['phase']}"
+                        for unit in ("events", "bytes", "entries"):
+                            if type(row.get(unit)) is int:
+                                stage += f" {row[unit]:,}"
+                                if row.get("total_" + unit):
+                                    stage += f"/{row['total_' + unit]:,}"
+                                stage += " " + unit
+                                if unit + "_per_s" in row:
+                                    stage += f", {row[unit + '_per_s']:,} {unit}/s"
+                                break
+                        if "phase_eta_s" in row:
+                            stage += f", ~{row['phase_eta_s']}s left in phase"
+                        if "last_committed_ordinal" in row:
+                            stage += f" | committed {row['last_committed_ordinal']:,}"
+                        status()
+                    elif type(row.get("events")) is int:
                         detail = f" | {row['phase']} {row['events']:,}"
                         if row.get("total_events"):
                             detail += f"/{row['total_events']:,}"
@@ -483,12 +520,13 @@ def main():
                           help="Compare larger private samples excluding both controls, then exercise recovery")
     mode.add_argument("--long-positions", type=int, nargs="+", metavar="EVENTS")
     mode.add_argument("--display", action="store_true", help="Show container progress from standard input")
+    mode.add_argument("--migration-display", choices=("preflight", "prepare", "apply"))
     mode.add_argument("--pack", nargs="+", type=int, metavar="EXIT", help="storage exit and optional trace exit")
     args = parser.parse_args()
     if (args.held_out or args.rehearse) and not args.compare:
         parser.error("sampling options require --compare")
-    if args.display:
-        _monitor(args.output)
+    if args.display or args.migration_display:
+        _monitor(args.output, migration=args.migration_display)
         return
     if args.pack:
         if len(args.pack) > 2:

@@ -44,6 +44,7 @@ class Publication(AuditWriter):
                                                count=partial(count_evaluations, db))
         self.totals = migration.AuditTotals()
         self.through = self.generation = self.commits = 0
+        self.verify_through = None
         self.previous = ""
 
     def start(self):
@@ -112,6 +113,12 @@ class Publication(AuditWriter):
         if row[5] != self._seal(ordinal, chain, *row[2:5]):
             raise ValueError("changed publication seal")
         self.append = bool(row[3])
+        # Both restart and independent verification can take hours. Only
+        # report a whole checked commit, never the unverified read position.
+        if self.progress.enabled:
+            if self.verify_through is None:
+                self.verify_through, = self.db.execute("SELECT max(ordinal) FROM migration_cut").fetchone()
+            self.progress.update(ordinal, self.verify_through, final=ordinal == self.verify_through)
 
     def recover(self, record, ordinal):
         """Check the prefix against the decoded evidence, without repeating qualification."""
@@ -212,7 +219,7 @@ def build(source, target, stage, context, settings, progress, workers, resume, f
         target.db.restore_from(db)
     # Re-open the independent copy under the target's normal publisher.
     # Verify cold records against the source and hot decisions before sealing.
-    progress.begin("verify_publication", events=report["events"], last_committed_ordinal=report["events"])
+    progress.begin("verify_publication", events=0, total_events=report["events"], last_committed_ordinal=report["events"])
     check = Publication(target.db, target, progress)
     originals = store._inputs(source, target)
     # Use a fresh, bounded cache for this independent pass. No validation
