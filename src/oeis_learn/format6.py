@@ -109,6 +109,8 @@ class _Statistics:
     def __init__(self, db, ordered):
         self.stops, self.bands = Counter(), Counter()
         self.matches, self.extensions = set(), set()
+        self.db = db
+        self.first_bands = {}
         self.winners = {} if ordered else None
 
         def value(ref):
@@ -121,7 +123,7 @@ class _Statistics:
         @lru_cache(maxsize=8192)
         def qualification(ref):
             q = json.loads(value(ref))
-            return q["matched"], q["eligible"], "possible_extension" in q, q["band"], q["stop_reason"]
+            return q["matched"], q["eligible"], "possible_extension" in q, q["band"], q["stop_reason"], q["held_out"]
 
         @lru_cache(maxsize=8192)
         def program(ref):
@@ -129,7 +131,7 @@ class _Statistics:
             if not row:
                 raise ValueError("missing compact program")
             shape, target, assignment = row
-            return hashlib.sha256(value(shape).encode()).digest(), len(json.loads(value(target))), assignment
+            return hashlib.sha256(value(shape).encode()).digest(), len(json.loads(value(target))), assignment, target
 
         self.qualification, self.program, self.value = qualification, program, value
 
@@ -137,17 +139,14 @@ class _Statistics:
         # This replaces the old generation-volume scan. Only full matches
         # require a verdict lookup. Never rescan earlier generations.
         stops, bands = SOURCE_STOPS | EXECUTION_STOPS | {"worker_interrupted"}, (*BANDS, None)
-        for entry, identity, band, stop, verdict, program in db.execute("""
-                SELECT e.entry,e.id,r.band,r.stop_reason,r.verdict,r.program
-                FROM clean_events e LEFT JOIN clean_results r ON r.id=e.result AND r.entry=e.entry
-                WHERE e.generation=? ORDER BY e.rowid""", (generation,)):
+        for entry, identity, band, stop, verdict, program, rowid, prompt in db.execute(self.scan, (generation,)):
             if stop not in stops or band not in bands:
                 raise ValueError(f"invalid qualification counters at generation {generation}")
             self.stops[stop] += 1
             self.bands[band or "below-20"] += 1
             if stop not in FULL_MATCH_STOPS:
                 continue
-            matched, eligible, extended, q_band, q_stop = self.qualification(verdict)
+            matched, eligible, extended, q_band, q_stop, held = self.qualification(verdict)
             if (band, stop) != (q_band, q_stop) or type(matched) is not int:
                 raise ValueError(f"inconsistent qualification counters at generation {generation}")
             if matched > 0:
@@ -155,28 +154,61 @@ class _Statistics:
                 if extended:
                     self.extensions.add(entry)
             if eligible and self.winners is not None:
-                shape, size, assignment = self.program(program)
+                self.first_bands.setdefault(entry, band)
+                shape, size, assignment, target = self.program(program)
                 key = entry, shape
                 old = self.winners.get(key)
                 # The producer keeps the first receipt on an exact rank tie.
                 if (not old or (-matched, size) < old[:2]
                         or (-matched, size) == old[:2] and old[2] != assignment
                         and self.value(assignment) < self.value(old[2])):
-                    self.winners[key] = -matched, size, assignment, identity
+                    self.winners[key] = -matched, size, assignment, identity, target, prompt, held, rowid
+
+    scan = """SELECT e.entry,e.id,r.band,r.stop_reason,r.verdict,r.program,e.rowid,r.prompt
+              FROM clean_events e LEFT JOIN clean_results r ON r.id=e.result AND r.entry=e.entry
+              WHERE e.generation=? ORDER BY e.rowid"""
+
+    def visits(self, generations):
+        plan = list(self.db.execute("EXPLAIN QUERY PLAN " + self.scan, (1,)))
+        return dict(events=sum(self.stops.values()), generation_queries=generations,
+                    verdict_misses=self.qualification.cache_info().misses,
+                    program_misses=self.program.cache_info().misses,
+                    winner_seeks=len(self.winners or ()),
+                    temporary_sort_planned=any("TEMP B-TREE" in q[-1] for q in plan))
 
     def check_winners(self, snapshot):
         from .training_snapshot import unpack
+        from .attribution import historical, reference
         winners = iter(self.winners.items())
+        first = {}
         for row in unpack(snapshot["rows"]):
             if (not isinstance(row, list) or len(row) != 8 or not isinstance(row[1], str)
                     or not isinstance(row[2], list) or len(row[2]) != 4):
                 raise ValueError("invalid training snapshot winner")
-            entry, structure, rank, _, target, *_ = row
+            entry, structure, rank, prompt, target, held, band, tags = row
             key, saved = next(winners, (None, None))
             if (key != (entry, hashlib.sha256(structure.encode()).digest()) or not isinstance(target, list)
                     or len(target) != saved[1] or any(type(n) is not int for n in rank[:2])
                     or rank != [saved[0], saved[1], self.value(saved[2]), saved[3]]):
                 raise ValueError("inconsistent ordered training snapshot winner")
+            if prompt is None:
+                prompt = first.get(entry)
+            if (prompt is None or encode(prompt) != self.value(saved[5])
+                    or encode(target) != self.value(saved[4]) or type(held) is not int
+                    or held != saved[6] or band != self.first_bands[entry]):
+                raise ValueError("inconsistent training snapshot winner inputs")
+            first.setdefault(entry, prompt)
+            # Only selected events need their provenance decoded. Retain a
+            # rowid during the ordered pass instead of copying every payload.
+            raw = self.db.execute("""SELECT extra FROM clean_events WHERE rowid=?
+                                  AND length(CAST(extra AS BLOB))<=?""", (saved[7], EVIDENCE_BYTES)).fetchone()
+            if raw is None:
+                raise ValueError("missing winner origin or evidence budget exceeded")
+            origin = json.loads(raw[0]).get("origin") or historical()
+            if "reference" not in origin:
+                origin["reference"] = reference(entry, structure, json.loads(rank[2]))
+            if tags != json.dumps(origin, sort_keys=True):
+                raise ValueError("inconsistent training snapshot winner origin")
         if next(winners, None) is not None:
             raise ValueError("incomplete training snapshot winner membership")
 
@@ -259,6 +291,7 @@ def validate_counters(db, summary, snapshot):
     if has_winners:
         stats.check_winners(snapshot)
     return dict(membership=verified, qualification_histograms=histograms, ordered_winners=has_winners,
+                statistics_pass=stats.visits(summary["save_generation"]) if stats else None,
                 training_seal="head", earlier_seals_syntax_only=earlier,
                 earlier_seals_unavailable=summary["save_generation"]-1-earlier)
 
@@ -558,6 +591,19 @@ class DirectReader:
 LOOP_POLICY = "visible-loop/v2"
 
 
+def training_policy():
+    # Frozen producer order. Current simplification switches are independent.
+    return [TRAINING_VERSION, POLICY, LOOP_POLICY, "typed-rewrite/v5", [
+        "compare", "branch", "select", "add-zero", "multiply",
+        "cancel", "commute", "cast-round-trip", "dead-store", "identity-store",
+        "dead-loop", "compact", "loop-liveness", "empty-branch", "empty-loop",
+        "typed-default", "control-literal", "control-small", "range-proof", "literal-neutral",
+        "cancel-pair", "factor-product", "bounded-terms", "copy-leaf", "redundant-set",
+        "sink-once", "strict-cost",
+    ], 16_000_000]
+
+
+
 def loop_inventory(db, bundle):
     """Authenticate optional sampling state against the sealed, ordered winner snapshot.
 
@@ -578,7 +624,7 @@ def loop_inventory(db, bundle):
             or not isinstance(snapshot, dict) or snapshot.get("generation") != bundle["generation"]
             or not isinstance(snapshot.get("rows"), list) or not isinstance(snapshot.get("policy"), list)
             or snapshot.get("revision") != bundle["revision"]
-            or snapshot["policy"][:3] != [TRAINING_VERSION, POLICY, LOOP_POLICY]):
+            or encode(snapshot["policy"]) != encode(training_policy())):
         raise ValueError("unknown or unbound format-6 loop policy")
     records = pool["records"] if pool is not None else []
     by_key, positions = {}, {}
@@ -606,7 +652,7 @@ def loop_inventory(db, bundle):
     # Seek by primary key. Never scan the admission log for every sampler row.
     query = _EVENT.format(index="") + " AND e.id=? AND length(CAST(e.extra AS BLOB))<=?"
     check = DirectReader(db, bundle["revision"])
-    ordered = {}
+    ordered, first = {}, {}
     generation = bundle["generation"]
     members = db.execute("""SELECT entry,structure FROM discovery_members WHERE generation<=?
                             ORDER BY generation,rowid""", (generation,))
@@ -616,6 +662,11 @@ def loop_inventory(db, bundle):
                 or tuple(item[:2]) != next(members, None)):
             raise ValueError("incompatible loop snapshot winner membership")
         entry, structure, rank, prompt, target, held, *_ = item
+        if prompt is None:
+            if entry not in first:
+                raise ValueError("missing first loop snapshot prompt")
+            prompt = first[entry]
+        first.setdefault(entry, prompt)
         order = ordered.setdefault(entry, [])
         if "(loop " not in structure:
             continue
@@ -631,7 +682,7 @@ def loop_inventory(db, bundle):
         q = data["qualification"]
         sig = [entry, structure, row[5], data["assignment"], data["prompt"], q["policy"]]
         if (structure != original or not q["eligible"] or held != q["held_out"] or target != data["target"]
-                or prompt is not None and prompt != data["prompt"]
+                or prompt != data["prompt"]
                 or rank != [-q["matched"], len(data["target"]), encode(data["assignment"]), row[0]]
                 or hashlib.sha256(encode(sig).encode()).hexdigest() != record[3]):
             raise ValueError("incompatible loop witness binding")

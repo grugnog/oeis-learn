@@ -13,6 +13,20 @@ _ATTR = "user.oeis-learn.private"
 _SEGMENT = re.compile(r"events-[0-9]{16}\.parquet")
 
 
+def publish(source, destination):
+    """Rename one private file atomically, without replacing a competing publication."""
+    import ctypes
+    import errno
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if not hasattr(libc, "renameat2"):
+        raise OSError(errno.ENOTSUP, "atomic no-replace rename required")
+    at_fdcwd, noreplace = -100, 1
+    if libc.renameat2(at_fdcwd, os.fsencode(source), at_fdcwd, os.fsencode(destination), noreplace):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(destination))
+
+
 def _id(stat):
     return stat.st_dev, stat.st_ino
 

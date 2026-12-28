@@ -162,8 +162,18 @@ def test_listing_metadata_and_status_never_expand_unrelated_executables(catalog,
         queries = db.trace(False)
         assert not any("oeis_binding(" in q or "oeis_offer(" in q for q in queries)
         args.format = "jsonl"
+        cursor = type(db.execute("SELECT 1"))
+        fetchall = cursor.fetchall
+        rows = []
+        def count_page(page):
+            result = fetchall(page)
+            rows.append(len(result))
+            return result
+
+        monkeypatch.setattr(cursor, "fetchall", count_page)
         next(listing.program_rows(db, 1, args, None))
         assert len(calls) == 1
+        assert rows == [1]
 
 
 @pytest.mark.parametrize("page_size", [1, 64])

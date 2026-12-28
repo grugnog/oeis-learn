@@ -509,3 +509,73 @@ def test_exact_stress_margin_through_sealed_apply(run, tmp_path, monkeypatch, st
     monkeypatch.setattr(migration_capacity, "available", lambda _: required+floor+initial-allocated())
     preview = run("prepare")
     assert run("apply", preview["digest"])["operation"] == "installed"
+
+
+def swap_inode(path):
+    before = path.stat()
+    other = path.with_name(path.name + ".other")
+    other.write_bytes(path.read_bytes())
+    os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+    other.replace(path)
+
+
+@pytest.mark.parametrize("phase", ["receipt", "bundle", "estimate", "pins"])
+def test_no_preflight_pins_on_changed_first_reads(run, stopped_publication, tmp_path, monkeypatch, phase):
+    old = stopped_publication
+    obj, name = {"receipt": (migration.format6, "publication"), "bundle": (migration.format6, "load_checkpoint"),
+                 "estimate": (migration_capacity, "assess"), "pins": (operator, "_write_review")}[phase]
+    original = getattr(obj, name)
+
+    def changed(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if phase == "pins":
+            swap_inode(old.catalog/"inventory.sqlite")
+        else:
+            swap_inode(args[0] if phase == "bundle" else old.state/"archive.sqlite")
+        return result
+
+    monkeypatch.setattr(obj, name, changed)
+    with pytest.raises(ValueError, match="changed"):
+        run()
+    assert not (tmp_path/"work/preflight-pins.json").exists()
+
+
+@pytest.mark.parametrize("gap", ["copy", "partial", "complete"])
+def test_installed_retry_keeps_rollback_and_catalog_pins(run, stopped_publication, tmp_path, monkeypatch, gap):
+    run()
+    key = run("prepare")["digest"]
+    if gap == "partial":
+        with monkeypatch.context() as ctx:
+            def crash(*args):
+                raise InterruptedError
+            ctx.setattr(migration, "_verify", crash)
+            with pytest.raises(InterruptedError):
+                run("apply", key)
+    if gap == "complete":
+        run("apply", key)
+    name = "_retained" if gap == "copy" else "_compatible"
+    original = getattr(migration, name)
+
+    def changed(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if gap == "complete":
+            swap_inode(stopped_publication.catalog/"inventory.sqlite")
+        else:
+            root = args[1] if gap == "copy" else args[0]
+            swap_inode(next((root/"history/epoch-0").glob("*.pt")))
+        return result
+
+    monkeypatch.setattr(migration, name, changed)
+    with pytest.raises(ValueError, match="changed"):
+        run("apply", key)
+    assert (tmp_path/"work/new").exists() == (gap == "complete")
+    assert (tmp_path/"work/stage").exists()
+
+
+def test_worker_choice_pinned_and_reused(run):
+    assert run(workers=4)["settings"]["workers"] == 4
+    with pytest.raises(ValueError, match="changed"):
+        run("prepare", workers=2)
+    ready = run("prepare")
+    assert ready["operation"] == "prepared"
+    assert run("prepare")["digest"] == ready["digest"]

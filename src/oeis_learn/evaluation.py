@@ -587,6 +587,18 @@ class _ArchiveSession:
     def count(self, **values):
         count_evaluations(self.db, **values)
 
+    def _cancel_visible(self, key, *, unfinished=False):
+        # The caller owns the publication transaction. A bare SQL deletion
+        # must leave a witness until a real veto or cancellation releases it.
+        condition = " AND delta IS NULL" if unfinished else ""
+        row = self.db.execute(f"""DELETE FROM visible_order WHERE work=?{condition}
+                                  RETURNING coalesce(slot,seq),born,delta,seq""", (key,)).fetchone()
+        if row is not None and self.db.execute(
+                "DELETE FROM continuation_checks WHERE kind=5 AND key=? AND part=0", (row[3],)
+        ).rowcount != 1:
+            raise ValueError("missing visible delivery witness")
+        return row
+
     def _restore_originals(self, lease, veto=None, *, retain_audit=False):
         batch = matching.FittedBatch(self.index, self.snapshot, rules=(), policy=self.configuration["policy"])
         payload = unpack(lease.results[0])
@@ -603,8 +615,7 @@ class _ArchiveSession:
         seat = None
         skip = {}
         if veto is not None:
-            row = self.db.execute("""DELETE FROM visible_order WHERE work=?
-                                  RETURNING coalesce(slot,seq),born,delta""", (lease.work_id,)).fetchone()
+            row = self._cancel_visible(lease.work_id)
             seat = row[:2] if row else None
             # A later layout can fail after earlier corrections were already
             # consumed. Recompute pending corrections, never repeat consumed ones.
@@ -673,7 +684,7 @@ class _ArchiveSession:
             self.ledger.failed(lease, reason)
             if self.ledger.get(lease.work_id).state == "parked":
                 # A failed reader cannot pin later settled visible deliveries.
-                self.db.execute("DELETE FROM visible_order WHERE work=? AND delta IS NULL", (lease.work_id,))
+                self._cancel_visible(lease.work_id, unfinished=True)
 
     def _visible_usage(self):
         # The durable total covers every row. Older replies predate intake
@@ -822,7 +833,10 @@ class _ArchiveSession:
                     # Yield and fallback share the outer publication transaction.
                     # A retry can never observe just one side of the split.
                     self._restore_originals(lease, reply["veto"], retain_audit=True)
-                    self.db.execute("DELETE FROM work_gaps WHERE work=?", (lease.work_id,))
+                    removed = self.db.execute("DELETE FROM work_gaps WHERE work=?", (lease.work_id,))
+                    if self.db.execute("DELETE FROM continuation_checks WHERE kind=4 AND key=?",
+                                       (lease.work_id,)).rowcount != removed.rowcount:
+                        raise ValueError("missing detached continuation gap")
                 if target and target.get("stage_only") and "fallback" in reply:
                     proposals = unpack(lease.results[0])["proposals"]
                     original = reply["fallback"] or rewrite_failures.affected_selection(self.db, proposals)

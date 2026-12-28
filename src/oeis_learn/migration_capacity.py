@@ -14,6 +14,9 @@ import time
 
 MIB = 1 << 20
 CHUNK = 4 * MIB
+# Post-install working set only. The staged image transfer uses a DELETE
+# journal for the small bootstrap database, then restores the live WAL.
+WORKING_SIDECARS = 98_304
 
 
 def parent(path):
@@ -304,6 +307,24 @@ def image_size(db):
     return db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
 
 
+def audit_count(db):
+    """Count one row per admission without joining every payload profile."""
+    table = "audit_events" if db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='audit_events' AND type='table'").fetchone() else "historical_audits"
+    return db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+
+
+def live_count(source):
+    from . import _native
+    from .novelty import template_cut
+
+    cut = source.db, source.receipt["generation"], template_cut(source.db)
+    cached = getattr(source, "_live_count", None)
+    if cached is None or cached[:3] != cut:
+        cached = source._live_count = (*cut, _native.live_occurrences(source.db))
+    return cached[3]
+
+
 def _sample(source, width=32, *, scratch_dir=None, compact=False, prior=None):
     """Measure lengths through normalized references. Never materialize a large blob."""
     db = source.db
@@ -317,6 +338,11 @@ def _sample(source, width=32, *, scratch_dir=None, compact=False, prior=None):
         templates, template_bytes = prior["templates"], prior["template_bytes"]
     elif census and census[0] is db and census[1] == generation and census[2] == template_cut(db):
         templates, template_bytes = census[3]
+    elif db.execute("SELECT 1 FROM sqlite_schema WHERE name='template_keys' AND type='table'").fetchone():
+        templates, template_bytes = db.execute("""SELECT count(*),coalesce(sum(length(CAST(p.name AS BLOB))
+                + CASE WHEN typeof(k.key)='blob' THEN 64 ELSE length(CAST(k.key AS BLOB)) END),0)
+                FROM template_keys k JOIN template_periods p ON p.id=k.period
+                WHERE k.generation<=?""", (generation,)).fetchone()
     else:
         templates, template_bytes = db.execute("""SELECT count(*),coalesce(sum(
             length(CAST(period AS BLOB)) + length(CAST(digest AS BLOB))),0)
@@ -329,11 +355,10 @@ def _sample(source, width=32, *, scratch_dir=None, compact=False, prior=None):
             if table not in tables:
                 continue
             if table == "historical_audits":
-                total += db.execute("SELECT count(*) FROM historical_audits").fetchone()[0]
+                total += (prior["events"] - prior["live_origin_recipient_links"]
+                          if prior is not None else audit_count(db))
             else:
-                from . import _native
-
-                live_links = _native.live_occurrences(db)
+                live_links = live_count(source)
                 total += live_links
             for key in window_ids(db, table, width):
                 if table == "recipient_verdicts" and not db.execute("""SELECT 1 FROM recipient_verdicts v
@@ -549,7 +574,7 @@ def compact_scenario(layout, *, events, results, templates, rollback, learner, p
     # Both preview.json and migration.json carry each shard twice, in the
     # evidence inventory and in the digest map for the sealed stage.
     manifest = _ceil(218*shards, block_size)*block_size
-    working = image + 98_304
+    working = image + WORKING_SIDECARS
     other = 81_920 + manifest
     recovery = image + segments + learner + marker
     stage = recovery + prompts + manifest
@@ -822,13 +847,7 @@ def assess(source, catalog, guard, *, staged, hours=24, layout=None, rows=None, 
     mandatory["ready_fits"] = len(jobs.get("ready_fits", ()))
     mandatory["transfers"] = len(jobs.get("transfer_ready", ()))
     mandatory["rewrite_comparisons"] = blocked.get("drain_rewrite_comparisons", 0)
-    advice = None
-    if blocked:
-        advice = ("Resolve mandatory work on the producer, then save and recheck."
-                  if set(blocked) != {"drain_loop_probes"} else
-                  "A sampler can wait indefinitely. Review the census and explicitly retire eligible loop probes.")
-    elif reasons:
-        advice = "Capacity is uncertain. Review the stress scenario, device reserves and missing evidence."
+    advice = migration_advice(blocked, reasons)
     return dict(operation="activate" if source.publisher else "migrate", build=_native.build_revision(),
                 source=source.receipt, target_revision=revision, layout=layout or "migration/v1",
                 policy=evidence.ORIGINAL_POLICY,
@@ -842,3 +861,14 @@ def assess(source, catalog, guard, *, staged, hours=24, layout=None, rows=None, 
                 volumes=volumes, uncertainty=reasons, training=training,
                 basis=basis,
                 **{name: _status([v[name] for v in volumes.values()]) for name in ("conversion", "next_save")})
+
+
+def migration_advice(blocked, reasons):
+    advice = None
+    if blocked:
+        advice = ("Resolve mandatory work on the producer, then save and recheck."
+                  if set(blocked) != {"drain_loop_probes"} else
+                  "A sampler can wait indefinitely. Review the census and explicitly retire eligible loop probes.")
+    elif reasons:
+        advice = "Capacity is uncertain. Review the stress scenario, device reserves and missing evidence."
+    return advice

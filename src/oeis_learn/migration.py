@@ -19,13 +19,13 @@ import torch
 
 from . import (
     _native, archive_reader, attribution, checkpoint_pages, compact, evidence, format6, learning,
-    matching, migration_capacity, migration_stage, novelty, publication, qualification, rewrite_failures, state,
+    matching, migration_capacity, migration_request, migration_stage, novelty, publication, qualification, rewrite_failures, state,
 )
 from .evaluation import CurrentArchive
 from .migration_checks import ordered
 from .migration_io import AuditWriter, Progress, locked_directory, write_marker
 from .tested import encode
-from .timing import CoordinatorTiming
+from .migration_pending import census as _pending_census, convert as _pending
 
 
 @dataclass
@@ -57,13 +57,17 @@ class Source:
         return not self.publisher or self.evidence is not None or bool(self.receipt.get("initial_current"))
 
 
-def _asset(source, relative, progress=None):
+def _asset(source, relative, progress=None, *, verified=None):
     path = source.root / relative
     if (path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1
             or not path.is_relative_to(source.root)):
         raise ValueError(f"redirected source asset {relative}")
     stamp = matching._stamp(path)
-    if progress and progress.enabled:
+    if verified is not None:
+        if stamp != verified[0]:
+            raise ValueError("changed stopped source checkpoint after load")
+        source.assets[str(relative)] = verified[1]
+    elif progress and progress.enabled:
         total = path.stat().st_size
         progress.begin("authenticate_archive", total_bytes=total)
         digest = hashlib.sha256()
@@ -86,6 +90,7 @@ def _asset(source, relative, progress=None):
 
 
 def _format6(root, stack, progress=None, *, approved=None):
+    initial = matching._stamp(root/"archive.sqlite")
     db = stack.enter_context(closing(archive_reader.immutable_image(root / "archive.sqlite")))
     receipt, summary, filename = format6.publication(db)
     generation = receipt["generation"]
@@ -95,11 +100,14 @@ def _format6(root, stack, progress=None, *, approved=None):
     if progress and progress.guard:
         progress.guard.protect(python_temp=(root / filename).stat().st_size)
         progress.guard.check("source_load", {"python_temp": (root / filename).stat().st_size})
+    verified = matching._stamp(root / filename), receipt["checkpoint_digest"]
     bundle = format6.load_checkpoint(root / filename, receipt["checkpoint_digest"])
     source = Source(root, db, dict(receipt, archive_format=6, epoch=0), bundle, summary, {})
     _asset(source, "archive.sqlite", progress)
     _asset(source, "writer.lock")
-    _asset(source, filename)
+    _asset(source, filename, verified=verified)
+    if source.stamps["archive.sqlite"][0] != initial:
+        raise ValueError("changed stopped source archive during initial read")
     membership, = db.execute("SELECT membership FROM generations WHERE id=?", (generation,)).fetchone()
     if (bundle.get("format") != format6.FORMAT or bundle.get("archive_format") != 6
             or bundle.get("generation") != generation or bundle.get("revision") != receipt["catalog_revision"]
@@ -234,6 +242,7 @@ def _current(root, stack, progress=None):
     source = Source(root, db, receipt, saved["bundle"], summary, {}, publisher=publisher, evidence=points.evidence, configuration=config)
     source.restored_head = row
     source.template_proof = points._template_proof
+    source.template_census = points._template_census
     # A fresh current run has no imported history. Never treat a damaged
     # installation or an expanded comparison copy as such an origin.
     if (points.evidence is None and epoch == 1 and not _has(db, "historical_audits")
@@ -383,7 +392,11 @@ def _legacy_records(source, pages, batch_size, *, members=0):
     reader = format6.DirectReader(source.db, revision)
     # Identical fitted programs recur across recipients. Only a successful
     # reconstruction of these exact inputs can be reused within this pass.
-    validate = lru_cache(maxsize=128)(_native.validate_frozen)
+    @lru_cache(maxsize=128)
+    def validated(structure, assignment, wasm, literals):
+        _native.validate_frozen(structure, assignment, wasm, literals)
+        return json.loads(_native.tokens(structure)), list(wasm)
+
     if pages is None:
         rows = source.db.execute(format6.DIRECT_EVENTS, (generation, revision, generation))
     while True:
@@ -411,13 +424,14 @@ def _legacy_records(source, pages, batch_size, *, members=0):
             # Oversized programs still validate, without pinning their bytes
             # for the lifetime of the source cursor.
             if len(wasm) + len(structure) + sum(map(len, chain(assignment, literals))) <= 64 << 10:
-                validate(structure, tuple(assignment), wasm, tuple(literals))
+                tokens, module = validated(structure, tuple(assignment), wasm, tuple(literals))
             else:
                 _native.validate_frozen(structure, assignment, wasm, literals)
-            if json.loads(_native.tokens(structure)) != payload["target"]:
+                tokens, module = json.loads(_native.tokens(structure)), list(wasm)
+            if tokens != payload["target"]:
                 raise ValueError("incompatible archived target")
             binding = dict(structure=structure, assignment=assignment, executable=dict(
-                wasm=list(wasm), rules=rules, literals=payload["literals"]))
+                wasm=module, rules=rules, literals=payload["literals"]))
             try:
                 history = format6.expand(payload.get("rewrite"), source.history)
             except format6.HistoryUnavailable:
@@ -512,9 +526,24 @@ def _source_rows(db, query, args=()):
 
 def _active_events(source):
     """Retain each predecessor event, including all origins of the same proof."""
+    from .migration_checks import _resource
+
     db = source.db
     guest = bytes(_native.guest_bytes())
     guest_id = hashlib.sha256(guest).hexdigest()
+    ordinal = 1
+
+    def receipt(identity):
+        try:
+            return source.publisher.activation_receipt(identity)
+        except publication.ActivationLimit as error:
+            raise _resource(ordinal, str(error)) from error
+
+    def decisions_for(proposal):
+        try:
+            return list(source.publisher.owner_comparisons(proposal, budget=_native.EVIDENCE_BYTES))
+        except publication.ActivationLimit as error:
+            raise _resource(ordinal, str(error)) from error
 
     def historical_check(verdict, record):
         # Optional predictions belong to a separate receipt. The immutable
@@ -543,7 +572,7 @@ def _active_events(source):
             prior = row[5]
             if prior:
                 if prior != last:
-                    record, _ = source.publisher.verified_receipt(prior)
+                    record = receipt(prior)
                     revoked = not db.execute("SELECT 1 FROM current_support WHERE verdict=?", (prior,)).fetchone()
                     check = historical_check(prior, record)
                     last = prior
@@ -554,6 +583,7 @@ def _active_events(source):
             if records is None:
                 original_guest = guest if data["guest_sha256"] == guest_id else b""
             yield row[:4], data, original_guest, data.get("revoked", False)
+            ordinal += 1
         if records is not None and next(records, None) is not None:
             raise ValueError("missing historical audit")
     _, offers, _ = db.publication_tables()
@@ -569,7 +599,7 @@ def _active_events(source):
             FROM recipient_verdicts v WHERE v.rowid>=? AND EXISTS (
                 SELECT 1 FROM {live} l WHERE l.evaluation=v.evaluation)
             ORDER BY v.rowid LIMIT ?"""):
-        record, _ = source.publisher.verified_receipt(identity)
+        record = receipt(identity)
         check = historical_check(identity, record)
         # An evaluation can have many recipients. Preserve full paired
         # decisions once per proposal and link the other recipient audits.
@@ -583,8 +613,7 @@ def _active_events(source):
                 ORDER BY l.rowid LIMIT ?""", (record["evaluation"],)):
             raw, = db.execute(f"SELECT data FROM {offers} WHERE id=+?", (proposal_id,)).fetchone()
             proposal = json.loads(raw)
-            comparisons = (list(source.publisher.owner_comparisons(proposal_id))
-                           if paired and identity == first else [])
+            comparisons = decisions_for(proposal_id) if paired and identity == first else []
             key = evidence.receipt_key("audit-proposal/v1", identity.encode(), proposal["id"].encode())
             owner = evidence.receipt_key("audit-proposal/v1", first.encode(), proposal["id"].encode())
             history = proposal["rewrite"]
@@ -612,6 +641,7 @@ def _active_events(source):
             # Zero is only the non-null storage sentinel for an unknown date.
             # Origin generation and membership are independent clocks.
             yield (key, generation or 0, record["entry"], representative), data, guest, revoked
+            ordinal += 1
 
 
 def provenance(data, index, recipient, fallback=0):
@@ -719,7 +749,17 @@ class AuditTotals:
         self.pairs = self.count = 0
 
     def add(self, fields):
-        self.decisions.update(encode(fields))
+        if isinstance(fields[8], bytes):
+            # The inner JSON is already canonical ASCII without raw controls.
+            # Stream the surrounding JSON string into the restartable hash.
+            self.decisions.update(encode(fields[:8])[:-1] + b',"')
+            raw = fields[8]
+            for offset in range(0, len(raw), 64 << 10):
+                chunk = raw[offset:offset+(64 << 10)]
+                self.decisions.update(chunk.replace(b'\\', b'\\\\').replace(b'"', b'\\"'))
+            self.decisions.update(b'",' + encode(fields[9]) + b']')
+        else:
+            self.decisions.update(encode(fields))
         self.statuses[fields[4]] += 1
         self.reasons[fields[5]] += 1
         self.pairs += fields[6]
@@ -734,15 +774,16 @@ class AuditTotals:
                     quarantined=statuses["quarantined"])
 
 
-def _audit_fields(key, data, result, verdict):
+def _audit_fields(key, data, result, verdict, *, binary=False):
     data = dict(data, checkpoint=result.get("checkpoint"), coverage=result["coverage"])
     owner = data.get("comparison_owner", key[0])
     if owner != key[0]:
         data["original_ref"] = owner
         for field in _ORIGINAL:
             data.pop(field, None)
+    encoded = encode(data)
     fields = (*key, result["status"], result["reason"], result["prefix"], data["qualification"]["matched"],
-              encode(data).decode(), verdict)
+              encoded if binary else encoded.decode(), verdict)
     return fields, data
 
 
@@ -776,7 +817,7 @@ def _write(records, publisher, writer, progress, total, *, totals=None, proofs=N
             verdict = writer.publish(publisher, batch, entry, proof=proofs[identity] if integrated else None,
                                      occurrence=selection)
             link = verdict, proposal, identity
-        fields, audit = _audit_fields(key, data, result, verdict)
+        fields, audit = _audit_fields(key, data, result, verdict, binary=integrated)
         if integrated:
             writer.add_occurrence(fields, link, audit)
         else:
@@ -792,185 +833,6 @@ def _write(records, publisher, writer, progress, total, *, totals=None, proofs=N
         progress.update(totals.count, total, final=True, reusable=totals.statuses["reusable"],
                         pending=totals.statuses["pending"], prefix_pairs=totals.pairs)
     return totals.report()
-
-
-def _same_prompt(index, entry, old):
-    try:
-        prompt = index.prompt(entry)
-    except (KeyError, ValueError):
-        return False
-    return prompt and list(map(tuple, prompt)) == list(map(tuple, old))
-
-def _pending_intents(source, target, search, cursor_state):
-    """Reconcile only visible inputs. This also runs on a detached preflight queue."""
-    inferred = 0
-    blockers = Counter()
-
-    def refresh(prompt, label):
-        if not _same_prompt(target.index, prompt["entry"], prompt["terms"]):
-            blockers[label] += 1
-        else:
-            prompt["revision"] = target.snapshot["revision"]
-
-    blockers.update(migration_capacity.blockers(source))
-    jobs = []
-    fits = search.setdefault("ready_fits", [])
-    previous = len(fits)
-    seen = {fit.get("cursor") for fit in fits if isinstance(fit, dict)}
-    for stage, job in search["jobs"]:
-        prompt, cursor, subset = job["prompt"], job["cursor"], job["subset"]
-        position = job.get("retry_position")
-        if (type(cursor) is not int or cursor in seen or not 0 < cursor <= cursor_state[2]
-                or not isinstance(subset, list) or not subset
-                or any(type(i) is not int or not 0 <= i < len(prompt["terms"]) for i in subset)
-                or sorted(set(subset)) != subset or type(job.get("fast_only", False)) is not bool
-                or type(job.get("reserved", False)) is not bool or job.get("reserved") and stage != "cross_admit"
-                or type(job.get("compare_rewrites", False)) is not bool
-                or position is not None and (type(position) is not int or not 0 <= position < len(prompt["terms"])
-                    or job.get("origin", {}).get("operation") != "stateful_mutation")):
-            raise ValueError("incompatible pending job")
-        seen.add(cursor)
-        job.setdefault("origin", attribution.historical(job.get("proposal_source")))
-        attribution.validate(job["origin"])
-        refresh(job["prompt"], "pending_prompt_changed")
-        if "model_version" not in job:
-            # Legacy workers did not emit the proposing version. Preserve the
-            # compatibility ceiling, and explicitly report this missing fact.
-            inferred += 1
-            job["model_version"] = source.summary["model_version"]
-            job["origin"] = dict(job["origin"], model_version_unknown=True)
-        if type(job["model_version"]) is not int or not 0 <= job["model_version"] <= source.summary["model_version"]:
-            raise ValueError("incompatible pending model version")
-        if stage in ("fast", "solver"):
-            jobs.append((stage, job))
-        elif stage in ("visible", "admit", "cross_admit"):
-            fit = job["fit"]
-            if (fit["outcome"] != "fitted" or not isinstance(fit["ground"], str)
-                    or _native.tokens(fit["structure"]) != _native.tokens(job["structure"])):
-                raise ValueError("incompatible pending fit")
-            _native.validate_assignment(fit["structure"], fit["assignment"], fit["ground"],
-                                        json.dumps(job["executable"]) if stage != "visible" else None)
-            # Cross-admit contains the recipient's visible positions. The
-            # producer did not serialize the source fit's subset on that job.
-            origin = dict(job["origin"], converted=dict(
-                stage=stage, subset=subset, retry_position=position, retry=job.get("fit_retry"),
-                fast_only=job.get("fast_only", False), reserved=job.get("reserved", False),
-                source_subset_known=stage != "cross_admit"))
-            proposal = dict(run=source.receipt["run_id"], cursor=cursor, entry=prompt["entry"],
-                            origin=origin, model_version=job["model_version"], solver=stage,
-                            policy="converted-fit/v1", rng_ref=f'{source.receipt["run_id"]}/{job["cursor"]}',
-                            structure=fit["structure"], assignment=fit["assignment"])
-            if "executable" in job:
-                proposal["executable"] = job["executable"]
-            matching._validate_converted_fit(proposal, target.index)
-            fits.append(proposal)
-    search["jobs"] = jobs
-    for job in search.get("transfer_ready", []):
-        refresh(job["prompt"], "pending_transfer_changed")
-    for pages in cursor_state[3:]:
-        for page in pages:
-            for prompt, _ in page:
-                refresh(prompt, "buffered_prompt_changed")
-    if source.publisher and source.receipt["snapshot"] != target.snapshot["snapshot"] and previous:
-        blockers["drain_ready_fits"] = previous
-    return blockers, inferred, previous
-
-
-def _pending_census(source, catalog):
-    from copy import deepcopy
-    from types import SimpleNamespace
-
-    reader = _native.CatalogReader(str(catalog))
-    class Visible:
-        def prompt(self, entry):
-            return json.loads(reader.prompt(entry))["terms"]
-
-    target = SimpleNamespace(index=Visible(), snapshot=dict(revision=reader.revision))
-    frozen = source.bundle["pending_search"]
-    search = deepcopy({key: frozen.get(key, []) for key in ("jobs", "ready_fits", "transfer_ready")})
-    cursor = deepcopy(source.bundle["catalog_order_cursor"])
-    blockers, inferred, prior = _pending_intents(source, target, search, cursor)
-    return dict(unknown_versions=inferred, prior_ready=prior, converted=len(search["ready_fits"])-prior,
-                pending_fits=len(search["jobs"]), buffered_pages=sum(len(pages) for pages in cursor[3:]),
-                blockers=dict(blockers))
-
-
-def _pending(source, target):
-    """Retain jobs that still reference the same visible input and solver."""
-    bundle = source.bundle
-    search = bundle["pending_search"]
-    for field in ("coverage", "ordinary_since_optional", "probed_layouts"):
-        search.pop(field, None)
-    draws = search.get("pending_training_examples", 0)
-    # An intent has no selected examples and has consumed no RNG. Reconcile it
-    # to the same eligible population the first target restore will observe.
-    available, = target.db.execute("SELECT count(DISTINCT entry) FROM current_examples").fetchone() if draws else (0,)
-    carried = state.reconcile_draws(draws, available)
-    search["pending_training_examples"] = carried if len(carried) > 1 else sum(carried)
-    blockers, inferred, previous = _pending_intents(source, target, search, bundle["catalog_order_cursor"])
-    jobs, fits = search["jobs"], search["ready_fits"]
-    # No revision label can prove identical signed inputs for a saved parent.
-    # Current epochs have an immutable projection. The legacy archive can
-    # prove entries with sealed prompts, including when only the suffix changed.
-    changed = not source.publisher or source.receipt["catalog_revision"] != target.snapshot["revision"]
-    changed |= bool(source.publisher and source.receipt["snapshot"] != target.snapshot["snapshot"])
-    # Retain visible correction candidates only under a proven unchanged split.
-    # Parent snapshots without a prompt cannot establish that proof themselves.
-    dropped = 0
-    old_best = len(bundle.get("best_visible", {}))
-    inline = source.publisher is None and "parent_format" not in search
-    if changed or inline:
-        from . import retained
-
-        parents, timing = {}, CoordinatorTiming(False)
-        @lru_cache(maxsize=512)
-        def predecessor(entry):
-            # Near misses have no verdict. An arbitrary historical prompt
-            # can refer to an older split than the saved parent score.
-            try:
-                if source.publisher:
-                    return source.visible.prompt(entry) if source.visible is not None else None
-                row = source.db.execute("""SELECT p.value FROM clean_events e
-                    JOIN clean_results r ON r.id=e.result JOIN clean_objects p ON p.id=r.prompt
-                    WHERE e.entry=? AND e.generation<=? ORDER BY e.generation,e.rowid LIMIT 1""",
-                    (entry, source.receipt["generation"])).fetchone()
-                if row and source.previous is not None:
-                    terms = json.loads(source.previous.prompt(entry))["terms"]
-                    if list(map(tuple, json.loads(row[0]))) == list(map(tuple, terms)):
-                        return terms
-            except (KeyError, ValueError, OSError):
-                pass
-            return None
-
-        if inline and "parent_blocks" in search:
-            raise ValueError("missing visible parent format")
-        groups = [format6.inline_batch(search)] if inline else retained.batches(search, timing)
-        for group in groups:
-            for entry, values in group.items():
-                if changed:
-                    prompt = predecessor(entry)
-                    if not prompt or not _same_prompt(target.index, entry, prompt):
-                        dropped += 1
-                        continue
-                else:
-                    prompt = target.index.prompt(entry)
-                parents[entry] = retained.Parents.from_checkpoint(len(prompt), *values)
-        for key in ("parents", "tied_parents"):
-            search.pop(key, None)
-        search.update(retained.capture(parents, timing))
-        if changed:
-            @lru_cache(maxsize=None)
-            def compatible(key):
-                return key in parents or bool((old := predecessor(key)) and _same_prompt(target.index, key, old))
-            bundle["best_visible"] = {k: n for k, n in bundle.get("best_visible", {}).items() if compatible(k)}
-            for field in ("milestones", "decoded_history"):
-                search[field] = {k: v for k, v in search.get(field, {}).items() if compatible(k)}
-    return dict(jobs=len(jobs), converted=len(fits)-previous, ready_fits=len(fits), blockers=dict(blockers),
-                loop_probes=getattr(source, "loop_probes", None),
-                carried_draws=carried, legacy_version_unknown=inferred,
-                discarded_draws=(draws if type(draws) is int else sum(draws))-sum(carried),
-                dropped_parents=dropped, dropped_best=old_best-len(bundle.get("best_visible", {})),
-                transfers=len(search.get("transfer_ready", [])))
 
 
 def _counts(db):
@@ -1009,8 +871,8 @@ def _reconcile(target, bundle):
                 discarded=not search.get("pending_training_examples"),
                 original_repairs=target.db.execute(
                     "SELECT count(*) FROM original_rechecks WHERE NOT completed").fetchone()[0],
-                pending=target.db.execute("SELECT count(*) FROM work_items").fetchone()[0], audits=target.db.execute(
-                    "SELECT count(*) FROM historical_audits").fetchone()[0])
+                pending=target.db.execute("SELECT count(*) FROM work_items").fetchone()[0],
+                audits=migration_capacity.audit_count(target.db))
 
 
 def _key_pages(db, generation):
@@ -1216,7 +1078,7 @@ def _retained(source, stage, progress):
     total = sum((source.root / name).stat().st_size for name in source.assets)
     progress.check("rollback_copy", total, indivisible=1 << 20)
     progress.begin("rollback_copy", total_bytes=total)
-    copied = 0
+    copied, pins = 0, {}
     epoch = stage / "history" / f'epoch-{source.receipt["epoch"]}'
     for relative, expected in source.assets.items():
         dest = epoch / relative
@@ -1229,12 +1091,15 @@ def _retained(source, stage, progress):
                 progress.update(copied, total, unit="bytes")
             out.flush()
             os.fsync(out.fileno())
-        if state.RecoveryPoints.digest(dest) != expected:
+        stamp = matching._stamp(dest)
+        if state.RecoveryPoints.digest(dest) != expected or stamp != matching._stamp(dest):
             raise ValueError("source changed while retaining rollback evidence")
+        pins[str(dest.relative_to(stage))] = stamp
     # Sync all newly introduced ancestor links from the leaves up.
     migration_stage.sync_tree(stage/"history")
     state.fsync_directory(stage)
     progress.update(copied, total, unit="bytes", final=True)
+    return pins
 
 
 def _installation_mailbox(root, catalog, report):
@@ -1355,6 +1220,8 @@ def _install(source, catalog, staged, destination, report, progress, *, stage_st
             before = _protected_install(destination)
             actual = _compatible(destination, catalog, report, progress)
             with archive_reader.stopped(destination, current=True), locked_directory(destination):
+                if ("stage" in report and report["stage"]["catalogs"] != migration_stage.pins(source, catalog, progress)):
+                    raise ValueError("changed catalog during completed retry")
                 _unchanged(source)
                 _check_stage_inputs(report, stage_stamps)
                 _installation_mailbox(destination, catalog, report)
@@ -1363,11 +1230,12 @@ def _install(source, catalog, staged, destination, report, progress, *, stage_st
                 os.fsync(directory)
             return actual
         if partial.exists() or partial.is_symlink():
+            pins = _protected_install(partial)
             _compatible(partial, catalog, report, progress)
         elif staged is None:
             return None
         else:
-            _retained(source, staged, progress)
+            pins = _retained(source, staged, progress)
             _install_seal(staged, report, create=True)
             progress.check("install_receipt", 2*len(encode(report)))
             write_marker(staged / "migration.json", report)
@@ -1384,6 +1252,8 @@ def _install(source, catalog, staged, destination, report, progress, *, stage_st
         _install_seal(partial, report)
         _installation_mailbox(partial, catalog, report)
         protected = _protected_install(partial)
+        if any(protected.get(name) != stamp for name, stamp in pins.items()):
+            raise ValueError("changed retained migration evidence")
         verified = _verify(catalog, partial, report["expected"])
         # A restoring child needs the exclusive publisher lock. Reacquire
         # both locks afterwards and keep them through the atomic rename.
@@ -1557,75 +1427,49 @@ def _seal_preview(source, catalog, catalogs, stage, work, summary, report, scrat
         if migration_stage.pins(source, catalog, progress) != catalogs:
             raise ValueError("changed catalog before publication")
 
-    migration_stage.seal(stage, work, source, summary, report, catalogs, progress, final_check=final_check)
+    stamps = migration_stage.seal(stage, work, source, summary, report, catalogs, progress, final_check=final_check)
     if scratch is not None:
         fault("after_seal")
-        migration_evidence.discard(scratch, report, fault=fault)
+        migration_evidence.discard(scratch, report, stamps=stamps, fault=fault)
         fault("sealed")
 
 
-@dataclass(frozen=True)
-class Operation:
-    action: str
-    source: Path
-    catalog: Path
-    destination: Path
-    stage: Path | None
-    digest: str | None
-    layout: str | None
-    rows: int | None
-    shard_groups: int | None
-    retire_loop_probes: bool
+def _census(source, catalog, guard, options, progress):
+    catalogs = migration_stage.pins(source, catalog, progress)
+    estimate = migration_capacity.assess(source, catalog, guard, **options)
+    estimate["authenticated_inputs"] = hashlib.sha256(encode([source.assets, catalogs])).hexdigest()
+    if not source.publisher:
+        estimate["queue_validation"] = _pending_census(source, catalog)
+        estimate["blockers"].update(estimate["queue_validation"]["blockers"])
+        if estimate["queue_validation"]["blockers"]:
+            estimate["advice"] = migration_capacity.migration_advice(estimate["blockers"], None)
+    if catalogs != migration_stage.pins(source, catalog, progress):
+        raise ValueError("changed catalog during census")
+    _unchanged(source)
+    return estimate, catalogs
 
 
 def migrate(state_path, catalog_path, destination_path, digest=None, *, stage=None, layout=None,
             estimate=False, resume=False, inspect_only=False, rows=None, shard_groups=None,
             retire_loop_probes=False, **options):
-    """Select one transition. Every public write goes through a compact stage."""
-    from . import evidence_store
-
-    if any(type(flag) is not bool for flag in (estimate, resume, inspect_only, retire_loop_probes)):
-        raise ValueError("invalid migration option, expected a boolean")
-    if (sum((estimate, resume, inspect_only)) > 1 or inspect_only and digest is None
-            or (estimate or resume) and digest is not None or layout not in (None, "sqlite", "parquet")):
-        raise ValueError("invalid staged evidence layout or resume options")
-    action = ("estimate" if estimate else "inspect" if inspect_only else "apply" if digest is not None
-              else "resume" if resume else "preview")
-    destination = Path(destination_path)
-    if estimate and stage is None:
-        stage = destination.with_name("." + destination.name + ".stage")
-    if stage is None:
-        raise ValueError("a private --stage is required for migration")
-    stage = Path(stage).absolute()
-    if stage != stage.resolve():
-        raise ValueError("indirect migration stage")
-    source, catalog = Path(state_path).resolve(), Path(catalog_path).resolve()
-    for role in (source, catalog, destination.resolve()):
-        if stage.is_relative_to(role) or role.is_relative_to(stage):
-            raise ValueError("migration stage overlaps inputs or destination")
-    evidence_store.validate_geometry(128 if rows is None else rows,
-                                     evidence_store.SHARD_GROUPS if shard_groups is None else shard_groups)
-    approval = None
-    if digest is not None:
-        approval = migration_stage.check_approval(stage, digest, layout, dict(
-            rows=rows, shard_groups=shard_groups, retire_loop_probes=retire_loop_probes))
-        layout = approval["storage"]["layout"]
-    op = Operation(action, source, catalog, destination, stage, digest, layout or "sqlite",
-                   rows, shard_groups, retire_loop_probes)
-    return _execute(op, approval=approval, **options)
+    operation = migration_request.validate(
+        state_path, catalog_path, destination_path, digest, stage=stage, layout=layout, estimate=estimate,
+        resume=resume, inspect_only=inspect_only, rows=rows, shard_groups=shard_groups,
+        retire_loop_probes=retire_loop_probes, **options)
+    return _execute(operation, **options)
 
 
 def _convert(state_path, catalog_path, destination_path, digest=None, *, previous_catalog=None, workers=None):
     """Expanded comparison oracle. It has no staging, approval or resume protocol."""
-    op = Operation("control", Path(state_path), Path(catalog_path), Path(destination_path),
-                   None, digest, None, None, None, False)
-    return _execute(op, previous_catalog=previous_catalog, workers=workers)
+    operation = migration_request.control(state_path, catalog_path, destination_path, digest)
+    return _execute(operation, previous_catalog=previous_catalog, workers=workers)
 
 
-def _execute(operation, *, approval=None, archive_transfer=None, previous_catalog=None, workers=None,
+def _execute(operation, *, archive_transfer=None, previous_catalog=None, workers=None,
              progress=False, reserve_bytes=0, fault=lambda point: None, template_count=None, check_inputs=None):
     """Authenticate under lock, then estimate, prepare, inspect or install."""
-    state_path, catalog_path, destination_path = operation.source, operation.catalog, operation.destination
+    root, catalog, destination = operation.source, operation.catalog, operation.destination
+    approval = operation.approval
     stage, digest, layout = operation.stage, operation.digest, operation.layout
     rows, shard_groups = operation.rows, operation.shard_groups
     retire_loop_probes = operation.retire_loop_probes
@@ -1639,16 +1483,7 @@ def _execute(operation, *, approval=None, archive_transfer=None, previous_catalo
     if not isinstance(progress, Progress):
         progress = Progress(progress)
     progress.begin("validate_source")
-    root, catalog = Path(state_path).resolve(), Path(catalog_path).resolve()
-    destination = Path(destination_path)
-    if destination.is_symlink():
-        raise ValueError("refusing indirect migration destination")
-    destination = destination.resolve()
-    for pinned in (root, catalog):
-        if destination.is_relative_to(pinned) or pinned.is_relative_to(destination):
-            raise ValueError("migration destination overlaps pinned inputs")
-    planned = Path(stage).absolute() if stage is not None else None
-    guard = migration_capacity.guard_for(root, catalog, destination, planned, reserve_bytes, previous_catalog)
+    guard = migration_capacity.guard_for(root, catalog, destination, stage, reserve_bytes, previous_catalog)
     progress.guard = guard
     if getattr(progress, "reserve_floors", None) is not None:
         guard.retain(progress.reserve_floors)
@@ -1667,27 +1502,19 @@ def _execute(operation, *, approval=None, archive_transfer=None, previous_catalo
             _installed_assets(source, verify=False)
         capacity_options = dict(staged=stage is not None, layout=layout, rows=rows, shard_groups=shard_groups)
 
-        def assess():
-            estimate = migration_capacity.assess(source, catalog, guard, **capacity_options)
-            pins = migration_stage.pins(source, catalog, progress)
-            estimate["authenticated_inputs"] = hashlib.sha256(encode([source.assets, pins])).hexdigest()
-            if not source.publisher and not estimate["blockers"]:
-                estimate["queue_validation"] = _pending_census(source, catalog)
-                estimate["blockers"].update(estimate["queue_validation"]["blockers"])
-            return estimate
         if estimate:
-            if check_inputs is not None:
-                check_inputs(source, migration_stage.pins(source, catalog, progress))
             progress.begin("estimate")
-            forecast = assess()
+            forecast, catalogs = _census(source, catalog, guard, capacity_options, progress)
             if source.reporting:
                 forecast["reporting"] = source.reporting
+            if check_inputs is not None:
+                check_inputs(source, catalogs, forecast=forecast)
             return forecast
         early = migration_capacity.blockers(source)
         if early:
             if check_inputs is not None and digest is None:
-                forecast = assess()
-                check_inputs(source, migration_stage.pins(source, catalog, progress), forecast=forecast)
+                forecast, catalogs = _census(source, catalog, guard, capacity_options, progress)
+                check_inputs(source, catalogs, forecast=forecast)
             if digest is not None:
                 raise ValueError(f"blocked migration: {early}")
             return dict(operation="activate" if source.publisher else "migrate", status="blocked",
@@ -1705,7 +1532,7 @@ def _execute(operation, *, approval=None, archive_transfer=None, previous_catalo
             required[progress.role] += migration_capacity.CHUNK
             guard.check("preparation", required)
             if stage is not None:
-                forecast = assess()
+                forecast, catalogs = _census(source, catalog, guard, capacity_options, progress)
                 progress.load_forecast(forecast, resume)
                 progress.begin("capacity", forecast=forecast)
                 if forecast["conversion"] == "insufficient":
@@ -1713,7 +1540,7 @@ def _execute(operation, *, approval=None, archive_transfer=None, previous_catalo
                 state.ensure_durable_directory(stage.parent)
             if not resume and check_inputs is not None and stage is not None:
                 # Guarded admission must happen before creating private files.
-                check_inputs(source, migration_stage.pins(source, catalog, progress), forecast=forecast)
+                check_inputs(source, catalogs, forecast=forecast)
         if stage is not None and not inspect_only:
             # Reserve history belongs to the workspace. It cannot change the
             # program, scientific digest, or approval of an immutable stage.
@@ -1722,10 +1549,11 @@ def _execute(operation, *, approval=None, archive_transfer=None, previous_catalo
                        required=resume or digest is not None)
         if digest is not None and not inspect_only:
             state.ensure_durable_directory(destination.parent)
-        reuse = operation.action in ("apply", "inspect")
+        reuse = operation.reviewed
         if reuse:
             state.fsync_directory(stage.parent)
             stack.enter_context(locked_directory(stage, shared=True))
+            stack.enter_context(state.verified_files())
             report, stamps = migration_stage.approved(stage, source, catalog, destination, digest,
                                                       archive_transfer, progress, source.reporting)
             if check_inputs is not None:

@@ -91,6 +91,10 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(
+        migration::current::transition_templates,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
         migration::current::maintenance_digest,
         module
     )?)?;

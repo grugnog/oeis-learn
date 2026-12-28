@@ -12,12 +12,12 @@ from statistics import median
 import tempfile
 import time
 import traceback
-import zipfile
 
-from oeis_learn import _native, evidence_store, migration, review, state
+from oeis_learn import _native, evidence_store, matching, migration, migration_capacity, migration_checks, migration_io, review, state
 from oeis_learn.tested import encode
 from scripts import evidence_pilot as pilot, migrate_storage as operator, storage_peak, storage_rehearsal
 from scripts.profile_storage import fingerprint
+from scripts.storage_checker_records import binding, census, fresh, previous as _previous, save
 from scripts.storage_runtime import checked_build, drivers
 
 ORDER = (1, 2, 4, 8, 8, 4, 2, 1)
@@ -48,7 +48,8 @@ def compare(arms):
         speeds = [r["rates"]["interior"] for r in rows]
         summary[n] = dict(preview_s=median(r["preview_s"] for r in rows),
                           interior=median(speeds) if all(speeds) else None,
-                          both_orders=speeds)
+                          both_orders=speeds,
+                          observed_peaks=[r.get("concurrency", {}).get("peak_active") for r in rows])
     fastest = max(summary, key=lambda n: summary[n]["interior"]) if all(r["interior"] for r in summary.values()) else None
     return dict(by_checkers=summary, fastest_interior=fastest,
                 fastest_preview=min(summary, key=lambda n: summary[n]["preview_s"]),
@@ -62,17 +63,21 @@ def _cpu():
     return seconds(resource.RUSAGE_SELF), seconds(resource.RUSAGE_CHILDREN)
 
 
-def preview(folder, count, workers, control):
+def preview(folder, count, workers, control, reserve_bytes=0):
     """One fresh process and fresh stage. Time import separately from independent export."""
     with tempfile.TemporaryDirectory(dir=folder.parent, prefix="position-") as private:
         stage = Path(private)/"stage"
         started = time.monotonic()
         parent, children = _cpu()
         progress = pilot._ImportClock(True)
+        progress.checker_usage = migration_checks.Usage()
         report = migration.migrate(folder/"source", folder/"catalog", Path(private)/"new", stage=stage,
-                                   layout="parquet", workers=workers, progress=progress, **GEOMETRY)
+                                   layout="parquet", workers=workers, progress=progress,
+                                   reserve_bytes=reserve_bytes, **GEOMETRY)
         elapsed = time.monotonic()-started
         end, waited = _cpu()
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        child = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
         phases = progress.finish()
         inventory = report["storage"]["inventory"]
         if (report["pending"]["blockers"] or inventory["events"] != count
@@ -86,15 +91,17 @@ def preview(folder, count, workers, control):
             raise ValueError("checker evidence differs from the independent importer")
         return dict(workers=workers, work=fingerprint(observed), preview_s=elapsed,
                     coordinator_cpu_s=end-parent, child_cpu_s=waited-children,
-                    peak_parent_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-                    largest_child_kib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
+                    peak_parent_kib=peak, largest_child_kib=child,
+                    concurrency=progress.checker_usage.report(),
                     commits=progress.commits, rates=rates(progress.commits), phases=phases,
                     nested=dict(progress.nested), stage_bytes=report["stage"]["bytes"],
                     shards=inventory["shards"], groups=inventory["blocks"],
                     volume=progress.guard.readings())
 
 
-def _child(connection, *args):
+def _child(connection, parent, *args):
+    migration_checks.follow_parent(parent)
+    signal.signal(signal.SIGTERM, operator._cancel)
     with connection:
         try:
             connection.send((preview(*args), None))
@@ -106,15 +113,14 @@ def _child(connection, *args):
 def position(*args):
     ctx = multiprocessing.get_context("spawn")
     parent, child = ctx.Pipe(duplex=False)
-    process = ctx.Process(target=_child, args=(child, *args))
+    process = ctx.Process(target=_child, args=(child, os.getpid(), *args))
     with parent:
         process.start()
         child.close()
         try:
             result, error = parent.recv()
         except BaseException:
-            if process.is_alive():
-                process.terminate()
+            migration_checks.stop_children([process])
             raise
         finally:
             process.join()
@@ -123,44 +129,82 @@ def position(*args):
     return result
 
 
-def _previous(root):
-    path = root/"review.zip"
-    if not os.path.lexists(path):
-        return None, None
-    st = path.lstat()
-    if path.is_symlink() or not path.is_file() or st.st_nlink != 1:
-        raise ValueError("indirect review")
-    try:
-        with zipfile.ZipFile(path) as archive:
-            if archive.namelist() != ["checks.json"]:
-                raise ValueError("unexpected review contents")
-            raw = archive.read("checks.json")
-            if archive.comment != operator._owner(root, {"checks.json": raw}):
-                raise ValueError("unbound review")
-            return (st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns), json.loads(raw)
-    except (zipfile.BadZipFile, json.JSONDecodeError) as e:
-        raise ValueError("invalid checker review") from e
-
-
 def start(root, pins, resume):
     _, prior = _previous(root)
     if prior:
         if not resume or prior["pins"] != pins:
             raise ValueError("changed checker study or inputs")
+        if "sample" in prior:
+            folder = root/prior["sample_root"]/str(prior["sample"]["events"])
+            if _seal(folder) != prior["sample_seal"]:
+                raise ValueError("changed private sample on resume, preserve it and use a fresh workspace")
         return prior
-    return dict(pins=pins, status="running", arms=[], failures=[], holds=[
+    fresh(root)
+    return dict(version=2, sequence=0, simulation_only=True, pins=pins, status="running", phase="initial",
+                arms=[], failures=[], holds=[
         "Full installation and deployment require separate decisions",
         "Sample learner and continuation do not qualify the full save",
         "Release calibration, long matched imports and sustained training remain separate"])
 
 
-def save(root, report):
-    stamp, old = _previous(root)
-    if old and old["pins"] != report["pins"]:
-        raise ValueError("changed checker review")
-    path = operator._write_review(root, {"checks.json": encode(report)}, previous=stamp)
-    if path != root/"review.zip":
-        raise ValueError("concurrent change to checker review")
+class _Inputs:
+    """Retain only private stamps from the authenticated preflight, including expected absences."""
+
+    def observe(self, old, catalogs):
+        self.digest = fingerprint([old.assets, catalogs])
+        self.paths = {old.root/name: pin[0] if pin else None for name,pin in old.stamps.items()}
+        for catalog in catalogs:
+            root = Path(catalog["path"])
+            inputs, originals, receipt = old._catalog_pins[root]
+            if receipt != catalog:
+                raise ValueError("changed preflight catalog")
+            self.paths.update({root/name:pin for name,pin in inputs.items()})
+            self.paths.setdefault(root/"result.json", None)
+            self.paths.update(originals)
+        for path in list(self.paths):
+            if path.suffix == ".sqlite":
+                for suffix in ("-journal", "-wal"):
+                    sidecar = path.with_name(path.name+suffix)
+                    self.paths[sidecar] = matching._stamp(sidecar) if sidecar.exists() else None
+
+    def check(self, preflight):
+        if getattr(self, "digest", None) != preflight["source_digest"]:
+            raise ValueError("missing or changed preflight inputs")
+        for path,pin in self.paths.items():
+            if path.is_symlink() or path.resolve() != path or (matching._stamp(path) if path.exists() else None) != pin:
+                raise ValueError("changed preflight dependency during checker capture")
+
+
+class _Space(migration_io.Progress):
+    """Hold the sample's device floors across phases, even across a restart."""
+
+    def __init__(self, root, report):
+        super().__init__()
+        self.report = report
+        python_temp, sort = migration_capacity.scratch_paths()
+        self.guard = migration_capacity.Guard(dict(work=root, temp=sort, python_temp=python_temp),
+                                              reserve=report["pins"]["reserve"])
+        if "allowance" in report:
+            self.guard.retain({k:v["reserve_bytes"] for k,v in report["allowance"].items()})
+
+    @property
+    def reserve(self):
+        return max(v["reserve"] for v in self.guard.volumes.values())
+
+    def check(self, phase, *args, **kwargs):
+        self.report["space_phase"] = phase
+        try:
+            super().check(phase, *args, **kwargs)
+        finally:
+            self.report["allowance"] = self.guard.readings()
+
+    def checkpoint(self, phase, stage):
+        image = (stage/"work.sqlite").stat().st_size
+        learner = (stage/"bundle.pt").stat().st_size
+        segments = sum(p.stat().st_size for p in (stage/"shards").glob("*.parquet"))
+        # Work image, copy, checkpoint, sealed files and independent read scratch.
+        self.check(phase, 2*image+learner+segments+migration_capacity.CHUNK,
+                   sort=image+learner, indivisible=max(image,learner,migration_capacity.CHUNK))
 
 
 def _seal(root):
@@ -178,17 +222,18 @@ def _seal(root):
     return fingerprint(files)
 
 
-def exercise(root, report, folder, count):
+def exercise(root, report, folder, count, space):
     """Only the disposable fixture enters the installation and damage tests."""
     def phase(name):
         report["phase"] = name
+        space.check(name)
         save(root, report)
         print(f"Checker study | {name}", flush=True)
 
     if "control" not in report:
         phase("independent ordered control")
         then = time.monotonic()
-        report["control"] = pilot.streamed_control(folder, count, show_progress=True)
+        report["control"] = pilot.streamed_control(folder, count, show_progress=True, reserve_bytes=space.reserve)
         report["control_s"] = time.monotonic()-then
         save(root, report)
     control = report["control"]
@@ -199,7 +244,7 @@ def exercise(root, report, folder, count):
                 raise ValueError("changed calibration position")
             continue
         phase(f"position {index+1}/{len(ORDER)} | {workers} checkers")
-        row = position(folder, count, workers, control)
+        row = position(folder, count, workers, control, space.reserve)
         report["arms"].append(row)
         save(root, report)
         print(f"Completed in {row['preview_s']:.1f}s | interior events/s {row['rates']['interior']}", flush=True)
@@ -212,7 +257,7 @@ def exercise(root, report, folder, count):
         with storage_peak.observe({"private": root}) as (mark, readings):
             result = pilot._installed(folder.parent, {str(count): control}, layout, count, pilot.SEED,
                                       settings, mark=mark, execute_program=False, show_progress=True,
-                                      measure_phases=True, read_probe=storage_rehearsal.sample_reads)
+                                      measure_phases=True, read_probe=storage_rehearsal.sample_reads, space=space)
         result["peaks"] = storage_peak.peak_summary(readings)
         report[layout] = result
         save(root, report)
@@ -223,7 +268,8 @@ def exercise(root, report, folder, count):
         def record(row):
             report["recovery"] = row
             save(root, report)
-        storage_rehearsal.recover(folder, control, settings, commits=len(report["arms"][0]["commits"]), record=record)
+        storage_rehearsal.recover(folder, control, settings, commits=len(report["arms"][0]["commits"]),
+                                  record=record, space=space)
     if _seal(folder) != report["sample_seal"]:
         raise ValueError("changed private sample")
     phase("checks complete")
@@ -264,25 +310,44 @@ def study(source, catalog, root, *, resume=False, size=16384):
 
     identity = dict(build=checked_build(), drivers=drivers(), order=list(ORDER), geometry=GEOMETRY, size=size,
                     reserve=int(os.environ.get("OEIS_RESERVE_BYTES", "0")))
+    # Include the private study code as well as the installed package and operator drivers.
+    scripts = Path(__file__).resolve().parent
+    sources = [scripts/name for name in ("storage_checkers.py", "storage_checker_records.py", "evidence_pilot.py",
+                                         "storage_rehearsal.py", "storage_peak.py", "check-storage-hip.sh")]
+    sources.append(scripts.parent/"tests/fixtures/format6_cut.py")
+    identity["study"] = {p.name:state.RecoveryPoints.digest(p) for p in sources}
     report = start(root, identity, resume)
+    inputs = _Inputs()
+    space = _Space(root, report)
     report.update(status="running", phase="full read-only preflight")
     save(root, report)
     try:
+        space.check(report["phase"])
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             preflight = operator.run("preflight", source, catalog, Path(tmp), progress=True,
-                                     reserve=identity["reserve"], retire_loop_probes=True)
+                                     reserve=space.reserve, retire_loop_probes=True, observe_pins=inputs.observe)
+        inputs.check(preflight)
+        probes = preflight["capacity"]["loop_probes"]
+        if probes is not None:
+            probes["would_retire"] = probes.pop("retired")
+            probes["retired"] = False
+        current = census(preflight)
+        if report.get("census", current) != current:
+            raise ValueError("changed census or mandatory queues since the earlier check")
         if "preflight" in report and any(report["preflight"][k] != preflight[k]
                                           for k in ("rehearsal", "source_digest")):
             raise ValueError("changed stopped publication since the earlier check")
-        report.update(preflight=preflight, matches_prior_rehearsal=preflight["rehearsal"] == REHEARSAL)
+        report.update(preflight=preflight, census=current, matches_prior_rehearsal=preflight["rehearsal"] == REHEARSAL)
         check_preflight(report)
         if "sample" not in report:
             report["phase"] = "capture"
+            space.check("capture")
             save(root, report)
             print("Sampling the stopped save into a private format-6 fixture", flush=True)
             # Keep only the selected copy. A partial capture is never a resumable sample.
             with tempfile.TemporaryDirectory(dir=root) as tmp:
-                samples = capture(source, catalog, Path(tmp), size=size, seed=pilot.SEED, rehearsal=True)
+                samples = capture(source, catalog, Path(tmp), size=size, seed=pilot.SEED, rehearsal=True, progress=space)
+                inputs.check(preflight)
                 name = next(reversed(samples))
                 sample = samples[name]
                 if sample["publication"] != preflight["publication"]:
@@ -293,13 +358,16 @@ def study(source, catalog, root, *, resume=False, size=16384):
                 migration.migration_stage.sync_tree(folder)
                 state.fsync_directory(sample_root)
                 state.fsync_directory(root)
-                report.update(sample=sample, sample_root=sample_root.name, sample_seal=_seal(folder))
+                seal = _seal(folder)
+                inputs.check(preflight)
+                report.update(sample=sample, sample_root=sample_root.name, sample_seal=seal)
+                report["binding"] = binding(report)
                 save(root, report)
         count = report["sample"]["events"]
         folder = root/report["sample_root"]/str(count)
         if folder.resolve().parent.parent != root or _seal(folder) != report["sample_seal"]:
             raise ValueError("changed private sample on resume")
-        exercise(root, report, folder, count)
+        exercise(root, report, folder, count, space)
         report["status"] = "complete"
     except (Exception, KeyboardInterrupt) as error:
         frames = [[Path(f.filename).name, f.name, f.lineno] for f in traceback.extract_tb(error.__traceback__)]

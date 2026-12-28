@@ -119,14 +119,22 @@ def _insert(db, table, row, *, projected=False):
     return False
 
 
-def _compatible_checks(previous, current):
-    """A changed ceiling or extra probe can accompany an identical ordered result."""
-    def ordered(check):
-        return encode({k: v for k, v in check.items() if k not in ("coverage_seal", "sparse", "allowance")})
+class ActivationLimit(ValueError):
+    """The current occurrence cannot be expanded within one evidence budget."""
 
+
+def _ordered_check(check):
+    """A changed ceiling or extra probe can accompany an identical ordered result."""
+    return encode({k: v for k, v in check.items() if k not in ("coverage_seal", "sparse", "allowance")})
+
+
+def _consistent(probes, current):
+    return all(probes.setdefault(s["ordinal"], s) == s for s in current.get("sparse", ()))
+
+
+def _compatible_checks(previous, current):
     probes = {s["ordinal"]: s for s in previous.get("sparse", ())}
-    return (ordered(previous) == ordered(current)
-            and all(probes.get(s["ordinal"], s) == s for s in current.get("sparse", ())))
+    return _ordered_check(previous) == _ordered_check(current) and _consistent(probes, current)
 
 
 def _supplements(db, verdict):
@@ -306,12 +314,16 @@ class Publisher:
         if result["source_id"] != source or expected != (identity, digest):
             raise ValueError("damaged publication receipt")
         supplements = []
+        ordered = None
         for seal, raw in _supplements(self.db, identity):
+            if ordered is None:
+                ordered = _ordered_check(result)
+                probes = {s["ordinal"]: s for s in result.get("sparse", ())}
             extra = json.loads(raw)
             actual = evidence.verdict_receipt(evaluation, rules, entry, prompt, extra, policy=policy,
                                               revision=revision, fuel=binding["executable"]["rules"]["fuel"])
-            if (actual != (identity, seal) or not extra.get("sparse") or not _compatible_checks(result, extra)
-                    or any(not _compatible_checks(other, extra) for other in supplements)):
+            if (actual != (identity, seal) or not extra.get("sparse") or _ordered_check(extra) != ordered
+                    or not _consistent(probes, extra)):
                 raise ValueError("damaged supplementary coverage")
             supplements.append(extra)
         conflicts = [json.loads(c) for c, in self.db.execute(
@@ -321,6 +333,30 @@ class Publisher:
                     policy=policy, rules=rules, split=matching.SPLIT, qualification=evidence.ORIGINAL_POLICY,
                     coverage=result.get("coverage"), ordinals=[0, result["executed"]], digest=digest, check=result,
                     conflicts=conflicts, supplements=supplements), supporter
+
+    def activation_receipt(self, identity):
+        """Price optional evidence before the native cursor can spool it.
+
+        The stopped source is immutable for this read. SQLite can read
+        octet_length directly from record headers, including for TEXT. Keep
+        the full verification and the ordinary review interface unchanged.
+        """
+        remaining = _native.EVIDENCE_BYTES
+        for table in ("verdict_conflicts", "verdict_supplements"):
+            if table == "verdict_supplements" and not self.db.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone():
+                continue
+            size, = self.db.execute(f"""SELECT coalesce(sum(
+                1+octet_length(digest)+octet_length(result)),0) FROM {table} WHERE verdict=?""",
+                                    (identity,)).fetchone()
+            remaining -= size
+            if remaining < 0:
+                raise ActivationLimit(table)
+        # The immutable base check is the historical qualification. Do not
+        # hold review-only evidence while expanding its proposal decisions.
+        record, _ = self.verified_receipt(identity)
+        del record["conflicts"], record["supplements"]
+        return record
 
     def status_verdict(self, identity):
         """Read one sealed result and the supporting origin, including withdrawn history."""
@@ -429,20 +465,48 @@ class Publisher:
             JOIN comparison_links i ON i.proposal=p.id LEFT JOIN comparison_log l ON l.key=i.key
             WHERE v.id=? ORDER BY i.proposal,i.entry,i.key""", identity))
 
-    def owner_comparisons(self, proposal):
+    def owner_comparisons(self, proposal, *, budget=None):
         """Only the indivisible audit for this offer can hold its comparisons."""
-        yield from self._decisions("""FROM comparison_links i
+        source = """FROM comparison_links i
             LEFT JOIN comparison_log l ON l.key=i.key
-            WHERE i.proposal=? ORDER BY i.entry,i.key""", proposal)
+            WHERE i.proposal=?"""
+        if budget is not None:
+            # Store.execute completes the entire SELECT before Python sees
+            # its first row. Cap both the ordered cursor and each inflated
+            # decision. Even incompressible level-1 streams have wrapper bytes.
+            n, labels, packed = self.db.execute("""SELECT count(*),
+                sum(coalesce(octet_length(i.key),0)+octet_length(i.entry)+octet_length(i.proposal)+1),
+                sum(coalesce(octet_length(l.data),0)+octet_length(i.digest)) """ + source,
+                                               (proposal,)).fetchone()
+            if not n:
+                return
+            if labels > budget or packed > 2*budget:
+                raise ActivationLimit("comparison owner")
+        yield from self._decisions(source+" ORDER BY i.entry,i.key", proposal, budget=budget)
 
-    def _decisions(self, query, key):
+    def _decisions(self, query, key, *, budget=None):
         from .evaluation import unpack
 
         columns = "SELECT i.key,i.proposal,i.entry,i.digest,l.data "
         for key, proposal, entry, seal, data in self.db.execute(columns + query, (key,)):
-            row = unpack(data) if data else None
-            if (not row or (row["key"], row["proposal"], row["entry"]) != (key, proposal, entry)
-                    or evidence.identity_digest(encode(row)) != seal):
+            if data and budget is not None:
+                try:
+                    raw = _native.expand_reply(data, budget)
+                except ValueError as error:
+                    if "exceeds limit" in str(error):
+                        raise ActivationLimit("comparison owner") from error
+                    raise
+                row = json.loads(raw)
+            else:
+                row = unpack(data) if data else None
+            if not row or (row["key"], row["proposal"], row["entry"]) != (key, proposal, entry):
+                raise ValueError("damaged comparison receipt")
+            canonical = encode(row)
+            if budget is not None:
+                budget -= max(len(raw), len(canonical))
+                if budget < 0:
+                    raise ActivationLimit("comparison owner")
+            if evidence.identity_digest(canonical) != seal:
                 raise ValueError("damaged comparison receipt")
             yield row
 

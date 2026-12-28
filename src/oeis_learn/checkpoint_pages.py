@@ -17,6 +17,7 @@ import zlib
 PAGE_BYTES = 64 << 10
 ARCHIVE_FILES = 3
 OWNER = "user.oeis.recovery"
+_NO_ATTRIBUTES = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM)
 
 
 def archive_bound(size):
@@ -32,11 +33,22 @@ def claim(source, target, digest):
     try:
         os.setxattr(source, OWNER, f"recovery/v1 {target.name} {digest}".encode(), follow_symlinks=False)
     except OSError as error:
-        if error.errno not in (errno.ENOTSUP, errno.EPERM):
+        if error.errno not in _NO_ATTRIBUTES:
             raise
+        return False
+    return True
 
 
-def owned(path, *, digest=None):
+def _receipt(path):
+    try:
+        return os.getxattr(path, OWNER, follow_symlinks=False)
+    except OSError as error:
+        if error.errno in (*_NO_ATTRIBUTES, errno.ENODATA):
+            return None
+        raise
+
+
+def owned(path, *, digest=None, target=None):
     from .state import RecoveryPoints, _stamp
 
     if path.is_symlink() or not path.is_file():
@@ -44,14 +56,11 @@ def owned(path, *, digest=None):
     before = path.stat()
     if before.st_nlink != 1:
         return None
-    try:
-        receipt = os.getxattr(path, OWNER, follow_symlinks=False)
-    except OSError as error:
-        if error.errno in (errno.ENODATA, errno.ENOTSUP, errno.EPERM):
-            return None
-        raise
+    receipt = _receipt(path)
+    if receipt is None:
+        return None
     expected = digest or RecoveryPoints.digest(path)
-    if (receipt == f"recovery/v1 {path.name} {expected}".encode()
+    if (receipt == f"recovery/v1 {(target or path).name} {expected}".encode()
             and _stamp(before) == _stamp(path.lstat())):
         return _stamp(before)
 
@@ -250,17 +259,37 @@ def _transaction(folder, digest, path, base, workers, timing):
                 json.dump(data, out, separators=(",", ":"))
                 out.flush()
                 os.fsync(out.fileno())
-            claim(temp, txn, RecoveryPoints.digest(manifest))
+            key = RecoveryPoints.digest(manifest)
+            # A crash may leave either side of each rename. Bind each
+            # file to its final name before exposing the transaction.
+            for suffix, expected in ((".pack", data["pack"]), (".idx", data["index"]), (".json", key)):
+                staged = manifest.with_suffix(suffix)
+                claim(staged, marker.with_suffix(suffix), expected)
+                with staged.open("rb") as stream:
+                    os.fsync(stream.fileno())
+            persistent = claim(temp, txn, key)
             fsync_directory(temp)
+            if not persistent or _receipt(temp) is None:
+                # Without xattrs only this call's private staging directory
+                # is trusted. Never adopt an existing unowned transaction.
+                _publish_pack(temp, marker)
+                return
             temp.rename(txn)
             fsync_directory(folder)
     manifest = txn / "archive.json"
     if (txn.is_symlink() or not txn.is_dir()
-            or os.getxattr(txn, OWNER, follow_symlinks=False)
-            != f"recovery/v1 {txn.name} {RecoveryPoints.digest(_regular(manifest))}".encode()):
+            or _receipt(txn) != f"recovery/v1 {txn.name} {RecoveryPoints.digest(_regular(manifest))}".encode()):
         raise ValueError("unowned recovery pack transaction")
+    _publish_pack(txn, marker)
+
+
+def _publish_pack(txn, marker):
+    from .state import RecoveryPoints, fsync_directory
+
+    folder = marker.parent
+    manifest = txn / "archive.json"
     data = json.loads(manifest.read_bytes())
-    if data["work"] != digest or data["format"] != 3:
+    if data["work"] != marker.stem or data["format"] != 3:
         raise ValueError("changed recovery pack transaction")
     for suffix in (".pack", ".idx"):
         pending, target = manifest.with_suffix(suffix), marker.with_suffix(suffix)
@@ -345,8 +374,7 @@ def archive(path, *, retire=True, workers=1, timing=None, base=None):
     if txn.exists():
         manifest_digest = RecoveryPoints.digest(marker)
         if (txn.is_symlink() or not txn.is_dir()
-                or os.getxattr(txn, OWNER, follow_symlinks=False)
-                != f"recovery/v1 {txn.name} {manifest_digest}".encode()):
+                or _receipt(txn) != f"recovery/v1 {txn.name} {manifest_digest}".encode()):
             raise ValueError("unowned recovery pack transaction")
         claim(marker, marker, "pack/v1 " + manifest_digest)
         with marker.open("rb") as stream:
@@ -621,10 +649,76 @@ def readable(path, *, header=None):
             yield image
 
 
-def orphans(root, keep):
+def _abandoned(txn, key, directories):
+    """Recognize an interrupted pack without following any foreign children."""
+    if txn.is_symlink() or not txn.is_dir():
+        return {}
+    info = txn.lstat()
+    receipt = _receipt(txn)
+    if not receipt or not re.fullmatch(rb"recovery/v1 " + re.escape(txn.name.encode()) + rb" [0-9a-f]{64}", receipt):
+        return {}
+    pending = {}
+    for child in txn.iterdir():
+        if child.name not in ("archive.pack", "archive.idx", "archive.json"):
+            return {}
+        stamp = owned(child, target=txn.parent / (key + child.suffix))
+        if not stamp:
+            return {}
+        pending[child] = stamp
+    directories[txn] = (info.st_dev, info.st_ino, receipt)
+    return pending
+
+
+def check_orphan_parent(folder, directories):
+    """Keep the original transaction authority through every child unlink."""
+    if folder.is_symlink() or folder.parent.is_symlink():
+        raise ValueError("indirect recovery object")
+    if folder in directories:
+        info = folder.lstat()
+        if not folder.is_dir() or (info.st_dev, info.st_ino, _receipt(folder)) != directories[folder]:
+            raise ValueError("changed recovery pack transaction")
+
+
+def discard_empty(directories):
+    """A previous cleanup may have stopped after the very last unlink."""
+    from .state import fsync_directory
+
+    for txn in directories:
+        check_orphan_parent(txn, directories)
+        if not any(txn.iterdir()):
+            txn.rmdir()
+            fsync_directory(txn.parent)
+
+
+def orphans(root, keep, *, reserved=(), directories=None):
     """Return only positively owned deletion candidates. Census all files separately."""
+    from .evidence_snapshots import OBJECT
+
     candidates = {}
+    for path in root.iterdir():
+        if path in keep:
+            continue
+        if re.fullmatch(r"[0-9a-f]{64}(?:\.replica)?", path.name) or OBJECT.fullmatch(path.name):
+            if stamp := owned(path):
+                candidates[path] = stamp
+
     pages = root / "pages"
+    if pages.is_symlink():
+        raise ValueError("indirect recovery ranges")
+    if pages.exists():
+        for path in pages.iterdir():
+            if path in keep:
+                continue
+            match = re.fullmatch(r"\.archive-([0-9a-f]{64})", path.name)
+            if match and directories is not None and match[1] not in reserved:
+                candidates.update(_abandoned(path, match[1], directories))
+            elif (path.stem not in reserved and re.fullmatch(r"[0-9a-f]{64}\.(?:idx|pack|json)", path.name)
+                  and not path.is_symlink() and path.is_file() and path.stat().st_nlink == 1):
+                stamp = owned(path)
+                if not stamp and path.suffix == ".json":
+                    stamp = _sealed(path)
+                if stamp:
+                    candidates[path] = stamp
     for slot in (0, 1):
         directory = _replica(pages, slot)
         if not directory.exists():

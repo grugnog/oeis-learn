@@ -153,18 +153,26 @@ def _manifest(root, *, sealed, progress, shards):
     completed = 0
     for path in paths:
         before = matching._stamp(path)
-        h = hashlib.sha256()
-        with path.open("rb") as f:
-            if not sealed:
-                os.fsync(f.fileno())
-            while chunk := f.read(1 << 20):
-                h.update(chunk)
-                completed += len(chunk)
-                progress.update(completed, total, unit="bytes")
+        if sealed and path.parent == root/"shards":
+            # Reader.embedded consumes this same file under the stage lock.
+            # The cache key includes inode, ctime, mtime, size and link count.
+            digest = state.RecoveryPoints.digest(path)
+            completed += before[2]
+            progress.update(completed, total, unit="bytes")
+        else:
+            h = hashlib.sha256()
+            with path.open("rb") as f:
+                if not sealed:
+                    os.fsync(f.fileno())
+                while chunk := f.read(1 << 20):
+                    h.update(chunk)
+                    completed += len(chunk)
+                    progress.update(completed, total, unit="bytes")
+            digest = h.hexdigest()
         if before != matching._stamp(path):
             raise ValueError("changed migration stage file")
         name = str(path.relative_to(root))
-        files[name], stamps[name] = h.hexdigest(), before
+        files[name], stamps[name] = digest, before
     progress.update(completed, total, unit="bytes", final=True)
     if (set(paths) != set(_files(root, sealed=sealed, shards=shards))
             or any(matching._stamp(path) != stamps[str(path.relative_to(root))] for path in paths)):
@@ -235,21 +243,21 @@ def seal(stage, work, source, summary, report, catalogs, progress, *, final_chec
         (work / "shards").rename(ready / "shards")
         state.fsync_directory(ready / "shards")
     _validate_closed(ready, report, progress)
-    files, size, _ = _manifest(ready, sealed=False, progress=progress, shards=shards)
+    files, size, stamps = _manifest(ready, sealed=False, progress=progress, shards=shards)
     report.pop("digest")
     report["stage"] = dict(format=2 if "storage" in report else 1, path=str(stage),
                            files=files, catalogs=catalogs, bytes=size)
-    from .migration_capacity import installation_bytes
+    from .migration_capacity import WORKING_SIDECARS, installation_bytes
     image = (ready/"work.sqlite").stat().st_size
     prompts = sum(p.stat().st_size for p in (ready/"prompts").iterdir())
     learner = (ready/"bundle.pt").stat().st_size
     segments = sum(n for n, _ in shards.values())
     rollback = sum((source.root/k).stat().st_size for k in source.assets)
-    # Account for one copy of the authenticated inputs. Use actual sealed
-    # sizes, reserving the same fixed sidecars as the planning scenarios.
+    # Installed sizes use the actual sealed inputs. The temporary bootstrap
+    # journal is charged separately by copy_image, before the transfer.
     manifest = 0
     while True:
-        totals = installation_bytes(rollback=rollback, working=image+98_304, prompts=prompts,
+        totals = installation_bytes(rollback=rollback, working=image+WORKING_SIDECARS, prompts=prompts,
                                     other=81_920+manifest, recovery=image+segments+learner+8192,
                                     stage=size+manifest)
         report["storage_components"] = totals
@@ -266,9 +274,13 @@ def seal(stage, work, source, summary, report, catalogs, progress, *, final_chec
         if stage.exists() or stage.is_symlink():
             raise ValueError("migration stage already exists")
         final_check()
+        if {str(path.relative_to(ready)): matching._stamp(path)
+                for path in _files(ready, sealed=True, shards=shards)} != stamps:
+            raise ValueError("changed stage before publication")
         ready.rename(stage)
         state.fsync_directory(ready.parent)
         os.fsync(directory)
+    return stamps
 
 
 def _read_marker(stage, digest):
@@ -350,6 +362,26 @@ def copy_prompts(stage, work, report):
                 raise ValueError("changed staged projection")
 
 
+def copy_image(target, source, progress, phase, *, pending=0):
+    """Replace only the disposable bootstrap database under its publisher lock."""
+    from .migration_capacity import WORKING_SIDECARS, image_size
+
+    if target.generation or target.points.head is not None:
+        raise ValueError("cannot import into a published archive")
+    size, bootstrap = image_size(source), image_size(target.db)
+    # A rollback journal protects only the overwritten bootstrap pages.
+    # Keep the existing second image allowance or larger bootstrap with
+    # journal framing. Neither allocation can consume the device reserve.
+    progress.check(phase, size + max(size, 2*bootstrap) + 2*pending + WORKING_SIDECARS,
+                   indivisible=max(size, bootstrap, pending))
+    if target.db.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+        raise ValueError("migration image copy requires an exclusive rollback journal")
+    # Native restore_from reapplies the live writer policy after copying.
+    target.db.restore_from(source)
+    if target.db.execute("PRAGMA journal_mode").fetchone() != ("wal",):
+        raise ValueError("migration image did not resume WAL mode")
+
+
 def restore(stage, target, report, stamps, progress):
     """Load only reviewed bytes into an independent, disposable working image."""
     progress.begin("restore_stage")
@@ -375,10 +407,7 @@ def restore(stage, target, report, stamps, progress):
     with closing(_native.Store(path, readonly=True, immutable=True)) as saved:
         pages, = saved.execute("PRAGMA page_count").fetchone()
         progress.update(0, pages, unit="pages")
-        size = path.stat().st_size
-        progress.guard.protect(work=size)
-        progress.check("restore_copy", 2*size)
-        target.db.restore_from(saved)
+        copy_image(target, saved, progress, "restore_copy")
         progress.update(pages, pages, unit="pages", final=True)
     if matching._stamp(path) != before:
         raise ValueError("changed staged database")

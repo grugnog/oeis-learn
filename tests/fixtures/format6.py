@@ -250,7 +250,7 @@ def _write_bundle(path, bundle):
 
 
 def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=False, sample=None,
-            optional=False, customize=None, loop=False):
+            optional=False, customize=None, loop=False, strategy_metrics=None):
     generations = 2
     if sample is not None:
         from .storage import sample_seeds
@@ -332,6 +332,8 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
                                                  reserved_recipient_slots=2),
                           qualified_entries_by_band={"20-99": int(length < 100), "100-999": int(100 <= length < 1000),
                                                      "1000-10001": int(length >= 1000)})
+            if strategy_metrics is not None:
+                counts["strategy_metrics"] = strategy_metrics
             if shared:
                 solved, = db.execute("SELECT count(*) FROM discovery_members WHERE generation<=?", (n,)).fetchone()
                 counts.update(verified_structures=solved, sequences_solved=solved, solved_full=solved)

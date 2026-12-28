@@ -20,7 +20,9 @@ set -- "${selection[@]}"
 if [[ $# == 1 && $1 == --preflight ]] || [[ $# == 2 && $1 == --prepare-if-ready && $2 =~ ^[0-9a-f]{64}$ ]]; then
     fresh=1
     action=${1#--}
+    [[ ${OEIS_CHECKERS:-1} =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive OEIS_CHECKERS count." >&2; exit 2; }
     args=("${@:2}" "${retirement[@]}")
+    if [[ -n ${OEIS_CHECKERS:-} ]]; then args+=(--workers "$OEIS_CHECKERS"); fi
     root=$(realpath -e -- "${OEIS_STORAGE_ROOT:-$HOME}")
 elif [[ $# == 2 && $1 == --prepare ]] || [[ $# == 3 && $1 == --apply && $3 =~ ^[0-9a-f]{64}$ ]]; then
     (( ${#retirement[@]} == 0 )) || exit 2

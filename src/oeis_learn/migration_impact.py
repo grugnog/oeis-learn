@@ -94,17 +94,20 @@ def _rows(source, db, progress):
 
         snapshot = source.bundle.get("training_snapshot")
         if not source.publisher:
-            if snapshot:
+            ordered = snapshot is not None and "rows" in snapshot
+            if ordered:
                 for entry, shape, rank, *_ in unpack(snapshot["rows"]):
-                    add("prior", "winner", entry, shape, encode(json.loads(rank[2])).decode())
-            for entry, shape, audit, assignment in source.db.execute("""
-                    SELECT d.entry,d.structure,d.audit_id,a.value FROM discovery_members d
-                    JOIN clean_events h ON h.id=d.audit_id JOIN clean_results r ON r.id=h.result
-                    JOIN clean_programs p ON p.id=r.program JOIN clean_objects a ON a.id=p.assignment
-                    WHERE d.generation<=?""", (source.receipt["generation"],)):
+                    assignment = json.loads(rank[2])
+                    add("prior", "winner", entry, shape, encode(assignment).decode())
+                    add("prior", "supplier", entry, shape, encode([assignment, rank[3]]).decode())
+            # The first discovery proves membership, not the final supplier.
+            for entry, shape in source.db.execute("""
+                    SELECT entry,structure FROM discovery_members WHERE generation<=?""",
+                    (source.receipt["generation"],)):
                 add("prior", "training", entry, shape)
                 add("prior", "donor", entry)
-                add("prior", "supplier", entry, shape, encode([json.loads(assignment), audit]).decode())
+                if not ordered:
+                    add("prior", "supplier", entry, shape, encode([None, None]).decode())
         else:
             for entry, shape, assignment, supplier in _suppliers(source.db):
                 add("prior", "supplier", entry, shape, encode([assignment, supplier]).decode())
@@ -121,6 +124,11 @@ def _rows(source, db, progress):
                     if source.publisher or snapshot:
                         add(column, "winner", entry, structure, assignment)
                 progress.update(n, None, unit="bindings")
+        # Missing evidence on one side cannot prove a change on the other.
+        temp.execute("""DELETE FROM m AS x WHERE kind='supplier' AND json_type(assignment,'$[1]')!='null'
+                       AND EXISTS (SELECT 1 FROM m u WHERE u.kind=x.kind AND u.entry=x.entry
+                         AND u.structure=x.structure AND json_type(u.assignment,'$[1]')='null'
+                         AND (u.prior=x.current OR u.current=x.prior))""")
         yield from temp.execute("SELECT * FROM m ORDER BY kind,entry,structure,assignment")
 
 

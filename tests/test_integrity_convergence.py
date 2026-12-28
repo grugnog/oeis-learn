@@ -12,6 +12,42 @@ from oeis_learn.obligations import WorkLedger
 from test_native_convergence import _publication
 
 
+@pytest.mark.parametrize("layout", ["plain", "compact", "without_partial_index"])
+def test_live_occurrences_match_emitted_history_including_withdrawals(catalog, tmp_path, layout):
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(":memory:")) as db:
+        owner = _publication(db, snapshot, layout != "plain")
+        if layout == "without_partial_index":
+            db.execute("DROP INDEX live_proposals")
+        source = SimpleNamespace(db=db, publisher=owner)
+
+        def check(n):
+            emitted = list(migration._active_events(source))
+            db.trace(True)
+            assert _native.live_occurrences(db) == len(emitted) == n
+            scanned, = [q for q in db.trace(False) if "recipient_verdicts" in q]
+            plan = [row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + scanned)]
+            if layout != "plain":
+                seek = "live_proposals" if layout == "compact" else "proposal_owner"
+                assert any(seek in line for line in plan), plan
+                assert "origin_summary" not in scanned and "fitted_proposals" not in scanned
+            return emitted
+
+        check(0)
+        group, checks = evaluate()
+        group.proposals[0]["solver"] = "reattest"
+        ids = owner.publish(publication.prepare(group, checks))
+        check(0)
+        # Many live siblings share a verdict set. Re-attestation has no live
+        # occurrence even when the historical owner column happens to be NULL.
+        for i in range(2, 10):
+            owner.publish(publication.prepare(*evaluate(i)))
+        owner.publish(publication.prepare(*evaluate(10, assignment=["80", "1"])))
+        check(9*len(ids))
+        owner.publish(withdraw=[ids[SHORT]])
+        assert sum(revoked for *_, revoked in check(9*len(ids))) == 8
+
+
 def test_first_solve_is_independent_of_withdrawal_and_two_activations(catalog, tmp_path):
     snapshot, evaluate = evaluated(catalog, tmp_path)
     with ExitStack() as stack:
@@ -295,6 +331,44 @@ def test_native_template_ranges_keep_exact_keys_and_resume_at_8192(rowid):
             db.execute("ROLLBACK")
 
 
+def test_compact_template_transition_scans_once_and_reuses_only_the_same_cut():
+    period = "π\0live"
+    records = [(period, "f"*64, 7), (period, "AB\0cd", 2), ("older", "λ", 1)]
+    with closing(_native.Store(":memory:")) as db:
+        db.execute("CREATE TABLE proposal_templates(period,digest,generation)")
+        novelty.install_index(db)
+        novelty.import_templates(db, records)
+        baseline = _native.transition_digest(db)
+        db.executemany("INSERT INTO proposal_templates VALUES(?,?,?)",
+                       [(period, "tail", 2), (period, "future", 3)])
+        terms = ["f"*64, "AB\0cd", "tail"]
+        total = sum(novelty.template_term(period, key) for key in terms)
+        saved = dict(novelty.Novelty().snapshot(), template_period=period, template_count=3,
+                     template_digest=novelty.commitment(period, 3, total))
+        census = (4, sum(len(p.encode())+len(k.encode()) for p, k, _ in [*records, (period, "tail", 2)]))
+        observer = novelty.Novelty(saved)
+        db.trace(True)
+        transition, proof = novelty.transition_templates(db, saved, 2)
+        observer.attach(SimpleNamespace(db=db, generation=2), proof=proof)
+        assert transition == baseline and proof[-1] == census
+        assert (observer.template_count, observer.template_sum) == (3, total)
+        statements = db.trace(False)
+        scans = [q for q in statements if "FROM template_keys" in q]
+        assert len(scans) == 1
+        assert not any("proposal_templates" in q or "hex(" in q for q in statements)
+        assert not any("TEMP B-TREE" in line for *_, line in db.execute("EXPLAIN QUERY PLAN "+scans[0]))
+        db.trace(True)
+        assert novelty.verify_migration_templates(saved, db, 2) == ((3, total), census)
+        assert novelty.verify_templates(saved, db, 2) == (3, total)
+        reads = db.trace(False)
+        assert not any("proposal_templates" in q or "hex(" in q for q in reads)
+        assert any("SEARCH" in r[-1] and "PRIMARY KEY (period=?)" in r[-1]
+                   for r in db.execute("EXPLAIN QUERY PLAN "+reads[-1], (period, 2)))
+        db.execute("UPDATE template_keys SET key='new' WHERE key='tail'")
+        with pytest.raises(ValueError, match="membership"):
+            observer.attach(SimpleNamespace(db=db, generation=2), proof=proof)
+
+
 def test_changed_gap_before_save_keeps_the_previous_complete_continuation(catalog, tmp_path):
     from oeis_learn.evaluation import CurrentArchive
 
@@ -323,6 +397,160 @@ def test_changed_gap_before_save_keeps_the_previous_complete_continuation(catalo
     with CurrentArchive(root, path) as session:
         assert session.ledger.claim("again") is None
         assert _native.delivery_page(session.db, 2).next(session.db) is None
+
+
+@pytest.mark.parametrize("kind,table,values", [
+    (6, "work_clock", (1, 2)),
+    (7, "work_intake", (-1, 0)),
+    (7, "work_intake", (1, 0)),
+    (7, "work_intake", (0, 2)),
+    (8, "work_repair", (2, 0, 1)),
+    (8, "work_repair", (1, 2, 1)),
+    (8, "work_repair", (1, -1, 4)),
+])
+def test_ledger_rejects_impossible_schedules_even_with_matching_witnesses(kind, table, values):
+    with closing(_native.Store(":memory:")) as db:
+        ledger = WorkLedger(db)
+        ledger.submit("work", b"version", [(0, 1)])
+        assert db.execute("SELECT tick FROM work_clock").fetchone() == (1,)
+        args = ",".join("?" for _ in values)
+        if kind == 6:
+            db.execute("UPDATE work_clock SET tick=?,turn=?", values)
+        else:
+            db.execute(f"INSERT INTO {table} VALUES(1,{args})", values)
+        db.execute(f"INSERT OR REPLACE INTO continuation_checks VALUES(?,1,0,oeis_continuation(?,1,{args}))",
+                   (kind, kind, *values))
+        with pytest.raises(ValueError, match="continuation"):
+            db.verify_ledger()
+
+
+def test_five_check_predecessor_keeps_existing_seals_and_upgrades_only_once(tmp_path):
+    path = tmp_path / "predecessor"
+    with closing(_native.Store(":memory:")) as db:
+        ledger = WorkLedger(db)
+        ledger.submit("work", b"version", [(0, 1)])
+        ledger.record_intake(1)
+        db.execute("INSERT INTO visible_order(work,request,delta) VALUES('work',x'0102',x'0304')")
+        # The previous release had five check kinds and a cascading release.
+        db.executescript("""
+            PRAGMA user_version=0;
+            DELETE FROM continuation_checks WHERE kind>5;
+            DROP TRIGGER release_delivery;
+            CREATE TRIGGER release_delivery AFTER DELETE ON visible_order BEGIN
+              DELETE FROM continuation_checks WHERE kind=5 AND key=old.seq AND part=0;
+              UPDATE visible_load SET n=n-1,bytes=bytes-length(old.request)-coalesce(length(old.delta),0);
+            END;
+            CREATE TRIGGER forget_gap AFTER DELETE ON work_gaps BEGIN
+              DELETE FROM continuation_checks WHERE kind=4 AND key=old.work AND part=old.entry;
+            END;
+        """)
+        expected = list(db.execute("SELECT * FROM continuation_checks ORDER BY kind,key,part"))
+        with pytest.raises(ValueError, match="ledger"):
+            WorkLedger(db)
+        with closing(_native.Store(tmp_path/"current.sqlite", restore=True)) as live:
+            with pytest.raises(ValueError, match="verified recovery image"):
+                live.restore_from(db)
+        db.backup_to(path)
+    original = path.read_bytes()
+    with (closing(_native.Store(path, readonly=True, immutable=True)) as before,
+          closing(_native.Store(tmp_path/"current.sqlite", restore=True)) as after):
+        before.verify_ledger()
+        after.restore_from(before)
+        assert after.execute("PRAGMA user_version").fetchone() != (0,)
+        assert list(after.execute("SELECT * FROM continuation_checks WHERE kind<=5 ORDER BY kind,key,part")) == expected
+        assert WorkLedger(after).awaiting_service()
+        after.verify_ledger()
+        after.execute("DELETE FROM visible_order")
+        WorkLedger(after)
+        with pytest.raises(ValueError, match="continuation"):
+            after.verify_ledger()
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("damage", [
+    "UPDATE work_clock SET tick=tick+1",
+    "UPDATE work_clock SET turn=turn-1",
+    "UPDATE work_intake SET prior=prior+1",
+    "UPDATE work_intake SET next_turn=next_turn+1",
+    "DELETE FROM work_intake",
+    "UPDATE work_repair SET through=through-1",
+    "UPDATE work_repair SET visited=through",
+    "UPDATE work_repair SET tiers=tiers-1",
+    "DELETE FROM work_repair",
+    "DELETE FROM work_gaps WHERE work='parked-1'",
+    "DELETE FROM visible_order WHERE delta IS NOT NULL",
+    "DROP TABLE work_flow",
+    "DROP TABLE continuation_checks; DROP TRIGGER forget_continuation",
+    """DROP TRIGGER release_delivery;
+       CREATE TRIGGER release_delivery AFTER DELETE ON visible_order BEGIN SELECT 1; END""",
+    "DROP TABLE work_flow; UPDATE work_pages SET data=x'6576696c'",
+    """DROP TABLE continuation_checks; DROP TRIGGER forget_continuation;
+       UPDATE visible_order SET request=zeroblob(length(request))""",
+    "PRAGMA user_version=0",
+])
+def test_scheduler_and_outstanding_identities_survive_refused_save(catalog, tmp_path, damage):
+    from fixtures.admission import proposal
+    from fixtures.drivers import drain_checks
+    from oeis_learn.evaluation import CurrentArchive
+
+    root = catalog({SHORT: [(n, n) for n in range(24)]})
+    path = tmp_path / "pending"
+
+    def resume(session):
+        ledger = session.ledger
+        ledger.max_pending = 2
+        assert ledger.stats()["pending_repairs"] == 2 and ledger.awaiting_service()
+        assert session.db.execute("SELECT cursor FROM work_gaps").fetchone() == (b"xy",)
+        stats = session.stats()
+        assert stats["pending_source_unavailable"] == stats["pending_fuel_exhausted"] == 1
+        assert stats["pending_visible"] == 1
+        delivery, = session.deliveries()
+        assert delivery[1]["survivors"] == [SHORT]
+        claims = []
+        while lease := session.claim():
+            claims.append((lease.work_id, lease.allowance, lease.epoch))
+            if lease.work_id == "parked-1":
+                ledger.update_load(lease.work_id, [], [SHORT], [], 1, 0, "{}")
+            ledger.finish(lease)
+        assert len(claims) == 4 and not ledger.pending()
+        assert session.stats()["new_verdicts"] == 1
+        session.db.verify_ledger()
+        return delivery, claims
+
+    with CurrentArchive(root, path) as session:
+        # A completed real evaluation still owes the learner a visible result.
+        session.enqueue([proposal(entry=SHORT)])
+        drain_checks(session)
+        ledger, db = session.ledger, session.db
+        assert session.feedback_ready() and not ledger.pending()
+        for i in range(3):
+            ledger.submit(f"parked-{i}", b"inputs", [(0, 2)], queue="rare")
+            ledger.yield_work(ledger.claim("test"), cursor=1, reason="paused")
+        # The verifier owes a cursor. The blocked visible layout has a
+        # separate aggregate count and no per-recipient verifier cursor.
+        ledger.update_load("parked-1", [(1, b"page")], [], [(SHORT, 1, "source_unavailable", b"xy")],
+                           1, 0, "{}")
+        ledger.update_load("parked-2", [], [], [], 0, 1, '{"fuel_exhausted":1}')
+        ledger.submit("fresh", b"inputs", [(0, 1)])
+        ledger.record_intake(1)
+        ledger.max_pending = 2
+        assert ledger.request_repair(2) == 3
+        session.publish({}, {}, lambda: 0)
+        head = session.points.head
+        db.execute("SAVEPOINT clean")
+        expected = resume(session)
+        db.execute("ROLLBACK TO clean")
+        db.execute("RELEASE clean")
+        db.executescript(damage)
+        with pytest.raises(ValueError, match="continuation|ledger"):
+            session.publish({}, {}, lambda: 1)
+        assert session.points.head == head and len(session.points._records()) == 1
+    with CurrentArchive(root, path) as session:
+        assert session.points.head == head and resume(session) == expected
+        session.publish({}, {}, lambda: 2)
+    with CurrentArchive(root, path) as session:
+        assert not list(session.deliveries()) and session.claim() is None
+        assert session.stats()["new_verdicts"] == 1
 
 
 def test_prepared_estimate_rejects_changed_ranks_and_prior_keys_before_successor(catalog, tmp_path):
@@ -406,3 +634,30 @@ def test_only_preguard_installations_can_reprove_legacy_review_orders():
                 _native.transition_digest(db)
             db.execute("ROLLBACK TO corruption")
             db.execute("RELEASE corruption")
+
+
+def test_interleaved_seal_uses_exact_bytes_for_each_repeated_binding(catalog, tmp_path):
+    """Id order interleaves evaluations. A repeated digest cannot excuse changed bytes."""
+    import sqlite3
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(":memory:")) as db:
+        publisher = _publication(db, snapshot, True)
+        for cursor in range(1, 13):
+            publisher.publish(publication.prepare(*evaluate(cursor, assignment=["80", str(cursor % 3)])))
+        _native.active_decodes(True)
+        try:
+            roots = publisher.verify()
+        finally:
+            wasm, _, _, _ = _native.active_decodes(False)
+        assert wasm <= 3
+        assert roots == publisher.roots()
+        _native.active_decodes(True)
+        try:
+            assert publisher.verify() == roots
+        finally:
+            wasm, offers, _, _ = _native.active_decodes(False)
+        assert (wasm, offers) == (0, 0)
+        db.execute("UPDATE evidence_objects SET payload=zeroblob(length(payload)) WHERE kind='offer'")
+        with pytest.raises((sqlite3.DatabaseError, ValueError)):
+            publisher.verify()

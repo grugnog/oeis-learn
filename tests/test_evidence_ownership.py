@@ -300,3 +300,59 @@ def test_output_reservations_throttle_slow_first_worker(monkeypatch):
     rows = list(checks._ordered(SimpleNamespace(submit=submit), tasks, 6, progress, []))
     assert [r[0] for r in rows] == [task[0] for task in tasks]
     assert 1 <= peak <= 2 and not pending
+
+
+def test_first_scratch_unlink_requires_unchanged_stage(stopped_publication, tmp_path):
+    old = stopped_publication
+    stage = tmp_path/"stage"
+
+    def change(point):
+        if point == "after_seal":
+            path = stage/"work.sqlite"
+            path.write_bytes(b"x"*path.stat().st_size)
+        if point == "scratch_unlinked":
+            pytest.fail("retired after a stage change")
+
+    with pytest.raises(ValueError, match="changed"):
+        migration.migrate(old.state, old.catalog, tmp_path/"new", stage=stage, fault=change)
+    assert (tmp_path/".stage.preparing/work.sqlite").is_file()
+
+
+def test_no_replace_exposes_only_single_link(tmp_path):
+    from oeis_learn.evidence_scratch import publish
+
+    temp, dest = tmp_path/"writing", tmp_path/"ready"
+    temp.write_bytes(b"first")
+    publish(temp, dest)
+    assert not temp.exists() and dest.stat().st_nlink == 1
+    temp.write_bytes(b"second")
+    with pytest.raises(FileExistsError):
+        publish(temp, dest)
+    assert temp.read_bytes() == b"second" and dest.read_bytes() == b"first"
+
+
+@pytest.mark.parametrize("batch_size,limit", [(1, 10), (2, 5)])
+def test_checker_credit_and_actual_overlap(batch_size, limit, monkeypatch):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    from oeis_learn import migration_checks as checks
+
+    batches = checks._batches
+    monkeypatch.setattr(checks, "_batches", lambda stream: batches(stream, limit=batch_size))
+    progress = migration_evidence.store.Progress()
+    progress.checker_usage = checks.Usage()
+
+    def submit(fn, batch):
+        future = Future()
+        future.set_result(([(task[0], {}, None) for task in batch], {}))
+        return future
+
+    tasks = [((str(i), 1, "A"), {}, b"") for i in range(48)]
+    actual = list(checks._ordered(SimpleNamespace(submit=submit), iter(tasks), 8, progress, []))
+    report = progress.checker_usage.report()
+    assert [row[0] for row in actual] == [task[0] for task in tasks]
+    assert report["peak_pending"] == limit and report["peak_credit_bytes"] <= checks.IN_FLIGHT_BYTES
+    assert report["batches"] == {batch_size: 48 // batch_size}
+    assert report["peak_active"] == 0  # No real worker in this executor.
+    progress.checker_usage.intervals.extend([(0, 2, 6), (1, 4, 5), (2, 6, 7)])
+    assert progress.checker_usage.report()["peak_active"] == 2

@@ -738,6 +738,12 @@ def test_older_ledger_rebuilds_only_on_private_copy(catalog, tmp_path, layout):
     # manifest, object, scheduling position and durable byte count.
     with closing(sqlite3.connect(image)) as db, db:
         db.executescript("""
+            PRAGMA user_version=0;
+            DROP TRIGGER forget_continuation;
+            DROP TRIGGER reserve_delivery;
+            DROP TRIGGER update_delivery;
+            DROP TRIGGER release_delivery;
+            DROP TABLE continuation_checks;
             DROP TRIGGER admit_work;
             DROP TRIGGER retire_work;
             DROP TRIGGER suspend_work;
@@ -754,9 +760,6 @@ def test_older_ledger_rebuilds_only_on_private_copy(catalog, tmp_path, layout):
                 DROP TABLE work_gaps;
                 DROP INDEX delivery_fifo;
                 DROP INDEX delivery_age;
-                DROP TRIGGER reserve_delivery;
-                DROP TRIGGER update_delivery;
-                DROP TRIGGER release_delivery;
                 DROP TABLE visible_load;
                 ALTER TABLE visible_order DROP COLUMN born;
                 ALTER TABLE visible_order DROP COLUMN slot;
@@ -1578,11 +1581,13 @@ def test_external_files_are_sealed_once_per_replica(stopped_publication, tmp_pat
         return digest(stream, *args, **kwargs)
     monkeypatch.setattr(evidence_store.Reader, "verify", verify_once)
     monkeypatch.setattr(hashlib, "file_digest", hashed)
-    for operation in (lambda: state.RecoveryPoints(directory).cleanup_report(),
-                      lambda: repack.repack(directory, tmp_path / "copy")):
+    for operation, expected in (
+            (lambda: state.RecoveryPoints(directory).cleanup_report(), 0),
+            (lambda: state.RecoveryPoints(directory).cleanup_report(apply=True), 2),
+            (lambda: repack.repack(directory, tmp_path / "copy"), 2)):
         result = operation()
         assert not result.get("reasons")
-        assert len(set(decodes)) == len(decodes) == 2
+        assert len(set(decodes)) == len(decodes) == expected
         assert reads and len(reads) == len(set(reads))
         decodes.clear()
         reads.clear()

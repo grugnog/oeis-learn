@@ -136,6 +136,38 @@ def _expire(folder, name, stream, expected, now):
         os.close(hold)
 
 
+class _UncertainClock(ValueError):
+    """A valid bucket demonstrates time moved backwards. Defer every deletion."""
+
+
+def _read_bucket(stream, info, folder, name, bucket, hours, now):
+    """Return a whole, authenticated bucket or none of its rows."""
+    fd = stream.fileno()
+    if (_owned(fd) != info.st_size or os.getxattr(fd, _OWNER) != _owner(folder, name, fd)
+            or not os.path.samestat(info, os.fstat(fd))):
+        raise ValueError("unowned diagnostic bucket")
+    raw = stream.read(info.st_size)
+    if len(raw) != info.st_size:
+        raise ValueError("truncated diagnostic bucket")
+    rows = []
+    for line in raw.splitlines(keepends=True):
+        row = json.loads(line)
+        if (not isinstance(row, dict) or set(row) != _FIELDS or not line.endswith(b"\n")
+                or type(row.get("captured")) is not int or row["captured"]//3600 != bucket
+                or type(row.get("expires")) is not int or row["expires"] != row["captured"] + hours * 3600
+                or row["solver"] not in ("fast", "solver", "other")
+                or row["reason"] not in FAILURE_REASONS | {"unknown"} or not _visible(row)):
+            raise ValueError("damaged example")
+        if row["captured"] > now:
+            raise _UncertainClock(row["captured"])
+        if row["expires"] > now:
+            rows.append((row, len(line)))
+    after = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    if _stamp(info) != _stamp(after) or info.st_ctime_ns != after.st_ctime_ns:
+        raise ValueError("changed diagnostic bucket")
+    return rows
+
+
 class Examples:
     """At most one opportunity per solver and reason each minute.
 
@@ -181,15 +213,16 @@ class Examples:
         now = self._time()
         current = now//3600
         result, remove, resume = [], [], []
-        used = file_size = checked = returned = 0
+        used = file_size = checked = returned = parsed = backlog_bytes = 0
         selected = set(self.selected) if self.minute == now//60 else set()
         identity = None
+        incomplete = False
         if discard:
-            # Repeated attempts at unknown files must not monopolize
-            # the budget while a same-hour backlog is being drained.
+            # Skip previously rejected candidates until this bounded backlog
+            # has drained. A bad file must not spend the whole next sweep.
             previous = self._held if self.backlog and current == self.hour else {}
             self._held = {}
-            self.hour = current  # A failing sweep must not run again on every draw.
+            self.hour = current
             self.backlog = False
             self.deferred_bytes = 0
             self.unknown = False
@@ -197,11 +230,12 @@ class Examples:
             self.read_truncated = False
         try:
             with self._open() as folder, ExitStack() as pending, os.scandir(folder) as files:
+                buckets = []
                 for index, item in enumerate(files):
                     if index >= MAX_NAMES:
                         raise ValueError("diagnostic directory exceeds scan budget")
                     name = item.name
-                    if discard and name in previous:
+                    if discard and name in previous and not name.startswith(f"examples-v1-{current}-"):
                         self._held[name] = previous[name]
                         continue
                     if name.startswith(".expiry-"):
@@ -218,53 +252,70 @@ class Examples:
                     bucket, hours = map(int, match.groups())
                     if bucket > current:
                         raise ValueError("uncertain clock")
-                    if discard and bucket < current:
-                        if bucket + hours > current:
-                            continue  # Even the earliest possible capture is still live.
-                        if checked >= SWEEP_BUCKETS:
-                            self.backlog = True
-                            continue
-                        checked += 1
-                    with ExitStack() as opened:
-                        stream = opened.enter_context(os.fdopen(
-                            os.open(name, os.O_RDONLY | _FLAGS, dir_fd=folder), "rb"))
-                        size = _owned(stream.fileno())
-                        stamp = os.fstat(stream.fileno())
+                    if discard and bucket < current and bucket + hours > current:
+                        continue  # Even the earliest possible capture is still live.
+                    if not discard and bucket + hours < current:
+                        continue  # Even the latest possible capture has expired.
+                    buckets.append((bucket, hours, name))
+
+                # Check this hour first on reads, even after hitting the
+                # return cap. No deletion until all clock checks have passed.
+                if discard:
+                    buckets.sort(key=lambda item: item[0] + item[1])
+                else:
+                    buckets.sort(reverse=True)
+                for bucket, hours, name in buckets:
+                    size = 0
+                    try:
+                        info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                        if not stat.S_ISREG(info.st_mode):
+                            raise ValueError("indirect diagnostic bucket")
+                        size = info.st_size
                         if not 0 < size <= BUDGET:
                             raise ValueError("damaged example bucket")
                         if bucket == current:
                             used += size
                             if used > BUDGET:
-                                raise ValueError("oversize diagnostic hour")
-                            if hours == self.hours:
-                                file_size = size
-                                identity = _stamp(stamp)
-                        active = False
-                        for line in stream:
-                            row = json.loads(line)
-                            if (not isinstance(row, dict) or set(row) != _FIELDS or not line.endswith(b"\n")
-                                    or type(row.get("captured")) is not int
-                                    or type(row.get("expires")) is not int or row["captured"]//3600 != bucket
-                                    or row["expires"] != row["captured"] + hours * 3600
-                                    or row["solver"] not in ("fast", "solver", "other")
-                                    or row["reason"] not in FAILURE_REASONS | {"unknown"} or not _visible(row)):
-                                raise ValueError("damaged example")
-                            self.last = max(self.last, row["captured"])
-                            if row["captured"] > now:
-                                raise ValueError("uncertain clock")
-                            if row["captured"]//60 == now//60:
-                                selected.add((row["solver"], row["reason"]))
-                            if row["expires"] > now:
-                                active = True
-                                if not discard:
-                                    if returned + len(line) <= BUDGET:
-                                        result.append(row)
-                                        returned += len(line)
-                                    else:
-                                        self.read_truncated = True
-                        if discard and not active:
-                            pending.enter_context(opened.pop_all())
-                            remove.append((name, stream, stamp))
+                                raise _UncertainClock(now)  # Cannot check every current timestamp.
+                        elif discard:
+                            if checked >= SWEEP_BUCKETS:
+                                self.backlog = True
+                                backlog_bytes += size
+                                continue
+                            checked += 1
+                        elif parsed + size > 2 * BUDGET:
+                            self.read_truncated = True
+                            continue
+                        parsed += size
+                        with ExitStack() as opened:
+                            stream = opened.enter_context(os.fdopen(
+                                os.open(name, os.O_RDONLY | _FLAGS, dir_fd=folder), "rb"))
+                            rows = _read_bucket(stream, info, folder, name, bucket, hours, now)
+                            if discard and not rows:
+                                pending.enter_context(opened.pop_all())
+                                remove.append((name, stream, info))
+                    except _UncertainClock as error:
+                        self.last = error.args[0]
+                        raise
+                    except _ERRORS:
+                        self._held[name] = size
+                        if bucket == current:
+                            # Neither the minute selection nor remaining byte
+                            # budget of an incomplete hour can be reconstructed.
+                            incomplete = True
+                        continue
+                    if bucket == current and hours == self.hours:
+                        file_size = size
+                        identity = _stamp(info)
+                    for row, length in rows:
+                        if row["captured"]//60 == now//60:
+                            selected.add((row["solver"], row["reason"]))
+                        if not discard:
+                            if returned + length <= BUDGET:
+                                result.append(row)
+                                returned += length
+                            else:
+                                self.read_truncated = True
                 for private in resume:
                     amount = 0
                     try:
@@ -287,14 +338,15 @@ class Examples:
                         self.counts["expired_buckets"] += 1
                     except _ERRORS:
                         self._held[name] = stamp.st_size
-                if discard:
-                    self.unknown = bool(self._held)
-                    self.deferred_bytes = sum(self._held.values())
+                self.unknown = bool(self._held)
+                held_bytes = sum(self._held.values())
+                self.deferred_bytes = held_bytes + backlog_bytes if discard else max(self.deferred_bytes, held_bytes)
         except FileNotFoundError:
             if self.directory.is_symlink() or self.directory.exists():
                 raise
-        self.hour, self.used, self.file_size, self.deferred = current, used, file_size, False
-        self.minute, self.selected, self.identity = now//60, selected, identity
+        if discard:
+            self.hour, self.used, self.file_size, self.deferred = current, BUDGET if incomplete else used, file_size, False
+            self.minute, self.selected, self.identity = now//60, selected, identity
         return result
 
     def sweep(self):

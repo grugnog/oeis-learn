@@ -446,6 +446,11 @@ def test_installed_metadata_and_hourly_save_work(stopped_publication, tmp_path, 
                 review.checkpoint(live)
             observed.extend(live.db.trace(False))
             assert sum("pragma integrity_check" in q.lower() for q in observed) == 1
+            assert sum("pragma foreign_key_check" in q.lower() for q in observed) == 1
+            assert sum("FROM template_keys" in q for q in observed) == 1
+            assert not any("FROM proposal_templates" in q for q in observed)
+            assert timing.counters["verified_imported_events"] == (n-1) * points.evidence.report["events"]
+            assert timing.counters["verified_imported_blocks"] == (n-1) * points.evidence.report["blocks"]
             assert prior not in hashed
             assert sum(p.suffix == ".parquet" for p in hashed) == (expected if n == 2 else 0)
             assert timing.counters["recovery_directory_walks"] - walks <= 3

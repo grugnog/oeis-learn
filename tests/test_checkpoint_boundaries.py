@@ -1,0 +1,330 @@
+"""Authority and work bounds for reads, staged rotation and deferred cleanup."""
+
+from contextlib import closing
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+from unittest.mock import Mock
+
+import pytest
+
+from oeis_learn import checkpoint_pages as pages, repack, review, state
+from oeis_learn.evaluation import CurrentArchive
+
+ENTRY = "A000001"
+
+
+def _study(catalog, tmp_path, saves=1):
+    root = catalog({ENTRY: [(i, i) for i in range(30)]})
+    path = tmp_path / "study"
+    with CurrentArchive(root, path) as run:
+        for i in range(saves):
+            run.publish({"index": i}, {}, lambda: 0)
+        return root, path, run.points
+
+
+def test_repack_opens_and_budgets_each_review_cut_once(catalog, tmp_path, monkeypatch):
+    root, path, points = _study(catalog, tmp_path, 4)
+    history = points.history()
+    scopes = {}
+    for generation in (1, 2):
+        with points.publication(generation) as (record, owner):
+            config = record["inputs"]["configuration"]
+            through = review.watermark(owner.db)
+            for operation in review.OPERATIONS:
+                identity = review.review_identity(config, owner.epoch, operation)
+                scopes[generation, operation] = dict(generation=generation, through=through,
+                    digest=review._scope_digest(record, identity, through))
+    with closing(review.controls(path)) as inbox:
+        for i in range(27):
+            operation = review.OPERATIONS[i % 3]
+            generation = 2 if i in (8, 26) else 1
+            review.request(inbox, str(i), root, config["snapshot"], operation, "once", 1, 100,
+                           inputs=scopes[generation, operation])
+    materialize = Mock(wraps=pages.materialize)
+    budget = Mock(wraps=repack._budget)
+    monkeypatch.setattr(pages, "materialize", materialize)
+    monkeypatch.setattr(repack, "_budget", budget)
+    with pages.pin(points.root):
+        assert repack._pinned(points, history, Mock()) == {1, 2}
+    assert materialize.call_count == budget.call_count == 2
+    with closing(review.controls(path)) as inbox:
+        inbox.execute("UPDATE request_scope SET digest='invalid' WHERE id='26'")
+    with pages.pin(points.root), pytest.raises(ValueError, match="review scope"):
+        repack._pinned(points, history, Mock())
+
+
+def test_cold_metadata_opens_no_external_payload_or_transition_scan(stopped_publication, tmp_path):
+    pytest.importorskip("pyarrow.parquet")
+    from oeis_learn import migration
+
+    old = stopped_publication
+    path, stage = tmp_path / "state", tmp_path / "approved"
+    args = old.state, old.catalog, path
+    report = migration.migrate(*args, stage=stage, layout="parquet", rows=1, shard_groups=1)
+    migration.migrate(*args, report["digest"], stage=stage)
+    with CurrentArchive(old.catalog, path) as live:
+        review.checkpoint(live)
+        assert len(live.points.evidence.groups.files) > 1
+    # New process, no authenticated files or writer receipts in memory.
+    code = """
+import sys
+from oeis_learn import cli, evidence_snapshots
+def guard(event, args):
+    if event == 'open' and str(args[0]).endswith('.parquet'):
+        raise AssertionError(args[0])
+def unexpected(*args, **kwargs):
+    raise AssertionError('cold logical verification for certified metadata')
+sys.addaudithook(guard)
+evidence_snapshots.verify_baseline = unexpected
+for command in [['status'], ['status', '--entry', 'A000001'],
+                ['list', 'programs', '--limit', '1'], ['list', 'sequences', '--entry', 'A999999']]:
+    assert cli.main([*command, '--state', sys.argv[1]]) == 0
+"""
+    subprocess.run([sys.executable, "-c", code, str(path)], check=True, capture_output=True)
+    # The damaged shard remains a hard failure for a cold recovery or cleanup.
+    points = state.RecoveryPoints(path)
+    marker = points._records()[0]
+    row = points._marker(marker)
+    for mutation in ("DROP TABLE audit_rank_guard",
+                     "INSERT INTO proposal_templates VALUES('older','changed',1)"):
+        altered = tmp_path / "altered"
+        shutil.copyfile(points.work_path(row), altered)
+        with closing(sqlite3.connect(altered)) as db, db:
+            db.execute(mutation)
+        changed = dict(row, work=points.digest(altered))
+        altered.rename(points.work_path(changed))
+        raw = json.dumps(changed, sort_keys=True).encode()
+        replacement = marker.with_name(f'0000000000000002-{hashlib.sha256(raw).hexdigest()}.commit')
+        prior = marker.rename(tmp_path / "held")
+        replacement.write_bytes(raw)
+        assert state.saved_status(path)["save_generation"] == 1
+        replacement.unlink()
+        prior.rename(marker)
+    prompt = points.prompt_paths(row)[1]
+    raw = prompt.read_bytes()
+    prompt.write_bytes(b"!" * len(raw))
+    with pytest.raises(state.NoValidRecoveryPoint):
+        state.saved_status(path)
+    prompt.write_bytes(raw)
+    shard = points.evidence_paths(row)[0]
+    shard.write_bytes(b"!" * shard.stat().st_size)
+    assert points.record()[0]["generation"] == 1
+    assert points.cleanup_report(apply=True)["status"] == "deferred"
+    # Old marker, even with a recomputed outer digest, must take the full path.
+    del row["verified_metadata"]
+    raw = json.dumps(row, sort_keys=True).encode()
+    marker.unlink()
+    marker.with_name(f'0000000000000002-{hashlib.sha256(raw).hexdigest()}.commit').write_bytes(raw)
+    assert state.saved_status(path)["save_generation"] == 1
+
+
+@pytest.mark.parametrize("failure", [errno.ENOTSUP, errno.ENOSYS, errno.EPERM])
+def test_unavailable_file_attributes_defer_retirement_but_keep_rotations(catalog, tmp_path, monkeypatch, failure):
+    root, path, points = _study(catalog, tmp_path, 2)
+
+    def unsupported(*args, **kwargs):
+        raise OSError(failure, "no user attributes")
+
+    # Attribute support disappears before the first pack, even on a system
+    # where previous files still expose their existing ownership receipts.
+    read = os.getxattr
+    def read_existing(name, *args, **kwargs):
+        if isinstance(name, Path) and "pages" in name.parts:
+            unsupported()
+        return read(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "setxattr", unsupported)
+    monkeypatch.setattr(os, "getxattr", read_existing)
+    with CurrentArchive(root, path) as run:
+        for i in range(3, 6):
+            run.publish({"index": i}, {}, lambda: 0)
+    assert not list((points.root / "pages").glob(".archive-*"))
+    monkeypatch.setattr(os, "getxattr", unsupported)
+    with CurrentArchive(root, path) as run:
+        assert run.generation == 5
+        for i in range(1, 6):
+            assert run.points.record(i)[0]["generation"] == i
+        assert run.points.cleanup_report(apply=True)["removed_files"] == 0
+
+
+def _owned(path, data=b"orphan"):
+    path.write_bytes(data)
+    pages.claim(path, path, hashlib.sha256(data).hexdigest())
+    return path
+
+
+@pytest.mark.parametrize("interruption", [".pack", ".idx", ".json", "done"])
+def test_only_owned_interrupted_recovery_files_are_reclaimed(catalog, tmp_path, monkeypatch, interruption):
+    _, _, points = _study(catalog, tmp_path, 4)
+    history = points.history()
+    assets = {p for _, row in history for p in points.work_paths(row)}
+    folder = points.root / "pages"
+    data = b"spare" * 100000
+    key = hashlib.sha256(data).hexdigest()
+    work = _owned(points.root / key, data)
+    install = os.replace
+    def interrupt(src, dest):
+        install(src, dest)
+        if dest.suffix == interruption:
+            raise InterruptedError("partial pack")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        if interruption == "done":
+            pages.archive(work, retire=False)
+        else:
+            with pytest.raises(InterruptedError):
+                pages.archive(work, retire=False)
+    for slot in (0, 1):
+        for suffix in ("parquet", "sqlite"):
+            _owned(points.root / f"{key}.{slot}.{suffix}", data)
+    unknown = points.root / f"{'c'*64}.0.parquet"
+    unknown.write_bytes(b"operator")
+    foreign = folder / (".archive-" + "f"*64)
+    foreign.mkdir()
+    (foreign / "archive.pack").write_bytes(b"unowned")
+    expected = sum(p.stat().st_blocks * 512 for p in points.root.rglob("*")
+                   if p.is_file() and (p.name.startswith(key) or p.parent.name == ".archive-" + key))
+    inspected = points.cleanup_report()
+    assert inspected["expected_allocated_bytes"] == expected and inspected["removed_files"] == 0
+    result = points.cleanup_report(apply=True)
+    assert result["status"] == "complete" and result["removed_allocated_bytes"] == expected
+    assert not [p for p in points.root.rglob("*") if key in p.name]
+    assert all(p.is_file() for p in assets) and points.history() == history
+    assert points.cleanup() == 0
+    assert unknown.read_bytes() == b"operator" and (foreign / "archive.pack").read_bytes() == b"unowned"
+
+
+def test_cleanup_limits_dependency_probes_and_detects_mid_batch_damage(catalog, tmp_path, monkeypatch):
+    _, _, points = _study(catalog, tmp_path, 3)
+    newest = points.work_path(points.head)
+    original = newest.read_bytes()
+    total = 23
+    paths = {_owned(points.root / f"{n:064x}.0.parquet") for n in range(total)}
+    remove = pages.remove_owned
+
+    def change(path, stamp):
+        remove(path, stamp)
+        newest.write_bytes(b"!" * len(original))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pages, "remove_owned", change)
+        report = points.cleanup_report(apply=True)
+    assert report["status"] == "deferred" and report["removed_files"] == 1
+    assert sum(p.exists() for p in paths) == total - 1
+    newest.write_bytes(original)
+    monkeypatch.setattr(state, "CLEANUP_BATCH", 4)
+    remaining = total - 1
+    while remaining:
+        report = points.cleanup_report(apply=True)
+        assert report["removed_files"] == min(4, remaining)
+        remaining -= report["removed_files"]
+        assert report["remaining_files"] == remaining
+        assert report["status"] == ("deferred" if remaining else "complete")
+    assert points.cleanup() == 0
+
+
+def test_cleanup_dependency_probes_are_independent_of_backlog(catalog, tmp_path, monkeypatch):
+    from oeis_learn import recovery_inventory
+
+    _, _, points = _study(catalog, tmp_path)
+    # Add real files to the pinned set without importing a new corpus.
+    pinned = {_owned(points.root / f"{n:064x}.0.parquet") for n in range(256)}
+    walk = recovery_inventory.walk
+    def inventory(*args, **kwargs):
+        cut = walk(*args, **kwargs)
+        cut.paths.update(pinned)
+        return cut
+
+    lstat = Path.lstat
+    probes = 0
+    def count(path):
+        nonlocal probes
+        probes += int(path in pinned)
+        return lstat(path)
+
+    monkeypatch.setattr(recovery_inventory, "walk", inventory)
+    monkeypatch.setattr(Path, "lstat", count)
+    monkeypatch.setattr(state, "CLEANUP_BATCH", 4)
+    counts = []
+    for added in (8, 64):
+        for n in range(added):
+            _owned(points.root / f"{added*100+n:064x}.1.parquet")
+        probes = 0
+        result = points.cleanup_report(apply=True)
+        assert result["removed_files"] == 4 and result["status"] == "deferred"
+        counts.append(probes)
+    assert counts[0] == counts[1] <= 10 * len(pinned)
+    assert all(path.exists() for path in pinned)
+
+
+def test_stage_and_apply_copy_without_image_sized_wal(stopped_publication, tmp_path, monkeypatch):
+    from oeis_learn import migration, migration_finish, migration_stage
+
+    old = stopped_publication
+    args = old.state, old.catalog, tmp_path / "installed"
+    stage = tmp_path / "approved"
+    phases = []
+    finish, restore, publish = migration_finish.finish, migration_stage.restore, migration._publish_pair
+
+    def check(target, phase):
+        root = target.root
+        wal = root / "current.sqlite-wal"
+        assert target.db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        size = (root / "current.sqlite").stat().st_size
+        phases.append((phase, size, wal.stat().st_size if wal.exists() else 0))
+
+    def finished(source, target, *args, **kwargs):
+        result = finish(source, target, *args, **kwargs)
+        check(target, "final_copy")
+        return result
+
+    def applied(stage, target, *args, **kwargs):
+        result = restore(stage, target, *args, **kwargs)
+        check(target, "restore_copy")
+        return result
+
+    def published(source, target, *args, **kwargs):
+        result = publish(source, target, *args, **kwargs)
+        check(target, "publish")
+        return result
+
+    monkeypatch.setattr(migration_finish, "finish", finished)
+    monkeypatch.setattr(migration_stage, "restore", applied)
+    monkeypatch.setattr(migration, "_publish_pair", published)
+    preview = migration.migrate(*args, stage=stage, layout="sqlite")
+    result = migration.migrate(*args, preview["digest"], stage=stage)
+    assert result["reconciled"] == preview["expected"]
+    assert [name for name, _, _ in phases] == ["final_copy", "restore_copy", "publish"]
+    assert all(wal * 2 < image for _, image, wal in phases), phases
+    assert phases[1][2] == 0
+    assert phases[-1][2] + 32768 <= 98_304
+
+
+def test_cleanup_rechecks_transaction_before_removing_its_children(catalog, tmp_path, monkeypatch):
+    _, _, points = _study(catalog, tmp_path)
+    key = "5" * 64
+    txn = points.root / "pages" / (".archive-" + key)
+    txn.mkdir(parents=True)
+    data = b"private"
+    child = txn / "archive.pack"
+    child.write_bytes(data)
+    assert pages.claim(child, txn.parent / (key + ".pack"), hashlib.sha256(data).hexdigest())
+    assert pages.claim(txn, txn, "3" * 64)
+    orphan = _owned(points.root / (key + ".1.parquet"))
+    remove = pages.remove_owned
+
+    def change(path, stamp):
+        remove(path, stamp)
+        os.removexattr(txn, pages.OWNER)
+
+    monkeypatch.setattr(pages, "remove_owned", change)
+    result = points.cleanup_report(apply=True)
+    assert result["status"] == "deferred" and result["removed_files"] == 1
+    assert not orphan.exists() and child.read_bytes() == data

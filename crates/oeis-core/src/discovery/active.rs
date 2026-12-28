@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 pub(super) const LIMIT: usize = 8 << 20;
 pub(super) const INVALID: &str = "invalid active publication reference";
@@ -223,14 +224,54 @@ fn object(c: &rusqlite::functions::Context<'_>, index: usize, kind: usize) -> Re
     Ok(decoded)
 }
 
-// The same fitted module may serve thousands of distinct proposals.
-// Reuse only a pure expansion of byte-identical inputs, never an object
-// id or an unchecked digest. Bound the one-entry cache even for outliers.
+// Evidence seals have a fixed id order, which interleaves offers for several
+// bindings. Retain up to 1 MiB per scalar on this connection. Check the
+// actual input bytes even on a hit. We can reuse the decoded offer *body*
+// but its substitution and projection checks are specific to each proposal.
+#[derive(Default)]
+struct Expansions {
+    entries: HashMap<Box<[u8]>, Expansion>,
+    bytes: usize,
+}
+
 struct Expansion {
-    raw: String,
-    digest: Vec<u8>,
-    payload: Vec<u8>,
-    expanded: String,
+    digest: [u8; 32],
+    payload: Box<[u8]>,
+    decoded: Box<[u8]>,
+}
+
+impl Expansions {
+    fn get(&self, key: &[u8], digest: &[u8], payload: &[u8]) -> Option<&[u8]> {
+        let entry = self.entries.get(key)?;
+        (entry.digest == digest && entry.payload.as_ref() == payload)
+            .then_some(entry.decoded.as_ref())
+    }
+
+    fn remember(&mut self, key: &[u8], digest: &[u8], payload: &[u8], decoded: &[u8]) {
+        let size = key.len() + payload.len() + decoded.len();
+        if size > 1 << 20 {
+            return;
+        }
+        // Only object()'s validated 32-byte digest can reach the cache.
+        let Ok(digest) = <[u8; 32]>::try_from(digest) else {
+            return;
+        };
+        if self.entries.len() >= 128 || self.bytes + size > 1 << 20 {
+            self.entries.clear();
+            self.bytes = 0;
+        }
+        if let Some(old) = self.entries.insert(
+            key.into(),
+            Expansion {
+                digest,
+                payload: payload.into(),
+                decoded: decoded.into(),
+            },
+        ) {
+            self.bytes -= key.len() + old.payload.len() + old.decoded.len();
+        }
+        self.bytes += size;
+    }
 }
 
 pub(super) fn register(db: &Connection) -> Result<()> {
@@ -238,33 +279,35 @@ pub(super) fn register(db: &Connection) -> Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
         | FunctionFlags::SQLITE_DIRECTONLY;
-    let last = RefCell::new(None::<Expansion>);
+    let bindings = RefCell::new(Expansions::default());
     db.create_scalar_function("oeis_binding", 3, flags, move |c| {
         let raw = text(c, 0)?;
         let digest = c.get_raw(1).as_blob().map_err(|_| invalid())?;
         let payload = c.get_raw(2).as_blob().map_err(|_| invalid())?;
-        if let Some(ref previous) = *last.borrow() {
-            if previous.digest == digest && previous.raw == raw && previous.payload == payload {
-                return Ok(previous.expanded.clone());
-            }
+        if let Some(expanded) = bindings.borrow().get(raw.as_bytes(), digest, payload) {
+            return String::from_utf8(expanded.to_vec()).map_err(|_| invalid());
         }
         let module = object(c, 1, 0)?;
         let token = parse::<Binding>(raw)?.executable.wasm;
         let wasm = serde_json::to_string(&module).map_err(|_| invalid())?;
         let expanded = replace(raw, token, &wasm)?;
-        if expanded.len() + raw.len() + payload.len() <= 1 << 20 {
-            last.replace(Some(Expansion {
-                raw: raw.to_owned(),
-                digest: digest.to_vec(),
-                payload: payload.to_vec(),
-                expanded: expanded.clone(),
-            }));
-        }
+        bindings
+            .borrow_mut()
+            .remember(raw.as_bytes(), digest, payload, expanded.as_bytes());
         Ok(expanded)
     })?;
-    db.create_scalar_function("oeis_offer", 5, flags, |c| {
+    let offers = RefCell::new(Expansions::default());
+    db.create_scalar_function("oeis_offer", 5, flags, move |c| {
+        let digest = c.get_raw(3).as_blob().map_err(|_| invalid())?;
+        let payload = c.get_raw(4).as_blob().map_err(|_| invalid())?;
+        let expand = |body: &[u8]| offer(text(c, 0)?, text(c, 1)?, text(c, 2)?, body);
+        if let Some(body) = offers.borrow().get(digest, digest, payload) {
+            return expand(body);
+        }
         let body = object(c, 3, 1)?;
-        offer(text(c, 0)?, text(c, 1)?, text(c, 2)?, &body)
+        let expanded = expand(&body)?;
+        offers.borrow_mut().remember(digest, digest, payload, &body);
+        Ok(expanded)
     })?;
     db.create_scalar_function("oeis_result", 3, flags, |c| {
         let raw = text(c, 0)?;

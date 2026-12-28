@@ -214,7 +214,10 @@ def test_legacy_pending_visible_inputs_and_versions(tmp_path, catalog):
                 matching._validate_converted_fit(ready[2], target.index)
 
 
-def test_converted_fits_execute_once_and_keep_provenance(catalog, tmp_path):
+@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
+def test_converted_fits_execute_once_and_keep_provenance(catalog, tmp_path, layout):
+    if layout == "parquet":
+        pytest.importorskip("pyarrow")
     import json
     from contextlib import closing
     from fixtures.format6 import stopped
@@ -225,6 +228,8 @@ def test_converted_fits_execute_once_and_keep_provenance(catalog, tmp_path):
         search = bundle["pending_search"]
         job = search["jobs"][0][1]
         prompt, shape = job["prompt"], job["structure"]
+        assert len(prompt["terms"]) == 20
+        job["subset"] = list(range(20))
         cross = dict(job["origin"], route=attribution.CROSS, source_entry=prompt["entry"], source_cursor=3)
         recipient = dict(prompt, entry="A000002")
         fit = dict(outcome="fitted", structure=shape, assignment=[],
@@ -239,14 +244,17 @@ def test_converted_fits_execute_once_and_keep_provenance(catalog, tmp_path):
                             ("cross_admit", dict(job, cursor=5, fit=fit, executable=executable,
                                                  origin=cross, prompt=recipient, reserved=True))])
 
-    entries = {entry: [(i, i) for i in range(32)] for entry in ("A000001", "A000002")}
-    old = stopped(lambda _: catalog(entries), tmp_path, customize=pending)
+    entries = {entry: [(i, i) for i in range(64)] for entry in ("A000001", "A000002")}
+    # The producer had already credited the direct hit and seeded both
+    # recipients before starting the two admission jobs.
+    metrics = dict(by_strategy={"unknown": dict(scored_20=7, hits_20=5)})
+    old = stopped(lambda _: catalog(entries), tmp_path, length=64, customize=pending, strategy_metrics=metrics)
     args = old.state, old.catalog, tmp_path/"installed"
     stage = tmp_path/"stage"
-    preview = migration.migrate(*args, stage=stage)
+    preview = migration.migrate(*args, stage=stage, layout=layout)
     assert preview["pending"]["converted"] == 3
     migration.migrate(*args, preview["digest"], stage=stage)
-    for restart in range(2):
+    for restart in range(3):
         with closing(Run(old.catalog, args[-1], "cpu", fast_workers=1, solver_workers=1, check_workers=1)) as run:
             assert len(run.decoded_pages) == len(run.transfer_ready) == 1
             assert [f["cursor"] for f in run.ready_fits] == ([] if restart else [3, 4, 5])
@@ -266,9 +274,17 @@ def test_converted_fits_execute_once_and_keep_provenance(catalog, tmp_path):
             assert all(row["origin"]["model_version_unknown"] for row in rows)
             cross, = (row for row in rows if row["cursor"] == 5)
             assert cross["origin"]["source_cursor"] == 3
-            assert cross["origin"]["converted"]["subset"] == list(range(16))
+            assert cross["origin"]["converted"]["subset"] == list(range(20))
             assert run.submitted == 5 and not run.worker_failures
+            row = run.tags.rows["unknown"]
+            # Only the fast, solver and still-unscored visible jobs are new.
+            assert (row["scored_20"], row["hits_20"]) == (10, 8)
+            assert set(run.archive.entry_ids) == set(entries)
+            snapshot = (run.tags.milestones.copy(), set(run.parents))
             if not restart:
+                initial = snapshot
+            assert snapshot == initial
+            if restart < 2:
                 run.save()
 
 

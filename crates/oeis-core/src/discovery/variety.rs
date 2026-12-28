@@ -37,61 +37,77 @@ fn word(key: &str) -> u64 {
 #[cfg(feature = "pyo3")]
 pub(super) type Commitment = (u64, Vec<u8>, Option<Vec<u8>>);
 
-// Read the owner's pinned cut without a Python cursor or an overflow
-// database. Return the full sum so later exact insertions follow the old
-// arithmetic. Merge the optional seed only after Python verifies the seal.
 #[cfg(feature = "pyo3")]
-pub(super) fn commitment(
-    db: &rusqlite::Connection,
-    period: &str,
-    generation: i64,
-    seed: bool,
-    census: bool,
-) -> pyo3::PyResult<(Commitment, (u64, u64))> {
-    use super::store::sqlite_error;
-    use pyo3::exceptions::PyValueError;
-    let mut seeded = seed
-        .then(|| Variety::new(period))
-        .transpose()
-        .map_err(PyValueError::new_err)?;
-    let mut prefix = Sha256::new();
-    prefix.update(b"[");
-    hash_string(&mut prefix, period);
-    prefix.update(b",");
-    let mut total = [0u64; 5];
-    let mut count = 0;
-    // The migration forecast needs all retained periods. Collect logical
-    // UTF-8 byte lengths here, but keep the live learner's indexed seek.
-    let mut coverage = (0u64, 0u64);
-    let sql = if census {
-        "SELECT digest,period FROM proposal_templates WHERE generation<=?2"
-    } else {
-        "SELECT digest FROM proposal_templates WHERE period=? AND generation<=?"
-    };
-    let mut stmt = db.prepare_cached(sql).map_err(sqlite_error)?;
-    let mut rows = stmt
-        .query(rusqlite::params![period, generation])
-        .map_err(sqlite_error)?;
-    while let Some(row) = rows.next().map_err(sqlite_error)? {
-        let key = row
-            .get_ref(0)
-            .map_err(sqlite_error)?
-            .as_str()
-            .map_err(|_| PyValueError::new_err("invalid historical template key"))?;
-        if census {
-            let name = row
-                .get_ref(1)
-                .map_err(sqlite_error)?
-                .as_str()
-                .map_err(|_| PyValueError::new_err("invalid historical template period"))?;
-            coverage.0 += 1;
-            coverage.1 += (key.len() + name.len()) as u64;
-            if name != period {
-                continue;
+pub(super) type Census = (Commitment, (u64, u64));
+
+// The transfer baseline commits typed keys and source generations. The
+// learner independently commits the exact historical JSON representation of
+// its current period. Both can consume one borrowed SQLite row.
+#[cfg(feature = "pyo3")]
+pub(super) struct Exact<'a> {
+    period: &'a str,
+    pub generation: i64,
+    prefix: Sha256,
+    total: [u64; 5],
+    count: u64,
+    seeded: Option<Variety>,
+    coverage: (u64, u64),
+}
+
+#[cfg(feature = "pyo3")]
+impl<'a> Exact<'a> {
+    pub fn new(period: &'a str, generation: i64, seed: bool) -> pyo3::PyResult<Self> {
+        let seeded = seed
+            .then(|| Variety::new(period))
+            .transpose()
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let mut prefix = Sha256::new();
+        prefix.update(b"[");
+        hash_string(&mut prefix, period);
+        prefix.update(b",");
+        Ok(Self {
+            period,
+            generation,
+            prefix,
+            total: [0; 5],
+            count: 0,
+            seeded,
+            coverage: (0, 0),
+        })
+    }
+
+    pub fn add(
+        &mut self,
+        name: &str,
+        value: rusqlite::types::ValueRef<'_>,
+        compact: bool,
+    ) -> pyo3::PyResult<()> {
+        use rusqlite::types::ValueRef;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let invalid = || pyo3::exceptions::PyValueError::new_err("invalid historical template key");
+        let mut hex = [0u8; 64];
+        let key = match value {
+            ValueRef::Blob(data) if compact && data.len() == 32 => {
+                // Other periods contribute their logical text length only.
+                // Avoid allocating SQLite's uppercase and lowercase strings.
+                if name == self.period {
+                    for (&byte, pair) in data.iter().zip(hex.chunks_exact_mut(2)) {
+                        pair[0] = HEX[(byte >> 4) as usize];
+                        pair[1] = HEX[(byte & 15) as usize];
+                    }
+                }
+                std::str::from_utf8(&hex).expect("ASCII hex")
             }
+            ValueRef::Text(data) => std::str::from_utf8(data).map_err(|_| invalid())?,
+            _ => return Err(invalid()),
+        };
+        self.coverage.0 += 1;
+        self.coverage.1 += (key.len() + name.len()) as u64;
+        if name != self.period {
+            return Ok(());
         }
-        let mut term = prefix.clone();
-        if canonical(key) {
+        let mut term = self.prefix.clone();
+        if matches!(value, ValueRef::Blob(_)) || canonical(key) {
             term.update(b"\"");
             term.update(key.as_bytes());
             term.update(b"\"");
@@ -100,27 +116,83 @@ pub(super) fn commitment(
         }
         term.update(b"]");
         let mut carry = 0u128;
-        for (word, chunk) in total.iter_mut().rev().zip(term.finalize().rchunks_exact(8)) {
+        for (word, chunk) in self
+            .total
+            .iter_mut()
+            .rev()
+            .zip(term.finalize().rchunks_exact(8))
+        {
             let sum = u128::from(*word)
                 + u128::from(u64::from_be_bytes(chunk.try_into().unwrap()))
                 + carry;
             *word = sum as u64;
             carry = sum >> 64;
         }
-        total[0] += carry as u64;
-        count += 1;
-        if let Some(ref mut observer) = seeded {
+        self.total[0] += carry as u64;
+        self.count += 1;
+        if let Some(ref mut observer) = self.seeded {
             observer.observe(key);
         }
+        Ok(())
     }
-    Ok((
+
+    pub fn finish(self) -> Census {
         (
-            count,
-            total.into_iter().flat_map(u64::to_be_bytes).collect(),
-            seeded.map(|v| v.encode()),
-        ),
-        coverage,
-    ))
+            (
+                self.count,
+                self.total.into_iter().flat_map(u64::to_be_bytes).collect(),
+                self.seeded.map(|v| v.encode()),
+            ),
+            self.coverage,
+        )
+    }
+}
+
+// Return the full sum so later exact insertions follow the old arithmetic.
+// Merge an optional seed only after Python validates the learner commitment.
+#[cfg(feature = "pyo3")]
+pub(super) fn commitment(
+    db: &rusqlite::Connection,
+    period: &str,
+    generation: i64,
+    seed: bool,
+    census: bool,
+) -> pyo3::PyResult<Census> {
+    use super::store::sqlite_error;
+    let mut exact = Exact::new(period, generation, seed)?;
+    let compact = db
+        .table_exists(Some("main"), "template_keys")
+        .map_err(sqlite_error)?;
+    let sql = match (compact, census) {
+        (true, true) => {
+            "SELECT k.key,p.name FROM template_keys k
+            LEFT JOIN template_periods p ON p.id=k.period WHERE k.generation<=?2"
+        }
+        (true, false) => {
+            "SELECT key FROM template_keys WHERE period=(
+            SELECT id FROM template_periods WHERE name=?1) AND generation<=?2"
+        }
+        (false, true) => "SELECT digest,period FROM proposal_templates WHERE generation<=?2",
+        (false, false) => "SELECT digest FROM proposal_templates WHERE period=? AND generation<=?",
+    };
+    let mut stmt = db.prepare_cached(sql).map_err(sqlite_error)?;
+    let mut rows = stmt
+        .query(rusqlite::params![period, generation])
+        .map_err(sqlite_error)?;
+    while let Some(row) = rows.next().map_err(sqlite_error)? {
+        let name = if census {
+            row.get_ref(1)
+                .map_err(sqlite_error)?
+                .as_str()
+                .map_err(|_| {
+                    pyo3::exceptions::PyValueError::new_err("invalid historical template period")
+                })?
+        } else {
+            period
+        };
+        exact.add(name, row.get_ref(0).map_err(sqlite_error)?, compact)?;
+    }
+    Ok(exact.finish())
 }
 
 fn bucket(key: &str) -> (usize, u8) {

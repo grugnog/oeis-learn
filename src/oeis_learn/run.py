@@ -23,7 +23,8 @@ from . import (
     _native, retained, validate_solver_fit_seconds,
 )
 from .archive_reader import require_current
-from .attribution import Attribution, CurrentDiscovery, origin, reference, validate, validate_history
+from . import search_checkpoint
+from .attribution import Attribution, CurrentDiscovery, origin, reference, validate_history
 from .evaluation import CurrentArchive
 from .learning import Learner
 from .matching import completed_fit_inputs, visible_parents
@@ -35,7 +36,7 @@ from .timing import CoordinatorTiming, RecoveryTimer, Substeps, record_sample
 from .workers import RecoveryInterrupted, RecoveryWorker, Workers, validate_worker_count
 
 
-PROPOSAL_SOURCES = ("model", "independent", "edit", "archive_transfer")
+PROPOSAL_SOURCES = search_checkpoint.PROPOSAL_SOURCES
 FIT_BACKLOG_LIMIT = 96
 
 
@@ -365,15 +366,11 @@ class Run:
             self.clean_source = bundle.get("clean_source")
             self.rebuild_source = bundle.get("rebuild_source")
             search = bundle["pending_search"]
-            ready = search.get("transfer_ready", [])
-            if len(ready) > 64:
-                raise ValueError("oversized transfer queue")
-            for req in ready:
-                if req["prompt"] != json.loads(recovery.prompt(req["prompt"]["entry"])):
-                    raise ValueError("incompatible transfer recipient")
-                _native.tokens(req["structure"])
-                validate(req["origin"])
+            ready, pages = search_checkpoint.buffers(
+                search, continuation, self.writer.version,
+                lambda prompt, label: search_checkpoint.require_prompt(prompt, label, recovery))
             self.transfer_ready.extend(ready)
+            self.decoded_pages.extend(pages)
             self.submitted = search.get("submitted", self.ordinal)
             self.tags.milestones = search.get("milestones", {})
             self.decoded_history = search.get("decoded_history", {})
@@ -391,19 +388,6 @@ class Run:
             pending = search.get("pending_training_examples", 0)
             self.pending_training_draws = reconcile_draws(pending, len(self.archive.entry_ids))
             self.proposal_version = search.get("proposal_version")
-            if continuation:
-                pages, = continuation
-                if (not isinstance(pages, list) or not pages or type(self.proposal_version) is not int
-                        or not 0 <= self.proposal_version <= self.writer.version):
-                    raise ValueError("incompatible decoded proposal continuation")
-                for page in pages:
-                    if not isinstance(page, list) or not 1 <= len(page) <= CATALOG_PAGE_SIZE:
-                        raise ValueError("incompatible decoded proposal page")
-                    for prompt, structure in page:
-                        if prompt != json.loads(recovery.prompt(prompt["entry"])):
-                            raise ValueError("incompatible decoded proposal prompt")
-                        _native.tokens(structure)
-                    self.decoded_pages.append(page)
             buffered = {p["entry"] for page in self.decoded_pages for p, _ in page}
             if self.decoded_history.keys() - buffered:
                 raise ValueError("visible history outside buffered proposals")
@@ -429,15 +413,12 @@ class Run:
                             or job.get("origin", {}).get("operation") != "stateful_mutation"))
                         or type(job.get("fast_only", False)) is not bool
                         or type(job["model_version"]) is not int or not 0 <= job["model_version"] <= self.writer.version
-                        or ("proposal_source" in job and job["proposal_source"] not in PROPOSAL_SOURCES)
                         or prompt != json.loads(recovery.prompt(prompt["entry"]))
                         or not isinstance(subset, list) or not subset
                         or any(type(i) is not int or not 0 <= i < len(prompt["terms"]) for i in subset)
                         or subset != sorted(set(subset))):
                     raise ValueError("incompatible pending job")
-                validate(job["origin"])
-                retained.validate_refit(job["origin"], job["structure"])
-                _native.tokens(job["structure"])
+                search_checkpoint.program(job)
                 seen.add(cursor)
             self.elapsed_base = summary["elapsed_seconds"]
             return pending

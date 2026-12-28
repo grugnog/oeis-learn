@@ -739,7 +739,7 @@ def build(python, env, accelerator="cpu"):
 
 
 DRIVER_FILES = ("storage_runtime", "profile_storage", "compare_storage", "profile_workload", "profile_report",
-                "storage_categories")
+                "storage_categories", "storage_cut", "storage_study", "storage_review")
 FIXTURES = ("storage_replay", "drivers", "catalog", "admission", "storage_oracle", "storage_trace", "storage_variety")
 CACHE_MODE = "cold application process, unmanaged OS page cache"
 

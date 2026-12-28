@@ -2,7 +2,10 @@
 //! promise. The existing learner commitment and optional seed are verified
 //! independently on the authenticated source before this transfer starts.
 use super::{sqlite_error, Store};
-use crate::{discovery::variety::canonical, training_seal::hash_cell};
+use crate::{
+    discovery::variety::{canonical, Exact},
+    training_seal::hash_cell,
+};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use rusqlite::{
     params,
@@ -245,25 +248,33 @@ impl TemplateRanges {
     }
 }
 
-pub(super) fn baseline(db: &Connection, expected: Option<Summary>) -> PyResult<Summary> {
+pub(super) fn baseline(
+    db: &Connection,
+    expected: Option<Summary>,
+    mut exact: Option<&mut Exact<'_>>,
+) -> PyResult<Summary> {
     let mut total = Sum::default();
     let mut stmt = db.prepare_cached("SELECT p.name,k.key,k.source_generation,k.generation
          FROM template_keys k LEFT JOIN template_periods p ON p.id=k.period ORDER BY k.period,k.key").map_err(sqlite_error)?;
     let mut rows = stmt.query([]).map_err(sqlite_error)?;
     while let Some(row) = rows.next().map_err(sqlite_error)? {
-        if row.get::<_, i64>(3).map_err(sqlite_error)? != 1 {
-            if expected.is_some() {
-                return Err(invalid());
-            }
-            continue;
-        }
+        let generation = row.get::<_, i64>(3).map_err(sqlite_error)?;
         let period = row
             .get_ref(0)
             .map_err(sqlite_error)?
             .as_str()
             .map_err(|_| invalid())?;
         let key = row.get_ref(1).map_err(sqlite_error)?;
-        total.add(period, key, row.get(2).map_err(sqlite_error)?);
+        if generation == 1 {
+            total.add(period, key, row.get(2).map_err(sqlite_error)?);
+        } else if expected.is_some() {
+            return Err(invalid());
+        }
+        if let Some(observer) = exact.as_deref_mut() {
+            if generation <= observer.generation {
+                observer.add(period, key, true)?;
+            }
+        }
     }
     let actual = total.summary();
     if let Some(saved) = expected {
@@ -285,5 +296,5 @@ pub(super) fn baseline(db: &Connection, expected: Option<Summary>) -> PyResult<S
 
 #[pyfunction]
 pub fn verify_template_ranges(py: Python<'_>, db: &Store, expected: Summary) -> PyResult<()> {
-    py.detach(|| db.with_db(|conn| baseline(conn, Some(expected)).map(|_| ())))
+    py.detach(|| db.with_db(|conn| baseline(conn, Some(expected), None).map(|_| ())))
 }

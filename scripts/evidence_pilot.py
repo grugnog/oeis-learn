@@ -116,7 +116,7 @@ def _oracle(root, count):
         return _ordered(stream, GROWTH if count != REPEATED else ())
 
 
-def streamed_control(root, count, *, show_progress=False):
+def streamed_control(root, count, *, show_progress=False, reserve_bytes=0):
     """Compute comparison pins on a disposable format-6 fixture. Never create a save."""
     from oeis_learn import compact, evidence, migration, migration_capacity, review
     from oeis_learn.migration_checks import ordered
@@ -144,10 +144,12 @@ def streamed_control(root, count, *, show_progress=False):
         migration._predecessor(source, None, target.root, catalog=root/"catalog")
         if source.publisher or source.db.execute("SELECT count(*) FROM clean_events").fetchone() != (count,):
             raise ValueError("wrong format or control event count")
-        if show_progress:
+        if show_progress or reserve_bytes:
             # The temporary ranking database can be larger than either installation.
             progress.root = target.root
-            progress.guard = migration_capacity.Guard(dict(work=target.root, temp=Path(tempfile.gettempdir())))
+            progress.guard = migration_capacity.Guard(dict(work=target.root, temp=Path(tempfile.gettempdir())),
+                                                      reserve=reserve_bytes)
+            progress.check("control")
             progress.begin("control", total_events=count)
         with compact.publication_transaction(target.db), evidence.binding_cache():
             migration.create_history(target.db, defer=True)
@@ -396,7 +398,7 @@ class _ImportClock(Progress):
 
 
 def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None, execute_program=True,
-               show_progress=False, measure_phases=False, read_probe=None):
+               show_progress=False, measure_phases=False, read_probe=None, space=None):
     """Use the trained fixture only for an unsaved next step. Execute known fixture programs only."""
     from fixtures.storage_replay import learner_proof
     from oeis_learn import migration, review, state
@@ -414,17 +416,21 @@ def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None,
         mark("preview")
         with _clock(times, "preview"):
             preview = _ImportClock(show_progress) if measure_phases else show_progress
-            report = migration.migrate(*args, stage=stage, layout=arm, progress=preview, **settings)
+            report = migration.migrate(*args, stage=stage, layout=arm, progress=preview,
+                                       reserve_bytes=space.reserve if space else 0, **settings)
             if measure_phases:
                 observation = dict(preview=preview.finish(), commits=preview.commits)
         mark("install")
         with _clock(times, "install"):
             install = _ImportClock(show_progress) if measure_phases else show_progress
-            saved = migration.migrate(*args, report["digest"], stage=stage, progress=install)
+            saved = migration.migrate(*args, report["digest"], stage=stage, progress=install,
+                                      reserve_bytes=space.reserve if space else 0)
             if measure_phases:
                 observation["install"] = install.finish()
         if saved["reconciled"] != inputs[str(n)]["expected"] or report["historical"] != inputs[str(n)]["historical"]:
             raise ValueError("installed publication differs from the independent importer")
+        if space:
+            space.checkpoint("sample restore", stage)
         mark("restore")
         with _clock(times, "restore"):
             session = migration.CurrentArchive(catalog, destination)
@@ -471,10 +477,14 @@ def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None,
                     parent = session.donor_parent(*key)
                 donors.update(encode(parent))
             summary = session.saved["summary"]
+            if space:
+                space.checkpoint("sample next save", stage)
             mark("save")
             with _clock(times, "save"):
                 session.publish(session.saved["bundle"], summary, lambda: summary["elapsed_seconds"])
             second = _checkpoint_bytes(destination, stage, session.points.head)
+        if space:
+            space.checkpoint("sample replay", stage)
         mark("replay")
         replay = []
         if execute_program:
@@ -492,6 +502,8 @@ def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None,
         # selected examples and RNG at the same boundary before admitting work.
         proof = None
         if keys:
+            if space:
+                space.checkpoint("sample learner", stage)
             with closing(Run(catalog, destination, "cpu", fast_workers=1, solver_workers=1, check_workers=1)) as run:
                 last, = run.archive.db.execute("SELECT step FROM learning_state").fetchone()
                 with _clock(times, "next_step_proof"):
@@ -508,6 +520,8 @@ def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None,
         if measure_phases:
             result["migration"] = observation
         if read_probe is not None:
+            if space:
+                space.checkpoint("sample scattered reads", stage)
             mark("scattered")
             with closing(migration.CurrentArchive(catalog, destination)) as restored:
                 result["reads"], work["scattered"] = read_probe(restored, seed)

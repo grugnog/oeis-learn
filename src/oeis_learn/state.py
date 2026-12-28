@@ -23,6 +23,12 @@ from .tested import encode
 from .timing import CoordinatorTiming
 
 
+# Each deletion must recheck the full dependency graph including in-place
+# writes, which a directory timestamp alone cannot detect. Bound that work
+# independently of a backlog left by an interrupted publication.
+CLEANUP_BATCH = 32
+
+
 def check_model_receipt(model, expected, weight_digest):
     if model.get("publication") != expected:
         raise ValueError("compact model differs from its completed publication")
@@ -296,6 +302,7 @@ class RecoveryPoints:
         self._verified_scores = {}
         self._marker_names = None
         self._template_proof = None
+        self._template_census = None
 
     @staticmethod
     def digest(path):
@@ -735,15 +742,21 @@ class RecoveryPoints:
                 raise ValueError("corrupt work segment")
             saved = self._load_learner(row)
             with closing(_native.Store(image, readonly=True, immutable=True)) as db:
+                report = None
                 if "evidence" in row:
                     with evidence_snapshots.open_installed(db, self.root, row) as reader:
-                        evidence_snapshots.verify_imported(db, reader.report, row, self.head, self)
+                        report = reader.report
+                        with self.timing.span("verify_imported"):
+                            evidence_snapshots.verify_imported(db, report, row, self.head, self)
+                        if self.timing.enabled:
+                            self.timing.counters["verified_imported_events"] += report["events"]
+                            self.timing.counters["verified_imported_blocks"] += report["blocks"]
                         evidence_snapshots.recheck(reader, files)
                 elif db.execute("SELECT 1 FROM sqlite_schema WHERE name='evidence_session'").fetchone():
                     raise ValueError("missing checkpoint evidence reference")
-                evidence_snapshots.verify_baseline(db, row, self.head, self, publishing=True,
-                                                   report=reader.report if "evidence" in row else None)
-                self._verify_image(db, row, saved, self.head, None)
+                if self.timing.enabled:
+                    self.timing.counters["new_work_image_bytes"] += image.stat().st_size
+                self._verify_image(db, row, saved, self.head, None, report, True)
         row["verified_metadata"] = metadata_seal(row)
         return files
 
@@ -909,7 +922,7 @@ class RecoveryPoints:
                 raise ValueError("invalid catalog cursor")
         return saved
 
-    def _check_training(self, db, row, saved, projection=None, *, staged=False):
+    def _check_training(self, db, row, saved, projection=None, *, staged=False, template_proof=None):
         from . import matching, novelty
         from .run import SearchRestore
 
@@ -971,7 +984,7 @@ class RecoveryPoints:
                     restore_allocation(bundle, summary, rng["search"])
                     observer = novelty.Novelty.restore(bundle.get("random_proposals"),
                                                        summary.get("random_proposals"))
-                    observer.attach(probe.archive)
+                    observer.attach(probe.archive, proof=template_proof)
                     probe.restore(bundle, summary, probe)
                 else:
                     # A historical scoring bundle can omit search state.
@@ -1126,7 +1139,7 @@ class RecoveryPoints:
 
     @staticmethod
     def _unlink(path, stamp, report):
-        stat = path.stat()
+        stat = path.lstat()
         try:
             checkpoint_pages.remove_owned(path, stamp)
         finally:
@@ -1140,7 +1153,8 @@ class RecoveryPoints:
                     report["removed_bytes"] += stat.st_size
                     report["removed_allocated_bytes"] += stat.st_blocks * 512
 
-    def dependencies(self, *, verify=False, allow_shared=False, deep=False, before_image=None, _restored_head=None):
+    def dependencies(self, *, verify=False, allow_shared=False, deep=False, before_image=None,
+                     _restored_head=None, _inspect=False):
         """Return all markers and physical dependencies under the caller's pin.
 
         An estimate uses the head's authenticated inventory for each bound
@@ -1179,11 +1193,12 @@ class RecoveryPoints:
                         if before_image:
                             before_image(row)
                         with self._select(n, require_learner=paired, _pinned=True,
-                                          metadata=not deep and row == _restored_head,
+                                          _restored=not deep and row == _restored_head,
                                           _cut=(marker, row, parent), _inventories=inventories) as selected:
                             _, publisher, _, _ = selected
                             if ref and key not in inventories:
-                                publisher.evidence.verify()
+                                if not _inspect or deep or publisher.evidence.layout != "parquet":
+                                    publisher.evidence.verify()
                                 inventories[key] = publisher.evidence
                                 paths.extend(item[0] for item in publisher.evidence.groups.files.values())
                     if not paired:
@@ -1193,7 +1208,8 @@ class RecoveryPoints:
                             self._read_compact(row, score)
                 elif ref and key not in inventories:
                     if head_report is None:
-                        with self.publication(n, metadata=row == _restored_head) as (_, publisher):
+                        with self._select(n, require_learner=False, _pinned=True,
+                                          _restored=row == _restored_head) as (_, publisher, _, _):
                             head_report = publisher.evidence.report
                     if hashlib.sha256(encode(head_report)).hexdigest() != ref["digest"]:
                         raise ValueError("changed installed evidence inventory")
@@ -1273,7 +1289,8 @@ class RecoveryPoints:
         before = None
         try:
             with checkpoint_pages.pin(self.root, exclusive=True), verified_files(timing=self.timing):
-                cut = walk(self, Purpose.RETIREMENT)
+                cut = walk(self, Purpose.RETIREMENT if apply else Purpose.INSPECTION)
+                report["evidence_check"] = "full" if apply else "replica hashes, no Parquet payload audit"
                 history, keep = cut.history, cut.paths
                 guard = {p: _stamp(p.lstat()) for p in keep}
                 prompts = {}
@@ -1297,13 +1314,13 @@ class RecoveryPoints:
                         keep.discard(path)
                         continue
                     candidates[path] = row, stamp
-                orphans = checkpoint_pages.orphans(self.root, keep)
-                for path in self.root.iterdir():
-                    if path in keep or path.is_symlink() or not path.is_file():
-                        continue
-                    if re.fullmatch(r"[0-9a-f]{64}(?:\.replica)?", path.name):
-                        if stamp := checkpoint_pages.owned(path):
-                            orphans[path] = stamp
+                # These packs may be partially installed. The exact retry
+                # must finish them before either source can be retired.
+                reserved = {row["work"] for path, (row, _) in candidates.items()
+                            if path == self.work_path(row)}
+                transactions = {}
+                orphans = checkpoint_pages.orphans(self.root, keep, reserved=reserved,
+                                                    directories=transactions)
                 self._cache_report(report)
                 report["external_scratch_allocated_bytes"] = checkpoint_pages.sweep_scratch(self.root, remove=False)
                 reclaimable = dict(orphans)
@@ -1314,23 +1331,41 @@ class RecoveryPoints:
                 if apply:
                     with tempfile.TemporaryDirectory(dir=self.root) as tmp:
                         for path, (row, stamp) in candidates.items():
+                            if len(pending) >= CLEANUP_BATCH:
+                                break
                             if stamp != _stamp(path.lstat()):
                                 raise ValueError("changed retirement candidate")
                             pending[path] = self._replacement(row, path, Path(tmp))
                             keep.update(pending[path])
+                            # A completed replacement can borrow a range
+                            # which had no consumers during the first census.
+                            for item in pending[path]:
+                                if item in orphans:
+                                    del orphans[item]
+                                    del reclaimable[item]
                             report["rewritten"] += 1
                     if history != self.history() or not _unchanged(guard):
                         raise ValueError("changed recovery inventory")
                     prompts.update((p, stamp) for p, stamp in guard.items() if p not in pending)
+                    for assets in pending.values():
+                        for path, stamp in assets.items():
+                            if path not in pending and prompts.setdefault(path, stamp) != stamp:
+                                raise ValueError("changed shared replacement")
                     self._retire(history, pending, report, dependencies=prompts)
+                    changed = set()
                     try:
                         for path, stamp in orphans.items():
+                            if report["removed_files"] >= CLEANUP_BATCH:
+                                break
                             if not _unchanged(prompts):
-                                raise ValueError("changed catalog projection during cleanup")
+                                raise ValueError("changed recovery dependency during cleanup")
+                            checkpoint_pages.check_orphan_parent(path.parent, transactions)
+                            changed.add(path.parent)
                             self._unlink(path, stamp, report)
                     finally:
-                        for directory in {p.parent for p in orphans}:
+                        for directory in changed:
                             fsync_directory(directory)
+                    checkpoint_pages.discard_empty(transactions)
         except self._damaged as exc:
             report["status"] = "deferred"
             report["reasons"].append("reader or publisher holds a pin" if isinstance(exc, BlockingIOError)
@@ -1341,6 +1376,9 @@ class RecoveryPoints:
             observed = (before if before and not apply else
                         census(self.root.parent, keep, reclaimable, verified=report["inventory_complete"]))
             report.update(observed)
+            if apply and report["status"] == "complete" and report["remaining_files"]:
+                report["status"] = "deferred"
+                report["reasons"].append("Cleanup batch complete. Repeat cleanup --apply to continue.")
             groups = Counter(observed["allocation_by_role"])
             report.update(unowned_allocated_bytes=groups["unknown"], staged_allocated_bytes=groups["staged"],
                           pinned_allocated_bytes=groups["pinned"], cache_allocated_bytes=groups["cache"],
@@ -1403,28 +1441,41 @@ class RecoveryPoints:
             if parent and asset in parent and (asset not in row or parent[asset]["slot"] == row[asset]["slot"]):
                 raise ValueError("recovery generations must use independent replicas")
 
-    def _verify_image(self, db, row, saved, parent, projection):
+    def _verify_image(self, db, row, saved, parent, projection, report=None, publishing=False):
+        from . import evidence_snapshots
         from .publication import Publisher
         from .training_snapshot import verify_steps
 
-        db.verify_ledger()
+        with self.timing.span("verify_ledger"):
+            db.verify_ledger()
+        with self.timing.span("verify_transition"):
+            proof = evidence_snapshots.verify_baseline(
+                db, row, parent, self, publishing=publishing, report=report,
+                observer=(saved or {}).get("bundle", {}).get("random_proposals"))
         if "ranges" in row:
-            from .evidence_snapshots import tail
-
-            if row.get("tail") != tail(db):
+            if row.get("tail") != evidence_snapshots.tail(db):
                 raise ValueError("changed working tail")
         config = row["inputs"]["configuration"]
         snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
         publisher = Publisher(db, snapshot, epoch) if snapshot == config["snapshot"] else None
-        if publisher is None or publisher.verify() != row["inputs"]["roots"]:
-            raise ValueError("changed membership at recovery")
+        with self.timing.span("verify_publication"):
+            if publisher is None or publisher.verify() != row["inputs"]["roots"]:
+                raise ValueError("changed membership at recovery")
         if db.execute("SELECT 1 FROM sqlite_schema WHERE name='replay_inputs'").fetchone():
             stored, = db.execute("SELECT config FROM replay_inputs").fetchone()
             if json.loads(stored) != config:
                 raise ValueError("inconsistent recovery configuration")
-        verify_steps(db, row, parent)
+        with self.timing.span("verify_steps"):
+            verify_steps(db, row, parent)
         if saved is not None and "summary" in saved:
-            publisher.verified_templates = self._check_training(db, row, saved, projection)
+            with self.timing.span("verify_training"):
+                publisher.verified_templates = self._check_training(db, row, saved, projection, template_proof=proof)
+            if proof is not None:
+                publisher.verified_template_census = proof[-1]
+                if self.timing.enabled:
+                    keys, logical = proof[-1]
+                    self.timing.counters["verified_template_keys"] += keys
+                    self.timing.counters["verified_template_logical_bytes"] += logical
         return publisher
 
     def _metadata(self, db, row, require_learner):
@@ -1438,6 +1489,16 @@ class RecoveryPoints:
         config = row["inputs"]["configuration"]
         if "visible" in config:
             self.prompt_paths(row)
+        if "evidence" in row:
+            # Preserve the installed reader compatibility check with a
+            # single SQL header read. Do not open the external payloads.
+            layout, completed = db.execute("SELECT layout,completed FROM evidence_session").fetchone()
+            if completed != 1 or layout not in ("sqlite", "parquet"):
+                raise ValueError("inconsistent installed evidence inventory")
+            if layout == "parquet":
+                from .evidence_parquet import backend
+
+                backend()
         snapshot, epoch, generation = db.execute("SELECT snapshot,epoch,generation FROM discovery_epoch").fetchone()
         if snapshot != config["snapshot"] or generation != row["inputs"]["roots"]["generation"]:
             raise ValueError("changed membership at recovery")
@@ -1446,7 +1507,7 @@ class RecoveryPoints:
     @contextmanager
     def _select(self, generation=None, *, require_learner=True, restoring=False, expected=None, projection=None,
                 metadata=False,
-                _pinned=False, _cut=None, _inventories=None):
+                _pinned=False, _cut=None, _inventories=None, _restored=False):
         """Keep the verified immutable image open until its reader or installer finishes."""
         from . import evidence_snapshots
         from .allocation import PolicyChange
@@ -1489,22 +1550,28 @@ class RecoveryPoints:
                     if self.digest(image) != row["work"]:
                         raise ValueError("corrupt work segment")
                     source = stack.enter_context(closing(_native.Store(image, readonly=True, immutable=True)))
-                    if metadata and not restoring and row.get("verified_metadata") == metadata_seal(row):
+                    # Certification is specific to this marker and the entire
+                    # authenticated SQL image. A metadata query uses no external
+                    # history and cannot attest that a replica is restorable.
+                    certified = ((metadata or _restored) and not restoring
+                                 and row.get("verified_metadata") == metadata_seal(row)
+                                 and ("evidence" not in row or "transition" in row))
+                    if certified:
                         saved = None
                         publisher = self._metadata(source, row, require_learner)
                     else:
                         saved = self._load_learner(row, restoring=restoring) if require_learner else None
-                        publisher = self._verify_image(source, row, saved, parent, projection)
-                    publisher.evidence = None
+                    reader = None
                     if "evidence" in row:
-                        from .evidence_snapshots import open_installed
-
-                        publisher.evidence = stack.enter_context(open_installed(
-                            source, self.root, row, inventories=_inventories))
+                        if not (metadata and certified):
+                            reader = stack.enter_context(evidence_snapshots.open_installed(
+                                source, self.root, row, inventories=_inventories))
                     elif source.execute("SELECT 1 FROM sqlite_schema WHERE name='evidence_session'").fetchone():
                         raise ValueError("missing checkpoint evidence reference")
-                    evidence_snapshots.verify_baseline(source, row, parent, self, publishing=False,
-                                                       report=publisher.evidence.report if publisher.evidence else None)
+                    if not certified:
+                        publisher = self._verify_image(source, row, saved, parent, projection,
+                                                       reader.report if reader else None)
+                    publisher.evidence = reader
                     if _observed(image) != image_stamp:
                         raise ValueError("changed work segment during recovery")
                 except (torch.OutOfMemoryError, torch.AcceleratorError, RecoveryUnavailable, PolicyChange):
@@ -1596,6 +1663,7 @@ class RecoveryPoints:
         self._writer_digests.clear()
         self._verified_scores.clear()
         self._template_proof = None
+        self._template_census = None
         with (verified_files(timing=self.timing, previous=self._writer_digests),
               self._select(generation, restoring=True, expected=expected,
                            projection=projection) as (row, owner, reasons, saved)):
@@ -1605,7 +1673,10 @@ class RecoveryPoints:
                 # change (including a separate connection) forces a fresh check.
                 from .novelty import template_cut
 
-                self._template_proof = (db, row["generation"], template_cut(db), *templates)
+                cut = db, row["generation"], template_cut(db)
+                self._template_proof = (*cut, *templates)
+                if census := getattr(owner, "verified_template_census", None):
+                    self._template_census = (*cut, census)
             if owner.evidence is not None:
                 # Preserve the verified paths and stamps but start with a
                 # closed footer on the independent live connection.

@@ -20,7 +20,7 @@ import zlib
 from . import _native, archive_reader, compact, evidence, evidence_parquet, migration, migration_stage, publication, state
 from .evidence_records import DOMAIN, MAX_GROUPS, MAX_ROWS, Occurrence
 from .evidence_scratch import Files, private_journal
-from .migration_capacity import Guard, write_budget
+from .migration_capacity import Guard, live_count, write_budget
 from .migration_checks import Checked, Request, ordered
 from .migration_io import Progress, locked_directory
 from .tested import encode
@@ -628,7 +628,7 @@ def _build(db, root, source, target, pins, layout, rows, shard_groups, fault, re
         raise ValueError("changed evidence pins")
     if source.publisher:
         imported = source.evidence.report["events"] if source.evidence is not None else 0
-        expected = imported + _native.live_occurrences(source.db)
+        expected = imported + live_count(source)
     else:
         expected, = source.db.execute("SELECT count(*) FROM clean_events WHERE generation<=?",
                                       (source.receipt["generation"],)).fetchone()
@@ -682,7 +682,7 @@ def _build(db, root, source, target, pins, layout, rows, shard_groups, fault, re
     shards = (number+shard_groups-1)//shard_groups if layout == "parquet" else 0
     return dict(domain=DOMAIN, layout=layout, events=committed, blocks=number, chain=chain.hex(),
                 shards=shards, shard_groups=shard_groups,
-                pins=sha256(pins).hexdigest(), classification=dict(db.execute(
+                pins=sha256(pins).hexdigest(), classification=dict(sink.totals.statuses) if sink else dict(db.execute(
                     "SELECT status,count(*) FROM evidence_occurrences GROUP BY status")))
 
 

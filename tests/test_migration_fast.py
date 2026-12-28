@@ -387,10 +387,15 @@ def test_stage_rejects_changed_inputs_before_restore(stopped_publication, tmp_pa
         migration.migrate(*args, stage=stage)
     with pytest.raises(ValueError, match="digest"):
         migration.migrate(*args, "0"*64, stage=stage)
-    with pytest.raises(ValueError, match="stale"):
-        migration.migrate(old.state, old.catalog, tmp_path / "other", digest, stage=stage)
-    with pytest.raises(ValueError, match="stale"):
-        migration.migrate(*args, digest, stage=stage, archive_transfer=not preview["target"]["archive_transfer"])
+    with monkeypatch.context() as ctx:
+        ctx.setattr(migration, "_read", lambda *a, **kw: pytest.fail("opened stale source"))
+        for i in range(3):
+            bad = list(args)
+            bad[i] = tmp_path / "other"
+            with pytest.raises(ValueError, match="stale"):
+                migration.migrate(*bad, digest, stage=stage)
+        with pytest.raises(ValueError, match="stale"):
+            migration.migrate(*args, digest, stage=stage, archive_transfer=not preview["target"]["archive_transfer"])
     for name in ("preview.json", "bundle.pt", "work.sqlite", "summary.json", "prompts/projection.json"):
         path = stage / name
         data = path.read_bytes()
@@ -507,3 +512,74 @@ def test_native_handoff_rechecks_pins(stopped_publication):
         with pytest.raises(ValueError, match="changed"):
             with native_source(source):
                 pytest.fail("changed source handed off")
+
+
+def _block_checker(path):
+    import signal
+    from pathlib import Path
+
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with path.open("w") as out:
+        fcntl.flock(out, fcntl.LOCK_EX)
+        print(os.getpid(), file=out, flush=True)
+        while not Path(str(path)+".release").exists():
+            signal.pause()
+
+
+def _stalled_supervisor(path, ordered_error):
+    import signal
+    from scripts.migrate_storage import _cancel
+
+    signal.signal(signal.SIGTERM, _cancel)
+    try:
+        with migration_checks.checker_pool(2, migration_checks.follow_parent, (os.getpid(),)) as pool:
+            stuck = pool.submit(_block_checker, path)
+            if ordered_error:
+                import time
+                while not path.exists() or not path.stat().st_size:
+                    time.sleep(.01)
+                pool.submit(int, "bad").result()
+            stuck.result()
+    except (KeyboardInterrupt, ValueError) as error:
+        path.with_suffix(".error").write_text(type(error).__name__)
+
+
+@pytest.mark.parametrize("stop", ["error", "terminate", "dead"])
+def test_stalled_checker_releases_pins_on_cancellation(tmp_path, stop):
+    import multiprocessing
+    import sys
+    import time
+
+    if stop == "dead" and sys.platform != "linux":
+        pytest.skip("requires Linux parent-death signal")
+    ctx = multiprocessing.get_context("spawn")
+    path = tmp_path/"mapped"
+    owner = ctx.Process(target=_stalled_supervisor, args=(path, stop == "error"))
+    owner.start()
+    try:
+        deadline = time.monotonic() + 40
+        while not path.exists() or not path.stat().st_size:
+            assert owner.is_alive() and time.monotonic() < deadline
+            time.sleep(.05)
+        if stop == "terminate":
+            owner.terminate()
+        if stop == "dead":
+            owner.kill()
+        owner.join(15)
+        assert not owner.is_alive()
+        if stop != "dead":
+            assert owner.exitcode == 0
+            assert path.with_suffix(".error").read_text() == ("KeyboardInterrupt" if stop == "terminate" else "ValueError")
+        deadline = time.monotonic() + 5
+        with path.open() as pin:
+            while True:
+                try:
+                    fcntl.flock(pin, fcntl.LOCK_NB | fcntl.LOCK_EX)
+                    break
+                except BlockingIOError:
+                    assert time.monotonic() < deadline
+                    time.sleep(.05)
+    finally:
+        if owner.is_alive():
+            owner.kill()
+        owner.join()

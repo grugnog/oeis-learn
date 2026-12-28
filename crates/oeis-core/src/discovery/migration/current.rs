@@ -1,26 +1,74 @@
 //! Read a stopped publication without expanding its history in Python.
 
 use crate::discovery::store::{sqlite_error, Store};
+use crate::discovery::variety::{Census, Exact};
 use crate::training_seal::query_digest;
 use pyo3::prelude::*;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
-/// Re-attestations already have a historical occurrence. Count new origins
-/// times recipients without enumerating the cross product or decoding proofs.
+/// Mirror publication.live_origins. Re-attestations already have a historical
+/// occurrence, even for a live (NULL) owner. Withdrawal changes the event
+/// payload, never its presence. The compact partial index groups by target
+/// without reading a single imported proposal. Older stores can still seek
+/// NULL in the full owner index and sort just those live targets.
+fn live_sql(conn: &Connection) -> rusqlite::Result<String> {
+    let origins = if conn.table_exists(Some("main"), "proposal_keys")? {
+        let partial: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='index' AND name='live_proposals')",
+            [], |r| r.get(0),
+        )?;
+        let index = if partial {
+            "live_proposals"
+        } else {
+            "proposal_owner"
+        };
+        format!(
+            "SELECT s.evaluation,g.offers FROM (
+             SELECT k.target,count(*) AS offers FROM proposal_keys k INDEXED BY {index}
+             CROSS JOIN proposal_profiles a ON a.id=k.profile
+             WHERE k.owner IS NULL AND a.solver!='reattest' GROUP BY k.target
+           ) g CROSS JOIN evaluation_sizes s ON s.ref=g.target"
+        )
+    } else {
+        "SELECT f.evaluation,count(*) AS offers FROM fitted_proposals f
+         CROSS JOIN origin_summary a ON a.proposal=f.id
+         WHERE a.solver!='reattest' GROUP BY f.evaluation"
+            .to_owned()
+    };
+    Ok(format!(
+        "SELECT g.offers,(SELECT count(*) FROM recipient_verdicts v
+                WHERE v.evaluation=g.evaluation) FROM ({origins}) g"
+    ))
+}
+
+// SQLite promotes an overflowing product to REAL, which loses integer
+// precision. Count the actual recipient rows once per evaluation and check
+// both operations before returning the exact sizing boundary.
+fn count_live(statement: &mut rusqlite::Statement<'_>) -> PyResult<i64> {
+    let mut total = 0i64;
+    let mut rows = statement.query([]).map_err(sqlite_error)?;
+    while let Some(row) = rows.next().map_err(sqlite_error)? {
+        let offers: i64 = row.get(0).map_err(sqlite_error)?;
+        let recipients: i64 = row.get(1).map_err(sqlite_error)?;
+        total = offers
+            .checked_mul(recipients)
+            .and_then(|links| total.checked_add(links))
+            .ok_or_else(|| {
+                pyo3::exceptions::PyOverflowError::new_err("live occurrence count overflow")
+            })?;
+    }
+    Ok(total)
+}
+
 #[pyfunction]
 pub fn live_occurrences(py: Python<'_>, db: &Store) -> PyResult<i64> {
     py.detach(|| {
         db.with_db(|conn| {
-            conn.query_row(
-                "SELECT coalesce(sum((SELECT count(*) FROM recipient_verdicts v
-                    WHERE v.evaluation=f.evaluation)),0)
-                 FROM origin_summary a JOIN fitted_proposals f ON f.id=a.proposal
-                 WHERE a.solver!='reattest'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sqlite_error)
+            let mut statement = conn
+                .prepare(&live_sql(conn).map_err(sqlite_error)?)
+                .map_err(sqlite_error)?;
+            count_live(&mut statement)
         })
     })
 }
@@ -87,27 +135,53 @@ pub fn transition_digest(
     db: &Store,
     expected: Option<super::templates::Summary>,
 ) -> PyResult<String> {
-    py.detach(|| db.with_db(|conn| {
-        let mut hash = Sha256::new();
-        hash.update(b"installed/transition/v1");
-        let has = |name| conn.table_exists(Some("main"), name).map_err(sqlite_error);
-        let mut extend = |query: &str| -> PyResult<()> {
-            hash.update(query.as_bytes());
-            hash.update(query_digest(conn, query, []).map_err(sqlite_error)?);
-            Ok(())
-        };
-        if has("historical_firsts")? {
-            extend("SELECT entry FROM historical_firsts ORDER BY entry")?;
-        }
-        if has("audit_events")? || has("audit_rank_guard")? {
-            let guarded = has("audit_rank_guard")?;
-            let valid = if !has("audit_order")? || !has("audit_rank_cut")? {
-                false
-            } else if !guarded {
-                expected.is_none() && has("evidence_inventory")?
-                    && crate::discovery::review::verify_legacy_order(conn).map_err(sqlite_error)?
-            } else {
-                conn.query_row("SELECT (SELECT count(*) FROM audit_rank_cut)=1
+    py.detach(|| db.with_db(|conn| transition(conn, expected, None)))
+}
+
+/// Compute the independent transfer root, exact membership and capacity
+/// census on one pass over the pinned compact index.
+#[pyfunction]
+pub fn transition_templates(
+    py: Python<'_>,
+    db: &Store,
+    period: &str,
+    generation: i64,
+) -> PyResult<(String, Census)> {
+    py.detach(|| {
+        db.with_db(|conn| {
+            let mut exact = Exact::new(period, generation, false)?;
+            let digest = transition(conn, None, Some(&mut exact))?;
+            Ok((digest, exact.finish()))
+        })
+    })
+}
+
+fn transition(
+    conn: &Connection,
+    expected: Option<super::templates::Summary>,
+    exact: Option<&mut Exact<'_>>,
+) -> PyResult<String> {
+    let mut hash = Sha256::new();
+    hash.update(b"installed/transition/v1");
+    let has = |name| conn.table_exists(Some("main"), name).map_err(sqlite_error);
+    let mut extend = |query: &str| -> PyResult<()> {
+        hash.update(query.as_bytes());
+        hash.update(query_digest(conn, query, []).map_err(sqlite_error)?);
+        Ok(())
+    };
+    if has("historical_firsts")? {
+        extend("SELECT entry FROM historical_firsts ORDER BY entry")?;
+    }
+    if has("audit_events")? || has("audit_rank_guard")? {
+        let guarded = has("audit_rank_guard")?;
+        let valid = if !has("audit_order")? || !has("audit_rank_cut")? {
+            false
+        } else if !guarded {
+            expected.is_none()
+                && has("evidence_inventory")?
+                && crate::discovery::review::verify_legacy_order(conn).map_err(sqlite_error)?
+        } else {
+            conn.query_row("SELECT (SELECT count(*) FROM audit_rank_cut)=1
                 AND (SELECT count(*) FROM audit_rank_guard)=1
                 AND EXISTS(SELECT 1 FROM audit_rank_guard g JOIN audit_rank_cut
                   USING(version,through,n,root,snapshot,epoch)
@@ -116,27 +190,30 @@ pub fn transition_digest(
                   AND n=coalesce((SELECT max(position) FROM audit_order WHERE qualify=0),0))
                 AND 12=(SELECT count(*) FROM sqlite_schema
                   WHERE type='trigger' AND name GLOB 'invalidate_rank_*')", [], |r| r.get::<_, bool>(0)).map_err(sqlite_error)?
-            };
-            if !valid {
-                return Err(pyo3::exceptions::PyValueError::new_err("invalid completed review ranks"));
-            }
-            extend("SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND name GLOB 'invalidate_rank_*' ORDER BY name")?;
-            extend("SELECT * FROM audit_rank_cut")?;
-            if guarded {
-                extend("SELECT * FROM audit_rank_guard")?;
-            }
-            extend("SELECT * FROM audit_order ORDER BY qualify,position")?;
+        };
+        if !valid {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "invalid completed review ranks",
+            ));
         }
-        if has("template_keys")? {
-            let (count, sum) = super::templates::baseline(conn, expected)?;
-            hash.update(b"templates");
-            hash.update(count.to_be_bytes());
-            hash.update(sum);
-        } else if expected.is_some() {
-            return Err(pyo3::exceptions::PyValueError::new_err("missing template index"));
+        extend("SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND name GLOB 'invalidate_rank_*' ORDER BY name")?;
+        extend("SELECT * FROM audit_rank_cut")?;
+        if guarded {
+            extend("SELECT * FROM audit_rank_guard")?;
         }
-        Ok(crate::catalog::hex_digest(&hash.finalize()))
-    }))
+        extend("SELECT * FROM audit_order ORDER BY qualify,position")?;
+    }
+    if has("template_keys")? {
+        let (count, sum) = super::templates::baseline(conn, expected, exact)?;
+        hash.update(b"templates");
+        hash.update(count.to_be_bytes());
+        hash.update(sum);
+    } else if expected.is_some() || exact.is_some() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "missing template index",
+        ));
+    }
+    Ok(crate::catalog::hex_digest(&hash.finalize()))
 }
 
 fn quoted(name: &str) -> String {
@@ -230,6 +307,57 @@ pub fn maintenance_digest(py: Python<'_>, db: &Store) -> PyResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_live_seeks_live_offers_and_visits_each_recipient_set_once() {
+        use rusqlite::StatementStatus::VmStep;
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE proposal_keys(target INTEGER,profile TEXT,owner INTEGER);
+             CREATE UNIQUE INDEX proposal_owner ON proposal_keys(owner);
+             CREATE INDEX live_proposals ON proposal_keys(target) WHERE owner IS NULL;
+             CREATE TABLE proposal_profiles(id INTEGER PRIMARY KEY,solver TEXT);
+             CREATE TABLE evaluation_sizes(ref INTEGER PRIMARY KEY,evaluation TEXT);
+             CREATE TABLE recipient_verdicts(evaluation TEXT);
+             CREATE INDEX verdicts_by_evaluation ON recipient_verdicts(evaluation);
+             INSERT INTO proposal_profiles VALUES(1,'fast'),(2,'reattest');
+             INSERT INTO evaluation_sizes VALUES(1,'one');
+             INSERT INTO proposal_keys VALUES(1,2,NULL);
+             CREATE TABLE numbers(n INTEGER PRIMARY KEY);
+             WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<4096)
+               INSERT INTO numbers SELECT n FROM seq;
+             INSERT INTO recipient_verdicts SELECT 'one' FROM numbers WHERE n<=128;
+             INSERT INTO proposal_keys SELECT 1,1,NULL FROM numbers WHERE n<=128;",
+        )
+        .unwrap();
+        let count = |expected| {
+            let mut stmt = db.prepare(&live_sql(&db).unwrap()).unwrap();
+            assert_eq!(count_live(&mut stmt).unwrap(), expected);
+            stmt.get_status(VmStep)
+        };
+        let before = count(128 * 128);
+        db.execute("INSERT INTO proposal_keys SELECT 1,2,n FROM numbers", [])
+            .unwrap();
+        let after = count(128 * 128);
+        assert_eq!(after, before);
+        db.execute(
+            "INSERT INTO recipient_verdicts SELECT 'one' FROM numbers WHERE n<=128",
+            [],
+        )
+        .unwrap();
+        let doubled = count(128 * 256);
+        assert!(doubled - after < 128 * 10);
+        db.execute("DROP INDEX live_proposals", []).unwrap();
+        let fallback = count(128 * 256);
+        assert!(fallback < 2 * doubled);
+        eprintln!("live count VM steps {before}, with history {after}, doubled recipients {doubled}, fallback {fallback}");
+        for query in [
+            "SELECT 9223372036854775807,2",
+            "SELECT 9223372036854775807,1 UNION ALL SELECT 1,1",
+        ] {
+            assert!(count_live(&mut db.prepare(query).unwrap()).is_err());
+        }
+    }
 
     #[test]
     fn repack_preserves_sparse_positions_and_storage_classes() {

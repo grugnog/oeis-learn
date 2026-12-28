@@ -19,6 +19,7 @@ def finish(source, target, root, report, progress, fault, verified_image_stamp=N
     from .evidence_parquet import stamp
     from .evidence_scratch import private_journal
     from .migration import _has, _historical_firsts, _index_history
+    from .migration_stage import copy_image
 
     raw = (root/"ready").read_bytes()
     ready = json.loads(raw)["payload"]
@@ -73,8 +74,7 @@ def finish(source, target, root, report, progress, fault, verified_image_stamp=N
             fault("template_range")
         progress.update(count, count, final=True, unit="templates", last_committed_templates=count)
         progress.begin("final_copy", last_committed_templates=count)
-        progress.check("final_copy", 2*space.image_size(db)+2*len(encode(report)))
-        target.db.restore_from(db)
+        copy_image(target, db, progress, "final_copy", pending=len(encode(report)))
 
     if _root(target.db, raw) != digest:
         raise ValueError("changed rank or publication during final copy")

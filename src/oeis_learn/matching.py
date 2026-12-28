@@ -202,6 +202,10 @@ def visible_parents(index, proposals, delta):
     binding = proposals[0]["rewrite"]["selected"]
     for proposal in proposals:
         entry = proposal["prompt"]["entry"]
+        # The old producer scored the parent before queuing admission.
+        # Keep its fit for verification and any additional recipients.
+        if proposal.get("policy") == "converted-fit/v1" and proposal["solver"] in ("admit", "cross_admit"):
+            continue
         score = delta["origins"].get(entry)
         if score is not None:
             yield entry, retained.with_lineage(binding, proposal), score, proposal["origin"], proposal, None

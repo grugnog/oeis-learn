@@ -12,7 +12,7 @@ import tempfile
 
 from . import _native, compact, evidence, evidence_store as store, migration, publication, state
 from .evidence_parquet import Groups, stamp
-from .evidence_scratch import Files, check_scratch, private_journal
+from .evidence_scratch import Files, check_scratch, private_journal, publish
 from .evaluation import count_evaluations
 from .migration_io import AuditWriter, locked_directory
 from .tested import encode
@@ -342,8 +342,7 @@ def build(source, target, stage, context, settings, progress, workers, resume, f
         claims.unlink(temp, ready.name)
         claims.write(temp, dict(payload=payload, digest=hashlib.sha256(encode(payload)).hexdigest()), ready.name)
         claims.require(temp, ready.name)
-        os.link(temp, ready, follow_symlinks=False)
-        temp.unlink()
+        publish(temp, ready)
         state.fsync_directory(root)
         fault("verified_publication")
     if names:
@@ -376,16 +375,16 @@ def freeze(root, report):
     state.fsync_directory(root)
 
 
-def discard(root, report, *, fault=lambda _: None):
+def discard(root, report, *, stamps=None, fault=lambda _: None):
     """Retire only exact files recorded before sealing. The caller has the writer lock."""
     try:
-        _retire(root, report, fault)
+        _retire(root, report, stamps, fault)
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         error.add_note("Keep the sealed stage and remaining scratch. Inspect the work volume and retry --prepare.")
         raise
 
 
-def _retire(root, report, fault):
+def _retire(root, report, sealed, fault):
     from .migration_stage import _read_marker
 
     stage = Path(report["stage"]["path"])
@@ -407,6 +406,7 @@ def _retire(root, report, fault):
         remaining.remove("retire")
         if any(files.require(root/name) != stamps[name] for name in remaining):
             raise ValueError("changed private scratch after sealing")
+        _verify_stage(stage, report, sealed)
         for name in sorted(remaining):
             files.unlink(root/name, name, stamp=stamps[name])
             fault("scratch_unlinked")
@@ -461,8 +461,7 @@ def cleanup(stage, report, *, stamps=None, fault=lambda _: None):
         if stage.resolve() != stage or root.resolve() != root or not root.is_dir():
             raise ValueError("indirect private scratch")
         with locked_directory(stage, shared=True), locked_directory(root):
-            _verify_stage(stage, report, stamps)
-            discard(root, report, fault=fault)
+            discard(root, report, stamps=stamps, fault=fault)
         return dict(state="retired", bytes=0, detail="removed verified private scratch")
     except (ValueError, TypeError, KeyError, OSError, RecursionError) as error:
         import errno

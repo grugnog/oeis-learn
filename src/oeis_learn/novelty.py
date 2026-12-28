@@ -133,13 +133,41 @@ def verify_migration_templates(saved, db, generation, *, seed=None):
     return _verify_templates(saved, db, generation, seed, census=True)
 
 
-def _verify_templates(saved, db, generation, seed, *, census):
+def _exact_period(saved):
     if "template_method" in saved or "template_variety" in saved:
         raise ValueError("estimated template history requires a compatible staged reader")
     period = saved.get("template_period")
     if (not isinstance(period, str) or not period or type(saved.get("template_count")) is not int
             or saved["template_count"] < 0):
         raise ValueError("invalid proposal template commitment")
+    return period
+
+
+def _check_membership(saved, period, count, total):
+    if count != saved["template_count"]:
+        raise ValueError("checkpoint distinct template count differs from its archive")
+    if saved.get("template_digest") != commitment(period, count, total):
+        raise ValueError("checkpoint template membership differs from its archive")
+
+
+def transition_templates(db, saved, generation):
+    """Share one immutable compact scan across the transition and learner checks."""
+    if (not saved or "template_method" in saved or "template_variety" in saved
+            or not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='template_keys'").fetchone()):
+        return _native.transition_digest(db), None
+    period = _exact_period(saved)
+    cut = template_cut(db)
+    digest, ((count, encoded, _), coverage) = _native.transition_templates(db, period, generation)
+    total = int.from_bytes(encoded, "big")
+    _check_membership(saved, period, count, total)
+    membership = {k: v for k, v in saved.items() if k.startswith("template_")}
+    if cut != template_cut(db):
+        raise ValueError("changed template index during verification")
+    return digest, (db, generation, cut, membership, count, total, coverage)
+
+
+def _verify_templates(saved, db, generation, seed, *, census):
+    period = _exact_period(saved)
     coverage = None
     if isinstance(db, _native.Store):
         if census:
@@ -149,10 +177,7 @@ def _verify_templates(saved, db, generation, seed, *, census):
         total = int.from_bytes(encoded, "big")
     else:
         count, total, snapshot = _legacy_templates(db, period, generation, seed is not None)
-    if count != saved["template_count"]:
-        raise ValueError("checkpoint distinct template count differs from its archive")
-    if saved.get("template_digest") != commitment(period, count, total):
-        raise ValueError("checkpoint template membership differs from its archive")
+    _check_membership(saved, period, count, total)
     if seed is not None:
         seed.merge(bytes(snapshot))
     return (count, total), coverage
@@ -166,7 +191,7 @@ def template_cut(db):
 
 def verified_membership(proof, db, generation, membership):
     if proof:
-        checked, saved_generation, cut, saved, count, total = proof
+        checked, saved_generation, cut, saved, count, total = proof[:6]
         if (checked is db and generation == saved_generation and saved == membership
                 and cut == template_cut(db)):
             return count, total
@@ -232,15 +257,16 @@ class Novelty:
                 raise ValueError("exact proposal summary differs from its checkpoint")
         return observer
 
-    def attach(self, archive):
+    def attach(self, archive, *, proof=None):
         self.archive = archive
         # Future and incomplete generations are still on disk during validation.
         if archive.generation and self.variety is None:
             if not {"template_count", "template_digest", "template_period"} <= self.saved_membership.keys():
                 raise ValueError("missing proposal template commitment")
             points = getattr(archive, "points", None)
-            if proof := getattr(points, "_template_proof", None):
-                points._template_proof = None
+            if proof is None and points is not None:
+                proof, points._template_proof = getattr(points, "_template_proof", None), None
+            if proof:
                 fresh = verified_membership(proof, archive.db, archive.generation, self.saved_membership)
                 if fresh is not None:
                     self.template_count, self.template_sum = fresh

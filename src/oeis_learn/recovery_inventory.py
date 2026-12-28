@@ -16,6 +16,7 @@ class Purpose(Enum):
     PORTABLE = auto()   # A new independently verifiable copy, including its inbox.
     INSTALL = auto()    # The retained epoch of a policy activation.
     COST = auto()       # Estimate only. Never evidence of a complete backup.
+    INSPECTION = auto()  # Check replica hashes without decoding the sealed payloads.
     RETIREMENT = auto() # Requires the exclusive pin and a separate ownership proof.
 
 
@@ -68,12 +69,12 @@ def walk(points, purpose, *, deep=False, epoch=None, before_image=None, restored
             return Inventory(purpose, [(marker, head)], paths, {})
     history, paths = points.dependencies(verify=purpose != Purpose.COST, allow_shared=purpose == Purpose.PORTABLE,
                                          deep=deep, before_image=before_image,
-                                         _restored_head=restored_head)
+                                         _restored_head=restored_head, _inspect=purpose == Purpose.INSPECTION)
     cut = Inventory(purpose, history, paths, {})
     head = history[-1][1]
     if "visible" in head["inputs"]["configuration"]:
         paths.update(points.prompt_paths(head))
-    if purpose != Purpose.RETIREMENT or (root / "publisher.lock").exists():
+    if purpose not in (Purpose.INSPECTION, Purpose.RETIREMENT) or (root / "publisher.lock").exists():
         paths.add(root / "publisher.lock")
     if points.receipt.exists() or points.receipt.is_symlink():
         paths.add(points.receipt)
@@ -111,7 +112,7 @@ def walk(points, purpose, *, deep=False, epoch=None, before_image=None, restored
                 raise ValueError("invalid predecessor asset path")
             cut.expected[root / name] = key
     paths.update(cut.expected)
-    if purpose == Purpose.RETIREMENT:
+    if purpose in (Purpose.INSPECTION, Purpose.RETIREMENT):
         # Copy and activation validate each file during acquisition instead.
         for path, digest in cut.expected.items():
             if (path.resolve() != path.absolute() or not path.is_file() or path.stat().st_nlink != 1
@@ -184,6 +185,7 @@ def census(root, keep, candidates, *, verified):
         summary["allocated"] += allocated
         totals[group] += allocated
     return dict(physical_files=len(seen), physical_aliases=aliases, physical_links=links,
+                remaining_files=sum(group == "reclaimable" for group, _, _ in seen.values()),
                 physical_allocated_bytes=sum(totals.values()), physical_devices=devices,
                 physical_logical_bytes=sum(row["logical"] for row in devices.values()),
                 allocation_by_role=dict(totals), allocation_by_category=dict(categories))

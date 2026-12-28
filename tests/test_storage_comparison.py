@@ -1041,6 +1041,10 @@ def test_manifest_binds_independent_installed_observations(tmp_path):
     with patch.object(p, "build", side_effect=[a, b]):
         design = p.freeze(tmp_path / "control", "a", "b", 5, 17, 12, env=env)
     assert not design_error(design, candidate=True)
+    for name in ("storage_cut.py", "storage_study.py", "storage_review.py"):
+        assert name in design["driver"]
+        assert design_error(dict(design, driver={k:v for k,v in design["driver"].items() if k != name}),
+                            candidate=True)
     for bad in (dict(arms=[b,a]), dict(arms=[a,a]), dict(arms=[a, dict(b, modules={})]),
                 dict(arms=[a,dict(b, guest="d"*64)]), dict(machine=""), dict(driver={}),
                 dict(cpus=[]), dict(thread_settings={}), dict(cache="hot")):
@@ -1289,167 +1293,210 @@ def test_enabled_capture_exercises_the_production_receipts():
         assert not retention_review(cases, revision)
 
 
-def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_path, read_evidence):
-    from copy import deepcopy
-    import hashlib
+def _release_study(directory, target, builds):
+    from scripts import profile_storage as profile
+    from scripts.compare_storage import REFERENCE
+
+    observed = profile.environment(directory, profile.comparison_env())
+    pins = {name: dict(source=k*64, arms=[k*64,k*64], workload=k*64)
+            for name,k in (("control","3"),("held-out","4"))}
+    designs = {}
+    for component, revision in builds.items():
+        a = fake_install(REFERENCE, target)
+        b = dict(a, revision=revision, record="7"*64, native="8"*64)
+        designs[component] = dict(observed, version=4, accelerator=target, arms=[a,b], stopped=pins,
+                                  seconds=5, waves=6, repeat=17, pairs=12, seed=8181,
+                                  order="alternating AB BA", draws=10000, workers=[1,1,2],
+                                  strata=profile.workloads(5, 6, stopped=True))
+    return _proof(directory, designs)
+
+
+def _accuracy_matrix(directory, build, observer):
+    from fixtures.storage_variety import mixes, SIZES, SEEDS
+    rows = [dict(seed=seed, count=n, mode=mode, observations=n*copies, estimate=n, bytes=33500)
+            for n in SIZES for mode,copies in mixes.items() for seed in SEEDS]
+    return _proof(directory, dict(build=build, **observer, rows=rows))
+
+
+def _timing_cell(name, work, keys, builds, *, calibration=False, improved=False, reads=None):
+    from scripts.compare_storage import RATES
+    count = 6 if calibration else 12
+    samples = []
+    for i in range(count):
+        for pos in range(2):
+            arm = pos ^ (i%2)
+            build = builds[0 if calibration else arm]
+            values = {}
+            for k in keys:
+                if reads:
+                    scale = (2 if i%2 == 0 else .5) if arm else 1
+                    cold = k.endswith("_cold")
+                    values[k] = [int((500 if cold else 100)*scale)]*(17 if cold else 136)
+                elif k in ("save", "restore"):
+                    values[k] = [1]*(34 if k == "save" else 17)
+                else:
+                    values[k] = .98 if k == "import" and arm and improved else 1
+            samples.append(dict(pair=i, position=pos, arm=arm, build=build, stratum=name,
+                                work=work, calibration=calibration, values=values))
+    if reads:
+        bounds = reads["metrics"]
+    else:
+        bounds = {}
+        for k in keys:
+            v = .98 if k == "import" and improved else 1
+            bounds[k] = dict(metric=k, calibration=calibration, pairs=count,
+                             samples_per_arm=count*({"save":34,"restore":17}.get(k,1)),
+                             decision="improved" if v < 1 else "within margin",
+                             direction="higher" if k in RATES else "lower", reference=1, observed=v, ratio=v,
+                             orders=[v,v], lower=v, upper=v, seed=10, draws=10000)
+    return dict(work=work, stratum=name, denominator=100, samples=samples, bounds=bounds,
+                reference={k:r["reference"] for k,r in bounds.items()},
+                candidate={k:r["observed"] for k,r in bounds.items()})
+
+
+def _review_fixture(directory, read_evidence, *, engine="native", observer=True):
     import json
-    from scripts.compare_storage import GATE_RESULTS, REFERENCE, release_record, required_gates
+    from scripts.compare_storage import GATE_RESULTS, REFERENCE, required_gates
+    from scripts.profile_storage import fingerprint, workloads
 
-    spec = dict(reference=REFERENCE, builds=dict(importer="a"*40, observer="b"*40, combined="c"*40),
-                native_import=True, targets=dict(cpu="1"*64, hip="2"*64))
-    approval = direct_release(tmp_path, spec)
-    blob = json.dumps(approval).encode()
-    key = hashlib.sha256(blob).hexdigest()
-    direct = tmp_path / f"{key}.json"
-    direct.write_bytes(blob)
-    spec["migration"] = dict(evidence=key, layout="sqlite", policy="target",
-                             source=approval["full"]["source"]["source"], producer="02dd7c95", engine="native",
-                             geometry=dict(rows=128, shard_groups=8), inventory=approval["full"]["source"]["inventory"])
+    builds = dict(importer="a"*40, combined="c"*40)
+    if observer:
+        builds.update(observer="b"*40)
+    spec = dict(reference=REFERENCE, builds=builds, native_import=engine == "native",
+                targets={t:_release_study(directory,t,builds) for t in ("cpu","hip")})
+    approval = direct_release(directory, spec, engine)
+    spec["migration"]["evidence"] = _proof(directory, approval)
+    if observer:
+        spec["observer"] = dict(method="hll-v1", period="trial")
     ledger = dict(version=2, scope=spec, history={}, findings=[])
-    (tmp_path/"release.json").write_text(json.dumps(dict(ledger, **{"pass": True})))
-    assert release_record(tmp_path)["keep_reference"]
+    cases = workloads(5, 6, stopped=True)
+    imports = ["reference"] + (["engine"] if spec["native_import"] else [])
+    parent = approval["held_out"][0]
+    excluded = json.loads((directory/(parent["evidence"]["provenance"]+".json")).read_bytes())["calibration"]
+    subsets = dict(comparison=parent["source"]["inventory"], calibration=fingerprint(excluded))
+    accuracy = {}
 
-    def verdict():
-        (tmp_path/"release.json").write_text(json.dumps(ledger))
-        return release_record(tmp_path)
+    def bind(component, target, gate, decision="within margin"):
+        work = fingerprint([target,gate])
+        revision = builds[component]
+        observations, outcomes = [], {}
+        def observe(pair, result):
+            observations.append(pair)
+            outcomes[pair["stratum"]] = result
 
-    def bind(component, target, gate, decision="within margin", measurements=None):
-        work = hashlib.sha256(f"{target}/{gate}".encode()).hexdigest()
-        from scripts.compare_storage import COSTS, RATES
-        keys = GATE_RESULTS[gate]
-        reference = {key: 1 for key in keys}
-        if gate in ("parity", "portable_recovery", "rollback", "verified_install", "reporting_approval"):
-            reference = {key: "7"*64 for key in keys}
+        if gate in ("cpu","live_rates","save_restore","calibration","mature_reads","install_time"):
+            aa = gate == "calibration"
+            for name in cases:
+                if name.startswith("read/"):
+                    if gate != "mature_reads":
+                        continue
+                    sample = read_evidence["comparison"][name]
+                    control = read_evidence["calibration"][name]
+                    pair = _timing_cell(name, work, GATE_RESULTS[gate], [REFERENCE, revision], reads=sample)
+                    pair["control"] = _timing_cell(name, work, GATE_RESULTS[gate], [REFERENCE]*2,
+                                                   calibration=True, reads=control)
+                else:
+                    timed = name.endswith("/time")
+                    if not aa and gate not in (("live_rates",) if timed else ("cpu","save_restore")):
+                        continue
+                    keys = GATE_RESULTS["live_rates"] if timed else (GATE_RESULTS["cpu"] | GATE_RESULTS["save_restore"])
+                    pair = _timing_cell(name, work, keys if aa else GATE_RESULTS[gate], [REFERENCE, revision], calibration=aa)
+                observe(pair, {k:v["ratio"] for k,v in pair["bounds"].items()})
+            if gate == "install_time" or aa and component in ("importer", "combined"):
+                for source in imports:
+                    name = "import/"+source+"/"+subsets["calibration" if aa else "comparison"]
+                    pair = _timing_cell(name, work, {"import"}, [REFERENCE if source == "reference" else "e"*40, revision],
+                                        calibration=aa, improved=decision == "improved")
+                    observe(pair, {"import":pair["bounds"]["import"]["ratio"]})
         elif gate == "accuracy":
-            reference["error"] = 0
-        elif gate == "calibration":
-            reference.update(pairs=6, orders=2, tails=100)
-        candidate = dict(reference)
-        if gate == "live_slopes":
-            candidate.update(repeated=.5, mixed=.75)
-        if gate == "install_time" and decision == "improved":
-            candidate.update(import_value=.98)
-            candidate["import"] = candidate.pop("import_value")
-        outcomes = {k: candidate[k] if isinstance(candidate[k], str) or not reference[k]
-                    else candidate[k] / reference[k] for k in keys}
-        bounds = {k: dict(lower=v, upper=v, orders=[v,v], pairs=12, samples_per_arm=120)
-                  for k,v in outcomes.items() if k in (set(COSTS) | RATES) and gate in
-                  ("cpu", "save_restore", "live_rates", "install_time")}
-        observation = dict(work=work, denominator=100, reference=reference, candidate=candidate, bounds=bounds)
-        raw = _proof(tmp_path, dict(build=spec["builds"][component], study=spec["targets"][target],
-                                    combined=spec["builds"]["combined"], reference=REFERENCE,
-                                    gate=gate, work=work, observations=[observation]))
+            if component not in accuracy:
+                accuracy[component] = _accuracy_matrix(directory, revision, spec["observer"])
+            proof = dict(state="4"*64, duplicate="4"*64, reopened="4"*64, decisions="7"*64)
+            observe(dict(work=work, stratum="observer", matrix=accuracy[component], reference={"decisions":"7"*64},
+                         candidate=proof), dict(cells=44, seeds=100, largest_bytes=33500))
+        else:
+            names = {
+                "equal_work":[k for k in cases if k.endswith("/work")],
+                "parity":[k for k in cases if not k.startswith("read/")],
+                "peak":[k for k in cases if not k.startswith("read/")],
+                "live_slopes":["repeated","mixed","unique"],
+            }.get(gate, [gate])
+            for name in names:
+                keys = GATE_RESULTS[gate]
+                reference = dict.fromkeys(keys, 1)
+                if gate in ("parity", "portable_recovery", "rollback", "verified_install", "reporting_approval"):
+                    reference = dict.fromkeys(keys, "7"*64)
+                if gate == "endurance":
+                    reference.update(duration=3600, initial=10, retained=20, growth=10, saves=2, steps_after=1,
+                                     final_stop="2"*64)
+                if gate == "live_slopes":
+                    reference.update(seconds=10, growth=100)
+                candidate = dict(reference)
+                if gate == "live_slopes":
+                    candidate["growth"] = {"repeated":50, "mixed":75, "unique":105}[name]
+                results = {k:candidate[k] if isinstance(v,str) else candidate[k]/v for k,v in reference.items()}
+                observe(dict(work=work, stratum=name, denominator=65536, reference=reference, candidate=candidate), results)
+        raw = _proof(directory, dict(build=revision, study=spec["targets"][target], combined=builds["combined"],
+                                     reference=REFERENCE, gate=gate, work=work, observations=observations))
         result = dict(work=work, outcomes=outcomes, raw=[raw], provenance="frozen replay",
                       exclusions=[], limits="frozen contract", uncertainty="reviewed pair bounds", findings=[])
         result["reviewed"] = dict(by="fixture reviewer", work=work, raw=[raw], decision=decision,
                                   rationale="checked observations and coverage")
-        report = dict(scope=spec, target=target, component=component, gate=gate,
-                      decision=decision, measurements=result)
         if gate == "mature_reads":
-            result.update(read_evidence if measurements is None else measurements)
-        if component in ("combined", "live") and gate in ("portable_recovery", "parity"):
-            result["retention"] = retention_evidence(spec["builds"][component])
-        if gate == "install_time":
-            value = .98 if decision == "improved" else 1.
-            result.update(calibration=False, metric="import", pairs=12, draws=10000,
-                          seed=10, orders=[value, value], lower=value, upper=value)
-        blob = json.dumps(report).encode()
-        key = hashlib.sha256(blob).hexdigest()
-        (tmp_path/f"{key}.json").write_bytes(blob)
-        return key
-
-    def add(component, target, gate, decision="within margin"):
-        key = bind(component, target, gate, decision)
-        ledger["history"][f"{component}/{target}/{gate}"] = [dict(report=key, fix="", response="")]
-        return key
+            result.update(read_evidence)
+        if component == "combined" and gate in ("portable_recovery", "parity"):
+            result["retention"] = retention_evidence(revision)
+        report = dict(scope=spec, target=target, component=component, gate=gate, decision=decision, measurements=result)
+        return dict(report=_proof(directory, report), fix="", response="")
 
     for target in spec["targets"]:
-        for component in spec["builds"]:
+        for component in builds:
             for gate in required_gates(spec, component):
-                add(component, target, gate)
+                key = f"{component}/{target}/{gate}"
+                ledger["history"][key] = [bind(component, target, gate)]
+    return ledger, bind
+
+
+def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_path, read_evidence):
+    import json
+    from scripts.compare_storage import release_record, required_gates
+
+    ledger, bind = _review_fixture(tmp_path, read_evidence)
+    spec = ledger["scope"]
+    def verdict():
+        (tmp_path/"release.json").write_text(json.dumps(ledger))
+        return release_record(tmp_path)
+
     report = verdict()
     assert report["keep_reference"] and report["components"]["observer"]["ready"]
     assert not report["components"]["importer"]["ready"]
     assert "private" not in repr(report)
     for component in ("importer", "combined"):
         for target in spec["targets"]:
-            add(component, target, "install_time", "improved")
+            ledger["history"][f"{component}/{target}/install_time"] = [bind(component,target,"install_time","improved")]
     result = verdict()
     assert not result["keep_reference"] and result["review_complete"]
     assert not result["deployment_approved"]
-
-    def reject(gate, change):
-        entry = ledger["history"][f"combined/hip/{gate}"][0]
-        good = entry["report"]
-        damaged = json.loads((tmp_path / (good+".json")).read_text())
-        change(damaged["measurements"])
-        entry["report"] = _proof(tmp_path, damaged)
-        result = verdict()
-        assert result["keep_reference"] and not result["review_complete"]
-        assert not result["deployment_approved"]
-        entry["report"] = good
-
-    for gate in required_gates(spec, "combined"):
-        reject(gate, lambda m: (m.clear(), m.update(cut="private-reviewed-evidence")))
-    def alter_raw(m, mutation):
-        data = json.loads((tmp_path/(m["raw"][0]+".json")).read_bytes())
-        mutation(data["observations"])
-        m["raw"] = m["reviewed"]["raw"] = [_proof(tmp_path, data)]
-    reject("parity", lambda m: alter_raw(m, lambda a: a[0].update(reference=None, candidate=None)))
-    reject("parity", lambda m: alter_raw(m, lambda a: a[0]["candidate"].update(candidate="e"*64)))
-    reject("cpu", lambda m: alter_raw(m, lambda a: a[0]["candidate"].update(cpu=-1)))
-    reject("cpu", lambda m: alter_raw(m, lambda a: a[0]["bounds"]["cpu"].update(upper=1.20)))
-    reject("cpu", lambda m: alter_raw(m, lambda a: a[0].update(denominator=0)))
-    reject("cpu", lambda m: alter_raw(m, lambda a: a.append({"cpu": a[0]["candidate"].pop("cpu")})))
-    reject("reporting_approval", lambda m: m.pop("reviewed"))
-    reject("portable_recovery", lambda m: m.pop("retention"))
-    reject("parity", lambda m: m.pop("retention"))
-    reject("equal_work", lambda m: m.update(work="8"*64))
-    reject("equal_work", lambda m: m["outcomes"].pop("save"))
-    reject("save_restore", lambda m: m["outcomes"].pop("restore"))
-    reject("calibration", lambda m: m.update(findings=["T022 late rate control unresolved"]))
-    reject("live_rates", lambda m: m["outcomes"].pop("late_checks_hour"))
-    reject("cpu", lambda m: m.update(raw=[_proof(tmp_path, {"pass": True})]))
-    for field in ("limits", "provenance", "exclusions", "uncertainty", "raw"):
-        reject("peak", lambda m: m.pop(field))
-    for index in (0, 1):
-        reject("install_time", lambda m: m["orders"].__setitem__(index, 1.01))
     reads = result["components"]["combined"]["mature_reads"]["hip"]
     assert reads["training"]["candidate"]["point"] == 0
     assert reads["comparison"]["read/100"]["donor_warm"]["orders"] == [2., .5]
     assert "Private read" not in repr(result)
-    for mutate in (lambda r: r.pop("training"), lambda r: r.update(review=" "),
-                   lambda r: r["training"]["reference"].update(donor=None),
-                   lambda r: r["training"]["candidate"].update(submissions=0),
-                   lambda r: r["comparison"].pop("read/10000"),
-                   lambda r: r["comparison"]["read/1"].update(work="b"*64),
-                   lambda r: r["comparison"]["read/100"].update({"pass": False}),
-                   lambda r: r["comparison"]["read/1"]["metrics"].pop("donor_warm"),
-                   lambda r: r["calibration"]["read/1"]["metrics"]["point_cold"].update(samples_per_arm=99),
-                   lambda r: r["comparison"]["read/1"]["metrics"]["point_warm"].update(ratio=1),
-                   lambda r: r["comparison"]["read/1"]["metrics"]["donor_cold"].update(upper=math.inf)):
-        damaged = deepcopy(read_evidence)
-        mutate(damaged)
-        entry = ledger["history"]["combined/hip/mature_reads"][0]
-        original = entry["report"]
-        entry["report"] = bind("combined", "hip", "mature_reads", measurements=damaged)
-        assert verdict()["keep_reference"]
-        entry["report"] = original
     ledger["version"] = 1
     assert verdict()["keep_reference"]
     ledger["version"] = 2
+    direct = tmp_path / (spec["migration"]["evidence"]+".json")
+    blob = direct.read_bytes()
     direct.write_bytes(blob+b" ")
     assert verdict()["keep_reference"]
     direct.write_bytes(blob)
-    for gate in ("peak", "parity", "verified_install", "accuracy", "mature_reads", "endurance",
-                 "save_restore", "rollback", "portable_recovery", "live_rates"):
+    for gate in required_gates(spec, "combined"):
         key = f"combined/hip/{gate}"
         backup = ledger["history"].pop(key)
         assert verdict()["keep_reference"]
         ledger["history"][key] = backup
     entry = ledger["history"]["combined/hip/peak"]
     prior = entry.pop()
-    entry.append(dict(report=bind("combined", "hip", "peak", "inconclusive"), fix="", response=""))
+    entry.append(bind("combined", "hip", "peak", "inconclusive"))
     assert verdict()["keep_reference"]
     entry.append(prior)
     assert verdict()["keep_reference"]
@@ -1460,6 +1507,148 @@ def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_pat
     ledger["findings"] = []
     (tmp_path / (prior["report"]+".json")).write_text('{"pass":true}')
     assert verdict()["keep_reference"]
+
+
+def test_release_preserves_engine_parity_and_requires_combined_live_mix(tmp_path, read_evidence):
+    import json
+    from scripts.compare_storage import release_record
+    ledger, _ = _review_fixture(tmp_path, read_evidence, engine="python", observer=False)
+    def verdict():
+        (tmp_path/"release.json").write_text(json.dumps(ledger))
+        return release_record(tmp_path)
+    assert not verdict()["keep_reference"]
+    ledger["scope"]["observer"] = dict(method="hll-v1", period="trial")
+    assert verdict()["keep_reference"]
+    ledger["scope"].pop("observer")
+    ledger["scope"]["targets"].pop("hip")
+    assert verdict()["keep_reference"]
+    ledger["scope"]["targets"]["hip"] = _release_study(tmp_path, "hip", ledger["scope"]["builds"])
+    assert not verdict()["keep_reference"]
+    ledger["history"].pop("combined/hip/live_slopes")
+    assert verdict()["keep_reference"]
+
+
+def test_release_freeze_requires_disjoint_stopped_inputs_and_all_workloads(tmp_path):
+    import json
+    from scripts.storage_study import study_designs
+
+    builds = dict(importer="1"*40, combined="2"*40)
+    freeze = _release_study(tmp_path, "cpu", builds)
+    for change in (lambda d: d.update(pairs=6), lambda d: d.update(repeat=16),
+                   lambda d: d.update(accelerator="hip"),
+                   lambda d: d["strata"].pop("paced/10/work"), lambda d: d["strata"].pop("burst/stopped/time"),
+                   lambda d: d["stopped"].update(control=d["stopped"]["held-out"]),
+                   lambda d: d["stopped"]["held-out"]["arms"].__setitem__(1, d["stopped"]["control"]["arms"][1])):
+        manifest = json.loads((tmp_path/(freeze+".json")).read_bytes())
+        change(manifest["combined"])
+        scope = dict(builds=builds, targets={"cpu": _proof(tmp_path, manifest)})
+        with pytest.raises(ValueError):
+            study_designs(tmp_path, scope, "cpu")
+
+
+def test_release_reconciles_every_bound_workload_and_estimator_cell(tmp_path, read_evidence):
+    import json
+    from scripts.compare_storage import required_gates
+    from scripts.storage_review import gate_evidence
+
+    ledger, bind = _review_fixture(tmp_path, read_evidence)
+    spec = ledger["scope"]
+    def load(key):
+        return json.loads((tmp_path/(key+".json")).read_bytes())
+    record = load(spec["migration"]["evidence"])
+    design = load(spec["targets"]["hip"])["combined"]
+    ledger["history"]["combined/hip/install_time"] = [bind("combined", "hip", "install_time", "improved")]
+
+    def reject(gate, change):
+        key = ledger["history"][f"combined/hip/{gate}"][0]["report"]
+        report = load(key)
+        change(report["measurements"])
+        assert not gate_evidence(tmp_path, spec, report, design, record), gate
+
+    for gate in required_gates(spec, "combined"):
+        reject(gate, lambda m: (m.clear(), m.update(cut="private-reviewed-evidence")))
+    def alter_raw(m, mutation):
+        data = load(m["raw"][0])
+        mutation(data["observations"])
+        m["raw"] = m["reviewed"]["raw"] = [_proof(tmp_path, data)]
+    reject("parity", lambda m: alter_raw(m, lambda a: a[0].update(reference=None, candidate=None)))
+    reject("parity", lambda m: alter_raw(m, lambda a: a[0]["candidate"].update(candidate="e"*64)))
+    reject("cpu", lambda m: alter_raw(m, lambda a: a[0]["candidate"].update(cpu=-1)))
+    reject("cpu", lambda m: alter_raw(m, lambda a: a[0]["bounds"]["cpu"].update(upper=1.20)))
+    reject("cpu", lambda m: alter_raw(m, lambda a: a[0].update(denominator=0)))
+    reject("cpu", lambda m: alter_raw(m, lambda a: a[0]["bounds"].update(cpu=a[0]["bounds"]["wall"])))
+    reject("cpu", lambda m: alter_raw(m, lambda a: a[0]["bounds"]["cpu"].update(lower=True)))
+    def unresolved(m):
+        def rerate(rows):
+            pair = next(row for row in rows if row["stratum"] == "burst/stopped/time")
+            for sample in pair["samples"]:
+                if sample["arm"]:
+                    sample["values"]["checks_hour"] = .5
+            key = "checks_hour"
+            pair["candidate"][key] = .5
+            pair["bounds"][key].update(observed=.5, ratio=.5, lower=.5, upper=.5, orders=[.5,.5],
+                                        decision="inconclusive")
+            m["outcomes"][pair["stratum"]][key] = .5
+        alter_raw(m, rerate)
+    reject("calibration", unresolved)
+    reject("cpu", lambda m: alter_raw(m, lambda a: a.append({"cpu": a[0]["candidate"].pop("cpu")})))
+    reject("reporting_approval", lambda m: m.pop("reviewed"))
+    reject("portable_recovery", lambda m: m.pop("retention"))
+    reject("parity", lambda m: m.pop("retention"))
+    reject("equal_work", lambda m: m.update(work="8"*64))
+    for gate in ("equal_work","save_restore","live_rates"):
+        reject(gate, lambda m: m["outcomes"].pop(next(iter(m["outcomes"]))))
+    reject("calibration", lambda m: m.update(findings=["T022 late rate control unresolved"]))
+    reject("cpu", lambda m: m.update(raw=[_proof(tmp_path, {"pass": True})]))
+    for field in ("limits", "provenance", "exclusions", "uncertainty", "raw"):
+        reject("peak", lambda m: m.pop(field))
+    for gate in ("cpu", "live_rates", "calibration", "install_time", "save_restore"):
+        def stale(rows):
+            for sample in rows[0]["samples"]:
+                if sample["arm"]:
+                    for k, v in sample["values"].items():
+                        sample["values"][k] = [2]*len(v) if isinstance(v,list) else .25 if gate=="live_rates" else 2
+        reject(gate, lambda m: alter_raw(m, stale))
+        reject(gate, lambda m: alter_raw(m, lambda a: a[0]["samples"].reverse()))
+        reject(gate, lambda m: alter_raw(m, lambda a: a[0]["samples"][0].update(build="1"*40)))
+        reject(gate, lambda m: alter_raw(m, lambda a: a[0]["samples"][0].update(work="1"*64)))
+        reject(gate, lambda m: alter_raw(m, lambda a: a[0]["samples"][0]["values"].popitem()))
+        reject(gate, lambda m: alter_raw(m, lambda a: a[0].pop("samples")))
+        reject(gate, lambda m: alter_raw(m, lambda a: a[0]["bounds"][next(iter(a[0]["bounds"]))].update(orders=[.9,1])))
+        def omit(m):
+            def trim(rows):
+                lost = rows.pop()
+                m["outcomes"].pop(lost["stratum"])
+            alter_raw(m,trim)
+        reject(gate, omit)
+    for mutate in (lambda r: r.pop("training"), lambda r: r.update(review=" "),
+                   lambda r: r["training"]["reference"].update(donor=None),
+                   lambda r: r["training"]["candidate"].update(submissions=0),
+                   lambda r: r["comparison"].pop("read/10000"),
+                   lambda r: r["comparison"]["read/1"].update(work="b"*64),
+                   lambda r: r["comparison"]["read/100"].update({"pass": False}),
+                   lambda r: r["comparison"]["read/1"]["metrics"].pop("donor_warm"),
+                   lambda r: r["calibration"]["read/1"]["metrics"]["point_cold"].update(samples_per_arm=99),
+                   lambda r: r["comparison"]["read/1"]["metrics"]["point_warm"].update(ratio=1),
+                   lambda r: r["comparison"]["read/1"]["metrics"]["donor_cold"].update(upper=math.inf)):
+        reject("mature_reads", mutate)
+    reject("endurance", lambda m: alter_raw(m, lambda a: a[0]["candidate"].update(duration=0)))
+    reject("endurance", lambda m: alter_raw(m, lambda a: a[0]["candidate"].pop("growth")))
+    reject("live_slopes", lambda m: alter_raw(m, lambda a: a[0]["candidate"].pop("growth")))
+    reject("accuracy", lambda m: alter_raw(m, lambda a: a[0]["candidate"].update(reopened="5"*64)))
+    reject("accuracy", lambda m: alter_raw(m, lambda a: a[0]["candidate"].update(decisions="5"*64)))
+    def matrix(m, mutate):
+        def damage(rows):
+            data = load(rows[0]["matrix"])
+            mutate(data)
+            rows[0]["matrix"] = _proof(tmp_path,data)
+        alter_raw(m,damage)
+    for change in (lambda d:d.update(build="d"*40), lambda d:d.update(period="stale"),
+                   lambda d:d["rows"].__delitem__(slice(-100,None)), lambda d:d["rows"].append(d["rows"][0]),
+                   lambda d:d["rows"][0].update(bytes=65537), lambda d:d["rows"][0].update(estimate=1),
+                   lambda d:[r.update(estimate=1) for r in d["rows"] if r["count"] == 120000 and r["seed"] < 31006],
+                   lambda d:[r.update(estimate=1) for r in d["rows"][-6:]]):
+        reject("accuracy", lambda m: matrix(m, change))
 
 
 def test_converted_roots_do_not_stand_in_for_workload_separation(tmp_path):
@@ -1539,11 +1728,14 @@ def _bind_cut(directory, case):
     def proof(kind, **data):
         return _proof(directory, dict(kind=kind, **base, **data))
 
+    dst["replicas"] = []
+    for slot, files in enumerate(case["copies"]):
+        dst["replicas"].append(proof("replica", slot=slot, files=files, verified="verified"))
     refs = {
         "manifest": proof("manifest", files=dst["files"], layout=dst["layout"], shards=shards, replicas=dst["replicas"]),
         "exports": proof("exports", events=n, source=src["graph"]["order"], target=dst["order"],
                          decisions="6"*64),
-        "peaks": proof("peaks", devices=case["devices"], included=["installation", "cold_restore", "next_save"]),
+        "peaks": proof("peaks", devices=case["devices"], replicas=dst["replicas"], included=["installation", "cold_restore", "next_save"]),
     }
     for arm, layout, revision in (("source", "format6", src["producer"]), ("target", dst["layout"], dst["build"])):
         roles, start = (("archive", "lineage"), 6) if arm == "source" else (("active", "manifest"), 8)
@@ -1558,31 +1750,45 @@ def _bind_cut(directory, case):
     return case
 
 
-def direct_case(directory, n=401000, layout="sqlite", build="a"*40):
+def direct_case(directory, n=401000, layout="sqlite", build="a"*40, *, engine="native",
+                producer="02dd7c95", catalog="pinned-fixture"):
+
     from scripts.profile_storage import fingerprint
 
     def file(role, size, inode):
         return dict(role=role, device=0, inode=inode, allocated=size, length=size, sha256=str(inode)*64)
 
-    graph = dict(order="1"*64, events=n, unreferenced={}, history=1)
-    src = dict(format=6, producer="02dd7c95", source=fingerprint(n), graph=graph, catalog="old",
-               publication=dict(archive_format=6, generation=2, source_revision="02dd7c95", catalog_revision="old"),
-               period="exact", templates=9, template_digest="3"*64, training_seal="4"*64,
+    graph = dict(order="1"*64, events=n, unreferenced={}, history=1, results=64, programs=64,
+                 missing=4820, representatives=64)
+    if producer == "diagnostic":
+        graph.update(results=n)
+    if producer == "f722d1cf":
+        graph.update(results=3540593)
+    generation = 2 if producer == "02dd7c95" else 48
+    src = dict(format=6, producer=producer, source=fingerprint(n), graph=graph, catalog=catalog,
+               publication=dict(archive_format=6, generation=generation, source_revision=producer,
+                                checkpoint_digest=fingerprint(["checkpoint", n]), catalog_revision=catalog),
+               period="exact", templates=34837741 if producer == "f722d1cf" else 9,
+               template_digest="3"*64, training_seal="4"*64,
                files=[file("archive", 9600, 1), file("lineage", 600, 2)])
     src["inventory"] = fingerprint(src)
     dst = dict(format=10, layout=layout, build=build, source=src["source"], source_inventory=src["inventory"],
-               geometry=dict(rows=128, shard_groups=8), engine="native", replicas=["4"*64, "5"*64],
+               geometry=dict(rows=128, shard_groups=8), engine=engine, catalog=catalog,
                route=["format6", "direct", "installed"], order=graph["order"], events=n,
-               policy="target", period="exact", templates=9, template_digest=src["template_digest"],
+               policy="target", period="exact", templates=src["templates"], template_digest=src["template_digest"],
                files=[file("active", 10500, 3), file("manifest", 100, 4)], indexes=True, direct=True, target_root="5"*64)
     if layout == "parquet":
         dst["files"].append(file("segment", 100, 5))
         dst["files"][0].update(allocated=10400, length=10400)
-    case = dict(source=src, target=dst, fixed=dict(source=200, target=100),
+    installed = [*dst["files"], file("learner", 500, 6)]
+    installed[-1].update(inode=10)
+    copies = [installed, [dict(row, inode=row["inode"]+10) for row in installed]]
+    case = dict(source=src, target=dst, copies=copies, fixed=dict(source=200, target=100),
                 review=dict(proofs="verified", attribution="verified", findings=[], uncertainty="block allocation",
                             raw_increase="additional coverage"),
                 facts=[dict(kind="coverage", root="5"*64, digest="a"*64, encoded=600, allocated=500)],
-                devices=[dict(device=0, free=40000, reserve=5000, indivisible=2500, peak=35000, next_save=34000)])
+                devices=[dict(device=0, free=40000, reserve=5000, indivisible=2500, peak=35000,
+                              next_save=34000, scratch=500, save_scratch=400)])
     return _bind_cut(directory, case)
 
 
@@ -1616,10 +1822,6 @@ def test_duplicated_baseline_and_wrong_cold_restore_are_not_evidence(tmp_path):
 
     scope = dict(builds=dict(importer="a"*40, combined="b"*40))
     record = direct_release(tmp_path, scope)
-    target = record["full"]["target"]
-    scope["migration"] = dict(layout="sqlite", policy="target", source=target["source"],
-                              producer="02dd7c95", inventory=target["source_inventory"],
-                              engine="native", geometry=target["geometry"])
     for kind in record["proofs"]:
         record = direct_release(tmp_path, scope)
         proof = json.loads((tmp_path / (record["proofs"][kind] + ".json")).read_bytes())
@@ -1700,12 +1902,40 @@ def test_direct_receipts_reject_changed_and_placeholder_proofs(tmp_path):
     assert direct_storage(_bind_cut(tmp_path, case), tmp_path)["decision"] == "inconclusive"
 
 
-def direct_release(directory, scope):
-    def cut(n):
-        return direct_case(directory, n, build=scope["builds"]["importer"])
-    full = cut(29970545)
+def direct_release(directory, scope, engine="native"):
+    from scripts.compare_storage import REFERENCE
     from scripts.profile_storage import fingerprint
     from oeis_learn.migration_capacity import IMPORT_PHASES
+
+    scope.setdefault("reference", REFERENCE)
+    scope.setdefault("native_import", engine == "native")
+    build = scope["builds"]["importer"]
+    catalog = "1"*40
+    full = direct_case(directory, 29970545, build=build, producer="f722d1cf", catalog=catalog, engine=engine)
+    fixture = direct_case(directory, build=build, engine=engine)
+    sample = direct_case(directory, 12, build=build, producer="diagnostic", catalog=catalog, engine=engine)
+    parent = full["source"]
+    for name, cut, generator in (("fixture", fixture, "scripts.storage_peak.sample"),
+                                 ("held_out", sample, "fixtures.format6_cut.capture"),
+                                 ("full", full, "scripts.profile_storage.format6_inventory")):
+        src = cut["source"]
+        provenance = dict(kind=name, publication=src["publication"], inventory=src["inventory"],
+                          catalog=src["catalog"], generator=generator, revision="9"*40)
+        if name == "held_out":
+            selections = {k: [fingerprint([k,i]) for i in range(n)] for k,n in
+                          (("rows", 12), ("results", 12), ("templates", 9))}
+            excluded = {k: [fingerprint(["earlier", k])] for k in selections}
+            provenance.update(parent=parent["inventory"], parent_publication=parent["publication"],
+                              selection=selections, calibration=excluded)
+        cut["evidence"]["provenance"] = _proof(directory, provenance)
+    engine_review = dict(reference=dict(build=REFERENCE, engine="python"),
+                         candidate=dict(build=build, engine=engine), layout="sqlite",
+                         disposition="replace" if engine == "native" else "retain",
+                         by="fixture reviewer", rationale="matched imports",
+                         control=dict(build="e"*40, engine="python", layout="sqlite"))
+    scope["migration"] = dict(layout="sqlite", policy="target", source=parent["source"], producer=parent["producer"],
+                              catalog=catalog, engine=engine, geometry=dict(rows=128, shard_groups=8),
+                              inventory=parent["inventory"], engine_review=_proof(directory, engine_review))
     times = {name: 2 for name in IMPORT_PHASES}
     times.update(publication=285)
     duration = dict(machine_seconds=sum(times.values()), first_cold_restore_seconds=2, approval_wait=25,
@@ -1719,7 +1949,8 @@ def direct_release(directory, scope):
     proofs = {kind: _proof(directory, dict(kind=kind, **binding))
               for kind in ("direct", "recovery", "order", "rollback")}
     return dict(version=2, build=scope["builds"]["importer"], combined=scope["builds"]["combined"],
-                fixture=cut(401000), held_out=[cut(2000)], full=full, duration=duration, proofs=proofs,
+                fixture=fixture, held_out=[sample], full=full, duration=duration, proofs=proofs,
+                engine_review=scope["migration"]["engine_review"],
                 layout_review=dict(sqlite="selected", parquet="excluded", duckdb="unavailable"))
 
 
@@ -1727,8 +1958,6 @@ def test_direct_release_requires_independent_full_cut_and_disposition(tmp_path):
     from scripts.compare_storage import direct_review
     scope = dict(builds=dict(importer="5"*40, combined="f"*40))
     record = direct_release(tmp_path, scope)
-    scope["migration"] = dict(layout="sqlite", policy="target", source=record["full"]["source"]["source"],
-                              producer="02dd7c95", engine="native", geometry=dict(rows=128, shard_groups=8), inventory=record["full"]["source"]["inventory"])
     assert direct_review(scope, record, tmp_path)
     for mutate in (lambda r: r.update(version=1), lambda r: r.pop("full"),
                    lambda r: r.update(held_out=[direct_case(tmp_path)]),
@@ -1751,6 +1980,79 @@ def test_direct_release_requires_independent_full_cut_and_disposition(tmp_path):
         bad = direct_release(tmp_path, scope)
         mutate(bad)
         assert not direct_review(scope, bad, tmp_path)
+
+
+def test_physical_minima_count_every_copy_once_and_allow_read_only_sources(tmp_path):
+    from scripts.compare_storage import direct_storage
+    from scripts.profile_storage import fingerprint
+
+    def verdict(case):
+        return direct_storage(_bind_cut(tmp_path, case), tmp_path)["decision"]
+
+    for mutation in (
+        lambda c: c["devices"][0].update(peak=1, next_save=1),
+        lambda c: c["devices"][0].update(peak=11599),
+        lambda c: c["devices"][0].update(next_save=22599),
+        lambda c: c["devices"][0].update(scratch=30000),
+        lambda c: c["copies"][1][0].update(inode=c["copies"][0][0]["inode"]),
+        lambda c: c["copies"][1].pop(),
+        lambda c: c["copies"][1][2].update(sha256="a"*64),
+    ):
+        case = direct_case(tmp_path, 128, "parquet")
+        mutation(case)
+        assert verdict(case) == "inconclusive"
+
+    case = direct_case(tmp_path)
+    case["devices"][0].update(peak=11600, next_save=22600)
+    assert verdict(case) == "within margin"
+    for f in case["source"]["files"]:
+        f.update(device=1)
+    src = case["source"]
+    src.pop("inventory")
+    src["inventory"] = case["target"]["source_inventory"] = fingerprint(src)
+    case["devices"].append(dict(device=1, free=0, reserve=0, indivisible=0, peak=0, next_save=0,
+                                scratch=0, save_scratch=0))
+    assert verdict(case) == "within margin"
+    case["copies"][1][0].update(device=1)
+    assert verdict(case) == "inconclusive"
+
+
+def test_direct_provenance_and_engine_disposition(tmp_path):
+    import json
+    from scripts.compare_storage import direct_review
+    scope = dict(builds=dict(importer="a"*40, combined="c"*40))
+    record = direct_release(tmp_path, scope, "python")
+    assert direct_review(scope, record, tmp_path)
+    scope["native_import"] = True
+    assert not direct_review(scope, record, tmp_path)
+    record = direct_release(tmp_path, scope)
+    assert direct_review(scope, record, tmp_path)
+    scope["native_import"] = False
+    assert not direct_review(scope, record, tmp_path)
+    scope["native_import"] = True
+    for mutate in (
+        lambda p: p.update(parent=record["fixture"]["source"]["inventory"]),
+        lambda p: p.update(parent_publication=record["fixture"]["source"]["publication"]),
+        lambda p: p.update(generator="scripts.storage_peak.sample"),
+        lambda p: p.update(publication=record["full"]["source"]["publication"]),
+        lambda p: p.update(catalog="pinned-fixture"),
+        *(lambda p,k=k: p["calibration"].update({k:p["selection"][k]}) for k in ("rows","results","templates")),
+    ):
+        refs = record["held_out"][0]["evidence"]
+        digest = refs["provenance"]
+        receipt = json.loads((tmp_path/(digest+".json")).read_bytes())
+        mutate(receipt)
+        refs["provenance"] = _proof(tmp_path, receipt)
+        assert not direct_review(scope, record, tmp_path)
+        refs["provenance"] = digest
+    for mutate in (lambda r: r["reference"].update(engine="native"), lambda r: r["control"].update(layout="parquet"),
+                   lambda r: r["candidate"].update(engine="other"), lambda r: r.update(disposition="retain")):
+        digest = record["engine_review"]
+        rev = json.loads((tmp_path/(digest+".json")).read_bytes())
+        mutate(rev)
+        record["engine_review"] = scope["migration"]["engine_review"] = _proof(tmp_path, rev)
+        assert not direct_review(scope, record, tmp_path)
+        record["engine_review"] = scope["migration"]["engine_review"] = digest
 
 
 def test_unavailable_scanner_leaves_analytical_result_open(monkeypatch, tmp_path):

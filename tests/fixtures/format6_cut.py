@@ -1,6 +1,7 @@
 """Small, private diagnostic publications from a stopped archive. Never resume these for training."""
 
 from contextlib import ExitStack, closing, contextmanager
+from functools import partial
 from itertools import batched
 import json
 from pathlib import Path
@@ -123,31 +124,39 @@ def _batches(db, keys):
     return batched(keys, min(256, db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)))
 
 
-def _copy(db, out, table, columns, key, keys, *, required=True):
+def _charge(progress, row):
+    if progress:
+        length = sum(len(v.encode()) if isinstance(v,str) else len(v) if isinstance(v,bytes) else 8 for v in row)
+        progress.debit("capture rows", length)
+    return row
+
+
+def _copy(db, out, table, columns, key, keys, *, required=True, progress=None):
     """Fetch only indexed dependencies. Never import DDL from the source."""
     unique = sorted(set(keys))
     insert = f"INSERT INTO {table} ({columns}) VALUES({','.join('?'*len(columns.split(',')))})"
     for batch in _batches(db, unique):
         sql = f"SELECT {columns} FROM {table} WHERE {key} IN ({','.join('?'*len(batch))}) ORDER BY {key}"
         # Bound the number of keys per query, but transfer even large values one row at a time.
-        copied = out.executemany(insert, db.execute(sql, batch))
+        copied = out.executemany(insert, (_charge(progress, row) for row in db.execute(sql, batch)))
         if required and copied.rowcount != len(batch):
             raise ValueError(f"missing or duplicate {table} dependency")
 
 
-def _copy_archive(db, history, out, lineage, rowids, receipt):
-    _copy(db, out, "clean_events", "rowid,id,generation,entry,result,extra,representative", "rowid", rowids)
-    _copy(db, out, "clean_results", "id,entry,program,prompt,verdict,held_out,band,stop_reason", "id",
+def _copy_archive(db, history, out, lineage, rowids, receipt, progress=None):
+    copy = partial(_copy, db, out, progress=progress)
+    copy("clean_events", "rowid,id,generation,entry,result,extra,representative", "rowid", rowids)
+    copy("clean_results", "id,entry,program,prompt,verdict,held_out,band,stop_reason", "id",
           (r for r, in out.execute("SELECT result FROM clean_events")))
-    _copy(db, out, "clean_programs", "id,structure,rule,wasm,assignment,literals,target", "id",
+    copy("clean_programs", "id,structure,rule,wasm,assignment,literals,target", "id",
           (p for p, in out.execute("SELECT program FROM clean_results")))
     refs = [i for row in out.execute("SELECT structure,wasm,assignment,literals,target FROM clean_programs")
             for i in row]
     refs.extend(i for row in out.execute("SELECT prompt,verdict FROM clean_results") for i in row)
-    _copy(db, out, "clean_objects", "id,fingerprint,value", "id", refs)
-    _copy(db, out, "rules", "id,guest,payload", "id", (r for r, in out.execute("SELECT rule FROM clean_programs")))
-    _copy(db, out, "guests", "id,bytes", "id", (g for g, in out.execute("SELECT guest FROM rules")))
-    _copy(db, out, "discovery_members", "generation,entry,structure,audit_id", "audit_id",
+    copy("clean_objects", "id,fingerprint,value", "id", refs)
+    copy("rules", "id,guest,payload", "id", (r for r, in out.execute("SELECT rule FROM clean_programs")))
+    copy("guests", "id,bytes", "id", (g for g, in out.execute("SELECT guest FROM rules")))
+    copy("discovery_members", "generation,entry,structure,audit_id", "audit_id",
           (i for i, in out.execute("SELECT id FROM clean_events WHERE representative=1")))
     for entry, structure in out.execute("SELECT entry,structure FROM discovery_members"):
         for table, fields in (("solution_tags", "first_solution,record"), ("evidence_seals", "digest")):
@@ -155,7 +164,7 @@ def _copy_archive(db, history, out, lineage, rowids, receipt):
             row = db.execute(f"SELECT {fields} FROM {table} WHERE revision=? AND entry=? AND structure=?", key).fetchone()
             if not row:
                 raise ValueError(f"missing {table} dependency")
-            out.execute(f"INSERT INTO {table} VALUES({','.join('?'*(3+len(row)))})", key+row)
+            out.execute(f"INSERT INTO {table} VALUES({','.join('?'*(3+len(row)))})", _charge(progress, key+row))
 
     entries = set()
     seen = set()
@@ -177,12 +186,12 @@ def _copy_archive(db, history, out, lineage, rowids, receipt):
                 break
             if digest(row[0]) != key:
                 raise ValueError("corrupt sampled rewrite")
-            lineage.execute("INSERT INTO rewrites VALUES(?,?)", (key, row[0]))
+            lineage.execute("INSERT INTO rewrites VALUES(?,?)", _charge(progress, (key, row[0])))
             record = json.loads(row[0])
     return entries
 
 
-def _original_entries(catalog, db, root):
+def _original_entries(catalog, db, root, progress=None):
     """The native reader recovers some offsets and large terms from the original Git blob."""
     rows = db.execute("""SELECT aid, entry_oid FROM entries WHERE error IN
                          ('malformed explicit offset', 'non-integer or oversized main-entry term')
@@ -198,6 +207,9 @@ def _original_entries(catalog, db, root):
     for aid, oid in rows:
         if not isinstance(oid, str) or not re.fullmatch("[0-9a-f]{40}", oid):
             raise ValueError(f"invalid original main entry identity for {aid}")
+        if progress:
+            length = subprocess.check_output(["git","--no-replace-objects","--git-dir",source,"cat-file","-s",oid])
+            progress.check("capture original entry", int(length)+(4<<20))
         with subprocess.Popen(["git", "--no-replace-objects", "--git-dir", source, "cat-file", "blob", oid],
                               stdout=subprocess.PIPE) as blob:
             actual = subprocess.check_output(["git", "--git-dir", dest, "hash-object", "-w", "--stdin"],
@@ -223,8 +235,10 @@ def _valid_bfile_path(relative, bfile):
             and relative == catalog_build.object_path(Path("oeisdata.git/lfs/objects"), oid))
 
 
-def _catalog(catalog, inventory, root, entries):
+def _catalog(catalog, inventory, root, entries, progress=None):
     """Preserve visible, original and attempted-entry inputs, including object pinning."""
+    if progress:
+        progress.check("capture catalog", (catalog/"snapshot.json").stat().st_size+(4<<20))
     root.mkdir()
     shutil.copyfile(catalog/"snapshot.json", root/"snapshot.json")
     with closing(sqlite3.connect(root/"inventory.sqlite")) as db, db:
@@ -232,16 +246,18 @@ def _catalog(catalog, inventory, root, entries):
             CREATE TABLE entries(aid TEXT PRIMARY KEY,entry_oid,metadata,main_terms,error);
             CREATE TABLE processed(aid TEXT PRIMARY KEY,result);
         """)
-        _copy(inventory, db, "entries", "aid,entry_oid,metadata,main_terms,error", "aid", entries, required=False)
-        _copy(inventory, db, "processed", "aid,result", "aid", entries, required=False)
-        originals = _original_entries(catalog, db, root)
+        copy = partial(_copy, inventory, db, progress=progress)
+        copy("entries", "aid,entry_oid,metadata,main_terms,error", "aid", entries, required=False)
+        copy("processed", "aid,result", "aid", entries, required=False)
+        originals = _original_entries(catalog, db, root, progress)
         tables = {k for k, in inventory.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         if "identity" in tables:
             db.execute("CREATE TABLE identity(value)")
-            db.executemany("INSERT INTO identity VALUES(?)", inventory.execute("SELECT value FROM identity"))
+            db.executemany("INSERT INTO identity VALUES(?)",
+                           (_charge(progress, row) for row in inventory.execute("SELECT value FROM identity")))
         if "objects" in tables:
             db.execute("CREATE TABLE objects(path TEXT PRIMARY KEY,oid,storage,error)")
-            _copy(inventory, db, "objects", "path,oid,storage,error", "path",
+            copy("objects", "path,oid,storage,error", "path",
                   (f"files/{a[:4]}/b{a[1:]}.txt" for a in entries), required=False)
         for aid, row in db.execute("SELECT aid,result FROM processed WHERE result IS NOT NULL"):
             result = json.loads(row)
@@ -255,6 +271,8 @@ def _catalog(catalog, inventory, root, entries):
             stamp = _stamp(old)
             if stamp is None or new.exists():
                 continue  # Keep missing files missing and shared files shared.
+            if progress:
+                progress.check("capture original file", stamp[2]+(4<<20))
             new.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(old, new)
             if _stamp(old) != stamp:
@@ -272,14 +290,15 @@ def _template_draws(db, period, count, generation, seed):
             yield row
 
 
-def _templates(db, out, count, generation, seed, period, exclude):
+def _templates(db, out, count, generation, seed, period, exclude, progress=None):
     # A repeatable stream of index seeks keeps the smaller key set nested in the larger one.
     observer = novelty.Novelty(dict(policy="observe", version=novelty.POLICY_VERSION,
                                     template_period=period if period is not None else "empty"))
     if period is not None:
         for row in _template_draws(db, period, count, generation, seed):
             if row[0] not in exclude:
-                inserted = out.execute("INSERT OR IGNORE INTO proposal_templates VALUES(?,?,?)", (period, *row))
+                inserted = out.execute("INSERT OR IGNORE INTO proposal_templates VALUES(?,?,?)",
+                                       _charge(progress, (period, *row)))
                 if inserted.rowcount:
                     observer.template_count += 1
                     observer.template_sum += novelty.template_term(period, row[0])
@@ -346,7 +365,7 @@ def _exclusions(db, period, generation, controls):
     return excluded, templates, fingerprints
 
 
-def capture(state, catalog, root, *, size=256, seed=10073, held_out=False, rehearsal=False):
+def capture(state, catalog, root, *, size=256, seed=10073, held_out=False, rehearsal=False, progress=None):
     """Hold the lock only for capture, then run both writers on the private, sealed inputs."""
     if held_out and rehearsal:
         raise ValueError("held-out and rehearsal samples are mutually exclusive")
@@ -367,6 +386,8 @@ def capture(state, catalog, root, *, size=256, seed=10073, held_out=False, rehea
             thirds = [0, 0, 0]
             for key in ids:
                 thirds[3*(key-low)//(high-low+1)] += 1
+            if progress:
+                progress.check("capture databases")
             folder = root/str(len(ids))
             folder.mkdir(parents=True)
             path = folder/"source"
@@ -376,9 +397,12 @@ def capture(state, catalog, root, *, size=256, seed=10073, held_out=False, rehea
                   closing(sqlite3.connect(path/"history/lineage.sqlite")) as lineage, lineage):
                 out.executescript(_SAMPLE_SCHEMA)
                 lineage.execute("CREATE TABLE rewrites(id TEXT PRIMARY KEY,data BLOB)")
-                entries = _copy_archive(db, history, out, lineage, ids, receipt)
-                target, originals = _catalog(catalog, inventory, folder/"catalog", entries)
-                templates = _templates(db, out, len(ids), receipt["generation"], seed, period, templates_seen)
+                entries = _copy_archive(db, history, out, lineage, ids, receipt, progress)
+                target, originals = _catalog(catalog, inventory, folder/"catalog", entries, progress)
+                templates = _templates(db, out, len(ids), receipt["generation"], seed, period, templates_seen, progress)
+                if progress:
+                    learner = (state/f"generation-{receipt['generation']:08d}.pt").stat().st_size
+                    progress.check("capture learner", learner+(4<<20))
                 _seal(out, path, receipt, templates, streaming=rehearsal)
                 samples[name] = dict(events=len(ids), requested=size, seed=seed, main_entry_blobs=originals,
                                      held_out=held_out, rowid_thirds=thirds, calibration_rows=prior[0] if prior else {},

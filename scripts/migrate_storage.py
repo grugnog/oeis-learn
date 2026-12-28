@@ -15,6 +15,7 @@ import zipfile
 
 from oeis_learn import evidence_store, format6, migration, migration_io, migration_stage, state
 from oeis_learn import migration_evidence
+from oeis_learn.evidence_scratch import publish
 from oeis_learn.tested import encode
 from scripts.storage_runtime import checked_build as _build, drivers
 
@@ -85,7 +86,7 @@ def _write_review(work, contents, *, previous=None, separate=False):
         else:
             if separate or previous:
                 path = work/f"review-failure-{secrets.token_hex(6)}.zip"
-            os.link(tmp.name, path)
+            publish(tmp.name, path)
     state.fsync_directory(work)
     return path
 
@@ -212,7 +213,7 @@ def _refusals(report, rehearsal, guard):
 
 
 def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0, progress=False, paths=None,
-        retire_loop_probes=False):
+        retire_loop_probes=False, observe_pins=None, workers=None):
     """Only an explicit apply with a reviewed stage digest can install."""
     guarded = action == "prepare-if-ready"
     if action not in ("preflight", "prepare-if-ready", "prepare", "apply") or (action == "apply") != (digest is not None):
@@ -245,7 +246,9 @@ def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0
     if not isinstance(progress, migration_io.Progress):
         progress = migration_io.Progress(progress)
     started = time.monotonic()
-    settings = dict(layout="parquet", rows=128, shard_groups=evidence_store.SHARD_GROUPS, workers=1)
+    if workers is not None and (type(workers) is not int or workers < 1):
+        raise ValueError("expected a positive checker count")
+    settings = dict(layout="parquet", rows=128, shard_groups=evidence_store.SHARD_GROUPS, workers=workers or 1)
     request = dict(settings=settings, paths=paths or list(map(str, (source, catalog, work))),
                    build=_build(), drivers=drivers(), device=work.stat().st_dev, directory=work.stat().st_ino)
     pins = {}
@@ -255,13 +258,15 @@ def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0
                 or type(pins.get("reserve")) is not int or pins.get("reserve", -1) < 0
                 or pins.pop("seal", None) != hashlib.sha256(encode(pins)).hexdigest()):
             raise ValueError("invalid preflight choices or seal")
+        if workers is None:
+            settings["workers"] = pins["request"]["settings"]["workers"]
         if pins["request"] != request:
             raise ValueError("changed build, geometry, volume or paths since preflight")
         progress.reserve_floors = pins["reserve_floors"]
         reserve = max(reserve, pins["reserve"])
         retire_loop_probes = pins["retire_loop_probes"]
 
-    def record_preflight(forecast):
+    def record_preflight(forecast, old, catalogs):
         progress.begin("preflight_complete")
         report = _report(forecast, settings, round(time.monotonic()-started, 3), work)
         report["phase_seconds"] = dict(progress.timings)
@@ -276,6 +281,9 @@ def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0
         if reasons and guarded:
             raise ValueError("Refused guarded preparation: " + ", ".join(reasons))
         if not reasons:
+            if catalogs != migration_stage.pins(old, catalog, progress):
+                raise ValueError("changed catalog before preflight pins")
+            migration._unchanged(old)
             volume = forecast["volumes"][str(work.stat().st_dev)]
             pins.update(reserve=volume["reserve"], retire_loop_probes=retire_loop_probes)
             pins["reserve_floors"] = {d: v["reserve"] for d, v in forecast["volumes"].items()}
@@ -288,16 +296,21 @@ def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0
                       f"| starting private preparation only", flush=True)
         return report
 
+    preflight_report = None
+
     def check_inputs(old, catalogs, *, forecast=None):
+        nonlocal preflight_report
         stamp = hashlib.sha256(encode([old.receipt, old.assets, catalogs, old.loop_probes, retire_loop_probes, request])).hexdigest()
         if fresh:
             pins.update(inputs=stamp, request=request)
             # Same head fingerprint as the private rehearsal, without exposing the run id.
             pins["publication"] = hashlib.sha256(encode(format6.publication(old.db)[0])).hexdigest()
-            if guarded:
+            if observe_pins is not None:
+                observe_pins(old, catalogs)
+            if guarded or preflight:
                 if forecast is None:
                     raise ValueError("missing forecast for guarded preparation")
-                record_preflight(forecast)
+                preflight_report = record_preflight(forecast, old, catalogs)
         elif pins["inputs"] != stamp:
             raise ValueError("changed source or catalog since preflight")
         elif forecast is not None and not resume:
@@ -319,7 +332,7 @@ def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0
                                retire_loop_probes=retire_loop_probes,
                                progress=progress, resume=resume, inspect_only=inspect, **settings)
     if preflight:
-        return record_preflight(result)
+        return preflight_report
     elapsed = round(time.monotonic()-started, 3)
     cleanup = (migration_evidence.cleanup(stage, result, stamps=progress.stage_stamps)
                if inspect else result.get("cleanup"))
@@ -333,6 +346,7 @@ def main():
     parser.add_argument("action", choices=("preflight", "prepare-if-ready", "prepare", "apply"))
     parser.add_argument("key", nargs="?")
     parser.add_argument("--retire-loop-probes", action="store_true")
+    parser.add_argument("--workers", type=int)
     args = parser.parse_args()
     work = Path("/out")
     paths = [os.environ[name] for name in ("OEIS_SOURCE_PATH", "OEIS_CATALOG_PATH", "OEIS_WORK_PATH")]
@@ -342,7 +356,7 @@ def main():
     try:
         guarded = args.action == "prepare-if-ready"
         report = run(args.action, Path("/source"), Path("/catalog"), work, progress=progress,
-                     retire_loop_probes=args.retire_loop_probes,
+                     retire_loop_probes=args.retire_loop_probes, workers=args.workers,
                      digest=None if guarded else args.key, rehearsal=args.key if guarded else None,
                      paths=paths, reserve=int(os.getenv("OEIS_RESERVE_BYTES", "0")))
     except (KeyboardInterrupt, Exception) as error:

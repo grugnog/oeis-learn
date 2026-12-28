@@ -2,7 +2,7 @@
 //! step while publication is frozen. Busy or lost ownership is a failure,
 //! never permission to publish a partial pair or rewind to an older save.
 
-use super::store::sqlite_error;
+use super::{continuation, store::sqlite_error};
 use crate::{identity, workers::scheduler::Obligation};
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
@@ -138,8 +138,17 @@ fn check_layout(db: &Connection) -> rusqlite::Result<()> {
 /// during ordinary construction. The caller owns the encompassing transaction.
 pub(super) fn initialize_work(db: &Connection) -> PyResult<()> {
     check_layout(db).map_err(|_| PyValueError::new_err("invalid storage layout"))?;
+    if continuation::version(db).map_err(sqlite_error)? != 0
+        || db.table_exists(None, "work_items").map_err(sqlite_error)?
+    {
+        if !continuation::current(db).map_err(sqlite_error)? {
+            return Err(invalid("invalid continuation ledger schema"));
+        }
+        return Ok(());
+    }
     db.execute_batch(include_str!("work.sql"))
-        .map_err(sqlite_error)
+        .map_err(sqlite_error)?;
+    continuation::initialize(db, false).map_err(sqlite_error)
 }
 
 /// Only a verified training pair goes through this path. Reader copies (in
@@ -150,12 +159,17 @@ fn upgrade(db: &mut Connection) -> PyResult<()> {
         .map_err(sqlite_error)?;
     let tx = db.transaction().map_err(sqlite_error)?;
     let has = |table: &str| tx.table_exists(None, table).map_err(sqlite_error);
+    let current = continuation::current(&tx).map_err(sqlite_error)?;
+    if !current && continuation::version(&tx).map_err(sqlite_error)? != 0 {
+        return Err(invalid("invalid continuation ledger schema"));
+    }
     let prior_flow = has("work_flow")?;
     let prior_checks = has("continuation_checks")?;
-    if !prior_checks {
+    if !current {
         tx.execute_batch(
             "DROP TRIGGER IF EXISTS reserve_delivery;
-            DROP TRIGGER IF EXISTS update_delivery; DROP TRIGGER IF EXISTS release_delivery;",
+            DROP TRIGGER IF EXISTS update_delivery; DROP TRIGGER IF EXISTS release_delivery;
+            DROP TRIGGER IF EXISTS forget_gap; DROP TRIGGER IF EXISTS forget_continuation;",
         )
         .map_err(sqlite_error)?;
     }
@@ -179,13 +193,17 @@ fn upgrade(db: &mut Connection) -> PyResult<()> {
             .map_err(sqlite_error)?;
         }
     }
-    if legacy {
+    if legacy && !current {
         // Rebuild the earlier index with the unreserved prefix ahead of
         // every owner slot. Ties within a slot still use insertion order.
         tx.execute_batch("DROP INDEX IF EXISTS delivery_fifo")
             .map_err(sqlite_error)?;
     }
-    initialize_work(&tx)?;
+    if !current {
+        check_layout(&tx).map_err(|_| invalid("invalid storage layout"))?;
+        tx.execute_batch(include_str!("work.sql"))
+            .map_err(sqlite_error)?;
+    }
     if !prior_flow {
         super::ledger::backfill(&tx)?;
         tx.execute_batch(
@@ -202,6 +220,9 @@ fn upgrade(db: &mut Connection) -> PyResult<()> {
             FROM visible_order)",
         )
         .map_err(sqlite_error)?;
+    }
+    if !current {
+        continuation::initialize(&tx, prior_checks).map_err(sqlite_error)?;
     }
     if legacy {
         // Preserve the original sequence in slot and let SQLite allocate
@@ -221,9 +242,6 @@ fn upgrade(db: &mut Connection) -> PyResult<()> {
         }
         tx.execute_batch("DROP TABLE visible_delivery")
             .map_err(sqlite_error)?;
-    }
-    if !prior_checks || !prior_flow {
-        super::continuation::backfill(&tx).map_err(sqlite_error)?;
     }
     tx.commit().map_err(sqlite_error)
 }
@@ -251,6 +269,18 @@ fn remove_created(path: &Path, created: &File) -> bool {
 pub(super) fn install(source: &Connection, path: &Path) -> PyResult<Connection> {
     if !path.file_name().is_some_and(|s| s == "current.sqlite") || path.is_symlink() {
         return Err(PyValueError::new_err("invalid recovery destination"));
+    }
+    if continuation::version(source).map_err(sqlite_error)? == 0
+        && source
+            .table_exists(None, "work_items")
+            .map_err(sqlite_error)?
+    {
+        // Only the checked, read-only predecessor selected by recovery may
+        // establish new witnesses. Never backfill from an editable live copy.
+        if !source.is_readonly("main").map_err(sqlite_error)? {
+            return Err(invalid("legacy ledger requires a verified recovery image"));
+        }
+        check_ledger(source, false, false)?;
     }
     let staged = path.with_file_name(format!(".restoring-{:016x}", rand::random::<u64>()));
     let owner = staged.with_extension("owner");
@@ -374,10 +404,10 @@ fn invalid(reason: &'static str) -> PyErr {
 /// One object may occur repeatedly within a manifest. The bytes encode
 /// every occurrence, while the pin count is per consuming manifest.
 pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
-    check_ledger(db, true)
+    check_ledger(db, true, false)
 }
 
-fn check_ledger(db: &Connection, integrity: bool) -> PyResult<()> {
+fn check_ledger(db: &Connection, integrity: bool, live: bool) -> PyResult<()> {
     // Both Freeze::begin and immutable recovery selection pass this boundary.
     // A failed trial must be rejected before a damaged point wins selection.
     check_layout(db).map_err(|_| invalid("invalid storage layout"))?;
@@ -395,14 +425,29 @@ fn check_ledger(db: &Connection, integrity: bool) -> PyResult<()> {
     // Charges, paged work and aggregate flow arrived in successive releases.
     // Identify available projections without writing to an immutable image.
     let has = |table: &str| db.table_exists(None, table).map_err(sqlite_error);
+    let current = continuation::version(db).map_err(sqlite_error)? != 0;
+    if current && !continuation::current(db).map_err(sqlite_error)? {
+        return Err(invalid("invalid continuation ledger schema"));
+    }
     let load = has("work_load")?;
     let flow = has("work_flow")?;
+    let sealed = has("continuation_checks")?;
     if !has("work_items")? {
-        if load || flow || has("work_clock")? || has("work_objects")? || has("replay_inputs")? {
+        if current
+            || sealed
+            || load
+            || flow
+            || has("work_clock")?
+            || has("work_objects")?
+            || has("replay_inputs")?
+        {
             return Err(invalid("missing work manifests"));
         }
         // A standalone publication without a replay ledger can be listed.
         return Ok(());
+    }
+    if (live && !current) || (sealed && !flow) || current && !(flow && sealed) {
+        return Err(invalid("incomplete continuation ledger schema"));
     }
     let extra = load
         && db
@@ -571,11 +616,13 @@ fn check_ledger(db: &Connection, integrity: bool) -> PyResult<()> {
         }
     }
     if flow {
-        let sealed = has("continuation_checks")?;
         let guarded = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='forget_continuation')",
             [], |r| r.get::<_, bool>(0)).map_err(sqlite_error)?;
-        if sealed != guarded || (sealed && !super::continuation::valid(db).map_err(sqlite_error)?) {
+        if sealed != guarded
+            || (sealed && !continuation::valid(db, current).map_err(sqlite_error)?)
+            || !continuation::legal_schedule(db).map_err(sqlite_error)?
+        {
             return Err(invalid("damaged continuation or visible delivery"));
         }
     }
@@ -608,7 +655,7 @@ impl Freeze {
                 return Err(invalid("model version differs from frozen work"));
             }
         }
-        check_ledger(db, !defer_integrity)?;
+        check_ledger(db, !defer_integrity, true)?;
         Ok(Self {
             ticket: rand::random(),
             generation,

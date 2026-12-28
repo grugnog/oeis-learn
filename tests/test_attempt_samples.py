@@ -285,3 +285,61 @@ def test_old_unowned_bucket_is_left_for_inspection_without_blocking_expiry(tmp_p
     assert not reopened.rows() and info["deferred_cleanup"]
     assert info["deferred_bytes"] == unknown.stat().st_size and info["cleanup_instruction"]
     assert not owned.exists()
+
+
+def test_torn_bucket_cannot_block_expiry_or_serve_a_partial_row(tmp_path, monkeypatch):
+    now = [3600]
+    for _ in range(9):
+        store = samples.Examples(tmp_path, 12, clock=lambda: now[0])
+        store.observe([failed()])
+        now[0] += 3600
+    files = list(store.directory.glob("*.jsonl"))
+    bad, foreign = files[:2]
+    with bad.open("ab") as stream:
+        stream.write(b"{")
+    os.removexattr(foreign, samples._OWNER)
+    expected = bad.stat().st_size + foreign.stat().st_size
+    assert len(store.rows()) == 7
+    monkeypatch.setattr(samples, "SWEEP_BUCKETS", 2)
+    now[0] += 13 * 3600
+    off = samples.Examples(tmp_path, 0, clock=lambda: now[0])
+    for _ in range(6):
+        off.observe([])
+    assert not off.rows()
+    assert set(store.directory.iterdir()) == {bad, foreign}
+    report = off.report()
+    assert report["expired_buckets"] == 7 and report["deferred_bytes"] == expected
+    assert report["deferred_cleanup"] and report["cleanup_instruction"]
+
+
+def test_missing_owner_is_never_served_or_appended(tmp_path):
+    now = [3600]
+    captured = samples.Examples(tmp_path, clock=lambda: now[0])
+    captured.observe([failed()])
+    bucket, = captured.directory.glob("*.jsonl")
+    os.removexattr(bucket, samples._OWNER)
+    before = bucket.read_bytes()
+    restored = samples.Examples(tmp_path, clock=lambda: now[0])
+    assert not restored.rows()
+    restored.observe([failed(solver="fast")])
+    assert bucket.read_bytes() == before
+    assert restored.report()["deferred_bytes"] == len(before)
+
+
+def test_read_budget_limits_parsed_input_and_skips_expired_buckets(tmp_path, monkeypatch):
+    now = [3600]
+    monkeypatch.setattr(samples, "BUDGET", 1024)
+    for _ in range(32):
+        store = samples.Examples(tmp_path, 100, clock=lambda: now[0])
+        store.observe([failed()])
+        now[0] += 3600
+    with patch.object(samples.json, "loads", wraps=json.loads) as decode:
+        assert store.rows() and store.report()["read_truncated"]
+        assert sum(len(call.args[0]) for call in decode.call_args_list) <= 2 * samples.BUDGET
+    now[0] += 101 * 3600
+    with patch.object(samples.json, "loads", wraps=json.loads) as decode:
+        assert not store.rows() and not decode.called
+    monkeypatch.setattr(samples, "MAX_NAMES", 3)
+    left = list(store.directory.iterdir())
+    store.sweep()
+    assert store.report()["deferred_cleanup"] and list(store.directory.iterdir()) == left

@@ -272,7 +272,7 @@ def pair(db, root, head, reader, record, tmp):
     return copied
 
 
-def verify_baseline(db, row, parent, points, *, publishing, report=None):
+def verify_baseline(db, row, parent, points, *, publishing, report=None, observer=None):
     """Protect the completed migration indexes separately from the append-only tail."""
     installed = "evidence" in row
     expected = (parent if publishing else row) or {}
@@ -292,8 +292,14 @@ def verify_baseline(db, row, parent, points, *, publishing, report=None):
         # previous image may establish one for a new generation.
         with points.publication(parent["generation"]) as (_, prior):
             expected = _native.transition_digest(prior.db)
-    digest = _native.transition_digest(db)
+    if observer is not None:
+        from .novelty import transition_templates
+
+        digest, proof = transition_templates(db, observer, row["generation"])
+    else:
+        digest, proof = _native.transition_digest(db), None
     if expected is not None and digest != expected:
         raise ValueError("changed historical membership, review ranks or template baseline")
     if publishing:
         row["transition"] = digest
+    return proof

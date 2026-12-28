@@ -2,9 +2,13 @@
 
 import json
 import multiprocessing
+import os
+import signal
+import sys
 import time
 from collections import Counter, deque
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 
@@ -74,8 +78,33 @@ class Checker:
         return key, result, prepared
 
 
-def _start(catalog, snapshot, mapping, digest, policy, epoch, version, previous, revision):
+def follow_parent(parent):
+    """A killed supervisor must not strand a checker holding a mapped catalog."""
+    if sys.platform == "linux":
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, int(signal.SIGKILL), 0, 0, 0):  # PR_SET_PDEATHSIG
+            raise OSError(ctypes.get_errno(), "cannot bind checker lifetime")
+        if os.getppid() != parent:  # The supervisor died before prctl.
+            os._exit(1)
+
+
+def stop_children(children):
+    """Escalate only after cancellation. Healthy checks have no deadline."""
+    for child in children:
+        if child.is_alive():
+            child.terminate()
+    deadline = time.monotonic() + 2
+    for child in children:
+        child.join(max(0, deadline - time.monotonic()))
+        if child.is_alive():
+            child.kill()
+            child.join()
+
+
+def _start(catalog, snapshot, mapping, digest, policy, epoch, version, previous, revision, parent):
     global _checker
+    follow_parent(parent)
     index = _native.CatalogIndex(mapping, digest)
     reader = _native.CatalogReader(catalog)
     old = _native.CatalogReader(str(previous)) if previous else None
@@ -142,6 +171,8 @@ def _requests(tasks, progress):
             progress.active_ordinal = None
             return
         except ValueError as error:
+            if getattr(error, "ordinal", None) == ordinal:
+                raise
             # A missing object and an oversized object can share a bounded
             # lookup. Keep its actual explanation with the affected ordinal.
             failure = ValueError(f"migration occurrence {ordinal}: {error}")
@@ -171,8 +202,10 @@ def _check_one(checker, task, timings, ordinal):
     return key, decision, prepared
 
 
-def _check_batch(first, tasks):
+def _check_batch(first, tasks, measure=False):
     timings = Counter()
+    if measure:
+        start = time.monotonic_ns()
     # Serialize the proof once, before placing the result on the return
     # queue. Never retain a batch of arbitrarily expanded Python proofs.
     replies = []
@@ -180,6 +213,8 @@ def _check_batch(first, tasks):
         for i, task in enumerate(tasks, first):
             key, decision, prepared = _check_one(_checker, task, timings, i)
             replies.append((key, *_serialized(decision, prepared, i)))
+    if measure:
+        timings["interval"] = start, time.monotonic_ns()
     return replies, timings
 
 
@@ -212,7 +247,40 @@ def _record(task, result, prepared, proof, publication):
     return record
 
 
+class Usage:
+    """Collect only for the bounded calibration cut. Never retain a full import timeline."""
+
+    def __init__(self):
+        self.intervals = []
+        self.pending = self.credit = 0
+        self.batches = Counter()
+
+    def submit(self, count, depth, credit):
+        self.batches[count] += 1
+        self.pending = max(self.pending, depth)
+        self.credit = max(self.credit, credit)
+
+    def report(self):
+        def peak(pairs):
+            changes = Counter()
+            for start, end in pairs:
+                changes[start] += 1
+                changes[end] -= 1
+            high = current = 0
+            for point in sorted(changes):
+                current += changes[point]
+                high = max(high, current)
+            return high
+
+        return dict(submitted=self.batches.total(), batches=dict(self.batches),
+                    requests=sum(k*v for k, v in self.batches.items()),
+                    peak_credit_bytes=self.credit, peak_pending=self.pending,
+                    peak_waiting=peak((q, a) for q, a, _ in self.intervals),
+                    peak_active=peak((a, b) for _, a, b in self.intervals))
+
+
 def _ordered(pool, tasks, workers, progress, readers):
+    usage = getattr(progress, "checker_usage", None)
     pending = deque()
     reserved = 0
 
@@ -222,11 +290,15 @@ def _ordered(pool, tasks, workers, progress, readers):
 
     def drain():
         nonlocal reserved
-        batch, before, future, credit = pending.popleft()
+        batch, before, future, credit, submitted = pending.popleft()
         progress.active_ordinal = batch[0].ordinal
         start = time.monotonic()
         try:
+            while not future.done() and not wait([future], timeout=30).done:
+                progress.emit(waiting_for=batch[0].ordinal, outstanding=len(pending)+1, credited_bytes=reserved)
             results, timings = future.result()
+            if usage and (interval := timings.pop("interval", None)):
+                usage.intervals.append((submitted, *interval))
         except ValueError as error:
             progress.active_ordinal = getattr(error, "ordinal", batch[0].ordinal)
             raise
@@ -249,15 +321,19 @@ def _ordered(pool, tasks, workers, progress, readers):
             credit = sum(task.credit for task in batch)
             while pending and reserved + credit > IN_FLIGHT_BYTES:
                 yield from drain()
-            send = partial(_check_batch, batch[0].ordinal)
-            pending.append((batch, stamps(batch), pool.submit(send, list(map(tuple, batch))), credit))
+            send = partial(_check_batch, batch[0].ordinal, measure=True) if usage else partial(_check_batch, batch[0].ordinal)
+            before = stamps(batch)
+            submitted = time.monotonic_ns() if usage else None
+            pending.append((batch, before, pool.submit(send, list(map(tuple, batch))), credit, submitted))
             reserved += credit
+            if usage:
+                usage.submit(len(batch), len(pending), reserved)
             if len(pending) >= workers * 2:
                 yield from drain()
         while pending:
             yield from drain()
     finally:
-        for _, _, future, _ in pending:
+        for _, _, future, _, _ in pending:
             future.cancel()
 
 
@@ -270,16 +346,37 @@ def ordered(tasks, source, target, reader, workers, progress):
         checker = Checker(target.index, target.snapshot, policy, epoch, version, reader, previous)
         for task in _requests(tasks, progress):
             timings = progress.nested if progress.enabled else None
+            usage = getattr(progress, "checker_usage", None)
+            if usage:
+                usage.submit(1, 1, task.credit)
+                start = time.monotonic_ns()
             _, result, prepared = _check_one(checker, task, timings, task.ordinal)
+            if usage:
+                usage.intervals.append((start, start, time.monotonic_ns()))
             yield _record(task, result, prepared, *_serialized(result, prepared, task.ordinal))
         return
     # The supervisor keeps the sealed mapping alive until every process exits.
     args = (*target.worker_args[:4], policy, epoch, version, source.previous_root,
-            previous.revision if previous else None)
+            previous.revision if previous else None, os.getpid())
     old_inputs = matching._inputs(source.previous_root) if previous else None
     readers = [reader, previous] if previous and source.previous_root != target.catalog else [reader]
-    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
-                             initializer=_start, initargs=args) as pool:
+    with checker_pool(workers, _start, args) as pool:
         yield from _ordered(pool, tasks, workers, progress, readers)
     if previous and old_inputs != matching._inputs(source.previous_root):
         raise ValueError("changed migration predecessor inputs")
+
+
+@contextmanager
+def checker_pool(workers, initializer, args):
+    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
+                             initializer=initializer, initargs=args) as pool:
+        try:
+            yield pool
+        except BaseException:
+            # Python 3.12 shutdown(cancel_futures=True) joins running work.
+            # Stop only this pool, before __exit__ releases shared resources.
+            if hasattr(pool, "kill_workers"):
+                pool.kill_workers()
+            else:
+                stop_children(tuple(pool._processes.values()))
+            raise

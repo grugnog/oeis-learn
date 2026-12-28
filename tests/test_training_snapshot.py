@@ -452,6 +452,7 @@ def test_native_delivery_acks_only_the_consumed_prefix(catalog, tmp_path):
 
 def test_delivery_upgrade_failure_cannot_replace_working_copy(catalog, tmp_path):
     import sqlite3
+    from hashlib import sha256
     from oeis_learn.evaluation import CurrentArchive
 
     root = catalog({"A000001": [(i, i) for i in range(24)]})
@@ -460,12 +461,25 @@ def test_delivery_upgrade_failure_cannot_replace_working_copy(catalog, tmp_path)
         session.db.executescript("""
           CREATE TABLE IF NOT EXISTS visible_delivery(seq INTEGER PRIMARY KEY,request BLOB,delta BLOB);
           INSERT INTO visible_delivery VALUES(1,x'01',x'00'),(2,x'02',x'ff');
-          CREATE TRIGGER interrupt_upgrade BEFORE INSERT ON visible_order WHEN new.delta=x'ff'
-            BEGIN SELECT RAISE(ABORT, 'interrupted upgrade'); END;
         """)
         session.publish({}, {}, lambda: 0)
         image = session.points.root / session.points.head["work"]
-        original = image.read_bytes()
+        marker, = session.points._records()
+    # Reproduce an authenticated predecessor. A modern live writer refuses
+    # a changed trigger set before publishing the image.
+    with closing(sqlite3.connect(image)) as db, db:
+        db.executescript("""
+          PRAGMA user_version=0;
+          DELETE FROM continuation_checks WHERE kind>5;
+          CREATE TRIGGER interrupt_upgrade BEFORE INSERT ON visible_order WHEN new.delta=x'ff'
+            BEGIN SELECT RAISE(ABORT, 'interrupted upgrade'); END;
+        """)
+    original = image.read_bytes()
+    row = dict(json.loads(marker.read_bytes()), work=sha256(original).hexdigest())
+    image = image.rename(image.parent / row["work"])
+    raw = json.dumps(row).encode()
+    marker.write_bytes(raw)
+    marker.rename(marker.parent / f"{1:016}-{sha256(raw).hexdigest()}.commit")
     tail = path / "current.sqlite"
     tail.write_bytes(b"uncommitted tail")
     with pytest.raises(sqlite3.IntegrityError, match="interrupted upgrade"):

@@ -56,16 +56,30 @@ def test_scattered_reads_are_exact_and_private(stopped_publication, tmp_path, mo
     assert samples[0] == samples[1]
 
 
-def test_interruption_pressure_and_two_independent_saves(stopped_publication, tmp_path):
+def test_interruption_pressure_and_two_independent_saves(stopped_publication, tmp_path, monkeypatch):
     pytest.importorskip("pyarrow.parquet")
     from scripts.storage_rehearsal import recover
 
     old = stopped_publication
     before = inventory(old.state)
     pins = evidence_pilot.streamed_control(old.state.parent, 5)
-    observed = []
+    from scripts.storage_checkers import _Space
+    report = dict(pins=dict(reserve=16<<20))
+    space = _Space(tmp_path, report)
+    observed, floors = [], []
+    migrate = migration.migrate
+
+    def trace(*args, **kwargs):
+        floors.append(kwargs.get("reserve_bytes"))
+        return migrate(*args, **kwargs)
+
+    monkeypatch.setattr(migration, "migrate", trace)
+    initial = space.reserve
     result = recover(old.state.parent, pins, dict(workers=1, rows=1, shard_groups=2),
-                     commits=3, record=lambda row: observed.append(dict(row)), progress=False)
+                     commits=3, record=lambda row: observed.append(dict(row)), progress=False, space=space)
+    assert len(floors) == 4 and min(floors) >= initial and floors[1] > floors[2]
+    assert report["space_phase"] == "recovery rollback"
+    assert all(row["reserve_bytes"] >= 16<<20 for row in report["allowance"].values())
     assert result["completed"] and result["pressure"] == "stopped safely"
     assert result["committed"] == 2 and result["resumed"] == 3
     assert result["copies"] == [2, 1] and result["rollback"]

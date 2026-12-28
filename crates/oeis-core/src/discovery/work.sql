@@ -128,14 +128,14 @@ CREATE TRIGGER IF NOT EXISTS update_delivery AFTER UPDATE OF delta ON visible_or
   UPDATE visible_load SET bytes=bytes+coalesce(length(new.delta),0)-coalesce(length(old.delta),0);
 END;
 CREATE TRIGGER IF NOT EXISTS release_delivery AFTER DELETE ON visible_order BEGIN
-  DELETE FROM continuation_checks WHERE kind=5 AND key=old.seq AND part=0;
+  -- Only a consumer or an explicit reservation cancellation may retire
+  -- the check. A missing row must leave evidence of the lost delivery.
   UPDATE visible_load SET n=n-1,bytes=bytes-length(old.request)-coalesce(length(old.delta),0);
 END;
 
 
 CREATE TRIGGER IF NOT EXISTS forget_continuation AFTER DELETE ON work_items BEGIN
-    DELETE FROM continuation_checks WHERE kind IN (1,2,3,4) AND key=old.id;
-END;
-CREATE TRIGGER IF NOT EXISTS forget_gap AFTER DELETE ON work_gaps BEGIN
-    DELETE FROM continuation_checks WHERE kind=4 AND key=old.work AND part=old.entry;
+    -- The owner explicitly retires the work identity and outstanding
+    -- gaps after settlement. Only the subordinate pages and load cascade.
+    DELETE FROM continuation_checks WHERE kind IN (2,3) AND key=old.id;
 END;

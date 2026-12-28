@@ -14,10 +14,11 @@ from scripts import migrate_storage as operator
 
 
 def waiting(db, bundle):
+    from oeis_learn import attribution, format6
     policy = "visible-loop/v2"
     winners = {}
-    for entry, structure, audit, rule, assignment, prompt, target, verdict in db.execute("""
-        SELECT e.entry,s.value,e.id,p.rule,a.value,q.value,t.value,v.value
+    for entry, structure, audit, rule, assignment, prompt, target, verdict, extra in db.execute("""
+        SELECT e.entry,s.value,e.id,p.rule,a.value,q.value,t.value,v.value,e.extra
         FROM clean_events e JOIN clean_results r ON r.id=e.result
         JOIN clean_programs p ON p.id=r.program JOIN clean_objects s ON s.id=p.structure
         JOIN clean_objects a ON a.id=p.assignment JOIN clean_objects q ON q.id=r.prompt
@@ -30,12 +31,17 @@ def waiting(db, bundle):
         rank = [-q["matched"], len(tokens), assignment, audit]
         if key not in winners or rank[:3] < winners[key][0][2][:3]:
             signature = digest(encode([entry, structure, rule, json.loads(assignment), terms, q["policy"]]))
-            row = [entry, structure, rank, terms, tokens, q["held_out"], q["band"], "{}"]
+            tags = json.loads(extra)["origin"]
+            tags.setdefault("reference", attribution.reference(entry, structure, json.loads(assignment)))
+            row = [entry, structure, rank, terms, tokens, q["held_out"], q["band"], json.dumps(tags, sort_keys=True)]
             winners[key] = row, signature
     block = [row for row, _ in winners.values()]
+    for row in block[1:]:
+        if row[0] == block[0][0] and row[3] == block[0][3]:
+            row[3] = None
     records = [[row[0], row[1], row[2][-1], signature, None, 0, False]
                for row, signature in winners.values() if "(loop " in row[1]]
-    bundle["training_snapshot"] = dict(policy=["ordered-training/v1", q["policy"], policy],
+    bundle["training_snapshot"] = dict(policy=format6.training_policy(),
                                        generation=bundle["generation"], revision=bundle["revision"],
                                        rows=[base64.b64encode(zlib.compress(encode(block).encode())).decode()])
     bundle["loop_pool"] = dict(policy=policy, records=records)
@@ -126,13 +132,32 @@ def test_sampler_retirement_cannot_drop_comparisons(catalog, tmp_path, field):
 
 
 @pytest.mark.parametrize("damage", ["missing_pool", "missing_loop", "missing_other", "duplicate", "wrong_rank",
-                                     "incomplete", "swapped"])
+                                     "incomplete", "swapped", "null_first", "target", "band", "held",
+                                     "tags", "wrong_prompt", "short", "fuel", "rules"])
 def test_complete_ordered_membership_required_before_retirement(catalog, tmp_path, damage):
     def change(db, bundle):
         waiting(db, bundle)
         snapshot = bundle["training_snapshot"]
         rows = json.loads(zlib.decompress(base64.b64decode(snapshot["rows"][0])))
-        if damage == "missing_pool":
+        if damage == "null_first":
+            rows[0][3] = None
+        elif damage == "wrong_prompt":
+            rows[0][3][0][1] = "123"
+        elif damage == "short":
+            snapshot["policy"] = snapshot["policy"][:3]
+        elif damage == "fuel":
+            snapshot["policy"][-1] += 1
+        elif damage == "rules":
+            snapshot["policy"][-2].reverse()
+        elif damage == "target":
+            rows[0][4][-1] += 1
+        elif damage == "band":
+            rows[-1][6] = "bad"
+        elif damage == "held":
+            rows[-1][5] += 1
+        elif damage == "tags":
+            rows[-1][7] = "{}"
+        elif damage == "missing_pool":
             bundle.pop("loop_pool")
         elif damage == "missing_loop":
             bundle.pop("loop_pool")
@@ -221,3 +246,65 @@ def test_retired_mixed_queue_installs_saves_and_rolls_back(catalog, tmp_path, mo
         assert retained.bundle["loop_pool"]["records"][0][5] == 0
         assert retained.loop_probes["digest"] == loops["digest"]
     assert inventory(old.state) == before
+
+@pytest.mark.parametrize("retire", [False, True])
+@pytest.mark.parametrize("bad", ["job", "transfer", "origin", "program", "version", "page"])
+def test_scan_refuses_malformed_work_even_with_waiting_probe(catalog, tmp_path, monkeypatch, retire, bad):
+    def customize(db, bundle):
+        waiting(db, bundle)
+        search = bundle["pending_search"]
+        source = search["jobs"][0][1]
+        page = [(source["prompt"], source["structure"])]
+        search["proposal_version"] = 2
+        if bad == "job":
+            source["structure"] = "(broken)"
+        elif bad == "transfer":
+            search["transfer_ready"] = [source]*65
+        elif bad == "origin":
+            search["transfer_ready"] = [dict(prompt=source["prompt"], structure=source["structure"])]
+        elif bad == "program":
+            page[0] = source["prompt"], "(broken)"
+        elif bad == "version":
+            search["proposal_version"] = 3
+        elif bad == "page":
+            page.clear()
+        bundle["catalog_order_cursor"] = (*bundle["catalog_order_cursor"], [page])
+
+    old = stopped(catalog, tmp_path, customize=customize, loop=True)
+    work = tmp_path/"scan"
+    work.mkdir()
+    monkeypatch.setattr(operator, "_build", lambda: {"build": "local"})
+    with pytest.raises(ValueError):
+        operator.run("preflight", old.state, old.catalog, work, retire_loop_probes=retire)
+    assert not (work/"preflight-pins.json").exists() and not (work/".stage.preparing").exists()
+
+
+@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
+def test_winning_supplier_export_on_replacement(catalog, tmp_path, layout):
+    import gzip
+    from oeis_learn import migration_impact as impact
+    from oeis_learn.training_snapshot import unpack
+
+    old = stopped(catalog, tmp_path, customize=waiting, loop=True)
+    with migration._read(old.state) as source:
+        entry, shape, rank, *_ = next(unpack(source.bundle["training_snapshot"]["rows"]))
+        first, = source.db.execute("SELECT audit_id FROM discovery_members WHERE entry=? AND structure=?",
+                                   (entry, shape)).fetchone()
+        assert first != rank[-1]
+        stats = source.receipt["verified_fields"]["statistics_pass"]
+        assert stats["generation_queries"] == 2 and stats["events"] > stats["winner_seeks"]
+        assert stats["program_misses"] and stats["verdict_misses"]
+
+    target, stage = tmp_path/"new", tmp_path/"sealed"
+    args = old.state, old.catalog, target
+    options = dict(layout=layout, stage=stage, retire_loop_probes=True)
+    report = migration.migrate(*args, **options)
+    exported = [json.loads(row) for row in gzip.open(stage/impact.EXPORT)]
+    prior = [row["supplier"] for row in exported if row["kind"] == "supplier"
+             and row["structure"] == shape and row["before"]]
+    assert not prior or prior == [rank[-1]]
+    assert report["impact"]["membership"]["supplier"].get("unknown", 0) == 0
+    migration.migrate(*args, report["digest"], **options)
+    current = migration.migrate(target, old.catalog, tmp_path/"active", stage=tmp_path/"second", layout=layout)
+    changes = current["impact"]["membership"]["supplier"]
+    assert changes["retained"] and not changes.get("unknown")

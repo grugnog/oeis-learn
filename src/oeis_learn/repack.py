@@ -1,6 +1,7 @@
 """Offline, same-policy maintenance on a new, independently usable copy."""
 
 from contextlib import ExitStack, closing
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -81,17 +82,24 @@ def _pinned(points, history, guard):
         if (db.execute("PRAGMA quick_check").fetchone() != ("ok",)
                 or db.execute("PRAGMA foreign_key_check").fetchone()):
             raise ValueError("damaged review mailbox")
-        for n, digest, through, operation, snapshot in db.execute(
-                """SELECT generation,digest,through,operation,snapshot FROM request_scope s
-                   LEFT JOIN requests r ON s.id=r.id"""):
-            if type(n) is not int or not 1 <= n <= len(history) or operation not in review.OPERATIONS:
+        scopes = db.execute("""SELECT generation,digest,through,operation,snapshot FROM request_scope s
+                               LEFT JOIN requests r ON s.id=r.id ORDER BY s.generation""")
+        for n, requests in groupby(scopes, key=lambda row: row[0]):
+            if type(n) is not int or not 1 <= n <= len(history):
                 raise ValueError("unknown review generation or operation")
             _budget(guard, points, history[n-1][1], "review history")
             with points.publication(n) as (row, publisher):
+                if row != history[n-1][1]:
+                    raise ValueError("changed review generation")
                 config = row["inputs"]["configuration"]
-                identity = review.review_identity(config, publisher.epoch, operation)
-                watermark = review.watermark(publisher.db)
-                if (config["snapshot"] != snapshot or json.loads(through) != list(watermark)
+                epoch, watermark = publisher.epoch, review.watermark(publisher.db)
+            # Drop the expanded image before walking this generation's requests.
+            for generation, digest, through, operation, snapshot in requests:
+                if type(generation) is not int or operation not in review.OPERATIONS:
+                    raise ValueError("unknown review generation or operation")
+                identity = review.review_identity(config, epoch, operation)
+                saved = json.loads(through)
+                if (config["snapshot"] != snapshot or saved != list(watermark) or any(type(v) is not int for v in saved)
                         or review._scope_digest(row, identity, watermark) != digest):
                     raise ValueError("changed review scope")
             pinned.add(n)

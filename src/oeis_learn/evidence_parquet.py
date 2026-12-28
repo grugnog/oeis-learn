@@ -9,6 +9,7 @@ from stat import S_ISREG
 
 from . import _native, state
 from .evidence_records import COLUMNS, MAX_GROUPS, MAX_ROWS, REFS
+from .evidence_scratch import publish
 from .tested import encode
 
 OPEN_SHARDS = 8
@@ -193,10 +194,7 @@ def writer(root, shard, fault, *, budget=2*_native.EVIDENCE_BYTES, files=None):
         files.require(tmp, dest.name)
     if not os.path.samestat(tmp.lstat(), created):
         raise ValueError("changed private shard")
-    # Never overwrite a file that appeared after the resume check. A crash
-    # between link and unlink leaves two links, which requires inspection.
-    os.link(tmp, dest, follow_symlinks=False)
-    tmp.unlink()
+    publish(tmp, dest)
     state.fsync_directory(root)
     fault("renamed")
 

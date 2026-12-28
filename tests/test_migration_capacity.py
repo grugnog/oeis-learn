@@ -635,3 +635,35 @@ def test_progress_bounds_filesystem_work_and_rechecks_large_rows(tmp_path, monke
     row = json.loads(capsys.readouterr().err)
     assert row["scratch_bytes"] == 1103 and row["shard_bytes"] == 2100
     assert row["bytes_per_event"] == 1601.5
+
+
+def test_cardinality_uses_admission_table_and_only_reuses_the_same_cut(monkeypatch):
+    from types import SimpleNamespace
+    from oeis_learn import _native
+
+    calls = []
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE audit_events(id INTEGER PRIMARY KEY);
+            CREATE TABLE audit_profiles(id INTEGER PRIMARY KEY);
+            CREATE VIEW historical_audits AS SELECT e.id,p.id FROM audit_events e LEFT JOIN audit_profiles p USING(id);
+            INSERT INTO audit_events VALUES(1),(2);
+        """)
+        db.set_trace_callback(calls.append)
+        assert capacity.audit_count(db) == 2
+        assert calls == ["SELECT count(*) FROM audit_events"]
+        assert any(q[1] == "Count" for q in db.execute("EXPLAIN " + calls[0]))
+        source = SimpleNamespace(db=db, receipt={"generation": 1})
+        visits = []
+
+        def live(db):
+            visits.append(db)
+            return capacity.audit_count(db)
+
+        monkeypatch.setattr(_native, "live_occurrences", live)
+        assert capacity.live_count(source) == capacity.live_count(source) == 2
+        assert visits == [db]
+        db.execute("INSERT INTO audit_events VALUES(3)")
+        assert capacity.live_count(source) == 3 and visits == [db, db]
+        db.executescript("DROP VIEW historical_audits; ALTER TABLE audit_events RENAME TO historical_audits;")
+        assert capacity.audit_count(db) == 3
