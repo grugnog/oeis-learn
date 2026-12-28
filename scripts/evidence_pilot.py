@@ -182,7 +182,7 @@ def _setup(root, settings, *, installed=False):
         if installed:
             from oeis_learn import migration
 
-            control = migration.migrate(folder/"source", folder/"catalog", folder/"control")
+            control = migration._convert(folder/"source", folder/"catalog", folder/"control")
             inputs[n] = dict(ordered=expected, expected=control["expected"], historical=control["historical"],
                              source=profile.format6_inventory(folder/"source")["source"], old=_space(folder/"source"))
             continue
@@ -307,7 +307,7 @@ def _checkpoint_bytes(destination, stage, head):
     points = state.RecoveryPoints(destination)
     with checkpoint_pages.pin(points.root):
         copies, pins = _recovery_copies(points, head) if "generation" in head else ([], set())
-        with checkpoint_pages.readable(points.root/head["work"], header=head.get("ranges")) as work:
+        with checkpoint_pages.readable(points.work_path(head), header=head.get("ranges")) as work:
             pages, indexes, objects, reusable = _image_pages(work)
             length = work.stat().st_size
             stored = copies[0]["allocated"]["image"] if copies else work.stat().st_blocks*512

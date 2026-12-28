@@ -6,13 +6,14 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import time
 import traceback
 import zipfile
 
 from oeis_learn import evidence_store, format6, migration, migration_io, migration_stage, state
 from oeis_learn.tested import encode
-from scripts.storage_workstation import _build
+from scripts.storage_runtime import checked_build as _build, drivers
 
 
 def _read(path):
@@ -21,13 +22,70 @@ def _read(path):
     return json.loads(path.read_bytes())
 
 
-def failure_review(work, error, phase):
-    """The local log retains the exception text, which can contain raw evidence."""
+def recovery_state(work, phase):
+    """Report observations only. Every retry must authenticate the cut anew."""
+    if (work/"new").is_dir():
+        return "check_installed", "--apply DIRECTORY REVIEWED_DIGEST"
+    if (work/".new.migrating").exists():
+        return "private_restore", "--apply DIRECTORY REVIEWED_DIGEST"
+    if not (work/"preflight-pins.json").is_file():
+        return "no_authority", "--preflight"
+    scratch = work/".stage.preparing"
+    if (work/"stage"/migration_stage.MARKER).is_file():
+        status = "sealed_with_scratch" if scratch.exists() else "sealed"
+    elif not scratch.exists():
+        status = "pinned"
+    elif phase in ("audit_order", "audit_indexes", "verify_completed_indexes"):
+        status = "incomplete_indexes"
+    elif (scratch/"ready").is_file():
+        status = "verified_publication"
+    else:
+        status = "interrupted_range"
+    return status, "--prepare DIRECTORY"
+
+
+def failure_review(work, error, phase, progress=None):
+    """Keep raw exception text private, even after a successful guarded preflight."""
+    status, command = recovery_state(work, phase)
     path = work/"review.zip"
-    if not path.exists():
-        frames = [[Path(f.filename).name, f.name, f.lineno] for f in traceback.extract_tb(error.__traceback__)]
-        with zipfile.ZipFile(path, "x") as archive:
-            archive.writestr("status.json", encode(dict(exit=1, error=type(error).__name__, phase=phase, frames=frames)))
+    frames = [[Path(f.filename).name, f.name, f.lineno] for f in traceback.extract_tb(error.__traceback__)]
+    row = dict(exit=130 if isinstance(error, KeyboardInterrupt) else 1, error=type(error).__name__,
+               phase=phase, frames=frames, state=status, next_command="./scripts/migrate-storage.sh " + command,
+               last_committed_ordinal=getattr(progress, "committed", 0),
+               last_committed_templates=getattr(progress, "committed_templates", 0),
+               failing_ordinal=getattr(progress, "active_ordinal", None))
+    # A signal can arrive between the SQL commit and its progress callback.
+    # Never open a dirty journal here or interpret a hint as resume authority.
+    if status in ("interrupted_range", "verified_publication", "incomplete_indexes"):
+        from contextlib import closing
+        import sqlite3
+        from oeis_learn import archive_reader
+        try:
+            image = work/".stage.preparing"/"work.sqlite"
+            with closing(archive_reader.immutable_image(image)) as db:
+                row["last_committed_ordinal"] = db.execute("SELECT coalesce(max(ordinal),0) FROM migration_cut").fetchone()[0]
+                if db.execute("SELECT 1 FROM sqlite_schema WHERE name='migration_ranges'").fetchone():
+                    row["last_committed_templates"] = db.execute("SELECT n FROM migration_ranges").fetchone()[0]
+        except (OSError, ValueError, sqlite3.Error):
+            row["cut_requires_recovery"] = True
+    # Keep the original redacted census, without appending duplicate ZIP names.
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=work) as folder, (Path(folder)/"review").open("xb") as tmp:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            if path.is_file() and not path.is_symlink() and zipfile.is_zipfile(path):
+                with zipfile.ZipFile(path) as prior:
+                    if "preflight.json" in prior.namelist():
+                        archive.writestr("preflight.json", prior.read("preflight.json"))
+            archive.writestr("status.json", encode(row))
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    state.fsync_directory(work)
+    print(json.dumps(row, sort_keys=True), flush=True)
+
+
+def _cancel(signum, frame):
+    raise KeyboardInterrupt(signal.Signals(signum).name)
 
 
 def _report(forecast, settings, elapsed, work):
@@ -35,12 +93,17 @@ def _report(forecast, settings, elapsed, work):
     fields = ("sample", "counts", "scenarios", "volumes", "blockers", "conversion", "next_save",
               "training", "uncertainty", "basis", "deferred", "advice", "rollback_bytes")
     capacity = {name: forecast[name] for name in fields}
+    capacity["loop_probes"] = forecast.get("loop_probes")
     generation = forecast["source"]["generation"]
     assets = forecast["assets"]
     capacity["source_bytes"] = dict(archive=assets["archive.sqlite"],
                                     lineage=assets.get("history/lineage.sqlite", 0),
                                     checkpoint=assets[f"generation-{generation:08d}.pt"],
                                     model=assets.get(f"model-{generation:08d}.pt", 0))
+    # Keep the rehearsal census reproducible. Additional scoring dependencies
+    # are real rollback costs even though the spread cut counted only the head.
+    capacity["source_bytes"]["prior_scoring"] = sum(assets.values()) - sum(capacity["source_bytes"].values())
+    capacity["scoring_gaps"] = [n for n, path in forecast["source"].get("scoring", {}).items() if path is None]
     central = capacity["scenarios"]["central"]
     count = central["events"]
     shards = central["shards"]
@@ -51,6 +114,9 @@ def _report(forecast, settings, elapsed, work):
     return dict(operation="preflight", build=forecast["build"], generation=generation,
                 settings=settings, seconds=elapsed, capacity=capacity,
                 files=dict(shards=shards, stage_and_two_recoveries=3*shards,
+                           rotation_with_inputs=central["files"]["rotation"] + len(assets),
+                           per_retired_generation=central["files"]["per_retired_generation"],
+                           stress_with_inputs=capacity["scenarios"]["upper"]["files"]["rotation"] + len(assets),
                            free_inodes=fs.f_favail if fs.f_files else None),
                 duration=dict(operation="preview through first fresh restore", proportional_hours=hours,
                               upper_bound_hours=None,
@@ -62,7 +128,7 @@ def _rehearsal(publication, capacity):
     """Reproduce the spread sample's full source census, independent of cut size and build."""
     central = capacity["scenarios"]["central"]
     population = dict(events=central["events"], results=capacity["sample"].get("result_rows", central["result_rows"]),
-                      templates=central["templates"], rollback=capacity["rollback_bytes"],
+                      templates=central["templates"], rollback=capacity["rollback_bytes"] - capacity["source_bytes"]["prior_scoring"],
                       learner=capacity["source_bytes"]["checkpoint"], prompts=central["bytes"]["prompts"])
     return hashlib.sha256(encode(dict(publication=publication, population=population))).hexdigest()
 
@@ -79,7 +145,8 @@ def _refusals(report, rehearsal, guard):
     if not sample["sampled"] or sample["unknown_layouts"] or sample["missing_history"]:
         yield "incomplete layout or history sample"
     free = report["files"]["free_inodes"]
-    if free is not None and free < 3*capacity["scenarios"]["upper"]["shards"]:
+    if free is not None and free < max(report["files"]["stress_with_inputs"],
+                                      3*capacity["scenarios"]["upper"]["shards"]):
         yield "insufficient inodes for staged and recovery shards"
     # The stress scenario is a projection. Check both its original margin and
     # current space after catalog authentication, retaining the initial reserve.
@@ -91,7 +158,8 @@ def _refusals(report, rehearsal, guard):
             yield f"stress case exceeds space after reserve on device {device}"
 
 
-def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0, progress=False, paths=None):
+def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0, progress=False, paths=None,
+        retire_loop_probes=False):
     """Only an explicit apply with a reviewed stage digest can install."""
     guarded = action == "prepare-if-ready"
     if action not in ("preflight", "prepare-if-ready", "prepare", "apply") or (action == "apply") != (digest is not None):
@@ -126,13 +194,14 @@ def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0
     started = time.monotonic()
     settings = dict(layout="parquet", rows=128, shard_groups=evidence_store.SHARD_GROUPS, workers=1)
     request = dict(settings=settings, paths=paths or list(map(str, (source, catalog, work))),
-                   build=_build(), device=work.stat().st_dev, directory=work.stat().st_ino)
+                   build=_build(), drivers=drivers(), device=work.stat().st_dev, directory=work.stat().st_ino)
     pins = {}
     if not fresh:
         pins = _read(record)
         if pins["request"] != request:
             raise ValueError("changed build, geometry, volume or paths since preflight")
         reserve = max(reserve, pins["reserve"])
+        retire_loop_probes = pins["retire_loop_probes"]
 
     def record_preflight(forecast):
         progress.begin("preflight_complete")
@@ -150,7 +219,7 @@ def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0
             raise ValueError("Refused guarded preparation: " + ", ".join(reasons))
         if not forecast["blockers"] and "insufficient" not in (forecast["conversion"], forecast["next_save"]):
             volume = forecast["volumes"][str(work.stat().st_dev)]
-            pins["reserve"] = volume["reserve"]
+            pins.update(reserve=volume["reserve"], retire_loop_probes=retire_loop_probes)
             migration_io.write_marker(record, pins)
             state.fsync_directory(work)
             if guarded:
@@ -178,6 +247,7 @@ def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0
     resume = action == "prepare" and not inspect and preparing.exists()
     result = migration.migrate(source, catalog, new, digest=digest, previous_catalog=catalog, stage=stage,
                                estimate=preflight, reserve_bytes=reserve, check_inputs=check_inputs,
+                               retire_loop_probes=retire_loop_probes,
                                progress=progress, resume=resume, inspect_only=inspect, **settings)
     if preflight:
         return record_preflight(result)
@@ -191,18 +261,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("preflight", "prepare-if-ready", "prepare", "apply"))
     parser.add_argument("key", nargs="?")
+    parser.add_argument("--retire-loop-probes", action="store_true")
     args = parser.parse_args()
     work = Path("/out")
     paths = [os.environ[name] for name in ("OEIS_SOURCE_PATH", "OEIS_CATALOG_PATH", "OEIS_WORK_PATH")]
     progress = migration_io.Progress(True)
+    signal.signal(signal.SIGTERM, _cancel)
+    signal.signal(signal.SIGINT, _cancel)
     try:
         guarded = args.action == "prepare-if-ready"
         report = run(args.action, Path("/source"), Path("/catalog"), work, progress=progress,
+                     retire_loop_probes=args.retire_loop_probes,
                      digest=None if guarded else args.key, rehearsal=args.key if guarded else None,
                      paths=paths, reserve=int(os.getenv("OEIS_RESERVE_BYTES", "0")))
-    except Exception as error:
-        if args.action in ("preflight", "prepare-if-ready"):
-            failure_review(work, error, progress.phase)
+    except (KeyboardInterrupt, Exception) as error:
+        failure_review(work, error, progress.phase, progress)
+        if isinstance(error, KeyboardInterrupt):
+            raise SystemExit(130) from None
         raise
     if args.action == "preflight":
         capacity = report["capacity"]

@@ -253,7 +253,8 @@ def trial(root, case):
         for name in ("first", "second", "verify_repack"):
             mark(name)
             points = state.RecoveryPoints(source)
-            images.append([row["ranges"]["bytes"] if "ranges" in row else (points.root/row["work"]).stat().st_size
+            from oeis_learn.checkpoint_pages import image_size
+            images.append([image_size(points.work_path(row), header=row.get("ranges"))
                            for _, row in reversed(points.history())])
             if name != "verify_repack":
                 dest = roles[name]/"save"
@@ -349,7 +350,7 @@ def installed_cut(root, case, count, *, captured=False, reverse=False, record=No
     else:
         ordered, _ = pilot._oracle(folder, count)
         with tempfile.TemporaryDirectory(dir=root) as scratch:
-            control = migration.migrate(state, folder/"catalog", Path(scratch)/"reference", workers=1 if captured else None)
+            control = migration._convert(state, folder/"catalog", Path(scratch)/"reference", workers=1 if captured else None)
         pins = dict(ordered=ordered, expected=control["expected"], historical=control["historical"])
     settings = dict(rows=128, shard_groups=2, workers=1)
     design = dict(case=case, events=count, source=inventory, positions=layouts, settings=settings,

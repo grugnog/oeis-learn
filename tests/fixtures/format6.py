@@ -93,7 +93,7 @@ def identity_check(prompt, pairs):
 
 
 def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, simplified=False,
-            generation=1, pool=None, optional=False):
+            generation=1, pool=None, optional=False, loop=False):
     guest = bytes(_native.guest_bytes())
     db.execute("INSERT OR IGNORE INTO guests VALUES(?,?)", (digest(guest), guest))
     binding, lineage, passed = identity_check(prompt, length if occurrence is None else list(occurrence.pairs()))
@@ -108,6 +108,9 @@ def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, si
             (1, "(program (return (int 0)))", [], failed, 0),
             (2, "(program (return (add $index (int 0))))", [], passed, 1),
             (2, BRANCH, [cutoff, "1"], passed, 0)]
+    if loop:
+        from .admission import _LOOP
+        rows[3] = (2, _LOOP, [], passed, 1)
     rows.extend((2, BRANCH, [cutoff, str(i+3)], passed, 0) for i in range(additional))
     if occurrence is not None:
         passed.pop("possible_extension", None)
@@ -246,7 +249,8 @@ def _write_bundle(path, bundle):
         return filename.name, hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=False, sample=None, optional=False):
+def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=False, sample=None,
+            optional=False, customize=None, loop=False):
     generations = 2
     if sample is not None:
         from .storage import sample_seeds
@@ -280,7 +284,7 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
         if shared:
             _shared_events(db, history, _native.CatalogReader(str(root)), seeds, shared, generations)
         else:
-            _events(db, history, prompt, length, additional, simplified=simplified, optional=optional)
+            _events(db, history, prompt, length, additional, simplified=simplified, optional=optional, loop=loop)
         torch.manual_seed(321)
         learner = learning.Learner("cpu")
         search = random.Random(321)
@@ -314,6 +318,8 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
                           qualification_membership=audits, admission_order=order, learner=model, rng=rng,
                           catalog_order_cursor=(entry, 0, n - 1), pending_search=pending, best_visible={},
                           random_proposals=observer.snapshot())
+            if n == generations and customize:
+                customize(db, bundle)
             filename, checkpoint = _write_bundle(path, bundle)
             weights = learning.compact_weights_digest(model)
             counts = dict(save_generation=n, model_version=n, training_metrics=dict(optimizer_steps=n),

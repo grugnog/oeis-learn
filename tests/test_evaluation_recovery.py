@@ -368,7 +368,7 @@ def test_semantic_fallback_and_elapsed_clock(catalog, tmp_path, monkeypatch, cap
         (marker.parent / f"{3:016}-{hashlib.sha256(raw).hexdigest()}.commit").write_bytes(raw)
     from oeis_learn import migration
     with pytest.raises(ValueError, match="recover the damaged"):
-        migration.migrate(dest, root, tmp_path / "epoch")
+        migration._convert(dest, root, tmp_path / "epoch")
     with closing(Run(root, dest, "cpu", **options)) as run:
         assert run.archive.generation == 1
         assert len(run.archive.rejected) == 2
@@ -492,17 +492,17 @@ def test_draining_recovered_work_before_migration(catalog, tmp_path, monkeypatch
         assert session.claim()
         assert session.ledger.pending() == 3
         run.save()
-    blocked = migration.migrate(path, root, target)
+    blocked = migration._convert(path, root, target)
     assert blocked["pending"]["blockers"]["drain_work_items"] == 3
     monkeypatch.setattr(signal, "signal", lambda *args: None)
     args = ["run", "--catalog", str(root), "--state", str(path), "--device", "cpu",
             "--drain", "--fast-workers", "1", "--solver-workers", "1", "--check-workers", "1"]
     assert cli.main(args) == 0
-    assert migration.migrate(path, root, target)["pending"]["blockers"]["drain_work_items"] == 1
+    assert migration._convert(path, root, target)["pending"]["blockers"]["drain_work_items"] == 1
     assert cli.main([*args, "--retry-verification"]) == 0
-    preview = migration.migrate(path, root, target)
+    preview = migration._convert(path, root, target)
     assert not preview["pending"]["blockers"]
-    migration.migrate(path, root, target, preview["digest"])
+    migration._convert(path, root, target, preview["digest"])
     for folder in (target, path):
         with closing(Run(root, folder, "cpu", **workers)) as run:
             assert not run.archive.ledger.pending() and not run.submitted

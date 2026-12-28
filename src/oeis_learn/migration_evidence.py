@@ -3,6 +3,7 @@
 from contextlib import closing
 import hashlib
 import json
+import os
 from functools import partial
 from pathlib import Path
 import re
@@ -15,12 +16,19 @@ from .migration_io import AuditWriter, locked_directory, write_marker
 from .tested import encode
 
 
-def _selection(history, ordinal):
+def _selection(history, ordinal, binding=None):
     # These fields are the SQL predicates for review and rewrite quarantine.
     if history is None:
         return None
-    return dict(evidence_ordinal=ordinal, version=history.get("version"), trace=history.get("trace"),
-                original=True if history.get("original") is not None else None)
+    original = history.get("original")
+    saved = dict(evidence_ordinal=ordinal, version=history.get("version"), trace=history.get("trace"),
+                 original=True if original is not None else None)
+    # An empty trace alone cannot prove which fitted program was selected.
+    # Persist the same premise as retained.with_lineage for donor reads only.
+    if binding and original and saved["trace"] == [] and all(
+            original[k] == binding[k] for k in ("structure", "assignment")):
+        saved["refit"] = False
+    return saved
 
 
 def projection(data, ordinal):
@@ -37,24 +45,23 @@ def projection(data, ordinal):
 class Publication(AuditWriter):
     """Keep review positions and publication links in the evidence transaction."""
 
-    def __init__(self, db, target, progress):
+    def __init__(self, db, target, progress, owner):
         self.activation = target.publisher.epoch > 1
         super().__init__(db, append=not self.activation, progress=progress)
         self.publisher = publication.Publisher(db, target.snapshot, epoch=target.publisher.epoch,
                                                count=partial(count_evaluations, db))
         self.totals = migration.AuditTotals()
-        self.through = self.generation = self.commits = 0
+        self.totals.decisions = _native.MigrationDecisions()
+        self.through = self.generation = self.commits = self.receipts = 0
         self.verify_through = None
-        self.previous = ""
+        self.previous = hashlib.sha256(encode(owner)).hexdigest()
+        self.counters = bytes.fromhex(owner["initial"])
+        self.limits = [0] * len(_native.publication_limits(db))
+        self.independent = db is target.db
+        if bytes(_native.publication_static(db)).hex() != owner["inherited"]:
+            raise ValueError("changed inherited publication or repair queue")
 
-    def start(self):
-        compact.enable_active(self.db)
-        _native.install_occurrences(self.db)
-        self.db.execute("""CREATE TABLE migration_cut(
-            ordinal INTEGER PRIMARY KEY, chain BLOB, decisions TEXT, generation INTEGER,
-            appending INTEGER CHECK(appending IN (0,1)), counters BLOB, seal TEXT) STRICT""")
-
-    def selection(self, history, proposal, identity):
+    def selection(self, history, proposal, identity, binding):
         # Multiple recipients of one origin share the first reusable selection.
         first = self.totals.count + 1
         if self.activation:
@@ -62,19 +69,19 @@ class Publication(AuditWriter):
                 JOIN evidence_occurrences o ON o.ordinal=k.owner WHERE k.id=?""", (proposal,)).fetchone()
             if old:
                 first, identity = old
-        return first, encode(_selection(history, 0)).decode(), identity
+        return first, encode(_selection(history, 0, binding)).decode(), identity
 
     def add_occurrence(self, fields, link, audit):
         index = next(self.index)
         ordinal = self.totals.count+1
-        if (index[0] != ordinal or index[1].hex() != fields[0] or index[2:9] != fields[1:8]
-                or (link and (index[13].hex() != link[1] or link[2] != fields[0]))):
+        if (index.ordinal != ordinal or index.identity.hex() != fields[0] or index[2:9] != fields[1:8]
+                or (link and (index.proposal.hex() != link[1] or link[2] != fields[0]))):
             raise ValueError("out-of-order occurrence")
         # fields[8] is canonical ASCII JSON. Project from its source instead
         # of decoding the entire checked position list for a few SQL fields.
         size = len(fields[8])
-        self.progress.check("audit_rows", migration_capacity.write_budget(size))
-        _native.record_occurrence(self.db, index[:5], index[5:11], index[11:],
+        self.progress.debit("audit_rows", size)
+        _native.record_occurrence(self.db, index.key, index.decision, index.references,
                                   encode(projection(audit, 0)).decode(), size)
 
     def publish_group(self, records, proofs, index):
@@ -84,15 +91,15 @@ class Publication(AuditWriter):
         if next(self.index, None) is not None:
             raise ValueError("missing occurrence")
 
-    def _counters(self):
-        return encode(dict(self.db.execute("SELECT key,n FROM evaluation_counts ORDER BY key")))
-
-    def _seal(self, ordinal, chain, generation, appending, counters):
-        sql = _native.publication_chunk(self.db, self.through, ordinal, self.generation, generation)
+    def _seal(self, ordinal, chain, decisions, generation, appending, counters, summary, checkpoint, limits):
+        # SQL ranges contain actual typed rows, including the compressed
+        # dictionary and block bytes, not just pointers or declared digests.
+        bounds = json.loads(limits)
+        sql = _native.publication_chunk(self.db, self.limits, bounds)
         cut = encode([self.previous, self.through, ordinal, self.generation, generation,
-                      self.totals.report(), appending, json.loads(counters)])
-        self.previous = hashlib.sha256(b"migration/cut/v1" + chain + bytes(sql) + cut).hexdigest()
-        self.through, self.generation = ordinal, generation
+                      appending, decisions, counters.hex(), summary.hex(), checkpoint.hex(), limits.hex()])
+        self.previous = hashlib.sha256(b"migration/cut/v2" + chain + bytes(sql) + cut).hexdigest()
+        self.through, self.generation, self.limits, self.counters = ordinal, generation, bounds, counters
         self.commits += 1
         return self.previous
 
@@ -100,80 +107,105 @@ class Publication(AuditWriter):
         self.flush()
         if ordinal != self.totals.count:
             raise ValueError("out-of-order publication")
-        generation, appending, counters = self.publisher.generation, int(self.append), self._counters()
-        seal = self._seal(ordinal, chain, generation, appending, counters)
-        self.db.execute("INSERT INTO migration_cut VALUES(?,?,?,?,?,?,?)",
-                        (ordinal, chain, self.totals.decisions.hexdigest(), generation, appending, counters, seal))
+        fields = (ordinal, chain, self.totals.decisions.hexdigest(), self.publisher.generation,
+                  int(self.append), bytes(_native.publication_counters(self.db)), encode(self.totals.report()),
+                  bytes(self.totals.decisions.checkpoint()), encode(_native.publication_limits(self.db)))
+        self.db.execute("INSERT INTO migration_cut VALUES(?,?,?,?,?,?,?,?,?,?)", (*fields, self._seal(*fields)))
 
-    def check_boundary(self, ordinal, chain):
-        row = self.db.execute("""SELECT chain,decisions,generation,appending,counters,seal
-                               FROM migration_cut WHERE ordinal=?""", (ordinal,)).fetchone()
-        if row is None or row[:2] != (chain, self.totals.decisions.hexdigest()):
-            raise ValueError("changed publication cut")
-        if row[5] != self._seal(ordinal, chain, *row[2:5]):
-            raise ValueError("changed publication seal")
-        self.append = bool(row[3])
-        # Both restart and independent verification can take hours. Only
-        # report a whole checked commit, never the unverified read position.
+    def check_boundary(self, ordinal, chain, *, restore=False):
+        row = self.db.execute("SELECT * FROM migration_cut WHERE ordinal=?", (ordinal,)).fetchone()
+        if row is None or row[1] != chain or row[-1] != self._seal(*row[:-1]):
+            raise ValueError("changed publication cut or seal")
+        if restore:
+            # Only after checking the range and chain may a checkpoint
+            # continue the legacy digest. The independent copy starts empty.
+            report = json.loads(row[6])
+            self.totals.count, self.totals.pairs = ordinal, report["compatible_prefix_pairs"]
+            self.totals.reasons.clear()
+            self.totals.reasons.update(report["reasons"])
+            self.totals.statuses.clear()
+            self.totals.statuses.update(report["classification"])
+            self.totals.decisions = _native.MigrationDecisions(row[7])
+        if (row[2] != self.totals.decisions.hexdigest() or row[6] != encode(self.totals.report())
+                or row[7] != bytes(self.totals.decisions.checkpoint())):
+            raise ValueError("changed publication decisions")
+        self.append = bool(row[4])
         if self.progress.enabled:
             if self.verify_through is None:
                 self.verify_through, = self.db.execute("SELECT max(ordinal) FROM migration_cut").fetchone()
             self.progress.update(ordinal, self.verify_through, final=ordinal == self.verify_through)
 
-    def recover(self, record, ordinal):
-        """Check the prefix against the decoded evidence, without repeating qualification."""
-        key, data, result, prepared = record
-        saved = self.db.execute("SELECT * FROM historical_audits WHERE ordinal=?", (ordinal,)).fetchone()
-        if not saved:
-            raise ValueError("missing committed publication")
-        fields, audit = migration._audit_fields(key, data, result, saved[9])
-        small = encode(projection(audit, ordinal)).decode()
-        if saved != (*fields[:8], small, fields[9], ordinal, len(fields[8]), ordinal):
-            raise ValueError("changed committed audit")
-        if prepared is not None:
-            batch, proposal = prepared
-            try:
-                _, offers, _ = self.db.publication_tables()
-                link = self.db.execute(f"""SELECT a.verdict,p.id,p.evaluation,p.data,
-                    (SELECT history FROM selection_history WHERE proposal=?) FROM attested_links a
-                    JOIN {offers} p ON p.id=a.proposal
-                    WHERE a.proposal=?1 AND a.audit=?2 AND a.verdict=?3""",
-                    (proposal, key[0], saved[9])).fetchone()
-                receipt, _ = self.publisher.verified_receipt(saved[9])
-            except ValueError as exc:
-                raise ValueError(f"invalid active publication at occurrence {ordinal}") from exc
-            first = ordinal
-            if self.activation:
-                first, = self.db.execute("""SELECT min(ordinal) FROM audit_events
-                    WHERE owner=(SELECT owner FROM proposal_keys WHERE id=?)""", (proposal,)).fetchone()
-            if link != (saved[9], proposal, batch["evaluation"], encode(batch["proposals"][0]).decode(),
-                        encode(_selection(data["history"], first)).decode()):
-                raise ValueError("changed committed attestation")
-            if (receipt["entry"] != key[2] or receipt["evaluation"] != batch["evaluation"]
-                    or encode(receipt["binding"]) != encode(batch["binding"])):
-                raise ValueError("changed committed recipient")
-        self.totals.add(fields)
+    def recover(self, records, first):
+        """Check a byte-bounded group in ordinal order, independently of the writer."""
+        expected, audits = [], []
+        for i, (record, _, _) in enumerate(records, first):
+            key, data, result, prepared = record
+            fields, audit = migration._audit_fields(key, data, result, None)
+            small = encode(projection(audit, 0)).decode()
+            audits.append(fields)
+            selected = None
+            if prepared is not None:
+                batch, proposal = prepared
+                try:
+                    revision, rules, fuel, inputs = store._validate(record, self, detached=True)
+                    receipt, = inputs
+                except ValueError as exc:
+                    raise ValueError(f"invalid active publication at occurrence {i}") from exc
+                offer = (proposal, batch["evaluation"], encode(batch["proposals"][0]).decode(),
+                         encode(_selection(data["history"], 0, data["binding"])).decode())
+                binding = (encode(batch["binding"]).decode(), batch["policy"], encode(rules).decode(),
+                           revision, fuel)
+                selected = offer, binding, receipt
+            expected.append((key, (*fields[4:8], small, len(fields[8])), selected))
+        verdicts, checked = _native.recover_publication(self.db, first, expected)
+        self.receipts += checked
+        for fields, verdict in zip(audits, verdicts, strict=True):
+            self.totals.add((*fields[:-1], verdict))
 
     def validate_cut(self, ordinal):
         if (not self.db.compact_publication() or self.through != ordinal or self.generation != self.publisher.generation
                 or self.db.execute("SELECT count(*) FROM migration_cut").fetchone() != (self.commits,)
-                or ordinal and self.db.execute("SELECT counters FROM migration_cut WHERE ordinal=?",
-                                               (ordinal,)).fetchone() != (self._counters(),)):
+                or self.counters != bytes(_native.publication_counters(self.db))):
             raise ValueError("changed publication cut")
+        _native.check_publication_limits(self.db, self.limits)
         links = offers = self.totals.statuses["reusable"]
         if self.activation:
-            offers, = self.db.execute("""SELECT count(DISTINCT owner) FROM audit_events
-                                        WHERE owner IS NOT NULL""").fetchone()
+            offers, = self.db.execute("""SELECT count(*) FROM audit_events WHERE owner=ordinal""").fetchone()
         for table, expected in (("historical_audits", ordinal), ("attested_links", links),
                                 ("fitted_proposals", offers), ("selection_history", offers)):
             if self.db.execute(f"SELECT count(*) FROM {table}").fetchone() != (expected,):
                 raise ValueError("unexpected committed publication rows")
-        self.publisher.verify()
+        if self.independent:
+            if (self.receipts,) != self.db.execute("SELECT count(*) FROM recipient_verdicts").fetchone():
+                raise ValueError("changed recipient suppliers")
+            if migration._has(self.db, "verdict_supplements"):
+                for verdict, in self.db.execute("SELECT DISTINCT verdict FROM verdict_supplements ORDER BY verdict"):
+                    self.publisher.verified_receipt(verdict)
+            self.publisher.verify()
+        elif _native.training_seal(self.db, scope="membership") != _native.training_seal(self.db, scope="rebuild"):
+            raise ValueError("changed current membership")
+
+
+def _initialize(db, pins, layout):
+    # Publish the empty cut with its owner. Even a crash before the very
+    # first event now has an authenticated schema, counters and repair queue.
+    db.execute("PRAGMA synchronous=FULL")
+    with compact.publication_transaction(db):
+        _native.create_evidence_store(db)
+        compact.enable_active(db)
+        _native.install_occurrences(db)
+        db.execute("""CREATE TABLE migration_cut(
+            ordinal INTEGER PRIMARY KEY, chain BLOB NOT NULL, decisions TEXT NOT NULL, generation INTEGER NOT NULL,
+            appending INTEGER NOT NULL CHECK(appending IN (0,1)), counters BLOB NOT NULL, summary BLOB NOT NULL,
+            checkpoint BLOB NOT NULL, bounds BLOB NOT NULL, seal TEXT NOT NULL) STRICT""")
+        db.execute("INSERT INTO evidence_session VALUES(1,?,?,?,0)", (store.DOMAIN, pins, layout))
+    return dict(initial=bytes(_native.publication_counters(db)).hex(),
+                inherited=bytes(_native.publication_static(db)).hex())
 
 
 def _owned(root):
     for path in root.iterdir():
-        if (not re.fullmatch(r"owner|work\.sqlite(?:-wal|-shm|-journal)?|events-[0-9]{16}\.parquet|\.segment\.tmp",
+        if (not re.fullmatch(r"owner|ready|\.ready\.tmp|work\.sqlite(?:-wal|-shm|-journal)?|events-[0-9]{16}\.parquet|\.segment\.tmp",
                              path.name)
                 or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1):
             raise ValueError("unexpected private stage contents")
@@ -186,13 +218,15 @@ def build(source, target, stage, context, settings, progress, workers, resume, f
     location(root, source, target.catalog, Path(context["destination"]), creating=not resume)
     pins = encode(dict(source=source.receipt, assets=source.assets, policy=target.configuration,
                        **context, **settings))
-    owner = dict(domain="migration/private/v2", pins=hashlib.sha256(pins).hexdigest())
+    owner = dict(domain="migration/private/v3", pins=hashlib.sha256(pins).hexdigest())
     image = root/"work.sqlite"
     if not resume:
         with tempfile.TemporaryDirectory(dir=stage.parent) as folder:
             fresh = Path(folder)
             target.db.backup_to(fresh/image.name)
-            write_marker(fresh/"owner", owner)
+            with closing(_native.Store(fresh/image.name)) as private:
+                initial = _initialize(private, pins, settings["layout"])
+            write_marker(fresh/"owner", dict(owner, **initial))
             state.fsync_directory(fresh)
             with locked_directory(stage.parent):
                 if root.exists() or root.is_symlink():
@@ -202,49 +236,97 @@ def build(source, target, stage, context, settings, progress, workers, resume, f
     stack.enter_context(locked_directory(root))
     progress.scratch = root
     _owned(root)
-    if not image.is_file() or (root/"owner").read_bytes() != encode(owner):
+    saved = json.loads((root/"owner").read_bytes())
+    if (not image.is_file() or not isinstance(saved, dict) or set(saved) != {*owner, "initial", "inherited"}
+            or any(saved[k] != v for k, v in owner.items())):
         raise ValueError("changed private stage pins")
+    # Re-derive the empty cut on the fresh catalog, including inherited
+    # quarantine and repairs. A changed owner cannot vouch for changed rows.
+    # restore_from below replaces this disposable target image in full.
+    if resume and saved != dict(owner, **_initialize(target.db, pins, settings["layout"])):
+        raise ValueError("changed private stage initial cut")
+    ready = root/"ready"
+    verified = ready.exists()
+    if verified:
+        progress.begin("checking_verified_publication")
+        marker = json.loads(ready.read_bytes())
+        payload = marker["payload"]
+        if (marker["digest"] != hashlib.sha256(encode(payload)).hexdigest()
+                or payload["owner"] != saved):
+            raise ValueError("changed publication verification receipt")
+        report, history = payload["report"], payload["history"]
+        if (report.get("layout") != settings["layout"] or report.get("pins") != owner["pins"]
+                or report.get("shard_groups") != settings["shard_groups"]
+                or report.get("domain") != store.DOMAIN or report.get("events") != history.get("events")
+                or report.get("classification") != history.get("classification")
+                or report.get("shards") != len(report["files"])):
+            raise ValueError("changed verified publication summary")
     with closing(_native.Store(image)) as db, evidence.binding_cache():
         db.execute("PRAGMA synchronous=FULL")
-        sink = Publication(db, target, progress)
-        initialized = migration._has(db, "evidence_session")
-        report = store._build(db, root, source, target, pins, settings["layout"], settings["rows"],
-                              settings["shard_groups"], fault, initialized, progress,
-                              sink=sink, workers=workers or 1)
+        if verified:
+            last = db.execute("""SELECT ordinal,lower(hex(chain)),summary,seal FROM migration_cut
+                                 ORDER BY ordinal DESC LIMIT 1""").fetchone()
+            expected = (report["events"], report["chain"], encode(history), report["publication"])
+            if not last:
+                empty = migration.AuditTotals().report()
+                last = 0, owner["pins"], encode(empty), hashlib.sha256(encode(saved)).hexdigest()
+            if last != expected:
+                raise ValueError("changed verified publication cut")
+        else:
+            sink = Publication(db, target, progress, saved)
+            report = store._build(db, root, source, target, pins, settings["layout"], settings["rows"],
+                                  settings["shard_groups"], fault, resume, progress,
+                                  sink=sink, workers=workers or 1)
         names = list(store._paths(report["layout"], report["shards"]))[1:]
         if {path.name for path in root.glob("*.parquet")} != set(names):
             raise ValueError("unexpected private segment outside committed range")
-        report["files"] = store._inventory(root, names)
-        progress.check("finalize_evidence", migration_capacity.image_size(db))
-        target.db.restore_from(db)
-    # Re-open the independent copy under the target's normal publisher.
-    # Verify cold records against the source and hot decisions before sealing.
-    progress.begin("verify_publication", events=0, total_events=report["events"], last_committed_ordinal=report["events"])
-    check = Publication(target.db, target, progress)
-    originals = store._inputs(source, target)
-    # Use a fresh, bounded cache for this independent pass. No validation
-    # result from preparation may carry over to the copied publication.
-    with evidence.binding_cache():
-        total, blocks, chain = store._verify(target.db, root, report["layout"], pins, report["shard_groups"],
-                                             inputs=originals, target=target, sink=check)
-    check.validate_cut(total)
-    if (next(originals, None) is not None or check.previous != sink.previous
-            or (total, blocks, chain.hex()) != (report["events"], report["blocks"], report["chain"])):
-        raise ValueError("inconsistent independent publication")
-    report["publication"] = check.previous
-    with compact.publication_transaction(target.db):
-        target.db.execute("DROP TABLE migration_cut")
-        target.db.execute("CREATE TABLE evidence_inventory(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB)")
-        target.db.execute("INSERT INTO evidence_inventory VALUES(1,?)", (encode(report),))
+        files = store._inventory(root, names)
+        if verified and files != report["files"]:
+            raise ValueError("changed verified publication files")
+        report["files"] = files
+        total = sum(size for size, _ in files.values())
+        if not verified and total != progress.scratch_shards:
+            raise ValueError("unreconciled private shard sizes")
+        progress.scratch_shards = total
+        if not verified:
+            progress.check("finalize_evidence", 2*migration_capacity.image_size(db))
+            progress.begin("copy_publication")
+            target.db.restore_from(db)
+    if not verified:
+        history = sink.totals.report()
+        progress.begin("verify_publication", events=0, total_events=report["events"],
+                       last_committed_ordinal=report["events"])
+        check = Publication(target.db, target, progress, saved)
+        originals = store._inputs(source, target)
+        with evidence.binding_cache():
+            total, blocks, chain = store._verify(target.db, root, report["layout"], pins, report["shard_groups"],
+                                                 inputs=originals, target=target, sink=check)
+        check.validate_cut(total)
+        if (next(originals, None) is not None or check.previous != sink.previous
+                or (total, blocks, chain.hex()) != (report["events"], report["blocks"], report["chain"])):
+            raise ValueError("inconsistent independent publication")
+        from .evidence_snapshots import imported_seal
+
+        report.update(publication=check.previous, imported=imported_seal(target.db))
+        payload = dict(owner=saved, image=bytes(_native.maintenance_digest(target.db)).hex(),
+                       report=report, history=history)
+        temp = root/".ready.tmp"
+        temp.unlink(missing_ok=True)
+        write_marker(temp, dict(payload=payload, digest=hashlib.sha256(encode(payload)).hexdigest()))
+        os.replace(temp, ready)
+        state.fsync_directory(root)
+        fault("verified_publication")
     if names:
         shards = target.root/"shards"
         shards.mkdir()
+        progress.shard_bytes = 0
         for name in names:
             progress.check("copy_shard", report["files"][name][0])
             shutil.copyfile(root/name, shards/name)
+            progress.shard_bytes += report["files"][name][0]
         if store._inventory(shards, names) != report["files"]:
             raise ValueError("changed staged shards")
-    return sink.totals.report(), report, root
+    return history, report, root
 
 
 def discard(root):

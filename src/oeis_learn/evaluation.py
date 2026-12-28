@@ -429,7 +429,7 @@ class _ArchiveSession:
     def _recovering(self):
         # Training can recover only an acknowledged pair of work and learner.
         # Decide under the publisher lock, including on the very first start.
-        restore = bool(self.points._records())
+        restore = self.points.initialized()
         if not restore:
             tails = [self.root / ("current.sqlite" + suffix) for suffix in ("", "-wal", "-shm", "-journal")]
             if any(p.exists() for p in tails):
@@ -454,6 +454,8 @@ class _ArchiveSession:
         index_start = time.monotonic_ns() if detailed else None
         self.root = Path(root)
         self.catalog = Path(catalog)
+        from .evidence_parquet import require_for
+        require_for(self.root)
         ensure_durable_directory(self.root)
         execution_bytes = self.execution_target
         self.saved = None
@@ -1175,8 +1177,7 @@ class CurrentArchive(_ArchiveSession):
         return retained.live_donor_parent(self.view, self.db, entry, structure, self.points.evidence)
 
     def publish(self, bundle, progress, elapsed, *, reuse_learner=False):
-        records = self.points._records()
-        n = int(records[0].name[:16]) + 1 if records else 1
+        n = self.points.next_generation()
         observer = bundle.get("random_proposals") or {}
         if "template_method" in observer or "template_variety" in observer:
             # The owner just froze both the snapshot and the summary. Do

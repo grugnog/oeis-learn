@@ -1275,11 +1275,11 @@ def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_pat
     from copy import deepcopy
     import hashlib
     import json
-    from scripts.compare_storage import REFERENCE, release_record, required_gates
+    from scripts.compare_storage import GATE_RESULTS, REFERENCE, release_record, required_gates
 
     spec = dict(reference=REFERENCE, builds=dict(importer="a"*40, observer="b"*40, combined="c"*40),
                 native_import=True, targets=dict(cpu="1"*64, hip="2"*64))
-    approval = direct_release(spec)
+    approval = direct_release(tmp_path, spec)
     blob = json.dumps(approval).encode()
     key = hashlib.sha256(blob).hexdigest()
     direct = tmp_path / f"{key}.json"
@@ -1296,16 +1296,22 @@ def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_pat
         return release_record(tmp_path)
 
     def bind(component, target, gate, decision="within margin", measurements=None):
+        work = hashlib.sha256(f"{target}/{gate}".encode()).hexdigest()
+        outcomes = {key: 1.0 for key in GATE_RESULTS[gate]}
+        raw = _proof(tmp_path, dict(build=spec["builds"][component], study=spec["targets"][target],
+                                    gate=gate, work=work, observations=[outcomes]))
+        result = dict(work=work, outcomes=outcomes, raw=[raw], provenance="frozen replay",
+                      exclusions=[], limits="frozen contract", uncertainty="reviewed pair bounds", findings=[])
         report = dict(scope=spec, target=target, component=component, gate=gate,
-                      decision=decision, measurements={"cut": "private-reviewed-evidence"})
+                      decision=decision, measurements=result)
         if gate == "mature_reads":
-            report["measurements"] = read_evidence if measurements is None else measurements
-        if component in ("combined", "live") and gate in ("save_restore", "parity"):
-            report["measurements"]["retention"] = retention_evidence(spec["builds"][component])
+            result.update(read_evidence if measurements is None else measurements)
+        if component in ("combined", "live") and gate in ("portable_recovery", "parity"):
+            result["retention"] = retention_evidence(spec["builds"][component])
         if gate == "install_time":
             value = .98 if decision == "improved" else 1.
-            report["measurements"] = dict(calibration=False, metric="import", pairs=12, draws=10000,
-                                          seed=10, orders=[value, value], lower=value, upper=value)
+            result.update(calibration=False, metric="import", pairs=12, draws=10000,
+                          seed=10, orders=[value, value], lower=value, upper=value)
         blob = json.dumps(report).encode()
         key = hashlib.sha256(blob).hexdigest()
         (tmp_path/f"{key}.json").write_bytes(blob)
@@ -1328,7 +1334,34 @@ def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_pat
         for target in spec["targets"]:
             add(component, target, "install_time", "improved")
     result = verdict()
-    assert not result["keep_reference"]
+    assert not result["keep_reference"] and result["review_complete"]
+    assert not result["deployment_approved"]
+
+    def reject(gate, change):
+        entry = ledger["history"][f"combined/hip/{gate}"][0]
+        good = entry["report"]
+        damaged = json.loads((tmp_path / (good+".json")).read_text())
+        change(damaged["measurements"])
+        entry["report"] = _proof(tmp_path, damaged)
+        result = verdict()
+        assert result["keep_reference"] and not result["review_complete"]
+        assert not result["deployment_approved"]
+        entry["report"] = good
+
+    for gate in required_gates(spec, "combined"):
+        reject(gate, lambda m: (m.clear(), m.update(cut="private-reviewed-evidence")))
+    reject("portable_recovery", lambda m: m.pop("retention"))
+    reject("parity", lambda m: m.pop("retention"))
+    reject("equal_work", lambda m: m.update(work="8"*64))
+    reject("equal_work", lambda m: m["outcomes"].pop("save"))
+    reject("save_restore", lambda m: m["outcomes"].pop("restore"))
+    reject("calibration", lambda m: m.update(findings=["T022 late rate control unresolved"]))
+    reject("live_rates", lambda m: m["outcomes"].pop("late_checks_hour"))
+    reject("cpu", lambda m: m.update(raw=[_proof(tmp_path, {"pass": True})]))
+    for field in ("limits", "provenance", "exclusions", "uncertainty", "raw"):
+        reject("peak", lambda m: m.pop(field))
+    for index in (0, 1):
+        reject("install_time", lambda m: m["orders"].__setitem__(index, 1.01))
     reads = result["components"]["combined"]["mature_reads"]["hip"]
     assert reads["training"]["candidate"]["point"] == 0
     assert reads["comparison"]["read/100"]["donor_warm"]["orders"] == [2., .5]
@@ -1370,7 +1403,7 @@ def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_pat
     assert verdict()["keep_reference"]
     entry[-1].update(fix="measured reserve", response="retest permitted")
     assert not verdict()["keep_reference"]
-    ledger["findings"] = ["unresolved"]
+    ledger["findings"] = ["T022 control costs and tails remain unresolved"]
     assert verdict()["keep_reference"]
     ledger["findings"] = []
     (tmp_path / (prior["report"]+".json")).write_text('{"pass":true}')
@@ -1432,7 +1465,45 @@ def test_state_sampler_excludes_diagnostics_and_accounts_unlinked_files(tmp_path
             assert sample_state(state, os.getpid(), {})[:3] == (expected, 0, expected)
 
 
-def direct_case(n=401000, layout="sqlite"):
+def _proof(directory, record):
+    import hashlib
+    import json
+    raw = json.dumps(record).encode()
+    key = hashlib.sha256(raw).hexdigest()
+    (directory / f"{key}.json").write_bytes(raw)
+    return key
+
+
+def _bind_cut(directory, case):
+    src, dst = case["source"], case["target"]
+    n = src["graph"]["events"]
+    base = dict(source_inventory=src["inventory"], target_root=dst["target_root"], build=dst["build"])
+    shards = []
+    for item in dst["files"]:
+        if item["role"] == "segment":
+            shards.append(dict(sha256=item["sha256"], first=1, records=n))
+
+    def proof(kind, **data):
+        return _proof(directory, dict(kind=kind, **base, **data))
+
+    refs = {
+        "manifest": proof("manifest", files=dst["files"], layout=dst["layout"], shards=shards),
+        "exports": proof("exports", events=n, source=src["graph"]["order"], target=dst["order"],
+                         decisions="6"*64),
+        "peaks": proof("peaks", devices=case["devices"], included=["installation", "cold_restore", "next_save"]),
+    }
+    for arm, layout, revision in (("source", "format6", src["producer"]), ("target", dst["layout"], dst["build"])):
+        refs[arm] = proof(arm, layout=layout, revision=revision, events=0,
+                          files=[dict(role="archive" if arm == "source" else "active",
+                                      sha256="9"*64, allocated=case["fixed"][arm])])
+    if case["facts"]:
+        refs["facts"] = proof("facts", facts=case["facts"], decisions="6"*64, method="objects",
+                              encoding="7"*64, attribution="8"*64)
+    case["evidence"] = refs
+    return case
+
+
+def direct_case(directory, n=401000, layout="sqlite", build="a"*40):
     from scripts.profile_storage import fingerprint
 
     def file(role, size, inode):
@@ -1444,32 +1515,38 @@ def direct_case(n=401000, layout="sqlite"):
                period="exact", templates=9, template_digest="3"*64, training_seal="4"*64,
                files=[file("archive", 9600, 1), file("lineage", 600, 2)])
     src["inventory"] = fingerprint(src)
-    dst = dict(format=10, layout=layout, source=src["source"], source_inventory=src["inventory"],
+    dst = dict(format=10, layout=layout, build=build, source=src["source"], source_inventory=src["inventory"],
                route=["format6", "direct", "installed"], order=graph["order"], events=n,
                policy="target", period="exact", templates=9, template_digest=src["template_digest"],
                files=[file("active", 10500, 3), file("manifest", 100, 4)], indexes=True, direct=True, target_root="5"*64)
-    return dict(source=src, target=dst, fixed=dict(source=200, target=100),
+    if layout == "parquet":
+        dst["files"].append(file("segment", 100, 5))
+        dst["files"][0].update(allocated=10400, length=10400)
+    case = dict(source=src, target=dst, fixed=dict(source=200, target=100),
+                review=dict(proofs="verified", attribution="verified", findings=[], uncertainty="block allocation",
+                            raw_increase="additional coverage"),
                 facts=[dict(kind="coverage", root="5"*64, digest="a"*64, encoded=600, allocated=500)],
                 devices=[dict(device=0, free=40000, reserve=5000, peak=35000, next_save=34000)])
+    return _bind_cut(directory, case)
 
 
-def test_direct_accounting_checks_both_ratios_and_peak_without_a_discount():
+def test_direct_accounting_checks_both_ratios_and_peak_without_a_discount(tmp_path):
     from scripts.compare_storage import direct_storage
-    case = direct_case()
-    verdict = direct_storage(case)
+    case = direct_case(tmp_path)
+    verdict = direct_storage(case, tmp_path)
     assert verdict["decision"] == "within margin"
     assert (verdict["raw"], verdict["adjusted"], verdict["extra"]) == (1.05, 1., 500)
     assert verdict["margins"] == [0]
     case["devices"][0]["next_save"] += 2000
-    assert direct_storage(case)["decision"] == "regression"
+    assert direct_storage(_bind_cut(tmp_path, case), tmp_path)["decision"] == "regression"
     case["devices"][0]["next_save"] -= 2000
     case["facts"][0]["encoded"] = 499
-    assert direct_storage(case)["decision"] == "regression"
+    assert direct_storage(_bind_cut(tmp_path, case), tmp_path)["decision"] == "regression"
     case["facts"] = []
-    assert direct_storage(case)["decision"] == "regression"
+    assert direct_storage(_bind_cut(tmp_path, case), tmp_path)["decision"] == "regression"
 
 
-def test_direct_accounting_rejects_unmatched_or_unverified_costs():
+def test_direct_accounting_rejects_unmatched_or_unverified_costs(tmp_path):
     from scripts.compare_storage import direct_storage
     for change in (
         lambda r: r["source"].update(format=8),
@@ -1497,31 +1574,74 @@ def test_direct_accounting_rejects_unmatched_or_unverified_costs():
         lambda r: r["devices"].clear(),
         lambda r: r["fixed"].update(source=-5),
         lambda r: r["fixed"].update(target=10**20),
+        lambda r: r["review"].update(attribution="unverified"),
+        lambda r: r["review"].update(findings=["unexplained shortage"]),
+        lambda r: r["review"].pop("raw_increase"),
+        lambda r: r["devices"][0].update(peak=0),
+        lambda r: r["facts"][0].update(encoded=601),
     ):
-        case = direct_case()
+        case = direct_case(tmp_path)
         change(case)
-        assert direct_storage(case)["decision"] == "inconclusive"
+        assert direct_storage(case, tmp_path)["decision"] == "inconclusive"
 
 
-def direct_release(scope):
+def test_direct_receipts_reject_changed_and_placeholder_proofs(tmp_path):
+    import json
+    from scripts.compare_storage import direct_storage
+
+    case = direct_case(tmp_path)
+    case["facts"] = []
+    _bind_cut(tmp_path, case)
+    assert direct_storage(case, tmp_path)["extra"] == 0
+    case["fixed"]["target"] = 600
+    assert direct_storage(case, tmp_path)["decision"] == "inconclusive"
+
+    for key in ("source", "target", "manifest", "exports", "peaks", "facts"):
+        case = direct_case(tmp_path)
+        digest = case["evidence"].pop(key)
+        assert direct_storage(case, tmp_path)["decision"] == "inconclusive"
+        case["evidence"][key] = _proof(tmp_path, {"pass": True})
+        assert direct_storage(case, tmp_path)["decision"] == "inconclusive"
+        case["evidence"][key] = digest
+        path = tmp_path / (digest + ".json")
+        path.write_bytes(path.read_bytes()+b" ")
+        assert direct_storage(case, tmp_path)["decision"] == "inconclusive"
+
+    case = direct_case(tmp_path, 128, "parquet")
+    assert direct_storage(case, tmp_path)["decision"] == "within margin"
+    manifest = json.loads((tmp_path / (case["evidence"]["manifest"]+".json")).read_bytes())
+    manifest["shards"][0]["records"] = 127
+    case["evidence"]["manifest"] = _proof(tmp_path, manifest)
+    assert direct_storage(case, tmp_path)["decision"] == "inconclusive"
+    case["target"]["files"][-1].update(length=1, allocated=1)
+    assert direct_storage(_bind_cut(tmp_path, case), tmp_path)["decision"] == "inconclusive"
+
+
+def direct_release(directory, scope):
+    def cut(n):
+        return direct_case(directory, n, build=scope["builds"]["importer"])
+    full = cut(29970545)
+    proofs = {kind: _proof(directory, dict(kind=kind, source_inventory=full["source"]["inventory"],
+                                           build=scope["builds"]["importer"], outcome="verified"))
+              for kind in ("direct", "recovery", "order", "rollback")}
     return dict(version=2, build=scope["builds"]["importer"], combined=scope["builds"]["combined"],
-                fixture=direct_case(), held_out=[direct_case(2000)], full=direct_case(29970545),
+                fixture=cut(401000), held_out=[cut(2000)], full=full,
                 duration=dict(machine_seconds=301, first_cold_restore_seconds=2, approval_wait=25,
                               included=["authentication", "publication", "templates", "indexes", "installation",
                                         "sealing", "catalog", "cold_restore", "reconciliation"]),
-                proofs=dict(direct="1"*64, recovery="2"*64, order="3"*64, rollback="4"*64),
+                proofs=proofs,
                 layout_review=dict(sqlite="selected", parquet="excluded", duckdb="unavailable"))
 
 
-def test_direct_release_requires_independent_full_cut_and_disposition():
+def test_direct_release_requires_independent_full_cut_and_disposition(tmp_path):
     from scripts.compare_storage import direct_review
     scope = dict(builds=dict(importer="5"*40, combined="f"*40))
-    record = direct_release(scope)
+    record = direct_release(tmp_path, scope)
     scope["migration"] = dict(layout="sqlite", policy="target", source=record["full"]["source"]["source"],
                               producer="02dd7c95", inventory=record["full"]["source"]["inventory"])
-    assert direct_review(scope, record)
+    assert direct_review(scope, record, tmp_path)
     for mutate in (lambda r: r.update(version=1), lambda r: r.pop("full"),
-                   lambda r: r.update(held_out=[direct_case()]),
+                   lambda r: r.update(held_out=[direct_case(tmp_path)]),
                    lambda r: r["full"]["source"].update(source="b"*64),
                    lambda r: r["full"]["target"].update(direct=False),
                    lambda r: r["full"]["target"].update(indexes=False),
@@ -1534,9 +1654,9 @@ def test_direct_release_requires_independent_full_cut_and_disposition():
                    lambda r: r["duration"]["included"].remove("templates"),
                    lambda r: r["proofs"].pop("rollback"),
                    lambda r: r["layout_review"].update(parquet="selected")):
-        bad = direct_release(scope)
+        bad = direct_release(tmp_path, scope)
         mutate(bad)
-        assert not direct_review(scope, bad)
+        assert not direct_review(scope, bad, tmp_path)
 
 
 def test_unavailable_scanner_leaves_analytical_result_open(monkeypatch, tmp_path):

@@ -237,16 +237,25 @@ mod bindings {
         rows: Projection,
     }
 
-    type Example = (String, String, String, String, String, String, String, f64);
+    type Example = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        f64,
+    );
     type Selection = (String, String, String, String, String, f64);
-    fn example(r: &Support) -> Example {
+    fn example(r: &Support, first: bool) -> Example {
         (
             r.entry.clone(),
             r.structure.clone(),
             r.verdict.clone(),
             r.proposal.clone(),
             r.revision.clone(),
-            r.prompt.clone(),
+            first.then(|| r.prompt.to_string()),
             r.target.clone(),
             f64::from_bits(r.weight as u64),
         )
@@ -295,7 +304,13 @@ mod bindings {
                         keys.dedup();
                     }
                     let delta = Projection::read(db, keys.as_deref())?;
-                    let result = delta.by_entry.values().flatten().map(example).collect();
+                    let result = delta
+                        .by_entry
+                        .values()
+                        .flat_map(|choices| {
+                            choices.iter().enumerate().map(|(i, r)| example(r, i == 0))
+                        })
+                        .collect();
                     if let Some(keys) = keys {
                         self.rows.replace(&keys, delta)?;
                     } else {

@@ -607,7 +607,7 @@ def _review_pins(points, head):
     points.head = head
     session = SimpleNamespace(points=points, generation=head["generation"])
     pins = set()
-    with (checkpoint_pages.readable(points.root / head["work"], header=head.get("ranges")) as image,
+    with (checkpoint_pages.readable(points.work_path(head), header=head.get("ranges")) as image,
           closing(archive_reader.immutable_image(image)) as db):
         epoch, = db.execute("SELECT epoch FROM discovery_epoch").fetchone()
         jobs, scans = review.exists(db, "review_jobs"), review.exists(db, "review_scans")
@@ -658,34 +658,14 @@ def committed_files(state, *, warnings=None):
         row = points._parent(row, markers.get(parent[0], ())) if parent else None
         if row is None:
             raise ValueError("Changed review ancestry")
-    configuration = record["inputs"]["configuration"]
-    for folder, key in ((prompts, configuration["visible"]["projection"]),
-                        (prompts, configuration["visible"]["digest"])):
-        if not re.fullmatch("[0-9a-f]{64}", key):
-            raise ValueError("Invalid current segment address")
-        path = folder / key
-        if path.is_symlink() or not path.is_file() or file_digest(path) != key:
-            raise ValueError("Missing or corrupt current segment")
-        files.append(path)
-    projection, ranges = prompts / "projection.json", prompts / "ranges.json"
-    if any(p.is_symlink() or not p.is_file() for p in (projection, ranges)):
-        raise ValueError("Missing or redirected projection")
-    manifest = json.loads(projection.read_bytes())
-    snapshot = manifest.pop("snapshot")
-    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
-    if (snapshot != configuration["snapshot"]
-            or hashlib.sha256(b"visible-projection/v1\0" + raw).hexdigest() != snapshot
-            or manifest["visible"] != configuration["visible"]["projection"]
-            or json.loads(ranges.read_bytes()) != configuration["visible"]):
-        raise ValueError("Incomplete or incompatible visible projection")
-    return record, list(dict.fromkeys([*files, projection, ranges]))
+    return record, list(dict.fromkeys([*files, *points.prompt_paths(record)]))
 
 
 def current_identity(state, record, *, verification=None):
     """Work and learner digests are both bound by the verified commit marker."""
     from oeis_learn import checkpoint_pages, archive_reader
 
-    work = state / "recovery" / record["work"]
+    work = state / "recovery" / (record["work"] + (".replica" if record.get("work_replica") else ""))
     with (checkpoint_pages.readable(work, header=record.get("ranges")) as path,
           closing(archive_reader.immutable_image(path)) as db):
         work_bytes = path.stat().st_size

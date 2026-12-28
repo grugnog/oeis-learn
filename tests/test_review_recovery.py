@@ -248,14 +248,14 @@ def test_pinned_predecessor_guides_activation_and_resumed_review(catalog, tmp_pa
             retained.remember(run.parents, entry, dict(structure=INDEX, assignment=[]),
                               score, attribution.origin("model"))
             run.counts.update([(entry, 1)])
-    preview = migration.migrate(source, new, dest, previous_catalog=old)
+    preview = migration._convert(source, new, dest, previous_catalog=old)
     assert preview["historical"]["compatible_prefix_pairs"] == 60 + 35 + 55
     assert preview["historical"]["extensions"] == 1
     assert preview["pending"]["dropped_parents"] == 1
     assert not preview["pending"]["blockers"]
     with pytest.raises(ValueError, match="predecessor"):
-        migration.migrate(source, new, dest, previous_catalog=new)
-    migration.migrate(source, new, dest, preview["digest"], previous_catalog=old)
+        migration._convert(source, new, dest, previous_catalog=new)
+    migration._convert(source, new, dest, preview["digest"], previous_catalog=old)
     with CurrentArchive(new, dest) as run:
         assert run.saved["bundle"]["best_visible"] == {same: 1}
         assert dict(run.db.execute("SELECT entry,prefix FROM historical_audits")) == {a: 60, b: 35, c: 0, d: 55}
@@ -683,10 +683,10 @@ def test_activation_restores_unscheduled_original_repair_once(catalog, tmp_path,
         session.db.executemany("""INSERT INTO original_rechecks(rowid,proposal,witness,data,completed)
             SELECT ?,?,witness,data,1 FROM original_rechecks WHERE NOT completed""",
             ((n, f"prior-{n}") for n in range(1, review.ENROLL_PAGE + 1)))
-    preview = migration.migrate(source, root, destination)
+    preview = migration._convert(source, root, destination)
     assert not preview["pending"]["blockers"]
     assert preview["expected"]["pending"] == 1
-    applied = migration.migrate(source, root, destination, preview["digest"])
+    applied = migration._convert(source, root, destination, preview["digest"])
     assert applied["reconciled"] == preview["expected"]
     with CurrentArchive(root, destination) as activated:
         assert activated.saved["summary"]["maintenance"]["mode"] == "off"
@@ -1169,7 +1169,7 @@ def test_review_scope_probe_can_retry_after_transient_failure(catalog, tmp_path,
             raise failure("temporary input failure")
 
         with monkeypatch.context() as patch:
-            patch.setattr(session.points, "record", unavailable)
+            patch.setattr(session.points, "_select", unavailable)
             with pytest.raises(failure, match="temporary input failure"):
                 service.tick()
         assert not session.db.execute("SELECT 1 FROM review_scans WHERE id=?", (job,)).fetchone()

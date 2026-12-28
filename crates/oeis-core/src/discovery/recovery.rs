@@ -14,7 +14,11 @@ use rusqlite::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap, fmt::Write, fs::OpenOptions, io::Write as _, os::unix::ffi::OsStrExt,
+    collections::HashMap,
+    fmt::Write,
+    fs::{File, OpenOptions},
+    io::Write as _,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
 };
 
@@ -212,6 +216,23 @@ fn upgrade(db: &mut Connection) -> PyResult<()> {
     tx.commit().map_err(sqlite_error)
 }
 
+// Keep the create_new descriptor until cleanup, so a replacement cannot
+// reuse the inode even if the original name has since disappeared.
+fn remove_created(path: &Path, created: &File) -> bool {
+    let Ok(original) = created.metadata() else {
+        return false;
+    };
+    match path.symlink_metadata() {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(now)
+            if now.dev() == original.dev() && now.ino() == original.ino() && now.nlink() == 1 =>
+        {
+            std::fs::remove_file(path).is_ok()
+        }
+        _ => false,
+    }
+}
+
 // Called only after the caller takes publisher.lock and validates the entire
 // pair. Discard the reconstructible, possibly corrupt tail without ever
 // attaching it to a new SQLite connection.
@@ -220,8 +241,27 @@ pub(super) fn install(source: &Connection, path: &Path) -> PyResult<Connection> 
         return Err(PyValueError::new_err("invalid recovery destination"));
     }
     let staged = path.with_file_name(format!(".restoring-{:016x}", rand::random::<u64>()));
+    let owner = staged.with_extension("owner");
+    let temp = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&staged)?;
+    let mut written = None;
     let result = (|| -> PyResult<_> {
-        write_copy(source, &staged, upgrade)?;
+        // Bind the disposable staging name to this physical inode before
+        // SQLite can write a large image. Unknown .restoring-* files are
+        // never removal authority, even when they look like our names.
+        let stat = temp.metadata()?;
+        let receipt = written.insert(
+            OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&owner)?,
+        );
+        writeln!(receipt, "restore/v1 {} {}", stat.dev(), stat.ino())?;
+        receipt.sync_all()?;
+        File::open(staged.parent().unwrap())?.sync_all()?;
+        copy_into(source, &staged, upgrade)?;
         for suffix in ["-wal", "-shm", "-journal"] {
             let sidecar = path.with_file_name(format!("current.sqlite{suffix}"));
             match std::fs::remove_file(sidecar) {
@@ -231,12 +271,19 @@ pub(super) fn install(source: &Connection, path: &Path) -> PyResult<Connection> 
             }
         }
         std::fs::rename(&staged, path)?;
-        open_writer(path)
+        Ok(())
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&staged);
+    // Clean up ordinary failures immediately. After a crash, the next
+    // exclusive publisher can remove only the matching pair.
+    if remove_created(&staged, &temp) {
+        if let Some(receipt) = written {
+            remove_created(&owner, &receipt);
+        }
+        File::open(staged.parent().unwrap())?.sync_all()?;
     }
-    result
+    result?;
+    drop(temp);
+    open_writer(path)
 }
 
 pub(super) fn live_policy(db: &Connection) -> PyResult<()> {
@@ -267,10 +314,12 @@ fn copy(source: &Connection, dest: &mut Connection) -> PyResult<()> {
 }
 
 pub(super) fn backup(source: &Connection, path: &Path) -> PyResult<()> {
-    write_copy(source, path, |_| Ok(()))
+    // Never truncate a predecessor or reuse a partially written destination.
+    OpenOptions::new().create_new(true).write(true).open(path)?;
+    copy_into(source, path, |_| Ok(()))
 }
 
-fn write_copy(
+fn copy_into(
     source: &Connection,
     path: &Path,
     prepare: impl FnOnce(&mut Connection) -> PyResult<()>,
@@ -280,8 +329,6 @@ fn write_copy(
             "cannot checkpoint inside a transaction",
         ));
     }
-    // Never truncate a predecessor or reuse a partially written destination.
-    OpenOptions::new().create_new(true).write(true).open(path)?;
     let mut dest = Connection::open(path).map_err(sqlite_error)?;
     copy(source, &mut dest)?;
     let mode: String = dest
@@ -577,6 +624,14 @@ impl Freeze {
                 return Err(invalid("invalid recovery segment"));
             }
             let target = match (field, record.get("learner_replica")) {
+                ("work", _) if record.get("work_replica").is_some() => {
+                    if record.get("ranges").is_some()
+                        || !record["work_replica"].as_bool().unwrap_or(false)
+                    {
+                        return Err(invalid("invalid work replica slot"));
+                    }
+                    root.join(format!("{name}.replica"))
+                }
                 ("work", _) if record.get("ranges").is_some() => {
                     let folder = root.join("pages");
                     if !folder.symlink_metadata()?.is_dir() {

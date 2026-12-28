@@ -458,8 +458,40 @@ def test_shared_live_origins_survive_two_compact_activations(catalog, tmp_path, 
                 break
         dest = tmp_path/f"activated-{n}"
         stage = tmp_path/f"stage-{n}"
-        reference = migration.migrate(installed, old.catalog, tmp_path/f"expanded-{n}")
+        reference = migration._convert(installed, old.catalog, tmp_path/f"expanded-{n}")
         opts = dict(stage=stage, layout="sqlite", rows=2, shard_groups=1)
+        if n == 0:
+            from contextlib import closing
+            import sqlite3
+            from oeis_learn.migration_checks import Checker
+
+            image = tmp_path/f".{stage.name}.preparing"/"work.sqlite"
+
+            def stop(point):
+                if point == "committed":
+                    with closing(sqlite3.connect(image)) as db:
+                        if db.execute("SELECT 1 FROM audit_events WHERE owner<ordinal LIMIT 1").fetchone():
+                            raise InterruptedError
+
+            with pytest.raises(InterruptedError):
+                migration.migrate(installed, old.catalog, dest, **opts, fault=stop)
+            with closing(sqlite3.connect(image)) as db, db:
+                # Redirect to a real, earlier owner with a free route.
+                # Merely checking FK and uniqueness must be insufficient.
+                db.execute("PRAGMA foreign_keys=ON")
+                row, first, other = db.execute("""SELECT o.ordinal,o.owner,k.owner
+                    FROM audit_events o JOIN proposal_keys k ON k.owner<o.owner
+                    WHERE o.owner<o.ordinal AND NOT EXISTS(
+                       SELECT 1 FROM audit_events WHERE owner=k.owner AND entry=o.entry)
+                    LIMIT 1""").fetchone()
+                db.execute("UPDATE audit_events SET owner=? WHERE ordinal=?", (other, row))
+                assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            opts["resume"] = True
+            with patch.object(Checker, "check", side_effect=AssertionError("accepted changed selection")):
+                with pytest.raises(ValueError, match="changed|invalid"):
+                    migration.migrate(installed, old.catalog, dest, **opts)
+            with closing(sqlite3.connect(image)) as db, db:
+                db.execute("UPDATE audit_events SET owner=? WHERE ordinal=?", (first, row))
         report = migration.migrate(installed, old.catalog, dest, **opts)
         assert report["historical"] == reference["historical"]
         assert report["expected"] == reference["expected"]

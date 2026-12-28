@@ -11,7 +11,7 @@ def require_current(root):
     """Do not create locks, sidecars or a fresh publication in a historical save."""
     path = Path(root) / "archive.sqlite"
     if path.exists() or path.is_symlink():
-        raise ValueError("historical archive. Use migrate --preview on a stopped format-6 save, "
+        raise ValueError("historical archive. Use migrate --preview --stage PATH on a stopped format-6 save, "
                          "or use its producing revision for historical replay")
 
 

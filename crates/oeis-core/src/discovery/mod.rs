@@ -40,6 +40,23 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<session::Writer>()?;
     module.add_class::<store::Store>()?;
     module.add_class::<migration::MigrationReader>()?;
+    module.add_class::<migration::chunk::MigrationDecisions>()?;
+    module.add_function(wrap_pyfunction!(
+        migration::chunk::publication_limits,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        migration::chunk::publication_static,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        migration::chunk::publication_counters,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        migration::chunk::check_publication_limits,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(
         migration::checks::migration_indices_increase,
         module
@@ -58,11 +75,23 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(
+        migration::current::imported_digest,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
         migration::current::maintenance_digest,
         module
     )?)?;
     module.add_function(wrap_pyfunction!(
+        migration::current::import_index_digest,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
         migration::publish::install_occurrences,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        migration::publish::recover_publication,
         module
     )?)?;
     module.add_function(wrap_pyfunction!(migration::publish::record_offer, module)?)?;

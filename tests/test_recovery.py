@@ -178,7 +178,7 @@ def test_interrupted_publication_preserves_exact_next_draws(catalog, tmp_path, m
     "nonfinite_encoder", "nonfinite_writer", "missing_optimizer", "malformed_optimizer",
     "invalid_subset", "visible_score", "visible_parent", "catalog_cursor", "unreadable_work",
 ])
-def test_semantic_fallback_rebuilds_learner_and_search(catalog, tmp_path, fault):
+def test_semantic_fallback_rebuilds_learner_and_search(catalog, tmp_path, fault, monkeypatch):
     """A structurally valid but inconsistent checkpoint must not leak partial state."""
     root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in (1, 2)})
     path = tmp_path / "state"
@@ -211,7 +211,15 @@ def test_semantic_fallback_rebuilds_learner_and_search(catalog, tmp_path, fault)
             job = dict(cursor=1, prompt=prompt, subset=[999], model_version=2, origin=origin("model"),
                        structure="(program (return $index))")
             bad["pending_search"]["jobs"] = [("fast", job)]
-        run.archive.publish(bad, run.progress(), run.elapsed)
+        with monkeypatch.context() as patch:
+            if fault != "unreadable_work":
+                with pytest.raises((ValueError, RuntimeError)):
+                    run.archive.publish(bad, run.progress(), run.elapsed)
+                assert run.archive.points.record()[0] == prior
+                # Reproduce an old writer which could publish this invalid
+                # second save. Keep the independent reader fallback control.
+                patch.setattr(run.archive.points, "_verify_new", lambda row: None)
+            run.archive.publish(bad, run.progress(), run.elapsed)
         damaged = run.archive.points.record(require_learner=False)[0]
         if fault == "unreadable_work":
             (run.archive.points.root / damaged["work"]).write_bytes(b"torn")

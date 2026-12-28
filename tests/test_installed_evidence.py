@@ -110,8 +110,8 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
     old = stopped_publication
     frozen = inventory(old.state)
     oracle = tmp_path / "oracle"
-    ref = migration.migrate(old.state, old.catalog, oracle)
-    migration.migrate(old.state, old.catalog, oracle, ref["digest"])
+    ref = migration._convert(old.state, old.catalog, oracle)
+    migration._convert(old.state, old.catalog, oracle, ref["digest"])
     with migration._read(oracle) as ref_source, migration._read(old.state) as source:
         reference = export(ref_source)
         original = capture(source)
@@ -208,7 +208,7 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
             if "WITH page AS MATERIALIZED" in statement:
                 parameters = dict(qualify=0, position=0, size=65)
                 inspected.add("history")
-            elif "FROM recipient_verdicts v JOIN fitted_proposals" in statement:
+            elif "END AS eligible" in statement and "CROSS JOIN proposal_keys" in statement:
                 parameters = (1, 64, 0, 64, 64)
                 inspected.add("links")
             else:
@@ -401,12 +401,21 @@ def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch, layout)
     dest = tmp_path/"activated"
     stage = tmp_path/"activation"
     control = tmp_path/"reference"
-    baseline = migration.migrate(args[-1], new, control, previous_catalog=old.catalog)
-    migration.migrate(args[-1], new, control, baseline["digest"], previous_catalog=old.catalog)
+    baseline = migration._convert(args[-1], new, control, previous_catalog=old.catalog)
+    migration._convert(args[-1], new, control, baseline["digest"], previous_catalog=old.catalog)
 
     options = dict(stage=stage, previous_catalog=old.catalog, layout=layout, rows=2, shard_groups=1)
     with pytest.raises(InterruptedError):
         migration.migrate(args[-1], new, dest, **options, fault=interrupt)
+    image = tmp_path/".activation.preparing"/"work.sqlite"
+    with closing(sqlite3.connect(image)) as db, db:
+        repair, completed = db.execute("SELECT proposal,completed FROM original_rechecks LIMIT 1").fetchone()
+        db.execute("UPDATE original_rechecks SET completed=1-completed WHERE proposal=?", (repair,))
+    with patch.object(Checker, "check", side_effect=AssertionError("reassessed after repair mutation")):
+        with pytest.raises(ValueError, match="changed inherited publication"):
+            migration.migrate(args[-1], new, dest, **options, resume=True)
+    with closing(sqlite3.connect(image)) as db, db:
+        db.execute("UPDATE original_rechecks SET completed=? WHERE proposal=?", (completed, repair))
     update = migration.migrate(args[-1], new, dest, **options, resume=True)
     assert update["historical"] == baseline["historical"]
     assert update["expected"] == baseline["expected"]
@@ -580,7 +589,12 @@ def test_interrupted_install_rechecks_cold_groups(stopped_publication, tmp_path)
     row["work"] = points.digest(image)
     image.rename(points.root/row["work"])
     marker.write_bytes(encode(row))
-    marker.rename(points.root/f'{row["generation"]:016d}-{points.digest(marker)}.commit')
+    changed = marker.rename(points.root/f'{row["generation"]:016d}-{points.digest(marker)}.commit')
+    with pytest.raises(ValueError, match="destination pair"):
+        migration.migrate(*args, report["digest"], stage=stage)
+    # Even if the private receipt is replaced as well, the logical shard
+    # location must still agree with the independently approved inventory.
+    (points.root.parent/"installation.json").write_bytes(encode(dict(approval=report["digest"], marker=changed.name)))
     with pytest.raises(ValueError, match="wrong shard location"):
         migration.migrate(*args, report["digest"], stage=stage)
     assert not destination.exists() and inventory(stage) == approved

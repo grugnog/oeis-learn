@@ -85,7 +85,8 @@ def test_compact_estimate_charges_reuse_and_partial_groups_independently():
         assert sizes["after_save"] > sizes["after_install"] + sizes["recovery"]
         assert sizes["both_recoveries"] >= 2*sizes["recovery"]
         assert sizes["working"] == sizes["image"] + 98_304
-        assert case["phases"]["seal"] == dict(preview=sizes["image"]+sizes["segments"], stage=sizes["stage"])
+        assert case["phases"]["seal"] == dict(preview=sizes["image"]+sizes["segments"]+sizes["manifest"],
+                                                  stage=sizes["stage"])
         assert sum(case["phases"]["next_save"].values()) == sizes["after_save"] + sizes["journal"]
         stress = capacity.compact_scenario(case["layout"], low_sharing=True, **inputs)
         assert stress["results"] == 1724 and stress["bytes"]["image"] > sizes["image"]
@@ -258,7 +259,7 @@ def test_pressure_and_cancellation(stopped_publication, tmp_path, monkeypatch):
             migration.migrate(old.state, old.catalog, dest, stage=stage)
     def cancel(*args, **kwargs):
         raise KeyboardInterrupt
-    monkeypatch.setattr(migration, "_history_indexes", cancel)
+    monkeypatch.setattr(migration, "_index_history", cancel)
     with pytest.raises(KeyboardInterrupt):
         migration.migrate(old.state, old.catalog, dest, stage=stage)
     assert not dest.exists() and not stage.exists()
@@ -321,6 +322,7 @@ def test_scratch_and_preallocation_at_real_write_boundaries(stopped_publication,
 
     monkeypatch.setattr(capacity.Guard, "check", interrupt)
     for stop in ("catalog_projection", "selection", "audit_rows", "proposal_templates", "seal"):
+        stage = tmp_path / ("interrupted-" + stop)
         with pytest.raises(ValueError, match="pressure during " + stop):
             migration.migrate(*args, stage=stage)
         assert not stage.exists() and not args[-1].exists()
@@ -328,6 +330,7 @@ def test_scratch_and_preallocation_at_real_write_boundaries(stopped_publication,
             assert source.assets == original
     assert calls["seal"]["preview"] >= (old.state / "generation-00000002.pt").stat().st_size
     stop = None
+    stage = tmp_path / "stage"
     preview = migration.migrate(*args, stage=stage)
     migration.migrate(*args, preview["digest"], stage=stage)
     assert {"python_temp", "temp", "work"} <= calls["fresh_restore"].keys()

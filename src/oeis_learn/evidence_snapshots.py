@@ -9,7 +9,7 @@ import re
 import shutil
 import tempfile
 
-from . import evidence_store as store, state
+from . import _native, checkpoint_pages, evidence_store as store, state
 from .migration_io import locked_directory, write_marker
 from .tested import encode
 
@@ -77,14 +77,23 @@ def _copy(source, paths, report, tmp):
         if path.exists() and path.stat().st_size == size and state.RecoveryPoints.digest(path) == digest:
             reused += size
             continue
+        replaced = checkpoint_pages.owned(path, digest=digest) if path.exists() else None
+        if path.exists() and not replaced:
+            raise ValueError("unowned conflicting evidence replica")
         part = tmp/"part"
         origin = source[name][0] if isinstance(source, dict) else source/name
         with origin.open("rb") as src, part.open("xb") as dst:
             shutil.copyfileobj(src, dst)
+            checkpoint_pages.claim(part, path, digest)
             dst.flush()
             os.fsync(dst.fileno())
         if state.RecoveryPoints.digest(part) != digest:
             raise ValueError("changed evidence during save")
+        if replaced:
+            if state._stamp(path.lstat()) != replaced:
+                raise ValueError("changed evidence replica before repair")
+        elif path.exists() or path.is_symlink():
+            raise ValueError("unexpected evidence replica")
         os.replace(part, path)
         copied += size
     return copied, reused
@@ -102,7 +111,7 @@ def save(source, directory, digest, *, fault=lambda point: None):
             write_marker(root/OWNER, dict(domain=store.DOMAIN))
             state.fsync_directory(root)
             state.fsync_directory(root.parent)
-        with locked_directory(root), tempfile.TemporaryDirectory(dir=root) as tmp:
+        with locked_directory(root), state.verified_files(), tempfile.TemporaryDirectory(dir=root) as tmp:
             tmp = Path(tmp)
             commits = _commits(root, writing=True)
             keep = set()
@@ -124,6 +133,7 @@ def save(source, directory, digest, *, fault=lambda point: None):
             write_marker(tmp/"seal", record)
             key = sha256(encode(record)).hexdigest()
             marker = root/f"{generation:016d}-{key}.commit"
+            checkpoint_pages.claim(tmp/"seal", marker, key)
             fault("before_install")
             os.replace(tmp/"seal", marker)
             state.fsync_directory(root)
@@ -139,21 +149,44 @@ def save(source, directory, digest, *, fault=lambda point: None):
                 for item in [marker, *commits]:
                     with _newest(root, [item])[-1]:
                         pass
-                obsolete = [part for part in root.iterdir() if part not in keep and OBJECT.fullmatch(part.name)]
-                if any(p.is_symlink() or not p.is_file() or p.stat().st_nlink != 1 for p in obsolete):
+                retire = {old: checkpoint_pages.owned(old) for old in commits if old not in keep}
+                if not all(retire.values()):
                     return result
+                obsolete = {part: stamp for part in root.iterdir() if part not in keep and OBJECT.fullmatch(part.name)
+                            and (stamp := checkpoint_pages.owned(part))}
             except (OSError, ValueError):
                 return result
             fault("before_retire")
-            for old in commits:
-                if old not in keep:
-                    old.unlink()
+            for old, stamp in retire.items():
+                checkpoint_pages.remove_owned(old, stamp)
             state.fsync_directory(root)
             fault("retired")
-            for part in obsolete:
-                part.unlink()
+            for part, stamp in obsolete.items():
+                checkpoint_pages.remove_owned(part, stamp)
             state.fsync_directory(root)
             return result
+
+
+def imported_seal(db, bounds=None):
+    """Bind ordinal evidence and the immutable prefix of append-only dictionaries."""
+    limits, digest = _native.imported_digest(db, bounds)
+    return dict(domain="installed/immutable/v1", bounds=list(limits), digest=digest)
+
+
+def verify_imported(db, report, row, parent, points):
+    expected = report.get("imported")
+    if expected is None:
+        # Existing installations predate the approval-time seal. Establish
+        # it from the authenticated parent, never from its mutable successor.
+        expected = (parent or {}).get("imported")
+        if expected is None:
+            if not parent:
+                raise ValueError("missing imported evidence seal, prepare a new approved stage")
+            with points.publication(parent["generation"]) as (_, publisher):
+                expected = imported_seal(publisher.db)
+        row["imported"] = expected
+    if imported_seal(db, expected["bounds"]) != expected:
+        raise ValueError("changed imported evidence partition")
 
 
 def inventory(db):
@@ -195,16 +228,32 @@ def tail(db):
     return dict(receipts=receipts, verdicts=verdicts, comparisons=comparisons, rewrites=rewrites, steps=steps)
 
 
-def open_installed(db, root, record):
+def recheck(reader, dependencies=None):
+    from .evidence_parquet import stamp
+
+    for path, _, expected in reader.groups.files.values():
+        info = path.lstat()
+        if info.st_nlink != 1 or stamp(info) != expected:
+            raise ValueError("changed evidence inventory during verification")
+        if dependencies is not None:
+            dependencies[path] = state._stamp(info)
+
+
+def open_installed(db, root, record, *, inventories=None):
     report = inventory(db)
     if report is None or record.get("evidence", {}).get("digest") != sha256(encode(report)).hexdigest():
         raise ValueError("missing or changed installed evidence")
-    paths = _paths(root, report, record["evidence"]["slot"])
+    slot = record["evidence"]["slot"]
+    if type(slot) is not int or slot not in (0, 1):
+        raise ValueError("invalid evidence replica")
     if "ranges" in record or "through" in record["evidence"]:
         through = record["evidence"].get("through")
         if type(through) is not int or through != report["events"]:
             raise ValueError("changed sealed evidence boundary")
-    return store.Reader.embedded(db, root, report, paths)
+    key = slot, record["evidence"]["digest"]
+    if inventories is not None and key in inventories:
+        return store.Reader.bind(db, inventories[key])
+    return store.Reader.embedded(db, root, report, _paths(root, report, slot))
 
 
 def pair(db, root, head, reader, record, tmp):

@@ -58,6 +58,23 @@ impl MigrationReader {
         })
     }
 
+    fn skip(&mut self, py: Python<'_>, committed: &Store, count: usize) -> PyResult<usize> {
+        let source = self.db.get();
+        if self.cancelled
+            || self.cursor.seen != 0
+            || self.cursor.done
+            || std::ptr::eq(source, committed)
+        {
+            return Err(PyValueError::new_err("invalid migration restart cursor"));
+        }
+        let mut cursor = legacy::Cursor::default();
+        py.detach(|| {
+            source.with_db(|old| committed.with_db(|cut| cursor.skip(old, cut, self.head, count)))
+        })?;
+        self.cursor = cursor;
+        Ok(self.cursor.representatives)
+    }
+
     fn advance(&mut self, py: Python<'_>, rows: usize, budget: usize) -> PyResult<Page> {
         if self.cancelled || rows == 0 || budget == 0 {
             return Err(PyValueError::new_err(

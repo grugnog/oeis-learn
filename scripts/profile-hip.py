@@ -589,6 +589,11 @@ def invocation(args, kind, clone, catalog, revision, image, settled=None):
     if not calibrate:
         mount(catalog, "/catalog")
         mount(clone, "/state", False)
+        scratch = Path(clone)/".scratch"
+        if scratch.is_symlink():
+            raise ValueError("indirect profiling scratch")
+        scratch.mkdir(mode=0o700, exist_ok=True)
+        cmd.extend(["-e", "TMPDIR=/state/.scratch", "-e", "SQLITE_TMPDIR=/state/.scratch"])
     mount(args.output, "/report", False)
     if calibrate:
         return [*cmd, "--entrypoint", "python3", image, "/tools/profile-hip.py", *inner,
@@ -607,6 +612,9 @@ def invocation(args, kind, clone, catalog, revision, image, settled=None):
 
 def prepare(state, files, temp):
     start = time.monotonic()
+    # A selected profile cut never authorizes retirement or portable export,
+    # even when generation one happens to contain the complete history.
+    (Path(temp) / ".profile-clone").touch(exist_ok=False)
     # A page-compacted save can exceed execve's argument limit.
     for offset in range(0, len(files), 512):
         batch = files[offset:offset+512]

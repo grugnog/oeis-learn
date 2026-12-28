@@ -138,41 +138,57 @@ struct Results {
     through: i64,
 }
 
+const WINDOW: usize = 1 << 20;
+
+fn row_bytes(row: &Row) -> usize {
+    row.iter()
+        .map(|v| {
+            std::mem::size_of::<Value>()
+                + match v {
+                    Value::Text(s) => s.len(),
+                    Value::Blob(b) => b.len(),
+                    _ => 0,
+                }
+        })
+        .sum()
+}
+
 impl Results {
     fn collect(mut source: rusqlite::Rows<'_>) -> rusqlite::Result<Self> {
         let mut result = Self::default();
         let mut bytes = 0;
         while let Some(row) = source.next()? {
             let row = read_row(row)?;
-            bytes += row
-                .iter()
-                .map(|v| {
-                    std::mem::size_of::<Value>()
-                        + match v {
-                            Value::Text(s) => s.len(),
-                            Value::Blob(b) => b.len(),
-                            _ => 0,
-                        }
-                })
-                .sum::<usize>();
-            if bytes <= 1 << 20 || result.rows.is_empty() {
+            let size = row_bytes(&row);
+            bytes += size;
+            if bytes <= WINDOW || result.rows.is_empty() {
                 result.rows.push_back(row);
                 continue;
             }
+            // Never expose a partially collected result. Commits only
+            // bound dirty pages on this private throwaway connection.
             let temp = Connection::open("")?;
             let names: Vec<_> = (0..row.len()).map(|i| format!("c{i}")).collect();
             temp.execute_batch(&format!(
-                "PRAGMA cache_size=-512; CREATE TABLE spool({}); BEGIN",
+                "PRAGMA cache_size=-2048; CREATE TABLE spool({}); BEGIN",
                 names.join(",")
             ))?;
             let args = vec!["?"; row.len()].join(",");
             {
                 let mut insert = temp.prepare(&format!("INSERT INTO spool VALUES({args})"))?;
                 insert.execute(params_from_iter(&row))?;
+                let mut pending = size;
                 while let Some(next) = source.next()? {
-                    insert.execute(params_from_iter(read_row(next)?))?;
+                    if pending >= WINDOW {
+                        temp.execute_batch("COMMIT; BEGIN")?;
+                        pending = 0;
+                    }
+                    let values = read_row(next)?;
+                    pending += row_bytes(&values);
+                    insert.execute(params_from_iter(values))?;
                 }
             }
+            temp.execute_batch("COMMIT")?;
             result.overflow = Some(temp);
             break;
         }
@@ -180,19 +196,25 @@ impl Results {
     }
 
     fn next(&mut self) -> rusqlite::Result<Option<Row>> {
-        if let Some(row) = self.rows.pop_front() {
-            return Ok(Some(row));
+        if self.rows.is_empty() {
+            if let Some(db) = &self.overflow {
+                let mut select = db
+                    .prepare_cached("SELECT * FROM spool WHERE rowid>? ORDER BY rowid LIMIT 512")?;
+                let mut rows = select.query([self.through])?;
+                let mut bytes = 0;
+                while bytes < WINDOW {
+                    let Some(next) = rows.next()? else { break };
+                    let row = read_row(next)?;
+                    bytes += row_bytes(&row);
+                    self.rows.push_back(row);
+                    self.through += 1;
+                }
+            }
+            if self.rows.is_empty() {
+                self.overflow = None;
+            }
         }
-        if let Some(db) = &self.overflow {
-            let mut select = db.prepare_cached("SELECT * FROM spool WHERE rowid=?")?;
-            self.through += 1;
-            return select
-                .query([self.through])?
-                .next()?
-                .map(read_row)
-                .transpose();
-        }
-        Ok(None)
+        Ok(self.rows.pop_front())
     }
 }
 
@@ -251,6 +273,10 @@ pub(crate) struct Store {
 }
 
 impl Store {
+    pub(crate) fn immutable(path: &std::path::Path) -> PyResult<Connection> {
+        recovery::open_reader(path, true)
+    }
+
     fn check_thread(&self) -> PyResult<()> {
         if thread::current().id() != self.owner {
             return Err(ProgrammingError::new_err(
@@ -446,6 +472,37 @@ impl Store {
 
     fn executescript(&self, py: Python<'_>, sql: &str) -> PyResult<()> {
         py.detach(|| self.with_db(|db| db.execute_batch(sql).map_err(sqlite_error)))
+    }
+
+    // Stream typed rows straight into the delta instead of staging every
+    // SQLite value in a generic cursor before copying it into a Python list.
+    fn changed_keys(&self, py: Python<'_>, since: i64) -> PyResult<Vec<(String, String)>> {
+        py.detach(|| {
+            self.with_db(|db| {
+                let mut statement = db
+                    .prepare_cached(
+                        "SELECT DISTINCT v.entry,e.structure
+                FROM membership_events m CROSS JOIN recipient_verdicts v ON v.id=m.verdict
+                CROSS JOIN fitted_evaluations e ON e.id=v.evaluation
+                WHERE m.generation>? AND m.kind!='repeat' ORDER BY v.entry,e.structure",
+                    )
+                    .map_err(sqlite_error)?;
+                let rows = statement
+                    .query_map([since], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(sqlite_error)?;
+                rows.collect::<rusqlite::Result<_>>().map_err(sqlite_error)
+            })
+        })
+    }
+
+    fn template_commitment(
+        &self,
+        py: Python<'_>,
+        period: &str,
+        generation: i64,
+        seed: bool,
+    ) -> PyResult<super::variety::Commitment> {
+        py.detach(|| self.with_db(|db| super::variety::commitment(db, period, generation, seed)))
     }
 
     fn compact_publication(&self) -> PyResult<bool> {

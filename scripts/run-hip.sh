@@ -173,10 +173,13 @@ fi
 if [[ -n ${OEIS_SOLVER_FIT_SECONDS:-} ]]; then
     run_options+=(--solver-fit-seconds "$OEIS_SOLVER_FIT_SECONDS")
 fi
+[[ ! -L $state/.scratch ]] || { echo "Indirect training scratch" >&2; exit 1; }
+mkdir -m 700 -p -- "$state/.scratch"
 command=(podman --runtime=crun run "${detach[@]}" --rm --init --name "$container" \
     --userns=keep-id --group-add=keep-groups \
     --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" \
     --mount "type=bind,src=$catalog,dst=/catalog,readonly" --mount "type=bind,src=$state,dst=/state" \
+    -e TMPDIR=/state/.scratch -e SQLITE_TMPDIR=/state/.scratch \
     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=sha256:$image" \
     "$image" run --catalog /catalog --state /state --device hip --log-progress \
     "${workers[@]}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \

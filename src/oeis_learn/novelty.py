@@ -101,29 +101,47 @@ def reporting_digest(saved):
     return digest.hexdigest()
 
 
-def verify_templates(saved, db, generation, *, seed=None):
-    if "template_method" in saved or "template_variety" in saved:
-        raise ValueError("estimated template history requires a compatible staged reader")
-    period = saved["template_period"]
+def _legacy_templates(db, period, generation, estimate):
+    """The producer's Python SQLite cursor streams its immutable input directly."""
+    seed = _native.TemplateVariety(period) if estimate else None
     # Only lowercase hex keys can take this path. Keep the exact JSON bytes
     # through the opening quote and use the ordinary encoder for other keys.
     prefix = sha256(encode([period, ""])[:-2])
     count = total = 0
     for key, in db.execute("SELECT digest FROM proposal_templates WHERE period=? AND generation<=?",
                            (period, generation)):
+        if not isinstance(key, str):
+            raise ValueError("invalid historical template key")
         count += 1
         if seed is not None:
             seed.observe(key)
-        if isinstance(key, str) and TEMPLATE_KEY.fullmatch(key):
+        if TEMPLATE_KEY.fullmatch(key):
             term = prefix.copy()
             term.update(key.encode() + b'"]')
             total += int.from_bytes(term.digest(), "big")
         else:
             total += template_term(period, key)
+    return count, total, seed.snapshot() if seed is not None else None
+
+
+def verify_templates(saved, db, generation, *, seed=None):
+    if "template_method" in saved or "template_variety" in saved:
+        raise ValueError("estimated template history requires a compatible staged reader")
+    period = saved.get("template_period")
+    if (not isinstance(period, str) or not period or type(saved.get("template_count")) is not int
+            or saved["template_count"] < 0):
+        raise ValueError("invalid proposal template commitment")
+    if isinstance(db, _native.Store):
+        count, encoded, snapshot = db.template_commitment(period, generation, seed is not None)
+        total = int.from_bytes(encoded, "big")
+    else:
+        count, total, snapshot = _legacy_templates(db, period, generation, seed is not None)
     if count != saved["template_count"]:
         raise ValueError("checkpoint distinct template count differs from its archive")
     if saved.get("template_digest") != commitment(period, count, total):
         raise ValueError("checkpoint template membership differs from its archive")
+    if seed is not None:
+        seed.merge(bytes(snapshot))
     return count, total
 
 
@@ -136,7 +154,11 @@ class Novelty:
         self.order = []
         self.bytes = 0
         saved = saved or {}
-        self.counts = Counter(saved.get("counts", {}))
+        counts = saved.get("counts", {})
+        if (not isinstance(counts, dict) or any(type(n) is not int or n < 0 for n in counts.values())
+                or counts.get("exact_repeats", 0) > counts.get("raw_draws", 0)):
+            raise ValueError("invalid proposal counters")
+        self.counts = Counter(counts)
         self.period = saved.get("template_period") or uuid4().hex
         self.archive = None
         self.template_count = 0
@@ -166,11 +188,21 @@ class Novelty:
     @classmethod
     def restore(cls, saved, report):
         observer = cls(saved)
+        expected = observer.report()
         if observer.variety is not None:
-            if observer.report() != report:
+            if encode(expected) != encode(report):
                 raise ValueError("estimated proposal summary differs from its checkpoint")
-        elif report and ("estimated_canonical_submissions" in report or "variety" in report):
-            raise ValueError("missing estimated proposal checkpoint")
+        elif report is not None:
+            # The producer may omit reporting entirely. A versioned v3
+            # summary commits every field. Check archived totals before
+            # independently authenticating their exact keys on attachment.
+            expected["distinct_canonical_submissions"] = observer.saved_membership.get("template_count")
+            if not isinstance(report, dict) or not report:
+                raise ValueError("invalid proposal summary")
+            if "version" not in report:
+                expected = {k: v for k, v in expected.items() if k in report}
+            if encode(expected) != encode(report):
+                raise ValueError("exact proposal summary differs from its checkpoint")
         return observer
 
     def attach(self, archive):

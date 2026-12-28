@@ -62,7 +62,7 @@ fn invalid() -> Error {
     Error::UserFunctionError(INVALID.into())
 }
 
-fn unpack(digest: &[u8], packed: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn unpack(digest: &[u8], packed: &[u8]) -> Result<Vec<u8>> {
     if packed.len() > LIMIT + 1 || Sha256::digest(packed)[..] != *digest {
         return Err(invalid());
     }
@@ -148,7 +148,7 @@ struct Rewrite {
 
 // Raw control bytes cannot occur in canonical JSON. An inserted token is
 // never interpreted again, even if a digest occurs inside another field.
-fn offer(data: &str, id: &str, binding: &str, body: &[u8]) -> Result<String> {
+pub(super) fn offer(data: &str, id: &str, binding: &str, body: &[u8]) -> Result<String> {
     if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(invalid());
     }

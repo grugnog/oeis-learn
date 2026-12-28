@@ -1,43 +1,134 @@
 """Offline, same-policy maintenance on a new, independently usable copy."""
 
 from contextlib import closing
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 import sqlite3
+from stat import S_ISDIR, S_ISREG
 import tempfile
 
 from . import _native, archive_reader, checkpoint_pages, migration_capacity, state
 from .migration_io import locked_directory, write_marker
 
 
-def _inventory(root):
+def _stamp(path):
+    stat = path.lstat()
+    if not S_ISREG(stat.st_mode) or stat.st_nlink != 1:
+        raise ValueError("indirect or aliased portable dependency")
+    return state._stamp(stat)
+
+
+def _directories(root, paths):
+    """Authenticate each parent once for this pinned graph, even for 60k siblings."""
+    directories = {root}
+    for path in paths:
+        if path == root or ".." in path.relative_to(root).parts:
+            raise ValueError("invalid portable path")
+        directory = path.parent
+        while directory not in directories:
+            directories.add(directory)
+            directory = directory.parent
+    stamps = {}
+    for directory in sorted(directories):
+        stat = directory.lstat()
+        if not S_ISDIR(stat.st_mode):
+            raise ValueError("indirect portable dependency directory")
+        stamps[directory] = state._stamp(stat)
+    return stamps
+
+
+def _inventory(points, history, dependencies):
+    """Copy an authenticated dependency graph, never a directory discovery.
+
+    The approved migration receipt commits the complete nested rollback
+    inventory. The normal immutable catalog is supplied separately on restore.
+    """
+    from . import evidence, migration_stage
+    from .tested import encode
+
+    root, head = points.root.parent, history[-1][1]
+    paths = set(dependencies)
+    paths.update(points.prompt_paths(head))
+    paths.add(root / "publisher.lock")
+    for path in (points.receipt, root / "requests.sqlite"):
+        if path.exists() or path.is_symlink():
+            paths.add(path)
+    expected, approval = {}, None
+    marker = root / "migration.json"
+    if marker.exists() or marker.is_symlink() or "evidence" in head or (root / "history").exists():
+        _stamp(marker)
+        raw = marker.read_bytes()
+        report = json.loads(raw)
+        digest = report.pop("digest")
+        domain = migration_stage._domain(report) if "stage" in report else "migration/v1"
+        if (raw != encode(dict(report, digest=digest)) or evidence.receipt_key(domain, encode(report)) != digest
+                or report["target"]["snapshot"] != head["inputs"]["configuration"]["snapshot"]
+                or "evidence" in head and hashlib.sha256(encode(report["storage"]["inventory"])).hexdigest()
+                != head["evidence"]["digest"]):
+            raise ValueError("changed portable migration receipt")
+        paths.add(marker)
+        if "installation" in report:
+            first, root_row = history[0]
+            if root_row["inputs"]["configuration"] != report["installation"]["configuration"]:
+                raise ValueError("changed installation configuration")
+            approval = digest
+            seal = encode(dict(approval=digest, marker=first.name))
+            expected[root / "installation.json"] = hashlib.sha256(seal).hexdigest()
+        previous = root / "history" / f'epoch-{report["source"]["epoch"]}'
+        for name, key in report["rollback"]["assets"].items():
+            if Path(name).is_absolute() or ".." in Path(name).parts:
+                raise ValueError("invalid portable rollback path")
+            expected[previous / name] = key
+        if "archive.sqlite" in report["rollback"]["assets"]:
+            # Legacy archives require the stopped writer lock created at activation.
+            expected.setdefault(previous / "writer.lock", hashlib.sha256(b"").hexdigest())
+        for name, key in report.get("stage", {}).get("files", {}).items():
+            if name.startswith("prompts/") and ".." not in Path(name).parts:
+                expected[root / name] = key
+        paths.update(expected)
     files = {}
-    directories = [root]
-    while directories:
-        for path in directories.pop().iterdir():
-            # Local diagnostic examples are never a portable dependency.
-            # Skip the name itself, without opening or following its target.
-            if path == root / "attempt-samples":
-                continue
-            if path.is_symlink() or not (path.is_dir() or path.is_file()):
-                raise ValueError("indirect or special file in stopped save")
-            if path.is_dir():
-                directories.append(path)
-            else:
-                files[path.relative_to(root)] = state.RecoveryPoints.digest(path)
-    return files
+    directories = _directories(root, paths)
+    for path in sorted(paths):
+        try:
+            before = _stamp(path)
+            digest = points.digest(path)
+        except FileNotFoundError as exc:
+            raise ValueError("missing portable dependency") from exc
+        if expected.get(path, digest) != digest or _stamp(path) != before:
+            raise ValueError("changed portable dependency")
+        files[path.relative_to(root)] = digest, before
+    return files, directories, approval
 
 
-def _pinned(root):
-    # Finite reviews authenticate the physical work address. A previous
-    # enrollment may also have recorded this digest inside a frozen scan.
-    # Leave referenced images byte-identical until those scopes retire.
-    inbox = root/"requests.sqlite"
+def _pinned(points, history):
+    """Authenticate finite review inputs and preserve their work addresses."""
+    from . import review
+
+    inbox = points.root.parent / "requests.sqlite"
     if not inbox.exists():
         return set()
+    pinned = set()
     with closing(archive_reader.immutable_image(inbox)) as db:
-        return {generation for generation, in db.execute("SELECT DISTINCT generation FROM request_scope")}
+        if (db.execute("PRAGMA quick_check").fetchone() != ("ok",)
+                or db.execute("PRAGMA foreign_key_check").fetchone()):
+            raise ValueError("damaged review mailbox")
+        for n, digest, through, operation, snapshot in db.execute(
+                """SELECT generation,digest,through,operation,snapshot FROM request_scope s
+                   LEFT JOIN requests r ON s.id=r.id"""):
+            if type(n) is not int or not 1 <= n <= len(history) or operation not in review.OPERATIONS:
+                raise ValueError("unknown review generation or operation")
+            with points.publication(n) as (row, publisher):
+                config = row["inputs"]["configuration"]
+                identity = review.review_identity(config, publisher.epoch, operation)
+                watermark = review.watermark(publisher.db)
+                if (config["snapshot"] != snapshot or json.loads(through) != list(watermark)
+                        or review._scope_digest(row, identity, watermark) != digest):
+                    raise ValueError("changed review scope")
+            pinned.add(n)
+    return pinned
 
 
 def _digest(path):
@@ -68,17 +159,41 @@ def _rewrite(image, output, page_size):
 
 
 def _copy(source, target, files, skip, guard):
-    for path, digest in files.items():
-        if (source/path) in skip:
+    installed = {}
+    for relative, (digest, stamp) in files.items():
+        path = source / relative
+        if path in skip:
             continue
-        guard.check("copy", dict(work=(source/path).stat().st_size))
-        dest = target/path
+        if _stamp(path) != stamp:
+            raise ValueError("changed source before repack")
+        guard.check("copy", dict(work=stamp[4]))
+        dest = target / relative
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source/path, dest)
-        with dest.open("rb") as stream:
-            os.fsync(stream.fileno())
+        shutil.copyfile(path, dest)
+        if relative.parts[0] == "recovery" and not dest.name.endswith(".commit"):
+            checkpoint_pages.claim(dest, dest, digest)
         if state.RecoveryPoints.digest(dest) != digest:
             raise ValueError("changed companion file")
+        with dest.open("rb") as stream:
+            os.fsync(stream.fileno())
+        installed[dest] = _stamp(dest)
+    return installed
+
+
+def _refresh(points, head, part, guard, page_size, *, rewrite):
+    """Start current.sqlite from the verified committed head, never the live WAL."""
+    dest = points.root.parent / "current.sqlite"
+    with checkpoint_pages.readable(points.work_path(head), header=head.get("ranges")) as work:
+        guard.check("refresh", dict(work=work.stat().st_size*2))
+        if rewrite:
+            _rewrite(work, part, page_size)
+        else:
+            shutil.copyfile(work, part)
+            if points.digest(part) != head["work"]:
+                raise ValueError("changed refreshed image")
+        with part.open("rb") as stream:
+            os.fsync(stream.fileno())
+        part.rename(dest)
 
 
 def repack(source, destination, *, page_size=None, fault=lambda phase: None):
@@ -93,60 +208,89 @@ def repack(source, destination, *, page_size=None, fault=lambda phase: None):
     temp, sort = migration_capacity.scratch_paths(source, dest)
     guard = migration_capacity.Guard(dict(work=dest.parent, temp=sort, python_temp=temp))
     old = state.RecoveryPoints(source)
-    with (archive_reader.stopped(source, current=True), checkpoint_pages.pin(old.root),
+    with (archive_reader.stopped(source, current=True), locked_directory(source),
+          checkpoint_pages.pin(old.root), state.verified_files(),
           tempfile.TemporaryDirectory(dir=dest.parent) as folder):
-        files = _inventory(source)
-        records = dict(reversed(old.verified_history()[0]))
-        # An ongoing transition may have a split head and a standalone
-        # fallback. Keep both addresses, including the sealed parent pointer.
-        recent = [] if any("ranges" in row for row in records.values()) else list(records)[:2]
-        images = {old.root/records[m]["work"] for m in recent}
-        if len(images) != len(recent) or any(not p.is_file() for p in images):
-            raise ValueError("expected independent standalone checkpoints")
-        cut = Path(folder)/"cut"
+        history, dependencies = old.verified_history(allow_shared=True)
+        files, source_dirs, approval = _inventory(old, history, dependencies)
+        pinned = _pinned(old, history)
+        # A split or a repaired fork can have non-adjacent parent pointers.
+        # Preserve every published address on such a cut.
+        preserve = any("ranges" in row or old.forked(row) for _, row in history)
+        recent = [] if preserve else history[-2:]
+        images = {old.work_path(row) for _, row in recent}
+        # A no-op work image may still serve an older marker.
+        for _, row in history[:-2]:
+            images.discard(old.work_path(row))
+        cut = Path(folder) / "cut"
+        part = Path(folder) / "image"
         new = state.RecoveryPoints(cut)
         new.root.mkdir(parents=True)
-        pinned = _pinned(source) if recent else set()
-        _copy(source, cut, files, images.union(recent), guard)
+        skip = images | {marker for marker, _ in recent}
+        if approval:
+            skip.add(source / "installation.json")
+        installed = _copy(source, cut, files, skip, guard)
         if not recent:
             fault("image")
-        changed = {}
-        for marker in reversed(recent):
-            row = records[marker].copy()
-            image = old.root / row["work"]
-            guard.check("repack", dict(work=image.stat().st_size))
-            part = Path(folder)/"image"
+        rewritten = 0
+        previous = None
+        for _, record in recent:
+            row = record.copy()
+            image = old.work_path(row)
+            guard.check("repack", dict(work=2*image.stat().st_size))
             if row["generation"] in pinned:
                 shutil.copyfile(image, part)
                 if new.digest(part) != row["work"]:
                     raise ValueError("changed review generation")
             else:
                 _rewrite(image, part, page_size)
-            row["work"] = new._install(part)
-            if row["work"] in changed.values():
-                raise ValueError("repack would collapse independent checkpoints")
-            if row["parent"] and row["parent"][0] in changed:
-                parent = row["parent"][0]
-                row["parent"] = [parent, changed[parent]]
-            changed[row["generation"]] = row["work"]
+                rewritten += 1
+            row.pop("work_replica", None)
+            row["work"] = new._install(part, record=row, field="work", head=previous)
+            installed.setdefault(new.work_path(row), _stamp(new.work_path(row)))
+            if part.exists():
+                part.unlink()  # This call's private, duplicate VACUUM output.
+            if previous:
+                row["parent"] = [previous["generation"], previous["work"]]
+            previous = row
             write_marker(part, row)
-            part.rename(new.root/f'{row["generation"]:016d}-{new.digest(part)}.commit')
+            marker = part.rename(new.root/f'{row["generation"]:016d}-{new.digest(part)}.commit')
+            installed[marker] = _stamp(marker)
             fault("image")
-        verified = _inventory(cut)
-        directories = {cut}
-        for file in verified:
-            directories.update(cut / path for path in file.parents)
+        copied = new.history()
+        if len(copied) != len(history):
+            raise ValueError("missing repacked generations")
+        if approval:
+            # VACUUM can change the physical generation-one address. Bind its
+            # new marker to the same approved logical publication.
+            seal = cut / "installation.json"
+            write_marker(seal, dict(approval=approval, marker=copied[0][0].name))
+            installed[seal] = _stamp(seal)
+        # Every unchanged asset was verified byte-for-byte while copying.
+        # Re-open the two rewritten pairs independently, without decoding
+        # the immutable occurrence history once per generation a second time.
+        for _, row in copied[-2:]:
+            if new.record(row["generation"])[0] != row:
+                raise ValueError("changed repacked generation")
+        head = copied[-1][1]
+        _refresh(new, head, part, guard, page_size, rewrite=preserve or head["generation"] in pinned)
+        installed[cut / "current.sqlite"] = _stamp(cut / "current.sqlite")
+        directories = _directories(cut, installed)
         for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+            if any(p not in installed and p not in directories for p in directory.iterdir()):
+                raise ValueError("unexpected repack destination asset")
             state.fsync_directory(directory)
-        with checkpoint_pages.pin(new.root):
-            if len(new.verified_history()[0]) != len(records):
-                raise ValueError("missing repacked generations")
-        if not recent and verified != files:
-            raise ValueError("changed split recovery inventory")
         fault("verified")
         with locked_directory(dest.parent):
-            if (dest.exists() or dest.is_symlink() or files != _inventory(source)
-                    or verified != _inventory(cut)):
+            if (dest.exists() or dest.is_symlink()
+                    or any(state._stamp(p.lstat()) != stamp for p, stamp in source_dirs.items())
+                    or any(state._stamp(p.lstat()) != stamp for p, stamp in directories.items())
+                    or any(_stamp(source / name) != stamp for name, (_, stamp) in files.items())
+                    or any(_stamp(path) != stamp for path, stamp in installed.items())):
                 raise ValueError("changed source or repack destination")
             cut.rename(dest)
+            state.fsync_directory(Path(folder))
             state.fsync_directory(dest.parent)
+        return dict(status="repacked", rewritten=rewritten, skipped_pinned=min(2, len(history))-rewritten,
+                    generations=len(history), current_refreshed=True, page_size=page_size,
+                    required_catalog_snapshot=head["inputs"]["configuration"]["snapshot"])

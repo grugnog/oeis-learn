@@ -6,9 +6,9 @@ fn strings(raw: &[u8]) -> PyResult<Vec<String>> {
     serde_json::from_slice(raw).map_err(|_| PyValueError::new_err("invalid checked positions"))
 }
 
-fn consecutive(items: &[String]) -> Option<(i64, u16)> {
+fn consecutive(items: &[String]) -> Option<(i64, u32)> {
     let start: i64 = items.first()?.parse().ok()?;
-    let n = u16::try_from(items.len()).ok()?;
+    let n = u32::try_from(items.len()).ok()?;
     for (offset, text) in (0..n).zip(items) {
         if *text != start.checked_add(offset.into())?.to_string() {
             return None;
@@ -19,13 +19,23 @@ fn consecutive(items: &[String]) -> Option<(i64, u16)> {
 
 #[pyfunction]
 pub fn pack_positions(raw: &[u8]) -> PyResult<Vec<u8>> {
+    if raw.len() > super::active::LIMIT {
+        return Err(PyValueError::new_err(
+            "checked positions exceed evidence budget",
+        ));
+    }
     let items = strings(raw)?;
     if let Some((start, count)) = consecutive(&items) {
         // Protect the old JSON spelling including whitespace and escape sequences.
         if raw.len() > 11 && serde_json::to_vec(&items).is_ok_and(|v| raw == v) {
-            let mut out = vec![1];
+            let short = u16::try_from(count);
+            let mut out = vec![if short.is_ok() { 1 } else { 2 }];
             out.extend(start.to_le_bytes());
-            out.extend(count.to_le_bytes());
+            if let Ok(n) = short {
+                out.extend(n.to_le_bytes());
+            } else {
+                out.extend(count.to_le_bytes());
+            }
             return Ok(out);
         }
     }
@@ -35,20 +45,42 @@ pub fn pack_positions(raw: &[u8]) -> PyResult<Vec<u8>> {
 }
 
 #[pyfunction]
-pub fn position_run(raw: &[u8]) -> PyResult<Option<(i64, u16)>> {
+pub fn position_run(raw: &[u8]) -> PyResult<Option<(i64, u32)>> {
     let invalid = || PyValueError::new_err("invalid checked positions");
-    match raw {
-        [0, ..] => Ok(None), // Only the lossless decoder interprets exceptions.
-        [1, data @ ..] if data.len() == 10 => {
-            let start = i64::from_le_bytes(data[..8].try_into().unwrap());
-            let count = u16::from_le_bytes(data[8..].try_into().unwrap());
-            if count == 0 || start.checked_add(i64::from(count) - 1).is_none() {
+    let (start, count) = match raw {
+        [0, data @ ..] if data.len() <= super::active::LIMIT => return Ok(None),
+        [1, data @ ..] if data.len() == 10 => (
+            i64::from_le_bytes(data[..8].try_into().unwrap()),
+            u16::from_le_bytes(data[8..].try_into().unwrap()) as u32,
+        ),
+        [2, data @ ..] if data.len() == 12 => {
+            let count = u32::from_le_bytes(data[8..].try_into().unwrap());
+            if count <= u16::MAX as u32 {
                 return Err(invalid());
             }
-            Ok(Some((start, count)))
+            (i64::from_le_bytes(data[..8].try_into().unwrap()), count)
         }
-        _ => Err(invalid()),
+        _ => return Err(invalid()),
+    };
+    if count == 0 || start.checked_add(i64::from(count) - 1).is_none() {
+        return Err(invalid());
     }
+    // A short run always fits. For wide runs compute the exact canonical
+    // byte count from the decimal boundaries before either caller allocates.
+    if count > u16::MAX as u32 {
+        let lo = i128::from(start);
+        let hi = lo + i128::from(count);
+        let mut bytes = 1 + 4 * (hi - lo) + (hi.min(0) - lo.min(0)); // ["0",...] plus signs
+        let mut power = 10;
+        while power <= lo.abs().max(hi.abs()) {
+            bytes += (hi - lo.max(power)).max(0) + (hi.min(1 - power) - lo).max(0);
+            power *= 10;
+        }
+        if bytes > super::active::LIMIT as i128 {
+            return Err(invalid());
+        }
+    }
+    Ok(Some((start, count)))
 }
 
 #[pyfunction]
@@ -57,10 +89,16 @@ pub fn unpack_positions(raw: &[u8]) -> PyResult<Vec<u8>> {
         strings(&raw[1..])?;
         return Ok(raw[1..].to_vec());
     };
-    let values: Vec<_> = (0..count)
-        .map(|i| (start + i64::from(i)).to_string())
-        .collect();
-    serde_json::to_vec(&values).map_err(|_| PyValueError::new_err("invalid checked positions"))
+    use std::fmt::Write;
+    let mut encoded = String::from("[");
+    for i in 0..count {
+        if i > 0 {
+            encoded.push(',');
+        }
+        write!(encoded, "\"{}\"", start + i64::from(i)).unwrap();
+    }
+    encoded.push(']');
+    Ok(encoded.into_bytes())
 }
 
 /// Split a small verified block without building mutable objects for unrelated rows.

@@ -312,3 +312,46 @@ esac
     assert runs[2].endswith("scripts.migrate_storage apply " + "b"*64)
     assert invoke("--prepare-if-ready", "a"*64).returncode == 17
     assert (tmp_path/"calls").read_text().splitlines()[-1].endswith("scripts.migrate_storage prepare-if-ready " + "a"*64)
+
+
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGINT"])
+@pytest.mark.parametrize(("phase", "expected"), [("validate_source", "no_authority"),
+        ("audit_order", "incomplete_indexes"), ("proposal_templates", "verified_publication"),
+        ("seal_stage", "sealed_with_scratch"), ("fresh_restore", "private_restore"), ("installed", "check_installed")])
+def test_cancel_keeps_review_and_only_safe_retry(tmp_path, phase, expected, signal_name):
+    import signal
+    from oeis_learn.migration_io import Progress
+
+    progress = Progress()
+    progress.committed = 81
+    if phase != "validate_source":
+        (tmp_path/"preflight-pins.json").touch()
+        (tmp_path/".stage.preparing").mkdir()
+        (tmp_path/".stage.preparing"/"ready").touch()
+    if phase == "seal_stage":
+        (tmp_path/"stage").mkdir()
+        (tmp_path/"stage"/"preview.json").touch()
+    if phase in ("fresh_restore", "installed"):
+        (tmp_path/("new" if phase == "installed" else ".new.migrating")).mkdir()
+    with zipfile.ZipFile(tmp_path/"review.zip", "x") as archive:
+        archive.writestr("preflight.json", b"{}")
+    with pytest.raises(KeyboardInterrupt) as interrupt:
+        operator._cancel(getattr(signal, signal_name), None)
+    operator.failure_review(tmp_path, interrupt.value, phase, progress)
+    with zipfile.ZipFile(tmp_path/"review.zip") as archive:
+        assert archive.read("preflight.json") == b"{}"
+        result = json.loads(archive.read("status.json"))
+    assert result["last_committed_ordinal"] == 81
+    assert result["state"] == expected
+    assert ("--apply" in result["next_command"]) == (phase in ("fresh_restore", "installed"))
+
+
+def test_driver_and_dependency_fail_closed(monkeypatch):
+    from oeis_learn import evidence_parquet, cli
+    monkeypatch.setenv("OEIS_DRIVER_DIGEST", "a"*64)
+    with pytest.raises(ValueError, match="drivers"):
+        operator.drivers()
+    pa = pytest.importorskip("pyarrow")
+    monkeypatch.setattr(pa, "__version__", "unexpected")
+    monkeypatch.setattr(cli, "_dispatch", lambda args: evidence_parquet.backend())
+    assert cli.main([]) == 2

@@ -35,9 +35,11 @@ def with_lineage(binding, proposal):
     return dict(binding, refit=_read_refit(binding, proposal, original))
 
 
-def selection_history(raw, proposal, reader, *, binding=None):
+def selection_history(raw, proposal, reader, *, binding=None, donor=False):
     history = json.loads(raw)
     if history and "evidence_ordinal" in history:
+        if donor and history.get("trace") == [] and history.get("refit") is False:
+            return None
         if reader is None:
             raise ValueError("missing installed selection reader")
         if binding is not None and reader.layout in ("sqlite", "parquet"):
@@ -67,7 +69,8 @@ def donor_parent(row, db, reader=None):
         prior = db.execute("SELECT history FROM selection_history WHERE proposal=?",
                            (proposal["id"],)).fetchone()
         if prior and prior[0]:
-            history = selection_history(prior[0], proposal["id"], reader, binding=row["binding"])
+            history = selection_history(prior[0], proposal["id"], reader, binding=row["binding"],
+                                        donor=proposal["solver"] == "reattest")
             proposal = dict(proposal, rewrite=history or proposal["rewrite"])
     selected = with_lineage(row["binding"], proposal)
     return dict(origin=proposal["origin"], proposal=proposal["id"],

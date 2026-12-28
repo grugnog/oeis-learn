@@ -31,7 +31,7 @@ def live_space(state, *, fallback=False, generations=5):
     if ([r["generation"] for r in rows] != list(range(1, generations+1))
             or any(not re.fullmatch("[0-9a-f]{64}", r[k]) for r in rows for k in ("work", "learner"))):
         raise ValueError("unexpected trial image inventory")
-    images = {root / r["work"] for r in rows}
+    images = {root / (r["work"] + (".replica" if r.get("work_replica") else "")) for r in rows}
     learners = {root / (r["learner"] + (".replica" if r.get("learner_replica") else "")) for r in rows}
     allocated, seen = Counter(), set()
     for path in sorted(state.rglob("*")):
@@ -65,7 +65,7 @@ def live_space(state, *, fallback=False, generations=5):
     result = dict(allocated=dict(allocated), tables=None)
     if fallback:
         return result
-    image = root / rows[-1]["work"]
+    image = root / (rows[-1]["work"] + (".replica" if rows[-1].get("work_replica") else ""))
     if "ranges" in rows[-1]:
         from oeis_learn import checkpoint_pages
         with checkpoint_pages.readable(image, header=rows[-1]["ranges"]) as copy:
@@ -725,47 +725,11 @@ def fingerprint(obj):
 
 
 def installed_build(accelerator):
-    """Observe the installed modules inside the actual training or reader interpreter."""
-    import base64
-    import csv
-    import io
-    from contextlib import closing
-    from importlib.metadata import distribution, version
-    from oeis_learn import _native
-    import torch
-
-    def sha(path):
-        with path.open("rb") as stream:
-            return hashlib.file_digest(stream, "sha256").hexdigest()
-
-    package = Path(_native.__file__).parent
-    dist = distribution("oeis-learn")
-    record = dist.read_text("RECORD")
-    members = {name: h for name, h, _ in csv.reader(io.StringIO(record))}
-    modules = {str(p.relative_to(package)): sha(p) for p in package.rglob("*.py")}
-    native = sha(Path(_native.__file__))
-    present = dict(modules, **{Path(_native.__file__).name: native})
-    if (package.resolve() != Path(dist.locate_file("oeis_learn")).resolve()
-            or any(name.startswith("oeis_learn/") and name.endswith(".py")
-                   and name.split("/", 1)[1] not in present for name in members)):
-        raise ValueError("missing or shadowed wheel module")
-    for name, checksum in present.items():
-        encoded = base64.urlsafe_b64encode(bytes.fromhex(checksum)).rstrip(b"=").decode()
-        if members.get("oeis_learn/"+name) != "sha256="+encoded:
-            raise ValueError("installed bytes differ from wheel record")
-    hardware = {"accelerator": accelerator}
-    if accelerator == "hip":
-        if not torch.version.hip or not torch.cuda.is_available():
-            raise ValueError("HIP requested but unavailable")
-        device = torch.cuda.get_device_properties(0)
-        hardware.update(hip=torch.version.hip, name=device.name, architecture=getattr(device, "gcnArchName", None),
-                        memory=device.total_memory)
-    with closing(_native.Store("")) as db:
-        options = sorted(r[0] for r in db.execute("PRAGMA compile_options"))
-        sqlite = db.execute("SELECT sqlite_version()").fetchone()[0]
-    return dict(revision=_native.build_revision(), native=native, record=hashlib.sha256(record.encode()).hexdigest(),
-                modules=modules, sqlite=sqlite, options=options, guest=hashlib.sha256(bytes(_native.guest_bytes())).hexdigest(),
-                python=sys.version, torch=torch.__version__, z3=version("z3-solver"), hardware=hardware)
+    if __package__:
+        from .storage_runtime import installed_build as inspect
+    else:
+        from storage_runtime import installed_build as inspect
+    return inspect(accelerator)
 
 
 def build(python, env, accelerator="cpu"):
@@ -774,7 +738,7 @@ def build(python, env, accelerator="cpu"):
     return json.loads(subprocess.check_output([python, "-c", probe, accelerator], env=env))
 
 
-DRIVER_FILES = ("profile_storage", "compare_storage", "profile_workload", "profile_report")
+DRIVER_FILES = ("storage_runtime", "profile_storage", "compare_storage", "profile_workload", "profile_report")
 FIXTURES = ("storage_replay", "drivers", "catalog", "admission", "storage_oracle", "storage_trace", "storage_variety")
 CACHE_MODE = "cold application process, unmanaged OS page cache"
 

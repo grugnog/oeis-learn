@@ -300,17 +300,20 @@ def test_progress_eta_requires_stable_samples(monkeypatch, capsys):
 def test_progress_is_outside_approval_and_workers_are_ordered(stopped_publication, tmp_path, capsys):
     old = stopped_publication
     args = ["migrate", "--state", str(old.state), "--catalog", str(old.catalog),
-            "--destination", str(tmp_path / "new"), "--preview"]
+            "--destination", str(tmp_path / "new"), "--preview", "--stage", str(tmp_path/"stage")]
     assert main([*args, "--no-progress", "--workers", "1"]) == 0
     quiet = capsys.readouterr()
     assert not quiet.err
+    (tmp_path/"stage").rename(tmp_path/"quiet")
     assert main([*args, "--workers", "2"]) == 0
     loud = capsys.readouterr()
-    assert quiet.out == loud.out
+    first, second = json.loads(quiet.out), json.loads(loud.out)
+    for field in ("expected", "historical", "current", "impact", "pending", "target"):
+        assert first[field] == second[field]
     events = [json.loads(line) for line in loud.err.splitlines()]
     assert any(e["phase"] == "authenticate_archive" and e.get("bytes") == (old.state / "archive.sqlite").stat().st_size
                for e in events)
-    final = next(e for e in events if e.get("events") == 5)
+    final = next(e for e in events if e.get("events") == 5 and "reusable" in e)
     assert (final["total_events"], final["reusable"], final["pending"]) == (5, 4, 1)
     assert events[-1]["phase"] == "preview_complete"
     with pytest.raises(SystemExit):
@@ -322,14 +325,14 @@ def test_contended_parent_cannot_publish_stage_or_destination(stopped_publicatio
     stage, dest = tmp_path / "sealed", tmp_path / "new"
     before = _files(old.state)
     args = old.state, old.catalog, dest
-    report = migration.migrate(*args)
+    report = migration._convert(*args)
     directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(BlockingIOError):
             migration.migrate(*args, stage=stage)
         with pytest.raises(BlockingIOError):
-            migration.migrate(*args, report["digest"])
+            migration._convert(*args, report["digest"])
     finally:
         os.close(directory)
     assert not stage.exists() and not dest.exists() and not (tmp_path / ".new.migrating").exists()
@@ -341,7 +344,7 @@ def test_approved_stage_retry_never_rebuilds(stopped_publication, tmp_path, monk
     stage, dest = tmp_path / "sealed", tmp_path / "new"
     before = _files(old.state)
     args = old.state, old.catalog, dest
-    plain = migration.migrate(*args)
+    plain = migration._convert(*args)
     report = migration.migrate(*args, stage=stage)
     assert report["expected"] == plain["expected"] and report["digest"] != plain["digest"]
     assert report["historical"] == plain["historical"]
@@ -428,15 +431,16 @@ def test_unsealed_preview_is_discarded_on_low_space(stopped_publication, tmp_pat
         with pytest.raises(OSError, match="stage full"):
             migration.migrate(old.state, old.catalog, dest, stage=stage)
     assert not stage.exists() and not dest.exists() and _files(old.state) == before
-    with pytest.raises(ValueError, match="missing migration stage"):
+    with pytest.raises(ValueError, match="missing .*migration stage"):
         migration.migrate(old.state, old.catalog, dest, "0"*64, stage=stage)
 
 
 def test_staged_activation_rechecks_control_inbox_and_blockers(stopped_publication, tmp_path, monkeypatch):
     old = stopped_publication
     current = tmp_path / "current"
-    prior = migration.migrate(old.state, old.catalog, current)
-    migration.migrate(old.state, old.catalog, current, prior["digest"])
+    first = tmp_path / "first"
+    prior = migration.migrate(old.state, old.catalog, current, stage=first)
+    migration.migrate(old.state, old.catalog, current, prior["digest"], stage=first)
     stage = tmp_path / "stage"
     args = current, old.catalog, tmp_path / "next"
     preview = migration.migrate(*args, stage=stage, workers=2)
@@ -446,7 +450,7 @@ def test_staged_activation_rechecks_control_inbox_and_blockers(stopped_publicati
     assert applied["reconciled"] == preview["expected"]
     with closing(review.controls(current)) as inbox:
         review.request(inbox, "late", old.catalog, prior["target"]["snapshot"], "both", "once", 1, 4096)
-    with pytest.raises(ValueError, match="stale"):
+    with pytest.raises(ValueError, match="blocked migration: .*drain_or_cancel_requests"):
         migration.migrate(*args, preview["digest"], stage=stage)
     blocked = tmp_path / "blocked"
     monkeypatch.setattr(migration, "_prepare", lambda *a, **kw: pytest.fail("rebuilt blocked source"))

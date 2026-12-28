@@ -344,8 +344,8 @@ def test_elapsed_includes_both_durable_writes_once(catalog, tmp_path, monkeypatc
     with monkeypatch.context() as patch:
         install = RecoveryPoints._install
 
-        def delayed_install(self, path):
-            result = install(self, path)
+        def delayed_install(self, path, **kwargs):
+            result = install(self, path, **kwargs)
             clock.advance({"learner": 7, "work": 3}[path.name])
             return result
 

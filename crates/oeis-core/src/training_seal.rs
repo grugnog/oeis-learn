@@ -77,6 +77,18 @@ fn hash_row(hash: &mut Sha256, row: &Bound<'_, PyTuple>) -> PyResult<()> {
     Ok(())
 }
 
+fn hash_sql_row(
+    hash: &mut Sha256,
+    row: &rusqlite::Row<'_>,
+    columns: usize,
+) -> rusqlite::Result<()> {
+    hash.update((columns as u64).to_le_bytes());
+    for i in 0..columns {
+        hash_cell(hash, row.get_ref(i)?);
+    }
+    Ok(())
+}
+
 fn sql_digest(db: &Connection, query: &str) -> rusqlite::Result<[u8; 32]> {
     query_digest(db, query, [])
 }
@@ -91,10 +103,7 @@ pub(crate) fn query_digest(
     let columns = stmt.column_count();
     let mut rows = stmt.query(params)?;
     while let Some(row) = rows.next()? {
-        segment.update((columns as u64).to_le_bytes());
-        for i in 0..columns {
-            hash_cell(&mut segment, row.get_ref(i)?);
-        }
+        hash_sql_row(&mut segment, row, columns)?;
     }
     Ok(segment.finalize().into())
 }
@@ -125,6 +134,88 @@ fn scan(db: &Bound<'_, PyAny>, table: &str) -> PyResult<Seal> {
         through,
         prefix,
         digest: hash.finalize().into(),
+    })
+}
+
+// The stopped path uses only the bundled reader. The Python-connection
+// scan above remains an oracle for fixtures inside an uncommitted transaction.
+fn stopped_table(db: &Connection, table: &str) -> PyResult<Seal> {
+    let mut through = i64::MIN;
+    let mut prefix: [u8; 32] = Sha256::digest(table.as_bytes()).into();
+    let mut hash = Sha256::new();
+    hash.update(prefix);
+    let mut query = db
+        .prepare(&format!(
+            "SELECT rowid,* FROM {table} NOT INDEXED ORDER BY rowid"
+        ))
+        .map_err(sqlite_error)?;
+    let columns = query.column_count();
+    let mut rows = query.query([]).map_err(sqlite_error)?;
+    let mut count = 0;
+    while let Some(row) = rows.next().map_err(sqlite_error)? {
+        hash_sql_row(&mut hash, row, columns).map_err(sqlite_error)?;
+        count += 1;
+        if count == BLOCK {
+            prefix = hash.finalize_reset().into();
+            through = row.get(0).map_err(sqlite_error)?;
+            hash.update(prefix);
+            count = 0;
+            Python::attach(|py| py.check_signals())?;
+        }
+    }
+    Ok(Seal {
+        through,
+        prefix,
+        digest: hash.finalize().into(),
+    })
+}
+
+fn stopped_order(db: &Connection, generation: i64) -> PyResult<String> {
+    let mut query = db
+        .prepare(
+            "SELECT generation,id,representative FROM clean_events
+        INDEXED BY clean_event_order WHERE generation<=? ORDER BY generation,rowid",
+        )
+        .map_err(sqlite_error)?;
+    let mut rows = query.query([generation]).map_err(sqlite_error)?;
+    let mut order = String::new();
+    let mut count = 0;
+    while let Some(row) = rows.next().map_err(sqlite_error)? {
+        let number: i64 = row.get(0).map_err(sqlite_error)?;
+        let identity = row
+            .get_ref(1)
+            .map_err(sqlite_error)?
+            .as_str()
+            .map_err(|_| PyValueError::new_err("invalid archived identity"))?;
+        let representative: i64 = row.get(2).map_err(sqlite_error)?;
+        order = crate::catalog::hex_digest(&Sha256::digest(format!(
+            "{order}/{number}/{identity}/{representative}"
+        )));
+        count += 1;
+        if count == BLOCK {
+            count = 0;
+            Python::attach(|py| py.check_signals())?;
+        }
+    }
+    Ok(order)
+}
+
+#[pyfunction]
+pub(crate) fn legacy_seals(
+    py: Python<'_>,
+    path: std::path::PathBuf,
+    generation: Option<i64>,
+) -> PyResult<(String, Option<String>)> {
+    py.detach(|| {
+        let db = Store::immutable(&path)?;
+        let order = generation.map(|n| stopped_order(&db, n)).transpose()?;
+        let mut seals = BTreeMap::new();
+        for &table in TABLES {
+            seals.insert(table, stopped_table(&db, table)?);
+        }
+        let rows =
+            serde_json::to_string(&seals).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((rows, order))
     })
 }
 

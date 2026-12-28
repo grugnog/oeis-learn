@@ -88,7 +88,21 @@ def test_ten_thousand_same_entry_structures_keep_order_and_counted_point_reads(c
         view, scans, loads = counted(db, publisher.training)
         assert scans == 1 and loads == 0
         assert list(view.examples[SHORT]) == sorted([IDENTITY, *structures])
+        assert len({id(row[0]) for row in view.examples[SHORT].values()}) == 1
         keys = sorted(structures)
+        # Remove and reinsert a large prefix in reverse input order. The
+        # remaining structures must keep the same positions as a full rebuild.
+        prefix = [(SHORT, key) for key in reversed(keys[:5000])]
+        db.executemany("DELETE FROM current_examples WHERE entry=? AND structure=?", prefix)
+        view.refresh(prefix, view.generation)
+        assert list(view.examples[SHORT]) == sorted([IDENTITY, *keys[5000:]])
+        db.executemany("INSERT INTO current_examples VALUES(?,?,?)",
+                       [(entry, key, structures[key]) for entry, key in prefix])
+        view.refresh(prefix, view.generation)
+        rebuilt = publisher.training()
+        assert list(view.examples[SHORT].items()) == list(rebuilt.examples[SHORT].items())
+        assert view.origins == rebuilt.origins and view.support == rebuilt.support
+        assert len({id(row[0]) for row in view.examples[SHORT].values()}) == 1
         for key in (keys[0], Random(10).choice(keys), keys[-1]):
             row, scans, loads = counted(db, lambda: view.donor(SHORT, key))
             assert row == ({"structure": key}, {"id": structures[key]})

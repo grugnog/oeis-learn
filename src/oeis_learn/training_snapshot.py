@@ -26,7 +26,7 @@ def unpack(blocks):
 class CurrentTraining:
     """Stable entry and structure order for a current membership generation."""
 
-    def __init__(self, db, snapshot, epoch, generation, keys=None, *, index=None):
+    def __init__(self, db, snapshot, epoch, generation, keys=None, *, index=None, prior=None):
         self._db, self._snapshot, self._epoch = db, snapshot, epoch
         self.generation = generation
         self.revision = None
@@ -34,11 +34,21 @@ class CurrentTraining:
         self.support, self.origins = {}, {}
         self._index = _native.TrainingIndex(db, snapshot, epoch, generation) if index is None else index
         rows = self._index.refresh(db, generation, keys)
+        previous = terms = None
         for entry, structure, verdict, origin, revision, prompt, target, weight in rows:
             if self.revision is not None and self.revision != revision:
                 raise ValueError("mixed revisions in current training generation")
             self.revision = revision
-            row = tuple(map(tuple, json.loads(prompt))), tuple(json.loads(target)), weight
+            # Rows are entry-ordered. The native projection emits the
+            # shared recipient prompt once per changed entry.
+            if previous != entry:
+                terms = tuple(map(tuple, json.loads(prompt)))
+                if prior is not None and entry in prior:
+                    old = next(iter(prior[entry].values()))[0]
+                    if old == terms:
+                        terms = old
+                previous = entry
+            row = terms, tuple(json.loads(target)), weight
             self.examples.setdefault(entry, {})[structure] = row
             self.support[entry, structure] = verdict
             self.origins[entry, structure] = origin
@@ -58,7 +68,8 @@ class CurrentTraining:
         # Read a complete delta before changing references held by the learner.
         from bisect import bisect_left, insort
 
-        changed = CurrentTraining(self._db, self._snapshot, self._epoch, generation, keys, index=self._index)
+        changed = CurrentTraining(self._db, self._snapshot, self._epoch, generation, keys,
+                                  index=self._index, prior=self.examples)
         added, removed = [], []
         for key in keys:
             if key in changed.support or key not in self.support:

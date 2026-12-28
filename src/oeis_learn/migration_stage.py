@@ -11,6 +11,7 @@ import torch
 
 from . import _native, archive_reader, evidence, matching, state
 from .migration_io import locked_directory, write_marker
+from .migration_impact import EXPORT
 from .tested import encode
 
 
@@ -21,13 +22,19 @@ MARKER = "preview.json"
 
 def storage_settings(layout, rows, shard_groups):
     import zlib
-    from .evidence_store import DOMAIN as evidence_format, LIMIT
+    from .evidence_store import DOMAIN as evidence_format, LIMIT, validate_geometry
+    validate_geometry(rows, shard_groups)
+    engine = hashlib.sha256()
+    for path in sorted(Path(__file__).parent.glob("*.py")):
+        engine.update(encode([path.name, matching._digest(path)]))
+    engine.update(matching._digest(Path(_native.__file__)).encode())
 
     settings = dict(layout=layout, rows=rows, shard_groups=shard_groups, bytes_per_group=LIMIT,
-                    build=_native.build_revision(), engine="ordered-publication/v6",
+                    build=_native.build_revision(), engine="ordered-publication/v7", modules=engine.hexdigest(),
                     evidence_format=evidence_format, zlib=zlib.ZLIB_RUNTIME_VERSION)
     if layout == "parquet":
-        import pyarrow
+        from .evidence_parquet import backend
+        pyarrow = backend()
         settings.update(pyarrow=pyarrow.__version__, compression="zstd")
     return settings
 
@@ -64,6 +71,8 @@ def _entries(source):
     query = "SELECT DISTINCT entry FROM recipient_verdicts"
     if source.db.execute("SELECT 1 FROM sqlite_schema WHERE name='historical_audits'").fetchone():
         query += " UNION SELECT entry FROM historical_audits"
+    # A single distinct set contains at most one key per recipient. Repeating
+    # this union per page would rescan every historical occurrence per page.
     return source.db.execute(query + " ORDER BY entry")
 
 
@@ -100,7 +109,7 @@ def pins(source, catalog, progress):
 
 
 def _files(root, *, sealed, shards):
-    expected = {"work.sqlite", "bundle.pt", "summary.json", "prompts"}
+    expected = {EXPORT, "work.sqlite", "bundle.pt", "summary.json", "prompts"}
     if sealed:
         expected.add(MARKER)
     if shards:
@@ -112,7 +121,7 @@ def _files(root, *, sealed, shards):
     if ({p.name for p in root.iterdir()} != expected or (root / "prompts").is_symlink()
             or not (root / "prompts").is_dir()):
         raise ValueError("incomplete or unexpected migration stage files")
-    for p in [root / "work.sqlite", root / "bundle.pt", root / "summary.json", *(root / "prompts").iterdir(),
+    for p in [root / EXPORT, root / "work.sqlite", root / "bundle.pt", root / "summary.json", *(root / "prompts").iterdir(),
               *(root / "shards" / name for name in shards)]:
         if p.is_symlink() or not p.is_file() or p.stat().st_nlink != 1:
             raise ValueError("indirect migration stage file")
@@ -159,6 +168,32 @@ def _domain(report):
     return COMPACT_DOMAIN if "storage" in report else DOMAIN
 
 
+def sync_tree(root):
+    for directory, _, _ in os.walk(root, topdown=False):
+        state.fsync_directory(Path(directory))
+
+
+def _validate_closed(ready, report, progress):
+    """Exercise the same search, template and learner checks as a normal restore."""
+    progress.begin("verify_continuation")
+    summary = json.loads((ready/"summary.json").read_bytes())
+    bundle = torch.load(ready/"bundle.pt", weights_only=True, map_location="cpu", mmap=True)
+    config = report["target"]
+    row = dict(inputs=dict(configuration=config), generation=1,
+               compact_weights_sha256=report["expected"]["compact_weights_sha256"])
+    with closing(_native.Store(ready/"work.sqlite", readonly=True, immutable=True)) as db:
+        if db.execute("PRAGMA quick_check").fetchall() != [("ok",)] or db.execute("PRAGMA foreign_key_check").fetchone():
+            raise ValueError("invalid closed migration database")
+        state.RecoveryPoints(ready)._check_training(db, row, dict(bundle=bundle, summary=summary), staged=True)
+        if "storage" in report:
+            from .evidence_snapshots import inventory
+            if inventory(db) != report["storage"]["inventory"]:
+                raise ValueError("changed closed migration inventory")
+        from .migration import _continuation
+        if _continuation(bundle) != report["expected"]["continuation"]:
+            raise ValueError("changed staged continuation")
+
+
 def seal(stage, work, source, summary, report, catalogs, progress):
     # CurrentArchive has closed its WAL and released the publisher lock.
     # Only the database, prompt projection and converted continuation survive.
@@ -168,33 +203,55 @@ def seal(stage, work, source, summary, report, catalogs, progress):
         pass
     (work / "current.sqlite").rename(ready / "work.sqlite")
     (work / "prompts").rename(ready / "prompts")
+    (work / EXPORT).rename(ready / EXPORT)
     from .migration_capacity import CHUNK, learner_size
 
     payload = encode(summary)
-    progress.check("seal", learner_size(source) + len(payload) + CHUNK)
+    progress.guard.protect(preview=learner_size(source))
+    progress.check("seal", 2*learner_size(source) + len(payload) + CHUNK)
     torch.save(source.bundle, ready / "bundle.pt")
     (ready / "summary.json").write_bytes(payload)
     shards = _shards(report)
     if shards:
         (work / "shards").rename(ready / "shards")
         state.fsync_directory(ready / "shards")
+    _validate_closed(ready, report, progress)
     files, size, _ = _manifest(ready, sealed=False, progress=progress, shards=shards)
     report.pop("digest")
     report["stage"] = dict(format=2 if "storage" in report else 1, path=str(stage),
                            files=files, catalogs=catalogs, bytes=size)
-    report["storage_estimate_bytes"] += size
+    from .migration_capacity import installation_bytes
+    image = (ready/"work.sqlite").stat().st_size
+    prompts = sum(p.stat().st_size for p in (ready/"prompts").iterdir())
+    learner = (ready/"bundle.pt").stat().st_size
+    segments = sum(n for n, _ in shards.values())
+    rollback = sum((source.root/k).stat().st_size for k in source.assets)
+    # Account for one copy of the authenticated inputs. Use actual sealed
+    # sizes, reserving the same fixed sidecars as the planning scenarios.
+    manifest = 0
+    while True:
+        totals = installation_bytes(rollback=rollback, working=image+98_304, prompts=prompts,
+                                    other=81_920+manifest, recovery=image+segments+learner+8192,
+                                    stage=size+manifest)
+        report["storage_components"] = totals
+        report["storage_estimate_bytes"] = totals["after_install"]
+        needed = len(encode(dict(report, digest="0"*64)))
+        if needed == manifest:
+            break
+        manifest = needed
+    progress.check("preview_receipt", 2*manifest)
     report["digest"] = evidence.receipt_key(_domain(report), encode(report))
     write_marker(ready / MARKER, report)
-    state.fsync_directory(ready / "prompts")
-    state.fsync_directory(ready)
+    sync_tree(ready)
     with locked_directory(stage.parent) as directory:
         if stage.exists() or stage.is_symlink():
             raise ValueError("migration stage already exists")
         ready.rename(stage)
+        state.fsync_directory(ready.parent)
         os.fsync(directory)
 
 
-def approved(stage, source, catalog, destination, digest, archive_transfer, progress, reporting=None):
+def _read_marker(stage, digest):
     marker = stage / MARKER
     if marker.is_symlink() or not marker.is_file() or marker.stat().st_nlink != 1:
         raise ValueError("missing or indirect migration stage marker")
@@ -204,6 +261,37 @@ def approved(stage, source, catalog, destination, digest, archive_transfer, prog
             or evidence.receipt_key(_domain(report), encode(report)) != digest):
         raise ValueError("migration stage digest does not match reviewed preview")
     report["digest"] = digest
+    return report
+
+
+def check_approval(stage, digest, layout, options):
+    """Reject wrong domains and geometry before opening a large stopped source."""
+    if stage.is_symlink() or not stage.is_dir():
+        raise ValueError("missing or indirect migration stage")
+    report = _read_marker(stage, digest)
+    stored = report.get("storage")
+    if not stored or stored.get("layout") not in ("parquet", "sqlite") or report["stage"]["format"] != 2:
+        raise ValueError("expected a compact staged migration")
+    if (report["stage"]["path"] != str(stage.resolve())
+            or report["pending"].get("loop_probes") and
+            report["pending"]["loop_probes"]["retired"] != options.get("retire_loop_probes", False)):
+        raise ValueError("stale migration stage location or loop retirement decision")
+    if layout is not None and layout != stored["layout"]:
+        raise ValueError("incompatible approved evidence layout")
+    for field in ("rows", "shard_groups"):
+        if options.get(field) is not None and options[field] != stored[field]:
+            raise ValueError("incompatible approved evidence layout")
+    if storage_settings(stored["layout"], stored["rows"], stored["shard_groups"]) != {
+            k: v for k, v in stored.items() if k != "inventory"}:
+        raise ValueError("incompatible migration build or source")
+
+    return report
+
+
+def approved(stage, source, catalog, destination, digest, archive_transfer, progress, reporting=None):
+    report = _read_marker(stage, digest)
+    if report["pending"].get("loop_probes") != source.loop_probes:
+        raise ValueError("changed loop retirement decision")
     if report.get("reporting") != reporting:
         raise ValueError("incompatible template reporting approval")
     details = report["stage"]
@@ -266,6 +354,9 @@ def restore(stage, target, report, stamps, progress):
     with closing(_native.Store(path, readonly=True, immutable=True)) as saved:
         pages, = saved.execute("PRAGMA page_count").fetchone()
         progress.update(0, pages, unit="pages")
+        size = path.stat().st_size
+        progress.guard.protect(work=size)
+        progress.check("restore_copy", 2*size)
         target.db.restore_from(saved)
         progress.update(pages, pages, unit="pages", final=True)
     if matching._stamp(path) != before:

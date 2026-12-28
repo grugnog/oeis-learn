@@ -134,8 +134,8 @@ def test_golden(stopped_publication, tmp_path):
     independent = evaluate(source.catalog, before["events"][1]["binding"]["executable"])
     assert independent["checks"]["A000001"]["matched"] == 32
     dest = tmp_path / "installed"
-    report = migration.migrate(source.state, source.catalog, dest, workers=1)
-    migration.migrate(source.state, source.catalog, dest, report["digest"], workers=1)
+    report = migration._convert(source.state, source.catalog, dest, workers=1)
+    migration._convert(source.state, source.catalog, dest, report["digest"], workers=1)
     with migration._read(dest) as current:
         golden = capture(current)
         assert [e[:4] for e in golden["events"]] == [e["key"] for e in before["events"]]
@@ -557,9 +557,9 @@ def test_streamed_control_matches_expanded_importer(catalog, tmp_path, missing):
     count = 5 if missing else 65
     ordered, _ = pilot._oracle(tmp_path, count)
     destination = tmp_path/"expanded"
-    full = migration.migrate(old.state, old.catalog, destination, workers=1)
+    full = migration._convert(old.state, old.catalog, destination, workers=1)
     assert full["historical"]["missing_originals"] == int(missing)
-    migration.migrate(old.state, old.catalog, destination, full["digest"], workers=1)
+    migration._convert(old.state, old.catalog, destination, full["digest"], workers=1)
     with migration._read(destination) as source:
         ranked, _ = pilot._ordered(review.sources(source.db, "both"))
 

@@ -1,6 +1,7 @@
 """Durable installation, bounded audit writes and diagnostics for stopped imports."""
 
 import fcntl
+import hashlib
 import json
 import os
 import resource
@@ -34,6 +35,17 @@ def write_marker(path, report):
         os.fsync(out.fileno())
 
 
+def forecast_pins(estimate):
+    """Match the protected save and installation policy without pinning mutable free space."""
+    source = estimate["source"]
+    return dict(run=source["run_id"], generation=source["generation"],
+                source=hashlib.sha256(encode(source)).hexdigest(), build=estimate["build"],
+                policy=estimate["policy"], catalog=estimate["target_revision"], layout=estimate["layout"],
+                storage=estimate.get("requested_storage"), reporting=estimate["sample"].get("reporting"),
+                events=estimate["sample"]["events"],
+                devices={k: sorted(v["roles"]) for k, v in estimate["volumes"].items()})
+
+
 class Progress:
     """Keep every timing and operator counter outside the approved receipt."""
 
@@ -44,27 +56,105 @@ class Progress:
         self.phase = None
         self.samples = deque(maxlen=5)
         self.timings = Counter()
+        self.nested = Counter()
         self.root = None
         self.scratch = None
+        self.scratch_shards = self.shard_bytes = 0
+        self.committed = 0
+        self.committed_templates = 0
+        self.charged = set()
         self.guard = None
         self.forecast = None
+        self.expected_prefix = None
         self.role = "work"
+        self.credit = 0
+        self.refresh = 0.
         self.mix = None
+
+    def load_forecast(self, estimate, resume):
+        """Optional operator observations never grant space credit or alter a receipt."""
+        path = os.environ.get("OEIS_MIGRATION_FORECAST")
+        if not self.enabled or not path:
+            return
+        self.expected_prefix = None
+        try:
+            with open(path, "rb") as stream:
+                report = json.load(stream)
+            digest = report.pop("digest")
+            plan = report["migration"]
+            if (report["format"] != "migration-forecast/v1" or report["pins"] != forecast_pins(estimate)
+                    or hashlib.sha256(encode(report)).hexdigest() != digest or plan["resumed"] is not resume):
+                raise ValueError("unmatched migration forecast")
+            for field in ("machine_seconds", "excluded_operator_wait", "remaining_upper_s"):
+                value = plan[field]
+                if field == "remaining_upper_s" and value is None and plan["unknown"]:
+                    continue
+                if type(value) not in (int, float) or not 0 <= value < float("inf"):
+                    raise ValueError("invalid migration clocks")
+            # Retain the smaller free sample and the larger reserve when the
+            # stopped estimate and this attempt start with different budgets.
+            for device, sample in estimate["volumes"].items():
+                basis = plan["basis"][device]
+                free = min(sample["free"], basis["free"])
+                reserve = max(sample["reserve"], basis["reserve"])
+                if reserve > basis["reserve"]:
+                    report["training"] = dict(status="unknown", reason="larger device reserve")
+                    report["review"] = True
+                for stage in ("conversion", "next_save"):
+                    if basis[stage] is not None:
+                        margin = free - reserve - basis[stage]
+                        check = plan["devices"][device][stage]
+                        check["remaining"] = margin
+                        if margin < 0:
+                            check["status"] = plan[stage] = "insufficient"
+                            report["review"] = True
+            self.forecast = dict(plan, training=report["training"], review=report["review"])
+            self.expected_prefix = plan["completed"] if resume else None
+        except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
+            self.forecast = dict(remaining_upper_s=None, review=True, unknown=["missing or unmatched forecast"])
 
     def forecast_fields(self, elapsed):
         if self.forecast is None:
             return {}
-        upper = self.forecast["remaining_upper_s"]
+        plan = self.forecast
+        upper = plan["remaining_upper_s"]
+        spent = plan.get("machine_seconds", 0)
+        result = dict(operator_review=plan.get("review", True) or spent+elapsed >= 48*3600)
+        if "machine_seconds" in plan:
+            result.update(prior_machine_s=spent, machine_s=spent+elapsed,
+                          excluded_operator_wait_s=plan["excluded_operator_wait"])
+        if self.phase == "capacity":
+            result["measured_forecast"] = plan
+        if self.expected_prefix is not None:
+            return dict(result, unknown_phases=["awaiting authenticated prefix"])
         if upper is None:
-            return dict(unknown_phases=self.forecast["unknown"])
-        return dict(estimate_remaining_s=max(0, upper-elapsed), estimate_overrun_s=max(0, elapsed-upper))
+            return dict(result, unknown_phases=plan["unknown"])
+        return dict(result, estimate_remaining_s=max(0, upper-elapsed), estimate_overrun_s=max(0, elapsed-upper))
+
+    def _invalidate_forecast(self, reason):
+        if self.forecast is not None:
+            self.forecast.update(remaining_upper_s=None, review=True, unknown=[reason])
 
     def check(self, phase, size=4 << 20, *, sort=0):
         if self.guard is not None:
+            self.credit = 0
             needs = {self.role: size}
             if sort:
                 needs["temp"] = sort
             self.guard.check(phase, needs)
+
+    def debit(self, phase, size):
+        """Share one checked allocation across small records, refreshing at least every second."""
+        if self.guard is None:
+            return
+        cost = 4*(4*size + 16384)
+        now = time.monotonic()
+        if self.credit < cost or now >= self.refresh or phase not in self.charged:
+            self.charged.add(phase)
+            budget = write_budget(size)
+            self.check(phase, budget)
+            self.credit, self.refresh = budget, now+1
+        self.credit -= cost
 
     def image_bytes(self):
         if self.root:
@@ -72,6 +162,11 @@ class Progress:
         return 0
 
     def begin(self, phase, **fields):
+        self.credit = 0
+        if self.expected_prefix is not None and phase == "preparing_evidence":
+            if self.expected_prefix != fields.get("last_committed_ordinal"):
+                self._invalidate_forecast("changed restart prefix")
+            self.expected_prefix = None
         if self.enabled:
             if self.phase:
                 self.timings[self.phase] += time.monotonic() - self.since
@@ -84,6 +179,7 @@ class Progress:
     def emit(self, **fields):
         if not self.enabled:
             return
+        self.committed = fields.get("last_committed_ordinal", self.committed)
         now = self.last = time.monotonic()
         row = dict(phase=self.phase, elapsed_s=round(now-self.start, 2),
                    phase_s=round(now-self.since, 2), **self.forecast_fields(now-self.start),
@@ -93,8 +189,10 @@ class Progress:
             row["work_bytes"] = self.image_bytes()
             row["sidecar_bytes"] = sum(p.stat().st_size for p in self.root.glob("current.sqlite-*"))
             if self.scratch and self.scratch.is_dir():
-                row["scratch_bytes"] = sum(p.stat().st_size for p in self.scratch.iterdir() if p.is_file())
-                row["shard_bytes"] = sum(p.stat().st_size for p in (self.root/"shards").glob("*.parquet"))
+                files = (self.scratch/name for name in ("work.sqlite", "work.sqlite-journal",
+                                                         "work.sqlite-wal", "work.sqlite-shm", "owner", "ready"))
+                row["scratch_bytes"] = self.scratch_shards + sum(p.stat().st_size for p in files if p.is_file())
+                row["shard_bytes"] = self.shard_bytes
             if fields.get("events"):
                 total = row["work_bytes"] + row.get("scratch_bytes", 0) + row.get("shard_bytes", 0)
                 row["bytes_per_event"] = round(total/fields["events"], 2)
@@ -104,11 +202,15 @@ class Progress:
             row["devices"] = self.guard.readings()
             usage = resource.getrusage(resource.RUSAGE_SELF)
             row["cpu_s"] = round(usage.ru_utime + usage.ru_stime, 3)
+        if self.nested:
+            row["nested_seconds"] = {k: round(v, 3) for k, v in self.nested.items()}
         if self.timings:
             row["seconds"] = {k: round(v, 3) for k, v in self.timings.items()}
         print(json.dumps(row, sort_keys=True), file=sys.stderr, flush=True)
 
     def update(self, completed, total, *, final=False, unit="events", **fields):
+        self.committed = fields.get("last_committed_ordinal", self.committed)
+        self.committed_templates = fields.get("last_committed_templates", self.committed_templates)
         if not self.enabled:
             return
         now = time.monotonic()
@@ -118,6 +220,7 @@ class Progress:
             mix = (fields["prefix_pairs"] / completed, fields.get("reusable", 0) / completed)
             if self.mix and any(abs(x-y) > .25*max(x,y,1e-6) for x,y in zip(self.mix, mix)):
                 self.samples.clear()
+                self._invalidate_forecast("changed publication mix")
             self.mix = mix
         if self.samples and total is not None and total > completed:
             start, previous = self.samples[0]

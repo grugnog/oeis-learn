@@ -16,3 +16,9 @@ crates/*/target/
 **/__pycache__/
 **/*.py[cod]
 **/*.so
+!scripts/
+scripts/*
+!scripts/storage_runtime.py
+!scripts/migrate_storage.py
+!scripts/storage-runtime.sh
+!scripts/migrate-storage.sh

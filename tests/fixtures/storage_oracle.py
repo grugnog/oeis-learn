@@ -415,3 +415,101 @@ def verify_deliveries(db, trace):
     if rows != expected:
         raise ValueError("missing, reordered or altered delivery receipt")
     return logical
+
+
+def verify_signed_occurrences(producer, envelopes):
+    """Reference for the pinned 32-pair format-6 cut, with two new signed neighbors.
+
+    Read legacy facts directly from producer tables. Both current layouts
+    share conversion helpers, so their agreement alone is insufficient.
+    """
+    expected_rows = []
+    members, suppliers = {}, {}
+    for old, exported in zip(legacy(producer), envelopes, strict=True):
+        (key, data, decision, prepared), guest, extra = exported
+        assert key == old["key"], "producer occurrence order"
+        assert (extra, guest) == (old["original"][0], old["guest"]), "producer source bytes"
+        audit, _, entry, representative = key
+        assert data["history"] == old["history"] and data["binding"] == old["binding"]
+        assert data["rule"] == old["rule"] and data["guest_sha256"] == hashlib.sha256(guest).hexdigest()
+        for name in ("origin", "qualification", "prompt", "attempt"):
+            assert data[name] == old["payload"].get(name), "producer " + name
+        prior = old["payload"]["qualification"]
+        assert entry == "A000001" and prior["checked_indices"] == list(map(str, range(prior["executed"])))
+        assert old["payload"]["prompt"] == [[str(i), str(i)] for i in range(16)]
+        if prior["eligible"]:
+            assert old["history"] and prior["matched"] == 32 and prior["source_end"]
+            expected = "reusable", "verified_end", 32
+            supplier = _delivery_key(f"reattest/{audit}/{entry}", 0)
+            assert prepared[1] == supplier
+            suppliers[audit] = supplier
+            binding = old["binding"]
+            member = entry, binding["structure"]
+            members.setdefault(member, []).append(binding["assignment"])
+        else:
+            assert prior["matched"] == 1 and prior["stop_reason"] == "mismatch"
+            expected = "pending", "incomplete_coverage", 1
+            assert prepared is None
+        assert (decision["status"], decision["reason"], decision["prefix"]) == expected, "target decision"
+        expected_rows.append((-representative, audit, entry, expected[0]))
+    assert len(expected_rows) == 5 and len(members) == 3
+    return expected_rows, members, suppliers
+
+
+def verify_signed_import(producer, candidate, reviews):
+    expected_rows, members, suppliers = verify_signed_occurrences(producer, candidate.evidence.envelopes())
+    rows = [(k, e, s) for _, k, e, s in sorted(expected_rows)]
+    assert reviews["simplify"] == rows and reviews["qualify"] == [r for r in rows if r[2] == "pending"]
+    db = candidate.db
+    assert dict(db.execute("SELECT audit,proposal FROM attested_links")) == suppliers
+    actual = {(e, s): json.loads(raw)["assignment"] for e, s, raw in db.execute("""
+        SELECT c.entry,c.structure,f.binding FROM current_examples c
+        JOIN recipient_verdicts v ON v.id=c.verdict JOIN fitted_evaluations f ON f.id=v.evaluation""")}
+    assert actual == {k: min(v) for k, v in members.items()}, "current membership"
+    keys = list(producer.db.execute("SELECT period,digest,generation FROM proposal_templates ORDER BY 1,2"))
+    assert len(keys) == 6
+    assert keys == list(db.execute("SELECT period,digest,source_generation FROM template_history ORDER BY 1,2"))
+    for name in ("learner", "rng", "catalog_order_cursor", "random_proposals", "best_visible"):
+        assert digest(producer.bundle[name]) == digest(candidate.bundle[name]), name
+    (stage, job), = producer.bundle["pending_search"]["jobs"]
+    prompt = dict(job["prompt"], revision="extended")
+    assert candidate.bundle["pending_search"]["jobs"] == [(stage, dict(job, prompt=prompt, model_version=2))]
+    weights = set()
+    for path, expected, counts in producer.db.execute("SELECT bundle,digest,counts FROM generations"):
+        with (candidate.root / "history" / "epoch-0" / path).open("rb") as reader:
+            assert hashlib.file_digest(reader, "sha256").hexdigest() == expected
+        weights.add(json.loads(counts)["compact_weights_sha256"])
+    assert len(weights) == 2
+
+
+class SignedTraining:
+    """Draw from producer facts plus the one newly eligible signed recipient."""
+
+    revision = "extended"
+
+    def __init__(self, producer):
+        self.examples = {}
+        for fact in legacy(producer):
+            original = fact["payload"]
+            if not original["qualification"]["eligible"]:
+                continue
+            key = fact["binding"]["structure"]
+            prompt, target = tuple(map(tuple, original["prompt"])), tuple(original["target"])
+            self.examples.setdefault("A000001", {})[key] = prompt, target, 16 / 96
+            if key == "(program (return $index))":
+                signed = tuple((str(i), str(i)) for i in range(-16, 0))
+                self.examples["A000003"] = {key: (signed, target, 16 / 96)}
+
+    def sample_batch(self, rng, sizes, version):
+        choices = sorted(self.examples)
+        rows = []
+        for size in sizes:
+            for entry in rng.sample(choices, min(size, len(choices))):
+                group = self.examples[entry]
+                rows.append((entry, group[rng.choice(sorted(group))]))
+        return version, rows
+
+    def apply(self, sampled, version, optimizer_step):
+        assert sampled == version
+        optimizer_step()
+        return True

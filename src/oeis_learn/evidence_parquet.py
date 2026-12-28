@@ -7,16 +7,40 @@ import json
 import os
 from stat import S_ISREG
 
-from . import state
+from . import _native, state
+from .evidence_records import COLUMNS, MAX_GROUPS, MAX_ROWS, REFS
 from .tested import encode
 
-COLUMNS = ("origin", "selection", "publication", "proposal")
-REFS = ("wasm", "guest", "binding", "layout", "qualification", "prompt", "proof")
 OPEN_SHARDS = 8
 REVIEW_BYTES = 4 << 20
 SELECTION_BYTES = 4 << 20
 SELECTION_GROUPS = 32
 EXPORT_ONLY = ("extra", "guest", "publication", "proposal")
+
+
+class BackendUnavailable(ImportError):
+    """An environment failure must never trigger fallback to an older save."""
+
+
+def backend():
+    message = "Parquet evidence requires pyarrow==27.0.0. Install oeis-learn[storage] or rebuild the workstation image."
+    try:
+        import pyarrow
+        import pyarrow.parquet
+    except (OSError, ImportError) as error:
+        raise BackendUnavailable(message) from error
+    if pyarrow.__version__ != "27.0.0" or not pyarrow.Codec.is_available("zstd"):
+        raise BackendUnavailable(message)
+    return pyarrow
+
+
+def require_for(root):
+    """Check before the first writer or scratch cleanup gets a chance to run."""
+    from pathlib import Path
+    root = Path(root)
+    if (root/"migration.json").is_file():
+        if json.loads((root/"migration.json").read_bytes()).get("storage", {}).get("layout") == "parquet":
+            backend()
 
 
 def name(number):
@@ -54,12 +78,16 @@ def expand(detail, entry, prompt, proof):
         detail[key], references[key] = detail[key]
     for column, aliases in _aliases(detail, entry, prompt, proof):
         for name in references[column]:
+            if name not in aliases:
+                raise ValueError("invalid publication alias")
             fields, key, source, ref = aliases[name]
+            if key in fields or ref not in source:
+                raise ValueError("conflicting publication alias")
             fields[key] = source[ref]
 
 
 def _schema():
-    import pyarrow as pa
+    pa = backend()
 
     return pa.schema([
         ("ordinal", pa.int64()), ("identity", pa.binary(32)), ("entry", pa.string()),
@@ -75,7 +103,8 @@ def _schema():
 
 def _columnar(row, projection):
     _, data, extra, detail, refs = row
-    ordinal, identity, generation, entry, representative, status, reason, prefix, matched = projection[:9]
+    ordinal, identity, generation, entry, representative = projection.key
+    status, reason, prefix, matched, _, _ = projection.decision
     fields = data.copy()
     out = dict(ordinal=ordinal, identity=identity, generation=generation, entry=entry,
                representative=representative, status=status, reason=reason, prefix=prefix, matched=matched,
@@ -92,34 +121,52 @@ def _columnar(row, projection):
     return out
 
 
+def _check_group(image, group, expected_groups, records, budget, compressed):
+    if (not 1 <= expected_groups <= MAX_GROUPS or image.num_row_groups != expected_groups
+            or not 0 <= group < expected_groups):
+        raise ValueError("inconsistent shard location")
+    info = image.metadata.row_group(group)
+    if not 1 <= records <= MAX_ROWS or info.num_rows != records or not 0 < info.total_byte_size <= budget:
+        raise ValueError("inconsistent row group or budget")
+    if (not 0 < compressed <= budget
+            or sum(info.column(i).total_compressed_size for i in range(info.num_columns)) != compressed):
+        raise ValueError("wrong row group length")
+
+
 @contextmanager
-def writer(root, shard, fault):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
+def writer(root, shard, fault, *, budget=2*_native.EVIDENCE_BYTES):
+    pa = backend()
+    pq = pa.parquet
 
     schema = _schema()
     counts = []
     tmp = root/".segment.tmp"
     with tmp.open("xb") as part:
+        fault("temporary")
         with pq.ParquetWriter(part, schema, compression="zstd", write_page_checksum=True,
                               write_statistics=["ordinal", "entry", "generation", "status", "matched"],
                               store_schema=False) as image:
             def append(rows, index):
+                if not 1 <= len(rows) <= MAX_ROWS or len(counts) >= MAX_GROUPS:
+                    raise ValueError("invalid evidence geometry")
                 before = part.tell()
                 table = pa.Table.from_pylist([_columnar(r, p) for r, p in zip(rows, index, strict=True)], schema)
                 image.write_table(table, row_group_size=len(rows))
-                counts.append(len(rows))
-                return part.tell() - before
+                size = part.tell() - before
+                counts.append((len(rows), size))
+                return size
 
             yield append
         part.flush()
         fault("before_sync")
         os.fsync(part.fileno())
         fault("synced")
-    with pq.ParquetFile(tmp) as check:
-        if (check.schema_arrow != schema or check.num_row_groups != len(counts)
-                or any(check.metadata.row_group(i).num_rows != n for i, n in enumerate(counts))):
+    with pq.ParquetFile(tmp, page_checksum_verification=True, pre_buffer=False) as check:
+        if check.schema_arrow != schema or not counts:
             raise ValueError("wrong group inventory before publication")
+        for i, (n, size) in enumerate(counts):
+            _check_group(check, i, len(counts), n, budget, size)
+            check.read_row_group(i, use_threads=False).validate(full=True)
     # Only this uncommitted number may be left over from an interrupted attempt.
     os.replace(tmp, root/name(shard))
     state.fsync_directory(root)
@@ -129,7 +176,7 @@ def writer(root, shard, fault):
 def _row(entry, indexed):
     key = [entry["identity"].hex(), entry["generation"], entry["entry"], entry["representative"]]
     if (entry["ordinal"], entry["status"], entry["reason"], entry["prefix"], entry["matched"]) != (
-            indexed[0], *indexed[5:9]):
+            indexed.ordinal, indexed.status, indexed.reason, indexed.prefix, indexed.matched):
         raise ValueError("changed column projection or ordinal")
     data = json.loads(entry["exceptions"]) if entry["exceptions"] is not None else {}
     data["guest_sha256"] = entry["guest_sha256"].hex()
@@ -146,8 +193,8 @@ def stamp(info):
 
 
 def _open(path, expected, digest, verified):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
+    pa = backend()
+    pq = pa.parquet
 
     # Authenticate the descriptor that Arrow will actually use. Resume has no
     # sealed inventory. A replaced file also needs a fresh digest.
@@ -169,7 +216,7 @@ def _open(path, expected, digest, verified):
 
 
 class Groups:
-    """Keep projections only while their authenticated file is open in this reader."""
+    """Budget Arrow selection buffers independently of open shard handles."""
 
     def __init__(self, root, files=None):
         self.root = root
@@ -183,15 +230,16 @@ class Groups:
         if item := self.opened.pop(shard, None):
             if self.review and self.review[0] is item[1]:
                 self.review = None
-            for key in [k for k in self.selections if k[0] == shard]:
-                self.selection_bytes -= self.selections.pop(key).get_total_buffer_size()
             item[1].close(force=True)  # The underlying OSFile is ours.
 
     def close(self):
         for shard in list(self.opened):
             self._discard(shard)
+        self.review = None
+        self.selections.clear()
+        self.selection_bytes = 0
 
-    def _image(self, shard, size, digest):
+    def _identity(self, shard, size, digest):
         filename = name(shard)
         pinned = self.files.get(filename) if self.files is not None else None
         if self.files is not None and (not pinned or pinned[1] != digest.hex()):
@@ -203,7 +251,9 @@ class Groups:
             raise ValueError("missing segment") from exc
         if not S_ISREG(info.st_mode) or info.st_size != size or info.st_nlink != 1:
             raise ValueError("invalid shard size or link")
-        current = stamp(info)
+        return path, stamp(info), pinned
+
+    def _image(self, shard, current, digest, path, pinned):
         key = current, digest
         if item := self.opened.get(shard):
             if item[0] == key:
@@ -218,31 +268,32 @@ class Groups:
 
     def table(self, shard, group, expected_groups, size, digest, records, budget, compressed, *,
               selection=False, review=False):
+        key = shard, group
         try:
-            image = self._image(shard, size, digest)
+            path, current, pinned = self._identity(shard, size, digest)
+            token = current, digest, expected_groups, records, budget, compressed
+            # Recheck the path and all indexed metadata even when an Arrow
+            # buffer has outlived its file. Replacement forces a new hash.
+            if selection and key in self.selections and self.selections[key][0] == token:
+                self.selections.move_to_end(key)
+                if shard in self.opened:
+                    self.opened.move_to_end(shard)
+                return self.selections[key][1]
+            image = self._image(shard, current, digest, path, pinned)
+            _check_group(image, group, expected_groups, records, budget, compressed)
         except BaseException:
             self._discard(shard)
             raise
-        if image.num_row_groups != expected_groups or not 0 <= group < expected_groups:
-            raise ValueError("inconsistent shard location")
-        info = image.metadata.row_group(group)
-        if info.num_rows != records or not 0 < info.total_byte_size <= budget:
-            raise ValueError("inconsistent row group or budget")
-        if sum(info.column(i).total_compressed_size for i in range(info.num_columns)) != compressed:
-            raise ValueError("wrong row group length")
         if selection:
-            # Only immutable column buffers cross requests. The caller checks
-            # the exact slot and proposal, then restores a fresh donor history.
-            key = shard, group
-            if key in self.selections:
-                self.selections.move_to_end(key)
-                return self.selections[key]
             table = image.read_row_group(group, columns=["ordinal", "identity", "selection"], use_threads=False)
             size = table.get_total_buffer_size()
-            if size <= SELECTION_BYTES:
+            if key in self.selections:
+                self.selection_bytes -= self.selections.pop(key)[1].get_total_buffer_size()
+            if SELECTION_GROUPS and size <= SELECTION_BYTES:
                 while len(self.selections) >= SELECTION_GROUPS or self.selection_bytes + size > SELECTION_BYTES:
-                    self.selection_bytes -= self.selections.popitem(last=False)[1].get_total_buffer_size()
-                self.selections[key] = table
+                    _, (_, evicted) = self.selections.popitem(last=False)
+                    self.selection_bytes -= evicted.get_total_buffer_size()
+                self.selections[key] = token, table
                 self.selection_bytes += size
             return table
         if not review:

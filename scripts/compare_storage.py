@@ -1,6 +1,7 @@
 """Order-balanced storage comparisons. Scalar checks alone cannot approve a build."""
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -834,7 +835,90 @@ def _natural(value):
     return value
 
 
-def direct_storage(report):
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("ambiguous evidence")
+    return fields
+
+
+def _document(directory, digest):
+    """Private reports and receipts are adjacent, content-addressed JSON documents."""
+    from scripts.profile_workload import is_digest
+
+    if not is_digest(digest):
+        raise ValueError("invalid evidence")
+    path = directory / (digest + ".json")
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("missing evidence")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("changed evidence")
+    return json.loads(raw, object_pairs_hook=_unique_fields)
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _receipts(directory, report, increase):
+    """Bind accounting inputs. A reviewer verifies the measurements and attribution."""
+    from oeis_learn.evidence_records import MAX_GROUPS, MAX_ROWS
+    from scripts.profile_workload import is_digest
+
+    src, dst, refs = report["source"], report["target"], report["evidence"]
+    review = report["review"]
+    if (review["proofs"] != "verified" or review["findings"] != [] or not _text(review["uncertainty"])
+            or increase and not _text(review["raw_increase"])):
+        return False
+
+    def receipt(kind):
+        obj = _document(directory, refs[kind])
+        if (obj["kind"] != kind or obj["source_inventory"] != src["inventory"]
+                or obj["target_root"] != dst["target_root"] or obj["build"] != dst["build"]):
+            raise ValueError("unmatched receipt")
+        return obj
+
+    for side, layout, build in (("source", "format6", src["producer"]), ("target", dst["layout"], dst["build"])):
+        empty = receipt(side)
+        files = empty["files"]
+        if (empty["revision"] != build or empty["layout"] != layout or _natural(empty["events"]) != 0
+                or not files or not all(_text(row["role"]) and is_digest(row["sha256"]) for row in files)
+                or sum(_natural(row["allocated"]) for row in files) != report["fixed"][side]):
+            return False
+
+    order = receipt("exports")
+    if (order["source"] != src["graph"]["order"] or order["target"] != dst["order"]
+            or _natural(order["events"]) != dst["events"] or not is_digest(order["decisions"])):
+        return False
+
+    manifest = receipt("manifest")
+    if manifest["files"] != dst["files"] or manifest["layout"] != dst["layout"]:
+        return False
+    total = 0
+    segments = [row for row in dst["files"] if row["role"] == "segment"]
+    for row, shard in zip(segments, manifest["shards"], strict=True):
+        # A Parquet file has leading and trailing magic plus a footer length.
+        if (row["length"] <= 12 or row["sha256"] != shard["sha256"] or _natural(shard["first"]) != total+1
+                or not 0 < _natural(shard["records"]) <= MAX_GROUPS * MAX_ROWS):
+            return False
+        total += shard["records"]
+    if segments and total != dst["events"]:
+        return False
+
+    peaks = receipt("peaks")
+    if (peaks["devices"] != report["devices"]
+            or not {"installation", "cold_restore", "next_save"}.issubset(peaks["included"])):
+        return False
+    if not report["facts"]:
+        return "facts" not in refs
+    facts = receipt("facts")
+    return (facts["facts"] == report["facts"] and facts["decisions"] == order["decisions"]
+            and facts["method"] in ("objects", "paired_sizing") and review["attribution"] == "verified"
+            and is_digest(facts["encoding"]) and is_digest(facts["attribution"]))
+
+
+def direct_storage(report, directory=None):
     """Recompute SC-002 from matched inventories. Physical space has no evidence allowance."""
     from scripts.profile_workload import is_digest
 
@@ -887,7 +971,7 @@ def direct_storage(report):
         installed = allocated(dst, required, ("dictionary", "journal", "index"))
         d6 = original - _natural(report["fixed"]["source"])
         d10 = installed - _natural(report["fixed"]["target"])
-        if d6 <= 0 or d10 <= 0:
+        if d6 <= 0 or d10 <= 0 or not _receipts(directory, report, d10 > d6):
             return hold
         facts = set()
         extra = attributed = 0
@@ -904,10 +988,10 @@ def direct_storage(report):
         margins, seen = [], set()
         for dev in report["devices"]:
             ident = _natural(dev["device"])
-            if ident in seen:
+            if ident in seen or not _natural(dev["peak"]) or not _natural(dev["next_save"]):
                 return hold
             seen.add(ident)
-            need = max(_natural(dev["peak"]), _natural(dev["next_save"]))
+            need = max(dev["peak"], dev["next_save"])
             margins.append(_natural(dev["free"]) - _natural(dev["reserve"]) - need)
         if devices - seen:
             return hold
@@ -920,9 +1004,8 @@ def direct_storage(report):
         return hold
 
 
-def direct_review(scope, record):
+def direct_review(scope, record, directory=None):
     """One host-side review for the actual conversion, shared by both accelerator reviews."""
-    from scripts.profile_workload import is_digest
 
     try:
         pins = scope["migration"]
@@ -938,7 +1021,7 @@ def direct_review(scope, record):
         for cut in (record["fixture"], *record["held_out"], record["full"]):
             src, dst = cut["source"], cut["target"]
             if (src["source"] in unique or dst["layout"] != pins["layout"] or dst["policy"] != pins["policy"]
-                    or direct_storage(cut)["decision"] != "within margin"):
+                    or dst["build"] != record["build"] or direct_storage(cut, directory)["decision"] != "within margin"):
                 return False
             unique.add(src["source"])
         full = record["full"]["source"]
@@ -954,7 +1037,12 @@ def direct_review(scope, record):
                 for k in ("machine_seconds", "first_cold_restore_seconds", "approval_wait"))
                 or not 0 < clocks["first_cold_restore_seconds"] < clocks["machine_seconds"]):
             return False
-        return all(is_digest(record["proofs"][name]) for name in ("direct", "recovery", "order", "rollback"))
+        for name in ("direct", "recovery", "order", "rollback"):
+            proof = _document(directory, record["proofs"][name])
+            if (proof["kind"] != name or proof["source_inventory"] != full["inventory"]
+                    or proof["build"] != record["build"] or proof["outcome"] != "verified"):
+                return False
+        return True
     except INVALID:
         return False
 
@@ -1110,15 +1198,65 @@ def _review_reads(measurements):
     return summary if len(repeats) == 1 and len(work) == len(labels) else None
 
 
+# Minimal result names in the private review. The reviewer checks the underlying
+# strata and the stated limits. Counts, measurements and proof roots are retained
+# privately, independently of whether a comparison has a favorable outcome.
+GATE_RESULTS = {
+    "calibration": {"pairs", "orders", "tails"},
+    "parity": {"reference", "candidate"},
+    "peak": {"peak", "next_save"},
+    "equal_work": {"offered", "drain", "save"},
+    "cpu": {"wall", "cpu", "cpu_per_attempt"},
+    "save_restore": {"save", "restore"},
+    "live_rates": RATES,
+    "mature_reads": READ_TAILS,
+    "endurance": {"duration", "growth"},
+    "portable_recovery": {"restore", "continuation"},
+    "rollback": {"rollback"},
+    "install_time": {"import"},
+    "verified_install": {"order", "recovery"},
+    "live_slopes": {"repeated", "mixed", "unique"},
+    "accuracy": {"error"},
+    "reporting_approval": {"approval"},
+    "backup_peak": {"peak", "next_save"},
+}
+
+
+def _gate_evidence(directory, scope, report):
+    from scripts.profile_workload import is_digest
+
+    gate = report["gate"]
+    data = report["measurements"]
+    outcomes = data["outcomes"]
+    if (not is_digest(data["work"]) or not isinstance(outcomes, dict)
+            or not GATE_RESULTS[gate].issubset(outcomes)
+            or not all(is_digest(v) or type(v) in (int, float) and math.isfinite(v) for v in outcomes.values())
+            or not all(_text(data[key]) for key in ("limits", "provenance", "uncertainty"))
+            or not isinstance(data["exclusions"], list) or not all(map(_text, data["exclusions"]))
+            or data["findings"] != [] or not isinstance(data["raw"], list)):
+        return False
+    seen = set()
+    for key in data["raw"]:
+        raw = _document(directory, key)
+        if (raw["study"] != scope["targets"][report["target"]] or raw["gate"] != gate
+                or raw["build"] != scope["builds"][report["component"]] or raw["work"] != data["work"]
+                or not isinstance(raw["observations"], list) or not raw["observations"]):
+            return False
+        for observation in raw["observations"]:
+            if not isinstance(observation, dict) or not observation:
+                return False
+            seen.update(observation)
+    return GATE_RESULTS[gate] <= seen
+
+
 def release_record(directory):
     """Check the private review ledger. No individual observation can authorize a change."""
-    import hashlib
     import re
     from scripts.profile_workload import is_digest
 
-    hold = dict(keep_reference=True, reason="incomplete release review")
+    hold = dict(keep_reference=True, review_complete=False, deployment_approved=False, reason="incomplete release review")
     try:
-        ledger = json.loads((directory / "release.json").read_bytes())
+        ledger = json.loads((directory / "release.json").read_bytes(), object_pairs_hook=_unique_fields)
         scope, history = ledger["scope"], ledger["history"]
         builds, targets = scope["builds"], scope["targets"]
         if (ledger["version"] != 2 or scope["reference"] != REFERENCE
@@ -1131,33 +1269,18 @@ def release_record(directory):
             return hold
 
         # Both training targets share the one reviewed host conversion.
-        key = scope["migration"]["evidence"]
-        if not is_digest(key):
-            return hold
-        path = directory / (key + ".json")
-        if path.is_symlink() or not path.is_file():
-            return hold
-        body = path.read_bytes()
-        if hashlib.sha256(body).hexdigest() != key or not direct_review(scope, json.loads(body)):
+        record = _document(directory, scope["migration"]["evidence"])
+        if not direct_review(scope, record, directory):
             return hold
 
         def review(component, target, gate, attempts, reads):
             if not isinstance(attempts, list) or not attempts:
                 return "missing"
             for number, attempt in enumerate(attempts):
-                key = attempt["report"]
-                if not is_digest(key):
-                    return "invalid evidence"
-                path = directory / (key + ".json")
-                if path.is_symlink() or not path.is_file():
-                    return "missing evidence"
-                raw = path.read_bytes()
-                if hashlib.sha256(raw).hexdigest() != key:
-                    return "changed evidence"
-                report = json.loads(raw)
+                report = _document(directory, attempt["report"])
                 if (report["scope"] != scope or report["component"] != component or report["target"] != target
                         or report["gate"] != gate or not report["measurements"]
-                        or not isinstance(report["measurements"], dict)):
+                        or not isinstance(report["measurements"], dict) or not _gate_evidence(directory, scope, report)):
                     return "unmatched evidence"
                 decision = report["decision"]
                 if decision not in ("improved", "within margin", "regression", "inconclusive"):
@@ -1165,7 +1288,7 @@ def release_record(directory):
                 if not all(isinstance(attempt[k], str) and (not number or attempt[k].strip())
                            for k in ("fix", "response")):
                     return "unexplained retest"
-                if (component in ("live", "combined") and gate in ("parity", "save_restore")
+                if (component in ("live", "combined") and gate in ("parity", "portable_recovery")
                         and not retention_review(report["measurements"].get("retention", {}), builds[component])):
                     return "missing or unmatched retention evidence"
                 if gate == "install_time":
@@ -1204,8 +1327,9 @@ def release_record(directory):
                         problems[f"{target}/{gate}"] = issue
             components[component] = dict(ready=not problems, issues=problems, mature_reads=reads)
         pending = bool(ledger["findings"] or set(history) - expected)
-        return dict(components=components, unresolved=pending,
-                    keep_reference=pending or any(not v["ready"] for v in components.values()))
+        complete = not pending and all(v["ready"] for v in components.values())
+        return dict(components=components, unresolved=pending, review_complete=complete,
+                    deployment_approved=False, keep_reference=not complete)
     except INVALID:
         return hold
 

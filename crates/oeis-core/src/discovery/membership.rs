@@ -3,6 +3,7 @@
 use super::learning::{Error, Result};
 use rusqlite::Connection;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub(super) type Key = (String, String);
 
@@ -13,7 +14,7 @@ pub(super) struct Support {
     pub verdict: String,
     pub proposal: String,
     pub revision: String,
-    pub prompt: String,
+    pub prompt: Arc<str>,
     pub target: String,
     pub weight: i64,
     source: String,
@@ -128,9 +129,11 @@ impl Projection {
                 .map(|s| (s.entry.clone(), s.structure.clone()))
                 .collect());
         }
-        let mut stmt = db.prepare_cached("SELECT DISTINCT c.entry,c.structure FROM revoked_proposals r
-            JOIN fitted_proposals p ON p.id=r.proposal JOIN recipient_verdicts v ON v.evaluation=p.evaluation
-            JOIN current_examples c ON c.verdict=v.id WHERE r.rowid>? ORDER BY c.entry,c.structure")?;
+        let mut stmt = db.prepare_cached("WITH affected AS MATERIALIZED (
+            SELECT DISTINCT p.evaluation FROM revoked_proposals r CROSS JOIN fitted_proposals p
+            ON p.id=r.proposal WHERE r.rowid>?)
+            SELECT c.entry,c.structure FROM affected a CROSS JOIN recipient_verdicts v ON v.evaluation=a.evaluation
+            CROSS JOIN current_examples c ON c.verdict=v.id ORDER BY c.entry,c.structure")?;
         let rows = stmt.query_map([self.revoked], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let affected = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         if affected.is_empty() {
@@ -147,12 +150,14 @@ impl Projection {
         }
         // Use both columns of the current_examples primary key. A popular
         // entry can have thousands of other, unrelated structures.
+        let batch = keys.is_none_or(|rows| rows.len() > 8);
         let keys = keys.map(|k| serde_json::to_string(k).expect("strings encode as JSON"));
         Self::select(
             db,
             "(c.entry,c.structure) IN (
             SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?1))",
             keys,
+            batch,
         )
     }
 
@@ -162,6 +167,7 @@ impl Projection {
             db,
             "c.entry=json_extract(?1,'$[0]') AND c.structure=json_extract(?1,'$[1]')",
             Some(key),
+            false,
         )
     }
 
@@ -174,11 +180,17 @@ impl Projection {
             db,
             "c.verdict IN (SELECT value FROM json_each(?1))",
             Some(keys),
+            false,
         )?;
         Ok(ordered.iter().all(|s| current.contains(s)))
     }
 
-    fn select(db: &Connection, criteria: &'static str, keys: Option<String>) -> Result<Self> {
+    fn select(
+        db: &Connection,
+        criteria: &'static str,
+        keys: Option<String>,
+        batch: bool,
+    ) -> Result<Self> {
         let revoked = revocation_cursor(db)?;
         let allowed = if revoked > 0 {
             "AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)"
@@ -192,7 +204,8 @@ impl Projection {
             "WHERE ?1 IS NULL".into()
         };
         let (_, _, verdicts) = super::active::tables(db)?;
-        let (suppliers, evaluation) = if db.table_exists(Some("main"), "proposal_keys")? {
+        let compact = db.table_exists(Some("main"), "proposal_keys")?;
+        let (suppliers, evaluation) = if compact {
             ("evaluation_sizes z JOIN proposal_keys p ON p.target=z.ref JOIN proposal_profiles a ON a.id=p.profile","z.evaluation")
         } else {
             (
@@ -200,11 +213,18 @@ impl Projection {
                 "p.evaluation",
             )
         };
+        let batch = compact && batch;
+        let supplier = if batch {
+            "v.evaluation".to_owned()
+        } else {
+            format!(
+                "(SELECT p.id FROM {suppliers}
+              WHERE {evaluation}=v.evaluation AND {links} {allowed} ORDER BY p.rowid LIMIT 1)"
+            )
+        };
         let sql = format!(
             "SELECT c.entry,c.structure,c.verdict,e.revision,s.prompt,e.target,
-             v.result,s.source,v.digest,
-             (SELECT p.id FROM {suppliers}
-              WHERE {evaluation}=v.evaluation AND {links} {allowed} ORDER BY p.rowid LIMIT 1)
+             v.result,s.source,v.digest,{supplier}
              FROM current_examples c
              JOIN {verdicts} v ON v.id=c.verdict AND v.entry=c.entry
              JOIN fitted_evaluations e ON e.id=v.evaluation AND e.structure=c.structure
@@ -229,12 +249,19 @@ impl Projection {
             }
             let source: String = row.get(7)?;
             let weight = proof_weight(&row.get::<_, String>(6)?, &source, &entry, &revision)?;
+            // The entry primary key selects exactly one prompt. Do not
+            // copy its potentially long term sequence for every structure.
+            let choices = result.by_entry.entry(entry.clone()).or_default();
+            let prompt = match choices.first() {
+                Some(first) => first.prompt.clone(),
+                None => Arc::from(row.get::<_, String>(4)?),
+            };
             let support = Support {
-                entry: entry.clone(),
+                entry,
                 structure: row.get(1)?,
                 verdict: row.get(2)?,
                 revision,
-                prompt: row.get(4)?,
+                prompt,
                 target: row.get(5)?,
                 weight,
                 source,
@@ -243,10 +270,56 @@ impl Projection {
                     .get::<_, Option<String>>(9)?
                     .ok_or(Error::Invalid("no surviving supporting proposal"))?,
             };
-            result.by_entry.entry(entry).or_default().push(support);
+            choices.push(support);
+        }
+        if batch {
+            result.assign_suppliers(db, allowed)?;
         }
         result.entries = result.by_entry.keys().cloned().collect();
         Ok(result)
+    }
+
+    // Resolve each shared evaluation once. A re-attestation satisfies
+    // exactly its linked recipients. The first surviving live proposal
+    // satisfies every remaining recipient, so no later offers are read.
+    fn assign_suppliers(&mut self, db: &Connection, allowed: &str) -> Result<()> {
+        let mut pending = BTreeMap::new();
+        for row in self.by_entry.values_mut().flatten() {
+            // The batch query returned the evaluation in the proposal slot.
+            let evaluation = std::mem::take(&mut row.proposal);
+            pending
+                .entry(evaluation)
+                .or_insert_with(BTreeMap::new)
+                .insert(row.entry.as_str(), &mut row.proposal);
+        }
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT p.id,a.solver,o.entry FROM evaluation_sizes z
+             CROSS JOIN proposal_keys p ON p.target=z.ref
+             CROSS JOIN proposal_profiles a ON a.id=p.profile
+             LEFT JOIN audit_events o ON o.owner=p.owner AND o.owner IS NOT NULL
+             WHERE z.evaluation=? {allowed} ORDER BY p.rowid"
+        ))?;
+        for (evaluation, mut entries) in pending {
+            let mut rows = stmt.query([evaluation])?;
+            while !entries.is_empty() {
+                let row = rows
+                    .next()?
+                    .ok_or(Error::Invalid("no surviving supporting proposal"))?;
+                if row.get::<_, String>(1)? != "reattest" {
+                    let id: String = row.get(0)?;
+                    for slot in entries.values_mut() {
+                        **slot = id.clone();
+                    }
+                    break;
+                }
+                if let Some(entry) = row.get::<_, Option<String>>(2)? {
+                    if let Some(slot) = entries.remove(entry.as_str()) {
+                        *slot = row.get(0)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn replace(&mut self, keys: &[Key], mut delta: Self) -> Result<()> {
@@ -267,18 +340,34 @@ impl Projection {
             let rows = delta.by_entry.remove(entry).unwrap_or_default();
             if let Some(choices) = self.by_entry.get_mut(entry) {
                 let mut fresh = rows.into_iter().peekable();
-                for (_, structure) in group {
-                    let row = fresh.next_if(|s| &s.structure == structure);
-                    match (
-                        choices.binary_search_by(|s| s.structure.cmp(structure)),
-                        row,
-                    ) {
-                        (Ok(at), Some(row)) => choices[at] = row,
-                        (Err(at), Some(row)) => choices.insert(at, row),
-                        (Ok(at), None) => {
-                            choices.remove(at);
+                if group.len() > 8 {
+                    // Merge a concentrated batch once. Repeated removals at
+                    // the front of a long entry otherwise move every suffix.
+                    let mut merged = Vec::with_capacity(choices.len().max(fresh.len()));
+                    let mut old = std::mem::take(choices).into_iter().peekable();
+                    for (_, structure) in group {
+                        while let Some(s) = old.next_if(|s| &s.structure < structure) {
+                            merged.push(s);
                         }
-                        (Err(_), None) => {}
+                        old.next_if(|s| &s.structure == structure);
+                        merged.extend(fresh.next_if(|s| &s.structure == structure));
+                    }
+                    merged.extend(old);
+                    *choices = merged;
+                } else {
+                    for (_, structure) in group {
+                        let row = fresh.next_if(|s| &s.structure == structure);
+                        match (
+                            choices.binary_search_by(|s| s.structure.cmp(structure)),
+                            row,
+                        ) {
+                            (Ok(at), Some(row)) => choices[at] = row,
+                            (Err(at), Some(row)) => choices.insert(at, row),
+                            (Ok(at), None) => {
+                                choices.remove(at);
+                            }
+                            (Err(_), None) => {}
+                        }
                     }
                 }
                 if !choices.is_empty() {

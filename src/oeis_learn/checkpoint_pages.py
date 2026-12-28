@@ -1,23 +1,75 @@
 """Seal ordered SQLite ranges and verify them against the original frozen backup."""
 
+from collections import OrderedDict, deque
 from contextlib import contextmanager, nullcontext
+import errno
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import struct
 import tempfile
 import zlib
 
 
 PAGE_BYTES = 64 << 10
+ARCHIVE_FILES = 3
+OWNER = "user.oeis.recovery"
+
+
+def archive_bound(size):
+    return size + ((size + PAGE_BYTES - 1) // PAGE_BYTES) * (1024 + 76) + 512
+
+
+def claim(source, target, digest):
+    """Bind a freshly written inode to its final name before installation.
+
+    A filesystem without user attributes can still save and restore data.
+    Unknown ownership defers deletion, including after a metadata-losing copy.
+    """
+    try:
+        os.setxattr(source, OWNER, f"recovery/v1 {target.name} {digest}".encode(), follow_symlinks=False)
+    except OSError as error:
+        if error.errno not in (errno.ENOTSUP, errno.EPERM):
+            raise
+
+
+def owned(path, *, digest=None):
+    from .state import RecoveryPoints, _stamp
+
+    if path.is_symlink() or not path.is_file():
+        return None
+    before = path.stat()
+    if before.st_nlink != 1:
+        return None
+    try:
+        receipt = os.getxattr(path, OWNER, follow_symlinks=False)
+    except OSError as error:
+        if error.errno in (errno.ENODATA, errno.ENOTSUP, errno.EPERM):
+            return None
+        raise
+    expected = digest or RecoveryPoints.digest(path)
+    if (receipt == f"recovery/v1 {path.name} {expected}".encode()
+            and _stamp(before) == _stamp(path.lstat())):
+        return _stamp(before)
+
+
+def remove_owned(path, stamp):
+    from .state import _stamp
+
+    if not stamp or _stamp(path.lstat()) != stamp:
+        raise ValueError("changed retirement candidate")
+    path.unlink()
 
 
 def _stage_range(path, block):
     """A worker may write only a private, previously absent staging file."""
     with path.open("xb") as out:
-        out.write(zlib.compress(block, 1))
+        encoded = zlib.compress(block, 1)
+        out.write(encoded)
+        claim(path, path, hashlib.sha256(encoded).hexdigest())
         out.flush()
         os.fsync(out.fileno())
 
@@ -38,6 +90,8 @@ def _stage_image(image, folder, staging, workers):
         key = next(iter(pending))
         pending.pop(key).result()
         written += (staging / key).stat().st_size
+        if (folder / key).is_symlink() or (folder / key).exists():
+            raise ValueError("unexpected recovery range during installation")
         (staging / key).replace(folder / key)
 
     with ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext() as pool:
@@ -49,6 +103,8 @@ def _stage_image(image, folder, staging, workers):
             if key in created:
                 continue
             created.add(key)
+            if (folder / key).is_symlink():
+                raise ValueError("indirect recovery range")
             if (folder/key).exists():
                 reused += (folder/key).stat().st_size
                 continue
@@ -65,39 +121,202 @@ def _stage_image(image, folder, staging, workers):
     return digest.hexdigest(), parts, reused, written
 
 
-def archive(path, *, retire=True, workers=1, timing=None):
-    """Keep the newest two standalone. Convert an older image atomically."""
-    from .state import ensure_durable_directory, fsync_directory
+_FRAME = struct.Struct(">32s32sQI")  # decoded SHA-256, owner work digest, offset, length
+
+
+def _regular(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError("missing or indirect recovery range")
+    return path
+
+
+def _packed(path):
+    """Recognize retired format 3 without borrowing an active split replica."""
+    folder = path.parent / "pages"
+    marker = folder / (path.name[:64] + ".json")
+    if folder.is_symlink() or marker.is_symlink():
+        raise ValueError("indirect recovery manifest")
+    if not marker.exists():
+        return None
+    data = json.loads(_regular(marker).read_bytes())
+    if isinstance(data, list):
+        return None  # Earlier standalone generations used a list of block digests.
+    if (not isinstance(data, dict) or data.get("format") != 3
+            or data.get("work") != path.name[:64] or type(data.get("bytes")) is not int
+            or data["bytes"] <= 0 or type(data.get("packed")) is not int
+            or not 0 <= data["packed"] <= archive_bound(data["bytes"])):
+        raise ValueError("invalid packed recovery manifest")
+    return marker, data
+
+
+def _index(marker, data):
+    """Bound memory to a frame and an index record, independent of archive size."""
+    index = _regular(marker.with_suffix(".idx"))
+    count = (data["bytes"]+PAGE_BYTES-1)//PAGE_BYTES
+    if index.stat().st_size != count * _FRAME.size:
+        raise ValueError("changed recovery range index size")
+    sha = hashlib.sha256()
+    with index.open("rb") as records:
+        for _ in range(count):
+            raw = records.read(_FRAME.size)
+            if len(raw) != _FRAME.size:
+                raise ValueError("truncated recovery range index")
+            sha.update(raw)
+            key, owner, offset, length = _FRAME.unpack(raw)
+            if not 0 < length <= PAGE_BYTES+1024 or offset >= 2**63:
+                raise ValueError("invalid packed recovery range")
+            yield key, owner, offset, length
+    if sha.hexdigest() != data["index"]:
+        raise ValueError("changed recovery range index")
+
+
+def _compress(block):
+    return zlib.compress(block, 1)
+
+
+def _write_pack(image, folder, digest, base, workers):
+    """Reuse only matching positions in the previous index. Each entry points
+    directly to physical bytes, so reads never chase a delta chain.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    previous = _packed(base) if base else None
+    prior = _index(*previous) if previous else iter(())
+    queue = deque()
+    sha, index_sha = hashlib.sha256(), hashlib.sha256()
+    owner = bytes.fromhex(digest)
+    reused = 0
+
+    def finish():
+        key, ready, future = queue.popleft()
+        if ready is None:
+            encoded = future.result() if pool else future
+            ready = key, owner, pack.tell(), len(encoded)
+            pack.write(encoded)
+        raw = _FRAME.pack(*ready)
+        index.write(raw)
+        index_sha.update(raw)
+
+    with (folder / "archive.pack").open("xb") as pack, (folder / "archive.idx").open("xb") as index, (
+            ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()) as pool:
+        while block := image.read(PAGE_BYTES):
+            sha.update(block)
+            key = hashlib.sha256(block).digest()
+            item = next(prior, None)
+            if item and item[0] == key:
+                reused += item[-1]
+                queue.append((key, item, None))
+            else:
+                queue.append((key, None, pool.submit(_compress, block) if pool else _compress(block)))
+            if len(queue) >= 2 * workers:
+                finish()
+        while queue:
+            finish()
+        # Authenticate even an unused suffix of the base index.
+        for _ in prior:
+            pass
+        if sha.hexdigest() != digest:
+            raise ValueError("changed historical checkpoint")
+        for stream in (pack, index):
+            stream.flush()
+            os.fsync(stream.fileno())
+        return dict(format=3, work=digest, bytes=image.tell(), packed=pack.tell(),
+                    index=index_sha.hexdigest()), reused
+
+
+def archive(path, *, retire=True, workers=1, timing=None, base=None):
+    """Publish at most three files per retired work image, then verify once."""
+    from .state import ensure_durable_directory, fsync_directory, RecoveryPoints, _stamp
 
     if type(workers) is not int or workers not in (1, 2):
         raise ValueError("expected one or two archive workers")
-    if not path.is_file() or path.is_symlink():
+    if not path.is_file():
         return
+    digest = path.name[:64]
+    original = _stamp(_regular(path).stat())
+    if retire and owned(path, digest=digest) != original:
+        raise ValueError("unowned recovery asset")
     folder = path.parent / "pages"
     if folder.is_symlink():
         raise ValueError("indirect recovery ranges")
     ensure_durable_directory(folder)
-    with tempfile.TemporaryDirectory(dir=folder) as tmp, path.open("rb") as image:
-        digest, parts, reused, written = _stage_image(image, folder, Path(tmp), workers)
-        if timing is not None and timing.enabled:
-            timing.counters["range_written_bytes"] += written
-            timing.counters["range_reused_bytes"] += reused
-        if digest != path.name:
-            return
-        manifest = Path(tmp) / "ranges"
-        with manifest.open("x") as out:
-            json.dump(parts, out)
-            out.flush()
-            os.fsync(out.fileno())
-        manifest.replace(folder / (path.name + ".json"))
-        fsync_directory(folder)
-        # Verify the exact committed bytes before releasing the old full copy.
-        with timing.span("verify_ranges") if timing is not None else nullcontext():
-            materialize(path)
-        if retire:
-            path.unlink()
-            fsync_directory(path.parent)
-        return True
+    marker = folder / (digest + ".json")
+    if not marker.exists():
+        with tempfile.TemporaryDirectory(dir=folder) as temp, path.open("rb") as image:
+            temp = Path(temp)
+            data, reused = _write_pack(image, temp, digest, base, workers)
+            if timing is not None and timing.enabled:
+                timing.counters["range_written_bytes"] += data["packed"]
+                timing.counters["range_reused_bytes"] += reused
+            with (temp / "archive.json").open("x") as out:
+                json.dump(data, out, separators=(",", ":"))
+                out.flush()
+                os.fsync(out.fileno())
+            for suffix in (".pack", ".idx", ".json"):
+                pending, target = temp / ("archive"+suffix), marker.with_suffix(suffix)
+                if target.is_symlink():
+                    raise ValueError("indirect recovery pack")
+                if target.exists():
+                    if RecoveryPoints.digest(_regular(target)) != RecoveryPoints.digest(pending):
+                        raise ValueError("conflicting recovery pack")
+                else:
+                    os.replace(pending, target)
+            fsync_directory(folder)
+    elif RecoveryPoints.digest(path) != digest:
+        raise ValueError("changed historical checkpoint")
+    # Capture the exact physical replacement for deferred retirement. A
+    # later exclusive check may reuse this proof only while every stamp agrees.
+    assets = {item: _stamp(item.stat()) for item in segments(path)}
+    assets[path] = original
+    with timing.span("verify_ranges") if timing is not None else nullcontext():
+        materialize(path)
+    if retire:
+        if any(_stamp(p.lstat()) != stamp for p, stamp in assets.items()):
+            raise ValueError("changed recovery replacement")
+        remove_owned(path, original)
+        fsync_directory(path.parent)
+    return assets
+
+
+def _expand(encoded, key):
+    reader = zlib.decompressobj()
+    try:
+        block = reader.decompress(encoded, PAGE_BYTES+1)
+    except zlib.error as exc:
+        raise ValueError("damaged recovery range") from exc
+    if (not reader.eof or reader.unused_data or reader.unconsumed_tail
+            or not 0 < len(block) <= PAGE_BYTES or hashlib.sha256(block).digest() != key):
+        raise ValueError("corrupt recovery range")
+    return block
+
+
+def _unpack(marker, data, target):
+    files = OrderedDict()
+    digest = hashlib.sha256()
+    remaining = data["bytes"]
+    if _regular(marker.with_suffix(".pack")).stat().st_size != data["packed"]:
+        raise ValueError("changed recovery range size")
+    try:
+        for key, owner, offset, length in _index(marker, data):
+            if owner not in files:
+                if len(files) >= 8:
+                    files.popitem(last=False)[1].close()
+                files[owner] = _regular(marker.parent / (owner.hex()+".pack")).open("rb")
+            files.move_to_end(owner)
+            stream = files[owner]
+            stream.seek(offset)
+            block = _expand(stream.read(length), key)
+            if len(block) != min(remaining, PAGE_BYTES):
+                raise ValueError("invalid recovery range length")
+            digest.update(block)
+            if target is not None:
+                target.write(block)
+            remaining -= len(block)
+    finally:
+        for stream in files.values():
+            stream.close()
+    if remaining or digest.hexdigest() != data["work"]:
+        raise ValueError("corrupt work segment")
 
 
 @contextmanager
@@ -149,6 +368,7 @@ def freeze(source, root, slot, workers, fault, *, timing=None):
                 path = tmp / "manifest"
                 with path.open("xb") as data:
                     data.write(raw)
+                    claim(path, manifest, hashlib.sha256(raw).hexdigest())
                     data.flush()
                     os.fsync(data.fileno())
                 os.replace(path, manifest)
@@ -167,10 +387,31 @@ def verify_cut(path, header):
     next(segments(path, header=header))
 
 
+def image_size(path, *, header=None):
+    """Budget the expanded image, even when many ranges share one pack."""
+    if header is not None:
+        verify_cut(path, header)
+        return header["bytes"]
+    if path.is_file():
+        return _regular(path).stat().st_size
+    if packed := _packed(path):
+        return packed[1]["bytes"]
+    return (sum(1 for _ in segments(path))-1) * PAGE_BYTES
+
+
 def segments(path, *, header=None):
     """Return the exact manifest and ordered files without expanding the image."""
     folder = path.parent / "pages"
-    name = path.name + ".json"
+    name = path.name[:64] + ".json"
+    if header is None and (packed := _packed(path)):
+        marker, data = packed
+        yield marker
+        yield marker.with_suffix(".idx")
+        yield _regular(marker.with_suffix(".pack"))
+        owners = {owner.hex() for _, owner, *_ in _index(marker, data)}
+        for owner in sorted(owners - {data["work"]}):
+            yield _regular(folder / (owner+".pack"))
+        return
     if folder.is_symlink():
         raise ValueError("indirect recovery ranges")
     if header is not None:
@@ -215,6 +456,8 @@ def segments(path, *, header=None):
 
 
 def materialize(path, target=None, *, header=None):
+    if header is None and (packed := _packed(path)):
+        return _unpack(*packed, target)
     digest = hashlib.sha256()
     parts = segments(path, header=header)
     next(parts)  # skip the manifest
@@ -224,35 +467,69 @@ def materialize(path, target=None, *, header=None):
         # range names or bound expansion of a damaged compressed segment.
         if previous != PAGE_BYTES or part.stat().st_size > PAGE_BYTES + 1024:
             raise ValueError("invalid recovery range length")
-        reader = zlib.decompressobj()
-        try:
-            block = reader.decompress(part.read_bytes(), PAGE_BYTES + 1)
-        except zlib.error as exc:
-            raise ValueError("damaged recovery range") from exc
-        if (not reader.eof or reader.unused_data or reader.unconsumed_tail
-                or not 0 < len(block) <= PAGE_BYTES or hashlib.sha256(block).hexdigest() != part.name):
-            raise ValueError("corrupt recovery range")
+        block = _expand(part.read_bytes(), bytes.fromhex(part.name))
         previous = len(block)
         digest.update(block)
         if target is not None:
             target.write(block)
     if header is not None and header["bytes"] != (header["count"]-1)*PAGE_BYTES + previous:
         raise ValueError("invalid recovery range length")
-    if digest.hexdigest() != path.name:
+    if digest.hexdigest() != path.name[:64]:
         raise ValueError("corrupt work segment")
+
+
+def _scratch(root):
+    from .migration_capacity import scratch_paths
+
+    scratch, _ = scratch_paths(root)
+    configured = os.environ.get("TMPDIR")
+    if configured and (Path(configured).is_symlink() or Path(configured).resolve() != scratch):
+        raise ValueError("configured recovery scratch is not accessible")
+    source = root.stat()
+    return scratch, f"oeis-work-{source.st_dev:x}-{source.st_ino:x}-"
+
+
+def _scratch_key(directory, path):
+    container, file = directory.lstat(), path.lstat()
+    return f"scratch/v1 {directory.name} {container.st_dev} {container.st_ino} {file.st_dev} {file.st_ino}"
+
+
+def sweep_scratch(root, *, remove):
+    """The caller holds the exclusive recovery pin. Never follow a temp link."""
+    from .state import fsync_directory
+
+    scratch, prefix = _scratch(root)
+    allocated = 0
+    for directory in scratch.glob(prefix+"*"):
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        paths = list(directory.iterdir())
+        if len(paths) != 1 or not re.fullmatch(r"[0-9a-f]{64}(?:\.replica)?", paths[0].name):
+            continue
+        path, = paths
+        if stamp := owned(path, digest=_scratch_key(directory, path)):
+            allocated += path.stat().st_blocks * 512
+            if remove:
+                remove_owned(path, stamp)
+                fsync_directory(directory)
+                directory.rmdir()
+                fsync_directory(scratch)
+    return allocated
 
 
 @contextmanager
 def readable(path, *, header=None):
     """Historical inspection must never write to the inspected publication."""
-    if path.is_symlink():
+    if path.is_symlink() or path.is_file() and path.stat().st_nlink != 1:
         raise ValueError("indirect recovery image")
     if header is None and path.is_file():
         yield path
     else:
-        with tempfile.TemporaryDirectory() as tmp:
+        scratch, prefix = _scratch(path.parent)
+        with tempfile.TemporaryDirectory(dir=scratch, prefix=prefix) as tmp:
             image = Path(tmp) / path.name
             with image.open("xb") as target:
+                claim(image, image, _scratch_key(image.parent, image))
                 if header is None:
                     materialize(path, target)
                 else:
@@ -260,30 +537,34 @@ def readable(path, *, header=None):
             yield image
 
 
-def reclaim(root, keep):
-    """Only the private replica directories contain expendable orphan ranges."""
-    from .state import fsync_directory
+def staged_bytes(directory):
+    """Count unfinished staging below a real directory without following links."""
+    return sum(path.stat().st_blocks * 512 for path in directory.rglob("*")
+               if not path.is_symlink() and path.is_file())
 
-    directories, candidates = [], []
+
+def orphans(root, keep, report):
+    """Enumerate disposable owned replica writes. Unknown paths stay put."""
+    candidates = {}
+    pages = root / "pages"
+    if pages.is_dir() and not pages.is_symlink():
+        for path in pages.iterdir():
+            if (path.name not in ("replica-0", "replica-1") and not path.is_symlink() and path.is_dir()):
+                report["staged_allocated_bytes"] += staged_bytes(path)
     for slot in (0, 1):
-        directory = _replica(root / "pages", slot)
+        directory = _replica(pages, slot)
         if not directory.exists():
             continue
-        directories.append(directory)
         for path in directory.iterdir():
+            if not path.is_symlink() and path.is_dir():
+                report["staged_allocated_bytes"] += staged_bytes(path)
+                continue
             if path in keep or not re.fullmatch(r"[0-9a-f]{64}(?:\.json)?", path.name):
                 continue
             if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
                 raise ValueError("indirect recovery object")
-            candidates.append(path)
-    # Complete the inventory before the first unlink. Retry the directory
-    # barriers even if interruption left no candidate files on the next pass.
-    removed = 0
-    try:
-        for path in candidates:
-            removed += path.stat().st_size
-            path.unlink()
-    finally:
-        for directory in directories:
-            fsync_directory(directory)
-    return removed
+            if stamp := owned(path):
+                candidates[path] = stamp
+            else:
+                report["unowned_allocated_bytes"] += path.stat().st_blocks * 512
+    return candidates

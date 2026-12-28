@@ -18,18 +18,25 @@ import tempfile
 import zlib
 
 from . import _native, archive_reader, compact, evidence, evidence_parquet, migration, migration_stage, publication, state
+from .evidence_records import DOMAIN, MAX_GROUPS, MAX_ROWS, Occurrence
 from .migration_capacity import Guard, write_budget
 from .migration_checks import ordered
 from .migration_io import Progress, locked_directory, write_marker
 from .tested import encode
 
-DOMAIN = "ordered-evidence/v6"
-SHARD_GROUPS = 8
+SHARD_GROUPS = MAX_GROUPS
+MAX_REQUESTS = 4096
 LAYOUTS = ("inline", "shared", "sqlite", "parquet")
 INDEX = "index.sqlite"
 SEAL = "inventory.json"
 LIMIT = _native.EVIDENCE_BYTES
 _BINDING_FIELDS = ("original", "proposed", "selected")
+
+
+def validate_geometry(rows, shard_groups):
+    if (type(rows) is not int or not 1 <= rows <= MAX_ROWS or type(shard_groups) is not int
+            or not 1 <= shard_groups <= SHARD_GROUPS):
+        raise ValueError("invalid evidence group or shard geometry")
 
 
 def _wire(binding):
@@ -91,7 +98,7 @@ def _advance(chain, encoded, extra):
 _pack_guest = lru_cache(maxsize=2)(compact.pack_object)
 
 
-def _split(record, guest, extra, layout):
+def _split(record, guest, extra, layout, *, lengths=None):
     """Retain the exact source envelope even if it has fields unknown to the current evaluator."""
     key, original, result, prepared = record
     data = original.copy()
@@ -149,6 +156,8 @@ def _split(record, guest, extra, layout):
     else:
         shared.update({k: encode(v) for k, v in detail.items()})
         detail = {}
+    if lengths is not None:
+        lengths.update((k, len(v)) for k, v in shared.items())
     if layout in ("sqlite", "parquet"):
         shared = {k: _pack_guest(v) if k == "guest" and len(v) <= 256 << 10 else compact.pack_object(v)
                   for k, v in shared.items()}
@@ -213,6 +222,10 @@ def _join(row, objects, proposal, evaluation, *, audit=False):
         prepared = batch, offer["id"]
     if isinstance(extra, list):
         envelope, names = extra
+        if (not isinstance(envelope, dict) or not isinstance(names, list)
+                or any(k not in ("origin", "attempt", "model_version") or k in envelope or k not in data
+                       for k in names) or len(names) != len(set(names))):
+            raise ValueError("invalid source envelope aliases")
         extra = encode(dict(envelope, **{k: data[k] for k in names})).decode()
     return (tuple(key), data, decision, prepared), raw("guest"), extra
 
@@ -236,53 +249,72 @@ def _commit(db, root, layout, number, first, groups, fault, *, shard, sink=None)
     """Publish all the groups of one file and their indexes in a single transaction."""
     external = layout == "parquet"
     blocks = []
+
+    def insert(info, end, index, digest, payload=None, location=(None, None, None)):
+        db.execute("INSERT INTO evidence_blocks VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                   (*info, digest, end, payload, *location))
+        if sink is None:
+            db.executemany("INSERT INTO evidence_occurrences VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", index)
+
     with compact.publication_transaction(db):
-        with (evidence_parquet.writer(root, shard, fault) if external else nullcontext()) as append:
+        with (evidence_parquet.writer(root, shard, fault, budget=2*LIMIT) if external else nullcontext()) as append:
             for group, (records, chain) in enumerate(groups):
-                rows, index = [], []
+                validate_geometry(len(records), group+1)
+                rows, index, charged = [], [], set()
+                packed = decoded = 0
                 for slot, (record, guest, extra) in enumerate(records):
-                    shared, item = _split(record, guest, extra, layout)
+                    lengths = {}
+                    shared, item = _split(record, guest, extra, layout, lengths=lengths)
                     refs = dict(zip(shared, _native.intern_evidence(db, list(shared.items())), strict=True))
+                    for kind, ref in refs.items():
+                        if ref not in charged:
+                            charged.add(ref)
+                            packed += len(shared[kind])
+                            decoded += lengths[kind]
+                    if max(packed, decoded) > LIMIT:
+                        raise ValueError("evidence objects exceed group budget")
                     rows.append([*item, refs])
                     values = _projection(record, refs)
-                    index.append((first+slot, *values[:8], number, slot, *values[8:]))
-                if sink is not None:
-                    sink.publish_group(records, {row[0][0]: row[-1]["proof"] for row in rows}, index)
+                    index.append(Occurrence.projected(first+slot, number, slot, values))
                 raw = encode(rows)
                 if len(raw) > LIMIT:
                     raise ValueError("encoded block exceeds budget")
+                if sink is not None:
+                    sink.publish_group(records, {row[0][0]: row[-1]["proof"] for row in rows}, index)
                 if external:
-                    payload, size = None, append(rows, index)
+                    size = append(rows, index)
                 else:
                     payload = zlib.compress(raw, 1) if layout == "sqlite" else raw
                     size = len(payload)
-                blocks.append(((number, first, len(rows), len(raw), size), chain, payload, index))
+                _check_budget(len(rows), len(raw), size)
+                info = number, first, len(rows), len(raw), size
+                if external:
+                    # The external file must be durable before indexing. The
+                    # installed writer already owns each occurrence in SQL.
+                    blocks.append((info, chain, None if sink is not None else index))
+                else:
+                    insert(info, chain, index, sha256(payload).digest(), payload)
                 first += len(rows)
                 number += 1
         if external:
             path = root/evidence_parquet.name(shard)
             digest = bytes.fromhex(state.RecoveryPoints.digest(path))
             shard_bytes = path.stat().st_size
-        for group, (info, end, payload, index) in enumerate(blocks):
-            if external:
-                location = shard, group, shard_bytes
-            else:
-                digest = sha256(payload).digest()
-                location = None, None, None
-            db.execute("INSERT INTO evidence_blocks VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                       (*info, digest, end, payload, *location))
-            if sink is None:
-                db.executemany("INSERT INTO evidence_occurrences VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", index)
+            for group, (info, end, index) in enumerate(blocks):
+                insert(info, end, index, digest, location=(shard, group, shard_bytes))
         if sink is not None:
             sink.commit(first-1, chain)
         fault("indexed")
+    if external and sink is not None:
+        sink.progress.scratch_shards += shard_bytes
     fault("committed")
     return number-1, first-1, chain
 
 
 def _review_input(item, entry, objects, ordinal, slot, budget, source_bytes):
-    record = _join(item, objects, entry[11], entry[12], audit=True)
-    if (ordinal, *_fields(*record, item[-1], entry[11], entry[12]), slot) != entry:
+    record = _join(item, objects, entry.proposal, entry.evaluation, audit=True)
+    fields = _fields(*record, item[-1], entry.proposal, entry.evaluation)
+    if Occurrence.projected(ordinal, entry.block, slot, fields) != entry:
         raise ValueError("changed evidence projection")
     # Bound the expansion before paying for a second JSON serialization.
     # Each binding can occur once plus three selection fields. JSON escapes
@@ -297,11 +329,12 @@ def _review_input(item, entry, objects, ordinal, slot, budget, source_bytes):
 
 
 def _check_budget(n, length, size):
-    if not 0 < length <= LIMIT or not 0 < n <= LIMIT or not 0 < size <= 2*LIMIT:
+    if not 0 < length <= LIMIT or not 0 < n <= MAX_ROWS or not 0 < size <= 2*LIMIT:
         raise ValueError("invalid block budget")
 
 
 def _group_count(number, blocks, shard_groups, shard, group):
+    validate_geometry(1, shard_groups)
     expected_shard, offset = divmod(number-1, shard_groups)
     if not 1 <= number <= blocks or (shard, group) != (expected_shard+1, offset):
         raise ValueError("wrong shard location")
@@ -326,16 +359,16 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
     full = slots is None
     if full:
         slots = range(n)
-    if any(i < 0 or i >= n for i in slots):
+    if not 1 <= len(slots) <= n or any(i < 0 or i >= n for i in slots):
         raise ValueError("wrong evidence slot")
     point = layout in ("sqlite", "parquet") and not full and len(slots) == 1
     if audit is not None and (not point or first+slots[0] != audit):
         raise ValueError("wrong evidence projection")
     lo, hi = (first+slots[0],)*2 if point else (first, first+n-1)
-    entries = db.execute("""SELECT ordinal,identity,generation,entry,representative,status,reason,prefix,matched,
-                         binding,proof,proposal,evaluation,selection,slot FROM evidence_occurrences
-                         WHERE ordinal BETWEEN +? AND +? AND block=+? ORDER BY ordinal""",
-                         (lo, hi, number)).fetchall()
+    entries = [Occurrence(*row) for row in db.execute("""
+        SELECT ordinal,identity,generation,entry,representative,status,reason,prefix,matched,
+               block,slot,binding,proof,proposal,evaluation,selection FROM evidence_occurrences
+        WHERE ordinal BETWEEN +? AND +? AND block=+? ORDER BY ordinal""", (lo, hi, number))]
     if len(entries) != hi-lo+1:
         raise ValueError("missing indexed occurrence")
     if layout == "parquet":
@@ -379,10 +412,10 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
     left = LIMIT
     for i, item in zip(slots, rows, strict=True):
         entry = entries[0 if point else i]
-        record, guest, extra = _join(item, objects, entry[11], entry[12])
+        record, guest, extra = _join(item, objects, entry.proposal, entry.evaluation)
         if guests[item[-1]["guest"]] != record[1]["guest_sha256"]:
             raise ValueError("changed guest")
-        if (first+i, *_projection(record, item[-1]), i) != entry:
+        if Occurrence.projected(first+i, number, i, _projection(record, item[-1])) != entry:
             raise ValueError("changed evidence projection")
         encoded = encode(record)
         if inputs is not None:
@@ -407,7 +440,7 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
     return result, chain
 
 
-def _validate(record, target):
+def _validate(record, target, *, detached=False):
     (identity, _, entry, _), data, _, prepared = record
     if prepared:
         batch, proposal = prepared
@@ -416,29 +449,67 @@ def _validate(record, target):
                 or offer["rng_ref"] != data.get("comparison_owner", identity)
                 or list(batch["checks"]) != [entry] or offer["solver"] != "reattest"):
             raise ValueError("invalid prepared attestation")
+        if detached:
+            return publication._validation_inputs(batch, target.publisher.snapshot, target.publisher.epoch)
         publication._validate(batch, target.publisher.snapshot, target.publisher.epoch)
 
 
-def _verify(db, root, layout, pins, shard_groups, *, inputs=None, target=None, sink=None, pinned=None):
+def _committed_prefix(db, root, layout, through, shard_groups, sink):
+    """Authenticate complete earlier shards. The caller decodes the final shard normally."""
+    total = 0
+    for start in range(1, through+1, shard_groups):
+        last = start + shard_groups - 1
+        row = db.execute("""SELECT first_ordinal,records,chain,shard,shard_bytes,digest
+                            FROM evidence_blocks WHERE id=?""", (last,)).fetchone()
+        if not row:
+            raise ValueError("missing committed range")
+        first, records, chain, shard, size, digest = row
+        if first <= total or not 1 <= records <= MAX_ROWS:
+            raise ValueError("changed committed range")
+        total = first+records-1
+        sink.check_boundary(total, chain, restore=True)
+        if layout == "parquet":
+            if shard != last//shard_groups:
+                raise ValueError("invalid committed shard")
+            name = evidence_parquet.name(shard)
+            if _inventory(root, [name])[name] != [size, digest.hex()]:
+                raise ValueError("changed committed shard")
+    return total, chain
+
+
+def _verify(db, root, layout, pins, shard_groups, *, inputs=None, target=None, sink=None, pinned=None,
+            resume_source=None):
+    if sink is not None and db.execute("SELECT domain,pins,layout FROM evidence_session").fetchone() != (
+            DOMAIN, pins, layout):
+        raise ValueError("changed evidence pins")
     if db.execute("PRAGMA foreign_key_check").fetchone() or db.execute("PRAGMA quick_check").fetchone() != ("ok",):
         raise ValueError("broken evidence references")
     chain = sha256(pins).digest()
     total = 0
     count, = db.execute("SELECT count(*) FROM evidence_blocks").fetchone()
+    prefix = 0
+    if resume_source is not None:
+        if count:
+            prefix = ((count-1)//shard_groups)*shard_groups
+        if prefix:
+            total, chain = _committed_prefix(db, root, layout, prefix, shard_groups, sink)
+        inputs = _inputs(resume_source, target, committed=db, skip=total)
     with (nullcontext(pinned) if pinned is not None else closing(evidence_parquet.Groups(root))) as groups:
-        for number in range(1, count+1):
+        for number in range(prefix+1, count+1):
             records, chain = _read_block(db, root, number, layout, first_expected=total+1, prior_chain=chain,
                                          groups=groups, shard_groups=shard_groups, blocks=count, inputs=inputs)
-            for record, _, _ in records:
-                if inputs is not None:
+            if sink is not None:
+                sink.recover(records, total+1)
+            elif inputs is not None:
+                for record, _, _ in records:
                     _validate(record, target)
-                if sink is not None:
-                    sink.recover(record, total+1)
-                total += 1
+            total += len(records)
             if sink is not None and (number % shard_groups == 0 or number == count):
                 sink.check_boundary(total, chain)
     if db.execute("SELECT count(*),coalesce(max(ordinal),0) FROM evidence_occurrences").fetchone() != (total, total):
         raise ValueError("missing committed ordinal")
+    if resume_source is not None:
+        return total, count, chain, inputs
     return total, count, chain
 
 
@@ -462,7 +533,7 @@ def _paths(layout, count):
             yield evidence_parquet.name(i)
 
 
-def _inputs(source, target):
+def _inputs(source, target, *, committed=None, skip=0):
     current = bytes(_native.guest_bytes())
     if source.publisher:
         for event in migration._active_events(source):
@@ -471,7 +542,8 @@ def _inputs(source, target):
     pages = _native.MigrationReader(source.db, source.receipt["generation"], source.receipt["catalog_revision"],
                                     source.bundle["admission_order"])
     try:
-        for event, extra in migration._legacy_records(source, pages, 128):
+        members = pages.skip(committed, skip) if skip else 0
+        for event, extra in migration._legacy_records(source, pages, 128, members=members):
             yield migration._task(event, target, current), event[2], extra
     except (KeyboardInterrupt, InterruptedError):
         pages.cancel()
@@ -493,7 +565,8 @@ def _checked(tasks, source, target, workers, progress):
 
 
 def _groups(records, target, rows, progress, chain):
-    batch, size = [], 0
+    validate_geometry(rows, 1)
+    batch, size, guests = [], 0, set()
     for record, guest, extra in records:
         # Standalone copies have no publication boundary. Integrated imports
         # validate the envelope and receipt inside the same transaction as
@@ -502,19 +575,24 @@ def _groups(records, target, rows, progress, chain):
             _validate(record, target)
         encoded = encode(record)
         needed = len(encoded) + len(extra.encode())
-        if needed > LIMIT:
-            raise ValueError("record exceeds evidence block budget")
-        if batch and size+needed > LIMIT:
+        if needed > LIMIT or len(guest) > LIMIT:
+            raise ValueError("record or guest exceeds evidence block budget")
+        if batch and size + needed + (0 if guest in guests else len(guest)) > LIMIT:
             progress.check("evidence_chunk", write_budget(size, len(batch)))
             yield batch, chain
-            batch, size = [], 0
+            batch, size, guests = [], 0, set()
+        # The reader has separate export and object budgets. Charge each
+        # distinct guest once and check the exact object set in _commit.
+        if guest not in guests:
+            size += len(guest)
+            guests.add(guest)
         chain = _advance(chain, encoded, extra)
         batch.append((record, guest, extra))
         size += needed
         if len(batch) == rows:
             progress.check("evidence_chunk", write_budget(size, len(batch)))
             yield batch, chain
-            batch, size = [], 0
+            batch, size, guests = [], 0, set()
     if batch:
         progress.check("evidence_chunk", write_budget(size, len(batch)))
         yield batch, chain
@@ -522,28 +600,37 @@ def _groups(records, target, rows, progress, chain):
 
 def _build(db, root, source, target, pins, layout, rows, shard_groups, fault, resume, progress,
            *, sink=None, workers=1):
-    if not resume:
+    validate_geometry(rows, shard_groups)
+    db.execute("PRAGMA synchronous=FULL")
+    if not resume and sink is None:
         with compact.publication_transaction(db):
             _native.create_evidence_store(db)
-            if sink is not None:
-                sink.start()
             db.execute("INSERT INTO evidence_session VALUES(1,?,?,?,0)", (DOMAIN, pins, layout))
     elif (not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='evidence_session'").fetchone()
           or db.execute("SELECT domain,pins,layout FROM evidence_session").fetchone() != (DOMAIN, pins, layout)):
         raise ValueError("changed evidence pins")
-    tasks = _inputs(source, target)
     if source.publisher:
         expected = source.evidence.report["events"] + _native.live_occurrences(source.db)
     else:
         expected, = source.db.execute("SELECT count(*) FROM clean_events WHERE generation<=?",
                                       (source.receipt["generation"],)).fetchone()
     progress.begin("checking_committed_blocks")
-    committed, number, chain = _verify(db, root, layout, pins, shard_groups, inputs=tasks, target=target, sink=sink)
+    if sink is not None and resume and not source.publisher:
+        committed, number, chain, tasks = _verify(db, root, layout, pins, shard_groups, target=target, sink=sink,
+                                                 resume_source=source)
+    else:
+        tasks = _inputs(source, target)
+        committed, number, chain = _verify(db, root, layout, pins, shard_groups, inputs=tasks, target=target, sink=sink)
     if sink is not None:
         sink.validate_cut(committed)
+        sink.progress.scratch_shards, = db.execute(
+            "SELECT coalesce(sum(shard_bytes),0) FROM evidence_blocks WHERE group_no=0").fetchone()
+    if committed != expected and db.execute("SELECT completed FROM evidence_session").fetchone() != (0,):
+        raise ValueError("changed evidence completion state")
     if layout == "parquet" and resume:
         # Only an unsealed, authenticated private stage can own this scratch name.
         (root / ".segment.tmp").unlink(missing_ok=True)
+    progress.committed = committed
     progress.begin("preparing_evidence", events=committed, workers=workers, last_committed_ordinal=committed)
     with closing(_checked(tasks, source, target, workers, progress)) as checked:
         batches = _groups(checked, target if sink is None else None, rows, progress, chain)
@@ -554,6 +641,7 @@ def _build(db, root, source, target, pins, layout, rows, shard_groups, fault, re
             number, committed, chain = _commit(db, root, layout, number+1, committed+1, chunk, fault,
                                                shard=number//shard_groups+1, sink=sink)
             progress.update(committed, expected, last_committed_ordinal=committed)
+            fault("acknowledged")
     progress.begin("verifying_evidence", events=committed)
     # Integrated imports verify the copied image and complete publication
     # before sealing. Standalone experiments have only this single image.
@@ -575,8 +663,8 @@ def prepare(old, catalog, directory, *, layout, rows=128, shard_groups=SHARD_GRO
     progress.begin("authenticating_format6")
     root = Path(directory).absolute()
     old, catalog = Path(old).resolve(), Path(catalog).resolve()
-    if (root.resolve() != root or layout not in LAYOUTS or type(rows) is not int or rows < 1
-            or type(shard_groups) is not int or not 1 <= shard_groups <= 2**63-1
+    validate_geometry(rows, shard_groups)
+    if (root.resolve() != root or layout not in LAYOUTS
             or any(p.is_relative_to(root) or root.is_relative_to(p) for p in (old, catalog))):
         raise ValueError("invalid evidence store location or layout")
     if not (old / "archive.sqlite").is_file() or (old / "recovery").exists():
@@ -656,6 +744,16 @@ class Reader:
     def _open(self, report, paths=None, *, db=None):
         self.report = report
         self.layout = report["layout"]
+        if self.layout == "parquet":
+            evidence_parquet.backend()
+        width = report["shard_groups"]
+        validate_geometry(1, width)
+        events, blocks, shards = report["events"], report["blocks"], report["shards"]
+        if (any(type(n) is not int or n < 0 for n in (events, blocks, shards))
+                or not blocks <= events <= blocks * MAX_ROWS
+                or shards != ((blocks+width-1)//width if self.layout == "parquet" else 0)
+                or len(report["files"]) != shards + int(db is None)):
+            raise ValueError("changed evidence inventory geometry")
         authenticated = {}
         names = _paths(self.layout, report["shards"])
         if db is not None:
@@ -775,14 +873,14 @@ class Reader:
         return self._block(row[0], slots=[row[1]], audit=ordinal, budget=budget)
 
     def page(self, ordinals, *, budget=LIMIT):
-        if type(budget) is not int or budget < 0:
+        if type(budget) is not int or not 0 <= budget <= LIMIT:
             raise ValueError("invalid page budget")
         requests = []
         for ordinal in ordinals:
             if type(ordinal) is not int or not 1 <= ordinal <= self.report["events"]:
                 raise ValueError("missing occurrence")
             # Every record occupies at least one byte in the canonical export.
-            if len(requests) >= budget:
+            if len(requests) >= min(budget, MAX_REQUESTS):
                 raise ValueError("evidence page exceeds budget")
             requests.append(ordinal)
         repeats = Counter(requests)

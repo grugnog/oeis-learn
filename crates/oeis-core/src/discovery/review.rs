@@ -119,6 +119,29 @@ fn index_history(db: &Connection, temporary: bool) -> Result<()> {
     for qualify in [0, 1] {
         insert.execute(named_params! {":previous":0,":through":through,":qualify":qualify})?;
     }
+    // A compact import seals its occurrence partition and both rank
+    // orders together. The outer work-image digest authenticates them on
+    // open. On the writable copy invalidate that proof transactionally on
+    // any change, even a same-count substitution or a rank-only change.
+    if !temporary && exists(db, "audit_events")? {
+        db.execute_batch(
+            "UPDATE audit_rank_cut SET version=2;
+            CREATE TABLE audit_rank_guard AS SELECT * FROM audit_rank_cut;",
+        )?;
+        for table in [
+            "audit_events",
+            "audit_profiles",
+            "audit_order",
+            "audit_rank_cut",
+        ] {
+            for op in ["INSERT", "UPDATE", "DELETE"] {
+                db.execute_batch(&format!(
+                    "CREATE TRIGGER invalidate_rank_{table}_{op} AFTER {op} ON {table}
+                     BEGIN DELETE FROM audit_rank_guard; END;"
+                ))?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -137,16 +160,33 @@ fn history(
     size: i64,
     page: &mut Vec<Source>,
 ) -> Result<i64> {
-    let indexed = previous == 0 && db.query_row(
+    let has_index = previous == 0 && db.query_row(
         "SELECT count(*)=2 FROM (SELECT name FROM sqlite_schema
             UNION SELECT name FROM temp.sqlite_schema) WHERE name IN ('audit_order','audit_rank_cut')",
-        [], |r|r.get::<_,bool>(0))?
-        && db.query_row("SELECT EXISTS(SELECT 1 FROM audit_rank_cut a JOIN discovery_epoch d
-                ON d.snapshot=a.snapshot AND d.epoch=a.epoch WHERE version=1 AND through=?
+        [], |r|r.get::<_,bool>(0))?;
+    let guarded = has_index && exists(db, "audit_rank_guard")?;
+    if guarded
+        && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_rank_guard JOIN audit_rank_cut
+          USING(version,through,n,root,snapshot,epoch) WHERE version=2)
+          AND 12=(SELECT count(*) FROM sqlite_schema
+                  WHERE type='trigger' AND name GLOB 'invalidate_rank_*')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let indexed = has_index
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_rank_cut a JOIN discovery_epoch d
+                ON d.snapshot=a.snapshot AND d.epoch=a.epoch WHERE version=? AND through=?
                 AND n=coalesce((SELECT max(position) FROM audit_order WHERE qualify=0),0))",
-                [through], |r|r.get::<_,bool>(0))?;
+            [if guarded { 2 } else { 1 }, through],
+            |r| r.get::<_, bool>(0),
+        )?;
     let order = if indexed {
-        if position == 0 {
+        if position == 0 && !guarded {
             let (count, root) = rank_cut(db, previous, through)?;
             if !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM audit_rank_cut WHERE n=? AND root=?)",
@@ -276,50 +316,95 @@ fn links(
     } else {
         None
     };
-    let first = cursor[index] + 1;
-    let last = through[index].min(cursor[index].saturating_add(size));
-    let mut statement = db.prepare_cached(&format!(
-        "SELECT {left}.rowid,{right}.rowid,v.id,p.id,v.entry,
-             CASE WHEN EXISTS(SELECT 1 FROM current_support c WHERE c.verdict=v.id)
-                  AND json_extract(e.rules,'$[1]') !=
-                    json_extract((SELECT config FROM replay_inputs WHERE id=1),'$.rules')
-                  AND json_extract(p.data,'$.solver')!='reattest' {reviewed}
-                  AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)
-             THEN json_extract(p.data,'$.rewrite.original') IS NOT NULL
-             END AS eligible
-        FROM recipient_verdicts v JOIN fitted_proposals p ON p.evaluation=v.evaluation
-        JOIN fitted_evaluations e ON e.id=v.evaluation
-        WHERE {left}.rowid BETWEEN ?1 AND ?2 AND ({left}.rowid>?1 OR {right}.rowid>?3)
-            AND {right}.rowid<=?4
-        ORDER BY {left}.rowid,{right}.rowid LIMIT ?5"
-    ))?;
-    let mut rows = statement.query([first, last, cursor[4], maximum, size])?;
-    for _ in 0..size {
-        let Some(row) = rows.next()? else {
-            cursor[index] = last;
-            cursor[4] = 0;
-            return Ok(());
-        };
-        if let Some(fallback) = row.get::<_, Option<bool>>(5)? {
-            let verdict: String = row.get(2)?;
-            let proposal: String = row.get(3)?;
-            let original = match &mut selection {
-                Some(query) => query
-                    .query_row([&proposal], |r| r.get::<_, bool>(0))
-                    .optional()?
-                    .unwrap_or(fallback),
-                None => fallback,
-            };
-            let status = if original { "current" } else { "unavailable" };
-            page.push((
-                format!("current/{verdict}/{proposal}"),
-                row.get(4)?,
-                status.into(),
-            ));
+    let indexed = exists(db, "proposal_keys")?;
+    // CROSS JOIN fixes the outer traversal to the orientation of the cursor.
+    // Imported owners are excluded by the live partial index, before the
+    // recipient product. Older images still filter their solver projection.
+    let source = match (indexed, index) {
+        // The unique owner index also matches every live row under NULL.
+        // For a bound recipient, seek its target and inner rowid together.
+        (true, 1) if exists(db, "live_proposals")? => {
+            "recipient_verdicts v
+            CROSS JOIN evaluation_sizes z ON z.evaluation=v.evaluation
+            CROSS JOIN proposal_keys p INDEXED BY live_proposals ON p.target=z.ref AND p.owner IS NULL
+            CROSS JOIN proposal_profiles a ON a.id=p.profile"
         }
-        // Ineligible links also consume their turn and advance the cursor.
-        cursor[index] = row.get::<_, i64>(0)? - 1;
-        cursor[4] = row.get(1)?;
+        (true, 1) => {
+            "recipient_verdicts v
+            CROSS JOIN evaluation_sizes z ON z.evaluation=v.evaluation
+            CROSS JOIN proposal_keys p ON p.target=z.ref AND p.owner IS NULL
+            CROSS JOIN proposal_profiles a ON a.id=p.profile"
+        }
+        (true, _) => {
+            "proposal_keys p
+            CROSS JOIN proposal_profiles a ON a.id=p.profile AND p.owner IS NULL
+            CROSS JOIN evaluation_sizes z ON z.ref=p.target
+            CROSS JOIN recipient_verdicts v ON v.evaluation=z.evaluation"
+        }
+        (false, 1) => {
+            "recipient_verdicts v CROSS JOIN fitted_proposals p ON p.evaluation=v.evaluation"
+        }
+        (false, _) => {
+            "fitted_proposals p CROSS JOIN recipient_verdicts v ON v.evaluation=p.evaluation"
+        }
+    };
+    let data = if indexed { "a.data" } else { "p.data" };
+    let reviewed = reviewed.replace("p.data", data);
+    let mut first = cursor[index] + 1;
+    let last = through[index].min(cursor[index].saturating_add(size));
+    let mut remaining = size;
+    while first <= last {
+        // Finish exactly one partial key, then start the remaining whole
+        // keys with an independent, indexable lower bound on the inner rowid.
+        let end = if cursor[4] != 0 { first } else { last };
+        let mut statement = db.prepare_cached(&format!(
+            "SELECT {left}.rowid,{right}.rowid,v.id,p.id,v.entry,
+                 CASE WHEN NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)
+                 THEN json_extract({data},'$.rewrite.original') IS NOT NULL
+                 END AS eligible
+             FROM {source}
+             JOIN fitted_evaluations e ON e.id=v.evaluation
+             WHERE {left}.rowid BETWEEN ?1 AND ?2
+               AND {right}.rowid>?3 AND {right}.rowid<=?4
+               AND json_extract({data},'$.solver')!='reattest' {reviewed}
+               AND EXISTS(SELECT 1 FROM current_support c WHERE c.verdict=v.id)
+               AND json_extract(e.rules,'$[1]') !=
+                   json_extract((SELECT config FROM replay_inputs WHERE id=1),'$.rules')
+             ORDER BY {left}.rowid,{right}.rowid LIMIT ?5"
+        ))?;
+        let mut rows = statement.query([first, end, cursor[4], maximum, remaining])?;
+        while let Some(row) = rows.next()? {
+            if let Some(fallback) = row.get::<_, Option<bool>>(5)? {
+                let verdict: String = row.get(2)?;
+                let proposal: String = row.get(3)?;
+                let original = match &mut selection {
+                    Some(query) => query
+                        .query_row([&proposal], |r| r.get::<_, bool>(0))
+                        .optional()?
+                        .unwrap_or(fallback),
+                    None => fallback,
+                };
+                let status = if original { "current" } else { "unavailable" };
+                page.push((
+                    format!("current/{verdict}/{proposal}"),
+                    row.get(4)?,
+                    status.into(),
+                ));
+            }
+            // A revoked live proposal still consumes its historical turn.
+            remaining -= 1;
+            if remaining == 0 {
+                cursor[index] = row.get::<_, i64>(0)? - 1;
+                cursor[4] = row.get(1)?;
+                return Ok(());
+            }
+        }
+        cursor[index] = end;
+        cursor[4] = 0;
+        if end == last {
+            break;
+        }
+        first = end + 1;
     }
     Ok(())
 }

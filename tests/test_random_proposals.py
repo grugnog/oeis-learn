@@ -74,10 +74,14 @@ def test_same_count_substitution_blocks_restart(catalog, tmp_path):
     with Run(root, source, "cpu") as run:
         prompt, = next_page(run)
         run.novelty.record(prompt, 128, "(program (return $index))", (5., 1000, False), allocation=run.allocation)
-        run.archive.db.execute("UPDATE templates SET digest=?", ("7"*64,))
+        original = run.novelty.snapshot()
+    # Verification now happens before publishing even the second marker.
     with pytest.raises(ValueError, match="checkpoint template membership differs"):
-        with Run(root, source, "cpu"):
-            pytest.fail("accepted changed proposal identity")
+        with Run(root, source, "cpu") as run:
+            run.archive.db.execute("UPDATE proposal_templates SET digest=?", ("7"*64,))
+    with Run(root, source, "cpu") as resumed:
+        assert resumed.archive.generation == 1
+        assert resumed.novelty.snapshot() == original
 
 
 def test_template_promotion_requires_writer_transaction_and_rolls_back():

@@ -39,7 +39,8 @@ def _migrate(publication, destination, *args):
     from oeis_learn.cli import main
 
     return main(["migrate", "--state", str(publication.state), "--catalog", str(publication.catalog),
-                 "--destination", str(destination), *args])
+                 "--destination", str(destination), "--stage", str(publication.state.parent/("preview-"+publication.state.name)),
+                 "--layout", "sqlite", *args])
 
 
 def _unchanged_files(path):
@@ -69,17 +70,18 @@ def test_migration_binds_stopped_publication_and_destination(stopped_publication
     assert preview["current"]["bindings"] == 4
     assert preview["current"]["entries"] == 1
     assert preview["pending"]["jobs"] == 1
-    assert preview["pending"]["discarded_draws"] == 1
+    assert preview["pending"]["discarded_draws"] == 0
+    assert preview["pending"]["carried_draws"] == [1]
     assert not destination.exists()
-    with pytest.raises(ValueError, match="digest"):
+    with pytest.raises(ValueError, match="digest|stale|catalog"):
         _migrate(publication, tmp_path / "other", "--apply", preview["digest"])
-    with pytest.raises(ValueError, match="digest"):
+    with pytest.raises(ValueError, match="digest|stale|catalog"):
         _migrate(publication, destination, "--apply", "0" * 64)
     assert not destination.exists()
     from types import SimpleNamespace
     changed = catalog({"A000001": [(i, i) for i in range(33)]}, name="changed")
     updated = SimpleNamespace(state=publication.state, catalog=changed)
-    with pytest.raises(ValueError, match="digest"):
+    with pytest.raises(ValueError, match="digest|stale|catalog"):
         _migrate(updated, destination, "--apply", preview["digest"])
     assert not destination.exists()
     destination.mkdir()
@@ -142,7 +144,7 @@ def test_migration_resume_rebuild_and_activate(stopped_publication, tmp_path, mo
         check_predictions(current.db)
         assert current.db.execute("SELECT count(*) FROM historical_audits").fetchone() == (5,)
         saved = current.saved["bundle"]
-        assert not saved["pending_search"]["pending_training_examples"]
+        assert saved["pending_search"]["pending_training_examples"] == 1
         assert len(saved["pending_search"]["jobs"]) == 1
         for key in ("learner", "rng", "catalog_order_cursor", "random_proposals"):
             assert same_checkpoint_value(old[key], saved[key]), key
@@ -160,7 +162,7 @@ def test_migration_resume_rebuild_and_activate(stopped_publication, tmp_path, mo
     with Run(publication.catalog, tmp_path / "activated", "cpu") as run:
         assert run.archive.verified_structures == 3
         assert run.archive.publisher.epoch == 2
-        assert not run.pending_training_draws
+        assert run.pending_training_draws == [1]
         check_predictions(run.archive.db)
 
     # An online command may have arrived after the stopped publisher's
@@ -169,13 +171,13 @@ def test_migration_resume_rebuild_and_activate(stopped_publication, tmp_path, mo
     with closing(review.controls(destination)) as inbox:
         review.request(inbox, "outstanding", publication.catalog, preview["target"]["snapshot"],
                        "both", "once", 1, 4096)
-    pending = migration.migrate(destination, publication.catalog, tmp_path / "blocked")
+    pending = migration.migrate(destination, publication.catalog, tmp_path / "blocked", stage=tmp_path/"blocked-stage")
     assert pending["pending"]["blockers"]["drain_or_cancel_requests"] == 1
     assert "requests.sqlite" in pending["rollback"]["assets"]
 
 
 def test_migration_checks_membership_assets_and_stopped_image(stopped_publication, tmp_path):
-    """Corrupt each link in isolation, including inputs predating the optional training seal."""
+    """Corrupt each link in isolation, after independently resealing the training snapshot."""
     src = stopped_publication
     root = src.state
     archive = root / "archive.sqlite"
@@ -194,12 +196,18 @@ def test_migration_checks_membership_assets_and_stopped_image(stopped_publicatio
     ]:
         archive.write_bytes(image)
         with closing(sqlite3.connect(archive)) as db, db:
-            db.execute("""UPDATE generations SET summary=json_remove(summary,'$.training_seal'),
-                          counts=json_remove(counts,'$.training_seal')""")
             db.execute(query)
+            # Reseal unrelated domains to exercise the independent checks.
+            from fixtures.format6 import digest
+            from fixtures.seals import format6_rows
+            if not query.startswith("DROP TABLE"):
+                checkpoint, = db.execute("SELECT digest FROM generations WHERE id=2").fetchone()
+                seal = digest(f"ordered-training/v1/{checkpoint}/{format6_rows(db)}")
+                db.execute("""UPDATE generations SET summary=json_set(summary,'$.training_seal',?),
+                           counts=json_set(counts,'$.training_seal',?) WHERE id=2""", (seal,seal))
         before = _unchanged_files(root)
         with pytest.raises(ValueError, match=failure):
-            migration.migrate(root, src.catalog, tmp_path / "new")
+            migration._convert(root, src.catalog, tmp_path / "new")
         assert _unchanged_files(root) == before
         assert not (tmp_path / "new").exists()
 
@@ -208,7 +216,7 @@ def test_migration_rejects_modified_inputs_and_reports_missing_originals(stopped
     src = stopped_publication
 
     def preview():
-        return migration.migrate(src.state, src.catalog, tmp_path / "new")
+        return migration._convert(src.state, src.catalog, tmp_path / "new")
 
     directory = src.state / "history"
     lineage = directory / "lineage.sqlite"
@@ -234,10 +242,10 @@ def test_migration_rejects_modified_inputs_and_reports_missing_originals(stopped
         preview()
 
 
-def test_migration_requires_drained_loop_probes_before_retiring_the_queue():
+def test_unsupported_sampling_state_remains_blocked():
     from types import SimpleNamespace
 
-    # A reserved slot and a dispatched probe both represent unfinished work.
+    # A pool with no proof of its policy and membership must never be discarded.
     jobs = [["A000001", "loop", "audit", 1, None, 2, False],
             ["A000002", "loop", "audit", 1, None, None, True],
             ["A000003", "loop", "audit", 1, 0, None, False]]
@@ -245,7 +253,7 @@ def test_migration_requires_drained_loop_probes_before_retiring_the_queue():
     bundle = dict(loop_pool=dict(records=jobs), pending_search=search, catalog_order_cursor=("", 0, 0))
     source = SimpleNamespace(publisher=None, receipt=dict(catalog_revision="rev"), bundle=bundle)
     pending = migration._pending(source, SimpleNamespace(snapshot=dict(revision="rev")))
-    assert pending["blockers"] == {"drain_loop_probes": 2}
+    assert pending["blockers"] == {"drain_loop_probes": 3}
     assert search["parent_blocks"] == []
     assert set(search).isdisjoint({"parents", "coverage", "ordinary_since_optional", "probed_layouts"})
 
@@ -259,13 +267,14 @@ def test_stopped_predecessor_can_be_relocated_and_opened_after_activation(
     original_connect = sqlite3.connect
 
     def forbid_live_python_connection(path, *args, **kwargs):
-        assert "current.sqlite" not in str(path)
+        if "current.sqlite" in str(path):
+            assert "?mode=ro&immutable=1" in str(path)
         return original_connect(path, *args, **kwargs)
 
     monkeypatch.setattr(sqlite3, "connect", forbid_live_python_connection)
     destination = tmp_path / "new"
-    preview = migration.migrate(src.state, src.catalog, destination)
-    migration.migrate(src.state, src.catalog, destination, digest=preview["digest"])
+    preview = migration.migrate(src.state, src.catalog, destination, stage=tmp_path/"first-cut")
+    migration.migrate(src.state, src.catalog, destination, digest=preview["digest"], stage=tmp_path/"first-cut")
     old = src.state.rename(tmp_path / "relocated")
     with closing(archive_reader.immutable_image(old / "archive.sqlite")) as db:
         publication, summary, filename = format6.publication(db)

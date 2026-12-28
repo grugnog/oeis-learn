@@ -54,9 +54,11 @@ ARG OEIS_CODE_REVISION
 LABEL org.opencontainers.image.revision="${OEIS_CODE_REVISION}"
 ENTRYPOINT ["oeis-learn"]
 
-# Opt in with --target storage-comparison. Ordinary training needs no Arrow installation.
-FROM workstation AS storage-comparison
+# The stopped importer and its installed recovery readers use the same backend.
 RUN python3 -m pip install --no-cache-dir --only-binary=:all: --no-deps pyarrow==27.0.0 \
     && python3 -c 'import pyarrow.parquet'
+
+FROM workstation AS storage-comparison
+COPY scripts/migrate_storage.py scripts/storage_runtime.py scripts/storage-runtime.sh scripts/migrate-storage.sh ./scripts/
 
 FROM workstation AS runtime

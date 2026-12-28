@@ -25,6 +25,59 @@ pub fn live_occurrences(py: Python<'_>, db: &Store) -> PyResult<i64> {
     })
 }
 
+/// Independently commit immutable installed rows in physical ordinal order.
+/// A live writer appends to the dictionary and offer tables, never to the
+/// historical audit partition. Mutable evaluation counters have separate roots.
+#[pyfunction(signature = (db, bounds=None))]
+pub fn imported_digest(
+    py: Python<'_>,
+    db: &Store,
+    bounds: Option<[i64; 4]>,
+) -> PyResult<([i64; 4], String)> {
+    py.detach(|| {
+        db.with_db(|conn| {
+            let mut hash = Sha256::new();
+            hash.update(b"installed/immutable/v1");
+            for query in [
+                "SELECT name,sql FROM sqlite_schema WHERE type='view' AND name IN
+                ('historical_audits','evidence_occurrences','attested_links','selection_history',
+                 'origin_summary','fitted_proposals') ORDER BY name",
+                "SELECT * FROM audit_events NOT INDEXED ORDER BY ordinal",
+                "SELECT * FROM audit_profiles NOT INDEXED ORDER BY id",
+                "SELECT * FROM evidence_blocks NOT INDEXED ORDER BY id",
+            ] {
+                hash.update(query_digest(conn, query, []).map_err(sqlite_error)?);
+            }
+            let limits = match bounds {
+                Some(saved) => saved,
+                None => conn
+                    .query_row(
+                        "SELECT (SELECT ifnull(max(id),0) FROM evidence_objects),
+                       (SELECT ifnull(max(rowid),0) FROM proposal_keys),
+                       (SELECT ifnull(max(id),0) FROM proposal_profiles),
+                       (SELECT ifnull(max(ref),0) FROM evaluation_sizes)",
+                        [],
+                        |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+                    )
+                    .map_err(sqlite_error)?,
+            };
+            for (query, bound) in [
+                "SELECT * FROM evidence_objects NOT INDEXED WHERE id<=? ORDER BY id",
+                "SELECT rowid,* FROM proposal_keys NOT INDEXED WHERE rowid<=? ORDER BY rowid",
+                "SELECT * FROM proposal_profiles NOT INDEXED WHERE id<=? ORDER BY id",
+                "SELECT ref,evaluation FROM evaluation_sizes NOT INDEXED WHERE ref<=? ORDER BY ref",
+            ]
+            .into_iter()
+            .zip(limits)
+            {
+                hash.update(bound.to_le_bytes());
+                hash.update(query_digest(conn, query, [bound]).map_err(sqlite_error)?);
+            }
+            Ok((limits, crate::catalog::hex_digest(&hash.finalize())))
+        })
+    })
+}
+
 fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -32,6 +85,13 @@ fn quoted(name: &str) -> String {
 /// Physical page addresses can move. Everything observable in SQL, including
 /// implicit cursor positions and SQLite value types, must survive a repack.
 fn image_digest(conn: &Connection) -> rusqlite::Result<Vec<u8>> {
+    digest_selected(conn, |_| true)
+}
+
+fn digest_selected(
+    conn: &Connection,
+    include: impl Fn(&str) -> bool,
+) -> rusqlite::Result<Vec<u8>> {
     let mut hash = Sha256::new();
     hash.update(b"maintenance/rows/v1");
     for sql in [
@@ -41,6 +101,15 @@ fn image_digest(conn: &Connection) -> rusqlite::Result<Vec<u8>> {
     ] {
         hash.update(query_digest(conn, sql, [])?);
     }
+    hash_rows(conn, &mut hash, include)?;
+    Ok(hash.finalize().to_vec())
+}
+
+pub(super) fn hash_rows(
+    conn: &Connection,
+    hash: &mut Sha256,
+    include: impl Fn(&str) -> bool,
+) -> rusqlite::Result<()> {
     let mut tables = conn.prepare(
         "SELECT name,wr FROM pragma_table_list WHERE schema='main' AND type='table'
          AND name!='sqlite_schema' ORDER BY name",
@@ -48,6 +117,9 @@ fn image_digest(conn: &Connection) -> rusqlite::Result<Vec<u8>> {
     let mut rows = tables.query([])?;
     while let Some(row) = rows.next()? {
         let name = row.get::<_, String>(0)?;
+        if !include(&name) {
+            continue;
+        }
         let (fields, order) = if row.get::<_, bool>(1)? {
             let mut keys =
                 conn.prepare("SELECT name FROM pragma_table_xinfo(?) WHERE pk>0 ORDER BY pk")?;
@@ -71,7 +143,22 @@ fn image_digest(conn: &Connection) -> rusqlite::Result<Vec<u8>> {
         );
         hash.update(query_digest(conn, &sql, [])?);
     }
-    Ok(hash.finalize().to_vec())
+    Ok(())
+}
+
+/// The schema and all immutable publication and rank rows are frozen before
+/// the first template range. The importer checks the three changing tables
+/// against the authenticated source cursor separately on restart and seal.
+#[pyfunction]
+pub fn import_index_digest(py: Python<'_>, db: &Store) -> PyResult<Vec<u8>> {
+    py.detach(|| {
+        db.with_db(|conn| {
+            digest_selected(conn, |name| {
+                !matches!(name, "migration_ranges" | "template_periods" | "template_keys")
+            })
+            .map_err(sqlite_error)
+        })
+    })
 }
 
 #[pyfunction]

@@ -32,7 +32,8 @@ def prepare(group, checks, *, epoch=1):
     return dict(json.loads(raw), seal=evidence.receipt_key("publication/v1", raw))
 
 
-def _validate(batch, snapshot, epoch):
+def _validation_inputs(batch, snapshot, epoch):
+    """Validate the envelope, then pass the same page inputs to either native consumer."""
     contents = batch.copy()
     seal = contents.pop("seal")
     if (batch["snapshot"] != snapshot or batch["epoch"] != epoch
@@ -85,6 +86,11 @@ def _validate(batch, snapshot, epoch):
         qualification.extension_projection(batch["evaluation"], entry, result, observed)
         inputs.append((entry, encode(prompt).decode(), encode(result).decode(),
                        qualification.encode(observed) if observed is not None else None))
+    return revision, selected, fuel, inputs
+
+
+def _validate(batch, snapshot, epoch):
+    revision, selected, fuel, inputs = _validation_inputs(batch, snapshot, epoch)
     page = _native.verify_page(batch["evaluation"], encode(selected), batch["policy"], revision,
                                fuel, inputs) if inputs else None
     return revision, selected, page
@@ -128,6 +134,22 @@ def _supplements(db, verdict):
                      AND name='verdict_supplements'""").fetchone():
         yield from db.execute("""SELECT digest,result FROM verdict_supplements
             WHERE verdict=? ORDER BY digest""", (verdict,))
+
+
+def live_origins(db):
+    """Seek live offers without walking any imported prefix for each recipient."""
+    compacted, indexed = db.execute("""SELECT
+        EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='proposal_keys'),
+        EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='live_proposals')""").fetchone()
+    if compacted:
+        # The unique owner index also contains every live offer under NULL.
+        # Seeking the partial target index avoids unrelated evaluations.
+        seek = "INDEXED BY live_proposals" if indexed else ""
+        return f"""(SELECT k.rowid AS rowid,k.id,s.evaluation FROM evaluation_sizes s
+            CROSS JOIN proposal_keys k {seek} ON k.target=s.ref AND k.owner IS NULL
+            CROSS JOIN proposal_profiles a ON a.id=k.profile WHERE a.solver!='reattest')"""
+    return """(SELECT p.rowid AS rowid,p.id,p.evaluation FROM fitted_proposals p
+        CROSS JOIN origin_summary a ON a.proposal=p.id WHERE a.solver!='reattest')"""
 
 
 class Publisher:
@@ -200,8 +222,8 @@ class Publisher:
                     self.db.execute("UPDATE discovery_totals SET repeats=repeats+?", (n,))
         if proposals[0]["solver"] == "reattest":
             return proposals[0]["id"], page
-        first, = self.db.execute("""SELECT p.id FROM fitted_proposals p JOIN origin_summary a ON a.proposal=p.id
-            WHERE p.evaluation=? AND a.solver!='reattest' ORDER BY p.rowid LIMIT 1""", (evaluation,)).fetchone()
+        first, = self.db.execute(f"""SELECT id FROM {live_origins(self.db)}
+            WHERE evaluation=? ORDER BY rowid LIMIT 1""", (evaluation,)).fetchone()
         return first, page
 
     def _adjudicate(self, verdict, check, digest, generation):
@@ -300,6 +322,41 @@ class Publisher:
                     coverage=result.get("coverage"), ordinals=[0, result["executed"]], digest=digest, check=result,
                     conflicts=conflicts, supplements=supplements), supporter
 
+    def status_verdict(self, identity):
+        """Read one sealed result and the supporting origin, including withdrawn history."""
+        db = self.db
+        verdicts = db.publication_tables()[2]
+        record = db.execute(f"""SELECT v.entry,v.evaluation,v.proposal,v.result,e.structure,e.assignment
+            FROM {verdicts} v JOIN fitted_evaluations e ON e.id=v.evaluation
+            WHERE v.id=+?""", (identity,)).fetchone()
+        if not record:
+            raise ValueError("missing publication receipt")
+        entry, evaluation, supporter, result, structure, assignment = record
+        linked = db.proposal_link(bound=True)
+        query = f"""SELECT a.entry,a.tags FROM fitted_proposals p
+            JOIN origin_summary a ON a.proposal=p.id WHERE p.evaluation=+:evaluation AND {linked}"""
+        params = dict(evaluation=evaluation, verdict=identity)
+        surviving = ""
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='revoked_proposals'").fetchone():
+            surviving = " AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)"
+        point = " AND p.id=+:supporter"
+        original = dict(params, supporter=supporter)
+        row = db.execute(query + surviving + point, original).fetchone()
+        if row is None:
+            if not db.execute("SELECT 1 FROM fitted_proposals WHERE id=? AND evaluation=?",
+                              (supporter, evaluation)).fetchone():
+                raise ValueError("missing supporting proposal")
+            row = db.execute(query + surviving + " ORDER BY p.rowid LIMIT 1", params).fetchone()
+            if row is None:
+                row = db.execute(query + point, original).fetchone()
+        if row is None:
+            raise ValueError("missing supporting proposal")
+        attempted, raw = row
+        proposal = dict(prompt=dict(entry=attempted), origin=json.loads(raw))
+        proposal["origin"]["route"] = attribution.recipient_route(proposal, entry)
+        return dict(binding=dict(structure=structure, assignment=json.loads(assignment)),
+                    supporting_proposal=proposal, check=json.loads(result))
+
     def verdict(self, identity, *, supporting_only=False, surviving_only=False):
         record, supporter = self.verified_receipt(identity)
         evaluation, entry = record["evaluation"], record["entry"]
@@ -376,12 +433,7 @@ class Publisher:
     def _changed_keys(self, since, generation):
         if type(since) is not int or not 0 <= since <= generation:
             raise ValueError("invalid membership generation")
-        # Start with the generation index even when a large catalog would
-        # otherwise tempt SQLite to scan in entry order for DISTINCT.
-        return self.db.execute("""SELECT DISTINCT v.entry,e.structure
-            FROM membership_events m CROSS JOIN recipient_verdicts v ON v.id=m.verdict
-            CROSS JOIN fitted_evaluations e ON e.id=v.evaluation
-            WHERE m.generation>? AND m.kind!='repeat' ORDER BY v.entry,e.structure""", (since,)).fetchall()
+        return self.db.changed_keys(since)
 
     def changed_entries(self, since):
         return list(dict.fromkeys(entry for entry, _ in self._changed_keys(since, self.generation)))

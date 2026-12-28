@@ -28,6 +28,7 @@ ALTER TABLE proposal_keys ADD COLUMN owner INTEGER REFERENCES audit_events(ordin
     DEFERRABLE INITIALLY DEFERRED;
 -- Live offers have no imported selection owner and can share NULL.
 CREATE UNIQUE INDEX proposal_owner ON proposal_keys(owner);
+CREATE INDEX live_proposals ON proposal_keys(target) WHERE owner IS NULL;
 CREATE TABLE proposal_profiles(
     id INTEGER PRIMARY KEY, digest BLOB UNIQUE NOT NULL, data TEXT NOT NULL,
     solver TEXT NOT NULL, entry TEXT NOT NULL, tags TEXT NOT NULL, selection TEXT
@@ -158,6 +159,9 @@ pub fn record_offer(
     owner: Option<(i64, &str)>,
 ) -> PyResult<bool> {
     let (data, solver, entry, tags) = fields;
+    if owner.is_some() && solver != "reattest" {
+        return Err(PyValueError::new_err("invalid imported selection owner"));
+    }
     let selection = owner.map(|(_, selection)| selection);
     let mut digest = Sha256::new();
     for field in [data, solver, entry, tags, selection.unwrap_or_default()] {
@@ -284,5 +288,194 @@ pub fn record_occurrence(
         ])
         .map_err(sqlite_error)?;
         Ok(())
+    })
+}
+
+// Ordered v2 verification. No aggregate over an owner's recipients is
+// necessary: the checked constraint owner<=ordinal plus a self-owned first
+// event establishes the minimum. Fetch the actual supplier receipt once, at
+// the unique (owner, entry) route belonging to v.proposal. Other occurrences
+// still have to validate their own proof, binding, offer and selection.
+const RECOVER: &str = r#"
+    SELECT o.ordinal,lower(hex(o.identity)),o.generation,o.entry,o.representative,
+           o.status,a.reason,o.prefix,o.matched,a.data,o.logical_bytes,
+           o.owner,first.owner,k.id,s.evaluation,t.selection,v.id,
+           b.policy,b.rules,b.revision,r.prompt,r.source,
+           CASE WHEN o.owner IS NOT NULL THEN oeis_binding(b.binding,w.digest,w.payload) END,
+           CASE WHEN o.owner IS NOT NULL THEN
+             replace(t.data,'"rng_ref":null','"rng_ref":"'||lower(hex(first.identity))||'"') END,
+           body.digest,body.payload,
+           CASE WHEN k.id=v.proposal THEN v.digest END,
+           CASE WHEN k.id=v.proposal THEN oeis_result(v.result,proof.digest,proof.payload) END
+    FROM audit_events o
+    LEFT JOIN audit_profiles a ON a.id=o.profile
+    LEFT JOIN audit_events first ON first.ordinal=o.owner
+    LEFT JOIN proposal_keys k ON k.owner=o.owner
+    LEFT JOIN proposal_profiles t ON t.id=k.profile
+    LEFT JOIN evaluation_sizes s ON s.ref=k.target
+    LEFT JOIN fitted_evaluations b ON b.id=s.evaluation
+    LEFT JOIN evidence_objects w ON w.id=json_extract(b.binding,'$.executable.wasm') AND w.kind='wasm'
+    LEFT JOIN evidence_objects body ON body.id=json_extract(t.data,'$.body') AND body.kind='offer'
+    LEFT JOIN recipient_verdicts v ON v.entry=o.entry AND v.evaluation=s.evaluation
+    LEFT JOIN recipient_sources r ON r.entry=v.entry
+    LEFT JOIN evidence_objects proof ON k.id=v.proposal AND proof.id=json_extract(v.result,'$.coverage')
+                                     AND proof.kind='proof'
+    WHERE o.ordinal BETWEEN +? AND +? ORDER BY o.ordinal"#;
+
+use super::super::{active, evidence};
+
+type AuditKey = (String, i64, String, i64);
+type AuditProjection = (String, String, i64, i64, String, i64);
+type Selected = (String, String, String, String);
+type Bound = (String, String, String, String, u64);
+type Expected = (
+    AuditKey,
+    AuditProjection,
+    Option<(Selected, Bound, evidence::Input)>,
+);
+
+fn verify_row(
+    row: &rusqlite::Row<'_>,
+    ordinal: i64,
+    expected: Expected,
+) -> PyResult<(Option<String>, bool)> {
+    let invalid = || {
+        PyValueError::new_err(format!(
+            "changed committed publication at occurrence {ordinal}"
+        ))
+    };
+    let text = |i: usize| {
+        row.get_ref(i)
+            .map_err(sqlite_error)?
+            .as_str()
+            .map_err(|_| invalid())
+    };
+    let int = |i: usize| row.get::<_, i64>(i).map_err(|_| invalid());
+    let (key, projection, selected) = expected;
+    let (identity, generation, entry, representative) = key;
+    let (status, reason, prefix, matched, data, bytes) = projection;
+    if int(0)? != ordinal
+        || text(1)? != identity
+        || int(2)? != generation
+        || text(3)? != entry
+        || int(4)? != representative
+        || text(5)? != status
+        || text(6)? != reason
+        || int(7)? != prefix
+        || int(8)? != matched
+        || text(9)? != data
+        || int(10)? != bytes
+    {
+        return Err(invalid());
+    }
+    let Some((offer, binding, input)) = selected else {
+        if status == "reusable"
+            || row
+                .get::<_, Option<i64>>(11)
+                .map_err(sqlite_error)?
+                .is_some()
+        {
+            return Err(invalid());
+        }
+        return Ok((None, false));
+    };
+    let (proposal, evaluation, expected_offer, history) = offer;
+    let (executable, policy, rules, revision, fuel) = binding;
+    if status != "reusable"
+        || !(1..=ordinal).contains(&int(11)?)
+        || int(11)? != int(12)?
+        || text(13)? != proposal
+        || text(14)? != evaluation
+        || text(15)? != history
+        || text(17)? != policy
+        || row
+            .get_ref(18)
+            .map_err(sqlite_error)?
+            .as_blob()
+            .map_err(|_| invalid())?
+            != rules.as_bytes()
+        || text(19)? != revision
+        || text(22)? != executable
+    {
+        return Err(invalid());
+    }
+    let raw = active::unpack(
+        row.get_ref(24)
+            .map_err(sqlite_error)?
+            .as_blob()
+            .map_err(|_| invalid())?,
+        row.get_ref(25)
+            .map_err(sqlite_error)?
+            .as_blob()
+            .map_err(|_| invalid())?,
+    )
+    .map_err(|_| invalid())?;
+    if active::offer(text(23)?, &proposal, &executable, &raw).map_err(|_| invalid())?
+        != expected_offer
+    {
+        return Err(invalid());
+    }
+    let proof = evidence::prepare(
+        &evaluation,
+        rules.as_bytes(),
+        &policy,
+        &revision,
+        fuel,
+        vec![input],
+    )
+    .map_err(|_| invalid())?
+    .pop()
+    .ok_or_else(invalid)?;
+    if proof.entry != entry
+        || text(16)? != proof.id
+        || text(20)? != proof.prompt
+        || text(21)? != proof.source
+    {
+        return Err(invalid());
+    }
+    let supplier = row.get::<_, Option<String>>(26).map_err(sqlite_error)?;
+    if let Some(ref digest) = supplier {
+        if *digest != proof.digest || text(27)? != proof.data {
+            return Err(invalid());
+        }
+    }
+    Ok((Some(proof.id), supplier.is_some()))
+}
+
+#[pyfunction]
+pub fn recover_publication(
+    py: Python<'_>,
+    db: &Store,
+    first: i64,
+    expected: Vec<Expected>,
+) -> PyResult<(Vec<Option<String>>, usize)> {
+    if first < 1 || expected.is_empty() || expected.len() > 1024 {
+        return Err(PyValueError::new_err(
+            "invalid publication verification range",
+        ));
+    }
+    let last = first
+        .checked_add(expected.len() as i64 - 1)
+        .ok_or_else(|| PyValueError::new_err("invalid publication verification range"))?;
+    py.detach(|| {
+        db.with_db(|conn| {
+            let mut query = conn.prepare_cached(RECOVER).map_err(sqlite_error)?;
+            let mut rows = query.query([first, last]).map_err(sqlite_error)?;
+            let mut verdicts = Vec::with_capacity(expected.len());
+            let mut receipts = 0;
+            for (i, item) in expected.into_iter().enumerate() {
+                let ordinal = first + i as i64;
+                let row = rows.next().map_err(sqlite_error)?.ok_or_else(|| {
+                    PyValueError::new_err(format!("missing committed occurrence {ordinal}"))
+                })?;
+                let (verdict, supplier) = verify_row(row, ordinal, item)?;
+                verdicts.push(verdict);
+                receipts += usize::from(supplier);
+            }
+            if rows.next().map_err(sqlite_error)?.is_some() {
+                return Err(PyValueError::new_err("unexpected committed occurrence"));
+            }
+            Ok((verdicts, receipts))
+        })
     })
 }

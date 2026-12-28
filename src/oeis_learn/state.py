@@ -11,6 +11,7 @@ import sys
 import tempfile
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 
 import torch
@@ -18,6 +19,7 @@ import torch
 from . import _native, checkpoint_pages, qualification
 from .archive_reader import require_current
 from .learning import compact_model, compact_weights_digest
+from .tested import encode
 from .timing import CoordinatorTiming
 
 
@@ -42,7 +44,7 @@ def reconcile_draws(draws, available):
 
 def saved_status(state, entry=None):
     points = RecoveryPoints(state)
-    if not points._records():
+    if not points.has_publication():
         return {"save_generation": None}
     with points._select() as (record, publisher, reasons, _):
         db = publisher.db
@@ -52,7 +54,7 @@ def saved_status(state, entry=None):
         if entry:
             qualifications, audits, active = [], [], []
             for identity, membership in _entry_receipts(db, entry):
-                proof = publisher.verdict(identity)
+                proof = publisher.status_verdict(identity)
                 candidate = dict(structure=proof["binding"]["structure"], audit_id=identity,
                                  assignment=proof["binding"]["assignment"],
                                  origin=proof["supporting_proposal"]["origin"],
@@ -69,13 +71,20 @@ def saved_status(state, entry=None):
 
 
 def _entry_receipts(db, entry):
-    return db.execute("""SELECT v.id, CASE
+    cursor = 0
+    while True:
+        page = db.execute("""SELECT v.rowid,v.id, CASE
             WHEN EXISTS(SELECT 1 FROM membership_events m WHERE m.verdict=v.id AND m.kind='withdrawal')
                 THEN 'withdrawn'
             WHEN NOT json_extract(v.result,'$.eligible') THEN 'failed'
             WHEN EXISTS(SELECT 1 FROM current_examples e WHERE e.verdict=v.id) THEN 'active'
             ELSE 'support' END
-        FROM recipient_verdicts v WHERE v.entry=? ORDER BY v.rowid""", (entry,))
+        FROM recipient_verdicts v WHERE v.entry=? AND v.rowid>? ORDER BY v.rowid LIMIT 64""",
+                          (entry, cursor)).fetchall()
+        for cursor, identity, membership in page:
+            yield identity, membership
+        if len(page) < 64:
+            break
 
 
 def _rebuild_selection(proof):
@@ -210,6 +219,26 @@ class NoValidRecoveryPoint(ValueError):
     """Every publication in the requested generation range was absent or damaged."""
 
 
+_reads = ContextVar("recovery_authenticated_files", default=None)
+
+
+@contextmanager
+def verified_files(*, timing=None):
+    """Reuse byte checks only while the caller holds one immutable cut."""
+    if _reads.get() is not None:
+        yield
+        return
+    token = _reads.set(({}, timing))
+    try:
+        yield
+    finally:
+        _reads.reset(token)
+
+
+def _stamp(st):
+    return st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size, st.st_nlink
+
+
 class RecoveryPoints:
     """Publish the application bundle and the single writer's database together.
 
@@ -229,12 +258,130 @@ class RecoveryPoints:
         self.range_fault = lambda point: None
         # A rejected head still reserves its number, but cannot be the parent.
         self.head = None
+        self.rejected = []
         self.evidence = None
+        self._validated = {}
 
     @staticmethod
     def digest(path):
+        active = _reads.get()
+        if active is None:
+            with path.open("rb") as f:
+                return hashlib.file_digest(f, "sha256").hexdigest()
+        cache, timing = active
+        key = _stamp(path.stat())
+        if key in cache:
+            return cache[key]
         with path.open("rb") as f:
-            return hashlib.file_digest(f, "sha256").hexdigest()
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+            if key != _stamp(os.fstat(f.fileno())) or key != _stamp(path.stat()):
+                raise ValueError("changed recovery asset during verification")
+        if timing is not None and timing.enabled:
+            timing.counters["verified_file_bytes"] += key[4]
+            timing.counters["verified_files"] += 1
+        cache[key] = digest
+        return digest
+
+    @property
+    def receipt(self):
+        return self.root.parent / "recovery-generation"
+
+    def _watermark(self):
+        if self.receipt.is_symlink():
+            raise ValueError("indirect recovery generation, repair the publication")
+        try:
+            raw = self.receipt.read_bytes()
+        except FileNotFoundError:
+            return None
+        if raw.startswith(b"{"):
+            # The first marker waits at this name immediately before
+            # publication. Its presence proves that rename did not happen.
+            try:
+                row = self._parse_marker(raw, 1)
+                if row["parent"] is None and self.receipt.stat().st_nlink == 1:
+                    return 0
+            except (ValueError, KeyError, TypeError):
+                pass
+        if not re.fullmatch(rb"published/v1 [0-9]{16}\n", raw):
+            raise ValueError("invalid recovery generation, repair the publication")
+        return int(raw.split()[1])
+
+    def _remember(self, number):
+        """A zero is written before the first tail can exist. Advance only
+        after the marker is durable, independently of the recovery tree.
+        """
+        directory = self.root.parent
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as stream:
+            stream.write(f"published/v1 {number:016d}\n".encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(Path(stream.name), self.receipt)
+        fsync_directory(directory)
+
+    def has_publication(self):
+        """Read-only check. Never infer a new study from silence."""
+        if self._records():
+            return True
+        generation = self._watermark()
+        directory = self.root.parent
+        evidence = any((directory / name).exists() for name in ("migration.json", "history"))
+        tail = any((directory / ("current.sqlite" + s)).exists() for s in ("", "-wal", "-shm", "-journal"))
+        objects = list(self.root.iterdir()) if self.root.exists() else []
+        if (generation or evidence or generation is None and (objects or tail)
+                or any(p.name.endswith(".commit") or re.match(r"[0-9]{16}-", p.name) for p in objects)):
+            raise ValueError("published recovery markers missing or malformed, repair from the stopped backup")
+        return False
+
+    def initialized(self):
+        """Establish a durable first-start cut under the publisher lock."""
+        if not self.has_publication():
+            if self._watermark() is None:
+                self._remember(0)
+            return False
+        latest = int(self._records()[0].name[:16])
+        if latest > (self._watermark() or 0):
+            self._remember(latest)
+        self._sweep_restore()
+        try:
+            with checkpoint_pages.pin(self.root, exclusive=True):
+                checkpoint_pages.sweep_scratch(self.root, remove=True)
+        except BlockingIOError:
+            pass  # A reader may still be materializing one of these images.
+        except (OSError, ValueError) as error:
+            print(f"Recovery scratch cleanup deferred ({error})", file=sys.stderr)
+        return True
+
+    def _sweep_restore(self):
+        directory = self.root.parent
+        for owner in directory.iterdir():
+            if not re.fullmatch(r"\.restoring-[0-9a-f]{16}\.owner", owner.name):
+                continue
+            receipt = owner.lstat()
+            if owner.is_symlink() or not owner.is_file() or receipt.st_nlink != 1:
+                continue
+            path = owner.with_suffix("")
+            if path.is_symlink():
+                continue
+            # A crash after the atomic install can leave just its receipt.
+            # In that case only the receipt, never current.sqlite, is stale.
+            installed = not path.exists()
+            if installed:
+                path = directory / "current.sqlite"
+            if path.is_symlink() or not path.is_file():
+                continue
+            info = path.stat()
+            expected = f"restore/v1 {info.st_dev} {info.st_ino}\n".encode()
+            if (owner.read_bytes() == expected and info.st_nlink == 1 and _stamp(info) == _stamp(path.lstat())
+                    and _stamp(receipt) == _stamp(owner.lstat())):
+                if not installed:
+                    path.unlink()
+                if _stamp(receipt) == _stamp(owner.lstat()):
+                    owner.unlink()
+                fsync_directory(directory)
+
+    def next_generation(self):
+        records = self._records()
+        return max(self._watermark() or 0, int(records[0].name[:16]) if records else 0) + 1
 
     def _records(self, *, strict=False):
         if self.root.is_symlink():
@@ -252,17 +399,45 @@ class RecoveryPoints:
         except FileNotFoundError:
             return []
 
-    def _install(self, path):
-        with self.timing.span("bundle_fsync"), path.open("rb") as stream:
-            os.fsync(stream.fileno())
+    def _install(self, path, *, record=None, field=None, head=None):
         with self.timing.span("bundle_hash"):
             key = self.digest(path)
-            dest = self.root / key
-            if dest.is_symlink() or dest.exists() and self.digest(dest) != key:
+            replica = bool(head and head[field] == key and not head.get(field + "_replica"))
+            if replica:
+                record[field + "_replica"] = True
+            dest = self.root / (key + ".replica" if replica else key)
+            if dest.is_symlink() or dest.exists() and (dest.stat().st_nlink != 1 or self.digest(dest) != key):
                 raise ValueError("conflicting checkpoint object")
             if not dest.exists():
+                checkpoint_pages.claim(path, dest, key)
+                with self.timing.span("bundle_fsync"), path.open("rb") as stream:
+                    os.fsync(stream.fileno())
                 os.replace(path, dest)
         return key
+
+    def work_path(self, row):
+        return self.root / (row["work"] + (".replica" if row.get("work_replica") else ""))
+
+    def prompt_paths(self, row):
+        """The authenticated catalog identity and its exact visible inputs."""
+        from .matching import read_projection
+
+        prompts = self.root.parent / "prompts"
+        config = row["inputs"]["configuration"]
+        if prompts.is_symlink():
+            raise ValueError("redirected catalog projection")
+        projection = read_projection(prompts, expected=config["snapshot"])
+        visible = config["visible"]
+        if (projection["visible"] != visible["projection"]
+                or not re.fullmatch("[0-9a-f]{64}", visible["digest"])
+                or json.loads((prompts / "ranges.json").read_bytes()) != visible):
+            raise ValueError("incompatible catalog projection")
+        paths = [prompts / name for name in (visible["projection"], visible["digest"],
+                                               "projection.json", "ranges.json")]
+        if (any(path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1 for path in paths)
+                or self.digest(paths[1]) != visible["digest"]):
+            raise ValueError("indirect or changed catalog projection")
+        return paths
 
     def learner_path(self, row):
         """The digest authenticates the same serialized bytes in either physical slot."""
@@ -280,13 +455,18 @@ class RecoveryPoints:
             raise ValueError("changed recovery learner")
         if target.is_symlink():
             raise ValueError("indirect learner replica")
-        if target.exists() and not source.samefile(target) and self.digest(target) == key:
-            return
+        if target.exists():
+            if target.stat().st_nlink != 1 or source.samefile(target):
+                raise ValueError("indirect learner replica")
+            if self.digest(target) == key:
+                return
+            raise ValueError("conflicting recovery learner, repair from the stopped backup")
         # Use an independent write, never a hard link or copy-on-write clone.
         # Repair a missing or damaged alternate only from verified bytes.
         pending = staging / "replica"
         with source.open("rb") as reader, pending.open("xb") as writer:
             shutil.copyfileobj(reader, writer, 1 << 20)
+            checkpoint_pages.claim(pending, target, key)
             writer.flush()
             os.fsync(writer.fileno())
             if self.timing.enabled:
@@ -312,10 +492,19 @@ class RecoveryPoints:
         if db.in_transaction:
             raise RuntimeError("cannot checkpoint a partially published slice")
         ensure_durable_directory(self.root)
-        records = self._records()
-        n = int(records[0].name[:16]) + 1 if records else 1
+        n = self.next_generation()
         parent = [self.head["generation"], self.head["work"]] if self.head else None
+        if n > 1 and not parent:
+            raise ValueError("restore the existing checkpoint before saving")
         record = dict(format=1, generation=n, parent=parent, inputs=manifest)
+        if parent and parent[0] + 1 < n:
+            # Keep all rejected names and reserve their numbers permanently.
+            # The marker records why this writer resumed on a different parent.
+            reasons = dict(self.rejected)
+            if n > parent[0] + 1_000_000:
+                raise ValueError("implausible missing generation range, repair the publication")
+            record["rejected"] = [[g, reasons.get(g, "missing recovery marker")]
+                                  for g in range(parent[0]+1, n)]
         if summary is not None:
             record["summary"] = json.loads(json.dumps(summary, allow_nan=False))
         from .training_snapshot import step_coverage
@@ -327,10 +516,9 @@ class RecoveryPoints:
         elif self.head and "step_history" in self.head:
             raise ValueError("lost learning step history")
         version = (summary or {}).get("model_version")
-        observer = bundle.get("bundle", {}).get("random_proposals") or {}
-        report = (summary or {}).get("random_proposals") or {}
-        if ("template_method" in observer or "template_variety" in observer
-                or "estimated_canonical_submissions" in report or "variety" in report):
+        observer = bundle.get("bundle", {}).get("random_proposals")
+        report = (summary or {}).get("random_proposals")
+        if observer is not None or report is not None:
             from .novelty import Novelty
 
             Novelty.restore(observer, report)
@@ -341,6 +529,7 @@ class RecoveryPoints:
             staging = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=self.root)))
             split = self.split or self.head and "ranges" in self.head
             stack.enter_context(checkpoint_pages.pin(self.root))
+            stack.enter_context(verified_files(timing=self.timing))
             if self.evidence is not None or self.head and "evidence" in self.head:
                 from .evidence_snapshots import pair
 
@@ -368,26 +557,33 @@ class RecoveryPoints:
                     record["work"], record["ranges"] = checkpoint_pages.freeze(
                         staging/"work", self.root, slot, self.range_workers, self.range_fault, timing=self.timing)
             else:
-                record["work"] = self._install(staging / "work")
+                record["work"] = self._install(staging / "work", record=record, field="work", head=self.head)
             # Old archives with an embedded summary need a one-time rewrite.
             if reuse_learner and self.head and "summary" in self.head:
                 record["learner"] = self.head["learner"]
+                with self.timing.span("bundle_replica"):
+                    self._pair_learner(record, staging)
             else:
                 path = staging / "learner"
                 with self.timing.span("serialize_bundle"):
                     torch.save(bundle, path)
                 if self.timing.enabled:
                     self.timing.counters["bundle_written_bytes"] += path.stat().st_size
-                record["learner"] = self._install(path)
-            if self.head and self.head["learner"] == record["learner"]:
-                with self.timing.span("bundle_replica"):
-                    self._pair_learner(record, staging)
+                record["learner"] = self._install(path, record=record, field="learner", head=self.head)
             if summary is not None and (model := bundle["bundle"].get("learner")) is not None:
                 with self.timing.span("compact_weights"):
                     if self.head and self.head["learner"] == record["learner"] and "compact_weights_sha256" in self.head:
                         record["compact_weights_sha256"] = self.head["compact_weights_sha256"]
                     else:
                         record["compact_weights_sha256"] = compact_weights_digest(model)
+            with self.timing.span("verify_new"):
+                dependencies = self._verify_new(record) or {}
+            if self.head:
+                with self.timing.span("verify_fallback"):
+                    previous = self._retained_pair(self.head["generation"], require_learner=True,
+                                                   dependencies=dependencies)
+                    if previous != self.head:
+                        raise ValueError("changed fallback checkpoint")
             with self.timing.span("rotate"):
                 if split:
                     self.range_fault("before_rotation")
@@ -405,58 +601,150 @@ class RecoveryPoints:
                 fsync_directory(self.root)
                 if split:
                     self.range_fault("marker_synced")
+                if dependencies and any(_stamp(p.lstat()) != stamp for p, stamp in dependencies.items()):
+                    raise ValueError("changed verified checkpoint before publication")
+                if n == 1:
+                    # Consume the first-start proof in the very same rename
+                    # that publishes the first commit. A crash just afterwards
+                    # cannot leave a zero watermark authorizing a fresh start.
+                    os.replace(marker, self.receipt)
+                    fsync_directory(self.root.parent)
+                    marker = self.receipt
                 os.replace(marker, self.root / name)
                 fsync_directory(self.root)
+                self._remember(n)
+                fsync_directory(self.root)
             self.head = record
+            self._remember_validation(record)
         # Never upgrade a reader's shared lock in place. Recheck the whole
         # inventory after taking the exclusive lock on this side of commit.
         if retire:
             try:
                 with self.timing.span("retire"), checkpoint_pages.pin(self.root, exclusive=True):
                     history = self.history()
-                    if history[-1][1] != record:
-                        raise ValueError("changed recovery head")
-                    self._retire(history, set(retire))
+                    if any(self.forked(row) for _, row in history):
+                        raise ValueError("fallback history requires explicit complete cleanup")
+                    if (history[-1][1] != record
+                            or any(_stamp(p.lstat()) != stamp for p, stamp in dependencies.items())):
+                        raise ValueError("changed recovery pair")
+                    self._retire(history, retire)
             except self._damaged as exc:
                 print(f"Checkpoint cleanup deferred ({exc})", file=sys.stderr)
         return record
 
+    def _verify_new(self, row):
+        """Publication is mandatory verification. Only reclamation may defer."""
+        from . import evidence_snapshots
+
+        if self.head:
+            if self._parent(row, self._records()) != self.head:
+                raise ValueError("changed recovery parent")
+            if (self.learner_path(row) == self.learner_path(self.head)
+                    or "ranges" not in row and self.work_path(row) == self.work_path(self.head)):
+                raise ValueError("dependent recovery pair")
+        paths = self.work_paths(row) + [self.learner_path(row)]
+        files = {p: _stamp(p.lstat()) for p in paths}
+        with checkpoint_pages.readable(self.work_path(row), header=row.get("ranges")) as image:
+            if self.digest(image) != row["work"]:
+                raise ValueError("corrupt work segment")
+            saved = self._load_learner(row)
+            with closing(_native.Store(image, readonly=True, immutable=True)) as db:
+                if "evidence" in row:
+                    with evidence_snapshots.open_installed(db, self.root, row) as reader:
+                        evidence_snapshots.verify_imported(db, reader.report, row, self.head, self)
+                        evidence_snapshots.recheck(reader, files)
+                elif db.execute("SELECT 1 FROM sqlite_schema WHERE name='evidence_session'").fetchone():
+                    raise ValueError("missing checkpoint evidence reference")
+                self._verify_image(db, row, saved, self.head, None)
+        return files
+
+    def _remember_validation(self, row):
+        # In-memory only, scoped to the one exclusive publisher session. A
+        # resumed writer must earn this receipt through normal restore first.
+        n = row["generation"]
+        self._validated[n] = hashlib.sha256(encode(row)).digest()
+        while len(self._validated) > 2:
+            del self._validated[min(self._validated)]
+
+    def _retained_pair(self, generation, *, require_learner, dependencies=None):
+        """Reprove the exact bytes previously validated by this same writer.
+
+        Never substitute another marker, learner or replica. Rehash every
+        physical dependency in this cut. An unknown cut needs full SQL checks.
+        """
+        from .evidence_snapshots import open_installed, recheck
+
+        if generation not in self._validated:
+            row = self.record(generation, require_learner=require_learner)[0]
+            if not require_learner:
+                return row
+            self._remember_validation(row)
+        markers = self._records()
+        selected = [p for p in markers if int(p.name[:16]) == generation]
+        if len(selected) != 1:
+            raise ValueError("missing or ambiguous fallback marker")
+        row = self._marker(selected[0])
+        if self._validated[generation] != hashlib.sha256(encode(row)).digest():
+            raise ValueError("changed fallback checkpoint")
+        if dependencies is not None:
+            for path in [selected[0], self.learner_path(row), *self.work_paths(row)]:
+                dependencies[path] = _stamp(path.lstat())
+        if require_learner:
+            path = self.learner_path(row)
+            if path.is_symlink() or path.stat().st_nlink != 1 or self.digest(path) != row["learner"]:
+                raise ValueError("changed fallback learner")
+        with checkpoint_pages.readable(self.work_path(row), header=row.get("ranges")) as image:
+            if self.digest(image) != row["work"]:
+                raise ValueError("changed fallback work segment")
+            if "evidence" in row:
+                with (closing(_native.Store(image, readonly=True, immutable=True)) as db,
+                      open_installed(db, self.root, row) as reader):
+                    if dependencies is not None:
+                        recheck(reader, dependencies)
+        return row
+
     def _compact(self, record, staging):
         """Prepare replacements, retaining two verified standalone pairs."""
-        retire = []
-        if not self.head or not self.head.get("parent"):
+        retire = {}
+        if not self.head or not self.head.get("parent") or self.profile_only():
             return retire
         try:
             generation, work = self.head["parent"]
             with self.timing.span("verify_prior"):
-                prior, _ = self.record(generation, require_learner=False)
+                prior = self._retained_pair(generation, require_learner=False)
             if prior["work"] != work:
                 raise ValueError("changed checkpoint ancestry")
-            # Prove that the new pair and its fallback are both readable
-            # before making any predecessor dependent on shared ranges.
-            with self.timing.span("verify_fallback"):
-                previous, _ = self.record(self.head["generation"])
-            if previous != self.head:
-                raise ValueError("changed fallback checkpoint")
-            with self.timing.span("verify_new"):
-                learner = self._load_learner(record)
-                with (checkpoint_pages.readable(self.root/record["work"], header=record.get("ranges")) as frozen,
-                      closing(_native.Store(frozen, readonly=True, immutable=True)) as image):
-                    self._verify_image(image, record, learner, self.head, None)
+            # A fork can have other unrepaired dependencies. Defer all
+            # reclamation on it to an explicit complete cleanup walk.
+            if self.forked(record) or self.forked(self.head):
+                raise ValueError("fallback history requires explicit complete cleanup")
             if "ranges" not in prior and work not in (self.head["work"], record["work"]):
-                path = self.root / work
-                with self.timing.span("archive_ranges"):
-                    if checkpoint_pages.archive(path, retire=False, workers=self.range_workers, timing=self.timing):
-                        retire.append(path)
+                path = self.work_path(prior)
+                if path.is_file():
+                    retire[path] = self._replacement(prior, path, staging)
             old = self.learner_path(prior)
             if (old not in (self.learner_path(self.head), self.learner_path(record))
                     and "compact_weights_sha256" in prior and old.is_file()):
-                self._export_model(prior, staging)
-                retire.append(old)
+                retire[old] = self._replacement(prior, old, staging)
         except self._damaged as exc:
             print(f"Kept historical checkpoint assets ({exc})", file=sys.stderr)
-            return []
+            return {}
         return retire
+
+    def _replacement(self, row, path, staging):
+        if not (stamp := checkpoint_pages.owned(path)):
+            raise ValueError("unowned recovery asset")
+        if path == self.work_path(row):
+            previous = self.root / row["parent"][1] if row.get("parent") else None
+            with self.timing.span("archive_ranges"):
+                proof = checkpoint_pages.archive(path, retire=False, workers=self.range_workers,
+                                                 timing=self.timing, base=previous)
+        else:
+            self._export_model(row, staging)
+            compact = self._compact_path(row)
+            proof = {compact: _stamp(compact.stat())}
+        proof[path] = stamp
+        return proof
 
     def _export_model(self, row, staging):
         """The publication pins the exact tensor digest before any rotation."""
@@ -487,7 +775,7 @@ class RecoveryPoints:
     def _read_compact(row, path):
         from .learning import model_compatibility
 
-        if path.is_symlink():
+        if path.is_symlink() or path.stat().st_nlink != 1:
             raise ValueError("indirect scoring model")
         model = torch.load(path, map_location="cpu", weights_only=True)
         if model["format"] != 1 or model["compatibility"] != model_compatibility():
@@ -499,7 +787,7 @@ class RecoveryPoints:
     def _load_learner(self, row, *, restoring=False):
         path = self.learner_path(row)
         with self.timing.span("bundle_checks") if restoring else nullcontext():
-            if path.is_symlink() or self.digest(path) != row["learner"]:
+            if path.is_symlink() or path.stat().st_nlink != 1 or self.digest(path) != row["learner"]:
                 raise ValueError("corrupt learner segment")
             if restoring and self.timing.enabled:
                 self.timing.counters["recovery_bundle_bytes"] += path.stat().st_size
@@ -531,14 +819,15 @@ class RecoveryPoints:
                 raise ValueError("invalid catalog cursor")
         return saved
 
-    def _check_training(self, db, row, saved, projection=None):
+    def _check_training(self, db, row, saved, projection=None, *, staged=False):
         from . import matching, novelty
         from .run import SearchRestore
 
         bundle, summary = saved["bundle"], saved["summary"]
-        persisted = json.loads(db.execute("SELECT summary FROM training_status").fetchone()[0])
-        if json.loads(json.dumps(summary)) != persisted:
-            raise ValueError("inconsistent recovery summaries")
+        if not staged:
+            persisted = json.loads(db.execute("SELECT summary FROM training_status").fetchone()[0])
+            if json.loads(json.dumps(summary)) != persisted:
+                raise ValueError("inconsistent recovery summaries")
         config = row["inputs"]["configuration"]
         snapshot_id, epoch, membership = db.execute(
             "SELECT snapshot,epoch,generation FROM discovery_epoch").fetchone()
@@ -606,18 +895,22 @@ class RecoveryPoints:
         raw = path.read_bytes()
         if hashlib.sha256(raw).hexdigest() != path.stem[17:]:
             raise ValueError("commit digest")
+        return self._parse_marker(raw, int(path.stem[:16]))
+
+    def _parse_marker(self, raw, generation):
         row = json.loads(raw)
         if type(row["format"]) is int and row["format"] > 1:
             raise RecoveryUnavailable("unsupported recovery format, use its producing revision")
         if (type(row["format"]) is not int or row["format"] != 1 or type(row["generation"]) is not int
-                or row["generation"] <= 0 or row["generation"] != int(path.stem[:16])):
+                or row["generation"] <= 0 or row["generation"] != generation):
             raise ValueError("invalid recovery point")
         self._check_inputs(row["inputs"])
         if (("ranges" in row) != ("tail" in row)
                 or "ranges" in row and not isinstance(row["ranges"], dict)):
             raise ValueError("invalid recovery ranges")
-        if "learner_replica" in row and row["learner_replica"] is not True:
-            raise ValueError("invalid learner replica slot")
+        for field in ("learner_replica", "work_replica"):
+            if field in row and (row[field] is not True or field == "work_replica" and "ranges" in row):
+                raise ValueError("invalid recovery replica slot")
         for name in ("work", "learner"):
             if not re.fullmatch("[0-9a-f]{64}", row[name]):
                 raise ValueError(f"invalid {name} address")
@@ -625,7 +918,7 @@ class RecoveryPoints:
 
     def work_paths(self, row):
         """Enumerate in logical order. Repeated ranges denote repeated bytes."""
-        work = self.root / row["work"]
+        work = self.work_path(row)
         if "ranges" in row:
             return list(checkpoint_pages.segments(work, header=row["ranges"]))
         if work.is_symlink():
@@ -633,91 +926,291 @@ class RecoveryPoints:
         return [work] if work.is_file() else list(checkpoint_pages.segments(work))
 
     def history(self):
-        """Only a complete, linear publication can authorize retirement or repack."""
+        """Complete physical inventory in publication order, including repaired forks.
+
+        Generation numbers are never reused. A fallback's child names its
+        actual parent. Rejected markers and objects remain obligations until
+        restored from backup. A selected profile alone has no deletion rights.
+        """
+        if self.profile_only():
+            raise ValueError("incomplete profile clone cannot authorize retirement or portable export")
         markers = self._records(strict=True)
-        if not markers or int(markers[0].name[:16]) != len(markers):
-            raise ValueError("incomplete recovery inventory")
-        rows, previous = [], None
+        if (not markers or int(markers[0].name[:16]) != len(markers)
+                or (self._watermark() or 0) > len(markers)):
+            raise ValueError("incomplete recovery inventory, repair missing or duplicate markers from backup")
+        rows = []
         for n, marker in enumerate(reversed(markers), 1):
             row = self._marker(marker)
-            if row["generation"] != n or row.get("parent") != previous:
+            parent = row.get("parent")
+            if (row["generation"] != n or n == 1 and parent is not None
+                    or n > 1 and (not parent or not 0 < parent[0] < n
+                                 or rows[parent[0]-1][1]["work"] != parent[1])):
                 raise ValueError("incomplete recovery ancestry")
-            previous = [n, row["work"]]
+            if "rejected" in row:
+                skipped = row["rejected"]
+                if (not self.forked(row) or not isinstance(skipped, list)
+                        or len(skipped) != n-parent[0]-1
+                        or any(g != ordinal or not isinstance(reason, str)
+                               for ordinal, (g, reason) in enumerate(skipped, parent[0]+1))):
+                    raise ValueError("incomplete recovery rejection history, repair from backup")
             rows.append((marker, row))
         return rows
 
-    def _retire(self, history, pending=None):
-        """Release a superseded copy only after its replacement is readable."""
-        recent = [row for _, row in history[-2:]]
-        keep = {self.learner_path(row) for _, row in history if "compact_weights_sha256" not in row}
-        for row in recent:
-            keep.add(self.learner_path(row))
-            keep.update(self.work_paths(row))
-        retire = set()
-        for _, row in history[:-2]:
-            image = self.root / row["work"]
-            learner = self.learner_path(row)
-            if ("ranges" not in row and image not in keep and image.is_file()
-                    and (pending is None or image in pending)
-                    and (self.root / "pages" / (row["work"] + ".json")).exists()):
-                checkpoint_pages.materialize(image)
-                retire.add(image)
-            if (learner not in keep and learner.is_file() and (pending is None or learner in pending)
-                    and self._compact_path(row).exists()):
-                self._read_compact(row, self._compact_path(row))
-                retire.add(learner)
-        if pending is not None and retire != pending:
+    @staticmethod
+    def forked(row):
+        # Older writers kept the exact parent but did not persist a reason
+        # for bypassing a generation. All skipped commits still have to pass
+        # the complete history check before any retirement or export.
+        return row.get("parent") is not None and row["parent"][0]+1 != row["generation"]
+
+    def profile_only(self):
+        flag = self.root.parent / ".profile-clone"
+        return flag.exists() or flag.is_symlink()
+
+    @staticmethod
+    def _recent(history):
+        head = history[-1][1]
+        recent = {head["generation"]}
+        if head.get("parent"):
+            recent.add(head["parent"][0])
+        return recent
+
+    def _retire(self, history, pending, report=None):
+        """Unlink only verified, unchanged, superseded copies in the owned tree."""
+        recent = self._recent(history)
+        keep = set()
+        for _, row in history:
+            if row["generation"] in recent or "compact_weights_sha256" not in row:
+                keep.add(self.learner_path(row))
+            if row["generation"] in recent:
+                keep.update(self.work_paths(row))
+        if not keep.isdisjoint(pending):
             raise ValueError("changed recovery inventory")
-        removed = 0
+        for assets in pending.values():
+            if any(_stamp(path.lstat()) != stamp for path, stamp in assets.items()):
+                raise ValueError("changed replacement after verification")
         try:
-            for path in retire:
-                removed += path.stat().st_size
-                path.unlink()
+            for path, assets in pending.items():
+                if any(_stamp(item.lstat()) != stamp for item, stamp in assets.items()):
+                    raise ValueError("changed recovery replacement")
+                self._unlink(path, assets[path], report)
         finally:
             fsync_directory(self.root)
-        return removed
 
-    def verified_history(self):
-        """Verify an entire pinned inventory for cleanup or portable export.
+    @staticmethod
+    def _unlink(path, stamp, report):
+        stat = path.stat()
+        try:
+            checkpoint_pages.remove_owned(path, stamp)
+        finally:
+            # An interrupted cleanup may fail after an unlink already took
+            # effect. Count only names observed absent, including on retry.
+            if report is not None:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    report["removed_files"] += 1
+                    report["removed_bytes"] += stat.st_size
+                    report["removed_allocated_bytes"] += stat.st_blocks * 512
 
-        The caller holds a shared or exclusive pin over the whole walk. Do
-        not reacquire it per generation while holding an exclusive lock.
+    def dependencies(self, *, verify=False, allow_shared=False):
+        """Return all markers and physical dependencies under the caller's pin.
+
+        An estimate uses the head's authenticated inventory for each bound
+        replica. Only the verified walk can authorize copying or retirement.
         """
+        from . import evidence_snapshots
+
         history = self.history()
-        keep, recent = set(), set()
-        for i, (_, expected) in enumerate(reversed(history)):
-            with self._select(expected["generation"], require_learner=i < 2, _pinned=True) as verified:
-                row, publisher, _, _ = verified
-                if row != expected:
-                    raise ValueError("changed recovery inventory")
+        recent = self._recent(history)
+        keep, protected, inventories = set(), set(), {}
+        head_report = None
+        with verified_files(timing=self.timing):
+            for marker, row in reversed(history):
+                n = row["generation"]
+                paired = n in recent
                 paths = self.work_paths(row)
+                score = self.learner_path(row) if paired else self.scoring_path(row)
+                paths.append(score)
+                ref = row.get("evidence")
+                key = (ref["slot"], ref["digest"]) if ref else None
+                if verify:
+                    # The marker and parent have already been authenticated in
+                    # this walk. Never rescan a 60k-file directory per marker.
+                    parent = history[row["parent"][0]-1][1] if row["parent"] else None
+                    with self._select(n, require_learner=paired, _pinned=True,
+                                      _cut=(marker, row, parent), _inventories=inventories) as selected:
+                        _, publisher, _, _ = selected
+                        if not paired:
+                            if score == self.learner_path(row):
+                                self._load_learner(row)
+                            else:
+                                self._read_compact(row, score)
+                        if ref and key not in inventories:
+                            publisher.evidence.verify()
+                            inventories[key] = publisher.evidence
+                            paths.extend(item[0] for item in publisher.evidence.groups.files.values())
+                elif ref and key not in inventories:
+                    if head_report is None:
+                        with self.publication(n) as (_, publisher):
+                            head_report = publisher.evidence.report
+                    if hashlib.sha256(encode(head_report)).hexdigest() != ref["digest"]:
+                        raise ValueError("changed installed evidence inventory")
+                    inventories[key] = None
+                    paths.extend(evidence_snapshots._paths(self.root, head_report, ref["slot"]).values())
+                if paired:
+                    shared = protected.intersection(paths)
+                    if (shared and not (allow_shared and "ranges" not in row and shared == {self.work_path(row)})
+                            or any(path.stat().st_nlink != 1 for path in paths)):
+                        raise ValueError("expected independent recovery checkpoints, repack to repair legacy sharing")
+                    protected.update(paths)
+                keep.add(marker)
                 keep.update(paths)
-                if publisher.evidence is not None:
-                    publisher.evidence.verify()
-                    paths.extend(path for path, *_ in publisher.evidence.groups.files.values())
-                learner = self.learner_path(row)
-                if i < 2:
-                    paths.append(learner)
-                    if not recent.isdisjoint(paths) or any(path.stat().st_nlink != 1 for path in paths):
-                        raise ValueError("expected independent recovery checkpoints")
-                    recent.update(paths)
-                elif learner.exists():
-                    self._load_learner(row)
-                else:
-                    self._read_compact(row, self.scoring_path(row))
-        if history != self.history():
-            raise ValueError("changed recovery inventory")
+            if verify:
+                for reader in inventories.values():
+                    evidence_snapshots.recheck(reader)
+                if history != self.history():
+                    raise ValueError("changed recovery inventory")
         return history, keep
 
-    def cleanup(self):
-        """Incomplete profile clones, damaged assets and readers all defer cleanup."""
+    def verified_history(self, *, allow_shared=False):
+        """Verify a complete portable inventory under the caller's read or exclusive pin."""
+        return self.dependencies(verify=True, allow_shared=allow_shared)
+
+    def _candidates(self, history):
+        recent = self._recent(history)
+        keep_learners = {self.learner_path(row) for _, row in history
+                         if row["generation"] in recent or "compact_weights_sha256" not in row}
+        keep_work = {row["work"] for _, row in history if row["generation"] in recent}
+        seen = set()
+        for _, row in history:
+            if row["generation"] in recent:
+                continue
+            paths = []
+            if "ranges" not in row and row["work"] not in keep_work:
+                paths.append(self.work_path(row))
+            if self.learner_path(row) not in keep_learners:
+                paths.append(self.learner_path(row))
+            for path in paths:
+                if path not in seen and path.exists():
+                    seen.add(path)
+                    yield row, path
+
+    def _cache_report(self, report):
+        """Observe cache pressure without opening a writer or evicting any rows."""
+        from .evaluation import CurrentArchive
+
+        root = self.root.parent
+        for path in root.iterdir():
+            if path.is_symlink() or not path.is_file():
+                continue
+            if path.name.startswith(("cache.sqlite", "executions.sqlite")):
+                report["cache_allocated_bytes"] += path.stat().st_blocks * 512
+            if path.name.startswith(".restoring-"):
+                report["scratch_allocated_bytes"] += path.stat().st_blocks * 512
+        cache = root / "executions.sqlite"
+        if not cache.exists():
+            return
         try:
-            with checkpoint_pages.pin(self.root, exclusive=True):
+            with closing(_native.Store(cache, readonly=True, immutable=True)) as db:
+                size, owners, idle = db.execute("""SELECT bytes,
+                        (SELECT count(*) FROM owners), (SELECT count(*) FROM idle)
+                        FROM usage WHERE singleton=1""").fetchone()
+                report["execution_cache"] = dict(
+                    logical_bytes=size, owners=owners, idle=idle, target_bytes=CurrentArchive.execution_target,
+                    overage_bytes=max(0, size - CurrentArchive.execution_target))
+        except self._damaged as exc:
+            # A disposable cache with a pending WAL cannot serve as an
+            # immutable observation. Its contents never grant delete rights.
+            report["execution_cache"] = dict(unavailable=str(exc))
+
+    def cleanup_report(self, *, apply=False):
+        """Inspect deferred work, or retry only positively owned retirements."""
+        report = dict(status="complete" if apply else "inspection", reasons=[], expected_allocated_bytes=0,
+                      removed_bytes=0, removed_allocated_bytes=0, removed_files=0, sqlite_free_pages=0,
+                      staged_allocated_bytes=0, cache_allocated_bytes=0, scratch_allocated_bytes=0,
+                      unowned_allocated_bytes=0, remaining_allocated_bytes=0, rewritten=0,
+                      live_allocated_bytes=0, created_allocated_bytes=0, cache_recomputations=0,
+                      inventory_complete=False, retained=[])
+        try:
+            with checkpoint_pages.pin(self.root, exclusive=True), verified_files(timing=self.timing):
                 history, keep = self.verified_history()
-                reclaimed = checkpoint_pages.reclaim(self.root, keep) if "ranges" in history[-1][1] else 0
-                return reclaimed + self._retire(history)
-        except self._damaged:
-            return None
+                report["generations"] = len(history)
+                report["fallbacks"] = [
+                    dict(generation=row["generation"], parent=row["parent"][0],
+                         rejected=row.get("rejected"), reasons_recorded="rejected" in row)
+                    for _, row in history if self.forked(row)]
+                candidates = {}
+                for row, path in self._candidates(history):
+                    stamp = checkpoint_pages.owned(path)
+                    if not stamp:
+                        report["unowned_allocated_bytes"] += path.stat().st_blocks * 512
+                        continue
+                    candidates[path] = row, stamp
+                orphans = checkpoint_pages.orphans(self.root, keep, report)
+                for path in self.root.iterdir():
+                    if path in keep or path.name == "pages" or path.is_symlink():
+                        continue
+                    if path.is_dir():
+                        report["staged_allocated_bytes"] += checkpoint_pages.staged_bytes(path)
+                        continue
+                    if re.fullmatch(r"[0-9a-f]{64}(?:\.replica)?", path.name):
+                        if stamp := checkpoint_pages.owned(path):
+                            orphans[path] = stamp
+                        else:
+                            report["unowned_allocated_bytes"] += path.stat().st_blocks*512
+                self._cache_report(report)
+                report["scratch_allocated_bytes"] += checkpoint_pages.sweep_scratch(self.root, remove=False)
+                report["expected_allocated_bytes"] = sum(
+                    path.stat().st_blocks*512 for path in {*orphans, *candidates})
+                report["live_allocated_bytes"] = sum(path.stat().st_blocks*512 for path in keep)
+                report["inventory_complete"] = True
+                if apply:
+                    with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                        pending = {}
+                        for path, (row, stamp) in candidates.items():
+                            if stamp != _stamp(path.lstat()):
+                                raise ValueError("changed retirement candidate")
+                            if path == self.work_path(row):
+                                outputs = [self.root / "pages" / (row["work"] + suffix)
+                                           for suffix in (".pack", ".idx", ".json")]
+                            else:
+                                outputs = [self._compact_path(row)]
+                            absent = [p for p in outputs if not p.exists()]
+                            pending[path] = self._replacement(row, path, Path(tmp))
+                            report["created_allocated_bytes"] += sum(
+                                p.stat().st_blocks*512 for p in absent if p in pending[path])
+                            report["rewritten"] += 1
+                    if history != self.history():
+                        raise ValueError("changed recovery inventory")
+                    self._retire(history, pending, report)
+                    try:
+                        for path, stamp in orphans.items():
+                            self._unlink(path, stamp, report)
+                    finally:
+                        for directory in {p.parent for p in orphans}:
+                            fsync_directory(directory)
+        except self._damaged as exc:
+            report["status"] = "deferred"
+            report["reasons"].append("reader or publisher holds a pin" if isinstance(exc, BlockingIOError)
+                                     else f"{exc}. Repair the exact damaged assets from backup before retrying.")
+        report["remaining_allocated_bytes"] = (
+            report["expected_allocated_bytes"] - report["removed_allocated_bytes"]
+            + report["staged_allocated_bytes"] + report["unowned_allocated_bytes"]
+            + report["scratch_allocated_bytes"])
+        report["net_reclaimed_allocated_bytes"] = report["removed_allocated_bytes"] - report["created_allocated_bytes"]
+        if report["unowned_allocated_bytes"]:
+            report["retained"].append("unknown file ownership")
+        if report["staged_allocated_bytes"]:
+            report["retained"].append("unverified staging files")
+        if report["scratch_allocated_bytes"]:
+            report["retained"].append("scratch files are checked on exclusive publisher startup")
+        return report
+
+    def cleanup(self):
+        """Compatibility wrapper for the measurement harness."""
+        result = self.cleanup_report(apply=True)
+        return result["removed_bytes"] if result["status"] == "complete" else None
 
     def _parent(self, row, markers):
         if row.get("parent") is None:
@@ -745,10 +1238,14 @@ class RecoveryPoints:
             raise
         if parent["work"] != digest:
             raise ValueError("changed recovery parent")
-        for asset in ("ranges", "evidence"):
-            if asset in parent and (asset not in row or parent[asset]["slot"] == row[asset]["slot"]):
-                raise ValueError("recovery generations must use independent replicas")
+        self._independent(row, parent)
         return parent
+
+    @staticmethod
+    def _independent(row, parent):
+        for asset in ("ranges", "evidence"):
+            if parent and asset in parent and (asset not in row or parent[asset]["slot"] == row[asset]["slot"]):
+                raise ValueError("recovery generations must use independent replicas")
 
     def _verify_image(self, db, row, saved, parent, projection):
         from .publication import Publisher
@@ -776,13 +1273,23 @@ class RecoveryPoints:
 
     @contextmanager
     def _select(self, generation=None, *, require_learner=True, restoring=False, expected=None, projection=None,
-                _pinned=False):
+                _pinned=False, _cut=None, _inventories=None):
         """Keep the verified immutable image open until its reader or installer finishes."""
         from .allocation import PolicyChange
 
+        if not _pinned:
+            if not self.root.exists():
+                raise NoValidRecoveryPoint("no valid recovery point")
+            with checkpoint_pages.pin(self.root), verified_files(timing=self.timing):
+                with self._select(generation, require_learner=require_learner, restoring=restoring,
+                                  expected=expected, projection=projection, _pinned=True) as verified:
+                    yield verified
+            return
         reasons = []
-        markers = self._records()
+        markers = [_cut[0]] if _cut else self._records()
         numbers = Counter(int(p.name[:16]) for p in markers)
+        if not _cut and generation is None and (latest := self._watermark()) and latest not in numbers:
+            reasons.append((latest, "missing recovery marker"))
         for path in markers:
             n = int(path.name[:16])
             if generation is not None and generation != n:
@@ -793,15 +1300,15 @@ class RecoveryPoints:
                 continue
             with ExitStack() as stack:
                 try:
-                    row = self._marker(path)
+                    row = _cut[1] if _cut else self._marker(path)
                     if expected is not None and row["inputs"]["configuration"] != expected:
                         raise RecoveryUnavailable("checkpoint configuration or catalog changed")
-                    parent = self._parent(row, markers)
-                    if not _pinned:
-                        stack.enter_context(checkpoint_pages.pin(self.root))
-                    work = self.root / row["work"]
+                    parent = _cut[2] if _cut else self._parent(row, markers)
+                    if _cut:
+                        self._independent(row, parent)
+                    work = self.work_path(row)
                     if ("ranges" not in row and not work.is_file()
-                            and not (self.root / "pages" / (work.name + ".json")).is_file()):
+                            and not (self.root / "pages" / (row["work"] + ".json")).is_file()):
                         raise ValueError("missing work segment")
                     image = stack.enter_context(checkpoint_pages.readable(work, header=row.get("ranges")))
                     if self.digest(image) != row["work"]:
@@ -813,7 +1320,8 @@ class RecoveryPoints:
                     if "evidence" in row:
                         from .evidence_snapshots import open_installed
 
-                        publisher.evidence = stack.enter_context(open_installed(source, self.root, row))
+                        publisher.evidence = stack.enter_context(open_installed(
+                            source, self.root, row, inventories=_inventories))
                     elif source.execute("SELECT 1 FROM sqlite_schema WHERE name='evidence_session'").fetchone():
                         raise ValueError("missing checkpoint evidence reference")
                 except (torch.OutOfMemoryError, torch.AcceleratorError, RecoveryUnavailable, PolicyChange):
@@ -842,7 +1350,7 @@ class RecoveryPoints:
             return []
         from .evidence_snapshots import open_installed
 
-        with checkpoint_pages.readable(self.root / row["work"], header=row.get("ranges")) as image:
+        with checkpoint_pages.readable(self.work_path(row), header=row.get("ranges")) as image:
             if self.digest(image) != row["work"]:
                 raise ValueError("corrupt work segment")
             with closing(_native.Store(image, readonly=True, immutable=True)) as db:
@@ -901,8 +1409,9 @@ class RecoveryPoints:
                 summary.update(timed_summary(summary, summary["elapsed_seconds"]))
         return summary
 
-    def restore(self, db, expected, *, projection=None):
-        with self._select(restoring=True, expected=expected, projection=projection) as (row, owner, reasons, saved):
+    def restore(self, db, expected, *, projection=None, generation=None):
+        with self._select(generation, restoring=True, expected=expected,
+                          projection=projection) as (row, owner, reasons, saved):
             db.restore_from(owner.db)
             if owner.evidence is not None:
                 # Preserve the verified paths and stamps but start with a
@@ -913,6 +1422,8 @@ class RecoveryPoints:
         if "summary" in saved:
             self.reconcile_clock(row, saved["summary"])
         self.head = row
+        self._remember_validation(row)
+        self.rejected = reasons
         return row, saved, reasons
 
 

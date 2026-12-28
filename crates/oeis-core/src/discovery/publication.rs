@@ -183,22 +183,42 @@ fn activate(
                     .map_err(sqlite_error)?;
             (true, active, active, incumbent)
         } else {
-            cached(db,"
-        SELECT EXISTS(SELECT 1 FROM membership_events m JOIN recipient_verdicts v ON v.id=m.verdict WHERE v.entry=?1 AND m.kind='first_historical'),
-               EXISTS(SELECT 1 FROM membership_events m JOIN recipient_verdicts v ON v.id=m.verdict WHERE v.entry=?1 AND m.kind='first_current'),
-               EXISTS(SELECT 1 FROM current_examples WHERE entry=?1),
-               (SELECT verdict FROM current_examples WHERE entry=?1 AND structure=?2)")?
-        .query_row([entry.as_str(),structure],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(sqlite_error)?
+            // Each entry is inserted into learning_entries at its first
+            // current offer and survives withdrawal. No scan of earlier
+            // verdicts is needed to distinguish restoration from first use.
+            let (current, active, incumbent) = cached(
+                db,
+                "
+                SELECT EXISTS(SELECT 1 FROM learning_entries WHERE entry=?1),
+                       EXISTS(SELECT 1 FROM current_examples WHERE entry=?1),
+                       (SELECT verdict FROM current_examples WHERE entry=?1 AND structure=?2)",
+            )?
+            .query_row([entry.as_str(), structure], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(sqlite_error)?;
+            (false, current, active, incumbent)
         };
-    // Re-attested discoveries predate this rebuild, even before the audit
-    // rows are flushed and indexed. Only new discoveries need a lookup.
-    if !historical && matches!(admission, Admission::Ordinary { has_history: true }) {
-        historical = cached(
-            db,
-            "SELECT 1 FROM historical_audits WHERE entry=? AND representative LIMIT 1",
-        )?
-        .exists([entry])
-        .map_err(sqlite_error)?;
+    // Re-attestations cannot create a first historical discovery. On
+    // ordinary admission, seek the original representative first. An entry
+    // absent from both indexes has no earlier membership to inspect.
+    if let Admission::Ordinary { has_history } = admission {
+        historical = has_history
+            && cached(
+                db,
+                "SELECT 1 FROM historical_audits WHERE entry=? AND representative LIMIT 1",
+            )?
+            .exists([entry])
+            .map_err(sqlite_error)?;
+        if !historical && current {
+            historical = cached(
+                db,
+                "SELECT 1 FROM membership_events m JOIN recipient_verdicts v ON v.id=m.verdict
+                 WHERE v.entry=? AND m.kind='first_historical' LIMIT 1",
+            )?
+            .exists([entry])
+            .map_err(sqlite_error)?;
+        }
     }
     // Offer and withdrawal maintain one current example per supported
     // (entry, structure) in this transaction. Other structures for the same

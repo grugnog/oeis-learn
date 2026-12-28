@@ -86,7 +86,11 @@ def score_model(state, generation):
 def _score_model(state, generation):
     torch.set_num_threads(1)
     points = RecoveryPoints(state)
-    record, _ = points.record(generation, require_learner=False)
+    with points._select(generation, require_learner=False) as (record, _, _, _):
+        return _score_pinned(points, record)
+
+
+def _score_pinned(points, record):
     learner, weight_digest, status = points.scoring_model(record)
     if learner is None:
         raise ValueError("generation has no published learner")

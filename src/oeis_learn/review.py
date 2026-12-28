@@ -7,10 +7,11 @@ import sqlite3
 import time
 from uuid import uuid4
 
-from . import _native, checkpoint_pages, matching, rewrite_failures
+from . import _native, matching, rewrite_failures
 from .compact import publication_transaction
 from .evaluation import CurrentArchive, address, group_payload, pack
 from .obligations import WorkPressure
+from .migration_io import locked_directory
 from .state import RecoveryPoints, RecoveryUnavailable
 from .tested import encode
 
@@ -21,14 +22,34 @@ REPAIRS = "original-rechecks"
 EMPTY = (0, 0, 0, 0)
 
 
+class _Mailbox(sqlite3.Connection):
+    """Hold a shared directory lock even before requests.sqlite exists."""
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            self.locks.close()
+
+
 def controls(root):
-    db = sqlite3.connect(Path(root) / "requests.sqlite", isolation_level=None)
-    db.executescript("""
+    with ExitStack() as locks:
+        locks.enter_context(locked_directory(root, shared=True))
+        path = Path(root) / "requests.sqlite"
+        if path.is_symlink() or path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+            raise ValueError("indirect review mailbox")
+        db = sqlite3.connect(path, isolation_level=None, factory=_Mailbox)
+        db.locks = locks.pop_all()
+    try:
+        db.executescript("""
         CREATE TABLE IF NOT EXISTS requests(
             id TEXT PRIMARY KEY, catalog TEXT, snapshot TEXT, operation TEXT, scope TEXT, requested TEXT,
             workers INTEGER, budget INTEGER, created REAL, report TEXT);
         CREATE TABLE IF NOT EXISTS request_scope(id TEXT PRIMARY KEY, generation INTEGER, digest TEXT, through TEXT);
     """)
+    except BaseException:
+        db.close()
+        raise
     db.row_factory = sqlite3.Row
     return db
 
@@ -68,16 +89,14 @@ def preview(state, catalog, operation):
     if operation not in OPERATIONS:
         raise ValueError("unknown review operation")
     points = RecoveryPoints(state)
-    saved, warnings = points.record()
     snapshot = matching.read_projection(Path(state) / "prompts")
     root = Path(catalog)
-    if (snapshot["revision"] != _native.CatalogReader(str(root)).revision
-            or snapshot["inventory"] != matching._digest(root / "inventory.sqlite")
-            or snapshot["snapshot"] != saved["inputs"]["configuration"]["snapshot"]):
-        raise ValueError("activate this catalog before reviewing it")
-    with (checkpoint_pages.pin(points.root),
-          checkpoint_pages.readable(points.root / saved["work"], header=saved.get("ranges")) as image,
-          closing(_native.Store(image, readonly=True, immutable=True)) as db):
+    with points._select() as (saved, publisher, warnings, _):
+        if (snapshot["revision"] != _native.CatalogReader(str(root)).revision
+                or snapshot["inventory"] != matching._digest(root / "inventory.sqlite")
+                or snapshot["snapshot"] != saved["inputs"]["configuration"]["snapshot"]):
+            raise ValueError("activate this catalog before reviewing it")
+        db = publisher.db
         available = unavailable = 0
         epoch, = db.execute("SELECT epoch FROM discovery_epoch").fetchone()
         identity = review_identity(saved["inputs"]["configuration"], epoch, operation)
@@ -118,31 +137,26 @@ def _scope_available(session, identity, generation, digest, through):
         return False
     points = session.points
     try:
-        pin, _ = points.record(generation, require_learner=False)
-        if digest != _scope_digest(pin, identity, through):
-            return False
         # A mailbox digest is reproducible by any writer of that database.
         # Bind the entire requested cut to the actual rows of the sealed image.
-        with (checkpoint_pages.pin(points.root),
-              checkpoint_pages.readable(points.root / pin["work"], header=pin.get("ranges")) as image,
-              closing(_native.Store(image, readonly=True, immutable=True)) as source):
-            if tuple(through) != watermark(source):
+        with points._select(generation, require_learner=False) as (pin, publisher, _, _):
+            if digest != _scope_digest(pin, identity, through) or tuple(through) != watermark(publisher.db):
                 return False
-        # Recovery can skip a damaged generation, then reuse its rowids
-        # under a higher generation. Follow content-addressed parents only.
-        current, work = points.head["generation"], points.head["work"]
-        for marker in points._records():
-            if current == generation:
-                return work == pin["work"]
-            if int(marker.name[:16]) != current:
-                continue
-            row = points._marker(marker)
-            if row["work"] != work:
-                return False
-            parent, work = row["parent"]
-            if not generation <= parent < current:
-                return False
-            current = parent
+            # Recovery can skip a damaged generation, then reuse its rowids
+            # under a higher generation. Follow content-addressed parents only.
+            current, work = points.head["generation"], points.head["work"]
+            for marker in points._records():
+                if current == generation:
+                    return work == pin["work"]
+                if int(marker.name[:16]) != current:
+                    continue
+                row = points._marker(marker)
+                if row["work"] != work:
+                    return False
+                parent, work = row["parent"]
+                if not generation <= parent < current:
+                    return False
+                current = parent
     except RecoveryUnavailable:
         raise
     except (ValueError, KeyError, TypeError, FileNotFoundError):
@@ -164,10 +178,9 @@ def command(action, state, *, catalog=None, operation="both", scope="once", iden
         return preview(state, catalog, operation)
     if not Path(state).is_dir():
         raise ValueError("unknown training state")
-    if action == "start":
-        inputs = preview(state, catalog, operation)
     with closing(controls(state)) as db:
         if action == "start":
+            inputs = preview(state, catalog, operation)
             identity = uuid4().hex
             request(db, identity, catalog, inputs["snapshot"], operation, scope,
                     1 if workers is None else workers, 64 << 20 if budget is None else budget, inputs=inputs)
@@ -255,12 +268,10 @@ def checkpoint(session):
 def committed_status(root, row):
     """The control database is a mailbox. Recover reports from the sealed pair."""
     points = RecoveryPoints(root)
-    if not points._records():
+    if not points.has_publication():
         return status(dict(row, report=None))
-    saved, warnings = points.record()
-    with (checkpoint_pages.pin(points.root),
-          checkpoint_pages.readable(points.root / saved["work"], header=saved.get("ranges")) as image,
-          closing(_native.Store(image, readonly=True, immutable=True)) as db):
+    with points._select() as (saved, publisher, warnings, _):
+        db = publisher.db
         result = status(dict(row, report=None))
         if exists(db, "review_jobs"):
             result.update(summary(db, row) or {})

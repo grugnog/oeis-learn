@@ -127,6 +127,13 @@ class Guard:
                                             reserve=max((free + 9)//10, 2*outstanding, reserve), roles=[])
             self.volumes[device]["roles"].append(role)
 
+    def protect(self, **writes):
+        """Raise the floor for an indivisible image, spool, pack or sort run."""
+        for role, size in writes.items():
+            volume = self.volumes[self.devices[role]]
+            volume["outstanding"] = max(volume.get("outstanding", 0), size)
+            volume["reserve"] = max(volume["reserve"], 2*size)
+
     def check(self, phase, needs):
         by_device = coexist(self.devices, {phase: needs})
         for device, amounts in by_device.items():
@@ -215,9 +222,19 @@ def blockers(source):
                 n, = source.db.execute(f"SELECT count(*) FROM {table}").fetchone()
                 if n:
                     result[f"drain_{table}"] = n
-    for row in (source.bundle.get("loop_pool") or {}).get("records", ()):
-        if row[-1] or row[-2] is not None:
-            result["drain_loop_probes"] += 1
+    for stage, job in source.bundle.get("pending_search", {}).get("jobs", ()):
+        if job.get("compare_rewrites") or job.get("rewrite_fallback") is not None:
+            result["drain_rewrite_comparisons"] += 1
+        if stage not in ("fast", "solver", "visible", "admit", "cross_admit"):
+            result[f"drain_{stage}"] += 1
+    loops = getattr(source, "loop_probes", None)
+    if loops is not None:
+        pending = loops["waiting"] + loops["dispatched"]
+        if pending and not loops["retired"]:
+            result["drain_loop_probes"] = pending
+    elif source.bundle.get("loop_pool"):
+        # Never retire a queue that was not authenticated by the format-6 reader.
+        result["drain_loop_probes"] = max(1, len(source.bundle["loop_pool"]["records"]))
     return dict(result)
 
 
@@ -271,7 +288,15 @@ def _sample(source, width=32, *, scratch_dir=None, compact=False, prior=None):
             total, = db.execute("SELECT count(*) FROM clean_events WHERE generation<=?", (generation,)).fetchone()
         else:
             total = prior["events"]
-        keys = window_ids(db, "clean_events", width)
+        keys = set(window_ids(db, "clean_events", width))
+        # Add generation endpoints with two indexed seeks, including sparse
+        # tails between the global windows. This is still not a random survey.
+        if total > len(keys):
+            for n in range(1, generation+1):
+                for order in ("ASC", "DESC"):
+                    keys.update(r[0] for r in db.execute(f"""SELECT rowid FROM clean_events
+                        INDEXED BY clean_event_order WHERE generation=? ORDER BY rowid {order} LIMIT 1""", (n,)))
+        keys = sorted(keys)
         for key in keys:
             row = db.execute("""SELECT e.generation,e.entry,e.representative,length(CAST(e.extra AS BLOB)),
                     r.stop_reason,e.result,p.structure,p.wasm,p.assignment,p.literals,p.target,r.prompt,r.verdict
@@ -318,7 +343,11 @@ def _sample(source, width=32, *, scratch_dir=None, compact=False, prior=None):
             entries[entry] += 1
             strata[f"{gen}/{reason}/{representative}/{size.bit_length()}"] += 1
     dry = {} if compact else _dry_audit(rows, scratch_dir)
-    return dict(events=total, sampled=len(rows), distinct_layouts=len(layouts) if not source.publisher else None,
+    coverage = dict(total_generations=generation, remaining_events=total-len(rows),
+                    method="sparse rowid windows" if source.publisher else "rowid windows and generation endpoints",
+                    generations_seen=None if source.publisher else len({k.split("/")[0] for k in strata}),
+                    largest_unseen=None, population_bound=None)
+    return dict(events=total, coverage=coverage, sampled=len(rows), distinct_layouts=len(layouts) if not source.publisher else None,
                 sampled_results=len(results) if not source.publisher else None,
                 max_result_fanout=max(results.values(), default=0),
                 unknown_layouts=unknown_layouts, strata=dict(strata), expanded_history_bytes=lineage,
@@ -414,6 +443,13 @@ def _segments(events, groups, shards, width, shard_groups, block_size):
             + allocated(events-full*width*shard_groups, groups-full*shard_groups))
 
 
+def installation_bytes(*, rollback, working, prompts, other, recovery, stage):
+    """One retained source, one live image, one independent recovery and the reviewed stage."""
+    installed = rollback + working + prompts + other + recovery
+    return dict(rollback=rollback, working=working, prompts=prompts, other=other, recovery=recovery,
+                stage=stage, installed=installed, after_install=installed+stage)
+
+
 def compact_scenario(layout, *, events, results, templates, rollback, learner, prompts,
                      rows=128, shard_groups=2, block_size=4096, low_sharing=False, group_rows=None):
     """Conditional format-6 sizing from counts and file sizes, without opening any files.
@@ -450,30 +486,40 @@ def compact_scenario(layout, *, events, results, templates, rollback, learner, p
     other = 81_920 + manifest
     recovery = image + segments + learner + marker
     stage = recovery + prompts + manifest
-    installed = rollback + working + prompts + other + recovery
+    sizes.update(installation_bytes(rollback=rollback, working=working, prompts=prompts,
+                                    other=other, recovery=recovery, stage=stage))
+    installed = sizes["installed"]
     both = 2*recovery + 106_496
     saved = installed - recovery + both + 106_496 + 180_224
     journal = (2 if low_sharing else 1)*image
-    sizes.update(image=image, segments=segments, working=working, learner=learner, prompts=prompts,
-                 marker=marker, manifest=manifest, other=other, stage=stage, rollback=rollback, recovery=recovery,
-                 both_recoveries=both, installed=installed, after_install=stage+installed,
-                 after_save=stage+saved, journal=journal)
+    from .checkpoint_pages import archive_bound, ARCHIVE_FILES
+    archive = archive_bound(image)
+    sizes.update(image=image, segments=segments, learner=learner, marker=marker, manifest=manifest,
+                 both_recoveries=both, after_save=stage+saved, journal=journal,
+                 retirement_pack_limit=archive, later_packs="additional, per retired generation",
+                 membership_scratch=unique*256)
+    # Count the two recovery slots, the reviewed stage and a temporary
+    # segment, plus receipts, rank workspace, packs and directory entries.
+    file_counts = dict(through_save=3*shards+64, rotation=3*shards+64+ARCHIVE_FILES,
+                       per_retired_generation=ARCHIVE_FILES, bounded=False)
     # Retain the resumable image and its shards until sealing the private
     # copy. During backup a private spool holds the reviewed bundle. The
     # installation rename and checkpoint promotion do not duplicate files.
-    rotation = saved + image + learner + journal
+    rotation = saved + image + learner + journal + archive
     phases = dict(
         source_load=dict(python_temp=learner),
         rebuild=dict(preview=image+segments+prompts+journal, temp=image),
         index=dict(preview=2*(image+segments)+prompts+journal, temp=2*image),
-        seal=dict(preview=image+segments, stage=stage),
+        final_copy=dict(preview=2*(image+segments)+prompts+journal+2*manifest),
+        membership=dict(preview=2*(image+segments)+prompts+sizes["membership_scratch"]+journal),
+        seal=dict(preview=image+segments+manifest, stage=stage),
         backup=dict(stage=stage, work=working+prompts+other+learner+recovery+journal),
         rollback_copy=dict(stage=stage, work=installed),
         restore=dict(stage=stage, work=installed+image, temp=image, python_temp=image),
         next_save=dict(stage=stage, work=saved+journal),
         rotation=dict(stage=stage, work=rotation),
         maintenance=dict(stage=stage, work=rotation+image+learner, python_temp=image))
-    return dict(layout=layout, status="unknown", events=events, result_rows=results, results=unique,
+    return dict(layout=layout, status="unknown", files=file_counts, events=events, result_rows=results, results=unique,
                 templates=templates, low_sharing=low_sharing, reuse_extrapolated=extrapolated,
                 rows=rows, shard_groups=shard_groups,
                 group_rows=width, groups=groups, last_group_rows=events-(groups-1)*width if groups else 0,
@@ -608,6 +654,7 @@ def assess(source, catalog, guard, *, staged, hours=24, layout=None, rows=None, 
                                transition_bytes=receipt)
     learner = learner_size(source) + (registers if source.converted else 0) + receipt
     inventory = (catalog / "inventory.sqlite").stat().st_size
+    guard.protect(python_temp=learner)
     margins = {device: min(v["initial_free"], available(guard.paths[device])) - v["reserve"]
                for device, v in guard.volumes.items()}
     # Only the mandatory rollback copy supplies a lower bound for the
@@ -695,7 +742,8 @@ def assess(source, catalog, guard, *, staged, hours=24, layout=None, rows=None, 
                 policy=evidence.ORIGINAL_POLICY,
                 counts={key: source.summary.get(key) for key in ("model_version", "verified_structures",
                         "sequences_solved", "elapsed_seconds", "discovery_events")},
-                blockers=blocked, deferred=["prompt compatibility", "repair availability", "verified install"],
+                blockers=blocked, loop_probes=getattr(source, "loop_probes", None),
+                deferred=["prompt compatibility", "repair availability", "verified install"],
                 advice="drain outstanding work or cancel review requests and save again" if blocked else None,
                 sample=sample, seconds=time.monotonic()-start, rollback_bytes=rollback,
                 assets=assets, image_bytes=images, **details,

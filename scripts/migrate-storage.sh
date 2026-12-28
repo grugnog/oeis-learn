@@ -6,10 +6,15 @@ source "$(dirname -- "$0")/storage-runtime.sh"
 
 args=()
 fresh=0
+retirement=()
+if [[ ${1:-} == --retire-loop-probes && ( ${2:-} == --preflight || ${2:-} == --prepare-if-ready ) ]]; then
+    retirement=("$1")
+    shift
+fi
 if [[ $# == 1 && $1 == --preflight ]] || [[ $# == 2 && $1 == --prepare-if-ready && $2 =~ ^[0-9a-f]{64}$ ]]; then
     fresh=1
     action=${1#--}
-    args=("${@:2}")
+    args=("${@:2}" "${retirement[@]}")
     root=$(realpath -e -- "${OEIS_STORAGE_ROOT:-$HOME}")
 elif [[ $# == 2 && $1 == --prepare ]] || [[ $# == 3 && $1 == --apply && $3 =~ ^[0-9a-f]{64}$ ]]; then
     action=${1#--}
@@ -21,7 +26,7 @@ elif [[ $# == 2 && $1 == --prepare ]] || [[ $# == 3 && $1 == --apply && $3 =~ ^[
         exit 2
     fi
 else
-    echo "Usage: $0 --preflight | --prepare-if-ready REHEARSAL_SHA256 | --prepare DIRECTORY | --apply DIRECTORY REVIEWED_DIGEST" >&2
+    echo "Usage: $0 [--retire-loop-probes] --preflight | [--retire-loop-probes] --prepare-if-ready REHEARSAL_SHA256 | --prepare DIRECTORY | --apply DIRECTORY REVIEWED_DIGEST" >&2
     exit 2
 fi
 if [[ ! -d $root || ! -w $root || $root == *[,$'\n\r']* || ! ${OEIS_RESERVE_BYTES:-0} =~ ^[0-9]+$ ]]; then
@@ -43,6 +48,7 @@ fi
 exec 8<"$work/operator.lock"
 flock -n 8 || { echo "A migration operation is already running in $work" >&2; exit 1; }
 
+driver_digest=$(python3 -B "$(dirname -- "$0")/storage_runtime.py" --digest)
 tags=(oeis-learn:storage-comparison)
 target=(--target storage-comparison)
 storage_image
@@ -52,7 +58,7 @@ status=0
 podman run --rm --init --network=none --userns=keep-id --workdir /opt/oeis-learn \
     --mount "type=bind,src=$state,dst=/source,readonly" \
     --mount "type=bind,src=$catalog,dst=/catalog,readonly" \
-    --mount "type=bind,src=$repo/scripts,dst=/opt/oeis-learn/scripts,readonly" \
+    -e "OEIS_DRIVER_DIGEST=$driver_digest" \
     --mount "type=bind,src=$work,dst=/out" \
     -e HOME=/tmp -e TMPDIR=/out/tmp -e SQLITE_TMPDIR=/out/tmp -e PYTHONDONTWRITEBYTECODE=1 \
     -e OMP_NUM_THREADS=1 -e MKL_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 -e RAYON_NUM_THREADS=1 -e PYTHONHASHSEED=0 \
@@ -60,7 +66,7 @@ podman run --rm --init --network=none --userns=keep-id --workdir /opt/oeis-learn
     -e "OEIS_RESERVE_BYTES=${OEIS_RESERVE_BYTES:-0}" \
     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=sha256:$image" \
     --entrypoint python3 "$image" -u -m scripts.migrate_storage "$action" "${args[@]}" 2>&1 |
-    tee "$log" | python3 -B "$repo/scripts/storage_workstation.py" "$work" --migration-display "$action" || status=$?
+    tee "$log" | python3 -B "$repo/scripts/storage_runtime.py" "$work" "$action" || status=$?
 if (( fresh )); then
     if [[ ! -f $work/review.zip ]]; then
         if (( status == 0 )); then status=1; fi

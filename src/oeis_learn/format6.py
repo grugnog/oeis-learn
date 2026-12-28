@@ -13,7 +13,7 @@ from decimal import Decimal
 
 import torch
 
-from ._native import migration_indices_increase as increasing_indices
+from ._native import EVIDENCE_BYTES, migration_indices_increase as increasing_indices
 from .qualification import encode, integer_key
 
 MAGIC = b"OEISLEARN\0"
@@ -34,25 +34,31 @@ def check_format(db):
 
 
 def read_assets(db, key, guests):
-    rule = db.execute("SELECT guest,payload FROM rules WHERE id=?", (key,)).fetchone()
+    # Reject impossible values inside SQLite before copying them through
+    # the Python boundary. The guest is one complete evidence object.
+    rule = db.execute("""SELECT guest,payload FROM rules
+                         WHERE id=? AND length(guest)=64""", (key,)).fetchone()
     if rule is None:
         raise ValueError("missing archived rule")
     guest_id, payload = rule
     if hashlib.sha256((guest_id + payload).encode()).hexdigest() != key:
         raise ValueError("archived rule digest mismatch")
     if guest_id not in guests:
-        guest = db.execute("SELECT bytes FROM guests WHERE id=?", (guest_id,)).fetchone()
+        guest = db.execute("SELECT bytes FROM guests WHERE id=? AND length(bytes)<=?",
+                           (guest_id, EVIDENCE_BYTES)).fetchone()
         if guest is None or hashlib.sha256(guest[0]).hexdigest() != guest_id:
             raise ValueError("missing or changed archived guest")
         guests[guest_id] = guest[0]
     return json.loads(payload), guests[guest_id], guest_id
 
 
-def publication(db):
-    """Authenticate the head. Earlier saves stay with the producing revision."""
-    check_format(db)
+def publication(db, generation=None):
+    """Check the producing publication identity before loading its scoring material."""
+    if generation is None:
+        check_format(db)
+        generation = int(db.execute("SELECT value FROM info WHERE key='head'").fetchone()[0])
     row = db.execute("""SELECT id,bundle,digest,summary,counts FROM generations
-        WHERE summary IS NOT NULL AND id=CAST((SELECT value FROM info WHERE key='head') AS INTEGER)""").fetchone()
+        WHERE summary IS NOT NULL AND id=?""", (generation,)).fetchone()
     if row is None:
         raise ValueError("no completed publication to migrate")
     generation, bundle, digest, raw, counts = row
@@ -133,6 +139,8 @@ def validate_order(db, generation, bundle):
 
 def check_manifests(db, generation):
     previous = ""
+    if db.execute("SELECT count(*) FROM qualification_manifests").fetchone() != (generation,):
+        raise ValueError("missing qualification generation receipt")
     for number, recorded in db.execute(
         "SELECT generation,digest FROM qualification_manifests WHERE generation<=? ORDER BY generation",
         (generation,),
@@ -242,14 +250,15 @@ def validate_members(db, generation):
 FIELDS = ("assignment", "literals", "target", "prompt", "qualification")
 
 # Read the actual IDs in event order. LEFT JOIN keeps a broken reference visible.
-DIRECT_EVENTS = """SELECT e.id,e.generation,e.entry,e.representative,e.extra,p.rule,
+_EVENT = """SELECT e.id,e.generation,e.entry,e.representative,e.extra,p.rule,
     p.structure,p.wasm,p.assignment,p.literals,p.target,r.prompt,r.verdict,
     r.entry,r.band,r.held_out,r.stop_reason,m.generation,m.entry,m.structure,s.digest
-    FROM clean_events e INDEXED BY clean_event_order
+    FROM clean_events e{index}
     LEFT JOIN clean_results r ON r.id=e.result LEFT JOIN clean_programs p ON p.id=r.program
     LEFT JOIN discovery_members m ON e.representative=1 AND m.audit_id=e.id AND m.generation<=?
     LEFT JOIN evidence_seals s ON (s.revision,s.entry,s.structure)=(?,m.entry,m.structure)
-    WHERE e.generation<=? ORDER BY e.generation,e.rowid"""
+    WHERE e.generation<=?"""
+DIRECT_EVENTS = _EVENT.format(index=" INDEXED BY clean_event_order") + " ORDER BY e.generation,e.rowid"
 
 
 class DirectReader:
@@ -268,11 +277,25 @@ class DirectReader:
         self.validated = {}
         self.rules = {}
         self.guests = {}
+        self.asset_bytes = 0
 
     def assets(self, key):
-        if key not in self.rules:
-            self.rules[key] = read_assets(self.db, key, self.guests)
-        return self.rules[key]
+        if key in self.rules:
+            return self.rules[key]
+        assets = read_assets(self.db, key, self.guests)
+        rules, guest, guest_id = assets
+        # Both caches hold references to guest bytes. Evict them together,
+        # charging a shared guest conservatively to each distinct rule.
+        cost = len(encode(rules)) + len(guest)
+        if self.asset_bytes + cost > EVIDENCE_BYTES or len(self.rules) >= 128:
+            self.rules.clear()
+            self.guests.clear()
+            self.asset_bytes = 0
+        if cost <= EVIDENCE_BYTES:
+            self.asset_bytes += cost
+            self.rules[key] = assets
+            self.guests[guest_id] = guest
+        return assets
 
     def prefetch(self, rows, *, resolved=None):
         # Bound retained payload, even for workloads with no sharing. At most
@@ -359,6 +382,87 @@ class DirectReader:
             if row[20] != hashlib.sha256(encode(fields).encode()).hexdigest():
                 raise ValueError("missing or changed archived evidence digest")
         return structure, payload
+
+
+LOOP_POLICY = "visible-loop/v2"
+
+
+def loop_inventory(db, bundle):
+    """Authenticate optional sampling state against the sealed, ordered winner snapshot.
+
+    The first discovery establishes membership. A later qualifying binding
+    can win the training slot without being the first discovery's audit.
+    """
+    import base64
+    import zlib
+
+    pool = bundle.get("loop_pool")
+    if pool is None:
+        return None
+    snapshot = bundle.get("training_snapshot")
+    if (not isinstance(pool, dict) or set(pool) != {"policy", "records"}
+            or pool["policy"] != LOOP_POLICY or not isinstance(pool["records"], list)
+            or not isinstance(snapshot, dict) or snapshot.get("generation") != bundle["generation"]
+            or snapshot.get("revision") != bundle["revision"]
+            or snapshot.get("policy", [])[:3] != [TRAINING_VERSION, POLICY, LOOP_POLICY]):
+        raise ValueError("unknown or unbound format-6 loop policy")
+    records = pool["records"]
+    by_key, positions = {}, {}
+    counts = dict(live=0, waiting=0, dispatched=0, consumed=0)
+    digest = hashlib.sha256(LOOP_POLICY.encode())
+    for row in records:
+        if not isinstance(row, list) or len(row) != 7:
+            raise ValueError("invalid loop record")
+        entry, structure, audit, signature, live, waiting, probe = row
+        if (not all(isinstance(v, str) for v in row[:4]) or "(loop " not in structure
+                or (entry, structure) in by_key or type(probe) is not bool
+                or any(x is not None and (type(x) is not int or x < 0) for x in (live, waiting))
+                or sum((live is not None, waiting is not None, probe)) > 1):
+            raise ValueError("invalid loop winner or position")
+        by_key[entry, structure] = row
+        for label, pos in (("live", live), ("waiting", waiting)):
+            if pos is not None:
+                positions.setdefault((entry, label), []).append(pos)
+                counts[label] += 1
+        counts["dispatched"] += probe
+        counts["consumed"] += not probe and live is None and waiting is None
+        digest.update(encode(row).encode() + b"\n")
+    if any(sorted(values) != list(range(len(values))) for values in positions.values()):
+        raise ValueError("invalid loop order")
+    # Seek by primary key. Never scan the admission log for every sampler row.
+    query = _EVENT.format(index="") + " AND e.id=?"
+    check = DirectReader(db, bundle["revision"])
+    ordered = {}
+    for block in snapshot["rows"]:
+        try:
+            rows = json.loads(zlib.decompress(base64.b64decode(block, validate=True)))
+        except (ValueError, zlib.error) as exc:
+            raise ValueError("invalid loop snapshot") from exc
+        for entry, structure, rank, *_ in rows:
+            order = ordered.setdefault(entry, [])
+            if "(loop " not in structure:
+                continue
+            record = by_key.pop((entry, structure), None)
+            if not record or record[2] != rank[-1]:
+                raise ValueError("unmatched loop snapshot winner")
+            order.append(record)
+            generation = bundle["generation"]
+            row = db.execute(query, (generation, bundle["revision"], generation, record[2])).fetchone()
+            if not row or row[2] != entry or not db.execute(
+                    "SELECT 1 FROM discovery_members WHERE entry=? AND structure=? AND generation<=?",
+                    (entry, structure, generation)).fetchone():
+                raise ValueError("missing loop winner membership")
+            check.prefetch([row])
+            original, data = check.read(row)
+            q = data["qualification"]
+            sig = [entry, structure, row[5], data["assignment"], data["prompt"], q["policy"]]
+            if (structure != original or not q["eligible"]
+                    or rank != [-q["matched"], len(data["target"]), encode(data["assignment"]), row[0]]
+                    or hashlib.sha256(encode(sig).encode()).hexdigest() != record[3]):
+                raise ValueError("incompatible loop witness binding")
+    if by_key or any(a != b for a, b in zip(records, (r for group in ordered.values() for r in group), strict=True)):
+        raise ValueError("changed loop record order")
+    return dict(policy=LOOP_POLICY, digest=digest.hexdigest(), **counts)
 
 
 class HistoryUnavailable(ValueError):

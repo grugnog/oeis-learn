@@ -36,6 +36,62 @@ fn weight(row: &Row) -> usize {
 }
 
 impl Cursor {
+    // Both images are independently content-pinned. Recompute the producer's
+    // order state from source keys while comparing every imported identity.
+    // Never resolve programs or materialize Python records for this prefix.
+    pub(super) fn skip(
+        &mut self,
+        source: &Connection,
+        cut: &Connection,
+        head: i64,
+        count: usize,
+    ) -> PyResult<()> {
+        let mut source_rows = source.prepare(
+           "SELECT id,generation,entry,representative,rowid FROM clean_events INDEXED BY clean_event_order
+            WHERE generation>0 AND generation<=? ORDER BY generation,rowid"
+        ).map_err(sqlite_error)?;
+        let mut saved = cut
+            .prepare(
+                "SELECT lower(hex(identity)),generation,entry,representative,ordinal
+            FROM audit_events NOT INDEXED ORDER BY ordinal",
+            )
+            .map_err(sqlite_error)?;
+        let mut src = source_rows.query([head]).map_err(sqlite_error)?;
+        let mut dst = saved.query([]).map_err(sqlite_error)?;
+        let bad = || PyValueError::new_err("changed migration source range");
+        for ordinal in 1..=count {
+            let a = src.next().map_err(sqlite_error)?.ok_or_else(bad)?;
+            let b = dst.next().map_err(sqlite_error)?.ok_or_else(bad)?;
+            for i in 0..4 {
+                if a.get_ref(i).map_err(sqlite_error)? != b.get_ref(i).map_err(sqlite_error)? {
+                    return Err(bad());
+                }
+            }
+            let identity = a
+                .get_ref(0)
+                .map_err(sqlite_error)?
+                .as_str()
+                .map_err(|_| bad())?;
+            let rep: i64 = a.get(3).map_err(sqlite_error)?;
+            if !matches!(rep, 0 | 1) || b.get::<_, usize>(4).map_err(sqlite_error)? != ordinal {
+                return Err(bad());
+            }
+            self.generation = a.get(1).map_err(sqlite_error)?;
+            self.through = a.get::<_, i64>(4).map_err(sqlite_error)?.checked_add(1);
+            self.record(identity, rep);
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, identity: &str, rep: i64) {
+        self.order = crate::catalog::hex_digest(&Sha256::digest(format!(
+            "{}/{}/{identity}/{rep}",
+            self.order, self.generation
+        )));
+        self.seen += 1;
+        self.representatives += rep as usize;
+    }
+
     pub(super) fn advance(
         &mut self,
         db: &Connection,
@@ -117,12 +173,7 @@ impl Cursor {
                     return Ok((events, objects));
                 }
                 budget -= need;
-                self.order = crate::catalog::hex_digest(&Sha256::digest(format!(
-                    "{}/{}/{identity}/{rep}",
-                    self.order, self.generation
-                )));
-                self.seen += 1;
-                self.representatives += rep as usize;
+                self.record(identity, rep);
                 events.push(event);
                 self.through = rowid.checked_add(1);
                 if self.through.is_none() {

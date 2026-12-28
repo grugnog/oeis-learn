@@ -1,18 +1,13 @@
 """Installed-layout comparisons on private inputs. The packer needs only host Python."""
 
 import argparse
-from collections import deque
-from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 from statistics import median
-import subprocess
-import sys
 import tempfile
-import threading
 import time
 import traceback
 import zipfile
@@ -242,13 +237,8 @@ def _forecast(cases, target=None, *, target_results=None, samples=None):
 
 
 def _build():
-    import pyarrow.parquet
-    from scripts import profile_storage
-
-    build = profile_storage.installed_build("cpu")
-    if os.getenv("OEIS_CODE_REVISION", build["revision"]) != build["revision"]:
-        raise ValueError("installed comparison wheel differs from checkout")
-    return dict(build=build, pyarrow=pyarrow.__version__, image=os.environ.get("OEIS_IMAGE_DIGEST"))
+    from scripts.storage_runtime import checked_build
+    return checked_build()
 
 
 def _comparison(output, root, state, catalog, size, held_out, rehearsal=False):
@@ -353,93 +343,12 @@ def compare(output, state, catalog, *, size=256, held_out=False, rehearsal=False
         raise
 
 
-def _monitor(output, case=None, command=None, env=None, *, migration=None):
-    """Show liveness for a local child or a container log piped through the host."""
-    started = time.monotonic()
-    stage = f"{case} | building fixture" if case else "Opening stopped format-6 comparison"
-    if migration:
-        stage = f"{migration} | opening stopped format-6 publication"
-    labels = (case+" ",) if case else ("Sampling ", "spread ", "reuse ")
-    stopped = threading.Event()
-    tail = deque(maxlen=12)
-
-    def status(detail=""):
-        elapsed = time.monotonic()-started
-        free = shutil.disk_usage(output).free/2**30
-        print(f"[{time.strftime('%H:%M:%S', time.gmtime())} UTC] {stage}{detail} | "
-              f"elapsed {elapsed:.0f}s, free {free:.1f} GiB", flush=True)
-
-    def heartbeat():
-        while not stopped.wait(60):
-            if child is None:
-                status()
-                continue
-            try:
-                cpu = process(child.pid)[-1]["cpu_s"]
-                status(f" | CPU {cpu:.0f}s")
-            except OSError:
-                status()
-
-    status()
-    with ExitStack() as stack:
-        child = log = None
-        stream = sys.stdin
-        if command is not None:
-            from scripts.profile_report import process
-            log = stack.enter_context((output/"progress.jsonl").open("a"))
-            child = stack.enter_context(subprocess.Popen(command, env=env, text=True,
-                                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
-            stream = child.stdout
-        timer = threading.Thread(target=heartbeat)
-        timer.start()
-        try:
-            for line in stream:
-                if line.startswith(labels):
-                    stage = line.strip()
-                    status()
-                    row = {}
-                else:
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        row = None
-                    if not isinstance(row, dict) or "phase" not in row:
-                        tail.append(line)
-                        print(line, end="", flush=True)
-                        continue
-                    if migration:
-                        stage = f"{migration} | {row['phase']}"
-                        for unit in ("events", "bytes", "entries"):
-                            if type(row.get(unit)) is int:
-                                stage += f" {row[unit]:,}"
-                                if row.get("total_" + unit):
-                                    stage += f"/{row['total_' + unit]:,}"
-                                stage += " " + unit
-                                if unit + "_per_s" in row:
-                                    stage += f", {row[unit + '_per_s']:,} {unit}/s"
-                                break
-                        if "phase_eta_s" in row:
-                            stage += f", ~{row['phase_eta_s']}s left in phase"
-                        if "last_committed_ordinal" in row:
-                            stage += f" | committed {row['last_committed_ordinal']:,}"
-                        status()
-                    elif type(row.get("events")) is int:
-                        detail = f" | {row['phase']} {row['events']:,}"
-                        if row.get("total_events"):
-                            detail += f"/{row['total_events']:,}"
-                        if "events_per_s" in row:
-                            detail += f", {row['events_per_s']} events/s"
-                        if "phase_eta_s" in row:
-                            detail += f", ~{row['phase_eta_s']}s left in phase"
-                        status(detail)
-                if log is not None:
-                    print(json.dumps(dict(case=case, stage=stage, seconds=time.monotonic()-started,
-                                          progress=row)), file=log, flush=True)
-            if child is not None and child.wait():
-                raise RuntimeError(f"{stage} exited {child.returncode}\n{''.join(tail)}")
-        finally:
-            stopped.set()
-            timer.join()
+def _monitor(*args, **kwargs):
+    if __package__:
+        from .storage_runtime import monitor
+    else:
+        from storage_runtime import monitor
+    return monitor(*args, **kwargs)
 
 
 def long_positions(output, counts):

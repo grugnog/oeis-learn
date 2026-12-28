@@ -7,15 +7,13 @@ const M: usize = 1 << 15;
 const MAX_RANK: u8 = 50;
 const SUM_BYTES: usize = 32;
 
-// Noncanonical legacy text must not alias lowercase hexadecimal text.
+fn canonical(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 // Escape JSON exactly as tested.encode does, including surrogate pairs.
-fn word(key: &str) -> u64 {
-    if key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return u64::from_str_radix(&key[..16], 16).expect("checked lowercase hex");
-    }
+fn hash_string(hasher: &mut Sha256, key: &str) {
     let json = serde_json::to_string(key).expect("string serialization");
-    let mut hasher = Sha256::new();
-    hasher.update(b"hll-v1/text\0");
     for unit in json.encode_utf16() {
         if unit < 127 {
             hasher.update([unit as u8]);
@@ -23,7 +21,84 @@ fn word(key: &str) -> u64 {
             hasher.update(format!("\\u{unit:04x}").as_bytes());
         }
     }
+}
+
+// Noncanonical legacy text must not alias lowercase hexadecimal text.
+fn word(key: &str) -> u64 {
+    if canonical(key) {
+        return u64::from_str_radix(&key[..16], 16).expect("checked lowercase hex");
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"hll-v1/text\0");
+    hash_string(&mut hasher, key);
     u64::from_be_bytes(hasher.finalize()[..8].try_into().unwrap())
+}
+
+#[cfg(feature = "pyo3")]
+pub(super) type Commitment = (u64, Vec<u8>, Option<Vec<u8>>);
+
+// Read the owner's pinned cut without a Python cursor or an overflow
+// database. Return the full sum so later exact insertions follow the old
+// arithmetic. Merge the optional seed only after Python verifies the seal.
+#[cfg(feature = "pyo3")]
+pub(super) fn commitment(
+    db: &rusqlite::Connection,
+    period: &str,
+    generation: i64,
+    seed: bool,
+) -> pyo3::PyResult<Commitment> {
+    use super::store::sqlite_error;
+    use pyo3::exceptions::PyValueError;
+    let mut seeded = seed
+        .then(|| Variety::new(period))
+        .transpose()
+        .map_err(PyValueError::new_err)?;
+    let mut prefix = Sha256::new();
+    prefix.update(b"[");
+    hash_string(&mut prefix, period);
+    prefix.update(b",");
+    let mut total = [0u64; 5];
+    let mut count = 0;
+    let mut stmt = db
+        .prepare_cached("SELECT digest FROM proposal_templates WHERE period=? AND generation<=?")
+        .map_err(sqlite_error)?;
+    let mut rows = stmt
+        .query(rusqlite::params![period, generation])
+        .map_err(sqlite_error)?;
+    while let Some(row) = rows.next().map_err(sqlite_error)? {
+        let key = row
+            .get_ref(0)
+            .map_err(sqlite_error)?
+            .as_str()
+            .map_err(|_| PyValueError::new_err("invalid historical template key"))?;
+        let mut term = prefix.clone();
+        if canonical(key) {
+            term.update(b"\"");
+            term.update(key.as_bytes());
+            term.update(b"\"");
+        } else {
+            hash_string(&mut term, key);
+        }
+        term.update(b"]");
+        let mut carry = 0u128;
+        for (word, chunk) in total.iter_mut().rev().zip(term.finalize().rchunks_exact(8)) {
+            let sum = u128::from(*word)
+                + u128::from(u64::from_be_bytes(chunk.try_into().unwrap()))
+                + carry;
+            *word = sum as u64;
+            carry = sum >> 64;
+        }
+        total[0] += carry as u64;
+        count += 1;
+        if let Some(ref mut observer) = seeded {
+            observer.observe(key);
+        }
+    }
+    Ok((
+        count,
+        total.into_iter().flat_map(u64::to_be_bytes).collect(),
+        seeded.map(|v| v.encode()),
+    ))
 }
 
 fn bucket(key: &str) -> (usize, u8) {

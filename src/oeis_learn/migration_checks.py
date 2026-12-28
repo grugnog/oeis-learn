@@ -5,6 +5,7 @@ import time
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 
 from . import _native, evidence, matching, publication, qualification
 from .tested import encode
@@ -39,7 +40,7 @@ class Checker:
         return publication.prepare(group, {entry: check}, epoch=self.epoch), proposal
 
     def check(self, task, timings):
-        start = time.monotonic()
+        start = time.monotonic() if timings is not None else None
         key, data, guest = task
         identity, _, entry, _ = key
         try:
@@ -63,10 +64,12 @@ class Checker:
                 "incompatible_history", "changed_guest", "missing_selection", "changed_execution"}:
             result["status"] = "quarantined"
         check = result.pop("check", None)
-        checked = time.monotonic()
-        timings["source_checks"] += checked - start
+        if timings is not None:
+            checked = time.monotonic()
+            timings["source_checks"] += checked - start
         prepared = self.prepare(identity, entry, data, check) if result["status"] == "reusable" else None
-        timings["proof_preparation"] += time.monotonic() - checked
+        if timings is not None:
+            timings["proof_preparation"] += time.monotonic() - checked
         return key, result, prepared
 
 
@@ -81,17 +84,31 @@ def _start(catalog, snapshot, mapping, digest, policy, epoch, version, previous,
     _checker = Checker(index, snapshot, policy, epoch, version, reader, old)
 
 
-def _check_batch(tasks):
+def _check_one(checker, task, timings, ordinal):
+    try:
+        key, decision, prepared = checker.check(task, timings)
+    except ValueError as error:
+        raise ValueError(f"migration occurrence {ordinal}: {error}") from error
+    if key != task[0]:
+        raise ValueError(f"out-of-order migration receipt at occurrence {ordinal}")
+    return key, decision, prepared
+
+
+def _check_batch(first, tasks):
     timings = Counter()
     with evidence.binding_cache():
-        return [_checker.check(task, timings) for task in tasks], timings
+        return [_check_one(_checker, task, timings, i) for i, task in enumerate(tasks, first)], timings
 
 
 def _batches(tasks, limit=16, budget=1 << 20):
     """Bound queued input by bytes as well as count. An outlier travels alone."""
     batch, size = [], 0
     for task in tasks:
-        weight = len(encode(task[1])) + len(task[2] or b"")
+        payload = len(encode(task[1]))
+        guest = len(task[2] or b"")
+        if max(payload, guest) > _native.EVIDENCE_BYTES:
+            raise ValueError(f"migration occurrence {task[0][0]} exceeds evidence budget")
+        weight = payload + guest
         if batch and (len(batch) >= limit or size + weight > budget):
             yield batch
             batch, size = [], 0
@@ -112,8 +129,8 @@ def _ordered(pool, tasks, workers, progress, readers):
         batch, before, future = pending.popleft()
         start = time.monotonic()
         results, timings = future.result()
-        progress.timings["worker_wait"] += time.monotonic() - start
-        progress.timings.update(timings)
+        progress.nested["worker_wait"] += time.monotonic() - start
+        progress.nested.update(timings)
         if stamps(batch) != before:
             raise ValueError("changed migration worker source")
         for task, (key, result, prepared) in zip(batch, results, strict=True):
@@ -122,8 +139,10 @@ def _ordered(pool, tasks, workers, progress, readers):
             yield key, task[1], result, prepared
 
     try:
+        first = progress.committed + 1
         for batch in _batches(tasks):
-            pending.append((batch, stamps(batch), pool.submit(_check_batch, batch)))
+            pending.append((batch, stamps(batch), pool.submit(partial(_check_batch, first), batch)))
+            first += len(batch)
             if len(pending) >= workers * 2:
                 yield from drain()
         while pending:
@@ -140,8 +159,9 @@ def ordered(tasks, source, target, reader, workers, progress):
     previous = getattr(source, "previous", None)
     if workers == 1:
         checker = Checker(target.index, target.snapshot, policy, epoch, version, reader, previous)
-        for task in tasks:
-            key, result, prepared = checker.check(task, progress.timings)
+        for ordinal, task in enumerate(tasks, progress.committed + 1):
+            progress.active_ordinal = ordinal
+            key, result, prepared = _check_one(checker, task, progress.nested if progress.enabled else None, ordinal)
             yield key, task[1], result, prepared
         return
     # The supervisor keeps the sealed mapping alive until every process exits.

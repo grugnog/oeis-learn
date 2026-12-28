@@ -1,7 +1,7 @@
 """Best-effort examples owned by the single state writer, outside recovery."""
 
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import math
 import os
@@ -9,11 +9,14 @@ from pathlib import Path
 import re
 import stat
 import time
+from uuid import uuid4
 
 from . import _native
 from .attribution import FAILURE_REASONS, failure_category
 
 BUDGET = 1 << 20
+SWEEP_BUCKETS = 8
+MAX_NAMES = 4096
 _FILE = re.compile(r"examples-v1-(0|[1-9][0-9]*)-([1-9][0-9]*)\.jsonl")
 _FIELDS = {"captured", "expires", "solver", "reason", "entry", "terms", "structure"}
 _DIGITS = re.compile(r"-?[0-9]+")
@@ -54,6 +57,35 @@ def _owned(fd):
     return s.st_size
 
 
+def _stamp(s):
+    return s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_nlink, s.st_size, s.st_mtime_ns
+
+
+def _expire(folder, name, stream, expected):
+    """Move the candidate out of its public name before checking and unlinking."""
+    current = os.fstat(stream.fileno())
+    if (_stamp(current) != _stamp(expected) or current.st_ctime_ns != expected.st_ctime_ns
+            or not os.path.samestat(current, os.stat(name, dir_fd=folder, follow_symlinks=False))):
+        raise ValueError("changed diagnostic bucket")
+    private = ".expiry-" + uuid4().hex
+    os.mkdir(private, 0o700, dir_fd=folder)
+    hold = os.open(private, os.O_DIRECTORY | _FLAGS, dir_fd=folder)
+    try:
+        _owned(hold)
+        os.rename(name, "candidate", src_dir_fd=folder, dst_dir_fd=hold)
+        moved = os.stat("candidate", dir_fd=hold, follow_symlinks=False)
+        if _stamp(moved) != _stamp(expected):
+            # Restore without clobbering a new arrival. On conflict both
+            # copies remain in place for inspection.
+            os.link("candidate", name, src_dir_fd=hold, dst_dir_fd=folder, follow_symlinks=False)
+            os.unlink("candidate", dir_fd=hold)
+            raise ValueError("exchanged diagnostic bucket")
+        os.unlink("candidate", dir_fd=hold)
+    finally:
+        os.close(hold)
+        os.rmdir(private, dir_fd=folder)
+
+
 class Examples:
     """At most one opportunity per solver and reason each minute.
 
@@ -70,7 +102,8 @@ class Examples:
         self.last = self.hour = self.minute = -1
         self.used = self.file_size = 0
         self.selected = set()
-        self.deferred = False
+        self.deferred = self.backlog = False
+        self.identity = None
         self.sweep()
 
     @contextmanager
@@ -95,22 +128,47 @@ class Examples:
         now = self._time()
         current = now//3600
         result, remove = [], []
-        used = file_size = 0
+        used = file_size = checked = 0
+        selected = set(self.selected) if self.minute == now//60 else set()
+        identity = None
+        if discard:
+            self.hour = current  # A failing sweep must not run again on every draw.
+            self.backlog = False
         try:
-            with self._open() as folder:
-                for name in os.listdir(folder):
+            with self._open() as folder, ExitStack() as pending, os.scandir(folder) as files:
+                for index, item in enumerate(files):
+                    if index >= MAX_NAMES:
+                        raise ValueError("diagnostic directory exceeds scan budget")
+                    name = item.name
+                    if name.startswith(".expiry-"):
+                        self.backlog = True
                     match = _FILE.fullmatch(name)
                     if not match:
                         continue
                     bucket, hours = map(int, match.groups())
-                    with os.fdopen(os.open(name, os.O_RDONLY | _FLAGS, dir_fd=folder), "rb") as stream:
+                    if bucket > current:
+                        raise ValueError("uncertain clock")
+                    if discard and bucket < current:
+                        if bucket + hours > current:
+                            continue  # Even the earliest possible capture is still live.
+                        if checked >= SWEEP_BUCKETS:
+                            self.backlog = True
+                            continue
+                        checked += 1
+                    with ExitStack() as opened:
+                        stream = opened.enter_context(os.fdopen(
+                            os.open(name, os.O_RDONLY | _FLAGS, dir_fd=folder), "rb"))
                         size = _owned(stream.fileno())
+                        stamp = os.fstat(stream.fileno())
                         if not 0 < size <= BUDGET:
                             raise ValueError("damaged example bucket")
                         if bucket == current:
                             used += size
+                            if used > BUDGET:
+                                raise ValueError("oversize diagnostic hour")
                             if hours == self.hours:
                                 file_size = size
+                                identity = _stamp(stamp)
                         active = False
                         for line in stream:
                             row = json.loads(line)
@@ -119,26 +177,28 @@ class Examples:
                                     or type(row.get("expires")) is not int or row["captured"]//3600 != bucket
                                     or row["expires"] != row["captured"] + hours * 3600
                                     or row["solver"] not in ("fast", "solver", "other")
-                                    or row["reason"] not in FAILURE_REASONS | {"unknown"}):
+                                    or row["reason"] not in FAILURE_REASONS | {"unknown"} or not _visible(row)):
                                 raise ValueError("damaged example")
                             self.last = max(self.last, row["captured"])
                             if row["captured"] > now:
                                 raise ValueError("uncertain clock")
+                            if row["captured"]//60 == now//60:
+                                selected.add((row["solver"], row["reason"]))
                             if row["expires"] > now:
                                 active = True
-                                if not discard and _visible(row):
+                                if not discard:
                                     result.append(row)
-                        if not active:
-                            remove.append(name)
-                # Check every capture time before removing any complete bucket.
-                if discard:
-                    for name in remove:
-                        os.unlink(name, dir_fd=folder)
-                        self.counts["expired_buckets"] += 1
+                        if discard and not active:
+                            pending.enter_context(opened.pop_all())
+                            remove.append((name, stream, stamp))
+                for candidate in remove:
+                    _expire(folder, *candidate)
+                    self.counts["expired_buckets"] += 1
         except FileNotFoundError:
             if self.directory.is_symlink() or self.directory.exists():
                 raise
         self.hour, self.used, self.file_size, self.deferred = current, used, file_size, False
+        self.minute, self.selected, self.identity = now//60, selected, identity
         return result
 
     def sweep(self):
@@ -189,15 +249,17 @@ class Examples:
                     continue
                 name = f"examples-v1-{self.hour}-{self.hours}.jsonl"
                 with self._open(create=True) as folder:
-                    fd = os.open(name, _FLAGS | os.O_CREAT | os.O_APPEND | os.O_WRONLY,
-                                 0o600, dir_fd=folder)
+                    create = os.O_CREAT | os.O_EXCL if self.identity is None else 0
+                    fd = os.open(name, _FLAGS | create | os.O_APPEND | os.O_WRONLY, 0o600, dir_fd=folder)
                     try:
-                        if _owned(fd) != self.file_size:
+                        if (_owned(fd) != self.file_size
+                                or self.identity is not None and self.identity != _stamp(os.fstat(fd))):
                             raise ValueError("changed diagnostic bucket")
                         written = os.write(fd, raw)
                         self.counts["bytes"] += written
                         if written != len(raw):
                             raise ValueError("changed or incomplete diagnostic bucket")
+                        self.identity = _stamp(os.fstat(fd))
                     finally:
                         os.close(fd)
                 self.used += len(raw)
@@ -216,4 +278,4 @@ class Examples:
         return dict(hours=self.hours, budget_per_hour=BUDGET, eligible=c["eligible"], captured=c["captured"],
                     expired_buckets=c["expired_buckets"], invalid=c["invalid"],
                     omitted=c["eligible"]-c["captured"], oversize=c["oversize"],
-                    bytes=c["bytes"], deferred_cleanup=self.deferred)
+                    bytes=c["bytes"], deferred_cleanup=self.deferred or self.backlog)
