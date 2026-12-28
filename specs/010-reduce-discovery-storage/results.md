@@ -2,14 +2,15 @@
 
 ## Status on 2026-12-28
 
-**Keep the workstation on format 6.** Prefer SQLite with immutable
-Parquet history for further investigation. In the [larger real sample](#reconciliation-of-the-two-workstation-reviews),
-the hybrid used **41.5% less discovery space** and **19.1% less installed
+**Keep the workstation on format 6.** Select SQLite with immutable
+Parquet history for the [operator preflight](quickstart.md#read-only-format-6-preflight).
+In the [18,122-event rehearsal](#phase-17--layout-selection-from-the-third-workstation-cut),
+the hybrid used **46.5% less discovery space** and **27.9% less installed
 space after two saves** than compact SQLite. On 401,000 synthetic events
 with only 64 results, SQLite used less discovery space. Even there, the
 hybrid saved 2.6% across the installation. SQLite had faster review and
 lower median donor latency. Keep both controls until the remaining
-[capacity](capacity.md#phase-15--sensitivity-to-reuse-in-the-stopped-archive),
+[capacity](capacity.md#phase-17--workstation-recalibration),
 timing and recovery questions are resolved. Preserve the stopped original,
 its complete dependencies and producer for rollback.
 
@@ -24,9 +25,10 @@ comparison used the earlier build. See the [local verification changes](#what-mi
 for the next set of comparisons.
 
 The [private rehearsal](#phase-16--private-rehearsal) exercised both
-layouts and recovered an interrupted sharded import locally. Use the
-[single CPU workstation command](quickstart.md#rehearse-on-the-stopped-workstation)
-to measure the actual mixture of evidence before choosing a layout.
+layouts and recovered an interrupted sharded import locally. The
+workstation subsequently passed the recovery drill on a matched cut.
+The [file-count exercise](recovery.md#phase-17--file-count-at-the-stopped-census)
+checks directory and manifest scaling independently.
 Historical lookup times now inform the decision without a fixed veto.
 The [other performance controls](validation.md#phase-16-reassessment-of-t022)
 remain open.
@@ -1237,3 +1239,48 @@ success after a recovery error. The Git whitespace check passed.
 Workspace rustfmt reported the same differences in six unchanged files
 as Phase 15. No production save, workstation GPU or release selection
 was involved.
+
+## Phase 17 — Layout selection from the third workstation cut
+
+The stopped workstation rehearsal on `5d47f928` completed in 505 s
+including 17.6 s capture and 94.4 s recovery. Both nested samples
+matched their independent checks. With seed 10075 the sampler excluded
+the previous 922 results and 2,598 template keys. Of 16,384 rowid probes
+9,061 supplied distinct selected events. Adding siblings doubled that
+to 18,122 without changing the 5,077 results, 3,281 entries or 45
+generations. Gaps and hot results can bias this sample. Even the larger
+cut has 3.57 events per result against 8.46 in the source.
+
+| Events | Layout | Discovery MiB | Installed after next save MiB | Observed peak through save MiB | Preview + install s |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 9,061 | SQLite | 29.30 | 161.54 | 197.07 | 33.709 |
+| 9,061 | Sharded | 18.80 | 127.06 | 152.36 | 34.437 |
+| 18,122 | SQLite | 54.41 | 296.18 | 358.61 | 64.215 |
+| 18,122 | Sharded | 29.12 | 213.57 | 250.73 | 64.211 |
+
+Format-6 discovery measured 59.88 and 117.40 MiB. Count the entire
+candidate with zero allowance. The larger hybrid used 46.5% less
+discovery and 27.9% less installed space than compact SQLite. Its
+increment with siblings including additional templates was 1,195
+bytes/event against 2,906 for SQLite. Installed size excludes the
+retained stage. Peaks are sampled lower bounds, including one denied
+descriptor observation on the smaller SQLite install. Both used test
+learners and two groups per shard, with reversed order across sizes.
+One observation per arm and size cannot qualify production rates.
+
+The larger cut had 2,305 reusable, 5,502 pending (5,341 incomplete
+and 161 capped) and 10,315 limited results, with 823 eligible keys
+across 611 current entries and no missing histories. The drill kept
+8,960 events after 35 commits, resumed 9,162, exercised reserve refusal,
+restored each save after damaging its peer and reopened the rollback.
+No original publication was activated or modified.
+
+Select **SQLite working state and sharded Parquet history** for operator
+preparation. Keep the [eight-group placement](plan.md#phase-17--operator-preparation)
+and retain SQLite alone as a control. The larger sharded cut paid
+1.232 vs 0.899 ms for scattered historical point p95, 0.628 vs 0.210 ms
+for single refits and 32.47 vs 13.03 ms for 64-parent pages. Full review
+took 15.44 vs 7.19 s. The prior CPU workload saw only 13 historical
+selections in 376 submissions. Keep this trade-off visible. Neither
+the frequency nor these timings establish sustained training cost.
+SC-008 permits the latency difference. T022 and production gates remain open.

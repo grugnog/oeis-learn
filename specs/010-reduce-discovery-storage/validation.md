@@ -1214,3 +1214,66 @@ membership root. SQLite writers can encode identical fixture rows
 differently. Verify exact recipient and eligible IDs across hosts, and
 the pinned root for its original inventory. Every run must reproduce its
 full roots under delivery replay. Matched arms must agree on membership.
+
+## Phase 17 — Operator boundary
+
+At `bd5ab081`, run the installed Python 3.12 wheel with PyArrow 27
+on disposable format-6 inputs. The shell tests use a Podman stand-in
+to check the managed catalog, producer and private locks, explicit
+operation selection, failure exit, review ZIP, CPU-only mounts, scratch
+directory and read-only source and catalog. The real guest exercise
+uses local Docker without networking, mounted wheel and dependencies
+on `python:3.12-slim-trixie`, read-only inputs, one writable private
+volume for stage, destination and scratch, and one thread per library.
+No HIP device, operator state or production installation is involved.
+The minimal guest reported an unavailable NumPy bridge. PyTorch completed
+on CPU. This does not validate the workstation's Podman or ROCm build.
+
+| Disposable source | Observed preflight | Projected files | Compressed review | Follow-up |
+| --- | ---: | ---: | ---: | --- |
+| 19,000 events | 2.77 s | 19 | 2,717 bytes | No stage or destination |
+| 640 events | 1.98 s | 1 | 2,605 bytes | Prepare, reopen sealed preview, explicitly install, repeat same approval |
+
+Times exclude interpreter and container startup. The small checkpoints,
+catalogs and data volumes make proportional extrapolation of these times
+unreliable. Both reviews contained only aggregate `preflight.json`. The
+second prepare checked the first sealed report. Neither prepare exposed
+a destination. The separate approved operation completed a fresh restore.
+An idempotent second call returned the reviewed digest. The retained
+format-6 archive matched the input byte for byte.
+
+The [operator tests](../../tests/test_migrate_storage.py) also interrupt
+immediately after a committed shard, check progress through the resumed
+prefix and independent pass, enforce the initial reserve under later
+pressure and reject a changed installation, original database or catalog.
+They cover missing pins, overlapping paths, indirect stages, active
+writers, wrong approval and damaged shards. The regression in
+`test_installed_evidence.py` substitutes a different valid layout and
+requires the comparison with the source to reject it before sealing.
+The [file-count exercise](recovery.md#phase-17--file-count-at-the-stopped-census)
+and [CPU timing trials](import.md#phase-17--preparation-and-independent-verification)
+use distinct inputs and measure different costs.
+
+### Installed CPU validation
+
+The locked release wheel at `bd5ab081` passed the following groups in
+sequence. Run the [CPU and offline commands](../../tests/README.md)
+with both optional storage readers installed. Do not overlap throughput
+trials with this suite.
+
+| Check | Result |
+| --- | --- |
+| Storage, WASM, learning-step and timing probes | 4 passed |
+| Rust workspace and native PyO3 library | 136 and 26 passed |
+| Launcher syntax, CLI help and installed guest outside the checkout | Passed |
+| Parallel Python, four workers | 1,385 passed in 795.53 s |
+| Serial Python including the 8,193-owner recovery | 45 passed in 816.91 s |
+| Offline AMD compile and Triton CPU interpreter | 1 and 5 passed |
+
+An earlier development overlay triggered six wheel-origin rejections.
+All passed against the installed package with the original checks intact.
+Offline compilation warned about Triton's default FP fusion setting.
+The whitespace check passed. `cargo fmt --all -- --check` still reports
+the same six unrelated Rust files, byte-identical to the Phase 16 log.
+No Rust sources changed here. No workstation migration, installation,
+training or GPU run was performed. T022 and T082 remain open.

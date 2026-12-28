@@ -1,6 +1,6 @@
 # Operator, migration and recovery contract
 
-The proposed operator path goes directly from a stopped Spec 007
+The selected operator path goes directly from a stopped Spec 007
 format-6 publication to a new Spec 010 save. Keep the original and its
 reader for rollback. The [reference commands](../../../README.md#format-boundary)
 and [existing estimate](../capacity.md) support controls on disposable
@@ -8,6 +8,21 @@ copies. Specify `--layout sqlite` or `--layout parquet` on a fresh staged
 preview to use the compact trial. The latter needs PyArrow. Repeat the
 same options to resume. Omission on apply uses the approved geometry.
 A production migration needs explicit authorization.
+
+The [workstation launcher](../quickstart.md#read-only-format-6-preflight)
+pins the installed build, image, source assets and catalog originals,
+host paths, private directory, physical device and minimum reserve.
+Use the original catalog revision, exact template reporting, SQLite
+working state, Parquet history, one checker, 128 rows per group and eight
+groups per shard. The preflight lock covers the entire scan. Its local
+pin record and aggregate upload cannot authorize installation.
+
+Only the explicit preparation operation may create or resume the
+private build. A repeated preparation on a sealed stage verifies its
+report, inputs and entire inventory without running the installer.
+Only an explicit apply with the reviewed digest may install. A fresh
+process validates the private install before publication at the new
+path. No operation changes the active run selection.
 
 ## Operations
 

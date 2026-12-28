@@ -2,9 +2,85 @@
 
 ## Current command map
 
-Keep the [401,000-event study and both earlier workstation samples](results.md#reconciliation-of-the-two-workstation-reviews).
-The next workstation step is the private rehearsal below. Earlier commands
-remain here for reproduction. Local development needs no training save.
+The next workstation step is **read-only preflight**. Keep the
+[401,000-event study and both earlier workstation samples](results.md#reconciliation-of-the-two-workstation-reviews)
+and the [third rehearsal](results.md#phase-17--layout-selection-from-the-third-workstation-cut).
+Earlier commands remain here for reproduction. Local development needs no training save.
+
+### Read-only format-6 preflight
+
+Leave training stopped on the same publication. In a clean checkout of
+`010-reduce-discovery-storage` on the workstation run only
+
+```bash
+git pull --ff-only && ./scripts/migrate-storage.sh --preflight
+```
+
+Allow **10–25 minutes** for planning, plus image setup if needed. This
+is an estimate. The original authentication took minutes. The new
+command scans about 65.6 GiB of rollback assets, 30 million event
+memberships, the training seal, 34.8 million template keys and catalog
+dependencies. The private rehearsal authenticated small copies. Its
+capture time cannot predict the full scan. Slow catalog or foreign key
+checks can extend this substantially. The heartbeat continues once a
+minute during long scans. No timeout or training run is involved.
+
+Use the same `OEIS_RUN` and `OEIS_CATALOG` as the rehearsal. Defaults are
+`$HOME/oeis-state` and its managed catalog, falling back to
+`$HOME/oeis-corpus-001`. This command expects the original catalog revision.
+It checks out no files, holds the existing shared writer lock and mounts
+both inputs read-only in a CPU-only Podman container without networking.
+It verifies the installed wheel and loads the real checkpoint on CPU.
+The build can use the network and local image cache. Choose an existing
+writable parent on the intended destination volume with `OEIS_STORAGE_ROOT`
+(default `$HOME`). The launcher creates a private `oeis-migration.XXXXXXXX`
+directory there for logs, pins and temporary work including checkpoint
+scratch. It creates no stage, installation or approval. If desired set
+`OEIS_RESERVE_BYTES` to raise the protected space above the default.
+
+Return **only the printed `review.zip`**. Keep the workspace, matching
+image, source, producer, catalogs and independent backup. The archive
+contains aggregate measurements and the publication fingerprint used by
+the rehearsal. On failure check the private log for the exception.
+Confirm the same head and source census, current blockers, free bytes
+and inodes, projected margins through the next save, stress case,
+training growth and duration uncertainty. Review the
+[asset and sharing assumptions](capacity.md#phase-17--workstation-recalibration).
+Unknown capacity, especially for a population outside the measured
+reuse range, needs a decision. A completed scan confers no approval.
+
+### Later operator decisions
+
+**Stop after preflight.** The following operations are documented for
+future authorization. Do not chain them to the command above.
+
+1. After [the remaining checks](#before-scheduling-a-full-migration) and
+   separate authorization, `./scripts/migrate-storage.sh --prepare "$WORK"`
+   uses the exact private directory printed by preflight. Keep the same
+   checkout, immutable image, host paths and volume. This writes only
+   private state. Repeat that one command to recheck the committed prefix
+   in `.stage.preparing` and continue after interruption. It reopens and
+   verifies an already sealed `stage` without installing it. Verification
+   can take hours on a long prefix. The live free-space guard retains the
+   original reserve. Stop on pressure and recover free space elsewhere.
+   A hard kill can leave additional temporary files. Account for those
+   before retry and preserve the private workspace for inspection.
+2. Review `$WORK/stage/preview.json` locally, including historical event
+   counts, support, pending work, blocked requests, learner and rollback
+   identity. Check the disk margin again. Preserve the exact digest
+   reviewed. Never source the approval automatically from a marker.
+3. Only after explicit installation approval,
+   `./scripts/migrate-storage.sh --apply "$WORK" "$REVIEWED_DIGEST"`
+   rechecks the stage and rollback, verifies a fresh restore and publishes
+   only `$WORK/new`. Retry installation with that same digest. Changed
+   inputs, a damaged copy or a destination that has advanced require
+   investigation. No command here edits the original run or its launcher.
+   Switching a training process to the new installation remains separate.
+   Verify any proposed runtime can open the shards first. This branch's
+   `storage-comparison` image includes PyArrow 27. The ordinary `runtime`
+   image omits it. Keep the pinned migration image and verify the
+   independent backup and old reader before cutover. After new learning
+   starts, rollback cannot merge those later updates.
 
 ### Rehearse on the stopped workstation
 

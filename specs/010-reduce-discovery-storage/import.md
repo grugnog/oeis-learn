@@ -1507,6 +1507,142 @@ These maxima cannot establish simultaneous process-family usage.
 Eight checkers oversubscribe this host. Keep all trials, including the
 slow 15.52 s two-checker preview on 640 events.
 
+## Phase 17 — Preparation and independent verification
+
+The [workstation rehearsal](results.md#phase-17--layout-selection-from-the-third-workstation-cut)
+used one checker, 128 rows and two groups per shard on `5d47f928`.
+For each phase, the proportional hours equal observed seconds per event
+times 29,970,545 divided by 3,600. The share uses elapsed preview plus
+installation.
+
+| Sharded cut | Prepare s | Verify publication s | Combined share | Prepare h | Verify h |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 9,061 | 18.956 | 6.605 | 74.2% | 17.42 | 6.07 |
+| 18,122 | 36.357 | 14.275 | 78.9% | 16.70 | 6.56 |
+
+Both cuts had 5,077 results and 3,112 programs. Adding the sibling
+events still cost 17.40 s in preparation and 7.67 s in verification.
+Each event retains its identity, history, position in the ordered chain
+and publication decision. The second cut had 14,389 histories instead
+of 6,399 and 2,305 reusable occurrences instead of 871. Scaling solely
+by unique results would miss this work. The two preview processes used
+26.95 and 51.74 CPU seconds in 28.81 and 55.23 elapsed seconds. The
+returned phase clocks do not separate serialization from source checks
+or SQL inside those intervals.
+
+The first, middle and last portions of the 35 full commits ran at 361,
+537 and 539 events/s. The corresponding rates across 70 commits were
+431, 536 and 507. Use the first and last quarter rounded to the nearest
+commit, omit the final partial commit and divide events by total time
+in each portion. Initial work matters on these small cuts. The last
+quarter of the larger sample already slowed relative to its middle.
+Neither trace exercises multi-hour index growth or sustained disk
+pressure. Keep the 23.26–23.49 h proportional scenario for these two
+phases separate from the remaining work. The complete proportional
+scenario is 29.50–31.64 h through installation, before any operator
+wait or recovery. These ranges describe the two samples only.
+
+### Which work can be shared
+
+* Both samples had 300 distinct contiguous position lists totalling
+  989,093 JSON bytes. The occurrences carried 28,262,551 and 69,946,967
+  bytes respectively. This establishes repetition across the cut.
+  The review ZIP does not report reuse distances within each transaction.
+* During preparation, the format-6 reader authenticates each admission
+  and the checker reassesses each recipient. The coordinator owns the
+  ordered writes, handles duplicate proposals and withdrawals, seals
+  each committed range and checks the reserve. Keep each of these
+  operations even on a repeated result.
+* On a resumed prefix and again on the independent copy, re-read the
+  source, decode every group and compare canonical keys, inputs,
+  envelopes and guest bytes. Check receipts, SQL links, audit projections,
+  cumulative decisions and range seals. Rebuild the publication roots.
+  The copied publication starts with a fresh binding cache. A successful
+  check in the writer cannot approve a damaged copy. Stage restoration
+  and fresh-process restore remain separate installation costs.
+
+### Local controls at eight groups per shard
+
+Use the [same format-6 inputs and streamed controls](#inputs-and-controls).
+The control used the Python sources at `5d47f928`. The trial changed two
+things. The writer kept the first 512 exact position JSON strings and
+their packed bytes within each transaction, subject to an 8 MiB combined
+payload budget. It still encoded each occurrence. The source reader
+constructed the executable dictionary in `literals, rules, wasm` order
+to match the historical JSON and improve hits in the existing exact
+binding cache. This also changed the input path during verification.
+Neither change shared validation across passes.
+
+Both versions used the installed native module from `d335ce82`, with
+unchanged Rust sources. In separate interpreters, preload
+`torch._dynamo` and `pyarrow.parquet`. Run `migration.migrate` once with
+a fresh temporary stage and destination, progress enabled, Parquet,
+128 rows and eight groups per shard. Stop after the sealed preview.
+Outside the clocks, open its SQLite image read-only, check the embedded
+inventory and compare every ordered record and review rank with the
+frozen digests. Also compare all historical decisions, publication roots,
+learner and continuation commitments with the streamed control.
+
+Run the 640-event control and candidate, then repeat on 1,069 events
+and add a two-checker candidate on that cut. Repeat the sequence in
+reverse. Keep thread limits at one per library, with four CPU equivalents
+available. The filesystem cache may be warm. These are all-reusable
+controls. The corresponding fractions in the workstation cuts were
+only 9.6% and 12.7%.
+
+All ten previews matched their controls, including the ordered digests
+above. Both versions also wrote identical shards per cut. The table gives
+means of the two runs per row in seconds. Preview CPU sums the parent
+and reaped children. Times include observed contention. Aggregate steal
+across the virtual CPUs ranged from 1.51 to 9.67 seconds per preview.
+The cgroup reported no throttling.
+
+| Events | Version | Checkers | Prepare | Verify publication | Preview wall | Preview CPU |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 640 | Control | 1 | 4.953 | 2.700 | 8.225 | 8.061 |
+| 640 | Trial | 1 | 4.923 | 2.728 | 8.121 | 8.004 |
+| 1,069 | Control | 1 | 7.404 | 4.288 | 13.484 | 13.285 |
+| 1,069 | Trial | 1 | 7.048 | 5.412 | 14.080 | 13.897 |
+| 1,069 | Trial | 2 | 8.566 | 4.801 | 15.062 | 22.360 |
+
+**Keep the existing preparation and verification.** Preparation improved
+in all four one-checker pairs. Full preview changed by +0.03% and −2.63%
+on the repeated cut. The varied cut took 4.78% and 4.02% longer, with
+both verification intervals slower. Two pairs and variable host load
+cannot assign the regression to either change.
+
+To isolate repeated work, replay the exact JSON bytes through the packer
+in 1,024-event chunks. Separately call `evidence.frozen_binding` on each
+original followed by its selected binding with a fresh cache per pass.
+Use three pairs in alternating order, count native calls and check every
+output for equality. Median process CPU in milliseconds, including
+counting, was as follows.
+
+| Events | Pack calls | Pack ms | Native binding calls | Binding ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 640 | 640 → 64 | 486 → 42 | 128 → 64 | 77 → 85 |
+| 1,069 | 1,069 → 222 | 39 → 12 | 2,138 → 1,069 | 337 → 206 |
+
+The isolated codec savings are clearest for the long repeated lists.
+The small benefit on shorter varied lists does not establish a faster
+import. Drop both changes. Retain the regression that substitutes valid
+packed bytes for a different position list and requires the independent
+source comparison to reject the stage before sealing.
+
+**Keep one checker.** The pool can reassess recipients and build proofs
+in parallel. On the varied control the two operations together averaged
+3.17 s out of 13.48 s. The coordinator still reads the source, checks
+worker input stamps, drains at most two queued batches per worker in
+order, publishes and verifies the independent copy. With two checkers
+the coordinator waited 2.67 s on average for worker results.
+Both previews took longer than the same trial with one checker. Parent
+and largest reaped child peaked at 480 and 398 MiB respectively, which
+does not measure simultaneous family usage. Revisit on sustained cuts
+only if checking dominates. Parallel decoding would also need bounded
+buffers, independent readers and ordered reconciliation of the chain,
+SQL links and publication seals. Give no forecast credit for either
+parallelism or caching.
+
 ## Remaining evidence
 
 T022 still holds training comparisons and selection. Qualify the release

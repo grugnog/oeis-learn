@@ -227,3 +227,48 @@ the other save costs above. Batching the independent reader cannot
 justify trusting a previous prefix. Keep the native verifier and
 the complete walk. A shorter trusted-prefix scheme would need its
 own protection against damage to old support or membership.
+
+## Phase 17 — File count at the stopped census
+
+Isolate file count from payload. On Linux overlayfs with 4 KiB blocks,
+PyArrow 27 and one process, project 29,970,545 events at 128 rows per
+group. Round up to 234,145 groups and again to whole files. Create one
+directory per geometry with the names from `evidence_store._paths`.
+Use small real Zstd Parquet files with page checksums, a single int64
+ordinal column of zeros, one row per group, no stored Arrow schema.
+Use the same group count even in the last proxy file. Encode once per
+geometry. For each file write exclusively to `.segment.tmp`, flush,
+fsync, replace the final name and fsync its parent. No sparse files,
+links or in-memory filesystem. Release each geometry before the next.
+
+| Groups | Files | Data bytes/file | Allocated MiB | Publish s | Inventory s | Seal s | Reopen s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 29,269 | 1,988 | 114.33 | 88.53 | 1.21 | 11.02 | 4.42 |
+| 32 | 7,318 | 7,701 | 57.17 | 30.49 | 0.34 | 3.42 | 1.04 |
+| 2 | 117,073 | 560 | 457.32 | 442.07 | 8.91 | 60.74 | 21.27 |
+
+Use the real inventory and `migration_stage._manifest` for the unsealed
+and sealed passes. The proxy stage includes empty image, bundle, summary
+and prompt placeholders. The marker comprises both serialized maps.
+Verify its bytes after reopening, compare file hashes, sizes and total
+payload. The markers were 6,322,368, 1,580,952 and 25,170,959 bytes in
+run order. Peak process RSS including the runtime and duplicate decoded
+maps was 342 MiB through the first two cases and 629 MiB overall.
+
+At eight groups also open all 29,269 footers (1.04 s), independently copy
+and fsync each file and directory, and verify the new inventory (58.31 s).
+Truncate the last original by one byte. Sealed verification rejected it,
+the independent copy still matched, and replacing just that file restored
+the complete original inventory. The [installed interruption and damage
+drill](results.md#phase-17--layout-selection-from-the-third-workstation-cut)
+separately exercises real publication, learner and recovery semantics.
+
+All three counts passed. Only one observation per geometry, with some
+concurrent correctness checks during the filesystem exercise. Treat these
+times as indicative. This isolates directory and metadata handling. It
+cannot predict workstation write, restore or training times, full row
+compression, cache misses or power-loss durability. The default keeps
+a smaller retry unit than 32 groups and avoids the fourfold inventory
+at two. Allow at least 87,807 shard files for a retained stage plus
+two recovery copies at full groups, before directories, temporary files
+or lower occupancy. Check actual available inodes as well as free bytes.

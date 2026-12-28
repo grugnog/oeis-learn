@@ -54,6 +54,20 @@ alongside Phase 1. The existing controls below remain usable for their
 stated purpose. Recheck any decision that used the expanded archive as
 a storage baseline.
 
+## Phase 17 — Operator preparation
+
+Use SQLite for working state and immutable Parquet shards for history.
+The [workstation evidence](results.md#phase-17--layout-selection-from-the-third-workstation-cut)
+and earlier CPU geometry checks support one ordered checker, up to 128
+rows per group and eight groups per shard. Keep the two-group paired
+comparison reproducible. Recalibrate against source assets, investigate
+the dominant preparation and verification passes, and test file count
+separately from full data volume. Use the same pinned inputs and paths
+from read-only assessment through resumable staging. Keep the completed
+stage inactive pending separate review and explicit digest approval.
+This choice authorizes local preparation only. T022, T082 and release
+acceptance remain open.
+
 ## Phase 16 — Readiness on private samples
 
 Update the read-only estimator for compact layouts. Validate both
@@ -155,9 +169,9 @@ storage or sustained HIP throughput.
 
 | Scope | Present on the branch | Remaining proof or change |
 | --- | --- | --- |
-| [Sharded history and incremental training](results.md#phase-13--sharded-history-and-incremental-training) | The disposable hybrid reads bound donor selections directly. Both layouts use changed-key refresh, transaction-local maxima and the first-support shortcut. | Confirm the read mix, peak cost and two-save footprint on larger representative cuts. Historical review and donor latency remain concerns. |
+| [Sharded history and incremental training](results.md#phase-17--layout-selection-from-the-third-workstation-cut) | The selected hybrid reads bound donor selections directly. Both layouts use changed-key refresh, transaction-local maxima and the first-support shortcut. | Confirm the actual volume margin and production recovery. Historical review and donor latency remain concerns. |
 | [Direct migration experiments](import.md) | Paged native source ownership, two disposable integrated writers, verified chunk restart, installed readers, next-step parity, recovery, forecasts and optional DuckDB checks. [Offline repack and catalog activation](import.md#repacking-and-reactivation) cover installed CPU copies. | The [compact relationships](capacity.md#one-block-of-40100-events) reduced repeated-event growth. Finish native proof preparation and measure full allocation and timing on authorized cuts. |
-| Import control | [Paged source reads](../../src/oeis_learn/format6.py), ordered worker preparation, one writer, guarded append, [bounded multi-row audit and link writes](../../src/oeis_learn/migration_io.py), deferred secondary audit indexes and reuse of a completed stage. | The [repeated publication check](import.md#cost-of-a-repeated-offer) isolates offers and checks. Measure bulk encoding and index creation separately. Test ordered joins and the Rust engine against this optimized control. Committed mid-build resume is outstanding. |
+| Operator import | [Read-only preflight, resumable preparation and separate installation](quickstart.md#read-only-format-6-preflight) use the same direct reader, ordered publication, independent verification and pinned inventory. | Review actual source and volume evidence before authorizing production work. Keep both the stopped original and its producer for rollback. |
 | Diagnostics | [Read-only estimate and reserves](capacity.md), indexed field sampling, paired CPU driver, [work and checkpoint diagnosis](validation.md), private group traces and independent learner replay. | Verify coverage before extrapolation. Qualify representative sustained demand, mature reads, peak costs and HIP performance. T022 remains open. |
 | Default execution | Sparse visible survivors, automatic retirement of work pages and gaps, borrowed SQLite values, [contiguous tensor hashing](../../src/oeis_learn/learning.py) with bounded fallback, standalone recent images and compressed older ranges. | Compare builds to isolate shared changes. Preserve byte identity and verify damage detection. No production throughput gain is established. |
 | Disposable trials | [Five-save arms](live.md) exercise binary receipts, shared learning boundaries, their combination and two range writers. | Test separately at realistic scale and churn. Keep the original receipt layout, step layout and serial writer active. |

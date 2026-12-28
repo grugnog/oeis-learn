@@ -20,7 +20,8 @@ tasks cover their original scope only. The [five-save comparisons](live.md)
 and [calibration](validation.md) provide diagnostic evidence. They do
 not qualify a candidate. Keep the format-6 source and its producing reader.
 
-**Local validation.** [Phase 16](#phase-16--qualify-the-next-migration-rehearsal)
+**Local validation.** [Phase 17](#phase-17--choose-the-layout-and-prepare-a-read-only-production-preflight)
+prepares the selected layout. [Phase 16](#phase-16--qualify-the-next-migration-rehearsal)
 builds on the [installed CPU comparisons](results.md#installed-validation),
 [two workstation reviews](results.md#reconciliation-of-the-two-workstation-reviews)
 and [Phase 15](#phase-15--sharded-history-training-reads-and-migration-readiness).
@@ -800,3 +801,25 @@ the layout recommendation and whether to request full-run authorization.
 See the [local validation](results.md#phase-16-local-validation),
 [estimator check](capacity.md#out-of-sample-check-on-the-local-rehearsal)
 and [workstation handoff](quickstart.md#rehearse-on-the-stopped-workstation).
+
+## Phase 17 — Choose the layout and prepare a read-only production preflight
+
+The operator approved local preparation. Stop at the preflight handoff.
+No workstation conversion, activation, training, T022 waiver or release
+decision is authorized. Preserve the format-6 publication and rollback
+reader. Use tests before changes and keep timed work isolated.
+
+- [X] T216 [US2] Reconcile both new workstation cuts and recovery against the controls. Record the SQLite working store with sharded Parquet selection in plan.md and results.md. Pin one checker, 128 rows and eight groups for the operator path while keeping the two-group comparison reproducible.
+- [X] T217 [P] [US1] Recalibrate migration_capacity.py and storage_workstation.py from the nested cuts. Price the real rollback assets and learner separately from sampled discovery, account for geometry, recovery, reserve, skew and missing evidence. Check both layouts against observed sizes and stress cases in tests and capacity.md.
+- [X] T218 [P] [US2] Investigate preparation and publication verification, redundancy, cache scope and parallelism using the workstation breakdown and isolated local controls. Keep only justified changes with differential and corruption checks. Record the result and remaining time risk in import.md.
+- [X] T219 [US4] Exercise production file counts locally on a real filesystem. Check inventory, reopen, independent copies, corruption, recovery and geometry costs. Report filesystem, inode, byte and extrapolation limits in recovery.md.
+- [X] T220 [US2] Provide one repeatable operator command for resumable private preparation with build and input pins, progress, disk safeguards and a sealed report. Require a separate explicit digest decision for installation to a distinct destination. Exercise pressure, changed inputs, damage, retries, rollback and interruption on disposable fixtures.
+- [X] T221 [US1] Provide a read-only preflight for that exact setup, with stopped-source and catalog checks, aggregate capacity, blockers, uncertainty, estimated duration, safe paths, locks and a small review archive. Validate the launcher and packaged CPU build, document the operator boundary and run all local CPU checks. Hand off only the preflight command and ETA.
+
+T216 precedes T217–T219. Finish the two local investigations outside
+any other timed checks. Verify T220 and T221 together before handoff.
+Workstation observations and authorization of T082 remain separate.
+
+See the [installed validation](validation.md#phase-17--operator-boundary),
+[updated free-space scenarios](capacity.md#operator-update-after-cleanup)
+and [read-only handoff](quickstart.md#read-only-format-6-preflight).

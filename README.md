@@ -568,10 +568,13 @@ directory when copying a stopped run.
 
 ### Format boundary
 
-The [compact storage trials](specs/010-reduce-discovery-storage/quickstart.md)
-use disposable copies. Keep the original format-6 workstation save and
-producer intact pending storage and recovery qualification. Do not
-chain conversions through an intermediate archive.
+For the stopped format-6 workstation save, use the
+[read-only preflight](specs/010-reduce-discovery-storage/quickstart.md#read-only-format-6-preflight)
+with `./scripts/migrate-storage.sh --preflight`. It checks the source,
+catalog and capacity for SQLite working state with sharded Parquet
+history. Keep the original, producer and independent backup intact.
+Staging and installation require separate decisions. Do not chain
+conversions through an intermediate archive.
 
 Use [preview and migration](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore)
 on a stopped format-6 source with its matching catalog. Keep the source,

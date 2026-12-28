@@ -1,8 +1,8 @@
 # Stopped storage diagnostic
 
 The production source is the stopped **Spec 007 format-6** publication.
-Use the [compact estimates](#phase-16--read-only-compact-estimates)
-for the experimental SQLite and sharded layouts. The command below
+Use the [workstation recalibration](#phase-17--workstation-recalibration)
+for the compact SQLite and sharded layouts. The command below
 describes the original v1 importer. Its earlier preview never completed.
 
 Use a stopped disposable source with the same stage and destination you
@@ -1196,6 +1196,11 @@ PY
 
 ## Phase 16 — Read-only compact estimates
 
+The sampling and coexistence rules below still apply. The page and shard
+rates in this section describe the model used in the rehearsal at
+`5d47f928`. [Phase 17](#phase-17--workstation-recalibration) replaces
+those rates using the larger pair of cuts.
+
 Use the same explicit layout, fresh stage name, destination and reserve
 as the intended disposable preview. For example, on a stopped private
 format-6 copy run
@@ -1369,3 +1374,159 @@ assumed across archives. Keep these data as a challenge to that model.
 Do not refit it to this synthetic source or select a layout on projected
 space alone. Check the slopes again on the fresh workstation sample.
 The hybrid's closer agreement here also gives no guaranteed upper bound.
+
+## Phase 17 — Workstation recalibration
+
+**Capacity remains unknown.** On the [new workstation cuts](results.md#phase-17--layout-selection-from-the-third-workstation-cut)
+the old model underestimated sharded discovery by 7.4% and 12.3%.
+With the revised rates and eight groups per shard, the estimated peak
+through the next save is **257.17 GiB** at the reported census mix.
+Changing to one result per event and doubling the journal allowance
+raises it to **538.13 GiB**. The rehearsal volume had **368.75 GiB**
+available after reserve. Obtain current readings and check both the
+working and scratch volumes before any decision about preparation.
+
+### Observations and model error
+
+Use the 128-row, **two-group** comparison settings for both estimates.
+Supply each cut's template count and actual allocated rollback, prompt
+and learner sizes as in the [earlier cross-check](#cross-check-against-the-earlier-reviews).
+Each cell lists **observed / old estimate / revised estimate** in MiB.
+Discovery includes the first image, segments and commit marker. Retained
+space includes the stage and installed files after the second save.
+The sampled peak uses the larger of conversion and next save on one
+device. Later replay can add files to the retained cut.
+
+| Events | Layout | Discovery | Retained | Peak through save |
+| ---: | --- | ---: | ---: | ---: |
+| 9,061 | SQLite | 29.30 / 28.62 / 29.33 | 197.33 / 194.61 / 197.46 | 197.07 / 248.09 / 252.36 |
+| 9,061 | Sharded | 18.80 / 17.40 / 19.15 | 152.36 / 146.95 / 153.42 | 152.36 / 169.68 / 177.99 |
+| 18,122 | SQLite | 54.41 / 50.61 / 54.41 | 358.88 / 343.67 / 358.87 | 358.61 / 441.13 / 463.94 |
+| 18,122 | Sharded | 29.12 / 25.54 / 29.02 | 250.99 / 237.82 / 250.70 | 250.73 / 268.52 / 285.06 |
+
+The revised retained costs are within 0.7% on the **calibration** pair.
+The three-image restore scratch assumption puts modeled peaks 13.7–29.4%
+above these samples. Polling and denied descriptor reads can miss
+transients. Reapplying the model to the earlier 256–1,724 event cuts
+gives discovery errors from −4.1% to +10.6%. The 512-event SQLite and
+862-event sharded peaks still exceed the central projections by 1,089,536
+and 368,640 bytes respectively. Neither the central nor the stress case
+establishes an upper bound.
+
+### Reproducing the rates
+
+In `comparison/storage.json` at `5d47f928`, both cuts have 5,077 results.
+Use the first recovery's `tables` and `indexes`, subtracting owned indexes
+once. Exclude template keys, group directory and its index, and the
+embedded file inventory. The residual 4 KiB pages are
+
+| Component | Fixed | SQLite spread / siblings | Sharded spread / siblings |
+| --- | ---: | ---: | ---: |
+| Tables including schema | 58 | 5,826 / 11,135 | 2,918 / 4,047 |
+| Secondary indexes | 53 | 1,226 / 1,890 | 1,005 / 1,433 |
+
+For each row let D be the increase, S the spread pages and F the fixed
+pages. Use F plus the ceiling of
+`D × events / 9,061 + (S − F − D) × results / 5,077`. This attributes
+the cost of additional siblings to events. The residual can include
+other effects of the same workload, including hot origins and page fill.
+
+* The 10,525 and 21,048 template keys used 121 and 239 pages. Allow a
+  root plus 238 pages per 21,048 keys. Use the larger 3,133-group
+  control for the directory and 1,567 files for the inventory. Allow a
+  root for each plus 75 and 41 pages respectively, with another 11
+  pages per 3,133 groups for the index. Round each term up and keep
+  at least one index page. SQLite adds 657 inline pages per 18,122
+  events, the measured difference between 662 and five directory pages.
+* The larger sharded cut stored 6,926,019 logical bytes in 71 files
+  with 142 groups. After the [PyArrow file and group costs](#reproducing-the-component-estimates),
+  that leaves 353.95 bytes per row, up from 308.64 on the spread cut.
+  Use the larger rate and round each file up to the allocation unit,
+  including the partial last shard. This projects 6,963,200 allocated
+  bytes against 7,065,600 observed. Real files vary in size.
+* Each shard also appears in the evidence inventory and the stage
+  digest map in both `preview.json` and `migration.json`. Allow about
+  218 bytes per shard in **each** report, rounded up by report. This
+  accounts for 8,192 and 16,384 additional bytes per report at 36 and
+  71 files. Commit markers stay at 8,192 bytes per recovery. The
+  writable store reads verified recovery shards directly.
+
+### Projecting the stopped population
+
+The rehearsal recorded 29,970,545 events, 3,540,593 result rows,
+34,837,741 template keys, 70,439,096,438 bytes to copy for rollback,
+a 1,666,435,641-byte head learner and a 2,130,874,368-byte catalog
+inventory. The original files already reduce free space. Charge one
+new rollback copy including the original learner. Use the head length
+as a proxy once in the stage and once in each independent recovery.
+
+The two-group `forecast.*.census_mix` calculation provides a separate
+check on retained bytes. The rehearsal forecast scaled the sample source
+to 187.40 GiB for rollback and held each test learner at 3,526,656 bytes.
+With a matching census the reducer now removes the private rollback and
+test learners from each cut before fitting, then adds the original sizes
+above. This changes projected retained space after saving from 537.04 to
+419.89 GiB for SQLite and from 346.04 to 228.89 GiB for the hybrid.
+This check scales the sampled prompt projections along with other
+residuals. It excludes transient space. Earlier reports without a census
+retain the original assumptions. Partial asset counts or an inconsistent
+target population invalidate the calculation.
+
+For the component scenarios below pass `samples.spread.population` to
+[`compact_scenario`](../../src/oeis_learn/migration_capacity.py) with
+`rows=128`, `block_size=4096` and the stated `shard_groups`. Use the
+catalog inventory length for each prompt projection. Sum roles within
+each phase on one volume and take the maximum through `next_save`.
+Subtract this once from the rehearsal's 439,933,403,136 free bytes less
+43,993,340,314 reserved. Figures are additional GiB. Retained totals
+include the stage. A negative scenario margin signals exposure even
+when the mandatory rollback alone fits.
+
+| Layout and case | Stage | Both recoveries | Retained after save | Index | Restore | Next save | Margin through save |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| SQLite, census | 87.15 | 170.33 | 408.68 | 420.05 | 574.35 | 492.29 | −205.60 |
+| Sharded, two groups, census | 41.46 | 78.91 | 215.17 | 159.34 | 257.26 | 242.35 | +111.48 |
+| Sharded, eight groups, census | 41.44 | 78.89 | 215.09 | 159.30 | 257.17 | 242.27 | +111.57 |
+| Sharded, eight groups, 64 rows occupied | 42.14 | 80.29 | 217.23 | 160.77 | 258.69 | 244.43 | +110.06 |
+| Sharded, eight groups, low sharing | 86.22 | 168.45 | 394.22 | 455.16 | 525.86 | 538.13 | −169.38 |
+
+At full row occupancy the eight-group projection needs 234,145 groups
+in 29,269 files per copy instead of 117,073 at two groups. The last file
+has a single group with 113 rows. The 27.18 GiB working image includes
+6.80 GiB of indexes and 1.50 GiB of template keys. The sharded history
+adds 10.72 GiB per copy at either geometry after rounding. The later
+maintenance scenario reaches 326.90 GiB, leaving 41.85 GiB. Continued
+training growth is unknown.
+
+The source has 8.46 events per result against 1.78 and 3.57 measured.
+The estimator flags this extrapolation. The larger cut covers only
+0.0605% of events. Large rewrite histories, high fan-out, unreachable
+results, pending work, compression and index depth can change the costs.
+The low-sharing row sets `low_sharing=True` while keeping both asset
+proxies fixed. The authenticated preflight additionally varies learner
+and prompt sizes and uses sampled lengths to estimate group occupancy.
+Even with full groups, changing those proxies as in its upper scenario
+raises the next save to 554.70 GiB. A positive central margin cannot
+settle SC-001, training duration or permission to migrate.
+
+### Operator update after cleanup
+
+The operator subsequently reported **894G free**. Keep the original
+409.72 GiB observation and reserve above for reproducing the rehearsal.
+For a single volume and the default 10% reserve the new planning
+sensitivity is as follows. All table cells are GiB.
+
+| Interpretation | Usable after reserve | Hybrid central margin | Hybrid stress margin at full groups | SQLite central margin |
+| --- | ---: | ---: | ---: | ---: |
+| 894 GiB | 804.60 | 547.43 | 249.90 | 230.25 |
+| 894 decimal GB | 749.34 | 492.17 | 194.64 | 174.99 |
+
+This is a report of additional headroom, independent of archive contents.
+The central SQLite projection is now plausible too. The selected sharded
+layout leaves roughly 317 GiB more room at the projected peak and
+retains the independent history files. Use the preflight's actual volume,
+free bytes, protected reserve and group occupancy in the decision. Check
+the publication fingerprint and required history after cleanup. An image
+build can consume space on this volume before the preflight starts.
+Neither the low-sharing case nor the new free-space reading establishes
+a worst-case bound or a continued-training horizon.
