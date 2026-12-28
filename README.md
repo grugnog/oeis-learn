@@ -578,9 +578,11 @@ with `./scripts/migrate-storage.sh --preflight`. It checks the source,
 catalog and capacity for SQLite working state with sharded Parquet
 history. Keep the original, producer and independent backup intact.
 For a reviewed rehearsal, [guarded preparation](specs/010-reduce-discovery-storage/quickstart.md#guarded-preparation)
-can start a private build after the checks pass. Installation always
-requires a separate decision. Do not chain
-conversions through an intermediate archive.
+runs the preflight and starts a private build if the checks pass.
+`OEIS_CHECKERS` sets the number of verification workers on a fresh
+scan or guarded start. The default is one. The workspace records the
+count for retries. Installation requires a separate decision.
+Do not chain conversions through an intermediate archive.
 
 For a combined CPU calibration and recovery rehearsal on the workstation,
 use [the checker study](specs/010-reduce-discovery-storage/quickstart.md#workstation-checker-study).

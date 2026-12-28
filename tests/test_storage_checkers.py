@@ -114,6 +114,7 @@ def test_checker_review_bounds_and_schema_precede_resume(tmp_path, monkeypatch):
         study.start(tmp_path, pins, True)
     path.unlink()
     report = study.start(tmp_path, pins, False)
+    report["sequence"] = 1
     for change in (dict(status="complete"), dict(arms=[{"workers":1}]), dict(sample_root="../other"),
                    dict(failures="lost evidence"), dict(phase=None)):
         contents = {"checks.json":study.encode(dict(report, **change))}
@@ -172,6 +173,19 @@ def test_checker_keeps_smaller_guarded_sample_and_resumes_before_any_position(ch
         assert result["simulation_only"] is True and result["census"]
         assert not result["arms"]
         monkeypatch.setattr(format6_cut, "capture", lambda *a,**kw: pytest.fail("recaptured"))
+    assert "storage_checker_records.py" in result["pins"]["study"]
+    # A syntactically valid review cannot drop the earlier allowance or report
+    # a control against a different number of events.
+    from copy import deepcopy
+    for damage in (lambda r: r.pop("allowance"), lambda r: r["allowance"].clear(),
+                   lambda r: next(iter(r["allowance"].values())).update(reserve_bytes=0),
+                   lambda r: r.update(control={"historical": {"events": 0}}),
+                   lambda r: r["sample"].update(requested=1)):
+        changed = deepcopy(result)
+        damage(changed)
+        with pytest.raises(ValueError):
+            study.save(root, changed)
+        assert study._previous(root)[1] == result
     folder = root/result["sample_root"]/str(result["sample"]["events"])
     (folder/"catalog"/"snapshot.json").write_text("{}")
     with pytest.raises(ValueError, match="sample"):

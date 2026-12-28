@@ -1,10 +1,11 @@
 # Storage comparison controls
 
-> **Next workstation check.** Run the [checker study](quickstart.md#workstation-checker-study)
-> on the stopped format-6 save. The current candidate uses SQLite and sharded
-> Parquet, one checker, 128 rows per group and eight groups per shard.
-> Earlier estimates are historical. [The remaining decisions](convergence-followup.md#remaining-decisions)
-> include T022, T127 and separate authorization for full migration and deployment.
+> **Workstation decision.** The [checker study](convergence-migration.md#workstation-evidence-and-operator-choice)
+> completed. Use [guarded preparation](quickstart.md#guarded-preparation) on
+> the same stopped format-6 save. Select four checkers explicitly for this
+> workstation, SQLite with immutable Parquet history, 128 rows per group and
+> eight groups per shard. Preserve the source. Review the inactive stage
+> before any installation. T022, T127 and deployment remain separate.
 
 ## Convergence checks
 

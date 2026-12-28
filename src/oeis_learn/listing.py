@@ -120,7 +120,14 @@ def program_rows(db, generation, args, entries):
     # Resolve a narrow page on the (entry,evaluation) tree. The native
     # store freezes the entire result of execute(), even for fetchone().
     # Keep large observations, bindings and programs out of that cursor.
-    detail = getattr(args, "kind", "programs") == "programs" and getattr(args, "format", None) != "ids"
+    programs = getattr(args, "kind", "programs") == "programs"
+    detail = programs and getattr(args, "format", None) != "ids"
+    # Sequence groups and Python-side filters can consume more candidates
+    # than the requested output. Keep their normal seek window.
+    page_size = 64
+    limit = getattr(args, "limit", None)
+    if programs and not (args.tier or include or exclude) and type(limit) is int and 0 < limit < page_size:
+        page_size = limit
     if extensions:
         observed = "EXISTS(SELECT 1 FROM extension_observations x WHERE x.verdict=v.id)"
         verdicts = db.publication_tables()[2]
@@ -146,9 +153,10 @@ def program_rows(db, generation, args, entries):
             selected = sorted(set(entries))
         for key in selected:
             after = key, ""
-            while page := db.execute(query + f" AND {seek} ORDER BY v.entry,v.evaluation LIMIT 64", after).fetchall():
+            sql = query + f" AND {seek} ORDER BY v.entry,v.evaluation LIMIT ?"
+            while page := db.execute(sql, (*after, page_size)).fetchall():
                 yield from page
-                if len(page) != 64:
+                if len(page) != page_size:
                     break
                 after = page[-1][:2]
 

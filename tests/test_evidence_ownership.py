@@ -246,7 +246,7 @@ def test_admission_slices_keep_the_occurrence_and_progress_framing():
     assert record.publication_bytes == len(encode(batch))
 
 
-@pytest.mark.parametrize("where", ["input", "proof", "extra"])
+@pytest.mark.parametrize("where", ["input", "proof", "extra", "utf8", "guest"])
 def test_serial_limits_precede_publication(monkeypatch, where):
     from types import SimpleNamespace
     from oeis_learn import _native, evidence_store as store, migration_checks as checks
@@ -265,8 +265,11 @@ def test_serial_limits_precede_publication(monkeypatch, where):
                              worker=SimpleNamespace(verifier=SimpleNamespace(reader=None)),
                              configuration=dict(policy="policy"))
     task = (("id", 1, "A", 1), {"body": "x"*300 if where == "input" else "ok"}, None)
-    with pytest.raises(ValueError, match="occurrence 20.*budget.*resume"):
-        list(store._checked([(task, b"guest", "x"*300 if where == "extra" else "{}")], src, target, 1, progress))
+    extra = {"extra": "x"*300, "utf8": "é"*140}.get(where, "{}")
+    guest = b"x"*300 if where == "guest" else b"guest"
+    with pytest.raises(ValueError, match="occurrence 20.*budget.*resume") as caught:
+        list(store._checked([(task, guest, extra)], src, target, 1, progress))
+    assert caught.value.ordinal == 20
     assert checked == (["id"] if where == "proof" else [])
     assert progress.committed == 19 and progress.active_ordinal == 20
 

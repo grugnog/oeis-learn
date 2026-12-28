@@ -1,10 +1,11 @@
 # Direct format-6 evidence experiments
 
-> **Next workstation check.** Run the [checker study](quickstart.md#workstation-checker-study)
-> on the stopped format-6 save. The current candidate uses SQLite and sharded
-> Parquet, one checker, 128 rows per group and eight groups per shard.
-> Earlier estimates are historical. [The remaining decisions](convergence-followup.md#remaining-decisions)
-> include T022, T127 and separate authorization for full migration and deployment.
+> **Workstation decision.** The [checker study](convergence-migration.md#workstation-evidence-and-operator-choice)
+> completed. Use [guarded preparation](quickstart.md#guarded-preparation) on
+> the same stopped format-6 save. Select four checkers explicitly for this
+> workstation, SQLite with immutable Parquet history, 128 rows per group and
+> eight groups per shard. Preserve the source. Review the inactive stage
+> before any installation. T022, T127 and deployment remain separate.
 
 ## Current preparation architecture
 
@@ -15,14 +16,27 @@ and verifies typed publication ranges. The independent pass also decodes
 evidence in Python. A second checker is a separate process. It can overlap
 proof work, but introduces serialization, another catalog mapping and
 ordered waits. Both the staged CLI and guarded launcher use one checker by
-default. Only the generic CLI accepts an explicit worker count. The older
+default. A fresh launcher records `OEIS_CHECKERS` in the preflight pins. The older
 two-worker threshold at 4,096 applies to the expanded control alone.
 In eight isolated two-shard previews at `7a317d01`, median wall time was
 27.25 s with one checker and 27.35 s with two. Two checkers used 43%
-more CPU time. All shard digests agreed. Keep one for the operator and
-leave full-catalog skew open.
+more CPU time. All shard digests agreed. Those two positions alone could not select
+a larger pool. The later workstation calibration supports an explicit
+four-checker run. Full-catalog skew remains open.
 See the [updated comparison](convergence.md#isolated-two-shard-check) and
 [remaining release decisions](convergence.md#release-boundary-and-cleanup).
+
+### Importer and layout decisions
+
+At the direct-release boundary the Python importer at `14ddde5e` is
+the pinned reference. A retained Python family can qualify at parity.
+Changing the SQLite layout, Parquet geometry, proof version or worker
+count does not establish an engine replacement. A replacement must win
+both orders and the upper 95% bound against the pinned reference and
+the Python importer on the **same layout**. Recompute the decision
+from both builds and their engine families. See the [measurement
+contract](contracts/measurement.md) for the independent storage,
+time and combined release tests.
 
 ## Scope and decision
 

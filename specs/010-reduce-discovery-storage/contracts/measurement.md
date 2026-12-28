@@ -467,20 +467,45 @@ bindings for human review.
 python3 -B -m scripts.compare_storage "$review" --release
 ```
 
-A successful timing matrix alone is insufficient. This inventory check
-cannot authorize deployment or validate the scientific content of a
-reviewer's conclusions.
+Run this command with the installed release and the repository's
+`tests` directory on `PYTHONPATH` for the frozen observer design. Success
+means the supplied private evidence passed the checks below. It never
+authorizes deployment. An older v2 file with only typed summary fields
+cannot clear this review. Preserve it with its original decision.
 
 The v2 host record is separate from the per-accelerator training reports.
-The `scope.migration` fields are `producer`, `source`, `inventory`,
-`layout`, `policy`, `engine`, `geometry` and `evidence`. The last is the SHA-256 of an adjacent
-JSON record with `version`, `build`, `combined`, `fixture`, `held_out`,
-`full`, `proofs`, `duration` and `layout_review`. The checks recompute the
+The `scope.migration` fields are `producer`, `source`, `inventory`, `catalog`,
+`layout`, `policy`, `engine`, `engine_review`, `geometry` and `evidence`.
+The last is the SHA-256 of an adjacent JSON record with `version`,
+`build`, `combined`, `fixture`, `held_out`, `full`, `proofs`, `duration`,
+`engine_review` and `layout_review`. The checks recompute the
 source inventory pin, retained ratios and device margins and require a
 distinct full cut. The human reviewer still verifies attribution of
 extra facts, proof contents and the physical measurements. Never use a
 comparison-only store as an installed cut. Use the installed package for
 this review, including its geometry limits and import phase definitions.
+
+Keep the three kinds of format-6 publication distinct. For each, bind
+the source inventory, catalog, publication including the checkpoint digest,
+generator and its full revision in a private `evidence.provenance` receipt.
+The installed arm must match its own source, catalog, order and templates.
+
+| Kind | Required provenance |
+| --- | --- |
+| `fixture` | `scripts.storage_peak.sample`, producer label `02dd7c95` and catalog `pinned-fixture`. Confirm 401,000 events, 64 programs, results and representatives, and 4,820 missing originals. |
+| `held_out` | `fixtures.format6_cut.capture`, producer label `diagnostic`. Repeat the full inventory digest in `parent`, its publication in `parent_publication`, and use the parent's catalog and generation. Supply separate `selection` and `calibration` lists of SHA-256 identities by `rows`, `results` and `templates` in the same parent namespace. Check their disjointness and match each selected count. Keep the extraction log and verify the lists against the source privately. |
+| `full` | `scripts.profile_storage.format6_inventory`, the actual stopped producer `f722d1cf` and its catalog. The current review covers generation 48, 29,970,545 occurrences, 3,540,593 results and 34,837,741 templates. Stop and renew the approved pins and evidence for any different census. |
+
+Review the importer independently of the layout and optional DuckDB
+decision. Both host and scope name the same `engine_review` digest.
+Record `by`, `rationale`, the selected `layout`, `reference` (Python on
+`14ddde5e`), `candidate` (importer build), and the Python `control` on that
+same layout. Use full build revisions. Use `engine` for the family
+(`python` or `native`). Preserve the stage engine version and worker
+settings with the underlying observations. Changing seals, workers or
+layout alone does not establish a new family. The reviewed `disposition`
+is `retain` or `replace` according to the two families. The compatibility
+flag `native_import` must agree with that decision.
 
 All four proofs (`direct`, `recovery`, `order`, `rollback`) must bind the
 same installed cut and root, two replicas, layout, policy, order, engine,
@@ -500,12 +525,34 @@ at least 10% of initial free space and twice the largest indivisible write
 on each writing device. Subtractions for approved extra facts only affect
 the adjusted discovery ratio. They cannot reduce physical peak or reserve.
 
+For physical checks, list each recovery slot's files in `copies`, including
+its learner. Record the two ordered, content-addressed `replica` receipts in
+`target.replicas`. Each binds its slot number, verified files and target
+identity. The first discovery inventory equals `target.files`. It already
+counts once in the first slot. The next publication can change mutable
+work, learner and marker bytes. Require identical sealed segment lengths
+and hashes on separate inodes. Validate each slot independently.
+
+For every device, `peak` must cover the initial installed allocation plus
+concurrent `scratch`. Require `next_save` to cover both slots together
+plus `save_scratch`. Include all additional concurrent costs in these
+scratch fields. The largest write must fit the measured high water
+before checking the free-space reserve. A separate input-only device
+can report zero writes and zero peaks. Never charge the stopped input
+against free space already measured with that input present.
+
+### Frozen studies and outcomes
+
 - Set `version` to 2. Freeze `scope` with the format-6 producer and
   source manifest, layout and target policy, full `reference` revision,
   `builds` mapping each selected component and `combined` to full revisions,
   `native_import` (boolean) and `targets` mapping `cpu` and `hip` to their
-  distinct SHA-256 study manifest identifiers. The workstation recommendation
-  needs both for training. A host-only direct conversion has one evidence
+  distinct SHA-256 study manifest identifiers. Each adjacent manifest
+  maps each component to a complete v4 design from
+  [the profiling harness](../../../scripts/profile_storage.py). Validate
+  the accelerator, installed arms, settings, drivers, stopped control and
+  held-out workloads. Regenerate the strata with `workloads`. Both
+  accelerators are required for a workstation training recommendation. A host-only direct conversion has one evidence
   record per actual host and cut. Reference it by digest in applicable
   reviews without repeating it per accelerator. Preserve separate studies
   when scope, builds or conditions change.
@@ -520,22 +567,54 @@ the adjusted discovery ratio. They cannot reduce physical peak or reserve.
   Include workload identities, required results, limits, provenance,
   raw input references, exclusions and remaining uncertainty. In each
   raw evidence file, bind the study, gate, build, combined build, reference
-  and work digest. Supply complete paired `observations`. Each has a
-  unique stratum, the same work digest, a positive integer denominator
-  and both `reference` and `candidate` containing the metric set of that
-  gate. Two incomplete observations cannot jointly establish a pair.
-  Supply actual SHA-256 roots for proof gates. Supply finite costs and
-  counts, with `bounds` by metric for paired timings (pairs, samples per
-  arm, lower, upper and both execution orders). Recompute `outcomes`
-  and retain the least favorable result. For a positive decision,
-  `measurements.reviewed` must identify `by`, `rationale`, `decision`,
-  the same ordered `raw` digests and `work`. Leave human judgments
-  inconclusive until reviewed. The reviewer checks the underlying
-  per-stratum evidence. For
-  `install_time`, supply the paired import result as `measurements`.
-  The tool recomputes its classification from the interval and both orders.
-  A new native engine must strictly improve on 1.00. Keeping an existing
-  engine permits parity under the same import limit.
+  and work digest. For each observation, name a unique `stratum` and
+  repeat the work digest. Supply a positive integer `denominator` for
+  paired measurements. Supply SHA-256 roots for the proof gates.
+  For a positive decision, `measurements.reviewed` must identify `by`,
+  `rationale`, `decision`, the same ordered `raw` digests and `work`.
+  Keep every stratum in `outcomes`. The least favorable result governs.
+- For timing gates, supply `samples` in collection order. Each row
+  contains `pair`, `position`, `arm`, `build` revision, `stratum`, `work`,
+  `calibration` and `values` by metric. Use the reconciled scalar or whole
+  operation block from that arm of that pair. Use two routine saves and
+  one restore per work block, one cold and eight warm observations per
+  read block. Keep `reference` and `candidate` statistics and the full
+  `paired` result by metric in `bounds`. The reader recomputes all three
+  and the outcome ratios using the [paired estimator](#timing-protocol).
+  The scalar point can fall outside a bootstrap interval. Preserve full
+  work and clock traces for independent verification of the inputs.
+- Require six A/A pairs on each calibration cell and the frozen 12, 24
+  or 48 A/B pairs per comparison. Use both `paced` and `burst` at ages
+  `0`, `1`, `10` and `stopped`. Check `cpu`, `save_restore` and
+  `equal_work` on `/work`, `live_rates` on `/time`, and `parity` and
+  `peak` on both. `calibration` includes the cost and rate controls
+  as well as applicable import controls. A count of pairs or tails
+  alone supplies no A/A result.
+- For `install_time`, include `import/reference/<inventory>` on every
+  matched held-out subset. For a replacement include the separate
+  `import/engine/<inventory>` comparison at the same layout. Identify
+  A/A subsets by the fingerprint of the calibration selection in place
+  of the held-out inventory. Retention allows parity. Replacement needs
+  the upper bound and both orders strictly below 1.00.
+- For `endurance`, supply positive duration, initial and retained bytes,
+  their measured difference in `growth`, at least two saves, positive
+  `steps_after` and a `final_stop` proof. Check the separate uninterrupted
+  workstation profile against the [timing protocol](#timing-protocol).
+  For `live_slopes`, report retained growth and seconds on each of
+  `repeated`, `mixed` and `unique` with 65,536 attempts per arm. Check all
+  three on the combined build even without a separate live component.
+- For `accuracy`, pin `scope.observer` to `method` and `period`. Use
+  stratum `observer` and a `matrix` digest for a document with the
+  reviewed `build`, method, period and the actual `rows` from
+  [the installed observer trial](../../../tests/fixtures/storage_variety.py).
+  Each `bytes` measurement includes metadata. Check all 44 size and mix
+  cells, 100 seeds per cell, exact zero, the 64 KiB limit and the 95/100
+  rule separately. Verify equality across duplicate and reordered inputs.
+  Bind the same candidate `state`, `duplicate` and `reopened` state
+  digests, and identical reference and candidate `decisions` digests.
+  Report `cells`, `seeds` and `largest_bytes`. The
+  [earlier study](../validation.md#isolate-proposal-variety-costs)
+  supplies local measurements only. Exact reporting remains the default.
 - For `mature_reads`, a positive review uses `within margin` for the
   correctness and completeness checks. The four tail metrics stay
   `diagnostic only`. Put the following in `measurements` for that
@@ -544,7 +623,8 @@ the adjusted discovery ratio. They cannot reduce physical peak or reserve.
     `strata` into `calibration` and `comparison` respectively. Retain
     each stratum's `pass`, `work` and `metrics`. Match the work digest
     across the two phases for each fan-out, the frozen pair counts
-    within each phase and the same block count throughout.
+    within each phase and the same block count throughout. Include
+    the A/A paired observation under `control` beside the A/B samples.
   - In `training`, give `reference` and `candidate` separate counts
     of `submissions`, historical `point` and historical `donor` requests
     during representative training. Use positive submission counts.
@@ -562,7 +642,7 @@ the adjusted discovery ratio. They cannot reduce physical peak or reserve.
 | `live` | `live_slopes` for every reuse mix and SC-012 retention evidence within `parity` and `portable_recovery` for the selected receipt policy |
 | `backup` | `backup_peak` for an optional replacement |
 | `observer` | `live_slopes`, `accuracy`, `reporting_approval` |
-| `combined` | Union of all selected gates on the actual integration build |
+| `combined` | All selected gates plus `live_slopes` and SC-012 retention evidence on the actual integration build |
 
 The report lists independent issues and retains the reference if any
 required result is missing, mismatched, inconclusive or regressed, or
@@ -599,19 +679,21 @@ a measured disk horizon at observed throughput.
 The direct-cut and release readers in `scripts.compare_storage` check
 both the ledger and adjacent documents named `<sha256>.json`. Hash the
 file bytes. Use ordinary files without duplicate keys. The executable
-examples are `_bind_cut`, `direct_case` and `direct_release` in
-`tests/test_storage_comparison.py`. Keep private files off the branch.
+examples are `_bind_cut`, `direct_case`, `direct_release` and
+`_review_fixture` in [the comparison tests](../../../tests/test_storage_comparison.py).
+They use synthetic evidence, including the favorable review. Keep private
+files off the branch.
 
-For a direct cut, `target.build` pins the importer. Each `evidence`
-reference repeats its own `kind`, `source_inventory`, `target_root` and
-`build`. Supply these independent records.
+For a direct cut, `target.build` pins the importer. Each accounting
+receipt repeats its kind, source inventory, target root, build, catalog,
+geometry, policy and engine. Keep the source provenance receipt separate.
 
 | Name | What to reconcile |
 | --- | --- |
 | `source`, `target` | Zero-event baselines on the corresponding layouts and revisions. File roles, hashes and measured allocations must sum to each fixed cost. |
 | `manifest` | Complete installed files and layout. Shards in file order must cover every ordinal exactly once, starting at one. Include hash, first ordinal and positive count. |
 | `exports` | Both order digests, event count and independent decision digest. |
-| `peaks` | Observations on each device through installation, cold restore and next save. |
+| `peaks` | Replica digests and observations on each device through installation, cold restore and next save. |
 | `facts` | For extra facts only, provide the complete list, decision digest, encoding and attribution digests, and method `objects` or `paired_sizing`. Zero facts gives zero allowance. |
 
 Bind each direct, recovery, order and rollback proof to its purpose, the
@@ -621,7 +703,7 @@ nonzero attribution. A changed fixed cost without new evidence cannot
 turn a loss into a win.
 
 For every release gate include workload digest `work`, `raw` document
-digests and `outcomes` for every key in `GATE_RESULTS[gate]`. Use finite
+digests and `outcomes` by required cell and metric. Use finite
 measurements or proof digests. Each raw document repeats the study,
 build, gate and work and includes nonempty observation records covering
 the outcomes. Include provenance, limits, uncertainty, exclusions and
@@ -629,3 +711,23 @@ unresolved findings. Preserve each order, prior attempts, mature read
 samples and the retention checks for parity and portable recovery.
 Completeness alone cannot decide attribution, explain a loss or approve
 rollout. Review the underlying private material.
+
+### Scope of the checker study
+
+The [disposable checker study](../quickstart.md#workstation-checker-study)
+binds its private extract to preflight input identities and a digest of
+the publication, optional pool and mandatory queue assessment. The prior
+107 is an aggregate awaiting T304. Simulating retirement grants no consent.
+Preserve the original pool and all mandatory work. Stop on ambiguous
+ownership or an unresolved mandatory queue. Prompt validation and
+ordered export do not demonstrate full queue execution, scheduler
+continuation, donor choice or exactly-once feedback.
+
+Review the reserve, stopping phase, exclusions and retained sample
+before retry. Preserve ambiguous workspaces, damaged stages, unknown
+links and incomplete evidence for inspection. Follow the
+[recovery instructions](../quickstart.md#workstation-checker-study).
+The [checker tests](../../../tests/test_storage_checkers.py) cover local
+faults. A small sample, file rehash count or SQL visit count cannot
+establish full duration, selected-layout viability, training throughput
+or approval for a one-time conversion.

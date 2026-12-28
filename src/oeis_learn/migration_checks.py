@@ -135,7 +135,7 @@ class Checked(tuple):
         return parts
 
 
-def _resource(ordinal, kind):
+def budget_error(ordinal, kind):
     error = ValueError(f"migration occurrence {ordinal} exceeds evidence budget for {kind}, "
                        "preserve the cut and resume with sufficient resources")
     error.ordinal = ordinal
@@ -147,16 +147,16 @@ def _admit(task, ordinal):
     limit = _native.EVIDENCE_BYTES
     guest = len(request[2] or b"")
     if guest > limit or request.retained > 2*limit:
-        raise _resource(ordinal, "guest or envelope")
+        raise budget_error(ordinal, "guest or envelope")
     request.source = encode(request[1])
     request.key = encode(request[0])
     if len(request.source) + len(request.key) > limit:
-        raise _resource(ordinal, "input")
+        raise budget_error(ordinal, "input")
     request.ordinal = ordinal
     request.size = len(request.source) + guest + request.retained
     request.credit = 3 * (len(request.key) + len(request.source) + guest + limit) + request.retained
     if request.credit > IN_FLIGHT_BYTES:
-        raise _resource(ordinal, "queue")
+        raise budget_error(ordinal, "queue")
     return request
 
 
@@ -186,7 +186,7 @@ def _serialized(decision, prepared, ordinal):
     proof = encode(decision)
     publication = encode(prepared) if prepared is not None else b"null"
     if len(proof) + (len(publication) if prepared is not None else 0) > _native.EVIDENCE_BYTES:
-        raise _resource(ordinal, "reply")
+        raise budget_error(ordinal, "reply")
     return proof, publication
 
 

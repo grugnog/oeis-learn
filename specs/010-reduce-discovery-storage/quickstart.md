@@ -2,9 +2,10 @@
 
 ## Current command map
 
-For the next diagnostic use [the combined checker study](#workstation-checker-study).
-For later operator decisions choose **read-only preflight** for inspection or [guarded preparation](#guarded-preparation)
-to authorize a private build against a reviewed rehearsal. Keep the
+The generation-48 [workstation study](convergence-migration.md#workstation-evidence-and-operator-choice)
+is complete. Go directly to [guarded preparation](#guarded-preparation)
+for the same stopped source. It runs preflight and prepares a private
+copy only after the checks pass. Keep the
 [401,000-event study and both earlier workstation samples](results.md#reconciliation-of-the-two-workstation-reviews)
 and the [third rehearsal](results.md#phase-17--layout-selection-from-the-third-workstation-cut).
 Earlier commands remain here for reproduction. Local development needs no training save.
@@ -12,7 +13,8 @@ Earlier commands remain here for reproduction. Local development needs no traini
 ### Workstation checker study
 
 Leave training stopped on the same format-6 save. Use a clean checkout
-and the input and output settings below. Run once on the HIP workstation.
+and the input and output settings below if a new calibration is needed.
+The existing study does not need repeating before guarded preparation.
 
 ```bash
 git pull --ff-only && ./scripts/check-storage-hip.sh --retire-loop-probes
@@ -23,7 +25,8 @@ archive and catalog are mounted read-only. No real sampler is retired.
 The study uses the workstation CPUs and the revision-pinned
 `storage-comparison` image. It needs no GPU, training loop or network
 inside the container. The private output filesystem must support SQLite
-journals, hard links, user extended attributes and directory sync.
+journals, hard links, user extended attributes, atomic no-replace rename
+and directory sync.
 
 1. Authenticate the full stopped source, catalog and history. Compare
    the rehearsal fingerprint. Review the prior 107 probes against the
@@ -56,7 +59,16 @@ cutoff. Keep the printed private directory and return only its
 `review.zip`. After interruption use
 `./scripts/check-storage-hip.sh --resume "$WORK"` with the same build,
 reserve, directory and inputs. The study repeats preflight and reuses
-complete positions. A partial position restarts. The ZIP contains
+complete positions. The v2 report binds the census, sample, settings and
+per-device allowance. Inspect `space_phase` at a pressure stop. Missing
+or damaged evidence with remaining private files requires a fresh
+workspace. Preserve the old one. An empty launch scaffold before the
+first record can retry. `concurrency` reports requests, submitted batches,
+batch sizes, peak outstanding futures, waiting and active intervals from
+monotonic timestamps and peak credited bytes. The parent RSS high water
+is sampled before independent export. Child RSS is the maximum for one
+waited-for child. Neither is a concurrent process-tree measurement.
+The original study predates these counters. A partial position restarts. The ZIP contains
 `checks.json`. Inspect `preflight.refusals` and `matches_prior_rehearsal`
 even if `status` is `complete`. No pins survive for full preparation.
 See [the decision boundaries](convergence-followup.md#remaining-decisions).
@@ -106,9 +118,10 @@ reuse range, needs a decision. A completed scan confers no approval.
 
 ### Legacy loop probes
 
-The earlier scan stopped on 107 optional sampling probes. It did not
-separate dispatched from waiting records. The current read-only scan
-reports both counts, live and consumed entries, and a digest. Check the
+The first scan counted 107 outstanding samplers. The calibration
+subsequently found 107 waiting and zero dispatched. Its opt-in was
+a simulation. The next fresh scan validates the complete training
+policy, winner values and ordered witnesses again. Check the
 decision in `capacity.loop_probes`. A dispatched sampler has no pending
 qualification owner. A retired sampler contributes no fabricated success.
 The original training membership and historical loop pool stay readable.
@@ -128,12 +141,21 @@ workspace with another build or a different retirement decision.
 
 ### Guarded preparation
 
-With training stopped, use the same checkout, inputs, backup and volume
-requirements as above. This alternative includes preflight in a fresh workspace.
+Keep training stopped and the original independent backup. In a clean
+checkout of `010-reduce-discovery-storage` use the same input paths and
+output volume as the successful study. Running this command consents to
+retire **only** authenticated optional loop waits and dispatches from
+the new continuation. Omit `--retire-loop-probes` to keep that hold.
 
 ```bash
-git pull --ff-only && ./scripts/migrate-storage.sh --prepare-if-ready "$REHEARSAL_SHA256"
+git pull --ff-only && OEIS_CHECKERS=4 ./scripts/migrate-storage.sh --retire-loop-probes --prepare-if-ready 7cdf8f01f24dea0072a172933ecf7203b3c75054dca50803065518759e39fd8f
 ```
+
+Allow about 24–30 hours for private preparation, including a new
+read-only census. The previous scan took 7 minutes 51 seconds. New
+checks and cold caches can add time. The preview scales to 22.2 hours
+on the measured small sample. Neither estimate is a timeout. The
+command cannot install or start training.
 
 Use the fingerprint of the reviewed rehearsal. To reproduce it from the
 original rehearsal archive, set `REVIEW` to that ZIP and run
@@ -166,10 +188,12 @@ After an interruption following clearance, resume with
 `./scripts/migrate-storage.sh --prepare "$WORK"` on the same checkout.
 Running the guarded command again creates a different workspace.
 
-A single checker handles the selected path. Python controls the pipeline,
-uses native checking and ordered publication, and performs columnar I/O.
-The staged CLI also defaults to one. Setting two workers explicitly in
-the generic CLI adds serialization and a second catalog mapping. See [the worker comparison](convergence.md#checker-count).
+One checker is the default. Four matched eight within the variation
+of the two orders and used a smaller pool on this workstation. Set
+`OEIS_CHECKERS` only on a fresh preflight or guarded start. The
+launcher reuses that count automatically. A changed count, build,
+input or geometry needs a fresh workspace. Checkers read the catalog
+and prepare proofs. A single coordinator owns the ordered commits.
 For progress using real measured intervals, follow the [forecast guide](forecasts.md).
 The direct CLI can read a matching local `OEIS_MIGRATION_FORECAST` file.
 The workstation wrapper does not forward this variable or mount the file.
@@ -185,6 +209,10 @@ separate counts. A missing producer winner snapshot is reported as unknown.
 Do not chain commands on preflight exit status. After a successful
 guarded build, proceed to review in step 2.
 
+Never remove a second hard link, orphan or temporary file merely
+because its name looks familiar. If a sealed file changes before
+retirement, preserve both the seal and scratch, investigate the disk
+or competing writer and use a fresh directory for a clean build.
 Look at `status.json` in `review.zip` after a handled failure. The
 command hint never grants authority. Without a pins file, start a fresh
 preflight. With pins, a repeated preparation validates its own committed

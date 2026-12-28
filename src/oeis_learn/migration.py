@@ -395,7 +395,7 @@ def _legacy_records(source, pages, batch_size, *, members=0):
     @lru_cache(maxsize=128)
     def validated(structure, assignment, wasm, literals):
         _native.validate_frozen(structure, assignment, wasm, literals)
-        return json.loads(_native.tokens(structure)), list(wasm)
+        return json.loads(_native.tokens(structure))
 
     if pages is None:
         rows = source.db.execute(format6.DIRECT_EVENTS, (generation, revision, generation))
@@ -424,14 +424,14 @@ def _legacy_records(source, pages, batch_size, *, members=0):
             # Oversized programs still validate, without pinning their bytes
             # for the lifetime of the source cursor.
             if len(wasm) + len(structure) + sum(map(len, chain(assignment, literals))) <= 64 << 10:
-                tokens, module = validated(structure, tuple(assignment), wasm, tuple(literals))
+                tokens = validated(structure, tuple(assignment), wasm, tuple(literals))
             else:
                 _native.validate_frozen(structure, assignment, wasm, literals)
-                tokens, module = json.loads(_native.tokens(structure)), list(wasm)
+                tokens = json.loads(_native.tokens(structure))
             if tokens != payload["target"]:
                 raise ValueError("incompatible archived target")
             binding = dict(structure=structure, assignment=assignment, executable=dict(
-                wasm=module, rules=rules, literals=payload["literals"]))
+                wasm=list(wasm), rules=rules, literals=payload["literals"]))
             try:
                 history = format6.expand(payload.get("rewrite"), source.history)
             except format6.HistoryUnavailable:
@@ -526,7 +526,7 @@ def _source_rows(db, query, args=()):
 
 def _active_events(source):
     """Retain each predecessor event, including all origins of the same proof."""
-    from .migration_checks import _resource
+    from .migration_checks import budget_error
 
     db = source.db
     guest = bytes(_native.guest_bytes())
@@ -537,13 +537,13 @@ def _active_events(source):
         try:
             return source.publisher.activation_receipt(identity)
         except publication.ActivationLimit as error:
-            raise _resource(ordinal, str(error)) from error
+            raise budget_error(ordinal, str(error)) from error
 
     def decisions_for(proposal):
         try:
             return list(source.publisher.owner_comparisons(proposal, budget=_native.EVIDENCE_BYTES))
         except publication.ActivationLimit as error:
-            raise _resource(ordinal, str(error)) from error
+            raise budget_error(ordinal, str(error)) from error
 
     def historical_check(verdict, record):
         # Optional predictions belong to a separate receipt. The immutable
@@ -749,17 +749,7 @@ class AuditTotals:
         self.pairs = self.count = 0
 
     def add(self, fields):
-        if isinstance(fields[8], bytes):
-            # The inner JSON is already canonical ASCII without raw controls.
-            # Stream the surrounding JSON string into the restartable hash.
-            self.decisions.update(encode(fields[:8])[:-1] + b',"')
-            raw = fields[8]
-            for offset in range(0, len(raw), 64 << 10):
-                chunk = raw[offset:offset+(64 << 10)]
-                self.decisions.update(chunk.replace(b'\\', b'\\\\').replace(b'"', b'\\"'))
-            self.decisions.update(b'",' + encode(fields[9]) + b']')
-        else:
-            self.decisions.update(encode(fields))
+        self.decisions.update(encode(fields))
         self.statuses[fields[4]] += 1
         self.reasons[fields[5]] += 1
         self.pairs += fields[6]
@@ -774,16 +764,15 @@ class AuditTotals:
                     quarantined=statuses["quarantined"])
 
 
-def _audit_fields(key, data, result, verdict, *, binary=False):
+def _audit_fields(key, data, result, verdict):
     data = dict(data, checkpoint=result.get("checkpoint"), coverage=result["coverage"])
     owner = data.get("comparison_owner", key[0])
     if owner != key[0]:
         data["original_ref"] = owner
         for field in _ORIGINAL:
             data.pop(field, None)
-    encoded = encode(data)
     fields = (*key, result["status"], result["reason"], result["prefix"], data["qualification"]["matched"],
-              encoded if binary else encoded.decode(), verdict)
+              encode(data).decode(), verdict)
     return fields, data
 
 
@@ -817,7 +806,7 @@ def _write(records, publisher, writer, progress, total, *, totals=None, proofs=N
             verdict = writer.publish(publisher, batch, entry, proof=proofs[identity] if integrated else None,
                                      occurrence=selection)
             link = verdict, proposal, identity
-        fields, audit = _audit_fields(key, data, result, verdict, binary=integrated)
+        fields, audit = _audit_fields(key, data, result, verdict)
         if integrated:
             writer.add_occurrence(fields, link, audit)
         else:

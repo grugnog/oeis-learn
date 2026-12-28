@@ -166,8 +166,12 @@ def test_frozen_validation_is_scoped_to_exact_inputs_and_one_read(catalog, tmp_p
     from fixtures.format6 import stopped
 
     old = stopped(catalog, tmp_path, shared=130)
-    validate = _native.validate_frozen
-    calls = []
+    validate, tokens = _native.validate_frozen, _native.tokens
+    calls, parses = [], []
+
+    def parsed(structure):
+        parses.append(structure)
+        return tokens(structure)
 
     def record(*args):
         calls.append(args)
@@ -175,9 +179,10 @@ def test_frozen_validation_is_scoped_to_exact_inputs_and_one_read(catalog, tmp_p
 
     monkeypatch.setattr(_native, "validate_frozen", record)
     with migration._read(old.state) as source:
+        monkeypatch.setattr(_native, "tokens", parsed)
         for run in (1, 2):
             assert sum(1 for _ in migration._legacy_events(source)) == 130
-            assert len(calls) == run*64
+            assert len(calls) == len(parses) == run*64
 
         # Change the fitted values for an otherwise identical, already
         # verified program after the source reader has checked its digest.

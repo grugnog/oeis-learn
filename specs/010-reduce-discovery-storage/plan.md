@@ -1,10 +1,11 @@
 # Implementation Plan — Reduce discovery storage
 
-> **Next workstation check.** Run the [checker study](quickstart.md#workstation-checker-study)
-> on the stopped format-6 save. The current candidate uses SQLite and sharded
-> Parquet, one checker, 128 rows per group and eight groups per shard.
-> Earlier estimates are historical. [The remaining decisions](convergence-followup.md#remaining-decisions)
-> include T022, T127 and separate authorization for full migration and deployment.
+> **Workstation decision.** The [checker study](convergence-migration.md#workstation-evidence-and-operator-choice)
+> completed. Use [guarded preparation](quickstart.md#guarded-preparation) on
+> the same stopped format-6 save. Select four checkers explicitly for this
+> workstation, SQLite with immutable Parquet history, 128 rows per group and
+> eight groups per shard. Preserve the source. Review the inactive stage
+> before any installation. T022, T127 and deployment remain separate.
 
 **Branch** `010-reduce-discovery-storage` · **Updated** 2026-12-28 · [Specification](spec.md)
 
@@ -20,7 +21,7 @@ and verifies typed publication ranges. The independent pass also decodes
 evidence in Python. A second checker is a separate process. It can overlap
 proof work, but introduces serialization, another catalog mapping and
 ordered waits. Both the staged CLI and guarded launcher use one checker by
-default. Only the generic CLI accepts an explicit worker count. The older
+default. A fresh launcher records `OEIS_CHECKERS` in the preflight pins. The older
 two-worker threshold at 4,096 applies to the expanded control alone.
 See the [updated comparison](convergence.md#checker-count) and
 [remaining release decisions](convergence.md#release-boundary-and-cleanup).

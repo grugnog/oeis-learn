@@ -1,15 +1,20 @@
 # Storage decision record
 
-> **Next workstation check.** Run the [checker study](quickstart.md#workstation-checker-study)
-> on the stopped format-6 save. The current candidate uses SQLite and sharded
-> Parquet, one checker, 128 rows per group and eight groups per shard.
-> Earlier estimates are historical. [The remaining decisions](convergence-followup.md#remaining-decisions)
-> include T022, T127 and separate authorization for full migration and deployment.
+> **Workstation decision.** The [checker study](convergence-migration.md#workstation-evidence-and-operator-choice)
+> completed. Use [guarded preparation](quickstart.md#guarded-preparation) on
+> the same stopped format-6 save. Select four checkers explicitly for this
+> workstation, SQLite with immutable Parquet history, 128 rows per group and
+> eight groups per shard. Preserve the source. Review the inactive stage
+> before any installation. T022, T127 and deployment remain separate.
 
 ## Status on 2026-12-28
 
-**Keep the workstation on format 6.** Select SQLite with immutable
-Parquet history for the [operator preflight](quickstart.md#read-only-format-6-preflight).
+**Keep format 6 as the original.** Prepare the inactive SQLite and
+Parquet stage under the [operator guard](quickstart.md#guarded-preparation).
+The new review [distinguishes full-source checks from sample execution](convergence-migration.md).
+The producer statistics pass, scheduler checks, file hashing, SQL and
+payload verification have different costs. Anchor the next capacity
+decision to the sealed stage.
 In the [18,122-event rehearsal](#phase-17--layout-selection-from-the-third-workstation-cut),
 the hybrid used **46.5% less discovery space** and **27.9% less installed
 space after two saves** than compact SQLite. On 401,000 synthetic events

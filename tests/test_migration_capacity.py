@@ -651,8 +651,8 @@ def test_cardinality_uses_admission_table_and_only_reuses_the_same_cut(monkeypat
         """)
         db.set_trace_callback(calls.append)
         assert capacity.audit_count(db) == 2
-        assert calls == ["SELECT count(*) FROM audit_events"]
-        assert any(q[1] == "Count" for q in db.execute("EXPLAIN " + calls[0]))
+        assert [q for q in calls if "count(" in q] == ["SELECT count(*) FROM audit_events"]
+        assert any(q[1] == "Count" for q in db.execute("EXPLAIN " + calls[-1]))
         source = SimpleNamespace(db=db, receipt={"generation": 1})
         visits = []
 

@@ -21,7 +21,7 @@ from . import _native, archive_reader, compact, evidence, evidence_parquet, migr
 from .evidence_records import DOMAIN, MAX_GROUPS, MAX_ROWS, Occurrence
 from .evidence_scratch import Files, private_journal
 from .migration_capacity import Guard, live_count, write_budget
-from .migration_checks import Checked, Request, ordered
+from .migration_checks import Checked, Request, budget_error, ordered
 from .migration_io import Progress, locked_directory
 from .tested import encode
 
@@ -563,10 +563,10 @@ def _checked(tasks, source, target, workers, progress):
     def requests():
         for task, guest, extra in tasks:
             if max(len(guest), len(extra)) > _native.EVIDENCE_BYTES:
-                raise ValueError("guest or envelope exceeds evidence budget")
+                raise budget_error(progress.active_ordinal, "guest or envelope")
             length = len(extra.encode())
             if length > _native.EVIDENCE_BYTES:
-                raise ValueError("envelope exceeds evidence budget")
+                raise budget_error(progress.active_ordinal, "envelope")
             request = Request(task)
             request.retained = len(guest) + length
             envelopes.append((guest, extra))

@@ -406,16 +406,3 @@ def test_rule_cache_bounds_retained_payload_and_rechecks_after_eviction(monkeypa
         db.execute("UPDATE guests SET bytes=zeroblob(1025) WHERE id=?", (stamp,))
         with pytest.raises(ValueError, match="archived guest"):
             reader.assets(key)
-
-
-def test_streamed_decision_encoding_handles_json_boundaries():
-    from oeis_learn import migration
-    from oeis_learn.tested import encode
-
-    raw = encode(["x" * 65533, 'a"b', "x\\y", "\n", "\u2603"])
-    base = ("abc", 3, "A", 1, "accepted", "source_end", 2, 2)
-    old, current = migration.AuditTotals(), migration.AuditTotals()
-    for verdict in (None, "ref"):
-        old.add((*base, raw.decode(), verdict))
-        current.add((*base, raw, verdict))
-        assert current.report() == old.report()

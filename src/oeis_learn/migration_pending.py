@@ -86,7 +86,9 @@ def _pending_intents(source, target, search, cursor_state):
     def check_prompt(prompt, label):
         refresh(prompt, "pending_transfer_changed" if label == "transfer recipient" else "buffered_prompt_changed")
 
-    search_checkpoint.buffers(search, cursor_state[3:], source.summary.get("model_version"), check_prompt)
+    continuation = cursor_state[3:]
+    version = source.summary["model_version"] if continuation else None
+    search_checkpoint.buffers(search, continuation, version, check_prompt)
     if source.publisher and source.receipt["snapshot"] != target.snapshot["snapshot"] and previous:
         blockers["drain_ready_fits"] = previous
     return blockers, inferred, previous

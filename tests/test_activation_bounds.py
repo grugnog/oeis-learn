@@ -52,8 +52,22 @@ def test_comparison_budget_stops_at_exact_owner_and_resumes_committed_prefix(cat
             return raw
 
         with monkeypatch.context() as patch:
-            patch.setattr(_native, "EVIDENCE_BYTES", limit)
             patch.setattr(_native, "expand_reply", counted)
+            # Bound the eager SQL cursor too, even when the payloads are
+            # compressible. Neither oversized metadata nor a single large
+            # packed record may reach the decoder.
+            patch.setattr(_native, "EVIDENCE_BYTES", 128)
+            with pytest.raises(ValueError, match="occurrence 2.*comparison"):
+                list(migration._active_events(source))
+            patch.setattr(_native, "EVIDENCE_BYTES", limit)
+            old.db.execute("SAVEPOINT oversize")
+            old.db.execute("UPDATE comparison_log SET data=zeroblob(?) WHERE key=?",
+                           (2*limit+1, decisions[0]["key"]))
+            with pytest.raises(ValueError, match="occurrence 2.*comparison"):
+                list(migration._active_events(source))
+            assert not reads
+            old.db.execute("ROLLBACK TO oversize")
+            old.db.execute("RELEASE oversize")
             with pytest.raises(ValueError, match="occurrence 2.*comparison") as exc:
                 build(False)
             assert exc.value.ordinal == 2

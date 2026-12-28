@@ -272,3 +272,33 @@ a smaller retry unit than 32 groups and avoids the fourfold inventory
 at two. Allow at least 87,807 shard files for a retained stage plus
 two recovery copies at full groups, before directories, temporary files
 or lower occupancy. Check actual available inodes as well as free bytes.
+
+## Smaller mutable checkpoint decision
+
+For T388, retain the standalone serial writer as the control. Five-event
+rotations showed repeated page copies and the [larger sample of 13
+events](convergence-migration.md#recovery-maintenance-and-repeat-work)
+still traversed every imported record. These samples cannot establish
+the mature working set or pause distribution. Wait for the T082 recovery
+decision and a mature five-save control before starting a prototype.
+
+If unchanged history dominates measured growth or pauses, compare one
+private split layout with the same stopped save and five fixed arrival
+batches. Seal imported indexes and settled history separately. Keep live
+work, new events, counters and pending continuation in the mutable store.
+Bind the immutable roots, mutable snapshot, prompt image, exact templates
+and learner to one atomic generation marker. Retain two independently
+relocatable recovery sets including every immutable dependency. Require
+equivalent proofs of B-tree integrity, ordering, uniqueness, free pages,
+foreign keys and complete cross-store reachability before reusing a
+changed-page proof.
+
+Measure physical writes, peak incremental space by device with all
+scratch, rollback and both pairs, cold and warm lookups, save stalls,
+reopen and pinned cleanup. Interrupt each write, sync, rename and
+retirement. Damage either copy, relocate each alone, replay all historical
+queries, advance the restored learner and roll back to the prior epoch.
+Reject any missing or shared required dependency, differing result,
+unproved bound, saving below SC-006 or failure of SC-005, SC-007, SC-008
+or SC-011. Keep the serial writer and prior negative results until a
+replacement satisfies the whole comparison.

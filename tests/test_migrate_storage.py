@@ -278,6 +278,7 @@ esac
     assert invoke("--apply", str(tmp_path)).returncode
     assert invoke("--prepare-if-ready").returncode == 2
     assert invoke("--prepare-if-ready", "bad").returncode == 2
+    assert invoke("--prepare-if-ready", "a"*64, OEIS_CHECKERS="0").returncode == 2
     assert invoke("--preflight", OEIS_STORAGE_ROOT=str(state)).returncode
     assert invoke("--prepare", str(state)).returncode
     with (state/"writer.lock").open("rb") as lock:
@@ -312,6 +313,9 @@ esac
     assert runs[2].endswith("scripts.migrate_storage apply " + "b"*64)
     assert invoke("--prepare-if-ready", "a"*64).returncode == 17
     assert (tmp_path/"calls").read_text().splitlines()[-1].endswith("scripts.migrate_storage prepare-if-ready " + "a"*64)
+    assert invoke("--retire-loop-probes", "--prepare-if-ready", "a"*64, OEIS_CHECKERS="4").returncode == 17
+    assert (tmp_path/"calls").read_text().splitlines()[-1].endswith(
+        "scripts.migrate_storage prepare-if-ready " + "a"*64 + " --retire-loop-probes --workers 4")
     assert invoke("--retire-loop-probes", "--prepare-if-ready", "a"*64).returncode == 17
     assert (tmp_path/"calls").read_text().splitlines()[-1].endswith(
         "scripts.migrate_storage prepare-if-ready " + "a"*64 + " --retire-loop-probes")

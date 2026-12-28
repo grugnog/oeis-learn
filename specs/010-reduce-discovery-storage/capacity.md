@@ -1,10 +1,11 @@
 # Stopped storage diagnostic
 
-> **Next workstation check.** Run the [checker study](quickstart.md#workstation-checker-study)
-> on the stopped format-6 save. The current candidate uses SQLite and sharded
-> Parquet, one checker, 128 rows per group and eight groups per shard.
-> Earlier estimates are historical. [The remaining decisions](convergence-followup.md#remaining-decisions)
-> include T022, T127 and separate authorization for full migration and deployment.
+> **Workstation decision.** The [checker study](convergence-migration.md#workstation-evidence-and-operator-choice)
+> completed. Use [guarded preparation](quickstart.md#guarded-preparation) on
+> the same stopped format-6 save. Select four checkers explicitly for this
+> workstation, SQLite with immutable Parquet history, 128 rows per group and
+> eight groups per shard. Preserve the source. Review the inactive stage
+> before any installation. T022, T127 and deployment remain separate.
 
 The production source is the stopped **Spec 007 format-6** publication.
 Use the [workstation recalibration](#phase-17--workstation-recalibration)
@@ -1306,6 +1307,14 @@ and 3,312-byte group term. Allocate the remaining 552,927 − 7 × 583 −
 to the destination allocation unit. A partial file has its own row and
 group count. Compression, page alignment and filesystem overhead remain
 uncertain.
+
+In the former bootstrap path SQLite could retain a full-image WAL during
+the private copy. Treat old post-copy observations as endpoint sizes only.
+The [copy experiment](convergence-migration.md#recovery-maintenance-and-repeat-work)
+switched the unpublished destination to DELETE journaling before copying
+and budgeted rollback of the initial bootstrap pages. Normal WAL operation
+resumes afterward. Use the measured checkpoint, stage and transient space
+observations for the separate installation decision.
 
 The same real cuts used 8,192-byte markers, 98,304 bytes of working
 sidecars, 81,920 bytes of other files including the inbox and cache, and

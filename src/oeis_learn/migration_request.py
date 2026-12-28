@@ -79,8 +79,9 @@ def validate(state_path, catalog_path, destination_path, digest=None, *, stage=N
         if (str(source) != approval["rollback"]["state"] or str(destination) != approval["destination"]
                 or not catalogs or catalog != catalogs[0]
                 or previous is not None and Path(previous).resolve() != catalogs[-1]
-                or transfer is not None and transfer != approval["target"]["archive_transfer"]
-                or options.get("template_count") != (approval.get("reporting") or {}).get("requested")):
+                or transfer is not None and transfer != approval["target"]["archive_transfer"]):
             raise ValueError("migration stage has stale inputs, policy or destination")
+        if options.get("template_count") != (approval.get("reporting") or {}).get("requested"):
+            raise ValueError("template reporting choice differs from the approved migration stage")
     return Operation(action, source, catalog, destination, stage, digest, layout or "sqlite",
                      rows, shard_groups, retire_loop_probes, approval)
