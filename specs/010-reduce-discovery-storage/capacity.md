@@ -1343,3 +1343,29 @@ The larger pair supplied model parameters. The smaller pair used a
 different build. The central estimate missed some peaks in both reviews.
 These checks support a new rehearsal only. They do not establish SC-001,
 full-device fit, training duration or permission to migrate.
+
+### Out-of-sample check on the local rehearsal
+
+Use the same comparison on the [19,000-event fixture](results.md#phase-16--private-rehearsal).
+The first pair of values includes the stage as well as the installation
+after the second save. The second pair compares the modeled peak with
+observed additional allocation through that save. Values are bytes.
+All four runs reported some inaccessible process descriptors. The peak
+samples can miss open deleted files as well as short-lived allocations.
+
+| Events | Layout | After save, projected / observed | Through save, projected / observed |
+| ---: | --- | ---: | ---: |
+| 4,785 | SQLite | 72,728,576 / 42,930,176 | 94,732,288 / 46,452,736 |
+| 4,785 | Hybrid | 41,144,320 / 41,144,320 | 45,064,192 / 43,245,568 |
+| 5,173 | SQLite | 76,996,608 / 44,089,344 | 100,958,208 / 44,089,344 |
+| 5,173 | Hybrid | 42,790,912 / 42,418,176 | 46,940,160 / 45,940,736 |
+
+The SQLite model substantially overstates the cost of these highly
+repeated admissions. The original estimate assigns much of the increase
+between the two real cuts to each extra event. In this fixture, the
+SQLite evidence object table grew just one 4 KiB page when 388 events
+were added. The same template, origin and history diversity cannot be
+assumed across archives. Keep these data as a challenge to that model.
+Do not refit it to this synthetic source or select a layout on projected
+space alone. Check the slopes again on the fresh workstation sample.
+The hybrid's closer agreement here also gives no guaranteed upper bound.

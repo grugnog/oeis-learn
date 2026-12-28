@@ -23,6 +23,14 @@ validated the sampling and reporting procedure. The 401,000-event
 comparison used the earlier build. See the [local verification changes](#what-migration-verifies)
 for the next set of comparisons.
 
+The [private rehearsal](#phase-16--private-rehearsal) exercised both
+layouts and recovered an interrupted sharded import locally. Use the
+[single CPU workstation command](quickstart.md#rehearse-on-the-stopped-workstation)
+to measure the actual mixture of evidence before choosing a layout.
+Historical lookup times now inform the decision without a fixed veto.
+The [other performance controls](validation.md#phase-16-reassessment-of-t022)
+remain open.
+
 Reuse matters. The [earlier synthetic direct imports](capacity.md#direct-references-and-exact-template-keys) cut
 candidate discovery bytes by 55–58% on the 9,049-event sample. Relative
 to the actual source, the hybrid was still 1.5% larger and SQLite was
@@ -1115,3 +1123,117 @@ Production timing, capacity, the operator's recovery rehearsal and
 approval remain separate. This phase used prior workstation results
 and disposable local CPU copies only. It did not run a new workstation
 study, convert the production save or qualify either layout for release.
+
+## Phase 16 — Private rehearsal
+
+Ran the installed CPU wheel built from `531dd958` with the rehearsal
+driver committed in `d335ce82`. The Docker test used Python 3.12,
+PyArrow 27, no network, no GPU, read-only input mounts and the CPU
+digest fallback without NumPy. The host has Docker. The Podman launcher
+and image checks were tested separately with command doubles. Replayed
+the full log through the host progress display. The input and catalog
+file hashes matched before and after. The run took 642 s including
+container startup, 633 s within the comparison and 107 s in the
+separate recovery exercise. The 71,125-byte ZIP passed integrity and
+content checks with only status and storage measurements.
+
+Use a balanced 19,000-event stopped format-6 fixture. Reconstruct the
+earlier selections at seeds 10073 and 10074. The new selection excluded
+757 results and 2,182 template keys. Both cuts used 312 results, 45
+generations and 142 position layouts. All sampled events were reusable.
+This stresses repeated admissions. The [real 1,724-event cut](#reconciliation-of-the-two-workstation-reviews)
+had only 126 reusable events and much more diverse origins.
+
+| Cut | Layout | Discovery bytes | Installed after save, bytes | Preview + install, s | Full review, s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 4,785 spread | SQLite | 5,525,504 | 33,722,368 | 57.35 | 2.87 |
+| 4,785 spread | Hybrid | 5,386,240 | 32,075,776 | 90.35 | 10.58 |
+| 5,173 with siblings | Hybrid | 5,640,192 | 33,099,776 | 64.96 | 10.63 |
+| 5,173 with siblings | SQLite | 5,730,304 | 34,680,832 | 81.08 | 4.87 |
+
+The source allocations were 5,857,280 and 6,209,536 bytes. The 388
+extra events included 229 more template keys. Marginal discovery cost
+was 908 bytes per event in format 6, 528 in SQLite and 655 in the hybrid.
+The hybrid's installed advantage was 4.9% and 4.6%. Import timing
+reversed across inputs. The host recorded 26,409 additional steal ticks
+and 22 throttled cgroup periods during the container run. Each cut ran
+once in a different order. No timing winner or training speed claim
+follows. Keep the [component projections](capacity.md#out-of-sample-check-on-the-local-rehearsal)
+conditional on the measured data mix.
+
+Both arms matched the independent ordered export, historical
+classification, eligibility order, publication and continuation roots.
+Ordered point, page, receipt, review and donor responses, reopened
+export and next optimizer proof matched across layouts. The synthetic
+optimizer proves continuation for this sample only. The comparison
+does not rerun unbounded programs from an operator archive.
+
+### Scattered reads on the larger cut
+
+The probe uses 100 requests of each kind, the same order in each
+layout, with response digests and per-request wall and CPU time.
+The hybrid used 21 shards. A fresh application reader shares the
+SQLite connection and OS cache. Repeat uses that same reader again.
+Scattered keeps an application reader across the random requests.
+A stress page requests 64 full donor parents with a forced duplicate
+on every other page. No extra batching, sorting or deduplication is
+allowed. Times exclude hashing the answers. These are p95 wall times
+in milliseconds, using nearest rank.
+
+| Request | SQLite fresh / repeat / scattered | Hybrid fresh / repeat / scattered |
+| --- | ---: | ---: |
+| Historical point | 8.83 / 6.08 / 6.34 | 8.75 / 7.38 / 7.50 |
+| One donor parent | 1.97 / 1.20 / 1.32 | 4.47 / 2.84 / 2.76 |
+| 64 donor parents | 58.20 / 66.42 / 46.04 | 116.92 / 134.20 / 137.06 |
+
+The persistent page median was 35.94 ms for SQLite and 71.15 ms for
+the hybrid. Median process CPU was 35.95 and 71.15 ms. Recovering one
+cached projection can help an individual request. A random page can
+reach more shards than the eight-file reader holds. Repeats did not
+reliably help the tail. The [earlier cache experiments](#donor-cache-economics)
+also found no repeat advantage under forced low locality. Keep the
+bounded projection. A second persistent index would add writes and
+another ownership check on all events. The [training replay](#how-often-training-reads-history)
+issued 13 historical selections in 376 submissions with transfer
+enabled. A 64-parent request is a stress case. Its latency cannot
+be charged to each training submission. Keep separate paired,
+cold-process, mature-archive and training requirements for release.
+
+### Restart on a private sharded copy
+
+The extra import stopped after ten complete shards and 2,560 events.
+Requesting more reserve than device capacity exercised the real refusal
+without filling the device. The ordinal, count and shard hashes remained
+unchanged. Resume verified the prefix and committed the remaining 2,613
+events. Prefix checking took 11.82 s, suffix preparation 19.51 s and
+publication verification 24.11 s. The completed import matched the
+uninterrupted control. After another save, withholding a shard from
+each replica in turn left the other independently restorable at the
+expected generation. Moving the private rollback copy out of the new
+installation and reopening it as format 6 reproduced its asset manifest.
+This is a controlled exception after a commit and a forced low-margin
+check. Actual device failure and recovery of the operator's own learner
+remain separate checks.
+
+### Phase 16 local validation
+
+Rebuilt and installed the release wheel at `d335ce82`. Checked its
+revision before running the four scoping probes, shell syntax and CLI
+checks, and the installed guest from outside the checkout. The probes
+passed. Their historical comparisons remain diagnostics. The Rust
+workspace passed 136 tests and the PyO3 library passed 26. The installed
+CPU suites passed 1,366 cases across four parallel workers, 45 serial
+cases, one offline AMD kernel compilation and five interpreter cases.
+Triton warned about its floating-point fusion default. All timed
+rehearsal work finished before the test suites started.
+
+The revised tests cover wrong reader output and incomplete calibration,
+pressure, changed control, independent restores, unindexed and sparse
+inputs, a missing summary count, constrained SQLite parameter limits,
+read-only mounts, host display and ZIP contents after success or failure.
+The small two-cut and spread-only tests exercised the combined driver.
+The failure test retained a matched comparison while withholding overall
+success after a recovery error. The Git whitespace check passed.
+Workspace rustfmt reported the same differences in six unchanged files
+as Phase 15. No production save, workstation GPU or release selection
+was involved.

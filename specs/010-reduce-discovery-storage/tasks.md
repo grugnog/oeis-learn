@@ -789,10 +789,14 @@ adoption, GPU training run or broad engine comparison in this phase.
 - [X] T212 [US3] Investigate scattered donor and historical reads against the pinned CPU evidence. Measure exact ordered random reads with low locality on the new path. Keep changes only where justified. Report request counts, cold and warm tails, work digests and limitations separately from training.
 - [X] T213 [US4] On the larger private cut, force an interruption after a committed prefix, exercise the real reserve guard, resume, compare against the uninterrupted control, reopen, save, test rollback and independent fallback after damage. Protect source and catalog and keep fault injection confined to disposable data.
 - [X] T214 [US2] Combine measurement and rehearsal in one CPU-only workstation command with shared locks, read-only inputs, progress, preserved partial reports, a compact allowlisted ZIP and an ETA. Test command routing, failure paths and a real local dry run. Document how to make the final layout and migration decision from the returned evidence.
-- [ ] T215 [US5] Validate the installed build on all local CPU groups, probes, CLI, native and offline kernel checks. Review the diff, record evidence, remove temporary experiments and publish to the PR. Hand off only the workstation rehearsal. Leave T082 and adoption on hold.
+- [X] T215 [US5] Validate the installed build on all local CPU groups, probes, CLI, native and offline kernel checks. Review the diff, record evidence, remove temporary experiments and publish to the PR. Hand off only the workstation rehearsal. Leave T082 and adoption on hold.
 
 T208 precedes the three independent tasks. Start behavior changes with
 tests. Keep timed diagnostics isolated. T212–T214 share the installed
 pilot and run in sequence. T215 closes local work. The operator runs
 the workstation command separately. The returned measurements determine
 the layout recommendation and whether to request full-run authorization.
+
+See the [local validation](results.md#phase-16-local-validation),
+[estimator check](capacity.md#out-of-sample-check-on-the-local-rehearsal)
+and [workstation handoff](quickstart.md#rehearse-on-the-stopped-workstation).
