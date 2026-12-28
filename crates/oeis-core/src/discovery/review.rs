@@ -59,6 +59,112 @@ const ORDER: &str = "
     SELECT :qualify, row_number() OVER(ORDER BY ordinal,priority DESC,entry,id) AS position, source
     FROM ranked";
 
+// The two full orders differ only in whether reusable rows take a turn.
+// Compute both ordinals in the same window over the compact immutable
+// inputs. Each (mode, entry, ordinal) is unique, so the second sort needs
+// neither a duplicate identity nor an expanded historical audit.
+const BOTH_ORDERS: &str = "
+    WITH candidates AS (
+        SELECT e.ordinal AS source,e.entry,e.identity,e.representative,e.status!='reusable' AS pending,
+            CASE WHEN p.reason LIKE '%cap%' AND json_extract(p.data,'$.coverage.count')>e.matched THEN 2
+                 WHEN p.reason LIKE '%cap%' OR p.reason='extension' THEN 1 ELSE 0 END AS priority
+        FROM audit_events e CROSS JOIN audit_profiles p ON p.id=e.profile WHERE e.ordinal>0),
+    ranked AS (
+        SELECT source,entry,priority,pending,row_number() OVER preference AS full,
+            sum(pending) OVER preference AS qualification FROM candidates
+        WINDOW preference AS (PARTITION BY entry ORDER BY priority DESC,representative DESC,identity
+                              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)),
+    modes(qualify) AS (VALUES(0),(1))
+    SELECT qualify,source FROM ranked CROSS JOIN modes WHERE qualify=0 OR pending
+    ORDER BY qualify,CASE qualify WHEN 0 THEN full ELSE qualification END,priority DESC,entry";
+
+// Each record ends at the indexed position. A page of up to 64 members,
+// including its lookahead, spans at most two 128-member records.
+const RANK_BLOCK: usize = 128;
+
+fn pack_ranks(db: &Connection, through: i64) -> Result<()> {
+    let mut order = db.prepare(BOTH_ORDERS)?;
+    let mut rows = order.query([])?;
+    let mut insert = db.prepare("INSERT INTO audit_order VALUES(?,?,?)")?;
+    let mut block = Vec::with_capacity(8 * RANK_BLOCK);
+    let mut mode = false;
+    let mut position = 0i64;
+    while let Some(row) = rows.next()? {
+        let qualify = row.get::<_, bool>(0)?;
+        if qualify != mode {
+            if !block.is_empty() {
+                insert.execute(params![mode, position, block])?;
+                block.clear();
+            }
+            mode = qualify;
+            position = 0;
+        }
+        let source = row.get::<_, i64>(1)?;
+        if through <= u32::MAX as i64 {
+            block.extend_from_slice(&(source as u32).to_le_bytes());
+        } else {
+            block.extend_from_slice(&source.to_le_bytes());
+        }
+        position += 1;
+        if position % RANK_BLOCK as i64 == 0 {
+            insert.execute(params![mode, position, block])?;
+            block.clear();
+        }
+    }
+    if !block.is_empty() {
+        insert.execute(params![mode, position, block])?;
+    }
+    Ok(())
+}
+
+fn rank_page(
+    db: &Connection,
+    qualify: bool,
+    through: i64,
+    position: i64,
+    size: i64,
+) -> Result<String> {
+    let mut read = db.prepare_cached(
+        "SELECT position,source FROM audit_order WHERE qualify=? AND position>? ORDER BY position LIMIT 2")?;
+    let mut rows = read.query(params![qualify, position])?;
+    let width = if through <= u32::MAX as i64 { 4 } else { 8 };
+    let mut page = Vec::with_capacity(size as usize);
+    while let Some(row) = rows.next()? {
+        let end: i64 = row.get(0)?;
+        let bytes = row.get_ref(1)?.as_blob()?;
+        let count = bytes.len() / width;
+        let start = end - count as i64;
+        if count == 0
+            || count > RANK_BLOCK
+            || bytes.len() % width != 0
+            || start < 0
+            || start > position + page.len() as i64
+            || start % RANK_BLOCK as i64 != 0
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        for token in bytes
+            .chunks_exact(width)
+            .skip((position - start).max(0) as usize)
+        {
+            let mut raw = [0u8; 8];
+            raw[..width].copy_from_slice(token);
+            let source = i64::from_le_bytes(raw);
+            if !(1..=through).contains(&source) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            page.push(source);
+            if page.len() == size as usize {
+                break;
+            }
+        }
+        if page.len() == size as usize {
+            break;
+        }
+    }
+    serde_json::to_string(&page).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
 // A rowid is a cursor, not a count. Rank only the immutable audit fields.
 // The frozen image authenticates this table together with the order. The
 // range cache is connection-local and never survives a restore.
@@ -89,6 +195,54 @@ fn rank_cut(db: &Connection, previous: i64, through: i64) -> Result<(i64, Vec<u8
     Ok((count, sum.finalize().to_vec()))
 }
 
+// Installed v1 orders predate both the approval-time import seal and the
+// trigger guard. Only those archives may use this expensive compatibility
+// check. Compare every source position against the original reference SQL.
+pub(super) fn verify_legacy_order(db: &Connection) -> Result<bool> {
+    if !db.query_row(
+        "SELECT (SELECT count(*) FROM audit_rank_cut)=1
+         AND EXISTS(SELECT 1 FROM audit_rank_cut a JOIN discovery_epoch d
+            ON a.epoch=d.epoch AND a.snapshot=d.snapshot
+            WHERE a.version=1 AND through=coalesce((SELECT max(ordinal) FROM audit_events),0))
+         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name GLOB 'invalidate_rank_*')
+         AND EXISTS(SELECT 1 FROM evidence_inventory WHERE id=1
+            AND json_type(CAST(data AS TEXT),'$.imported') IS NULL
+            AND json_type(CAST(data AS TEXT),'$.transition') IS NULL)
+         AND NOT EXISTS(SELECT 1 FROM audit_order WHERE qualify NOT IN (0,1))",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(false);
+    }
+    let (through, n, digest): (i64, i64, Vec<u8>) =
+        db.query_row("SELECT through,n,root FROM audit_rank_cut", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    if rank_cut(db, 0, through)? != (n, digest) {
+        return Ok(false);
+    }
+    let mut expected = db.prepare(ORDER)?;
+    let mut saved =
+        db.prepare("SELECT position,source FROM audit_order WHERE qualify=? ORDER BY position")?;
+    for mode in [0, 1] {
+        let mut rows =
+            expected.query(named_params! {":through":through,":previous":0,":qualify":mode})?;
+        let mut actual = saved.query([mode])?;
+        while let Some(row) = rows.next()? {
+            let Some(stored) = actual.next()? else {
+                return Ok(false);
+            };
+            if row.get_ref(1)? != stored.get_ref(0)? || row.get_ref(2)? != stored.get_ref(1)? {
+                return Ok(false);
+            }
+        }
+        if actual.next()?.is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn index_history(db: &Connection, temporary: bool) -> Result<()> {
     let through: i64 = db.query_row(
         "SELECT coalesce(max(rowid),0) FROM historical_audits",
@@ -115,17 +269,14 @@ fn index_history(db: &Connection, temporary: bool) -> Result<()> {
         "INSERT INTO audit_rank_cut SELECT 1,?,?,?,snapshot,epoch FROM discovery_epoch",
         params![through, count, root],
     )?;
-    let mut insert = db.prepare(&format!("INSERT INTO audit_order {ORDER}"))?;
-    for qualify in [0, 1] {
-        insert.execute(named_params! {":previous":0,":through":through,":qualify":qualify})?;
-    }
     // A compact import seals its occurrence partition and both rank
     // orders together. The outer work-image digest authenticates them on
     // open. On the writable copy invalidate that proof transactionally on
     // any change, even a same-count substitution or a rank-only change.
     if !temporary && exists(db, "audit_events")? {
+        pack_ranks(db, through)?;
         db.execute_batch(
-            "UPDATE audit_rank_cut SET version=2;
+            "UPDATE audit_rank_cut SET version=3;
             CREATE TABLE audit_rank_guard AS SELECT * FROM audit_rank_cut;",
         )?;
         for table in [
@@ -140,6 +291,11 @@ fn index_history(db: &Connection, temporary: bool) -> Result<()> {
                      BEGIN DELETE FROM audit_rank_guard; END;"
                 ))?;
             }
+        }
+    } else {
+        let mut insert = db.prepare(&format!("INSERT INTO audit_order {ORDER}"))?;
+        for qualify in [0, 1] {
+            insert.execute(named_params! {":previous":0,":through":through,":qualify":qualify})?;
         }
     }
     Ok(())
@@ -165,10 +321,15 @@ fn history(
             UNION SELECT name FROM temp.sqlite_schema) WHERE name IN ('audit_order','audit_rank_cut')",
         [], |r|r.get::<_,bool>(0))?;
     let guarded = has_index && exists(db, "audit_rank_guard")?;
+    let version: i64 = if guarded {
+        db.query_row("SELECT version FROM audit_rank_cut", [], |row| row.get(0))?
+    } else {
+        1
+    };
     if guarded
         && !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM audit_rank_guard JOIN audit_rank_cut
-          USING(version,through,n,root,snapshot,epoch) WHERE version=2)
+          USING(version,through,n,root,snapshot,epoch) WHERE version IN (2,3))
           AND 12=(SELECT count(*) FROM sqlite_schema
                   WHERE type='trigger' AND name GLOB 'invalidate_rank_*')",
             [],
@@ -182,9 +343,10 @@ fn history(
             "SELECT EXISTS(SELECT 1 FROM audit_rank_cut a JOIN discovery_epoch d
                 ON d.snapshot=a.snapshot AND d.epoch=a.epoch WHERE version=? AND through=?
                 AND n=coalesce((SELECT max(position) FROM audit_order WHERE qualify=0),0))",
-            [if guarded { 2 } else { 1 }, through],
+            [version, through],
             |r| r.get::<_, bool>(0),
         )?;
+    let mut packed = None;
     let order = if indexed {
         if position == 0 && !guarded {
             let (count, root) = rank_cut(db, previous, through)?;
@@ -196,7 +358,12 @@ fn history(
                 return Err(rusqlite::Error::InvalidQuery);
             }
         }
-        "SELECT * FROM audit_order WHERE qualify=:qualify"
+        if version == 3 {
+            packed = Some(rank_page(db, qualify, through, position, size + 1)?);
+            "SELECT :position+key+1 AS position,value AS source FROM json_each(:ranks)"
+        } else {
+            "SELECT * FROM audit_order WHERE qualify=:qualify"
+        }
     } else {
         // One bounded lifetime per connection. Switching scope evicts the
         // previous range. Publish the key only after the sort succeeds.
@@ -266,6 +433,12 @@ fn history(
         if let Some(i) = statement.parameter_index(parameter)? {
             statement.raw_bind_parameter(i, value)?;
         }
+    }
+    if let Some(ranks) = packed {
+        let index = statement
+            .parameter_index(":ranks")?
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        statement.raw_bind_parameter(index, ranks)?;
     }
     let mut rows = statement.raw_query();
     for _ in 0..size {

@@ -19,9 +19,10 @@ import zlib
 
 from . import _native, archive_reader, compact, evidence, evidence_parquet, migration, migration_stage, publication, state
 from .evidence_records import DOMAIN, MAX_GROUPS, MAX_ROWS, Occurrence
+from .evidence_scratch import Files, private_journal
 from .migration_capacity import Guard, write_budget
-from .migration_checks import ordered
-from .migration_io import Progress, locked_directory, write_marker
+from .migration_checks import Checked, Request, ordered
+from .migration_io import Progress, locked_directory
 from .tested import encode
 
 SHARD_GROUPS = MAX_GROUPS
@@ -86,7 +87,8 @@ def _advance(chain, encoded, extra):
     # encoded the entire record. The original envelope is a JSON *string*.
     digest = sha256(chain)
     digest.update(b"[")
-    digest.update(encoded)
+    for part in (encoded,) if isinstance(encoded, bytes) else encoded:
+        digest.update(part)
     digest.update(b",")
     digest.update(encode(extra))
     digest.update(b"]")
@@ -121,7 +123,7 @@ def _split(record, guest, extra, layout, *, lengths=None):
             del envelope[k]
         extra = [envelope, names]
     shared = dict(wasm=wasm, guest=guest, binding=meta, **positions, qualification=encode(qualification),
-                  prompt=encode(prompt), proof=encode(result))
+                  prompt=encode(prompt), proof=record.proof if isinstance(record, Checked) else encode(result))
     binding_bytes = encode(binding)
     detail = dict(selection=_factor(history, binding_bytes))
     if "origin" in data:
@@ -245,7 +247,7 @@ def _fields(key, data, result, refs, proposal, evaluation):
             proposal, evaluation, refs.get("selection"))
 
 
-def _commit(db, root, layout, number, first, groups, fault, *, shard, sink=None):
+def _commit(db, root, layout, number, first, groups, fault, *, shard, sink=None, files=None):
     """Publish all the groups of one file and their indexes in a single transaction."""
     external = layout == "parquet"
     blocks = []
@@ -257,7 +259,8 @@ def _commit(db, root, layout, number, first, groups, fault, *, shard, sink=None)
             db.executemany("INSERT INTO evidence_occurrences VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", index)
 
     with compact.publication_transaction(db):
-        with (evidence_parquet.writer(root, shard, fault, budget=2*LIMIT) if external else nullcontext()) as append:
+        with (evidence_parquet.writer(root, shard, fault, budget=2*LIMIT, files=files)
+              if external else nullcontext()) as append:
             for group, (records, chain) in enumerate(groups):
                 validate_geometry(len(records), group+1)
                 rows, index, charged = [], [], set()
@@ -276,18 +279,19 @@ def _commit(db, root, layout, number, first, groups, fault, *, shard, sink=None)
                     rows.append([*item, refs])
                     values = _projection(record, refs)
                     index.append(Occurrence.projected(first+slot, number, slot, values))
-                raw = encode(rows)
-                if len(raw) > LIMIT:
-                    raise ValueError("encoded block exceeds budget")
                 if sink is not None:
                     sink.publish_group(records, {row[0][0]: row[-1]["proof"] for row in rows}, index)
                 if external:
-                    size = append(rows, index)
+                    size, length = append(rows, index)
                 else:
+                    raw = encode(rows)
+                    length = len(raw)
+                    if length > LIMIT:
+                        raise ValueError("encoded block exceeds budget")
                     payload = zlib.compress(raw, 1) if layout == "sqlite" else raw
                     size = len(payload)
-                _check_budget(len(rows), len(raw), size)
-                info = number, first, len(rows), len(raw), size
+                _check_budget(len(rows), length, size)
+                info = number, first, len(rows), length, size
                 if external:
                     # The external file must be durable before indexing. The
                     # installed writer already owns each occurrence in SQL.
@@ -506,7 +510,9 @@ def _verify(db, root, layout, pins, shard_groups, *, inputs=None, target=None, s
             total += len(records)
             if sink is not None and (number % shard_groups == 0 or number == count):
                 sink.check_boundary(total, chain)
-    if db.execute("SELECT count(*),coalesce(max(ordinal),0) FROM evidence_occurrences").fetchone() != (total, total):
+    table = "audit_events" if sink is not None else "evidence_occurrences"
+    if (db.execute(f"SELECT count(*) FROM {table}").fetchone() != (total,)
+            or db.execute(f"SELECT coalesce(max(ordinal),0) FROM {table}").fetchone() != (total,)):
         raise ValueError("missing committed ordinal")
     if resume_source is not None:
         return total, count, chain, inputs
@@ -556,8 +562,15 @@ def _checked(tasks, source, target, workers, progress):
 
     def requests():
         for task, guest, extra in tasks:
+            if max(len(guest), len(extra)) > _native.EVIDENCE_BYTES:
+                raise ValueError("guest or envelope exceeds evidence budget")
+            length = len(extra.encode())
+            if length > _native.EVIDENCE_BYTES:
+                raise ValueError("envelope exceeds evidence budget")
+            request = Request(task)
+            request.retained = len(guest) + length
             envelopes.append((guest, extra))
-            yield task
+            yield request
 
     with closing(ordered(requests(), source, target, target.worker.verifier.reader, workers, progress)) as records:
         for record in records:
@@ -573,10 +586,12 @@ def _groups(records, target, rows, progress, chain):
         # the links in migration._write and Publisher._link.
         if target is not None:
             _validate(record, target)
-        encoded = encode(record)
-        needed = len(encoded) + len(extra.encode())
+        encoded = record.slices() if isinstance(record, Checked) else (encode(record),)
+        needed = sum(map(len, encoded)) + len(extra.encode())
         if needed > LIMIT or len(guest) > LIMIT:
-            raise ValueError("record or guest exceeds evidence block budget")
+            ordinal = getattr(progress, "active_ordinal", None) or progress.committed+len(batch)+1
+            raise ValueError(f"migration occurrence {ordinal}: record or guest exceeds evidence block budget, "
+                             "preserve the cut and resume with sufficient resources")
         if batch and size + needed + (0 if guest in guests else len(guest)) > LIMIT:
             progress.check("evidence_chunk", write_budget(size, len(batch)))
             yield batch, chain
@@ -587,6 +602,7 @@ def _groups(records, target, rows, progress, chain):
             size += len(guest)
             guests.add(guest)
         chain = _advance(chain, encoded, extra)
+        del encoded
         batch.append((record, guest, extra))
         size += needed
         if len(batch) == rows:
@@ -601,6 +617,7 @@ def _groups(records, target, rows, progress, chain):
 def _build(db, root, source, target, pins, layout, rows, shard_groups, fault, resume, progress,
            *, sink=None, workers=1):
     validate_geometry(rows, shard_groups)
+    files = Files(root, sha256(pins).hexdigest())
     db.execute("PRAGMA synchronous=FULL")
     if not resume and sink is None:
         with compact.publication_transaction(db):
@@ -629,10 +646,22 @@ def _build(db, root, source, target, pins, layout, rows, shard_groups, fault, re
     if committed != expected and db.execute("SELECT completed FROM evidence_session").fetchone() != (0,):
         raise ValueError("changed evidence completion state")
     if layout == "parquet" and resume:
-        # Only an unsealed, authenticated private stage can own this scratch name.
-        (root / ".segment.tmp").unlink(missing_ok=True)
+        # A synced file may have been published before the SQL rollback. Only
+        # the writer of the next uncommitted shard can have left these files.
+        name = evidence_parquet.name(number//shard_groups+1)
+        if number % shard_groups == 0 and committed < expected:
+            files.unlink(root/".segment.tmp", name)
+            files.unlink(root/name, name)
+        if (root/".segment.tmp").exists():
+            raise ValueError("unexpected private segment outside committed range")
+
+    def mix():
+        if sink is None:
+            return {}
+        return dict(prefix_pairs=sink.totals.pairs, reusable=sink.totals.statuses["reusable"])
+
     progress.committed = committed
-    progress.begin("preparing_evidence", events=committed, workers=workers, last_committed_ordinal=committed)
+    progress.begin("preparing_evidence", events=committed, workers=workers, last_committed_ordinal=committed, **mix())
     with closing(_checked(tasks, source, target, workers, progress)) as checked:
         batches = _groups(checked, target if sink is None else None, rows, progress, chain)
         for batch in batches:
@@ -640,11 +669,11 @@ def _build(db, root, source, target, pins, layout, rows, shard_groups, fault, re
                 raise ValueError("incomplete committed shard")
             chunk = sequence((batch,), islice(batches, shard_groups-1))
             number, committed, chain = _commit(db, root, layout, number+1, committed+1, chunk, fault,
-                                               shard=number//shard_groups+1, sink=sink)
-            progress.update(committed, expected, last_committed_ordinal=committed)
+                                               shard=number//shard_groups+1, sink=sink, files=files)
+            progress.update(committed, expected, last_committed_ordinal=committed, **mix())
             fault("acknowledged")
     progress.begin("verifying_evidence", events=committed)
-    # Integrated imports verify the copied image and complete publication
+    # Integrated imports reopen the closed image and verify the publication
     # before sealing. Standalone experiments have only this single image.
     if committed != expected or (sink is None and
                                  _verify(db, root, layout, pins, shard_groups) != (committed, number, chain)):
@@ -686,9 +715,18 @@ def prepare(old, catalog, directory, *, layout, rows=128, shard_groups=SHARD_GRO
             pins = encode(dict(domain=DOMAIN, source=source.receipt, assets=source.assets, catalogs=catalogs,
                                build=_native.build_revision(), target=target.configuration,
                                layout=layout, rows=rows, shard_groups=shard_groups, budget=LIMIT))
+            files = Files(root, sha256(pins).hexdigest(), create=not resume)
+            if resume:
+                for path in root.iterdir():
+                    files.require(path)
+            else:
+                with files.create(root/INDEX, INDEX):
+                    pass
             with archive_reader.native_source(source) as native, closing(_native.Store(root / INDEX)) as db:
+                private_journal(db, root, INDEX)
                 report = _build(db, root, native, target, pins, layout, rows, shard_groups, fault, resume, progress)
                 rechecked = migration_stage.pins(native, catalog, Progress())
+            files.unlink(root/(INDEX+"-journal"), INDEX+"-journal")
         if catalogs != rechecked or any(
                 state.RecoveryPoints.digest(old/name) != digest for name, digest in source.assets.items()):
             raise ValueError("changed source during evidence import")
@@ -696,10 +734,12 @@ def prepare(old, catalog, directory, *, layout, rows=128, shard_groups=SHARD_GRO
         progress.check("sealing_evidence", len(encode(report)))
         marker = root / ".inventory.tmp"
         if resume:
-            marker.unlink(missing_ok=True)
-        write_marker(marker, report)
+            files.unlink(marker, marker.name)
+        files.write(marker, report)
         fault("before_seal")
-        os.replace(marker, root / SEAL)
+        files.require(marker)
+        os.link(marker, root/SEAL, follow_symlinks=False)
+        marker.unlink()
         state.fsync_directory(root)
         state.fsync_directory(root.parent)
         fault("sealed")

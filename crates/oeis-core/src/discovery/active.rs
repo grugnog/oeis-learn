@@ -6,6 +6,7 @@ use rusqlite::{functions::FunctionFlags, Connection, Error, Result};
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
 
 pub(super) const LIMIT: usize = 8 << 20;
 pub(super) const INVALID: &str = "invalid active publication reference";
@@ -193,31 +194,81 @@ fn text<'a>(c: &'a rusqlite::functions::Context<'_>, index: usize) -> Result<&'a
     c.get_raw(index).as_str().map_err(|_| invalid())
 }
 
-fn object(c: &rusqlite::functions::Context<'_>, index: usize) -> Result<Vec<u8>> {
-    unpack(
+// Disabled in normal use. Count physical object decodes, including
+// payload bytes before any JSON expansion, on the calling thread.
+thread_local! {
+    static DECODES: Cell<Option<[u64;4]>> = const { Cell::new(None) };
+}
+
+#[pyo3::pyfunction]
+pub fn active_decodes(enabled: bool) -> (u64, u64, u64, u64) {
+    let [wasm, offer, proof, bytes] = DECODES
+        .with(|c| c.replace(enabled.then_some([0; 4])))
+        .unwrap_or_default();
+    (wasm, offer, proof, bytes)
+}
+
+fn object(c: &rusqlite::functions::Context<'_>, index: usize, kind: usize) -> Result<Vec<u8>> {
+    let decoded = unpack(
         c.get_raw(index).as_blob().map_err(|_| invalid())?,
         c.get_raw(index + 1).as_blob().map_err(|_| invalid())?,
-    )
+    )?;
+    DECODES.with(|c| {
+        if let Some(mut counts) = c.get() {
+            counts[kind] += 1;
+            counts[3] += decoded.len() as u64;
+            c.set(Some(counts));
+        }
+    });
+    Ok(decoded)
+}
+
+// The same fitted module may serve thousands of distinct proposals.
+// Reuse only a pure expansion of byte-identical inputs, never an object
+// id or an unchecked digest. Bound the one-entry cache even for outliers.
+struct Expansion {
+    raw: String,
+    digest: Vec<u8>,
+    payload: Vec<u8>,
+    expanded: String,
 }
 
 pub(super) fn register(db: &Connection) -> Result<()> {
+    super::continuation::register(db)?;
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
         | FunctionFlags::SQLITE_DIRECTONLY;
-    db.create_scalar_function("oeis_binding", 3, flags, |c| {
+    let last = RefCell::new(None::<Expansion>);
+    db.create_scalar_function("oeis_binding", 3, flags, move |c| {
         let raw = text(c, 0)?;
-        let module = object(c, 1)?;
+        let digest = c.get_raw(1).as_blob().map_err(|_| invalid())?;
+        let payload = c.get_raw(2).as_blob().map_err(|_| invalid())?;
+        if let Some(ref previous) = *last.borrow() {
+            if previous.digest == digest && previous.raw == raw && previous.payload == payload {
+                return Ok(previous.expanded.clone());
+            }
+        }
+        let module = object(c, 1, 0)?;
         let token = parse::<Binding>(raw)?.executable.wasm;
         let wasm = serde_json::to_string(&module).map_err(|_| invalid())?;
-        replace(raw, token, &wasm)
+        let expanded = replace(raw, token, &wasm)?;
+        if expanded.len() + raw.len() + payload.len() <= 1 << 20 {
+            last.replace(Some(Expansion {
+                raw: raw.to_owned(),
+                digest: digest.to_vec(),
+                payload: payload.to_vec(),
+                expanded: expanded.clone(),
+            }));
+        }
+        Ok(expanded)
     })?;
     db.create_scalar_function("oeis_offer", 5, flags, |c| {
-        let body = object(c, 3)?;
+        let body = object(c, 3, 1)?;
         offer(text(c, 0)?, text(c, 1)?, text(c, 2)?, &body)
     })?;
     db.create_scalar_function("oeis_result", 3, flags, |c| {
         let raw = text(c, 0)?;
-        let proof = object(c, 1)?;
+        let proof = object(c, 1, 2)?;
         replace(
             raw,
             coverage(raw)?,

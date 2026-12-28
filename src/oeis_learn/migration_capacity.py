@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from contextlib import ExitStack, closing
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -115,6 +116,7 @@ class Guard:
     def __init__(self, paths, *, outstanding=CHUNK, reserve=0):
         if reserve < 0:
             raise ValueError("negative space reserve")
+        self._persist = None
         self.paths, self.devices, self.volumes = {}, {}, {}
         for role, path in paths.items():
             path = parent(path)
@@ -127,12 +129,72 @@ class Guard:
                                             reserve=max((free + 9)//10, 2*outstanding, reserve), roles=[])
             self.volumes[device]["roles"].append(role)
 
+    def retain(self, floors):
+        """A volume can be shared by multiple roles. Reserve its maximum once."""
+        if (not isinstance(floors, dict) or set(floors) != set(self.volumes)
+                or any(type(n) is not int or n < 0 for n in floors.values())):
+            raise ValueError("changed reserve devices or invalid preflight reserve")
+        for device, size in floors.items():
+            v = self.volumes[device]
+            v["reserve"] = max(v["reserve"], size)
+
+    def bind(self, path, identity, *, required=False):
+        """Persist the highest observed floors independently of scientific results."""
+        from .tested import encode
+        from .state import fsync_directory
+        import fcntl
+
+        def observe_floor():
+            with ExitStack() as stack:
+                previous = None
+                if os.path.lexists(path):
+                    if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+                        raise ValueError("indirect migration reserve")
+                    # The parent can already be locked for publication.
+                    # Serialize concurrent raises on the observed record.
+                    opened = stack.enter_context(os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb"))
+                    fcntl.flock(opened, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if not os.path.samestat(path.lstat(), os.fstat(opened.fileno())):
+                        raise ValueError("replaced migration reserve")
+                    raw = opened.read()
+                    record = json.loads(raw)
+                    if (not isinstance(record, dict) or record.get("owner") != identity
+                            or record.get("digest") != hashlib.sha256(encode([identity, record.get("floors")])).hexdigest()):
+                        raise ValueError("stale migration reserve record")
+                    previous = record["floors"]
+                    self.retain(previous)
+                elif required or self._persist is not None:
+                    raise ValueError("missing migration reserve record")
+                values = {key: row["reserve"] for key, row in self.volumes.items()}
+                if previous == values:
+                    return
+                record = dict(owner=identity, floors=values,
+                              digest=hashlib.sha256(encode([identity, values])).hexdigest())
+                with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+                    temp = Path(folder)/"reserve"
+                    with temp.open("xb") as f:
+                        f.write(encode(record))
+                        f.flush()
+                        os.fsync(f.fileno())
+                    if previous is None:
+                        os.link(temp, path)
+                    else:
+                        os.replace(temp, path)
+                fsync_directory(path.parent)
+        observe_floor()
+        self._persist = observe_floor
+
     def protect(self, **writes):
         """Raise the floor for an indivisible image, spool, pack or sort run."""
+        changed = False
         for role, size in writes.items():
             volume = self.volumes[self.devices[role]]
             volume["outstanding"] = max(volume.get("outstanding", 0), size)
-            volume["reserve"] = max(volume["reserve"], 2*size)
+            if volume["reserve"] < 2*size:
+                volume["reserve"] = 2*size
+                changed = True
+        if changed and self._persist:
+            self._persist()
 
     def check(self, phase, needs):
         by_device = coexist(self.devices, {phase: needs})
@@ -248,12 +310,17 @@ def _sample(source, width=32, *, scratch_dir=None, compact=False, prior=None):
     rows, strata, layouts, entries = [], Counter(), set(), Counter()
     total = 0
     generation = source.receipt["generation"]
-    if prior is None:
+    from .novelty import template_cut
+
+    census = getattr(source, "template_census", None)
+    if prior is not None:
+        templates, template_bytes = prior["templates"], prior["template_bytes"]
+    elif census and census[0] is db and census[1] == generation and census[2] == template_cut(db):
+        templates, template_bytes = census[3]
+    else:
         templates, template_bytes = db.execute("""SELECT count(*),coalesce(sum(
             length(CAST(period AS BLOB)) + length(CAST(digest AS BLOB))),0)
             FROM proposal_templates WHERE generation<=?""", (generation,)).fetchone()
-    else:
-        templates, template_bytes = prior["templates"], prior["template_bytes"]
     lineage = origin_bytes = unknown_layouts = missing_history = live_links = 0
     origins, results = Counter(), Counter()
     if source.publisher:
@@ -509,13 +576,16 @@ def compact_scenario(layout, *, events, results, templates, rollback, learner, p
     phases = dict(
         source_load=dict(python_temp=learner),
         rebuild=dict(preview=image+segments+prompts+journal, temp=image),
-        index=dict(preview=2*(image+segments)+prompts+journal, temp=2*image),
+        index=dict(preview=3*image+segments+prompts+journal, temp=2*image),
         final_copy=dict(preview=2*(image+segments)+prompts+journal+2*manifest),
         membership=dict(preview=2*(image+segments)+prompts+sizes["membership_scratch"]+journal),
         seal=dict(preview=image+segments+manifest, stage=stage),
-        backup=dict(stage=stage, work=working+prompts+other+learner+recovery+journal),
+        backup=dict(stage=stage, work=working+prompts+other+2*image+2*learner+2*segments+2*manifest+CHUNK,
+                    temp=image),
         rollback_copy=dict(stage=stage, work=installed),
-        restore=dict(stage=stage, work=installed+image, temp=image, python_temp=image),
+        # The independent child can still allocate two work images after
+        # the installed tree is durable, plus one sort and one restore spool.
+        restore=dict(stage=stage, work=installed+2*image, temp=image, python_temp=image),
         next_save=dict(stage=stage, work=saved+journal),
         rotation=dict(stage=stage, work=rotation),
         maintenance=dict(stage=stage, work=rotation+image+learner, python_temp=image))
@@ -665,6 +735,13 @@ def assess(source, catalog, guard, *, staged, hours=24, layout=None, rows=None, 
         if not staged:
             raise ValueError("compact storage requires a stage")
         details = _compact_cases(source, sample, guard, layout, rows, shard_groups, rollback, learner, inventory)
+        stress = details["scenarios"]["upper"]["bytes"]
+        image = stress["image"]
+        guard.protect(work=max(image, stress["learner"], stress["manifest"]),
+                      preview=max(image, stress["learner"], inventory),
+                      temp=max(image, inventory), python_temp=max(image, learner))
+        margins = {device: min(v["initial_free"], available(guard.paths[device])) - v["reserve"]
+                   for device, v in guard.volumes.items()}
         cases.update({k: v["phases"] for k, v in details["scenarios"].items()})
         images = {k: v["bytes"]["image"] for k, v in details["scenarios"].items()}
         budgets = {}  # No single image multiplier for a mix of shards and SQLite.
@@ -731,20 +808,35 @@ def assess(source, catalog, guard, *, staged, hours=24, layout=None, rows=None, 
                                margin_bytes=free-peaks["upper"], next_save_margin_bytes=free-saves["upper"],
                                conversion=verdict(peaks["lower"], None if reasons else peaks["upper"], free) if can_write else "fit",
                                next_save=verdict(saves["lower"], None if reasons else saves["upper"], free) if saves["upper"] else "fit")
-    limiting = min(volumes, key=lambda d: margins[d] - volumes[d]["maintenance_bytes"]["lower"]
-                   if volumes[d]["maintenance_bytes"]["upper"] else math.inf)
-    training = horizon(margins[limiting], volumes[limiting]["maintenance_bytes"]["lower"], None, hours=hours)
+    limits = {scenario: min(volumes, key=lambda d: margins[d] - volumes[d]["maintenance_bytes"][scenario]
+                            if volumes[d]["maintenance_bytes"]["upper"] else math.inf)
+              for scenario in cases}
+    limiting = limits["upper"]
+    training = horizon(margins[limits["lower"]], volumes[limits["lower"]]["maintenance_bytes"]["lower"],
+                       None, hours=hours)
     training.update(reason="need comparable post-install allocation, rotation and burst measurements",
-                    limiting_scenario_device=limiting)
+                    limiting_scenario_device=limiting, limiting_devices=limits)
     blocked = blockers(source)
+    jobs = source.bundle.get("pending_search", {})
+    mandatory = Counter(stage for stage, _ in jobs.get("jobs", ()))
+    mandatory["ready_fits"] = len(jobs.get("ready_fits", ()))
+    mandatory["transfers"] = len(jobs.get("transfer_ready", ()))
+    mandatory["rewrite_comparisons"] = blocked.get("drain_rewrite_comparisons", 0)
+    advice = None
+    if blocked:
+        advice = ("Resolve mandatory work on the producer, then save and recheck."
+                  if set(blocked) != {"drain_loop_probes"} else
+                  "A sampler can wait indefinitely. Review the census and explicitly retire eligible loop probes.")
+    elif reasons:
+        advice = "Capacity is uncertain. Review the stress scenario, device reserves and missing evidence."
     return dict(operation="activate" if source.publisher else "migrate", build=_native.build_revision(),
                 source=source.receipt, target_revision=revision, layout=layout or "migration/v1",
                 policy=evidence.ORIGINAL_POLICY,
                 counts={key: source.summary.get(key) for key in ("model_version", "verified_structures",
                         "sequences_solved", "elapsed_seconds", "discovery_events")},
-                blockers=blocked, loop_probes=getattr(source, "loop_probes", None),
+                blockers=blocked, mandatory=dict(mandatory), loop_probes=getattr(source, "loop_probes", None),
                 deferred=["prompt compatibility", "repair availability", "verified install"],
-                advice="drain outstanding work or cancel review requests and save again" if blocked else None,
+                advice=advice,
                 sample=sample, seconds=time.monotonic()-start, rollback_bytes=rollback,
                 assets=assets, image_bytes=images, **details,
                 volumes=volumes, uncertainty=reasons, training=training,

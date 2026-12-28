@@ -145,11 +145,20 @@ pub(super) fn initialize_work(db: &Connection) -> PyResult<()> {
 /// Only a verified training pair goes through this path. Reader copies (in
 /// particular migration inventories) retain their original table layout.
 fn upgrade(db: &mut Connection) -> PyResult<()> {
+    super::continuation::register(db).map_err(sqlite_error)?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;")
         .map_err(sqlite_error)?;
     let tx = db.transaction().map_err(sqlite_error)?;
     let has = |table: &str| tx.table_exists(None, table).map_err(sqlite_error);
     let prior_flow = has("work_flow")?;
+    let prior_checks = has("continuation_checks")?;
+    if !prior_checks {
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS reserve_delivery;
+            DROP TRIGGER IF EXISTS update_delivery; DROP TRIGGER IF EXISTS release_delivery;",
+        )
+        .map_err(sqlite_error)?;
+    }
     let prior_load = has("visible_load")?;
     let legacy = has("visible_delivery")?;
     for (table, column, definition) in [
@@ -212,6 +221,9 @@ fn upgrade(db: &mut Connection) -> PyResult<()> {
         }
         tx.execute_batch("DROP TABLE visible_delivery")
             .map_err(sqlite_error)?;
+    }
+    if !prior_checks || !prior_flow {
+        super::continuation::backfill(&tx).map_err(sqlite_error)?;
     }
     tx.commit().map_err(sqlite_error)
 }
@@ -362,14 +374,22 @@ fn invalid(reason: &'static str) -> PyErr {
 /// One object may occur repeatedly within a manifest. The bytes encode
 /// every occurrence, while the pin count is per consuming manifest.
 pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
+    check_ledger(db, true)
+}
+
+fn check_ledger(db: &Connection, integrity: bool) -> PyResult<()> {
     // Both Freeze::begin and immutable recovery selection pass this boundary.
     // A failed trial must be rejected before a damaged point wins selection.
     check_layout(db).map_err(|_| invalid("invalid storage layout"))?;
-    let check: String = db
-        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-        .map_err(sqlite_error)?;
-    if check != "ok" {
-        return Err(invalid("work image failed SQLite integrity check"));
+    // A paired save runs the full SQLite check on the exact immutable
+    // backup before publication. Standalone freezes always check here.
+    if integrity {
+        let check: String = db
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .map_err(sqlite_error)?;
+        if check != "ok" {
+            return Err(invalid("work image failed SQLite integrity check"));
+        }
     }
     // The earliest ledgers had the clock, manifests and pins together.
     // Charges, paged work and aggregate flow arrived in successive releases.
@@ -550,6 +570,15 @@ pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
             return Err(invalid("mismatched delivery reservations"));
         }
     }
+    if flow {
+        let sealed = has("continuation_checks")?;
+        let guarded = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='forget_continuation')",
+            [], |r| r.get::<_, bool>(0)).map_err(sqlite_error)?;
+        if sealed != guarded || (sealed && !super::continuation::valid(db).map_err(sqlite_error)?) {
+            return Err(invalid("damaged continuation or visible delivery"));
+        }
+    }
     Ok(())
 }
 
@@ -560,7 +589,12 @@ pub(super) struct Freeze {
 }
 
 impl Freeze {
-    pub fn begin(db: &Connection, generation: u64, version: Option<i64>) -> PyResult<Self> {
+    pub fn begin(
+        db: &Connection,
+        generation: u64,
+        version: Option<i64>,
+        defer_integrity: bool,
+    ) -> PyResult<Self> {
         if !db.is_autocommit() {
             return Err(PyRuntimeError::new_err(
                 "cannot freeze a partially committed transaction",
@@ -574,7 +608,7 @@ impl Freeze {
                 return Err(invalid("model version differs from frozen work"));
             }
         }
-        verify_ledger(db)?;
+        check_ledger(db, !defer_integrity)?;
         Ok(Self {
             ticket: rand::random(),
             generation,

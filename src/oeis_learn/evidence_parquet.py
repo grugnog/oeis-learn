@@ -121,6 +121,23 @@ def _columnar(row, projection):
     return out
 
 
+def columns(rows, index):
+    """Measure the original canonical block while projecting the Arrow fields.
+
+    In each row replace extra and detail by null and {}. Restore their exact
+    lengths from the already encoded columns, including JSON punctuation.
+    """
+    projected = [_columnar(row, item) for row, item in zip(rows, index, strict=True)]
+    size = len(encode([[key, data, None, {}, refs] for key, data, _, _, refs in rows]))
+    for (_, _, _, detail, _), fields in zip(rows, projected, strict=True):
+        size += len(fields["extra"]) - 4
+        # All detail keys are fixed ASCII identifiers. The empty object
+        # in the skeleton already includes the enclosing braces.
+        size += max(0, len(detail)-1)
+        size += sum(len(name) + 3 + len(fields[name]) for name in detail)
+    return projected, size
+
+
 def _check_group(image, group, expected_groups, records, budget, compressed):
     if (not 1 <= expected_groups <= MAX_GROUPS or image.num_row_groups != expected_groups
             or not 0 <= group < expected_groups):
@@ -134,14 +151,16 @@ def _check_group(image, group, expected_groups, records, budget, compressed):
 
 
 @contextmanager
-def writer(root, shard, fault, *, budget=2*_native.EVIDENCE_BYTES):
+def writer(root, shard, fault, *, budget=2*_native.EVIDENCE_BYTES, files=None):
     pa = backend()
     pq = pa.parquet
 
     schema = _schema()
     counts = []
     tmp = root/".segment.tmp"
-    with tmp.open("xb") as part:
+    dest = root/name(shard)
+    with (files.create(tmp, dest.name) if files else tmp.open("xb")) as part:
+        created = os.fstat(part.fileno())
         fault("temporary")
         with pq.ParquetWriter(part, schema, compression="zstd", write_page_checksum=True,
                               write_statistics=["ordinal", "entry", "generation", "status", "matched"],
@@ -150,11 +169,14 @@ def writer(root, shard, fault, *, budget=2*_native.EVIDENCE_BYTES):
                 if not 1 <= len(rows) <= MAX_ROWS or len(counts) >= MAX_GROUPS:
                     raise ValueError("invalid evidence geometry")
                 before = part.tell()
-                table = pa.Table.from_pylist([_columnar(r, p) for r, p in zip(rows, index, strict=True)], schema)
+                values, length = columns(rows, index)
+                if length > budget//2:
+                    raise ValueError("encoded block exceeds budget")
+                table = pa.Table.from_pylist(values, schema)
                 image.write_table(table, row_group_size=len(rows))
                 size = part.tell() - before
                 counts.append((len(rows), size))
-                return size
+                return size, length
 
             yield append
         part.flush()
@@ -167,8 +189,14 @@ def writer(root, shard, fault, *, budget=2*_native.EVIDENCE_BYTES):
         for i, (n, size) in enumerate(counts):
             _check_group(check, i, len(counts), n, budget, size)
             check.read_row_group(i, use_threads=False).validate(full=True)
-    # Only this uncommitted number may be left over from an interrupted attempt.
-    os.replace(tmp, root/name(shard))
+    if files:
+        files.require(tmp, dest.name)
+    if not os.path.samestat(tmp.lstat(), created):
+        raise ValueError("changed private shard")
+    # Never overwrite a file that appeared after the resume check. A crash
+    # between link and unlink leaves two links, which requires inspection.
+    os.link(tmp, dest, follow_symlinks=False)
+    tmp.unlink()
     state.fsync_directory(root)
     fault("renamed")
 

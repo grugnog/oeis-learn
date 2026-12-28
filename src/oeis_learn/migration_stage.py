@@ -52,7 +52,7 @@ def location(path, source, catalog, destination, *, creating, inspect_only=False
     if not creating and not stage.is_dir():
         raise ValueError("missing migration stage")
     if not inspect_only:
-        stage.parent.mkdir(parents=True, exist_ok=True)
+        state.ensure_durable_directory(stage.parent)
     stage_parent = stage.parent
     while not stage_parent.exists():
         stage_parent = stage_parent.parent
@@ -79,6 +79,18 @@ def _entries(source):
 def _catalog(source, root, progress):
     """Pin original files too. The inventory alone cannot detect a replaced b-file."""
     inputs = matching._inputs(root)
+    cache = vars(source).setdefault("_catalog_pins", {})
+    def stamp(path):
+        if path.is_symlink() or path.resolve() != path or path.exists() and not path.is_file():
+            raise ValueError("redirected catalog original")
+        return matching._stamp(path) if path.exists() else None
+    if root in cache:
+        prior, originals, receipt = cache[root]
+        if (inputs != prior or any(stamp(path) != original for path, original in originals.items())
+                or matching._inputs(root) != prior):
+            raise ValueError("changed catalog before publication")
+        return receipt
+    originals = {}
     files = {name: matching._digest(root / name) for name in inputs}
     reader = _native.CatalogReader(str(root))
     digest = hashlib.sha256()
@@ -91,13 +103,18 @@ def _catalog(source, root, progress):
                 path = root / raw
                 if path.is_symlink() or not path.resolve().is_relative_to(root):
                     raise ValueError("redirected catalog original")
-                if path.is_file():
+                originals[path] = stamp(path)
+                if originals[path] is not None:
                     original = matching._digest(path)
+                    if stamp(path) != originals[path]:
+                        raise ValueError("catalog changed while authenticating original")
             digest.update(encode([entry, original, reader.reuse_identity(entry, reader.revision)]))
             progress.update(count, None, unit="entries")
     if matching._inputs(root) != inputs:
         raise ValueError("catalog changed during migration")
-    return dict(path=str(root), files=files, originals=digest.hexdigest())
+    receipt = dict(path=str(root), files=files, originals=digest.hexdigest())
+    cache[root] = inputs, originals, receipt
+    return receipt
 
 
 def pins(source, catalog, progress):
@@ -169,7 +186,9 @@ def _domain(report):
 
 
 def sync_tree(root):
-    for directory, _, _ in os.walk(root, topdown=False):
+    def failed(error):
+        raise error
+    for directory, _, _ in os.walk(root, topdown=False, onerror=failed):
         state.fsync_directory(Path(directory))
 
 
@@ -194,7 +213,7 @@ def _validate_closed(ready, report, progress):
             raise ValueError("changed staged continuation")
 
 
-def seal(stage, work, source, summary, report, catalogs, progress):
+def seal(stage, work, source, summary, report, catalogs, progress, *, final_check):
     # CurrentArchive has closed its WAL and released the publisher lock.
     # Only the database, prompt projection and converted continuation survive.
     ready = work.parent / "ready"
@@ -208,7 +227,7 @@ def seal(stage, work, source, summary, report, catalogs, progress):
 
     payload = encode(summary)
     progress.guard.protect(preview=learner_size(source))
-    progress.check("seal", 2*learner_size(source) + len(payload) + CHUNK)
+    progress.check("seal", 2*learner_size(source) + len(payload) + CHUNK, indivisible=learner_size(source))
     torch.save(source.bundle, ready / "bundle.pt")
     (ready / "summary.json").write_bytes(payload)
     shards = _shards(report)
@@ -246,6 +265,7 @@ def seal(stage, work, source, summary, report, catalogs, progress):
     with locked_directory(stage.parent) as directory:
         if stage.exists() or stage.is_symlink():
             raise ValueError("migration stage already exists")
+        final_check()
         ready.rename(stage)
         state.fsync_directory(ready.parent)
         os.fsync(directory)

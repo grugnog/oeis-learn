@@ -1,7 +1,6 @@
 """Offline, same-policy maintenance on a new, independently usable copy."""
 
-from contextlib import closing
-import hashlib
+from contextlib import ExitStack, closing
 import json
 import os
 from pathlib import Path
@@ -40,55 +39,10 @@ def _directories(root, paths):
     return stamps
 
 
-def _inventory(points, history, dependencies):
-    """Copy an authenticated dependency graph, never a directory discovery.
-
-    The approved migration receipt commits the complete nested rollback
-    inventory. The normal immutable catalog is supplied separately on restore.
-    """
-    from . import evidence, migration_stage
-    from .tested import encode
-
-    root, head = points.root.parent, history[-1][1]
-    paths = set(dependencies)
-    paths.update(points.prompt_paths(head))
-    paths.add(root / "publisher.lock")
-    for path in (points.receipt, root / "requests.sqlite"):
-        if path.exists() or path.is_symlink():
-            paths.add(path)
-    expected, approval = {}, None
-    marker = root / "migration.json"
-    if marker.exists() or marker.is_symlink() or "evidence" in head or (root / "history").exists():
-        _stamp(marker)
-        raw = marker.read_bytes()
-        report = json.loads(raw)
-        digest = report.pop("digest")
-        domain = migration_stage._domain(report) if "stage" in report else "migration/v1"
-        if (raw != encode(dict(report, digest=digest)) or evidence.receipt_key(domain, encode(report)) != digest
-                or report["target"]["snapshot"] != head["inputs"]["configuration"]["snapshot"]
-                or "evidence" in head and hashlib.sha256(encode(report["storage"]["inventory"])).hexdigest()
-                != head["evidence"]["digest"]):
-            raise ValueError("changed portable migration receipt")
-        paths.add(marker)
-        if "installation" in report:
-            first, root_row = history[0]
-            if root_row["inputs"]["configuration"] != report["installation"]["configuration"]:
-                raise ValueError("changed installation configuration")
-            approval = digest
-            seal = encode(dict(approval=digest, marker=first.name))
-            expected[root / "installation.json"] = hashlib.sha256(seal).hexdigest()
-        previous = root / "history" / f'epoch-{report["source"]["epoch"]}'
-        for name, key in report["rollback"]["assets"].items():
-            if Path(name).is_absolute() or ".." in Path(name).parts:
-                raise ValueError("invalid portable rollback path")
-            expected[previous / name] = key
-        if "archive.sqlite" in report["rollback"]["assets"]:
-            # Legacy archives require the stopped writer lock created at activation.
-            expected.setdefault(previous / "writer.lock", hashlib.sha256(b"").hexdigest())
-        for name, key in report.get("stage", {}).get("files", {}).items():
-            if name.startswith("prompts/") and ".." not in Path(name).parts:
-                expected[root / name] = key
-        paths.update(expected)
+def _inventory(points, cut):
+    """Verify every independently copied dependency against its original cut."""
+    root, paths = points.root.parent, cut.paths
+    expected, approval = cut.expected, cut.approval
     files = {}
     directories = _directories(root, paths)
     for path in sorted(paths):
@@ -103,13 +57,25 @@ def _inventory(points, history, dependencies):
     return files, directories, approval
 
 
-def _pinned(points, history):
+def _budget(guard, points, row, phase, *, writing=False):
+    """Reserve simultaneous scratch and output before opening a compressed image."""
+    work = points.work_path(row)
+    size = checkpoint_pages.image_size(work, header=row.get("ranges"))
+    scratch = size if "ranges" in row or not work.is_file() else 0
+    # SQLite can spill runs and their merge at once. VACUUM leaves its
+    # output on the destination device while the source image stays open.
+    guard.protect(work=size if writing else 0, temp=size, python_temp=scratch)
+    guard.check(phase, dict(work=2*size if writing else 0, temp=2*size, python_temp=scratch))
+
+
+def _pinned(points, history, guard):
     """Authenticate finite review inputs and preserve their work addresses."""
     from . import review
 
     inbox = points.root.parent / "requests.sqlite"
     if not inbox.exists():
         return set()
+    guard.check("review mailbox", dict(temp=2*inbox.stat().st_size))
     pinned = set()
     with closing(archive_reader.immutable_image(inbox)) as db:
         if (db.execute("PRAGMA quick_check").fetchone() != ("ok",)
@@ -120,6 +86,7 @@ def _pinned(points, history):
                    LEFT JOIN requests r ON s.id=r.id"""):
             if type(n) is not int or not 1 <= n <= len(history) or operation not in review.OPERATIONS:
                 raise ValueError("unknown review generation or operation")
+            _budget(guard, points, history[n-1][1], "review history")
             with points.publication(n) as (row, publisher):
                 config = row["inputs"]["configuration"]
                 identity = review.review_identity(config, publisher.epoch, operation)
@@ -166,12 +133,14 @@ def _copy(source, target, files, skip, guard):
             continue
         if _stamp(path) != stamp:
             raise ValueError("changed source before repack")
+        guard.protect(work=stamp[4])
         guard.check("copy", dict(work=stamp[4]))
         dest = target / relative
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, dest)
         if relative.parts[0] == "recovery" and not dest.name.endswith(".commit"):
-            checkpoint_pages.claim(dest, dest, digest)
+            sealed = dest.suffix == ".json" and checkpoint_pages._sealed(path)
+            checkpoint_pages.claim(dest, dest, "pack/v1 " + digest if sealed else digest)
         if state.RecoveryPoints.digest(dest) != digest:
             raise ValueError("changed companion file")
         with dest.open("rb") as stream:
@@ -183,8 +152,8 @@ def _copy(source, target, files, skip, guard):
 def _refresh(points, head, part, guard, page_size, *, rewrite):
     """Start current.sqlite from the verified committed head, never the live WAL."""
     dest = points.root.parent / "current.sqlite"
+    _budget(guard, points, head, "refresh", writing=True)
     with checkpoint_pages.readable(points.work_path(head), header=head.get("ranges")) as work:
-        guard.check("refresh", dict(work=work.stat().st_size*2))
         if rewrite:
             _rewrite(work, part, page_size)
         else:
@@ -207,13 +176,22 @@ def repack(source, destination, *, page_size=None, fault=lambda phase: None):
         raise ValueError("invalid SQLite page size")
     temp, sort = migration_capacity.scratch_paths(source, dest)
     guard = migration_capacity.Guard(dict(work=dest.parent, temp=sort, python_temp=temp))
+    from .recovery_inventory import Purpose, walk
+
     old = state.RecoveryPoints(source)
     with (archive_reader.stopped(source, current=True), locked_directory(source),
-          checkpoint_pages.pin(old.root), state.verified_files(),
-          tempfile.TemporaryDirectory(dir=dest.parent) as folder):
-        history, dependencies = old.verified_history(allow_shared=True)
-        files, source_dirs, approval = _inventory(old, history, dependencies)
-        pinned = _pinned(old, history)
+          checkpoint_pages.pin(old.root), state.verified_files(), ExitStack() as stack):
+        # Validate all header bounds first, so a huge prior generation
+        # cannot be discovered after the first expansion or copy.
+        def check_history(row):
+            _budget(guard, old, row, "verify history")
+
+        for _, row in old.history():
+            check_history(row)
+        inventory = walk(old, Purpose.PORTABLE, before_image=check_history)
+        history = inventory.history
+        files, source_dirs, approval = _inventory(old, inventory)
+        pinned = _pinned(old, history, guard)
         # A split or a repaired fork can have non-adjacent parent pointers.
         # Preserve every published address on such a cut.
         preserve = any("ranges" in row or old.forked(row) for _, row in history)
@@ -222,6 +200,7 @@ def repack(source, destination, *, page_size=None, fault=lambda phase: None):
         # A no-op work image may still serve an older marker.
         for _, row in history[:-2]:
             images.discard(old.work_path(row))
+        folder = stack.enter_context(tempfile.TemporaryDirectory(dir=dest.parent))
         cut = Path(folder) / "cut"
         part = Path(folder) / "image"
         new = state.RecoveryPoints(cut)
@@ -237,7 +216,7 @@ def repack(source, destination, *, page_size=None, fault=lambda phase: None):
         for _, record in recent:
             row = record.copy()
             image = old.work_path(row)
-            guard.check("repack", dict(work=2*image.stat().st_size))
+            _budget(guard, old, record, "repack", writing=True)
             if row["generation"] in pinned:
                 shutil.copyfile(image, part)
                 if new.digest(part) != row["work"]:
@@ -252,6 +231,9 @@ def repack(source, destination, *, page_size=None, fault=lambda phase: None):
                 part.unlink()  # This call's private, duplicate VACUUM output.
             if previous:
                 row["parent"] = [previous["generation"], previous["work"]]
+            # The source passed full verification. The rewritten image must
+            # pass the same independent check before this marker is exposed.
+            row["verified_metadata"] = state.metadata_seal(row)
             previous = row
             write_marker(part, row)
             marker = part.rename(new.root/f'{row["generation"]:016d}-{new.digest(part)}.commit')
@@ -270,6 +252,7 @@ def repack(source, destination, *, page_size=None, fault=lambda phase: None):
         # Re-open the two rewritten pairs independently, without decoding
         # the immutable occurrence history once per generation a second time.
         for _, row in copied[-2:]:
+            _budget(guard, new, row, "verify repack")
             if new.record(row["generation"])[0] != row:
                 raise ValueError("changed repacked generation")
         head = copied[-1][1]

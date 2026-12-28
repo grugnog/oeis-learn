@@ -368,6 +368,27 @@ impl Ledger<'_> {
         Ok(())
     }
 
+    fn seal_state(&self, item: &Item) -> Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT OR REPLACE INTO continuation_checks VALUES(
+            1,?1,0,oeis_continuation(1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10))",
+            )?
+            .execute(params![
+                item.manifest.id,
+                item.born,
+                item.waiting,
+                item.owner,
+                item.state,
+                item.reason,
+                item.epoch,
+                item.attempt,
+                item.allowance,
+                item.limit
+            ])?;
+        Ok(())
+    }
+
     fn check_storage(&self) -> Result<()> {
         if schedule::active(self.db)?.1 > self.limits.max_bytes {
             return Err(Error::Pressure(
@@ -412,6 +433,15 @@ impl Ledger<'_> {
             {
                 Self::resize(self.db, &m.id, raw.len() as i64, keys, values)?;
             }
+            if old.is_none() {
+                self.db
+                    .prepare_cached(
+                        "INSERT INTO continuation_checks VALUES(
+                    2,?1,0,oeis_continuation(2,?1,0,0,'{}'))",
+                    )?
+                    .execute([&m.id])?;
+            }
+            self.seal_state(item)?;
         } else if let Some(item) = old {
             self.db
                 .prepare_cached("DELETE FROM work_items WHERE id=?")?
@@ -447,6 +477,7 @@ impl Ledger<'_> {
                 item.limit,
                 item.manifest.id
             ])?;
+        self.seal_state(item)?;
         if previous == "parked" && item.state != "parked" {
             self.check_storage()?;
         }
@@ -806,8 +837,13 @@ impl Ledger<'_> {
                 let mut add = self
                     .db
                     .prepare_cached("INSERT INTO work_pages VALUES(?,?,?)")?;
+                let mut seal = self.db.prepare_cached(
+                    "INSERT INTO continuation_checks VALUES(
+                    3,?1,?2,oeis_continuation(3,?1,?2,?3))",
+                )?;
                 for (number, data) in pages {
                     add.execute(params![key, number, data])?;
+                    seal.execute(params![key, number, data])?;
                 }
             }
             if !resolved.is_empty() {
@@ -822,8 +858,13 @@ impl Ledger<'_> {
                 let mut insert = self
                     .db
                     .prepare_cached("INSERT OR REPLACE INTO work_gaps VALUES(?,?,?,?,?)")?;
+                let mut seal = self.db.prepare_cached(
+                    "INSERT OR REPLACE INTO continuation_checks VALUES(
+                    4,?1,?2,oeis_continuation(4,?1,?2,?3,?4,?5))",
+                )?;
                 for (entry, number, reason, cursor) in gaps {
                     insert.execute(params![key, entry, number, reason, cursor])?;
+                    seal.execute(params![key, entry, number, reason, cursor])?;
                 }
             }
             if self
@@ -834,6 +875,12 @@ impl Ledger<'_> {
             {
                 return Err("missing work reservation".into());
             }
+            self.db
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO continuation_checks VALUES(
+                2,?1,0,oeis_continuation(2,?1,?2,?3,?4))",
+                )?
+                .execute(params![key, recipients, unresolved, reasons])?;
             if changed {
                 self.check_storage()?;
             }

@@ -39,6 +39,42 @@ def _legacy(source):
     """, (source.receipt["generation"],))
 
 
+def _suppliers(db):
+    """One effective origin per selected donor, independent of the new epoch's IDs."""
+    from . import evidence
+    from .migration import _has, _source_rows
+
+    links = _has(db, "attested_links")
+    revoked = _has(db, "revoked_proposals")
+    for entry, shape, assignment, identity, proposal, evaluation in _source_rows(db, """
+            SELECT c.rowid,c.entry,c.structure,e.assignment,v.id,v.proposal,v.evaluation
+            FROM current_examples c JOIN recipient_verdicts v ON v.id=c.verdict
+            JOIN fitted_evaluations e ON e.id=v.evaluation
+            WHERE c.rowid>=? ORDER BY c.rowid LIMIT ?"""):
+        # A surviving sibling can supply an unchanged winner. Follow the
+        # same fallback order as Publisher.verdict without opening its WASM.
+        if revoked and db.execute("SELECT 1 FROM revoked_proposals WHERE proposal=?", (proposal,)).fetchone():
+            linked = db.proposal_link(bound=True)
+            row = db.execute(f"""SELECT p.id FROM fitted_proposals p
+                WHERE p.evaluation=+:evaluation AND {linked} AND NOT EXISTS(
+                    SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)
+                ORDER BY p.rowid LIMIT 1""", dict(evaluation=evaluation, verdict=identity)).fetchone()
+            proposal = row[0] if row else None
+        if proposal is None:
+            supplier = None
+        else:
+            row = db.execute("SELECT solver FROM origin_summary WHERE proposal=?", (proposal,)).fetchone()
+            if row and row[0] != "reattest":
+                supplier = evidence.receipt_key("audit-proposal/v1", identity.encode(), proposal.encode())
+            elif links:
+                link = db.execute("SELECT audit FROM attested_links WHERE verdict=? AND proposal=?",
+                                  (identity, proposal)).fetchone()
+                supplier = link[0] if link else None
+            else:
+                supplier = None
+        yield entry, shape, json.loads(assignment), supplier
+
+
 def _rows(source, db, progress):
     from .training_snapshot import unpack
     # Use one scratch B-tree, including the supplier and credit basis.
@@ -61,10 +97,19 @@ def _rows(source, db, progress):
             if snapshot:
                 for entry, shape, rank, *_ in unpack(snapshot["rows"]):
                     add("prior", "winner", entry, shape, encode(json.loads(rank[2])).decode())
-            for entry, shape in source.db.execute(
-                    "SELECT entry,structure FROM discovery_members WHERE generation<=?", (source.receipt["generation"],)):
+            for entry, shape, audit, assignment in source.db.execute("""
+                    SELECT d.entry,d.structure,d.audit_id,a.value FROM discovery_members d
+                    JOIN clean_events h ON h.id=d.audit_id JOIN clean_results r ON r.id=h.result
+                    JOIN clean_programs p ON p.id=r.program JOIN clean_objects a ON a.id=p.assignment
+                    WHERE d.generation<=?""", (source.receipt["generation"],)):
                 add("prior", "training", entry, shape)
                 add("prior", "donor", entry)
+                add("prior", "supplier", entry, shape, encode([json.loads(assignment), audit]).decode())
+        else:
+            for entry, shape, assignment, supplier in _suppliers(source.db):
+                add("prior", "supplier", entry, shape, encode([assignment, supplier]).decode())
+        for entry, shape, assignment, supplier in _suppliers(db):
+            add("current", "supplier", entry, shape, encode([assignment, supplier]).decode())
         previous = _current(source.db) if source.publisher else _legacy(source)
         for column, members in (("prior", previous), ("current", _current(db))):
             for n, (entry, structure, assignment, held, selected) in enumerate(members, 1):
@@ -80,25 +125,40 @@ def _rows(source, db, progress):
 
 
 def compare(rows, stream):
-    counts = {k: Counter() for k in ("training", "donor", "support", "winner", "credit")}
+    counts = {k: Counter() for k in ("training", "donor", "support", "winner", "credit", "supplier")}
     examples = []
     digest = sha256()
     for kind, entry, shape, assignment, old, new in rows:
         change = "retained" if old and new else "newly_eligible" if new else "withheld"
+        supplier = None
+        if kind == "supplier":
+            assignment, supplier = json.loads(assignment)
+            if supplier is None:
+                change = "unknown"
         counts[kind][change] += 1
         if kind == "support":
             counts["credit"]["changed" if old and new and old != new else change] += 1
-        if old == new:
+        if old == new and change != "unknown":
             continue
-        item = dict(kind=kind, entry=entry, structure=shape, assignment=json.loads(assignment) if assignment else None,
+        item = dict(kind=kind, entry=entry, structure=shape,
+                    assignment=assignment if kind == "supplier" else json.loads(assignment) if assignment else None,
                     status="changed_credit" if change == "retained" else change, before=old, after=new)
+        if kind == "supplier":
+            item["supplier"] = supplier
         raw = encode(item) + b"\n"
         digest.update(raw)
         stream.write(raw)
-        if len(examples) < 8 and len(raw) < 2048:
-            examples.append(item)
+        if len(raw) < 2048:
+            if len(examples) < 8:
+                examples.append(item)
+            elif kind == "supplier" and not any(x["kind"] == kind and x["status"] == change for x in examples):
+                replace = next((i for i, x in enumerate(examples) if x["kind"] != kind), None)
+                if replace is not None:
+                    examples[replace] = item
     return dict(membership=counts, examples=examples, export=EXPORT, sha256=digest.hexdigest(),
-                credit_basis="eligible held-out terms before weighting", donor_basis="eligible source entries")
+                credit_basis="maximum eligible held-out terms per binding before weighting",
+                donor_basis="eligible source entries",
+                supplier_basis="selected donor audit per entry and structure, unknown if unavailable")
 
 
 def reconcile(source, target, history, progress):

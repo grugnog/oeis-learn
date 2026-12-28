@@ -861,7 +861,7 @@ def _text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def _receipts(directory, report, increase):
+def _receipts(directory, report, increase, allocated):
     """Bind accounting inputs. A reviewer verifies the measurements and attribution."""
     from oeis_learn.evidence_records import MAX_GROUPS, MAX_ROWS
     from scripts.profile_workload import is_digest
@@ -872,19 +872,31 @@ def _receipts(directory, report, increase):
             or increase and not _text(review["raw_increase"])):
         return False
 
+    geometry = dst["geometry"]
+    rows, groups = _natural(geometry["rows"]), _natural(geometry["shard_groups"])
+    replicas = dst["replicas"]
+    if (not 0 < rows <= MAX_ROWS or not 0 < groups <= MAX_GROUPS or not _text(dst["engine"])
+            or not isinstance(replicas, list) or len(replicas) != 2 or not all(map(is_digest, replicas))):
+        return False
+
     def receipt(kind):
         obj = _document(directory, refs[kind])
         if (obj["kind"] != kind or obj["source_inventory"] != src["inventory"]
-                or obj["target_root"] != dst["target_root"] or obj["build"] != dst["build"]):
+                or obj["target_root"] != dst["target_root"] or obj["build"] != dst["build"]
+                or obj["catalog"] != src["catalog"] or obj["geometry"] != geometry
+                or obj["policy"] != dst["policy"] or obj["engine"] != dst["engine"]):
             raise ValueError("unmatched receipt")
         return obj
 
     for side, layout, build in (("source", "format6", src["producer"]), ("target", dst["layout"], dst["build"])):
         empty = receipt(side)
-        files = empty["files"]
+        if side == "source":
+            required = {"archive", "lineage"} if src["graph"]["history"] else {"archive"}
+            optional = ()
+        else:
+            required, optional = {"active", "manifest"}, ("dictionary", "journal", "index")
         if (empty["revision"] != build or empty["layout"] != layout or _natural(empty["events"]) != 0
-                or not files or not all(_text(row["role"]) and is_digest(row["sha256"]) for row in files)
-                or sum(_natural(row["allocated"]) for row in files) != report["fixed"][side]):
+                or allocated(empty, required, optional) != report["fixed"][side]):
             return False
 
     order = receipt("exports")
@@ -893,14 +905,16 @@ def _receipts(directory, report, increase):
         return False
 
     manifest = receipt("manifest")
-    if manifest["files"] != dst["files"] or manifest["layout"] != dst["layout"]:
+    if manifest["files"] != dst["files"] or manifest["layout"] != dst["layout"] or manifest["replicas"] != replicas:
         return False
     total = 0
     segments = [row for row in dst["files"] if row["role"] == "segment"]
     for row, shard in zip(segments, manifest["shards"], strict=True):
         # A Parquet file has leading and trailing magic plus a footer length.
         if (row["length"] <= 12 or row["sha256"] != shard["sha256"] or _natural(shard["first"]) != total+1
-                or not 0 < _natural(shard["records"]) <= MAX_GROUPS * MAX_ROWS):
+                or not 0 < len(shard["groups"]) <= groups
+                or not all(0 < _natural(n) <= rows for n in shard["groups"])
+                or _natural(shard["records"]) != sum(shard["groups"])):
             return False
         total += shard["records"]
     if segments and total != dst["events"]:
@@ -955,7 +969,9 @@ def direct_storage(report, directory=None):
                     raise ValueError("duplicated or invalid asset")
                 devices.add(key[0])
                 inodes.add(key)
-                total += _natural(row["allocated"])
+                if not _natural(row["allocated"]) or not key[1]:
+                    raise ValueError("missing allocation or inode")
+                total += row["allocated"]
                 name = row["role"]
                 counts[name] = counts.get(name, 0) + 1
                 if counts[name] > 1 and name not in ("segment", "dictionary", "journal", "index"):
@@ -971,7 +987,7 @@ def direct_storage(report, directory=None):
         installed = allocated(dst, required, ("dictionary", "journal", "index"))
         d6 = original - _natural(report["fixed"]["source"])
         d10 = installed - _natural(report["fixed"]["target"])
-        if d6 <= 0 or d10 <= 0 or not _receipts(directory, report, d10 > d6):
+        if d6 <= 0 or d10 <= 0 or not _receipts(directory, report, d10 > d6, allocated):
             return hold
         facts = set()
         extra = attributed = 0
@@ -992,7 +1008,11 @@ def direct_storage(report, directory=None):
                 return hold
             seen.add(ident)
             need = max(dev["peak"], dev["next_save"])
-            margins.append(_natural(dev["free"]) - _natural(dev["reserve"]) - need)
+            free, reserve = _natural(dev["free"]), _natural(dev["reserve"])
+            single = _natural(dev["indivisible"])
+            if not single or reserve < max((free+9)//10, 2*single):
+                return hold
+            margins.append(free - reserve - need)
         if devices - seen:
             return hold
         fits = d10 - extra <= d6 and min(margins) >= 0
@@ -1008,6 +1028,9 @@ def direct_review(scope, record, directory=None):
     """One host-side review for the actual conversion, shared by both accelerator reviews."""
 
     try:
+        from scripts.profile_storage import fingerprint
+        from oeis_learn.migration_capacity import IMPORT_PHASES
+
         pins = scope["migration"]
         if (record["version"] != 2 or record["build"] != scope["builds"]["importer"]
                 or record["combined"] != scope["builds"]["combined"] or not record["held_out"]):
@@ -1021,6 +1044,8 @@ def direct_review(scope, record, directory=None):
         for cut in (record["fixture"], *record["held_out"], record["full"]):
             src, dst = cut["source"], cut["target"]
             if (src["source"] in unique or dst["layout"] != pins["layout"] or dst["policy"] != pins["policy"]
+                    or dst["engine"] != pins["engine"] or dst["geometry"] != pins["geometry"]
+                    or src["producer"] != pins["producer"] or src["catalog"] != record["full"]["source"]["catalog"]
                     or dst["build"] != record["build"] or direct_storage(cut, directory)["decision"] != "within margin"):
                 return False
             unique.add(src["source"])
@@ -1030,17 +1055,26 @@ def direct_review(scope, record, directory=None):
                 or full["inventory"] != pins["inventory"] or full["graph"]["events"] != 29970545):
             return False
         clocks = record["duration"]
-        phases = {"authentication", "catalog", "publication", "templates", "indexes",
-                  "reconciliation", "sealing", "installation", "cold_restore"}
-        if (not phases.issubset(clocks["included"]) or not all(
-                type(clocks[k]) in (float, int) and 0 <= clocks[k] < math.inf
-                for k in ("machine_seconds", "first_cold_restore_seconds", "approval_wait"))
-                or not 0 < clocks["first_cold_restore_seconds"] < clocks["machine_seconds"]):
+        phases = set(IMPORT_PHASES)
+        seconds = clocks["seconds"]
+        if (len(clocks["included"]) != len(phases) or set(clocks["included"]) != phases
+                or set(seconds) != phases or not all(
+                    type(t) in (float, int) and 0 < t < math.inf for t in seconds.values())
+                or not all(type(clocks[k]) in (float, int) and 0 <= clocks[k] < math.inf
+                           for k in ("machine_seconds", "first_cold_restore_seconds", "approval_wait"))
+                or seconds["cold_restore"] != clocks["first_cold_restore_seconds"]
+                or not math.isclose(sum(seconds.values()), clocks["machine_seconds"])):
             return False
+        installed = record["full"]["target"]
+        exports = _document(directory, record["full"]["evidence"]["exports"])
+        expected = dict(source_inventory=full["inventory"], build=record["build"], combined=record["combined"],
+                        catalog=full["catalog"], decisions=exports["decisions"], timing=fingerprint(clocks),
+                        cut=fingerprint(record["full"]), outcome="verified")
+        expected.update({k: installed[k] for k in
+                         ("engine", "layout", "geometry", "target_root", "policy", "order", "replicas")})
         for name in ("direct", "recovery", "order", "rollback"):
             proof = _document(directory, record["proofs"][name])
-            if (proof["kind"] != name or proof["source_inventory"] != full["inventory"]
-                    or proof["build"] != record["build"] or proof["outcome"] != "verified"):
+            if proof["kind"] != name or any(proof[k] != value for k, value in expected.items()):
                 return False
         return True
     except INVALID:
@@ -1065,11 +1099,13 @@ def variety_accuracy(path):
 
 
 RETENTION = {
+    # The production policy keeps complete receipts in all seven capture
+    # configurations. Binary keys and payload reduction are isolated controls.
     "control": dict(terminal=False, hours=0, mode="normal"),
     "binary": dict(terminal=False, hours=0, mode="binary"),
     "disabled": dict(terminal=True, hours=0, mode="normal"),
-    "default": dict(terminal=True, hours=24, mode="normal"),
-    **{mode: dict(terminal=True, hours=24, mode=mode)
+    "default": dict(terminal=False, hours=24, mode="normal"),
+    **{mode: dict(terminal=False, hours=24, mode=mode)
        for mode in ("changed", "expired", "full", "absent", "inaccessible")},
 }
 
@@ -1090,13 +1126,21 @@ def retention_review(cases, revision=None):
         for name, settings in RETENTION.items():
             row = cases[name]
             info = row["diagnostics"]
-            if (row["settings"] != settings or row["revision"] != revision
+            policy = "terminal-experiment" if settings["terminal"] else ("binary-control" if name == "binary" else "full")
+            if (row["settings"] != settings or row["settings"]["terminal"] is not settings["terminal"]
+                    or type(row["settings"]["hours"]) is not int or row["revision"] != revision
+                    or info["policy"] != policy or info["portable"] is not True
+                    or info["portable_next_step"] != info["next_step"] or info["conflicts"] != 2
+                    or not all(is_digest(info[k]) and info[k] == control["diagnostics"][k]
+                               for k in ("counters", "next_step"))
                     or any(row[k] != control[k] for k in ("work", "source"))
                     or any(info[k] != control["diagnostics"][k] for k in ("failures", "deliveries"))
                     or any(type(info[k]) is not int or info[k] < 0 for k in (
                         "failures", "deliveries", "written", "visible", "expired_visible", "bytes",
-                        "raw_count", "raw_bytes", "budget_per_hour", "hours", "resumed_hours"))
+                        "raw_count", "raw_bytes", "budget_per_hour", "hours", "resumed_hours",
+                        "conflicts", "omitted", "allocated"))
                     or not 0 < info["failures"] < info["deliveries"]
+                    or info["omitted"] + info["written"] != info["failures"]
                     or info["hours"] != settings["hours"]
                     or info["resumed_hours"] != settings["hours"] + (7 if name == "changed" else 0)
                     or info["cleanup_stable"] is not True or info["expired_visible"]
@@ -1111,7 +1155,8 @@ def retention_review(cases, revision=None):
             if not info["raw_bytes"] or any(info[k] != expected[k] for k in ("raw_count", "raw_bytes")):
                 return False
             if settings["terminal"]:
-                if not 0 < info["raw_count"] < info["failures"]:
+                if (info["raw_count"] != 1 or info["raw_count"] >= info["failures"]
+                        or info["raw_bytes"] >= cases["binary"]["diagnostics"]["raw_bytes"]):
                     return False
             elif info["raw_count"] != info["failures"]:
                 return False
@@ -1120,7 +1165,7 @@ def retention_review(cases, revision=None):
                     or bool(info["visible"]) != (name in ("default", "changed", "full"))):
                 return False
             for clock in ("cpu_ns", "elapsed_ns"):
-                for stage in ("admit", "retry", "read", "save", "restore", "cleanup"):
+                for stage in ("admit", "retry", "read", "save", "restore", "cleanup", "portable"):
                     value = row[clock][stage]
                     if type(value) is not int or value <= 0:
                         return False
@@ -1222,31 +1267,105 @@ GATE_RESULTS = {
 }
 
 
+def _positive(value):
+    return type(value) in (int, float) and 0 < value < math.inf
+
+
+def _observed(gate, data, pair):
+    """Reconcile one complete matched cut. Never pool partial rows across cuts."""
+    from scripts.profile_workload import is_digest
+
+    keys = GATE_RESULTS[gate]
+    ref, cand = pair["reference"], pair["candidate"]
+    if (pair["work"] != data["work"] or not _natural(pair["denominator"])
+            or not all(isinstance(side, dict) and set(side) == keys for side in (ref, cand))):
+        raise ValueError("incomplete work pair")
+    if gate in ("parity", "portable_recovery", "rollback", "verified_install", "reporting_approval"):
+        if not all(is_digest(v) for side in (ref, cand) for v in side.values()):
+            raise ValueError("missing proof roots")
+        agrees = ref == cand and (gate != "parity" or ref["reference"] == ref["candidate"])
+        return cand, "within margin" if agrees else "regression"
+
+    def valid(value):
+        return _positive(value) or gate in ("accuracy", "endurance") and type(value) in (int, float) and value == 0
+
+    if not all(valid(v) for side in (ref, cand) for v in side.values()):
+        raise ValueError("invalid cost or count")
+    ratios = {key: cand[key]/ref[key] if ref[key] else cand[key] for key in keys}
+    if gate in ("cpu", "save_restore", "live_rates", "install_time"):
+        results = []
+        for key in keys:
+            bounds = pair["bounds"][key]
+            low, high, orders = bounds["lower"], bounds["upper"], bounds["orders"]
+            count, samples = _natural(bounds["pairs"]), _natural(bounds["samples_per_arm"])
+            if (count not in (12, 24, 48) or samples < count or samples % count
+                    or key in TAILS and samples < MIN_TAIL_SAMPLES
+                    or not isinstance(orders, list) or len(orders) != 2
+                    or not all(map(_positive, (low, high, *orders))) or low > high
+                    or gate == "install_time" and any(data[k] != bounds[k] for k in ("pairs", "lower", "upper", "orders"))):
+                raise ValueError("invalid comparison bounds")
+            results.append(_classify(key, low, high, orders, False))
+        for result in ("regression", "inconclusive", "within margin", "improved"):
+            if result in results:
+                return ratios, result
+    if gate == "calibration":
+        if any(side["pairs"] != 6 or side["orders"] != 2 or _natural(side["tails"]) < MIN_TAIL_SAMPLES
+               for side in (ref, cand)):
+            raise ValueError("unbalanced calibration")
+    if gate == "accuracy":
+        return ratios, "within margin" if cand["error"] <= .03 else "regression"
+    if gate == "live_slopes":
+        limits = dict(repeated=.5, mixed=.75, unique=1.05)
+        return ratios, "within margin" if all(ratios[k] <= limits[k] for k in keys) else "regression"
+    if gate == "backup_peak" and ratios["peak"] > .70:
+        return ratios, "regression"
+    if gate == "equal_work" and (ref != cand or not all(_natural(v) for v in ref.values())):
+        return ratios, "regression"
+    # Diagnostic read costs and operational headroom require the recorded
+    # review of the underlying cases. A ratio alone cannot authorize them.
+    return ratios, "within margin"
+
+
 def _gate_evidence(directory, scope, report):
     from scripts.profile_workload import is_digest
 
-    gate = report["gate"]
-    data = report["measurements"]
-    outcomes = data["outcomes"]
-    if (not is_digest(data["work"]) or not isinstance(outcomes, dict)
-            or not GATE_RESULTS[gate].issubset(outcomes)
-            or not all(is_digest(v) or type(v) in (int, float) and math.isfinite(v) for v in outcomes.values())
-            or not all(_text(data[key]) for key in ("limits", "provenance", "uncertainty"))
-            or not isinstance(data["exclusions"], list) or not all(map(_text, data["exclusions"]))
-            or data["findings"] != [] or not isinstance(data["raw"], list)):
-        return False
-    seen = set()
-    for key in data["raw"]:
-        raw = _document(directory, key)
-        if (raw["study"] != scope["targets"][report["target"]] or raw["gate"] != gate
-                or raw["build"] != scope["builds"][report["component"]] or raw["work"] != data["work"]
-                or not isinstance(raw["observations"], list) or not raw["observations"]):
+    gate, data, claimed = report["gate"], report["measurements"], report["decision"]
+    try:
+        if (not is_digest(data["work"]) or not isinstance(data["outcomes"], dict)
+                or not all(_text(data[key]) for key in ("limits", "provenance", "uncertainty"))
+                or not isinstance(data["exclusions"], list) or not all(map(_text, data["exclusions"]))
+                or data["findings"] != [] or not isinstance(data["raw"], list) or not data["raw"]
+                or len(data["raw"]) != len(set(data["raw"]))):
             return False
-        for observation in raw["observations"]:
-            if not isinstance(observation, dict) or not observation:
+        if claimed in ("within margin", "improved"):
+            reviewed = data["reviewed"]
+            if (not _text(reviewed["by"]) or not _text(reviewed["rationale"]) or reviewed["decision"] != claimed
+                    or reviewed["raw"] != data["raw"] or reviewed["work"] != data["work"]):
                 return False
-            seen.update(observation)
-    return GATE_RESULTS[gate] <= seen
+        decisions = []
+        samples = {}
+        for key in data["raw"]:
+            raw = _document(directory, key)
+            if (raw["study"] != scope["targets"][report["target"]] or raw["gate"] != gate
+                    or raw["build"] != scope["builds"][report["component"]] or raw["work"] != data["work"]
+                    or raw["combined"] != scope["builds"]["combined"] or raw["reference"] != scope["reference"]
+                    or not isinstance(raw["observations"], list) or not raw["observations"]):
+                return False
+            for pair in raw["observations"]:
+                name = pair.get("stratum", "all")
+                if not _text(name) or name in samples:
+                    return False
+                samples[name], decision = _observed(gate, data, pair)
+                decisions.append(decision)
+        expected = samples["all"] if set(samples) == {"all"} else samples
+        if (data["outcomes"] != expected or any(type(v) is bool for v in data["outcomes"].values())):
+            return False
+        # Keep inconclusive attempts in history, including human holds. A
+        # claimed win requires favorable evidence in every required cut.
+        disposition = next(x for x in ("regression", "inconclusive", "within margin", "improved") if x in decisions)
+        return claimed in (disposition, "inconclusive")
+    except INVALID:
+        return False
 
 
 def release_record(directory):

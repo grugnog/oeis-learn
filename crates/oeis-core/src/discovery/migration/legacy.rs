@@ -2,7 +2,7 @@
 //! Resolve each distinct dependency once per page, even with extreme fan-out.
 use super::super::store::{read_row, sqlite_error, Row};
 use pyo3::{exceptions::PyValueError, prelude::*};
-use rusqlite::{params, types::Value, Connection, OptionalExtension};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
@@ -25,14 +25,21 @@ pub(super) struct Cursor {
     pub order: String,
 }
 
-fn weight(row: &Row) -> usize {
-    row.iter()
-        .map(|v| match v {
-            Value::Blob(bytes) => bytes.len(),
-            Value::Text(text) => text.len(),
+// Weigh borrowed SQLite values before allocating an owned row. This also
+// covers fields outside clean_objects, including raw extras and memberships.
+fn weight(row: &rusqlite::Row<'_>) -> PyResult<usize> {
+    let mut size = 0usize;
+    for index in 0..21 {
+        let n = match row.get_ref(index).map_err(sqlite_error)? {
+            ValueRef::Blob(bytes) | ValueRef::Text(bytes) => bytes.len(),
             _ => 8,
-        })
-        .sum()
+        };
+        if n > super::super::active::LIMIT {
+            return Ok(usize::MAX);
+        }
+        size = size.saturating_add(n);
+    }
+    Ok(size)
 }
 
 impl Cursor {
@@ -106,7 +113,7 @@ impl Cursor {
         let mut select = db.prepare_cached(EVENTS).map_err(sqlite_error)?;
         let mut lookup = db
             .prepare_cached(
-                "SELECT id,CASE WHEN length(CAST(value AS BLOB))<=?2 THEN value END
+                "SELECT id,CASE WHEN octet_length(value)<=?2 THEN value END
             FROM clean_objects WHERE id=?1",
             )
             .map_err(sqlite_error)?;
@@ -140,32 +147,37 @@ impl Cursor {
                 if !matches!(rep, 0 | 1) || self.through.is_none_or(|next| rowid < next) {
                     return Err(PyValueError::new_err("invalid archived membership"));
                 }
-                let mut event = read_row(row).map_err(sqlite_error)?;
-                event.pop();
-                let mut need = weight(&event);
+                let mut need = weight(row)?;
                 let mark = objects.len();
                 for col in 6..=12 {
+                    if need > budget {
+                        break;
+                    }
                     let id: i64 = row.get(col).map_err(sqlite_error)?;
                     if !ids.insert(id) {
                         continue;
                     }
-                    let available = budget.saturating_sub(need);
+                    let available = budget
+                        .saturating_sub(need)
+                        .saturating_sub(8)
+                        .min(super::super::active::LIMIT);
                     let object = lookup
                         .query_row(params![id, available], read_row)
                         .optional()
                         .map_err(sqlite_error)?
                         .ok_or_else(|| PyValueError::new_err("missing format-6 dependency"))?;
-                    if matches!(object[1], Value::Null) {
-                        need = usize::MAX;
-                        break;
-                    }
-                    need = need.saturating_add(weight(&object));
+                    let n = match &object[1] {
+                        rusqlite::types::Value::Blob(bytes) => bytes.len(),
+                        rusqlite::types::Value::Text(text) => text.len(),
+                        _ => usize::MAX,
+                    };
+                    need = need.saturating_add(8).saturating_add(n);
                     objects.push(object);
                 }
                 if need > budget {
                     if events.is_empty() {
                         return Err(PyValueError::new_err(format!(
-                            "source ordinal {} exceeds page budget",
+                            "source ordinal {} exceeds page budget, preserve the cut and resume with sufficient resources",
                             self.seen + 1
                         )));
                     }
@@ -173,6 +185,8 @@ impl Cursor {
                     return Ok((events, objects));
                 }
                 budget -= need;
+                let mut event = read_row(row).map_err(sqlite_error)?;
+                event.pop();
                 self.record(identity, rep);
                 events.push(event);
                 self.through = rowid.checked_add(1);

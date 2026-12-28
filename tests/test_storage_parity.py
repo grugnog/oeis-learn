@@ -516,22 +516,33 @@ def test_receipt_oracle_rejects_omissions_and_changed_outcomes(tmp_path):
 
 
 def test_diagnostic_failures_and_expiry_cannot_change_the_next_update(tmp_path):
+    from fixtures.storage_oracle import digest
     from fixtures.storage_replay import retention_replay
+    from scripts.compare_storage import RETENTION, retention_review
 
     reference = retention_replay(tmp_path / "old", terminal=False, hours=0)
     assert reference["diagnostics"]["written"] == 0
     control = retention_replay(tmp_path / "binary", terminal=False, hours=0, mode="binary")
+    cases = {"control": reference, "binary": control}
     compare(reference["semantic"], control["semantic"])
     assert control["diagnostics"]["raw_bytes"] == reference["diagnostics"]["raw_bytes"]
     assert control["diagnostics"]["raw_count"] == 3
     for name in ("off", "normal", "changed", "full", "expired", "absent", "inaccessible"):
-        replay = retention_replay(tmp_path / name, hours=0 if name == "off" else 24,
+        # Keep the reduced-payload experiment isolated. Only the production
+        # policy is eligible for the entire diagnostic and recovery matrix.
+        replay = retention_replay(tmp_path / name, terminal=name == "off", hours=0 if name == "off" else 24,
                                   mode="normal" if name == "off" else name)
+        cases[{"off": "disabled", "normal": "default"}.get(name, name)] = replay
         assert replay["source"] == reference["source"]
         compare(reference["semantic"], replay["semantic"])
         detail = replay["diagnostics"]
         assert detail["failures"] == 3 and detail["deliveries"] == 6
-        assert detail["raw_count"] == 1 and 0 < detail["raw_bytes"] < control["diagnostics"]["raw_bytes"]
+        if name == "off":
+            assert detail["raw_count"] == 1 and 0 < detail["raw_bytes"] < control["diagnostics"]["raw_bytes"]
+        else:
+            assert detail["raw_count"] == 3 and detail["raw_bytes"] == control["diagnostics"]["raw_bytes"]
+        assert detail["portable"] and detail["next_step"] == detail["portable_next_step"]
+        assert detail["conflicts"] == 2
         assert detail["expired_visible"] == 0 and detail["cleanup_stable"]
         assert (detail["written"] == 0) == (name in ("off", "full", "inaccessible"))
         assert (detail["visible"] == 0) == (name in ("off", "expired", "absent", "inaccessible"))
@@ -540,6 +551,8 @@ def test_diagnostic_failures_and_expiry_cannot_change_the_next_update(tmp_path):
         for key in ("receipts", "qualification", "feedback", "counters", "reviews", "steps", "learner"):
             with pytest.raises(AssertionError):
                 compare(reference["semantic"], dict(replay["semantic"], **{key: None}))
+    assert retention_review({name: dict(row, work=digest(row["semantic"]), revision="a"*40,
+                                        settings=RETENTION[name]) for name, row in cases.items()})
 
 @pytest.mark.parametrize("missing", [False, True])
 def test_streamed_control_matches_expanded_importer(catalog, tmp_path, missing):

@@ -7,7 +7,7 @@ const M: usize = 1 << 15;
 const MAX_RANK: u8 = 50;
 const SUM_BYTES: usize = 32;
 
-fn canonical(key: &str) -> bool {
+pub(super) fn canonical(key: &str) -> bool {
     key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -46,7 +46,8 @@ pub(super) fn commitment(
     period: &str,
     generation: i64,
     seed: bool,
-) -> pyo3::PyResult<Commitment> {
+    census: bool,
+) -> pyo3::PyResult<(Commitment, (u64, u64))> {
     use super::store::sqlite_error;
     use pyo3::exceptions::PyValueError;
     let mut seeded = seed
@@ -59,9 +60,15 @@ pub(super) fn commitment(
     prefix.update(b",");
     let mut total = [0u64; 5];
     let mut count = 0;
-    let mut stmt = db
-        .prepare_cached("SELECT digest FROM proposal_templates WHERE period=? AND generation<=?")
-        .map_err(sqlite_error)?;
+    // The migration forecast needs all retained periods. Collect logical
+    // UTF-8 byte lengths here, but keep the live learner's indexed seek.
+    let mut coverage = (0u64, 0u64);
+    let sql = if census {
+        "SELECT digest,period FROM proposal_templates WHERE generation<=?2"
+    } else {
+        "SELECT digest FROM proposal_templates WHERE period=? AND generation<=?"
+    };
+    let mut stmt = db.prepare_cached(sql).map_err(sqlite_error)?;
     let mut rows = stmt
         .query(rusqlite::params![period, generation])
         .map_err(sqlite_error)?;
@@ -71,6 +78,18 @@ pub(super) fn commitment(
             .map_err(sqlite_error)?
             .as_str()
             .map_err(|_| PyValueError::new_err("invalid historical template key"))?;
+        if census {
+            let name = row
+                .get_ref(1)
+                .map_err(sqlite_error)?
+                .as_str()
+                .map_err(|_| PyValueError::new_err("invalid historical template period"))?;
+            coverage.0 += 1;
+            coverage.1 += (key.len() + name.len()) as u64;
+            if name != period {
+                continue;
+            }
+        }
         let mut term = prefix.clone();
         if canonical(key) {
             term.update(b"\"");
@@ -95,9 +114,12 @@ pub(super) fn commitment(
         }
     }
     Ok((
-        count,
-        total.into_iter().flat_map(u64::to_be_bytes).collect(),
-        seeded.map(|v| v.encode()),
+        (
+            count,
+            total.into_iter().flat_map(u64::to_be_bytes).collect(),
+            seeded.map(|v| v.encode()),
+        ),
+        coverage,
     ))
 }
 

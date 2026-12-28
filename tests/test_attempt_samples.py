@@ -183,3 +183,105 @@ def test_long_retention_sweeps_only_due_and_current_rows(tmp_path, monkeypatch):
     store.sweep()
     assert len(list(store.directory.glob("*.jsonl"))) == 18
     assert store.report()["deferred_cleanup"]
+
+
+@pytest.mark.parametrize("interruption", ["moved", "validated", "unlinked", "removing"])
+def test_restart_drains_positively_identified_expiry(tmp_path, monkeypatch, interruption):
+    now = [3600]
+    sample = samples.Examples(tmp_path, 1, clock=lambda: now[0])
+    sample.observe([failed()])
+    now[0] += 7200
+    rename, unlink, rmdir = os.rename, os.unlink, os.rmdir
+
+    def interrupted_rename(*args, **kwargs):
+        rename(*args, **kwargs)
+        if interruption == "moved":
+            raise OSError("after quarantine")
+
+    def interrupted_unlink(*args, **kwargs):
+        if interruption == "validated":
+            raise OSError("before unlink")
+        unlink(*args, **kwargs)
+        if interruption == "unlinked":
+            raise OSError("after unlink")
+
+    def interrupted_rmdir(*args, **kwargs):
+        if interruption == "removing":
+            raise OSError("before rmdir")
+        rmdir(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", interrupted_rename)
+        patch.setattr(os, "unlink", interrupted_unlink)
+        patch.setattr(os, "rmdir", interrupted_rmdir)
+        sample.sweep()
+    restarted = samples.Examples(tmp_path, 0, clock=lambda: now[0])
+    assert not restarted.rows()
+    assert not list(sample.directory.iterdir())
+    assert not restarted.report()["deferred_cleanup"]
+
+
+def test_expiry_recovery_preserves_unknown_and_replaced_candidates(tmp_path, monkeypatch):
+    now = [3600]
+    sample = samples.Examples(tmp_path, 1, clock=lambda: now[0])
+    sample.observe([failed()])
+    now[0] += 7200
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", lambda *args, **kw: (_ for _ in ()).throw(OSError("stop")))
+        sample.sweep()
+    original, = sample.directory.glob(".expiry-*/candidate")
+    data = original.read_bytes()
+    original.rename(tmp_path / "held")
+    foreign = sample.directory / (".expiry-" + "a"*32)
+    foreign.mkdir(mode=0o700)
+    for path in (original, foreign / "candidate"):
+        path.write_bytes(data)
+        path.chmod(0o600)
+    restarted = samples.Examples(tmp_path, 0, clock=lambda: now[0])
+    assert not restarted.rows()
+    report = restarted.report()
+    assert report["deferred_cleanup"] and report["deferred_bytes"] == 2 * len(data)
+    assert report["cleanup_instruction"]
+    assert original.read_bytes() == (foreign / "candidate").read_bytes() == data
+
+
+def test_many_due_buckets_drain_in_one_hour_with_capture_off(tmp_path):
+    now = [3600]
+    for _ in range(29):
+        store = samples.Examples(tmp_path, 100, clock=lambda: now[0])
+        store.observe([failed()])
+        now[0] += 3600
+    now[0] += 101 * 3600
+    off = samples.Examples(tmp_path, 0, clock=lambda: now[0])
+    for remaining in (21, 13, 5, 0):
+        assert len(list(store.directory.glob("*.jsonl"))) == remaining
+        off.observe([])
+    assert not off.rows() and not off.report()["deferred_cleanup"]
+
+
+def test_sample_reads_have_a_lifetime_independent_byte_cap(tmp_path, monkeypatch):
+    now = [3600]
+    monkeypatch.setattr(samples, "BUDGET", 1024)
+    for _ in range(20):
+        store = samples.Examples(tmp_path, 100, clock=lambda: now[0])
+        store.observe([failed()])
+        now[0] += 3600
+    rows = store.rows()
+    assert rows and sum(len(json.dumps(row, separators=(",", ":")))+1 for row in rows) <= samples.BUDGET
+    assert store.report()["read_truncated"]
+
+
+def test_old_unowned_bucket_is_left_for_inspection_without_blocking_expiry(tmp_path):
+    now = [3600]
+    for _ in range(2):
+        store = samples.Examples(tmp_path, 3, clock=lambda: now[0])
+        store.observe([failed()])
+        now[0] += 3600
+    unknown, owned = sorted(store.directory.glob("*.jsonl"))
+    os.removexattr(unknown, samples._OWNER)
+    now[0] += 10800
+    reopened = samples.Examples(tmp_path, 0, clock=lambda: now[0])
+    info = reopened.report()
+    assert not reopened.rows() and info["deferred_cleanup"]
+    assert info["deferred_bytes"] == unknown.stat().st_size and info["cleanup_instruction"]
+    assert not owned.exists()

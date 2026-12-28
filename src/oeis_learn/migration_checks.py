@@ -1,5 +1,6 @@
 """Read-only reassessment. Only the coordinator owns the migration databases."""
 
+import json
 import multiprocessing
 import time
 from collections import Counter, deque
@@ -84,71 +85,177 @@ def _start(catalog, snapshot, mapping, digest, policy, epoch, version, previous,
     _checker = Checker(index, snapshot, policy, epoch, version, reader, old)
 
 
+# Queue credit includes the coordinator's source, transport and worker
+# copies, the retained envelope and the maximum possible reply. This is a
+# canonical byte bound, not an estimate of Python heap or process RSS.
+IN_FLIGHT_BYTES = 256 << 20
+
+
+class Request(tuple):
+    """Three checker inputs plus coordinator-only bookkeeping."""
+
+    retained = 0
+
+
+class Checked(tuple):
+    """Canonical slices are consumed exactly once by the integrated writer."""
+
+    def slices(self):
+        parts = b"[", self.key, b",", self.source, b",", self.proof, b",", self.publication, b"]"
+        del self.key, self.source, self.publication
+        return parts
+
+
+def _resource(ordinal, kind):
+    error = ValueError(f"migration occurrence {ordinal} exceeds evidence budget for {kind}, "
+                       "preserve the cut and resume with sufficient resources")
+    error.ordinal = ordinal
+    return error
+
+
+def _admit(task, ordinal):
+    request = task if isinstance(task, Request) else Request(task)
+    limit = _native.EVIDENCE_BYTES
+    guest = len(request[2] or b"")
+    if guest > limit or request.retained > 2*limit:
+        raise _resource(ordinal, "guest or envelope")
+    request.source = encode(request[1])
+    request.key = encode(request[0])
+    if len(request.source) + len(request.key) > limit:
+        raise _resource(ordinal, "input")
+    request.ordinal = ordinal
+    request.size = len(request.source) + guest + request.retained
+    request.credit = 3 * (len(request.key) + len(request.source) + guest + limit) + request.retained
+    if request.credit > IN_FLIGHT_BYTES:
+        raise _resource(ordinal, "queue")
+    return request
+
+
+def _requests(tasks, progress):
+    ordinal = progress.committed + 1
+    records = iter(tasks)
+    while True:
+        progress.active_ordinal = ordinal
+        try:
+            task = next(records)
+        except StopIteration:
+            progress.active_ordinal = None
+            return
+        except ValueError as error:
+            if "budget" in str(error):
+                raise _resource(ordinal, "source") from error
+            raise
+        yield _admit(task, ordinal)
+        ordinal += 1
+
+
+def _serialized(decision, prepared, ordinal):
+    proof = encode(decision)
+    publication = encode(prepared) if prepared is not None else b"null"
+    if len(proof) + (len(publication) if prepared is not None else 0) > _native.EVIDENCE_BYTES:
+        raise _resource(ordinal, "reply")
+    return proof, publication
+
+
 def _check_one(checker, task, timings, ordinal):
     try:
         key, decision, prepared = checker.check(task, timings)
+        if key != task[0]:
+            raise ValueError("out-of-order migration receipt")
     except ValueError as error:
-        raise ValueError(f"migration occurrence {ordinal}: {error}") from error
-    if key != task[0]:
-        raise ValueError(f"out-of-order migration receipt at occurrence {ordinal}")
+        failed = ValueError(f"migration occurrence {ordinal}: {error}")
+        failed.ordinal = ordinal
+        raise failed from error
     return key, decision, prepared
 
 
 def _check_batch(first, tasks):
     timings = Counter()
+    # Serialize the proof once, before placing the result on the return
+    # queue. Never retain a batch of arbitrarily expanded Python proofs.
+    replies = []
     with evidence.binding_cache():
-        return [_check_one(_checker, task, timings, i) for i, task in enumerate(tasks, first)], timings
+        for i, task in enumerate(tasks, first):
+            key, decision, prepared = _check_one(_checker, task, timings, i)
+            replies.append((key, *_serialized(decision, prepared, i)))
+    return replies, timings
 
 
-def _batches(tasks, limit=16, budget=1 << 20):
-    """Bound queued input by bytes as well as count. An outlier travels alone."""
-    batch, size = [], 0
-    for task in tasks:
-        payload = len(encode(task[1]))
-        guest = len(task[2] or b"")
-        if max(payload, guest) > _native.EVIDENCE_BYTES:
-            raise ValueError(f"migration occurrence {task[0][0]} exceeds evidence budget")
-        weight = payload + guest
-        if batch and (len(batch) >= limit or size + weight > budget):
+def _batches(tasks, limit=2, budget=1 << 20):
+    """Group by logical input size. An outlier within the hard limit travels alone."""
+    batch, size, credit = [], 0, 0
+    for ordinal, task in enumerate(tasks, 1):
+        if not isinstance(task, Request) or not hasattr(task, "size"):
+            task = _admit(task, ordinal)
+        if batch and (size + task.size > budget or credit + task.credit > IN_FLIGHT_BYTES):
             yield batch
-            batch, size = [], 0
+            batch, size, credit = [], 0, 0
         batch.append(task)
-        size += weight
+        size += task.size
+        credit += task.credit
+        if len(batch) == limit or size >= budget:
+            yield batch
+            batch, size, credit = [], 0, 0
     if batch:
         yield batch
 
 
+def _record(task, result, prepared, proof, publication):
+    record = Checked((task[0], task[1], result, prepared))
+    record.key, record.source, record.proof, record.publication = task.key, task.source, proof, publication
+    if prepared is not None:
+        # The publication is [batch,proposal]. Debit just the batch in
+        # migration._write, excluding the proposal and three delimiters.
+        record.publication_bytes = len(publication) - len(encode(prepared[1])) - 3
+    return record
+
+
 def _ordered(pool, tasks, workers, progress, readers):
     pending = deque()
+    reserved = 0
 
     def stamps(batch):
         entries = sorted({key[2] for key, _, _ in batch})
         return [reader.reuse_identity(entry, reader.revision) for reader in readers for entry in entries]
 
     def drain():
-        batch, before, future = pending.popleft()
+        nonlocal reserved
+        batch, before, future, credit = pending.popleft()
+        progress.active_ordinal = batch[0].ordinal
         start = time.monotonic()
-        results, timings = future.result()
+        try:
+            results, timings = future.result()
+        except ValueError as error:
+            progress.active_ordinal = getattr(error, "ordinal", batch[0].ordinal)
+            raise
         progress.nested["worker_wait"] += time.monotonic() - start
         progress.nested.update(timings)
         if stamps(batch) != before:
             raise ValueError("changed migration worker source")
-        for task, (key, result, prepared) in zip(batch, results, strict=True):
+        for task, (key, proof, publication) in zip(batch, results, strict=True):
+            progress.active_ordinal = task.ordinal
             if key != task[0]:
                 raise ValueError("out-of-order migration receipt")
-            yield key, task[1], result, prepared
+            if not isinstance(proof, bytes):
+                proof, publication = _serialized(proof, publication, task.ordinal)
+            result, prepared = json.loads(proof), json.loads(publication)
+            yield _record(task, result, tuple(prepared) if prepared is not None else None, proof, publication)
+        reserved -= credit
 
     try:
-        first = progress.committed + 1
-        for batch in _batches(tasks):
-            pending.append((batch, stamps(batch), pool.submit(partial(_check_batch, first), batch)))
-            first += len(batch)
+        for batch in _batches(_requests(tasks, progress)):
+            credit = sum(task.credit for task in batch)
+            while pending and reserved + credit > IN_FLIGHT_BYTES:
+                yield from drain()
+            send = partial(_check_batch, batch[0].ordinal)
+            pending.append((batch, stamps(batch), pool.submit(send, list(map(tuple, batch))), credit))
+            reserved += credit
             if len(pending) >= workers * 2:
                 yield from drain()
         while pending:
             yield from drain()
     finally:
-        for _, _, future in pending:
+        for _, _, future, _ in pending:
             future.cancel()
 
 
@@ -159,10 +266,10 @@ def ordered(tasks, source, target, reader, workers, progress):
     previous = getattr(source, "previous", None)
     if workers == 1:
         checker = Checker(target.index, target.snapshot, policy, epoch, version, reader, previous)
-        for ordinal, task in enumerate(tasks, progress.committed + 1):
-            progress.active_ordinal = ordinal
-            key, result, prepared = _check_one(checker, task, progress.nested if progress.enabled else None, ordinal)
-            yield key, task[1], result, prepared
+        for task in _requests(tasks, progress):
+            timings = progress.nested if progress.enabled else None
+            _, result, prepared = _check_one(checker, task, timings, task.ordinal)
+            yield _record(task, result, prepared, *_serialized(result, prepared, task.ordinal))
         return
     # The supervisor keeps the sealed mapping alive until every process exits.
     args = (*target.worker_args[:4], policy, epoch, version, source.previous_root,

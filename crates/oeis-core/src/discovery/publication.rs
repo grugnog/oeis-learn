@@ -37,25 +37,65 @@ fn cached<'a>(db: &'a Connection, sql: &'static str) -> PyResult<rusqlite::Cache
 
 #[derive(Clone, Copy)]
 enum Admission {
-    Ordinary { has_history: bool },
+    Ordinary { history: Option<&'static str> },
     Reattest,
     Append,
 }
 
-// Ordinary competition and withdrawal use the same ordering over all live
-// alternatives. Neither origin order nor a hidden digest may break a tie.
-fn winner_for(db: &Connection, entry: &str, structure: &str) -> rusqlite::Result<String> {
-    // Keep the point lookups prepared across recipients on STAT4 builds.
-    // Unary plus applies to the parameter, leaving the index usable.
+// Materialize only a contested withdrawal. The queue belongs to this
+// connection and transaction. An intervening admission invalidates its
+// family. Subsequent withdrawals remove one indexed verdict apiece, so a
+// bulk revocation never re-sorts the same surviving suffix per change.
+fn winner_for(db: &Connection, entry: &str, structure: &str) -> rusqlite::Result<Option<String>> {
+    if !db.table_exists(Some("temp"), "replacement_queue")? {
+        db.execute_batch(
+            "CREATE TEMP TABLE replacement_queue(
+                entry TEXT,structure TEXT,position INTEGER,verdict TEXT UNIQUE,version INTEGER,
+                PRIMARY KEY(entry,structure,position)) WITHOUT ROWID;
+            CREATE TEMP TRIGGER replacement_add AFTER INSERT ON main.recipient_verdicts
+            BEGIN
+                DELETE FROM replacement_queue WHERE entry=new.entry AND structure=(
+                    SELECT structure FROM fitted_evaluations WHERE id=new.evaluation);
+            END;
+            CREATE TEMP TRIGGER replacement_remove AFTER INSERT ON main.membership_events
+            WHEN new.kind='withdrawal' BEGIN
+                DELETE FROM replacement_queue WHERE verdict=new.verdict;
+            END;",
+        )?;
+    }
+    // SQLite backup can replace main independently of TEMP objects.
+    let version: i64 = db
+        .prepare_cached("PRAGMA main.schema_version")?
+        .query_row([], |r| r.get(0))?;
+    let mut next = db.prepare_cached(
+        "SELECT verdict FROM temp.replacement_queue WHERE entry=? AND structure=? AND version=?
+         ORDER BY position LIMIT 1",
+    )?;
+    if let Some(winner) = next
+        .query_row(params![entry, structure, version], |r| r.get(0))
+        .optional()?
+    {
+        return Ok(winner);
+    }
+    db.prepare_cached("DELETE FROM temp.replacement_queue WHERE entry=? AND structure=?")?
+        .execute([entry, structure])?;
     let (bindings, _, _) = super::active::tables(db)?;
-    db.prepare_cached(&format!(
-        "SELECT c.verdict FROM current_support c
-        JOIN recipient_verdicts v ON v.id=c.verdict
-        JOIN {bindings} e ON e.id=v.evaluation
-        WHERE c.entry=+? AND c.structure=+?
-        ORDER BY c.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding LIMIT 1",
-    ))?
-    .query_row([entry, structure], |r| r.get(0))
+    let count = db
+        .prepare_cached(&format!(
+            "INSERT INTO temp.replacement_queue
+         SELECT c.entry,c.structure,row_number() OVER (
+                ORDER BY c.assignment,e.rules,json_extract(e.policy,'$[1]'),e.binding),c.verdict,?
+         FROM current_support c JOIN recipient_verdicts v ON v.id=c.verdict
+         JOIN {bindings} e ON e.id=v.evaluation WHERE c.entry=+? AND c.structure=+?"
+        ))?
+        .execute(params![version, entry, structure])?;
+    if count == 0 {
+        return Ok(None);
+    }
+    // A terminal sentinel distinguishes an exhausted queue from a cold one.
+    db.prepare_cached("INSERT INTO temp.replacement_queue VALUES(?,?,?,NULL,?)")?
+        .execute(params![entry, structure, i64::MAX, version])?;
+    next.query_row(params![entry, structure, version], |r| r.get(0))
 }
 
 fn offer(
@@ -132,10 +172,13 @@ fn withdraw_verdict(
             {
                 return Ok(false);
             }
-            if let Some(winner) = winner_for(db, &entry, &structure)
-                .optional()
+            if !cached(db, "SELECT 1 FROM current_examples WHERE verdict=?")?
+                .exists([verdict])
                 .map_err(sqlite_error)?
             {
+                return Ok(true);
+            }
+            if let Some(winner) = winner_for(db, &entry, &structure).map_err(sqlite_error)? {
                 let (offered, first) = offer(db, &entry, &structure, &winner, generation)?;
                 count_offers(db, i64::from(offered), i64::from(first))?;
             } else {
@@ -202,14 +245,12 @@ fn activate(
     // Re-attestations cannot create a first historical discovery. On
     // ordinary admission, seek the original representative first. An entry
     // absent from both indexes has no earlier membership to inspect.
-    if let Admission::Ordinary { has_history } = admission {
-        historical = has_history
-            && cached(
-                db,
-                "SELECT 1 FROM historical_audits WHERE entry=? AND representative LIMIT 1",
-            )?
-            .exists([entry])
-            .map_err(sqlite_error)?;
+    if let Admission::Ordinary { history } = admission {
+        historical = if let Some(query) = history {
+            cached(db, query)?.exists([entry]).map_err(sqlite_error)?
+        } else {
+            false
+        };
         if !historical && current {
             historical = cached(
                 db,
@@ -225,9 +266,9 @@ fn activate(
     // entry cannot compete, even after the last support was withdrawn.
     let winner = match &incumbent {
         None => row.id.clone(),
-        // The append-only importer has no withdrawals. Its prefix winner
-        // and the challenger suffice to preserve every intermediate offer.
-        Some(previous) if append => db
+        // Withdrawal installs its replacement atomically. The incumbent
+        // therefore also represents every surviving ordinary alternative.
+        Some(previous) => db
             .prepare_cached(&format!(
                 "SELECT v.id FROM recipient_verdicts v
                 JOIN {} e ON e.id=v.evaluation WHERE v.id IN (+?,+?)
@@ -237,7 +278,6 @@ fn activate(
             .map_err(sqlite_error)?
             .query_row([previous, &row.id], |r| r.get(0))
             .map_err(sqlite_error)?,
-        Some(_) => winner_for(db, entry, structure).map_err(sqlite_error)?,
     };
     if append && winner != row.id {
         cached(
@@ -305,12 +345,22 @@ impl Page {
             (true, true) => Admission::Append,
             (true, false) => Admission::Reattest,
             (false, false) => Admission::Ordinary {
-                has_history: cached(
+                history: if db
+                    .table_exists(Some("main"), "historical_firsts")
+                    .map_err(sqlite_error)?
+                {
+                    Some("SELECT 1 FROM historical_firsts WHERE entry=?")
+                } else if cached(
                     db,
                     "SELECT 1 FROM sqlite_schema WHERE name='historical_audits'",
                 )?
                 .exists([])
-                .map_err(sqlite_error)?,
+                .map_err(sqlite_error)?
+                {
+                    Some("SELECT 1 FROM historical_audits WHERE entry=? AND representative LIMIT 1")
+                } else {
+                    None
+                },
             },
         };
         let mut ids = Vec::with_capacity(self.rows.len());

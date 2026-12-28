@@ -325,7 +325,7 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
             counts = dict(save_generation=n, model_version=n, training_metrics=dict(optimizer_steps=n),
                           qualification_policy="oeis-indexed-prefix/v2", verified_structures=n + 1,
                           sequences_solved=1, solved_full=int(length >= 100), solved_short=int(length < 100),
-                          visible_terms_matched=0,
+                          visible_terms_matched=sum(bundle["best_visible"].values()),
                           compact_weights_sha256=weights, run_id="fixture", source_revision="02dd7c95",
                           catalog_revision=revision, rewrite_metrics={}, cross_target_mode="disabled",
                           trial_allocations=dict(stateful_edit_share=0.125, stateful_training_share=0.25,

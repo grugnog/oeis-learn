@@ -1,4 +1,7 @@
 -- The publisher is the only writer. All charges follow their owning transaction.
+CREATE TABLE IF NOT EXISTS continuation_checks(
+    kind INTEGER, key ANY, part ANY, value BLOB NOT NULL CHECK(length(value)=32),
+    PRIMARY KEY(kind,key,part)) WITHOUT ROWID, STRICT;
 CREATE TABLE IF NOT EXISTS work_clock(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), tick INTEGER NOT NULL,
     turn INTEGER NOT NULL, used INTEGER NOT NULL CHECK(used>=0)) STRICT;
@@ -114,11 +117,25 @@ CREATE INDEX IF NOT EXISTS delivery_age ON visible_order(born);
 CREATE TABLE IF NOT EXISTS visible_load(id INTEGER PRIMARY KEY CHECK(id=1), n INTEGER, bytes INTEGER);
 INSERT OR IGNORE INTO visible_load VALUES(1,0,0);
 CREATE TRIGGER IF NOT EXISTS reserve_delivery AFTER INSERT ON visible_order BEGIN
+  INSERT INTO continuation_checks VALUES(5,new.seq,0,
+    oeis_continuation(5,new.seq,new.work,new.request,new.delta,new.slot,new.born));
   UPDATE visible_load SET n=n+1,bytes=bytes+length(new.request)+coalesce(length(new.delta),0);
 END;
 CREATE TRIGGER IF NOT EXISTS update_delivery AFTER UPDATE OF delta ON visible_order BEGIN
+  -- Earlier unreserved deliveries may complete a NULL delta by direct update.
+  UPDATE continuation_checks SET value=oeis_continuation(5,new.seq,new.work,new.request,new.delta,new.slot,new.born)
+    WHERE kind=5 AND key=new.seq AND part=0 AND old.delta IS NULL AND old.work IS NULL;
   UPDATE visible_load SET bytes=bytes+coalesce(length(new.delta),0)-coalesce(length(old.delta),0);
 END;
 CREATE TRIGGER IF NOT EXISTS release_delivery AFTER DELETE ON visible_order BEGIN
+  DELETE FROM continuation_checks WHERE kind=5 AND key=old.seq AND part=0;
   UPDATE visible_load SET n=n-1,bytes=bytes-length(old.request)-coalesce(length(old.delta),0);
+END;
+
+
+CREATE TRIGGER IF NOT EXISTS forget_continuation AFTER DELETE ON work_items BEGIN
+    DELETE FROM continuation_checks WHERE kind IN (1,2,3,4) AND key=old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS forget_gap AFTER DELETE ON work_gaps BEGIN
+    DELETE FROM continuation_checks WHERE kind=4 AND key=old.work AND part=old.entry;
 END;

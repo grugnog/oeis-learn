@@ -10,46 +10,26 @@ from .tested import encode
 RANGE = 8192
 
 
-def _sum(rows):
-    # The typed compact index sorts BLOBs before text, unlike format 6.
-    # Include the source generation, even for prior periods outside the
-    # current learner counter. Primary keys prohibit duplicate identities.
-    return sum(int.from_bytes(sha256(encode(r)).digest(), "big") for r in rows)
-
-
-def _verify(db, expected):
-    from .migration import _key_pages
-    actual = count = 0
-    for rows in _key_pages(db, 1):
-        count += len(rows)
-        actual += _sum(rows)
-    if ((count, actual) != expected or db.execute("SELECT 1 FROM template_keys WHERE generation<>1 LIMIT 1").fetchone()
-            or db.execute("""SELECT 1 FROM template_periods p WHERE NOT EXISTS(
-                SELECT 1 FROM template_keys WHERE period=p.id) LIMIT 1""").fetchone()):
-        raise ValueError("changed imported template range")
-
-
 def _root(db, ready):
     return sha256(ready + bytes(_native.import_index_digest(db))).hexdigest()
 
 
-def _commit(db, rows):
-    size = len(rows)
-    with compact.publication_transaction(db):
-        novelty.import_templates(db, rows)
-        db.execute("UPDATE migration_ranges SET n=n+?", (size,))
-
-
-def finish(source, target, root, report, progress, fault):
+def finish(source, target, root, report, progress, fault, verified_image_stamp=None):
     """Keep the verified scratch image until sealing. No third full image."""
-    from .migration import _has, _index_history, _template_pages
+    from .evidence_parquet import stamp
+    from .evidence_scratch import private_journal
+    from .migration import _has, _historical_firsts, _index_history
 
     raw = (root/"ready").read_bytes()
     ready = json.loads(raw)["payload"]
-    with closing(_native.Store(root/"work.sqlite")) as db:
+    image = root/"work.sqlite"
+    if verified_image_stamp and verified_image_stamp != stamp(image.lstat()):
+        raise ValueError("changed verified publication image")
+    with closing(_native.Store(image)) as db:
+        private_journal(db, root)
         db.execute("PRAGMA synchronous=FULL")
         if not _has(db, "migration_ranges"):
-            if bytes(_native.maintenance_digest(db)).hex() != ready["image"]:
+            if not verified_image_stamp and bytes(_native.maintenance_digest(db)).hex() != ready["image"]:
                 raise ValueError("changed verified publication image")
             with compact.publication_transaction(db):
                 _index_history(db, progress)
@@ -69,31 +49,27 @@ def finish(source, target, root, report, progress, fault):
         progress.begin("proposal_templates", last_committed_templates=high, maximum_redo_keys=RANGE,
                        last_committed_ordinal=report["events"])
         progress.check("proposal_templates")
-        count = total = 0
-        buffer = []
-        for page in _template_pages(source):
-            if count < high:
-                prefix = page[:high-count]
-                total += _sum(prefix)
-                count += len(prefix)
-                page = page[len(prefix):]
-                if count == high:
-                    _verify(db, (count, total))
-            total += _sum(page)
-            buffer.extend(page)
-            while len(buffer) >= RANGE:
-                rows, buffer = buffer[:RANGE], buffer[RANGE:]
-                progress.check("proposal_templates", space.write_budget(sum(len(encode(r)) for r in rows), len(rows)))
-                _commit(db, rows)
-                count += len(rows)
-                progress.update(count, None, unit="templates", last_committed_templates=count)
-                fault("template_range")
-        if count < high:
-            raise ValueError("missing source template prefix")
-        if buffer:
-            progress.check("proposal_templates", space.write_budget(sum(len(encode(r)) for r in buffer), len(buffer)))
-            _commit(db, buffer)
-            count += len(buffer)
+        # Read at most RANGE keys or 8 MiB. The resumed prefix must match
+        # all typed rows already committed before writing even one suffix.
+        pages = _native.TemplateRanges(source.db, source.receipt["generation"])
+        count = 0
+        while count < high:
+            n, _ = pages.read(min(high-count, RANGE))
+            if not n:
+                raise ValueError("missing source template prefix")
+            count += n
+        if high:
+            _native.verify_template_ranges(db, pages.summary())
+        while True:
+            n, size = pages.read(RANGE)
+            if not n:
+                break
+            progress.check("proposal_templates", space.write_budget(size, n))
+            with compact.publication_transaction(db):
+                pages.write(db)
+                db.execute("UPDATE migration_ranges SET n=n+?", (n,))
+            count += n
+            progress.update(count, None, unit="templates", last_committed_templates=count)
             fault("template_range")
         progress.update(count, count, final=True, unit="templates", last_committed_templates=count)
         progress.begin("final_copy", last_committed_templates=count)
@@ -102,9 +78,12 @@ def finish(source, target, root, report, progress, fault):
 
     if _root(target.db, raw) != digest:
         raise ValueError("changed rank or publication during final copy")
-    _verify(target.db, (count, total))
     with compact.publication_transaction(target.db):
         target.db.execute("DROP TABLE migration_cut")
         target.db.execute("DROP TABLE migration_ranges")
+        _historical_firsts(source, target.db)
+        # Compute the independently read destination commitment once, then
+        # bind ranks, first membership and exact keys to the installation.
+        report["transition"] = _native.transition_digest(target.db, pages.summary())
         target.db.execute("CREATE TABLE evidence_inventory(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB)")
         target.db.execute("INSERT INTO evidence_inventory VALUES(1,?)", (encode(report),))

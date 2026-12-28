@@ -630,10 +630,15 @@ def test_install_retry_requires_an_independent_rollback_copy(stopped_publication
     migration.migrate(*args, report["digest"], stage=stage)
     retained = destination/"history/epoch-0/archive.sqlite"
     original = retained.rename(tmp_path/"independent")
-    retained.hardlink_to(old.state/"archive.sqlite")
-    assert inventory(destination/"history/epoch-0") == report["rollback"]["assets"]
-    with pytest.raises(ValueError, match="retained migration evidence"):
-        migration.migrate(*args, report["digest"], stage=stage)
+    # A second name for the retained bytes must fail destination verification.
+    # Sharing OLD itself fails even earlier, while authenticating the source.
+    for alias, reason in ((original, "indirect migration dependency"),
+                          (old.state/"archive.sqlite", "indirect source image archive.sqlite")):
+        retained.hardlink_to(alias)
+        assert inventory(destination/"history/epoch-0") == report["rollback"]["assets"]
+        with pytest.raises(ValueError, match=reason):
+            migration.migrate(*args, report["digest"], stage=stage)
+        retained.unlink()
     original.replace(retained)
     assert migration.migrate(*args, report["digest"], stage=stage)["reconciled"] == report["expected"]
 

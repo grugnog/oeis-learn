@@ -76,7 +76,7 @@ def print_rows(kind, rows, output, limit):
 def run_listing(args):
     try:
         entries = entry_filter(args.entry, args.ids_file)
-        with RecoveryPoints(args.state).publication(args.generation) as (record, owner):
+        with RecoveryPoints(args.state).publication(args.generation, metadata=True) as (record, owner):
             rows = program_rows(owner.db, record["generation"], args, entries)
             if args.kind == "sequences":
                 rows = sequence_rows(rows)

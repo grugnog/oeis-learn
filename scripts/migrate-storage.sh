@@ -7,16 +7,23 @@ source "$(dirname -- "$0")/storage-runtime.sh"
 args=()
 fresh=0
 retirement=()
-if [[ ${1:-} == --retire-loop-probes && ( ${2:-} == --preflight || ${2:-} == --prepare-if-ready ) ]]; then
-    retirement=("$1")
-    shift
-fi
+selection=()
+for arg in "$@"; do
+    if [[ $arg == --retire-loop-probes ]]; then
+        (( ${#retirement[@]} == 0 )) || exit 2
+        retirement=("$arg")
+    else
+        selection+=("$arg")
+    fi
+done
+set -- "${selection[@]}"
 if [[ $# == 1 && $1 == --preflight ]] || [[ $# == 2 && $1 == --prepare-if-ready && $2 =~ ^[0-9a-f]{64}$ ]]; then
     fresh=1
     action=${1#--}
     args=("${@:2}" "${retirement[@]}")
     root=$(realpath -e -- "${OEIS_STORAGE_ROOT:-$HOME}")
 elif [[ $# == 2 && $1 == --prepare ]] || [[ $# == 3 && $1 == --apply && $3 =~ ^[0-9a-f]{64}$ ]]; then
+    (( ${#retirement[@]} == 0 )) || exit 2
     action=${1#--}
     args=("${@:3}")
     root=$(realpath -e -- "$2")
@@ -38,6 +45,7 @@ if (( fresh )); then
     work=$(mktemp -d "$root/oeis-migration.XXXXXXXX")
     touch "$work/operator.lock"
     mkdir "$work/tmp"
+    storage_sync "$work/tmp" "$work" "$root"
 else
     work=$root
     if [[ $state/ == "$work/"* || $catalog/ == "$work/"* || ! -d $work/tmp || -L $work/tmp ]]; then

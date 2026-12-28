@@ -180,7 +180,7 @@ impl Projection {
             db,
             "c.verdict IN (SELECT value FROM json_each(?1))",
             Some(keys),
-            false,
+            ordered.len() > 1,
         )?;
         Ok(ordered.iter().all(|s| current.contains(s)))
     }

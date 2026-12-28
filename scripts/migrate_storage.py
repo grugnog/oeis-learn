@@ -6,12 +6,15 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import tempfile
 import signal
 import time
 import traceback
 import zipfile
 
 from oeis_learn import evidence_store, format6, migration, migration_io, migration_stage, state
+from oeis_learn import migration_evidence
 from oeis_learn.tested import encode
 from scripts.storage_runtime import checked_build as _build, drivers
 
@@ -44,6 +47,49 @@ def recovery_state(work, phase):
     return status, "--prepare DIRECTORY"
 
 
+def _owner(work, contents):
+    stat = work.stat()
+    entries = sorted((name, hashlib.sha256(data).hexdigest()) for name, data in contents.items())
+    return hashlib.sha256(encode([stat.st_dev, stat.st_ino, entries])).hexdigest().encode()
+
+
+def _prior(work, path):
+    if not os.path.lexists(path):
+        return None, {}
+    stamp = path.lstat()
+    if path.is_symlink() or not path.is_file() or stamp.st_nlink != 1 or stamp.st_size > 8 << 20:
+        raise ValueError("unrecognized review")
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+        if (not set(names) <= {"preflight.json", "status.json", "failures.json"}
+                or len(set(names)) != len(names) or sum(i.file_size for i in z.infolist()) > 8 << 20):
+            raise ValueError("unexpected review entries")
+        contents = {name: z.read(name) for name in names}
+        if z.comment != _owner(work, contents):
+            raise ValueError("review is unbound or changed")
+    return (stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_ctime_ns), contents
+
+
+def _write_review(work, contents, *, previous=None, separate=False):
+    path = work/"review.zip"
+    with tempfile.TemporaryDirectory(dir=work) as folder, (Path(folder)/"review").open("xb") as tmp:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for key, data in contents.items():
+                archive.writestr(key, data)
+            archive.comment = _owner(work, contents)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        now = path.lstat() if previous and os.path.lexists(path) else None
+        if now and (now.st_dev, now.st_ino, now.st_size, now.st_ctime_ns) == previous:
+            os.replace(tmp.name, path)
+        else:
+            if separate or previous:
+                path = work/f"review-failure-{secrets.token_hex(6)}.zip"
+            os.link(tmp.name, path)
+    state.fsync_directory(work)
+    return path
+
+
 def failure_review(work, error, phase, progress=None):
     """Keep raw exception text private, even after a successful guarded preflight."""
     status, command = recovery_state(work, phase)
@@ -68,20 +114,26 @@ def failure_review(work, error, phase, progress=None):
                     row["last_committed_templates"] = db.execute("SELECT n FROM migration_ranges").fetchone()[0]
         except (OSError, ValueError, sqlite3.Error):
             row["cut_requires_recovery"] = True
-    # Keep the original redacted census, without appending duplicate ZIP names.
-    import tempfile
-    with tempfile.TemporaryDirectory(dir=work) as folder, (Path(folder)/"review").open("xb") as tmp:
-        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            if path.is_file() and not path.is_symlink() and zipfile.is_zipfile(path):
-                with zipfile.ZipFile(path) as prior:
-                    if "preflight.json" in prior.namelist():
-                        archive.writestr("preflight.json", prior.read("preflight.json"))
-            archive.writestr("status.json", encode(row))
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        os.replace(tmp.name, path)
-    state.fsync_directory(work)
+    separate = False
+    try:
+        previous, contents = _prior(work, path)
+        history = json.loads(contents.get("failures.json", b"[]"))
+        if not isinstance(history, list):
+            raise ValueError("invalid failure history")
+    except (OSError, ValueError, zipfile.BadZipFile, RuntimeError, EOFError):
+        previous, contents, history, separate = None, {}, [], True
+    contents.update({"status.json": encode(row), "failures.json": encode((history + [row])[-8:])})
+    output = _write_review(work, contents, previous=previous, separate=separate)
     print(json.dumps(row, sort_keys=True), flush=True)
+    print(f"Review {output.name}", flush=True)
+    return output
+
+
+def report_error(work, error, progress):
+    try:
+        failure_review(work, error, progress.phase, progress)
+    except (KeyboardInterrupt, Exception) as secondary:
+        error.add_note(f"Could not record migration status ({type(secondary).__name__})")
 
 
 def _cancel(signum, frame):
@@ -90,10 +142,11 @@ def _cancel(signum, frame):
 
 def _report(forecast, settings, elapsed, work):
     """Only summaries go in the upload. Never include the pinned publication or files."""
-    fields = ("sample", "counts", "scenarios", "volumes", "blockers", "conversion", "next_save",
+    fields = ("sample", "counts", "mandatory", "scenarios", "volumes", "blockers", "conversion", "next_save",
               "training", "uncertainty", "basis", "deferred", "advice", "rollback_bytes")
     capacity = {name: forecast[name] for name in fields}
     capacity["loop_probes"] = forecast.get("loop_probes")
+    capacity["queue_validation"] = forecast.get("queue_validation")
     generation = forecast["source"]["generation"]
     assets = forecast["assets"]
     capacity["source_bytes"] = dict(archive=assets["archive.sqlite"],
@@ -135,7 +188,7 @@ def _rehearsal(publication, capacity):
 
 def _refusals(report, rehearsal, guard):
     capacity = report["capacity"]
-    if report["rehearsal"] != rehearsal:
+    if rehearsal is not None and report["rehearsal"] != rehearsal:
         yield "rehearsal publication or source census changed"
     if capacity["blockers"]:
         yield "outstanding work"
@@ -154,7 +207,7 @@ def _refusals(report, rehearsal, guard):
     for device, volume in capacity["volumes"].items():
         needed = volume["through_save_bytes"]["upper"]
         if needed and (volume["through_save_margin_bytes"]["upper"] < 0 or
-                       guard.volumes[device]["free"] - volume["reserve"] < needed):
+                       guard.volumes[device]["free"] - max(volume["reserve"], guard.volumes[device]["reserve"]) < needed):
             yield f"stress case exceeds space after reserve on device {device}"
 
 
@@ -198,8 +251,13 @@ def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0
     pins = {}
     if not fresh:
         pins = _read(record)
+        if (not isinstance(pins, dict) or type(pins.get("retire_loop_probes")) is not bool
+                or type(pins.get("reserve")) is not int or pins.get("reserve", -1) < 0
+                or pins.pop("seal", None) != hashlib.sha256(encode(pins)).hexdigest()):
+            raise ValueError("invalid preflight choices or seal")
         if pins["request"] != request:
             raise ValueError("changed build, geometry, volume or paths since preflight")
+        progress.reserve_floors = pins["reserve_floors"]
         reserve = max(reserve, pins["reserve"])
         retire_loop_probes = pins["retire_loop_probes"]
 
@@ -207,19 +265,21 @@ def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0
         progress.begin("preflight_complete")
         report = _report(forecast, settings, round(time.monotonic()-started, 3), work)
         report["phase_seconds"] = dict(progress.timings)
+        report["source_digest"] = forecast["authenticated_inputs"]
         report["publication"] = pins["publication"]
         report["rehearsal"] = _rehearsal(pins["publication"], report["capacity"])
-        reasons = []
+        reasons = list(_refusals(report, rehearsal, progress.guard))
+        report["refusals"] = reasons
         if guarded:
-            reasons = list(_refusals(report, rehearsal, progress.guard))
             report["automatic_preparation"] = dict(allowed=not reasons, reasons=reasons)
-        with zipfile.ZipFile(work/"review.zip", "x", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("preflight.json", encode(report))
-        if reasons:
+        _write_review(work, {"preflight.json": encode(report)})
+        if reasons and guarded:
             raise ValueError("Refused guarded preparation: " + ", ".join(reasons))
-        if not forecast["blockers"] and "insufficient" not in (forecast["conversion"], forecast["next_save"]):
+        if not reasons:
             volume = forecast["volumes"][str(work.stat().st_dev)]
             pins.update(reserve=volume["reserve"], retire_loop_probes=retire_loop_probes)
+            pins["reserve_floors"] = {d: v["reserve"] for d, v in forecast["volumes"].items()}
+            pins["seal"] = hashlib.sha256(encode(pins)).hexdigest()
             migration_io.write_marker(record, pins)
             state.fsync_directory(work)
             if guarded:
@@ -229,7 +289,7 @@ def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0
         return report
 
     def check_inputs(old, catalogs, *, forecast=None):
-        stamp = hashlib.sha256(encode([old.receipt, old.assets, catalogs])).hexdigest()
+        stamp = hashlib.sha256(encode([old.receipt, old.assets, catalogs, old.loop_probes, retire_loop_probes, request])).hexdigest()
         if fresh:
             pins.update(inputs=stamp, request=request)
             # Same head fingerprint as the private rehearsal, without exposing the run id.
@@ -240,7 +300,16 @@ def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0
                 record_preflight(forecast)
         elif pins["inputs"] != stamp:
             raise ValueError("changed source or catalog since preflight")
+        elif forecast is not None and not resume:
+            current = _report(forecast, settings, 0, work)
+            reasons = list(_refusals(current, None, progress.guard))
+            if reasons:
+                raise ValueError("Refused preparation after preflight: " + ", ".join(reasons))
 
+    if type(retire_loop_probes) is not bool:
+        raise ValueError("invalid preflight retirement")
+    if fresh:
+        migration_evidence.check_scratch(work)
     inspect = action == "prepare" and stage.exists()
     if inspect:
         digest = _read(stage/migration_stage.MARKER)["digest"]
@@ -252,7 +321,9 @@ def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0
     if preflight:
         return record_preflight(result)
     elapsed = round(time.monotonic()-started, 3)
-    return dict(operation="installed" if action == "apply" else "prepared", digest=result["digest"],
+    cleanup = (migration_evidence.cleanup(stage, result, stamps=progress.stage_stamps)
+               if inspect else result.get("cleanup"))
+    return dict(cleanup=cleanup, operation="installed" if action == "apply" else "prepared", digest=result["digest"],
                 blockers=result["pending"]["blockers"], seconds=elapsed, resumed=resume, inspected=inspect,
                 events=result["historical"]["events"], stage_bytes=result["stage"]["bytes"])
 
@@ -275,7 +346,7 @@ def main():
                      digest=None if guarded else args.key, rehearsal=args.key if guarded else None,
                      paths=paths, reserve=int(os.getenv("OEIS_RESERVE_BYTES", "0")))
     except (KeyboardInterrupt, Exception) as error:
-        failure_review(work, error, progress.phase, progress)
+        report_error(work, error, progress)
         if isinstance(error, KeyboardInterrupt):
             raise SystemExit(130) from None
         raise
@@ -288,7 +359,7 @@ def main():
               f" | stress margin {volume['through_save_margin_bytes']['upper']/2**30:.1f} GiB"
               f" | reserve {volume['reserve']/2**30:.1f} GiB")
         if not (work/"preflight-pins.json").exists():
-            raise SystemExit(f"Blocked preflight. Check capacity and outstanding work {capacity['blockers']}")
+            raise SystemExit(f"Blocked preflight. Check {report['refusals']}")
         print("No stage or destination created. Review estimates and uncertainties before deciding.")
     else:
         print(json.dumps(report, sort_keys=True))

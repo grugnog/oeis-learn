@@ -274,7 +274,8 @@ def test_held_out_peak_and_following_save(tmp_path, length):
     assert result["stage"] < result["installed"] <= result["peak"] <= result["upper"]
     assert result["next_peak"] >= result["peak"]
     assert result["next_peak"] <= result["next_upper"]
-    assert result["forecast"]["sample"]["dry_sidecar_bytes"] > 0
+    assert result["forecast"]["layout"] == "sqlite"
+    assert result["forecast"]["scenarios"]["upper"]["bytes"]["journal"] > 0
     assert [cut["phase"] for cut in result["boundaries"]] == [
         "before", "sealed", "verified_install", "trained", "retired"]
     assert result["minimum_free"] <= min(cut["free"] for cut in result["boundaries"])

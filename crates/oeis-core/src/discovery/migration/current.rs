@@ -78,6 +78,67 @@ pub fn imported_digest(
     })
 }
 
+/// The occurrence seal predates rank construction and template transfer.
+/// Freeze the completed indexes now. Future exact additions have a strictly
+/// later generation and retain the existing learner membership commitment.
+#[pyfunction(signature=(db, expected=None))]
+pub fn transition_digest(
+    py: Python<'_>,
+    db: &Store,
+    expected: Option<super::templates::Summary>,
+) -> PyResult<String> {
+    py.detach(|| db.with_db(|conn| {
+        let mut hash = Sha256::new();
+        hash.update(b"installed/transition/v1");
+        let has = |name| conn.table_exists(Some("main"), name).map_err(sqlite_error);
+        let mut extend = |query: &str| -> PyResult<()> {
+            hash.update(query.as_bytes());
+            hash.update(query_digest(conn, query, []).map_err(sqlite_error)?);
+            Ok(())
+        };
+        if has("historical_firsts")? {
+            extend("SELECT entry FROM historical_firsts ORDER BY entry")?;
+        }
+        if has("audit_events")? || has("audit_rank_guard")? {
+            let guarded = has("audit_rank_guard")?;
+            let valid = if !has("audit_order")? || !has("audit_rank_cut")? {
+                false
+            } else if !guarded {
+                expected.is_none() && has("evidence_inventory")?
+                    && crate::discovery::review::verify_legacy_order(conn).map_err(sqlite_error)?
+            } else {
+                conn.query_row("SELECT (SELECT count(*) FROM audit_rank_cut)=1
+                AND (SELECT count(*) FROM audit_rank_guard)=1
+                AND EXISTS(SELECT 1 FROM audit_rank_guard g JOIN audit_rank_cut
+                  USING(version,through,n,root,snapshot,epoch)
+                  JOIN discovery_epoch d ON d.snapshot=g.snapshot AND d.epoch=g.epoch
+                  WHERE version IN (2,3) AND through=coalesce((SELECT max(ordinal) FROM audit_events),0)
+                  AND n=coalesce((SELECT max(position) FROM audit_order WHERE qualify=0),0))
+                AND 12=(SELECT count(*) FROM sqlite_schema
+                  WHERE type='trigger' AND name GLOB 'invalidate_rank_*')", [], |r| r.get::<_, bool>(0)).map_err(sqlite_error)?
+            };
+            if !valid {
+                return Err(pyo3::exceptions::PyValueError::new_err("invalid completed review ranks"));
+            }
+            extend("SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND name GLOB 'invalidate_rank_*' ORDER BY name")?;
+            extend("SELECT * FROM audit_rank_cut")?;
+            if guarded {
+                extend("SELECT * FROM audit_rank_guard")?;
+            }
+            extend("SELECT * FROM audit_order ORDER BY qualify,position")?;
+        }
+        if has("template_keys")? {
+            let (count, sum) = super::templates::baseline(conn, expected)?;
+            hash.update(b"templates");
+            hash.update(count.to_be_bytes());
+            hash.update(sum);
+        } else if expected.is_some() {
+            return Err(pyo3::exceptions::PyValueError::new_err("missing template index"));
+        }
+        Ok(crate::catalog::hex_digest(&hash.finalize()))
+    }))
+}
+
 fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }

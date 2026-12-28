@@ -1099,13 +1099,15 @@ def arrival_control(base, catalog, *, pages, period):
         resumed.close()
 
 
-def retention_replay(base, *, terminal=True, hours=24, mode="normal"):
+def retention_replay(base, *, terminal=False, hours=24, mode="normal"):
     """Disposable CPU trace with independent admission and WASM oracles.
 
     Durations cover the local operations only. Oracle construction, direct
     execution, fixture damage and learner look-ahead are outside those spans.
     """
     from contextlib import closing, contextmanager
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -1114,7 +1116,7 @@ def retention_replay(base, *, terminal=True, hours=24, mode="normal"):
     from fixtures.drivers import drain_checks
     from fixtures.evaluation import evaluate
     from fixtures.storage_oracle import digest, retention_deliveries, verify_deliveries
-    from oeis_learn import attempt_samples, compact, review
+    from oeis_learn import attempt_samples, compact, repack, review
     from oeis_learn.run import Run
 
     if mode == "binary" and (terminal or hours):
@@ -1151,6 +1153,21 @@ def retention_replay(base, *, terminal=True, hours=24, mode="normal"):
                 proposal(6, "(program (return (int 0)))"), dict(proposal(5), assignment=None),
                 dict(fit, cursor=2, entry="A000002"), failed]
     retries = [failed, fit]
+    def retry(archive):
+        archive.rules = ()  # Retry with the exact creating policy.
+        redelivered = [archive.enqueue([row]) for row in retries]
+        conflicts = 0
+        for changed in (dict(failed, terminal_reason="invalid_operation"), dict(failed, rng_ref="other")):
+            try:
+                archive.enqueue([changed])
+            except ValueError as exc:
+                if "conflicting proposal" not in str(exc):
+                    raise
+                conflicts += 1
+            else:
+                raise ValueError("accepted a changed delivery")
+        return redelivered, conflicts
+
     trace = Trace()
     if mode == "inaccessible":
         folder.write_bytes(b"not a directory")
@@ -1239,17 +1256,8 @@ def retention_replay(base, *, terminal=True, hours=24, mode="normal"):
             if archive.rejected or archive.generation != 1:
                 raise ValueError("lost recovery generation")
             store = archive.attempt_samples
-            archive.rules = ()  # Retry with the exact creating policy.
             with measure("retry"):
-                redelivered = [archive.enqueue([row]) for row in retries]
-                for changed in (dict(failed, terminal_reason="invalid_operation"), dict(failed, rng_ref="other")):
-                    try:
-                        archive.enqueue([changed])
-                    except ValueError as exc:
-                        if "conflicting proposal" not in str(exc):
-                            raise
-                    else:
-                        raise ValueError("accepted a changed delivery")
+                redelivered, conflicts = retry(archive)
             with measure("read"):
                 offers = list(db.execute("SELECT id,evaluation,data FROM fitted_proposals ORDER BY rowid"))
                 checks = list(db.execute("SELECT * FROM recipient_verdicts ORDER BY rowid"))
@@ -1299,10 +1307,37 @@ def retention_replay(base, *, terminal=True, hours=24, mode="normal"):
             if raw_count != (1 if terminal else 3):
                 raise ValueError("wrong retained no-assignment payload count")
             diagnostics = dict(raw_count=raw_count, raw_bytes=raw_bytes,
+                               policy="terminal-experiment" if terminal else
+                                      ("binary-control" if mode == "binary" else "full"),
+                               conflicts=conflicts, counters=digest(counts), next_step=semantic["learner"]["next_step"],
                                written=written["captured"], bytes=written["bytes"], allocated=allocated,
                                hours=hours, resumed_hours=resume_hours, visible=len(active), expired_visible=expired,
                                cleanup_stable=stable, failures=counts["failed_fits"], deliveries=len(opening),
                                budget_per_hour=written["budget_per_hour"], omitted=written["omitted"],
                                deferred_cleanup=written["deferred_cleanup"] or store.report()["deferred_cleanup"])
+    # A copied checkpoint must continue independently with every diagnostic
+    # unavailable. Include its own restore and verification cost separately.
+    with TemporaryDirectory(dir=base) as directory, measure("portable"):
+        portable = Path(directory) / "portable"
+        repack.repack(state, portable)
+        if (portable / "attempt-samples").exists():
+            raise ValueError("portable recovery copied optional samples")
+        detached = state.rename(base / "offline")
+        try:
+            with closing(Run(catalog, portable, "cpu", attempt_sample_hours=0, **options)) as copy:
+                archive = copy.archive
+                if (archive.rejected or archive.generation != 1 or retry(archive) != (redelivered, conflicts)
+                        or dict(archive.db.execute("SELECT * FROM evaluation_counts")) != counts
+                        or verify_deliveries(archive.db, wire) != opening
+                        or archive.publisher.verify() != semantic["roots"]
+                        or digest(copy.capture()) != semantic["continuation"]):
+                    raise ValueError("portable recovery changed delivery or continuation")
+                step = learner_proof(copy.learner, copy.learning_rng, archive.view, trace.first,
+                                     semantic["learner"]["version"])
+                if any(semantic["learner"][k] != v for k, v in step.items()):
+                    raise ValueError("portable recovery changed the next update")
+                diagnostics.update(portable=True, portable_next_step=step["next_step"])
+        finally:
+            detached.rename(state)
     return dict(source=digest(wire), semantic=semantic, diagnostics=diagnostics,
                 elapsed_ns=elapsed_ns, cpu_ns=cpu_ns)

@@ -270,3 +270,30 @@ def pair(db, root, head, reader, record, tmp):
     copied = _copy(reader.groups.files, paths, report, tmp)
     record["evidence"] = dict(slot=slot, digest=digest, through=report["events"])
     return copied
+
+
+def verify_baseline(db, row, parent, points, *, publishing, report=None):
+    """Protect the completed migration indexes separately from the append-only tail."""
+    installed = "evidence" in row
+    expected = (parent if publishing else row) or {}
+    expected = expected.get("transition")
+    if not installed and expected is None and not db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name IN ('historical_firsts','template_keys','audit_rank_guard')"
+    ).fetchone():
+        return
+    if installed:
+        approved = (report if report is not None else inventory(db)).get("transition")
+        if approved is not None:
+            if expected is not None and expected != approved:
+                raise ValueError("changed approved transition")
+            expected = approved
+    if expected is None and publishing and parent is not None:
+        # A legacy marker lacks a transition receipt. Only the authenticated
+        # previous image may establish one for a new generation.
+        with points.publication(parent["generation"]) as (_, prior):
+            expected = _native.transition_digest(prior.db)
+    digest = _native.transition_digest(db)
+    if expected is not None and digest != expected:
+        raise ValueError("changed historical membership, review ranks or template baseline")
+    if publishing:
+        row["transition"] = digest

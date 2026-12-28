@@ -111,6 +111,7 @@ def _oracle(root, count):
 
     with tempfile.TemporaryDirectory(dir=root) as folder, migration._read(root/"source") as source, \
             migration.CurrentArchive(root/"catalog", Path(folder)/"oracle", epoch=1) as target:
+        migration._predecessor(source, None, target.root, catalog=root/"catalog")
         stream = ordered(migration._tasks(source, target), source, target, target.worker.verifier.reader, 1, Progress())
         return _ordered(stream, GROWTH if count != REPEATED else ())
 
@@ -140,6 +141,7 @@ def streamed_control(root, count, *, show_progress=False):
     progress = Progress(show_progress)
     with (tempfile.TemporaryDirectory(dir=root) as scratch, migration._read(root/"source") as source,
           migration.CurrentArchive(root/"catalog", Path(scratch)/"oracle", epoch=1) as target):
+        migration._predecessor(source, None, target.root, catalog=root/"catalog")
         if source.publisher or source.db.execute("SELECT count(*) FROM clean_events").fetchone() != (count,):
             raise ValueError("wrong format or control event count")
         if show_progress:

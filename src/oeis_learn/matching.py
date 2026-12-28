@@ -315,16 +315,29 @@ def completed_fit_inputs(job, solver_fit_seconds, solver_work_limit):
                 solver_work_limit=solver_work_limit)
 
 
-def _validate_converted_fit(fit):
+def _validate_converted_fit(fit, index):
     """Migration preserves the originating stage and its execution limits."""
     if (fit["solver"] not in ("visible", "admit", "cross_admit") or fit["assignment"] is None
             or fit["rng_ref"] != f'{fit["run"]}/{fit["cursor"]}' or "fit_inputs" in fit
             or fit["solver"] != "visible" and not fit.get("executable")):
         raise ValueError("invalid converted fit")
+    origin = fit["origin"]
+    if saved := origin.get("converted"):
+        subset = saved["subset"]
+        n = len(index.prompt(fit["entry"]))
+        if (saved["stage"] != fit["solver"] or not subset or subset != sorted(set(subset))
+                or any(type(i) is not int or not 0 <= i < n for i in subset)):
+            raise ValueError("invalid converted visible subset")
+    if fit["solver"] == "cross_admit":
+        source = origin.get("source_cursor")
+        if (origin.get("route") != "cross_target" or origin.get("source_entry") == fit["entry"]
+                or type(source) is not int or not 0 < source < fit["cursor"]
+                or not index.prompt(origin["source_entry"])):
+            raise ValueError("invalid converted cross-target fit")
     if fit.get("executable"):
-        rules = json.loads(_native.frozen_package(fit["structure"], fit["assignment"]))["rules"]
-        if rules != fit["executable"]["rules"]:
-            raise ValueError("incompatible converted execution limits")
+        # Authenticate the exact producer package, including its historical
+        # fuel limit. Replacing it with today's default would change execution.
+        _native.validate_assignment(fit["structure"], fit["assignment"], None, json.dumps(fit["executable"]))
 
 
 def _validate_fit_inputs(index, fit, tokens, retry_seed):
@@ -390,7 +403,7 @@ def validate_ready_fits(db, index, snapshot, fits, run, ordinal, seen, version, 
         seen.add(cursor)
         tokens = _native.tokens(fit["structure"])
         if fit["policy"] == "converted-fit/v1":
-            _validate_converted_fit(fit)
+            _validate_converted_fit(fit, index)
         elif fit["policy"] == policy:
             _validate_fit_inputs(index, fit, tokens, retry_seed)
         else:
@@ -400,7 +413,7 @@ def validate_ready_fits(db, index, snapshot, fits, run, ordinal, seen, version, 
             raise ValueError("completed fit already admitted")
 
 
-def reopen_group(index, snapshot, payload):
+def reopen_group(index, snapshot, payload, *, origins=None):
     """Reopen a frozen selection. Never invoke the simplifier during recovery."""
     from . import rewrite
 
@@ -408,9 +421,12 @@ def reopen_group(index, snapshot, payload):
     binding = proposals[0]["rewrite"]["selected"]
     if index.projection != snapshot["visible"] or json.loads(policy)[0] != snapshot["snapshot"]:
         raise ValueError("stale visible inputs")
-    entries = sorted({p["prompt"]["entry"] for p in proposals})
+    if origins is None:
+        entries, probe = sorted({p["prompt"]["entry"] for p in proposals}), any(map(rewrite.changed, proposals))
+    else:
+        entries, probe = origins
     work = index.start(binding["structure"], binding["assignment"], json.dumps(binding["executable"]),
-                       entries, policy=policy, probe=any(map(rewrite.changed, proposals)))
+                       entries, policy=policy, probe=probe)
     identity = bytes(_native.evaluation_identity(bytes(work.identity), snapshot["snapshot"], policy))
     if _native.identity_digest(identity) != payload["identity"]:
         raise ValueError("changed execution identity")

@@ -139,8 +139,9 @@ def test_logical_opening_survives_two_physical_rewrites(stopped_publication, tmp
     # requires a compact stage and never dispatches this older writer.
     stage = tmp_path/"preview" if layout else None
     convert = migration.migrate if layout else migration._convert
-    preview = convert(old.state, old.catalog, state, stage=stage, layout=layout)
-    convert(old.state, old.catalog, state, preview["digest"], stage=stage)
+    options = dict(stage=stage, layout=layout) if layout else {}
+    preview = convert(old.state, old.catalog, state, **options)
+    convert(old.state, old.catalog, state, preview["digest"], **options)
     initial = inventory(state)
     with CurrentArchive(old.catalog, state) as session:
         earlier = opening_digest(session)
@@ -421,6 +422,14 @@ def test_shared_live_origins_survive_two_compact_activations(catalog, tmp_path, 
             actual = [(k, d.get("comparison_owner")) for k, d, *_ in events]
             if not n:
                 expected = actual
+                generations = dict(source.db.execute("SELECT proposal,generation FROM origin_summary"))
+                timeline = {key[0]: row["chronology"] for key, row, *_ in events if "comparison_owner" in row}
+                for key, row, *_ in events:
+                    if "comparison_owner" in row:
+                        timing = timeline[key[0]]
+                        assert timing["proposal"] == generations[row["attempt"]["id"]] == key[1]
+                        assert timing["derived"] is True
+                        assert (timing["withdrawal"] is not None) == bool(row["revoked"])
                 live = [(k[2], d["attempt"]["cursor"]) for k, d, *_ in events if "comparison_owner" in d]
                 assert all((entry, cursor) in live for entry in entries for cursor in (8, 129, 251))
             assert actual == expected
@@ -429,6 +438,7 @@ def test_shared_live_origins_survive_two_compact_activations(catalog, tmp_path, 
             assert sample["live_origin_recipient_links"] == (0 if n else len(live))
             if n:
                 assert source.evidence.report["events"] == len(expected)
+                assert {key[0]: row["chronology"] for key, row, *_ in events if "comparison_owner" in row} == timeline
                 # A revoked original can precede the first reusable recipient.
                 # Only recipients of a single offer share its selection owner.
                 groups = source.db.execute("""SELECT owner,min(ordinal),count(*),count(DISTINCT entry)

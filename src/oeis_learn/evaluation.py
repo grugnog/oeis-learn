@@ -713,6 +713,9 @@ class _ArchiveSession:
             delta["survivors"] = sorted(set(pending["survivors"]) | set(delta["survivors"]))
         packed = pack(delta)
         self.db.execute("UPDATE visible_order SET delta=? WHERE work=?", (packed, lease.work_id))
+        self.db.execute("""INSERT OR REPLACE INTO continuation_checks
+            SELECT 5,seq,0,oeis_continuation(5,seq,work,request,delta,slot,born)
+            FROM visible_order WHERE work=?""", (lease.work_id,))
         # One bounded head reply can always open the FIFO. No later reply
         # can use this reserve, even after the original work has retired.
         if self._visible_usage()[1] > self.ledger.max_bytes:

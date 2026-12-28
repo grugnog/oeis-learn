@@ -11,6 +11,7 @@ import re
 import struct
 import tempfile
 from decimal import Decimal
+from functools import lru_cache
 
 import torch
 
@@ -38,19 +39,31 @@ def read_assets(db, key, guests):
     # Reject impossible values inside SQLite before copying them through
     # the Python boundary. The guest is one complete evidence object.
     rule = db.execute("""SELECT guest,payload FROM rules
-                         WHERE id=? AND length(guest)=64""", (key,)).fetchone()
+                         WHERE id=? AND typeof(guest)='text' AND typeof(payload)='text'
+                         AND length(CAST(guest AS BLOB))=64
+                         AND length(CAST(payload AS BLOB))<=?""", (key, EVIDENCE_BYTES)).fetchone()
     if rule is None:
-        raise ValueError("missing archived rule")
+        raise ValueError("missing archived rule or rule exceeds evidence budget")
     guest_id, payload = rule
     if hashlib.sha256((guest_id + payload).encode()).hexdigest() != key:
         raise ValueError("archived rule digest mismatch")
     if guest_id not in guests:
-        guest = db.execute("SELECT bytes FROM guests WHERE id=? AND length(bytes)<=?",
+        guest = db.execute("SELECT bytes FROM guests WHERE id=? AND typeof(bytes)='blob' AND length(bytes)<=?",
                            (guest_id, EVIDENCE_BYTES)).fetchone()
         if guest is None or hashlib.sha256(guest[0]).hexdigest() != guest_id:
-            raise ValueError("missing or changed archived guest")
+            raise ValueError("missing or changed archived guest, or guest exceeds evidence budget")
         guests[guest_id] = guest[0]
     return json.loads(payload), guests[guest_id], guest_id
+
+
+def _summary(raw, generation):
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else None
+    except (ValueError, RecursionError):
+        value = None
+    if not isinstance(value, dict):
+        raise ValueError(f"invalid format-6 publication summary at generation {generation}")
+    return value
 
 
 def publication(db, generation=None):
@@ -61,11 +74,11 @@ def publication(db, generation=None):
     row = db.execute("""SELECT id,bundle,digest,summary,counts FROM generations
         WHERE summary IS NOT NULL AND id=?""", (generation,)).fetchone()
     if row is None:
-        raise ValueError("no completed publication to migrate")
+        raise ValueError(f"no completed publication to migrate at generation {generation}")
     generation, bundle, digest, raw, counts = row
     if not re.fullmatch(r"[0-9a-f]{64}", digest or ""):
         raise ValueError(f"generation {generation} has no completed publication")
-    status, counts = json.loads(raw), json.loads(counts)
+    status, counts = _summary(raw, generation), _summary(counts, generation)
     elapsed = status["elapsed_seconds"]
     rate = counts["solved_full"] * 3600 / elapsed if elapsed else 0.
     if status != dict(counts, elapsed_seconds=elapsed, new_full_solves_per_hour=rate):
@@ -80,76 +93,176 @@ def publication(db, generation=None):
     return receipt, status, bundle
 
 
-def validate_counters(db, summary, snapshot):
-    """The producer seals the training snapshot but stores summaries separately.
+class _Statistics:
+    """Read event projections once in generation and admission order.
 
-    Earlier partial exports can omit this entire statistics family. Never
-    accept a partially missing family, or infer counters for such an export.
-    The two covering indexes give the publication sizes without expanding
-    every historical verdict again.
+    Repeated results share a compact scalar projection. No position arrays,
+    encoded programs or assignment strings accumulate in the winner map.
+    """
+
+    def __init__(self, db, ordered):
+        self.stops, self.bands = Counter(), Counter()
+        self.matches, self.extensions = set(), set()
+        self.winners = {} if ordered else None
+
+        def value(ref):
+            row = db.execute("""SELECT value FROM clean_objects WHERE id=?
+                                AND length(CAST(value AS BLOB))<=?""", (ref, EVIDENCE_BYTES)).fetchone()
+            if not row or not isinstance(row[0], str):
+                raise ValueError("missing compact object or evidence budget exceeded")
+            return row[0]
+
+        @lru_cache(maxsize=8192)
+        def qualification(ref):
+            q = json.loads(value(ref))
+            return q["matched"], q["eligible"], "possible_extension" in q, q["band"], q["stop_reason"]
+
+        @lru_cache(maxsize=8192)
+        def program(ref):
+            row = db.execute("SELECT structure,target,assignment FROM clean_programs WHERE id=?", (ref,)).fetchone()
+            if not row:
+                raise ValueError("missing compact program")
+            shape, target, assignment = row
+            return hashlib.sha256(value(shape).encode()).digest(), len(json.loads(value(target))), assignment
+
+        self.qualification, self.program, self.value = qualification, program, value
+
+    def observe(self, db, generation):
+        # This replaces the old generation-volume scan. Only full matches
+        # require a verdict lookup. Never rescan earlier generations.
+        stops, bands = SOURCE_STOPS | EXECUTION_STOPS | {"worker_interrupted"}, (*BANDS, None)
+        for entry, identity, band, stop, verdict, program in db.execute("""
+                SELECT e.entry,e.id,r.band,r.stop_reason,r.verdict,r.program
+                FROM clean_events e LEFT JOIN clean_results r ON r.id=e.result AND r.entry=e.entry
+                WHERE e.generation=? ORDER BY e.rowid""", (generation,)):
+            if stop not in stops or band not in bands:
+                raise ValueError(f"invalid qualification counters at generation {generation}")
+            self.stops[stop] += 1
+            self.bands[band or "below-20"] += 1
+            if stop not in FULL_MATCH_STOPS:
+                continue
+            matched, eligible, extended, q_band, q_stop = self.qualification(verdict)
+            if (band, stop) != (q_band, q_stop) or type(matched) is not int:
+                raise ValueError(f"inconsistent qualification counters at generation {generation}")
+            if matched > 0:
+                self.matches.add(entry)
+                if extended:
+                    self.extensions.add(entry)
+            if eligible and self.winners is not None:
+                shape, size, assignment = self.program(program)
+                key = entry, shape
+                old = self.winners.get(key)
+                # The producer keeps the first receipt on an exact rank tie.
+                if (not old or (-matched, size) < old[:2]
+                        or (-matched, size) == old[:2] and old[2] != assignment
+                        and self.value(assignment) < self.value(old[2])):
+                    self.winners[key] = -matched, size, assignment, identity
+
+    def check_winners(self, snapshot):
+        from .training_snapshot import unpack
+        winners = iter(self.winners.items())
+        for row in unpack(snapshot["rows"]):
+            if (not isinstance(row, list) or len(row) != 8 or not isinstance(row[1], str)
+                    or not isinstance(row[2], list) or len(row[2]) != 4):
+                raise ValueError("invalid training snapshot winner")
+            entry, structure, rank, _, target, *_ = row
+            key, saved = next(winners, (None, None))
+            if (key != (entry, hashlib.sha256(structure.encode()).digest()) or not isinstance(target, list)
+                    or len(target) != saved[1] or any(type(n) is not int for n in rank[:2])
+                    or rank != [saved[0], saved[1], self.value(saved[2]), saved[3]]):
+                raise ValueError("inconsistent ordered training snapshot winner")
+        if next(winners, None) is not None:
+            raise ValueError("incomplete training snapshot winner membership")
+
+
+def validate_counters(db, summary, snapshot):
+    """Reconcile each available publication against its authenticated event range.
+
+    A diagnostic subset can have empty generation placeholders. A partial
+    export can lack event statistics. Neither implies a zero counter.
     """
     from . import attribution
 
-    if not ({"qualification_stop_reasons", "qualification_bands"} & summary.keys()
-            or snapshot and {"stops", "bands"} & snapshot.keys()):
-        return
-    if (not snapshot or snapshot.get("stops") != summary.get("qualification_stop_reasons")
-            or snapshot.get("bands") != summary.get("qualification_bands")
-            or any(len(snapshot.get(key, ())) != summary.get(name)
-                   for key, name in (("matches", "full_matches"), ("extensions", "possible_extensions")))):
-        raise ValueError("inconsistent training snapshot counters")
-    volumes = dict(db.execute("SELECT generation,count(*) FROM clean_events GROUP BY generation"))
-    entries, members = Counter(), Counter()
+    if snapshot is not None and not isinstance(snapshot, dict):
+        raise ValueError("invalid format-6 training snapshot")
+    snapshot = snapshot or {}
+    stats_keys = {"qualification_stop_reasons", "qualification_bands", "full_matches", "possible_extensions"}
+    full = bool(stats_keys & summary.keys() or {"stops", "bands", "matches", "extensions"} & snapshot.keys())
+    has_winners = "rows" in snapshot
+    if has_winners and not isinstance(snapshot["rows"], list):
+        raise ValueError("invalid training snapshot winner rows")
+    stats = _Statistics(db, has_winners) if full or has_winners else None
+    diagnostic = summary.get("source_revision") == "diagnostic"
+    first_bands = Counter({b: 0 for b in BANDS})
     seen = set()
-    for n, entry, first, record in db.execute("""SELECT m.generation,m.entry,t.first_solution,t.record
-            FROM discovery_members m LEFT JOIN solution_tags t
-            ON (t.revision,t.entry,t.structure)=(?,m.entry,m.structure)
-            ORDER BY m.generation,m.rowid""", (summary["catalog_revision"],)):
-        if first != int(entry not in seen):
-            raise ValueError("inconsistent first solution marker or missing saved solution tags")
-        tags = json.loads(record)
-        attribution.validate(tags)
-        if "audit_lane" in tags and (tags["route"] != attribution.CROSS
-                                     or tags["audit_lane"] not in ("general", "reserved")):
-            raise ValueError("invalid legacy solution audit lane")
-        entries[n] += first
-        members[n] += 1
-        seen.add(entry)
-
-    events = programs = solved = 0
-    previous = {}
+    programs = reserved = verified = earlier = histograms = 0
     ordered = False
-    for n, raw in db.execute("SELECT id,summary FROM generations ORDER BY id"):
-        fields = json.loads(raw)
-        events += volumes.get(n, 0)
-        programs += members[n]
-        solved += entries[n]
-        # Format 6 predates ordered snapshots. A different older producer
-        # can lack that field before the first sealed generation. The head
-        # seal still authenticates the entire archive, including this prefix.
-        ordered |= ("training_seal" in fields or fields.get("source_revision") == summary.get("source_revision"))
-        if ordered and not re.fullmatch(r"[0-9a-f]{64}", fields.get("training_seal") or ""):
+    for n, raw, bundle, digest, counts in db.execute(
+            "SELECT id,summary,bundle,digest,counts FROM generations ORDER BY id"):
+        if stats:
+            stats.observe(db, n)
+        for entry, first, record, band, held, representative in db.execute("""
+                SELECT m.entry,t.first_solution,t.record,r.band,r.held_out,e.representative
+                FROM discovery_members m LEFT JOIN solution_tags t
+                  ON (t.revision,t.entry,t.structure)=(?,m.entry,m.structure)
+                LEFT JOIN clean_events e ON e.id=m.audit_id AND e.entry=m.entry AND e.generation=m.generation
+                LEFT JOIN clean_results r ON r.id=e.result
+                WHERE m.generation=? ORDER BY m.rowid""", (summary["catalog_revision"], n)):
+            if (first not in (0, 1) or not diagnostic and first != int(entry not in seen)
+                    or band not in BANDS or type(held) is not int or representative != 1):
+                raise ValueError(f"inconsistent first solution marker or missing compact result at generation {n}")
+            tags = json.loads(record)
+            attribution.validate(tags)
+            if "audit_lane" in tags and (tags["route"] != attribution.CROSS
+                                         or tags["audit_lane"] not in ("general", "reserved")):
+                raise ValueError("invalid legacy solution audit lane")
+            if entry not in seen:
+                first_bands[band] += 1
+                reserved += held
+                seen.add(entry)
+            programs += 1
+        if diagnostic and n < summary["save_generation"] and (raw, bundle, digest, counts) == (None,)*4:
+            continue
+        fields = _summary(raw, n)
+        ordered |= ("training_seal" in fields or full and fields.get("source_revision") == summary.get("source_revision"))
+        seal = fields.get("training_seal")
+        if ordered and (not isinstance(seal, str) or not re.fullmatch(r"[0-9a-f]{64}", seal)):
             raise ValueError(f"missing format-6 training seal at generation {n}")
-        for key, count in (("qualification_stop_reasons", events), ("qualification_bands", events),
-                           ("qualified_entries_by_band", solved)):
-            totals = fields.get(key)
-            if (not isinstance(totals, dict) or any(type(x) is not int or x < 0 for x in totals.values())
-                    or sum(totals.values()) != count
-                    or any(totals.get(k, 0) < v for k, v in previous.get(key, {}).items())):
-                raise ValueError(f"inconsistent format-6 {key} counters at generation {n}")
-        bands = fields["qualified_entries_by_band"]
-        if (fields["verified_structures"] != programs or fields["sequences_solved"] != solved
-                or fields["solved_short"] != bands.get("20-99")
-                or fields["solved_full"] != solved - fields["solved_short"]):
-            raise ValueError(f"inconsistent format-6 solution counters at generation {n}")
-        previous = fields
+        earlier += int(seal is not None and n < summary["save_generation"])
+        verified += 1
+        short = first_bands[BANDS[0]]
+        expected = dict(verified_structures=programs, sequences_solved=len(seen), solved_short=short,
+                        solved_full=len(seen)-short)
+        if "reserved_terms_verified" in fields:
+            expected["reserved_terms_verified"] = reserved
+        if "qualified_entries_by_band" in fields or not diagnostic:
+            expected["qualified_entries_by_band"] = dict(first_bands)
+        if full or stats_keys & fields.keys():
+            if not full:
+                raise ValueError(f"incomplete format-6 counters at generation {n}")
+            histograms += 1
+            expected.update(qualification_stop_reasons=dict(stats.stops), qualification_bands=dict(stats.bands),
+                            full_matches=len(stats.matches), possible_extensions=len(stats.extensions))
+        if any(encode(fields.get(key)) != encode(value) for key, value in expected.items()):
+            raise ValueError(f"inconsistent format-6 solution or qualification counters at generation {n}")
+    if full:
+        expected = dict(stops=dict(stats.stops), bands=dict(stats.bands),
+                        matches=sorted(stats.matches), extensions=sorted(stats.extensions))
+        if any(encode(snapshot.get(key)) != encode(value) for key, value in expected.items()):
+            raise ValueError("inconsistent training snapshot counters")
+    if has_winners:
+        stats.check_winners(snapshot)
+    return dict(membership=verified, qualification_histograms=histograms, ordered_winners=has_winners,
+                training_seal="head", earlier_seals_syntax_only=earlier,
+                earlier_seals_unavailable=summary["save_generation"]-1-earlier)
 
 
 def load_checkpoint(path, digest):
     """Hash the envelope and snapshot its payload. Decode only those same bytes."""
     if path.is_symlink():
         raise ValueError(f"redirected source asset {path.name}")
-    with tempfile.SpooledTemporaryFile(max_size=8 << 20, prefix="oeis-checkpoint-") as snapshot:
+    with tempfile.SpooledTemporaryFile(max_size=8 << 20, prefix="oeis-checkpoint-",
+                                      dir=tempfile.gettempdir()) as snapshot:
         with path.open("rb") as stream:
             header = stream.read(len(MAGIC) + 4)
             if not header.startswith(MAGIC):
@@ -201,24 +314,6 @@ def validate_order(db, generation, bundle):
         result = hashlib.sha256(f"{result}/{number}/{identity}/{representative}".encode()).hexdigest()
     if bundle.get("admission_order") != result:
         raise ValueError("changed qualification admission order")
-
-
-def check_manifests(db, generation):
-    previous = ""
-    if db.execute("SELECT count(*) FROM qualification_manifests").fetchone() != (generation,):
-        raise ValueError("missing qualification generation receipt")
-    for number, recorded in db.execute(
-        "SELECT generation,digest FROM qualification_manifests WHERE generation<=? ORDER BY generation",
-        (generation,),
-    ):
-        keys = db.execute("SELECT id,representative FROM clean_events WHERE generation=? ORDER BY id",
-                          (number,))
-        previous = audit_digest(previous, number, keys)
-        if previous != recorded:
-            raise ValueError(f"qualification membership digest mismatch at generation {number}")
-    if db.execute("""SELECT 1 FROM clean_events a LEFT JOIN qualification_manifests m USING(generation)
-                     WHERE a.generation<=? AND m.generation IS NULL LIMIT 1""", (generation,)).fetchone():
-        raise ValueError("missing qualification generation receipt")
 
 
 EXECUTION_STOPS = {"mismatch", "invalid_operation", "fuel_exhausted", "memory_exhausted", "worker_failure"}
@@ -310,7 +405,10 @@ def validate_members(db, generation):
         previous = membership_digest(previous, gen, keys)
         if previous != expected:
             raise ValueError(f"discovery membership digest mismatch at generation {gen}")
-    check_manifests(db, generation)
+    # Membership hashes in identity order are verified by legacy_seals
+    # on the same immutable file as admission order and the table digests.
+    if db.execute("SELECT count(*) FROM qualification_manifests").fetchone() != (generation,):
+        raise ValueError("missing qualification generation receipt")
 
 
 FIELDS = ("assignment", "literals", "target", "prompt", "qualification")
@@ -380,8 +478,9 @@ class DirectReader:
         if not missing:
             return
         if resolved is None:
-            query = "SELECT id,value FROM clean_objects WHERE id IN (" + ",".join("?" * len(missing)) + ")"
-            resolved = self.db.execute(query, tuple(missing))
+            query = ("SELECT id,value FROM clean_objects WHERE length(CAST(value AS BLOB))<=? AND id IN ("
+                     + ",".join("?" * len(missing)) + ")")
+            resolved = self.db.execute(query, (EVIDENCE_BYTES, *missing))
         for key, raw in resolved:
             if key not in missing:
                 continue
@@ -390,7 +489,7 @@ class DirectReader:
             self.raw[key] = raw
             self.size += len(raw)
         if not missing.issubset(self.raw):
-            raise ValueError("missing compact program, result or object")
+            raise ValueError("missing compact program, result or object, or evidence budget exceeded")
 
     def value(self, key):
         if key not in self.decoded:
@@ -459,20 +558,23 @@ def loop_inventory(db, bundle):
     The first discovery establishes membership. A later qualifying binding
     can win the training slot without being the first discovery's audit.
     """
-    import base64
-    import zlib
+    from .training_snapshot import unpack
 
     pool = bundle.get("loop_pool")
-    if pool is None:
-        return None
     snapshot = bundle.get("training_snapshot")
-    if (not isinstance(pool, dict) or set(pool) != {"policy", "records"}
-            or pool["policy"] != LOOP_POLICY or not isinstance(pool["records"], list)
+    if snapshot is not None and not isinstance(snapshot, dict):
+        raise ValueError("invalid format-6 loop snapshot")
+    if pool is None and (not snapshot or not ({"policy", "rows"} & snapshot.keys())):
+        # Older and diagnostic exports can lack ordered sampling entirely.
+        return None
+    if (pool is not None and (not isinstance(pool, dict) or set(pool) != {"policy", "records"}
+            or pool["policy"] != LOOP_POLICY or not isinstance(pool["records"], list))
             or not isinstance(snapshot, dict) or snapshot.get("generation") != bundle["generation"]
+            or not isinstance(snapshot.get("rows"), list) or not isinstance(snapshot.get("policy"), list)
             or snapshot.get("revision") != bundle["revision"]
-            or snapshot.get("policy", [])[:3] != [TRAINING_VERSION, POLICY, LOOP_POLICY]):
+            or snapshot["policy"][:3] != [TRAINING_VERSION, POLICY, LOOP_POLICY]):
         raise ValueError("unknown or unbound format-6 loop policy")
-    records = pool["records"]
+    records = pool["records"] if pool is not None else []
     by_key, positions = {}, {}
     counts = dict(live=0, waiting=0, dispatched=0, consumed=0)
     digest = hashlib.sha256(LOOP_POLICY.encode())
@@ -496,39 +598,42 @@ def loop_inventory(db, bundle):
     if any(sorted(values) != list(range(len(values))) for values in positions.values()):
         raise ValueError("invalid loop order")
     # Seek by primary key. Never scan the admission log for every sampler row.
-    query = _EVENT.format(index="") + " AND e.id=?"
+    query = _EVENT.format(index="") + " AND e.id=? AND length(CAST(e.extra AS BLOB))<=?"
     check = DirectReader(db, bundle["revision"])
     ordered = {}
-    for block in snapshot["rows"]:
-        try:
-            rows = json.loads(zlib.decompress(base64.b64decode(block, validate=True)))
-        except (ValueError, zlib.error) as exc:
-            raise ValueError("invalid loop snapshot") from exc
-        for entry, structure, rank, *_ in rows:
-            order = ordered.setdefault(entry, [])
-            if "(loop " not in structure:
-                continue
-            record = by_key.pop((entry, structure), None)
-            if not record or record[2] != rank[-1]:
-                raise ValueError("unmatched loop snapshot winner")
-            order.append(record)
-            generation = bundle["generation"]
-            row = db.execute(query, (generation, bundle["revision"], generation, record[2])).fetchone()
-            if not row or row[2] != entry or not db.execute(
-                    "SELECT 1 FROM discovery_members WHERE entry=? AND structure=? AND generation<=?",
-                    (entry, structure, generation)).fetchone():
-                raise ValueError("missing loop winner membership")
-            check.prefetch([row])
-            original, data = check.read(row)
-            q = data["qualification"]
-            sig = [entry, structure, row[5], data["assignment"], data["prompt"], q["policy"]]
-            if (structure != original or not q["eligible"]
-                    or rank != [-q["matched"], len(data["target"]), encode(data["assignment"]), row[0]]
-                    or hashlib.sha256(encode(sig).encode()).hexdigest() != record[3]):
-                raise ValueError("incompatible loop witness binding")
+    generation = bundle["generation"]
+    members = db.execute("""SELECT entry,structure FROM discovery_members WHERE generation<=?
+                            ORDER BY generation,rowid""", (generation,))
+    for item in unpack(snapshot["rows"]):
+        if (not isinstance(item, list) or len(item) != 8 or not isinstance(item[1], str)
+                or not isinstance(item[2], list) or len(item[2]) != 4
+                or tuple(item[:2]) != next(members, None)):
+            raise ValueError("incompatible loop snapshot winner membership")
+        entry, structure, rank, prompt, target, held, *_ = item
+        order = ordered.setdefault(entry, [])
+        if "(loop " not in structure:
+            continue
+        record = by_key.pop((entry, structure), None)
+        if not record or record[2] != rank[-1]:
+            raise ValueError("unmatched loop snapshot winner or missing loop pool")
+        order.append(record)
+        row = db.execute(query, (generation, bundle["revision"], generation, record[2], EVIDENCE_BYTES)).fetchone()
+        if not row or row[2] != entry:
+            raise ValueError("missing loop winner membership or evidence budget exceeded")
+        check.prefetch([row])
+        original, data = check.read(row)
+        q = data["qualification"]
+        sig = [entry, structure, row[5], data["assignment"], data["prompt"], q["policy"]]
+        if (structure != original or not q["eligible"] or held != q["held_out"] or target != data["target"]
+                or prompt is not None and prompt != data["prompt"]
+                or rank != [-q["matched"], len(data["target"]), encode(data["assignment"]), row[0]]
+                or hashlib.sha256(encode(sig).encode()).hexdigest() != record[3]):
+            raise ValueError("incompatible loop witness binding")
+    if next(members, None) is not None:
+        raise ValueError("incomplete loop snapshot winner membership")
     if by_key or any(a != b for a, b in zip(records, (r for group in ordered.values() for r in group), strict=True)):
         raise ValueError("changed loop record order")
-    return dict(policy=LOOP_POLICY, digest=digest.hexdigest(), **counts)
+    return dict(policy=LOOP_POLICY, digest=digest.hexdigest(), **counts) if pool is not None else None
 
 
 class HistoryUnavailable(ValueError):
@@ -538,14 +643,21 @@ class HistoryUnavailable(ValueError):
 def expand(rewrite, history):
     """Follow only content-addressed references from this archive's history."""
     seen = set()
+    remaining = EVIDENCE_BYTES
     while rewrite and "history_ref" in rewrite:
         key = rewrite["history_ref"]
+        if not isinstance(key, str):
+            raise ValueError("invalid rewrite history reference")
         if key in seen:
             raise ValueError(f"cycle in rewrite history {key}")
         seen.add(key)
-        row = history.execute("SELECT data FROM rewrites WHERE id=?", (key,)).fetchone() if history else None
+        row = history.execute("""SELECT CASE WHEN length(CAST(data AS BLOB))<=? THEN data END
+                                 FROM rewrites WHERE id=?""", (remaining, key)).fetchone() if history else None
         if row is None:
             raise HistoryUnavailable(f"rewrite history {key}: missing key")
+        if row[0] is None:
+            raise ValueError("rewrite history exceeds cumulative evidence budget")
+        remaining -= len(row[0])
         if hashlib.sha256(row[0]).hexdigest() != key:
             raise ValueError(f"changed rewrite history {key}")
         record = json.loads(row[0])

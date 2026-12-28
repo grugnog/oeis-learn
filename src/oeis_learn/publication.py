@@ -357,7 +357,7 @@ class Publisher:
         return dict(binding=dict(structure=structure, assignment=json.loads(assignment)),
                     supporting_proposal=proposal, check=json.loads(result))
 
-    def verdict(self, identity, *, supporting_only=False, surviving_only=False):
+    def verdict(self, identity, *, supporting_only=False, surviving_only=False, replay=False):
         record, supporter = self.verified_receipt(identity)
         evaluation, entry = record["evaluation"], record["entry"]
         # Historical receipts keep all the original paths. Current provenance
@@ -400,7 +400,20 @@ class Publisher:
         elif surviving_only:
             where += survivors
         records = [found] if supporting_only and found else self.db.execute(offers + where, params)
-        proposals = sorted((json.loads(p) for p, in records), key=lambda p: (p["run"], p["cursor"], p["id"]))
+        def decoded():
+            # The native cursor spills after its byte window. Replay verifies
+            # every path in one pass, without retaining all decoded programs.
+            seen = False
+            for raw, in records:
+                proposal = json.loads(raw)
+                seen |= proposal["id"] == supporter
+                yield proposal
+            if not seen:
+                raise ValueError("missing supporting proposal")
+
+        if replay:
+            return dict(record, proposals=decoded())
+        proposals = sorted(decoded(), key=lambda p: (p["run"], p["cursor"], p["id"]))
         supported = next((p for p in proposals if p["id"] == supporter), None)
         if supported is None:
             raise ValueError("missing supporting proposal")
@@ -408,23 +421,30 @@ class Publisher:
         return dict(record, proposals=proposals, supporting_proposal=supported)
 
     def comparisons(self, identity):
-        """Load the paired decisions, including a decision that caused fallback."""
-        from .evaluation import unpack
-
+        """All paired decisions in the public proposal, recipient and key order."""
         if not self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='comparison_links'").fetchone():
             return []
-        decisions = []
-        for key, proposal, entry, seal, data in self.db.execute("""
-                SELECT i.key,i.proposal,i.entry,i.digest,l.data FROM recipient_verdicts v
-                JOIN fitted_proposals p ON p.evaluation=v.evaluation
-                JOIN comparison_links i ON i.proposal=p.id LEFT JOIN comparison_log l ON l.key=i.key
-                WHERE v.id=? ORDER BY i.proposal,i.entry,i.key""", (identity,)):
+        return list(self._decisions("""FROM recipient_verdicts v
+            JOIN fitted_proposals p ON p.evaluation=v.evaluation
+            JOIN comparison_links i ON i.proposal=p.id LEFT JOIN comparison_log l ON l.key=i.key
+            WHERE v.id=? ORDER BY i.proposal,i.entry,i.key""", identity))
+
+    def owner_comparisons(self, proposal):
+        """Only the indivisible audit for this offer can hold its comparisons."""
+        yield from self._decisions("""FROM comparison_links i
+            LEFT JOIN comparison_log l ON l.key=i.key
+            WHERE i.proposal=? ORDER BY i.entry,i.key""", proposal)
+
+    def _decisions(self, query, key):
+        from .evaluation import unpack
+
+        columns = "SELECT i.key,i.proposal,i.entry,i.digest,l.data "
+        for key, proposal, entry, seal, data in self.db.execute(columns + query, (key,)):
             row = unpack(data) if data else None
             if (not row or (row["key"], row["proposal"], row["entry"]) != (key, proposal, entry)
                     or evidence.identity_digest(encode(row)) != seal):
                 raise ValueError("damaged comparison receipt")
-            decisions.append(row)
-        return decisions
+            yield row
 
     def training(self):
         with publication_transaction(self.db):
@@ -464,7 +484,10 @@ class Publisher:
 
     def verify(self):
         with publication_transaction(self.db):
-            roots = self.roots()
+            roots = dict(generation=self.generation,
+                         evidence=_native.training_seal(self.db, scope="evidence"),
+                         membership=self.db.verified_membership(),
+                         learning=_native.training_seal(self.db, scope="learning"))
             if self.db.execute("PRAGMA foreign_key_check").fetchone():
                 raise ValueError("broken publication reference")
             if self.db.compact_publication() and self.db.execute(
@@ -475,6 +498,4 @@ class Publisher:
                     OR (SELECT count(*) FROM fitted_evaluations WHERE first_shape=1)
                        != (SELECT shapes FROM discovery_totals)""").fetchone() != (0,):
                     raise ValueError("invalid fitted structure count")
-            if roots["membership"] != _native.training_seal(self.db, scope="rebuild"):
-                raise ValueError("current membership differs from rebuilt evidence")
             return roots

@@ -1238,9 +1238,13 @@ def retention_evidence(revision):
     from scripts.compare_storage import RETENTION
 
     return {key: dict(source="0"*64, work="1"*64, revision=revision, settings=settings,
-                      cpu_ns=dict.fromkeys(("admit", "retry", "read", "save", "restore", "cleanup"), 10),
-                      elapsed_ns=dict.fromkeys(("admit", "retry", "read", "save", "restore", "cleanup"), 20),
+                      cpu_ns=dict.fromkeys(("admit", "retry", "read", "save", "restore", "cleanup", "portable"), 10),
+                      elapsed_ns=dict.fromkeys(("admit", "retry", "read", "save", "restore", "cleanup", "portable"), 20),
                       diagnostics=dict(written=captured, expired_visible=0, bytes=100*captured,
+                                       policy="terminal-experiment" if settings["terminal"] else
+                                       ("binary-control" if key == "binary" else "full"),
+                                       portable=True, conflicts=2, omitted=10-captured, allocated=4096*captured,
+                                       next_step="9"*64, portable_next_step="9"*64, counters="c"*64,
                                        visible=int(key in ("default", "changed", "full")),
                                        raw_count=1 if settings["terminal"] else 10,
                                        raw_bytes=300 if settings["terminal"] else 3000,
@@ -1260,7 +1264,9 @@ def test_retention_evidence_rejects_omissions_changed_work_and_optional_writes()
                          ("settings", {}), ("cpu_ns", {}), ("written", 1), ("expired_visible", 1),
                          ("cleanup_stable", False), ("failures", 11), ("deliveries", 13),
                          ("raw_count", 9), ("budget_per_hour", 0), ("bytes", 1), ("resumed_hours", 31),
-                         ("visible", 1), ("deferred_cleanup", True)):
+                         ("visible", 1), ("deferred_cleanup", True), ("policy", "full"),
+                         ("portable", False), ("conflicts", 1), ("omitted", 0), ("allocated", -1),
+                         ("next_step", "4"*64), ("portable_next_step", "7"*64), ("counters", "5"*64)):
         cases = retention_evidence(revision)
         assert retention_review(cases, revision)
         row = cases["disabled"]
@@ -1269,6 +1275,18 @@ def test_retention_evidence_rejects_omissions_changed_work_and_optional_writes()
     cases = retention_evidence(revision)
     del cases["expired"]
     assert not retention_review(cases, revision)
+
+
+def test_enabled_capture_exercises_the_production_receipts():
+    from scripts.compare_storage import RETENTION, retention_review
+
+    revision = "b"*40
+    for name in ("control", "default", "changed", "full", "expired", "absent", "inaccessible"):
+        assert RETENTION[name]["terminal"] is False
+        cases = retention_evidence(revision)
+        assert retention_review(cases, revision)
+        cases[name]["diagnostics"]["policy"] = "terminal-experiment"
+        assert not retention_review(cases, revision)
 
 
 def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_path, read_evidence):
@@ -1285,8 +1303,8 @@ def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_pat
     direct = tmp_path / f"{key}.json"
     direct.write_bytes(blob)
     spec["migration"] = dict(evidence=key, layout="sqlite", policy="target",
-                             source=approval["full"]["source"]["source"], producer="02dd7c95",
-                             inventory=approval["full"]["source"]["inventory"])
+                             source=approval["full"]["source"]["source"], producer="02dd7c95", engine="native",
+                             geometry=dict(rows=128, shard_groups=8), inventory=approval["full"]["source"]["inventory"])
     ledger = dict(version=2, scope=spec, history={}, findings=[])
     (tmp_path/"release.json").write_text(json.dumps(dict(ledger, **{"pass": True})))
     assert release_record(tmp_path)["keep_reference"]
@@ -1297,11 +1315,34 @@ def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_pat
 
     def bind(component, target, gate, decision="within margin", measurements=None):
         work = hashlib.sha256(f"{target}/{gate}".encode()).hexdigest()
-        outcomes = {key: 1.0 for key in GATE_RESULTS[gate]}
+        from scripts.compare_storage import COSTS, RATES
+        keys = GATE_RESULTS[gate]
+        reference = {key: 1 for key in keys}
+        if gate in ("parity", "portable_recovery", "rollback", "verified_install", "reporting_approval"):
+            reference = {key: "7"*64 for key in keys}
+        elif gate == "accuracy":
+            reference["error"] = 0
+        elif gate == "calibration":
+            reference.update(pairs=6, orders=2, tails=100)
+        candidate = dict(reference)
+        if gate == "live_slopes":
+            candidate.update(repeated=.5, mixed=.75)
+        if gate == "install_time" and decision == "improved":
+            candidate.update(import_value=.98)
+            candidate["import"] = candidate.pop("import_value")
+        outcomes = {k: candidate[k] if isinstance(candidate[k], str) or not reference[k]
+                    else candidate[k] / reference[k] for k in keys}
+        bounds = {k: dict(lower=v, upper=v, orders=[v,v], pairs=12, samples_per_arm=120)
+                  for k,v in outcomes.items() if k in (set(COSTS) | RATES) and gate in
+                  ("cpu", "save_restore", "live_rates", "install_time")}
+        observation = dict(work=work, denominator=100, reference=reference, candidate=candidate, bounds=bounds)
         raw = _proof(tmp_path, dict(build=spec["builds"][component], study=spec["targets"][target],
-                                    gate=gate, work=work, observations=[outcomes]))
+                                    combined=spec["builds"]["combined"], reference=REFERENCE,
+                                    gate=gate, work=work, observations=[observation]))
         result = dict(work=work, outcomes=outcomes, raw=[raw], provenance="frozen replay",
                       exclusions=[], limits="frozen contract", uncertainty="reviewed pair bounds", findings=[])
+        result["reviewed"] = dict(by="fixture reviewer", work=work, raw=[raw], decision=decision,
+                                  rationale="checked observations and coverage")
         report = dict(scope=spec, target=target, component=component, gate=gate,
                       decision=decision, measurements=result)
         if gate == "mature_reads":
@@ -1350,6 +1391,17 @@ def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_pat
 
     for gate in required_gates(spec, "combined"):
         reject(gate, lambda m: (m.clear(), m.update(cut="private-reviewed-evidence")))
+    def alter_raw(m, mutation):
+        data = json.loads((tmp_path/(m["raw"][0]+".json")).read_bytes())
+        mutation(data["observations"])
+        m["raw"] = m["reviewed"]["raw"] = [_proof(tmp_path, data)]
+    reject("parity", lambda m: alter_raw(m, lambda a: a[0].update(reference=None, candidate=None)))
+    reject("parity", lambda m: alter_raw(m, lambda a: a[0]["candidate"].update(candidate="e"*64)))
+    reject("cpu", lambda m: alter_raw(m, lambda a: a[0]["candidate"].update(cpu=-1)))
+    reject("cpu", lambda m: alter_raw(m, lambda a: a[0]["bounds"]["cpu"].update(upper=1.20)))
+    reject("cpu", lambda m: alter_raw(m, lambda a: a[0].update(denominator=0)))
+    reject("cpu", lambda m: alter_raw(m, lambda a: a.append({"cpu": a[0]["candidate"].pop("cpu")})))
+    reject("reporting_approval", lambda m: m.pop("reviewed"))
     reject("portable_recovery", lambda m: m.pop("retention"))
     reject("parity", lambda m: m.pop("retention"))
     reject("equal_work", lambda m: m.update(work="8"*64))
@@ -1477,25 +1529,28 @@ def _proof(directory, record):
 def _bind_cut(directory, case):
     src, dst = case["source"], case["target"]
     n = src["graph"]["events"]
-    base = dict(source_inventory=src["inventory"], target_root=dst["target_root"], build=dst["build"])
+    base = dict(source_inventory=src["inventory"], target_root=dst["target_root"], build=dst["build"],
+                geometry=dst["geometry"], catalog=src["catalog"], policy=dst["policy"], engine=dst["engine"])
     shards = []
     for item in dst["files"]:
         if item["role"] == "segment":
-            shards.append(dict(sha256=item["sha256"], first=1, records=n))
+            shards.append(dict(sha256=item["sha256"], first=1, records=n, groups=[n]))
 
     def proof(kind, **data):
         return _proof(directory, dict(kind=kind, **base, **data))
 
     refs = {
-        "manifest": proof("manifest", files=dst["files"], layout=dst["layout"], shards=shards),
+        "manifest": proof("manifest", files=dst["files"], layout=dst["layout"], shards=shards, replicas=dst["replicas"]),
         "exports": proof("exports", events=n, source=src["graph"]["order"], target=dst["order"],
                          decisions="6"*64),
         "peaks": proof("peaks", devices=case["devices"], included=["installation", "cold_restore", "next_save"]),
     }
     for arm, layout, revision in (("source", "format6", src["producer"]), ("target", dst["layout"], dst["build"])):
-        refs[arm] = proof(arm, layout=layout, revision=revision, events=0,
-                          files=[dict(role="archive" if arm == "source" else "active",
-                                      sha256="9"*64, allocated=case["fixed"][arm])])
+        roles, start = (("archive", "lineage"), 6) if arm == "source" else (("active", "manifest"), 8)
+        sizes = [case["fixed"][arm]//2, case["fixed"][arm]-case["fixed"][arm]//2]
+        files = [dict(role=role, device=0, inode=i, length=size, allocated=size, sha256="9"*64)
+                 for i, (role, size) in enumerate(zip(roles, sizes), start)]
+        refs[arm] = proof(arm, layout=layout, revision=revision, events=0, files=files)
     if case["facts"]:
         refs["facts"] = proof("facts", facts=case["facts"], decisions="6"*64, method="objects",
                               encoding="7"*64, attribution="8"*64)
@@ -1516,6 +1571,7 @@ def direct_case(directory, n=401000, layout="sqlite", build="a"*40):
                files=[file("archive", 9600, 1), file("lineage", 600, 2)])
     src["inventory"] = fingerprint(src)
     dst = dict(format=10, layout=layout, build=build, source=src["source"], source_inventory=src["inventory"],
+               geometry=dict(rows=128, shard_groups=8), engine="native", replicas=["4"*64, "5"*64],
                route=["format6", "direct", "installed"], order=graph["order"], events=n,
                policy="target", period="exact", templates=9, template_digest=src["template_digest"],
                files=[file("active", 10500, 3), file("manifest", 100, 4)], indexes=True, direct=True, target_root="5"*64)
@@ -1526,7 +1582,7 @@ def direct_case(directory, n=401000, layout="sqlite", build="a"*40):
                 review=dict(proofs="verified", attribution="verified", findings=[], uncertainty="block allocation",
                             raw_increase="additional coverage"),
                 facts=[dict(kind="coverage", root="5"*64, digest="a"*64, encoded=600, allocated=500)],
-                devices=[dict(device=0, free=40000, reserve=5000, peak=35000, next_save=34000)])
+                devices=[dict(device=0, free=40000, reserve=5000, indivisible=2500, peak=35000, next_save=34000)])
     return _bind_cut(directory, case)
 
 
@@ -1544,6 +1600,32 @@ def test_direct_accounting_checks_both_ratios_and_peak_without_a_discount(tmp_pa
     assert direct_storage(_bind_cut(tmp_path, case), tmp_path)["decision"] == "regression"
     case["facts"] = []
     assert direct_storage(_bind_cut(tmp_path, case), tmp_path)["decision"] == "regression"
+
+
+def test_duplicated_baseline_and_wrong_cold_restore_are_not_evidence(tmp_path):
+    import json
+    from scripts.compare_storage import direct_storage, direct_review
+    case = direct_case(tmp_path)
+    case["facts"] = []
+    _bind_cut(tmp_path, case)
+    baseline = json.loads((tmp_path / (case["evidence"]["target"] + ".json")).read_bytes())
+    baseline["files"] *= 6
+    case["fixed"]["target"] *= 6
+    case["evidence"]["target"] = _proof(tmp_path, baseline)
+    assert direct_storage(case, tmp_path)["decision"] == "inconclusive"
+
+    scope = dict(builds=dict(importer="a"*40, combined="b"*40))
+    record = direct_release(tmp_path, scope)
+    target = record["full"]["target"]
+    scope["migration"] = dict(layout="sqlite", policy="target", source=target["source"],
+                              producer="02dd7c95", inventory=target["source_inventory"],
+                              engine="native", geometry=target["geometry"])
+    for kind in record["proofs"]:
+        record = direct_release(tmp_path, scope)
+        proof = json.loads((tmp_path / (record["proofs"][kind] + ".json")).read_bytes())
+        proof["target_root"] = "b"*64
+        record["proofs"][kind] = _proof(tmp_path, proof)
+        assert not direct_review(scope, record, tmp_path)
 
 
 def test_direct_accounting_rejects_unmatched_or_unverified_costs(tmp_path):
@@ -1578,6 +1660,7 @@ def test_direct_accounting_rejects_unmatched_or_unverified_costs(tmp_path):
         lambda r: r["review"].update(findings=["unexplained shortage"]),
         lambda r: r["review"].pop("raw_increase"),
         lambda r: r["devices"][0].update(peak=0),
+        lambda r: r["devices"][0].update(reserve=0),
         lambda r: r["facts"][0].update(encoded=601),
     ):
         case = direct_case(tmp_path)
@@ -1621,15 +1704,22 @@ def direct_release(directory, scope):
     def cut(n):
         return direct_case(directory, n, build=scope["builds"]["importer"])
     full = cut(29970545)
-    proofs = {kind: _proof(directory, dict(kind=kind, source_inventory=full["source"]["inventory"],
-                                           build=scope["builds"]["importer"], outcome="verified"))
+    from scripts.profile_storage import fingerprint
+    from oeis_learn.migration_capacity import IMPORT_PHASES
+    times = {name: 2 for name in IMPORT_PHASES}
+    times.update(publication=285)
+    duration = dict(machine_seconds=sum(times.values()), first_cold_restore_seconds=2, approval_wait=25,
+                    included=list(times), seconds=times)
+    target = full["target"]
+    binding = dict(source_inventory=full["source"]["inventory"], build=scope["builds"]["importer"],
+                   combined=scope["builds"]["combined"], outcome="verified", target_root=target["target_root"],
+                   catalog=full["source"]["catalog"], engine=target["engine"], layout=target["layout"],
+                   policy=target["policy"], geometry=target["geometry"], replicas=target["replicas"],
+                   decisions="6"*64, order=target["order"], cut=fingerprint(full), timing=fingerprint(duration))
+    proofs = {kind: _proof(directory, dict(kind=kind, **binding))
               for kind in ("direct", "recovery", "order", "rollback")}
     return dict(version=2, build=scope["builds"]["importer"], combined=scope["builds"]["combined"],
-                fixture=cut(401000), held_out=[cut(2000)], full=full,
-                duration=dict(machine_seconds=301, first_cold_restore_seconds=2, approval_wait=25,
-                              included=["authentication", "publication", "templates", "indexes", "installation",
-                                        "sealing", "catalog", "cold_restore", "reconciliation"]),
-                proofs=proofs,
+                fixture=cut(401000), held_out=[cut(2000)], full=full, duration=duration, proofs=proofs,
                 layout_review=dict(sqlite="selected", parquet="excluded", duckdb="unavailable"))
 
 
@@ -1638,7 +1728,7 @@ def test_direct_release_requires_independent_full_cut_and_disposition(tmp_path):
     scope = dict(builds=dict(importer="5"*40, combined="f"*40))
     record = direct_release(tmp_path, scope)
     scope["migration"] = dict(layout="sqlite", policy="target", source=record["full"]["source"]["source"],
-                              producer="02dd7c95", inventory=record["full"]["source"]["inventory"])
+                              producer="02dd7c95", engine="native", geometry=dict(rows=128, shard_groups=8), inventory=record["full"]["source"]["inventory"])
     assert direct_review(scope, record, tmp_path)
     for mutate in (lambda r: r.update(version=1), lambda r: r.pop("full"),
                    lambda r: r.update(held_out=[direct_case(tmp_path)]),
@@ -1651,6 +1741,10 @@ def test_direct_release_requires_independent_full_cut_and_disposition(tmp_path):
                    lambda r: r["full"]["devices"][0].update(peak=10**15),
                    lambda r: r["fixture"]["facts"][0].update(kind="index"),
                    lambda r: r["duration"].update(first_cold_restore_seconds=0),
+                   lambda r: r["duration"].update(machine_seconds=9999),
+                   lambda r: r["duration"]["included"].append("installation"),
+                   lambda r: r["full"]["target"]["replicas"].reverse(),
+                   lambda r: r["full"]["target"]["geometry"].update(rows=32),
                    lambda r: r["duration"]["included"].remove("templates"),
                    lambda r: r["proofs"].pop("rollback"),
                    lambda r: r["layout_review"].update(parquet="selected")):

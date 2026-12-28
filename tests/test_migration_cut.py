@@ -189,13 +189,14 @@ def test_approved_stage_uses_source_byte_proof_without_rewalking_rows(stopped_pu
         migration.migrate(*args, report["digest"], stage=stage, inspect_only=True)
 
 
-@pytest.mark.parametrize("change", ["older", "head", "band", "tags", "seal", "partial", "preseal", None])
+@pytest.mark.parametrize("change", ["older", "head", "band", "tags", "seal", "partial", "preseal", "category", "matches", "extensions", "first_band", None])
 def test_snapshot_and_cumulative_format6_statistics(catalog, tmp_path, change):
     # The full producer records counters in the authenticated snapshot and
     # in each generation's separately stored public summary.
     def capture(db, bundle):
         bundle["training_snapshot"] = dict(stops={"source_end": 4, "mismatch": 1},
-            bands={"20-99": 4, "below-20": 1}, matches=["A000001"], extensions=["A000001"])
+            bands={"20-99": 4, "below-20": 1}, matches=["A000002" if change == "matches" else "A000001"],
+            extensions=["A000002" if change == "extensions" else "A000001"])
 
     old = stopped(catalog, tmp_path, customize=capture)
     with closing(sqlite3.connect(old.state/"archive.sqlite")) as db, db:
@@ -208,6 +209,11 @@ def test_snapshot_and_cumulative_format6_statistics(catalog, tmp_path, change):
                 item["training_seal"] = "a"*64
                 if change == "older":
                     item["qualification_stop_reasons"]["source_end"] = 3
+                if change == "category":
+                    item["qualification_stop_reasons"] = {"source_end": 3}
+                if change == "first_band":
+                    item.update(solved_short=0, solved_full=1,
+                                qualified_entries_by_band={"20-99": 0, "100-999": 1, "1000-10001": 0})
                 if change == "seal":
                     item["training_seal"] = ""
                 if change == "preseal":
@@ -256,3 +262,113 @@ def test_private_repair_is_distinct_from_an_external_request(tmp_path):
     report["expected"]["original_repairs"] = 0
     with pytest.raises(ValueError, match="inbox changed"):
         migration._installation_mailbox(tmp_path, tmp_path, report)
+
+
+def test_manifest_native_generation_check_and_page_budget(stopped_publication):
+    from oeis_learn import _native
+    old = stopped_publication
+    archive = old.state/"archive.sqlite"
+    assert _native.legacy_seals(archive, 2, manifests=True) == _native.legacy_seals(archive, 2)
+    with closing(sqlite3.connect(archive)) as db, db:
+        db.execute("UPDATE qualification_manifests SET digest=? WHERE generation=1", ("7"*64,))
+        db.execute("UPDATE clean_events SET extra=zeroblob(4096) WHERE rowid=2")
+    with pytest.raises(ValueError, match="membership digest.*generation 1"):
+        _native.legacy_seals(archive, 2, manifests=True)
+    with closing(_native.Store(archive, readonly=True, immutable=True)) as db:
+        revision, = db.execute("SELECT value FROM info WHERE key='revision'").fetchone()
+        rows = _native.MigrationReader(db, 2, revision, "")
+        assert len(rows.advance(1, 1 << 20)[0]) == 1
+        with pytest.raises(ValueError, match="ordinal 2.*budget.*resume"):
+            rows.advance(3, 4095)
+        assert len(rows.advance(3, 1 << 20)[0]) == 3
+
+
+@pytest.mark.parametrize("raw", [None, "[1]", "null", "1", "{", b"{}"])
+def test_missing_summary_is_a_generation_error(stopped_publication, raw):
+    old = stopped_publication
+    with closing(sqlite3.connect(old.state/"archive.sqlite")) as db, db:
+        db.execute("UPDATE generations SET summary=? WHERE id=1", (raw,))
+    with pytest.raises(ValueError, match="generation 1"):
+        with migration._read(old.state):
+            pass
+
+
+def test_partial_export_still_checks_saved_membership(stopped_publication):
+    old = stopped_publication
+    with migration._read(old.state) as saved:
+        fields = saved.receipt["verified_fields"]
+        assert fields["membership"] == 2 and not fields["qualification_histograms"]
+        assert not fields["ordered_winners"]
+    with closing(sqlite3.connect(old.state/"archive.sqlite")) as db, db:
+        db.execute("""UPDATE generations SET summary=json_set(summary,'$.verified_structures',0),
+                        counts=json_set(counts,'$.verified_structures',0) WHERE id=1""")
+    with pytest.raises(ValueError, match="generation 1"):
+        with migration._read(old.state):
+            pass
+
+
+def test_swapped_cap_and_source_end_with_unchanged_totals(catalog, tmp_path):
+    old = stopped(catalog, tmp_path, length=10_004)
+    with closing(sqlite3.connect(old.state/"archive.sqlite")) as db, db:
+        # Use the same capped prefix on both generations. The later receipt
+        # also claims an exact end so both categories appear in the head.
+        ref, = db.execute("""SELECT result FROM clean_events WHERE generation=2
+                             ORDER BY rowid LIMIT 1""").fetchone()
+        db.execute("UPDATE clean_results SET stop_reason='source_end' WHERE id=?", (ref,))
+        db.execute("""UPDATE clean_objects SET value=json_set(value,'$.stop_reason','source_end',
+                       '$.source_end',json('true')) WHERE id=(SELECT verdict FROM clean_results WHERE id=?)""",
+                   (ref,))
+        snapshot = dict(stops={"cap": 3, "source_end": 1, "mismatch": 1},
+                        bands={"1000-10001": 4, "below-20": 1}, matches=["A000001"], extensions=[])
+        for generation, raw in db.execute("SELECT id,summary FROM generations ORDER BY id").fetchall():
+            summary = json.loads(raw)
+            summary.update(training_seal="a"*64, full_matches=1, possible_extensions=0,
+                           qualification_bands={"1000-10001": 2*generation, "below-20": 1},
+                           qualification_stop_reasons=({"cap": 2, "mismatch": 1} if generation == 1
+                                                       else snapshot["stops"]))
+            db.execute("UPDATE generations SET summary=? WHERE id=?", (json.dumps(summary), generation))
+        assert format6.validate_counters(db, summary, snapshot)["qualification_histograms"] == 2
+        db.execute("""UPDATE generations SET summary=json_set(summary,
+                   '$.qualification_stop_reasons.cap',1,'$.qualification_stop_reasons.source_end',1)
+                   WHERE id=1""")
+        with pytest.raises(ValueError, match="qualification counters at generation 1"):
+            format6.validate_counters(db, summary, snapshot)
+
+
+def test_checkpoint_inflate_limit_and_trailing_streams(monkeypatch):
+    from oeis_learn import training_snapshot as snapshots
+    import base64
+    import zlib
+    monkeypatch.setattr(snapshots, "BLOCK_BYTES", 16 << 10)
+    good = [["a" * 15_000]]
+    assert list(snapshots.unpack([snapshots.compress(json.dumps(good).encode())])) == good
+    bomb = snapshots.compress(json.dumps([["a" * 500_000]]).encode())
+    with pytest.raises(ValueError, match="block 2.*budget"):
+        list(snapshots.unpack([snapshots.compress(b"[]"), bomb]))
+    with pytest.raises(ValueError, match="block 1"):
+        list(snapshots.unpack([base64.b64encode(zlib.compress(b"[]")*2).decode()]))
+
+
+def test_rules_and_lineage_are_bounded_before_expansion(monkeypatch):
+    from fixtures.format6 import digest, encode
+    monkeypatch.setattr(format6, "EVIDENCE_BYTES", 256)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("CREATE TABLE rules(id,guest,payload); CREATE TABLE guests(id,bytes);"
+                         "CREATE TABLE rewrites(id TEXT PRIMARY KEY,data BLOB);")
+        guest, value = digest("x"), encode({"rules": "x"*257})
+        rule = digest(guest + value)
+        db.execute("INSERT INTO guests VALUES(?,?)", (guest, b"x"))
+        db.execute("INSERT INTO rules VALUES(?,?,?)", (rule, guest, value))
+        with pytest.raises(ValueError, match="rule.*budget"):
+            format6.read_assets(db, rule, {})
+        db.execute("UPDATE guests SET bytes=zeroblob(257)")
+        db.execute("UPDATE rules SET id=?, payload='{}'", (digest(guest+"{}"),))
+        with pytest.raises(ValueError, match="guest.*budget"):
+            format6.read_assets(db, digest(guest+"{}"), {})
+        record = dict(detail="x"*120)
+        for _ in range(3):
+            data = encode(record).encode()
+            db.execute("INSERT INTO rewrites VALUES(?,?)", (digest(data), data))
+            record = dict(history_ref=digest(data))
+        with pytest.raises(ValueError, match="history.*budget"):
+            format6.expand(record, db)

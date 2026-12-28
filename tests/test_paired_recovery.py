@@ -53,9 +53,10 @@ def test_shared_selection_reports_and_replays_only_surviving_origins(catalog, tm
         assert structure != PADDED
         return select(structure, *args, **kwargs)
 
-    def check_group(index, snapshot, payload):
+    def check_group(index, snapshot, payload, *, origins):
         assert all(p["id"] != original["id"] for p in payload["proposals"])
-        return reopen(index, snapshot, payload)
+        assert origins == ([ENTRY], any(map(rewrite.changed, payload["proposals"])))
+        return reopen(index, snapshot, payload, origins=origins)
 
     monkeypatch.setattr(rewrite, "select_bound", check_selection)
     monkeypatch.setattr(matching, "reopen_group", check_group)
@@ -159,7 +160,9 @@ def test_page_retirement_orders_manifest_and_directory_sync(tmp_path, monkeypatc
         def removed(path, *args, **kwargs):
             if path == image:
                 assert folder in events
-                assert events.index(folder / "pages") > events.index("after_manifest")
+                # The first sync preserves the resumable transaction. A
+                # separate directory barrier must follow its final rename.
+                assert folder / "pages" in events[events.index("after_manifest")+1:]
                 boundary("before_unlink")
                 unlink(path, *args, **kwargs)
                 boundary("after_unlink")

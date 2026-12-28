@@ -9,6 +9,9 @@ from . import _native
 
 PARENT_FORMAT = "visible-parents/v1"
 BLOCK_SIZE = 512
+# A producer block can legitimately contain hundreds of parents. Bound
+# the inflated bytes independently of row count and compressed length.
+BLOCK_BYTES = 8 * _native.EVIDENCE_BYTES
 
 
 def compress(data):
@@ -16,11 +19,21 @@ def compress(data):
 
 
 def unpack(blocks):
-    for block in blocks:
+    # zlib compressBound plus base64 framing, before either decoder allocates.
+    bound = BLOCK_BYTES + (BLOCK_BYTES >> 12) + (BLOCK_BYTES >> 14) + (BLOCK_BYTES >> 25) + 13
+    for number, block in enumerate(blocks, 1):
+        if not isinstance(block, (str, bytes)) or len(block) > 4*((bound+2)//3):
+            raise ValueError(f"checkpoint block {number} exceeds encoded budget")
         try:
-            yield from json.loads(zlib.decompress(base64.b64decode(block, validate=True)))
-        except zlib.error as exc:
-            raise ValueError("invalid compressed checkpoint block") from exc
+            raw = _native.expand_reply(base64.b64decode(block, validate=True), BLOCK_BYTES)
+            rows = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"invalid checkpoint block {number} or decode budget exceeded") from exc
+        if not isinstance(rows, list) or len(rows) > BLOCK_SIZE:
+            raise ValueError(f"invalid checkpoint block {number} row count")
+        del raw
+        yield from rows
+        del rows
 
 
 class CurrentTraining:

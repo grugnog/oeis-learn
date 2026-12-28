@@ -5,6 +5,8 @@ pub mod admission;
 pub mod codec;
 pub mod comparison;
 #[cfg(feature = "pyo3")]
+mod continuation;
+#[cfg(feature = "pyo3")]
 mod delivery;
 #[cfg(feature = "pyo3")]
 mod evidence;
@@ -37,9 +39,15 @@ use pyo3::prelude::*;
 #[cfg(feature = "pyo3")]
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("EVIDENCE_BYTES", active::LIMIT)?;
+    module.add_function(wrap_pyfunction!(active::active_decodes, module)?)?;
     module.add_class::<session::Writer>()?;
     module.add_class::<store::Store>()?;
     module.add_class::<migration::MigrationReader>()?;
+    module.add_class::<migration::templates::TemplateRanges>()?;
+    module.add_function(wrap_pyfunction!(
+        migration::templates::verify_template_ranges,
+        module
+    )?)?;
     module.add_class::<migration::chunk::MigrationDecisions>()?;
     module.add_function(wrap_pyfunction!(
         migration::chunk::publication_limits,
@@ -76,6 +84,10 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     module.add_function(wrap_pyfunction!(
         migration::current::imported_digest,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        migration::current::transition_digest,
         module
     )?)?;
     module.add_function(wrap_pyfunction!(

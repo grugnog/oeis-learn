@@ -315,6 +315,9 @@ esac
     assert invoke("--retire-loop-probes", "--prepare-if-ready", "a"*64).returncode == 17
     assert (tmp_path/"calls").read_text().splitlines()[-1].endswith(
         "scripts.migrate_storage prepare-if-ready " + "a"*64 + " --retire-loop-probes")
+    assert invoke("--preflight", "--retire-loop-probes").returncode == 17
+    assert invoke("--prepare-if-ready", "a"*64, "--retire-loop-probes").returncode == 17
+    assert invoke("--retire-loop-probes", "--preflight", "--retire-loop-probes").returncode == 2
     assert invoke("--retire-loop-probes", "--apply", str(work), "b"*64).returncode == 2
 
 
@@ -337,8 +340,7 @@ def test_cancel_keeps_review_and_only_safe_retry(tmp_path, phase, expected, sign
         (tmp_path/"stage"/"preview.json").touch()
     if phase in ("fresh_restore", "installed"):
         (tmp_path/("new" if phase == "installed" else ".new.migrating")).mkdir()
-    with zipfile.ZipFile(tmp_path/"review.zip", "x") as archive:
-        archive.writestr("preflight.json", b"{}")
+    operator._write_review(tmp_path, {"preflight.json": b"{}"})
     with pytest.raises(KeyboardInterrupt) as interrupt:
         operator._cancel(getattr(signal, signal_name), None)
     operator.failure_review(tmp_path, interrupt.value, phase, progress)
@@ -383,7 +385,7 @@ operator._build = lambda: dict(build=dict(revision='test'), image='sha256:test',
 begin = operator.migration_io.Progress.begin
 def pause(self, phase, **kw):
     begin(self, phase, **kw)
-    if phase == 'copy_publication':
+    if phase == 'final_copy':
         signal.raise_signal(signal.SIGNAL)
 operator.migration_io.Progress.begin = pause
 operator.main()
@@ -393,7 +395,83 @@ operator.main()
     assert result.returncode == 130, result.stderr
     with zipfile.ZipFile(work/"review.zip") as archive:
         status = json.loads(archive.read("status.json"))
-        assert status["phase"] == "copy_publication" and status["last_committed_ordinal"] == 5
+        assert status["phase"] == "final_copy" and status["last_committed_ordinal"] == 5
     assert not (work/"new").exists()
     resumed = run("prepare")
     assert resumed["resumed"] and resumed["events"] == 5
+
+
+@pytest.mark.parametrize("change", ["unknown_layouts", "missing_history", "inodes", "stress"])
+def test_preflight_does_not_grant_unsafe_restart(run, tmp_path, monkeypatch, change):
+    assess = migration_capacity.assess
+
+    def alter(*args, **kw):
+        data = assess(*args, **kw)
+        if change == "stress":
+            data["volumes"][args[2].devices["work"]]["through_save_margin_bytes"]["upper"] = -1
+        elif change == "inodes":
+            data["scenarios"]["upper"]["shards"] = 2**60
+        else:
+            data["sample"][change] = 1
+        return data
+
+    monkeypatch.setattr(migration_capacity, "assess", alter)
+    result = run()
+    assert result["refusals"] and not (tmp_path/"work/preflight-pins.json").exists()
+
+
+@pytest.mark.parametrize("key,value", [("retire_loop_probes", True), ("retire_loop_probes", 0), ("reserve", 0)])
+def test_pin_choices_cannot_be_edited(run, tmp_path, key, value):
+    run()
+    pins = tmp_path/"work/preflight-pins.json"
+    original = json.loads(pins.read_bytes())
+    original[key] = value
+    pins.write_text(json.dumps(original))
+    with pytest.raises(ValueError, match="preflight"):
+        run("prepare")
+    assert not (pins.parent/".stage.preparing").exists()
+
+
+def test_failure_review_preserves_unknown_file_and_prior_status(tmp_path):
+    path = tmp_path/"review.zip"
+    path.write_bytes(b"unrelated")
+    result = operator.failure_review(tmp_path, ValueError("secret"), "validate_membership")
+    assert path.read_bytes() == b"unrelated" and result != path
+    with zipfile.ZipFile(result) as z:
+        assert b"secret" not in z.read("status.json")
+    work = tmp_path/"two"
+    work.mkdir()
+    for i in range(11):
+        operator.failure_review(work, OSError("raw"), f"phase{i}")
+    with zipfile.ZipFile(work/"review.zip") as z:
+        assert [x["phase"] for x in json.loads(z.read("failures.json"))] == [f"phase{i}" for i in range(3, 11)]
+
+
+def test_disk_error_recording_failure_keeps_original(tmp_path, monkeypatch):
+    original = ValueError("primary")
+    def fail(*a):
+        raise OSError("disk full")
+    monkeypatch.setattr(operator.state, "fsync_directory", fail)
+    operator.report_error(tmp_path, original, operator.migration_io.Progress(False))
+    assert original.__notes__ == ["Could not record migration status (OSError)"]
+
+
+def test_exact_stress_margin_through_sealed_apply(run, tmp_path, monkeypatch, stopped_publication):
+    old = stopped_publication
+    work = tmp_path/"work"
+    options = dict(layout="parquet", rows=128, shard_groups=8, estimate=True, stage=work/"stage",
+                   previous_catalog=old.catalog)
+    # Set the smallest passing free reading, including the ratcheting 10%
+    # and per-image floors on the single-device operator arrangement.
+    monkeypatch.setattr(migration_capacity, "available", lambda _: 128 << 20)
+    report = migration.migrate(old.state, old.catalog, work/"new", **options)
+    volume, = report["volumes"].values()
+    required = volume["through_save_bytes"]["upper"]
+    floor = max((required+8)//9, 2*volume["outstanding"], 2*migration_capacity.CHUNK)
+    monkeypatch.setattr(migration_capacity, "available", lambda _: required+floor)
+    forecast = run()
+    volume, = forecast["capacity"]["volumes"].values()
+    assert volume["through_save_margin_bytes"]["upper"] == 0
+    assert not forecast["refusals"]
+    preview = run("prepare")
+    assert run("apply", preview["digest"])["operation"] == "installed"

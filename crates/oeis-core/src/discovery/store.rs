@@ -495,6 +495,10 @@ impl Store {
         })
     }
 
+    fn verified_membership(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| self.with_db(crate::training_seal::verified_membership))
+    }
+
     fn template_commitment(
         &self,
         py: Python<'_>,
@@ -502,7 +506,23 @@ impl Store {
         generation: i64,
         seed: bool,
     ) -> PyResult<super::variety::Commitment> {
-        py.detach(|| self.with_db(|db| super::variety::commitment(db, period, generation, seed)))
+        py.detach(|| {
+            self.with_db(|db| {
+                super::variety::commitment(db, period, generation, seed, false).map(|r| r.0)
+            })
+        })
+    }
+
+    fn template_census(
+        &self,
+        py: Python<'_>,
+        period: &str,
+        generation: i64,
+        seed: bool,
+    ) -> PyResult<(super::variety::Commitment, (u64, u64))> {
+        py.detach(|| {
+            self.with_db(|db| super::variety::commitment(db, period, generation, seed, true))
+        })
     }
 
     fn compact_publication(&self) -> PyResult<bool> {
@@ -540,10 +560,17 @@ impl Store {
         py.detach(|| self.with_db(recovery::verify_ledger))
     }
 
-    fn freeze(&self, py: Python<'_>, generation: u64, version: Option<i64>) -> PyResult<u64> {
+    #[pyo3(signature=(generation, version, *, defer_integrity=false))]
+    fn freeze(
+        &self,
+        py: Python<'_>,
+        generation: u64,
+        version: Option<i64>,
+        defer_integrity: bool,
+    ) -> PyResult<u64> {
         py.detach(|| {
             self.with_db(|db| {
-                let paused = recovery::Freeze::begin(db, generation, version)?;
+                let paused = recovery::Freeze::begin(db, generation, version, defer_integrity)?;
                 let token = paused.ticket;
                 *self.frozen.lock().unwrap() = Some(paused);
                 Ok(token)

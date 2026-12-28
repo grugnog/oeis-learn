@@ -35,7 +35,7 @@ struct Seal {
 
 // Hash SQLite storage classes. A column declared TEXT may contain a BLOB,
 // so neither the declared schema nor the value's UTF-8 validity is enough.
-fn hash_cell(hash: &mut Sha256, value: ValueRef<'_>) {
+pub(crate) fn hash_cell(hash: &mut Sha256, value: ValueRef<'_>) {
     match value {
         ValueRef::Null => hash.update(b"n"),
         ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
@@ -200,14 +200,94 @@ fn stopped_order(db: &Connection, generation: i64) -> PyResult<String> {
     Ok(order)
 }
 
+// Qualification membership uses identity order within a generation,
+// unlike the admission chain above. The producer's covering index provides
+// that second order without exporting all event IDs to Python or sorting.
+fn stopped_manifests(db: &Connection, head: i64) -> PyResult<()> {
+    let mut receipts = db
+        .prepare("SELECT generation,digest FROM qualification_manifests ORDER BY generation")
+        .map_err(sqlite_error)?;
+    let mut rows = receipts.query([]).map_err(sqlite_error)?;
+    let mut events = db
+        .prepare("SELECT id,representative FROM clean_events WHERE generation=? ORDER BY id")
+        .map_err(sqlite_error)?;
+    let mut previous = String::new();
+    let mut count = 0;
+    let missing = || PyValueError::new_err("missing qualification generation receipt");
+    for generation in 1..=head {
+        let row = rows.next().map_err(sqlite_error)?.ok_or_else(missing)?;
+        if row.get::<_, i64>(0).map_err(sqlite_error)? != generation {
+            return Err(missing());
+        }
+        let mut digest = Sha256::new();
+        digest.update(format!("{previous}/{generation}\n"));
+        let mut keys = events.query([generation]).map_err(sqlite_error)?;
+        while let Some(event) = keys.next().map_err(sqlite_error)? {
+            let identity = event
+                .get_ref(0)
+                .map_err(sqlite_error)?
+                .as_str()
+                .map_err(|_| missing())?;
+            if identity.len() != 64 {
+                return Err(missing());
+            }
+            digest.update(identity.as_bytes());
+            digest.update(match event.get::<_, i64>(1).map_err(sqlite_error)? {
+                0 => b"/0\n",
+                1 => b"/1\n",
+                _ => return Err(missing()),
+            });
+            count += 1;
+            if count == BLOCK {
+                count = 0;
+                Python::attach(|py| py.check_signals())?;
+            }
+        }
+        previous = crate::catalog::hex_digest(&digest.finalize());
+        if row
+            .get_ref(1)
+            .map_err(sqlite_error)?
+            .as_str()
+            .map_err(|_| missing())?
+            != previous
+        {
+            return Err(PyValueError::new_err(format!(
+                "qualification membership digest mismatch at generation {generation}"
+            )));
+        }
+    }
+    if rows.next().map_err(sqlite_error)?.is_some()
+        || db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM clean_events WHERE generation<1)
+                 OR EXISTS(SELECT 1 FROM clean_events WHERE generation IS NULL)
+                 OR EXISTS(SELECT 1 FROM clean_events WHERE generation>?)",
+                [head],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(sqlite_error)?
+    {
+        return Err(missing());
+    }
+    Ok(())
+}
+
 #[pyfunction]
+#[pyo3(signature = (path, generation, *, manifests=false))]
 pub(crate) fn legacy_seals(
     py: Python<'_>,
     path: std::path::PathBuf,
     generation: Option<i64>,
+    manifests: bool,
 ) -> PyResult<(String, Option<String>)> {
     py.detach(|| {
         let db = Store::immutable(&path)?;
+        if manifests {
+            stopped_manifests(
+                &db,
+                generation.ok_or_else(|| PyValueError::new_err("missing head"))?,
+            )?;
+        }
         let order = generation.map(|n| stopped_order(&db, n)).transpose()?;
         let mut seals = BTreeMap::new();
         for &table in TABLES {
@@ -242,6 +322,26 @@ fn rebuild(bindings: &str, verdicts: &str) -> String {
         FROM eligible
     ) SELECT entry,structure,verdict FROM ranked WHERE preference=1 ORDER BY entry,structure"
     )
+}
+
+// Rebuild representatives independently. The support sequence and epoch are
+// common by definition, so read each once on this same pinned transaction.
+pub(crate) fn verified_membership(db: &Connection) -> PyResult<String> {
+    let (bindings, _, verdicts) = crate::discovery::active::tables(db).map_err(sqlite_error)?;
+    let mut hash = Sha256::new();
+    hash.update(b"current-membership/v1\0");
+    for query in ["SELECT * FROM discovery_epoch", SUPPORT, ACTIVE] {
+        let digest = sql_digest(db, query).map_err(sqlite_error)?;
+        if query == ACTIVE
+            && digest != sql_digest(db, &rebuild(bindings, verdicts)).map_err(sqlite_error)?
+        {
+            return Err(PyValueError::new_err(
+                "current membership differs from rebuilt evidence",
+            ));
+        }
+        hash.update(digest);
+    }
+    Ok(crate::catalog::hex_digest(&hash.finalize()))
 }
 
 fn current_seal(db: &Connection, scope: &str) -> PyResult<String> {
@@ -282,7 +382,11 @@ fn current_seal(db: &Connection, scope: &str) -> PyResult<String> {
     // Supplementary evidence cannot affect learning or membership. Omit
     // absent tables to preserve roots for images predating observations.
     let base = std::iter::once("SELECT * FROM discovery_epoch").chain(queries.iter().copied());
-    const SUPPLEMENTS: [(&str, &str); 2] = [
+    const SUPPLEMENTS: [(&str, &str); 3] = [
+        (
+            "historical_firsts",
+            "SELECT entry FROM historical_firsts ORDER BY entry",
+        ),
         (
             "extension_observations",
             "SELECT * FROM extension_observations ORDER BY verdict",

@@ -738,7 +738,8 @@ def build(python, env, accelerator="cpu"):
     return json.loads(subprocess.check_output([python, "-c", probe, accelerator], env=env))
 
 
-DRIVER_FILES = ("storage_runtime", "profile_storage", "compare_storage", "profile_workload", "profile_report")
+DRIVER_FILES = ("storage_runtime", "profile_storage", "compare_storage", "profile_workload", "profile_report",
+                "storage_categories")
 FIXTURES = ("storage_replay", "drivers", "catalog", "admission", "storage_oracle", "storage_trace", "storage_variety")
 CACHE_MODE = "cold application process, unmanaged OS page cache"
 
@@ -747,8 +748,13 @@ def environment(directory, env):
     import platform
     scripts = Path(__file__).resolve().parent
     fixtures = scripts.parent / "tests/fixtures"
-    files = [root / (name+".py") for root, names in ((scripts, DRIVER_FILES), (fixtures, FIXTURES))
-             for name in names]
+    if __package__:
+        from .profile_report import storage_categories_path
+    else:
+        from profile_report import storage_categories_path
+
+    files = [storage_categories_path() if name == "storage_categories" else root / (name + ".py")
+             for root, names in ((scripts, DRIVER_FILES), (fixtures, FIXTURES)) for name in names]
     # A fresh container gets a new hostname. Pin the host boot, kernel and
     # affinity instead. Without a Linux boot ID refuse cross-container reuse.
     system = platform.uname()._asdict()
@@ -913,6 +919,9 @@ def retention_trials(output, rounds):
         raise ValueError("need positive rounds")
     output.mkdir(mode=0o700)
     expected = None
+    print(json.dumps(dict(receipts="full", FR_020="unresolved",
+                          decision="Terminal receipt reduction requires operator disposition. "
+                                   "The 753-byte experimental saving freed no allocated page.")), flush=True)
     with (output / "retention.jsonl").open("x") as out:
         for iteration in range(rounds):
             cases = {}
@@ -924,6 +933,8 @@ def retention_trials(output, rounds):
                 print(json.dumps(dict(cases[name], case=name), allow_nan=False), file=out, flush=True)
                 os.fsync(out.fileno())
                 print(json.dumps(dict(case=name, iteration=iteration, cpu_ns=row["cpu_ns"],
+                                      policy=row["diagnostics"]["policy"],
+                                      diagnostic_allocated=row["diagnostics"]["allocated"],
                                       peak_bytes=row["peak_bytes"])), flush=True)
             cut = tuple(cases["control"][k] for k in ("revision", "source", "work"))
             if expected is None:

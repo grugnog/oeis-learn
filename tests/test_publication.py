@@ -402,8 +402,9 @@ def test_only_competing_structures_need_a_winner_search(catalog, tmp_path):
             batch = publication.prepare(*evaluate(cursor, assignment=["80", constant]))
             db.trace(True)
             receipts = publisher.publish(batch)
-            searches = [sql for sql in db.trace(False) if "ORDER BY c.assignment" in sql]
+            searches = [sql for sql in db.trace(False) if "ORDER BY e.assignment" in sql]
             assert len(searches) == (2 if competing else 0)
+            assert all("v.id IN (+?,+?)" in sql for sql in searches)
             return receipts
 
         first = publish(2, "5", competing=False)

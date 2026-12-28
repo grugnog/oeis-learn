@@ -42,7 +42,7 @@ def forecast_pins(estimate):
                 source=hashlib.sha256(encode(source)).hexdigest(), build=estimate["build"],
                 policy=estimate["policy"], catalog=estimate["target_revision"], layout=estimate["layout"],
                 storage=estimate.get("requested_storage"), reporting=estimate["sample"].get("reporting"),
-                events=estimate["sample"]["events"],
+                events=estimate["sample"]["events"], inputs=estimate.get("authenticated_inputs"),
                 devices={k: sorted(v["roles"]) for k, v in estimate["volumes"].items()})
 
 
@@ -97,8 +97,8 @@ class Progress:
                 basis = plan["basis"][device]
                 free = min(sample["free"], basis["free"])
                 reserve = max(sample["reserve"], basis["reserve"])
-                if reserve > basis["reserve"]:
-                    report["training"] = dict(status="unknown", reason="larger device reserve")
+                if reserve > basis["reserve"] or free < basis["free"]:
+                    report["training"] = dict(status="unknown", reason="less space after reserve")
                     report["review"] = True
                 for stage in ("conversion", "next_save"):
                     if basis[stage] is not None:
@@ -135,9 +135,17 @@ class Progress:
         if self.forecast is not None:
             self.forecast.update(remaining_upper_s=None, review=True, unknown=[reason])
 
-    def check(self, phase, size=4 << 20, *, sort=0):
+    def check(self, phase, size=4 << 20, *, sort=0, indivisible=None):
         if self.guard is not None:
             self.credit = 0
+            # A copy with SQLite journal space is one image plus working
+            # room. Do not treat the simultaneous copies as a single write.
+            if indivisible is None and phase in ("final_copy", "finalize_evidence", "restore_copy"):
+                indivisible = (size+1)//2
+            single = size if indivisible is None else indivisible
+            if sort:
+                self.guard.protect(temp=sort if indivisible is None else min(sort, single))
+            self.guard.protect(**{self.role: single})
             needs = {self.role: size}
             if sort:
                 needs["temp"] = sort
@@ -174,6 +182,8 @@ class Progress:
             self.last = self.since = time.monotonic()
             self.samples.clear()
             self.mix = None
+            if phase == "preparing_evidence" and fields.get("last_committed_ordinal"):
+                self._check_mix(fields["last_committed_ordinal"], fields)
             self.emit(**fields)
 
     def emit(self, **fields):
@@ -208,20 +218,23 @@ class Progress:
             row["seconds"] = {k: round(v, 3) for k, v in self.timings.items()}
         print(json.dumps(row, sort_keys=True), file=sys.stderr, flush=True)
 
-    def update(self, completed, total, *, final=False, unit="events", **fields):
-        self.committed = fields.get("last_committed_ordinal", self.committed)
-        self.committed_templates = fields.get("last_committed_templates", self.committed_templates)
-        if not self.enabled:
-            return
-        now = time.monotonic()
-        if not final and now - self.last < self.interval:
-            return
+    def _check_mix(self, completed, fields):
         if completed and "prefix_pairs" in fields:
             mix = (fields["prefix_pairs"] / completed, fields.get("reusable", 0) / completed)
             if self.mix and any(abs(x-y) > .25*max(x,y,1e-6) for x,y in zip(self.mix, mix)):
                 self.samples.clear()
                 self._invalidate_forecast("changed publication mix")
             self.mix = mix
+
+    def update(self, completed, total, *, final=False, unit="events", **fields):
+        self.committed = fields.get("last_committed_ordinal", self.committed)
+        self.committed_templates = fields.get("last_committed_templates", self.committed_templates)
+        if not self.enabled:
+            return
+        self._check_mix(completed, fields)
+        now = time.monotonic()
+        if not final and now - self.last < self.interval:
+            return
         if self.samples and total is not None and total > completed:
             start, previous = self.samples[0]
             rate = (completed - previous) / max(now - start, 1e-9)

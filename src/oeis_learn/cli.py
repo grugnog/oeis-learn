@@ -135,7 +135,7 @@ def _dispatch(argv):
     migrate = commands.add_parser("migrate", help="preview or activate a stopped publication")
     migrate.add_argument("--state", required=True)
     migrate.add_argument("--catalog", required=True)
-    migrate.add_argument("--previous-catalog", help="authenticate the previous source when changing snapshots")
+    migrate.add_argument("--previous-catalog", help="pin the prior catalog for a changed revision (repeat for apply). Same revision uses --catalog")
     migrate.add_argument("--destination", required=True)
     migrate.add_argument("--stage", metavar="PATH",
                          help="seal a reusable preview in a fresh directory, or reuse it with --apply")
@@ -153,7 +153,7 @@ def _dispatch(argv):
                          help="explicitly change donor availability for the new epoch")
     mode = migrate.add_mutually_exclusive_group(required=True)
     migrate.add_argument("--retire-loop-probes", action="store_true",
-                         help="retire verified optional format-6 sampling probes with the obsolete sampler")
+                         help="retire verified optional format-6 sampling probes (repeat on direct --apply)")
     migrate.add_argument("--reserve-bytes", type=positive_integer, default=0,
                          help="minimum additional free bytes to protect on each device")
     mode.add_argument("--estimate", action="store_true", help="assess stopped storage without staging or approval")

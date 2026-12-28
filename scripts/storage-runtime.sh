@@ -31,7 +31,7 @@ PYTHON
             exit 2
         fi
     done
-    if [[ $state/ == "$catalog/"* || $catalog/ == "$state/"* || -e $state/switch.pending ]]; then
+    if [[ $state/ == "$catalog/"* || $catalog/ == "$state/"* || -e $state/switch.pending || -L $state/switch.pending ]]; then
         echo "Expected distinct, settled archive and catalog paths" >&2
         exit 2
     fi
@@ -71,4 +71,17 @@ storage_image() {
         echo "Image $ref does not match $revision. Unset OEIS_HIP_IMAGE to build this checkout." >&2
         exit 1
     fi
+}
+
+# Persist host-side directory entries before the guest can issue receipts.
+storage_sync() {
+    python3 -B - "$@" <<'PYTHON'
+import os, sys
+for path in sys.argv[1:]:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+PYTHON
 }
