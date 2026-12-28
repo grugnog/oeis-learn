@@ -7,6 +7,32 @@ have completed. Keep the original reports. The workstation commands below
 document reproduction. Local development needs neither a new capture nor
 access to the training save.
 
+### Before scheduling a full migration
+
+1. Keep the stopped format-6 save, its producing reader, original catalogs
+   and an independent backup. Confirm their identities and a working
+   rollback before choosing any destination. Never overwrite the source.
+2. Recheck the actual volumes for source, staging, temporary files and
+   destination. Include the sealed stage, rollback, work file and journals,
+   private verification, real learner, two independent recoveries, next save,
+   growth and the operator's reserve. The [sample projections](capacity.md#phase-15--sensitivity-to-reuse-in-the-stopped-archive)
+   cannot prove a fit. Keep unknown peak or duration terms explicit.
+3. On disposable copies, [interrupt and resume](#validate-the-staged-candidate-on-disposable-copies)
+   with identical inputs and options. A preview can resume only its
+   committed prefix. Retry an interrupted installation with the original
+   reviewed digest. The retry rechecks the retained rollback and copied
+   publication. Stop on a changed input, damaged checkpoint or advanced
+   destination. Preserve all evidence before rebuilding on a fresh path.
+4. Confirm the original and target decisions, unresolved obligations,
+   learner continuation, cold restore, recovery after a second save and
+   rollback with the old reader. Account for a failure after activation.
+   Going back to the stopped save would leave subsequent work behind.
+5. Resolve the open [measurement gates](contracts/measurement.md) and
+   get a separate operator decision on layout, downtime, reserve and
+   cutover. No full migration has been authorized.
+
+### CPU diagnostics
+
 The [dated controls](baseline.md#changes-since-the-freeze) identify what
 each checked task demonstrated. The [operator hold](validation.md#operator-decision)
 keeps T022 and adoption open. The scoping probes, read-only estimate,

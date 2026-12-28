@@ -1,6 +1,6 @@
 # Implementation Plan — Reduce discovery storage
 
-**Branch** `010-reduce-discovery-storage` · **Updated** 2026-12-27 · [Specification](spec.md)
+**Branch** `010-reduce-discovery-storage` · **Updated** 2026-12-28 · [Specification](spec.md)
 
 **Input** [Workstation observations and code review](research.md) against
 [merged main](https://github.com/grugnog/oeis-learn/tree/14ddde5e363f8194d209e4d03cd57ccc47c42614).

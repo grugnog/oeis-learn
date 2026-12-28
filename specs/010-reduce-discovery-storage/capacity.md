@@ -869,10 +869,10 @@ The same calculation gives first images of 189.0 and 204.5 MiB against
 the [earlier measured source](#large-source-preflight) of 213.27 MiB.
 The hybrid has only about 4% projected headroom. Its first image at
 40,100 already exceeded the previous 20.5–20.8 MiB projection. Reuse,
-page allocation and index depth can change again. No 401,000-event
-comparison ran here. T127 and SC-002 still need that measurement and
-representative held-out inputs. These numbers cannot establish the
-full workstation cost.
+page allocation and index depth can change again. The [subsequent
+workstation comparison](results.md#reconciliation-of-the-two-workstation-reviews)
+supersedes these projections for 401,000 events. Neither study establishes
+the full workstation cost.
 
 ### Feasibility before choosing a layout
 

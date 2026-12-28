@@ -78,6 +78,8 @@ The standalone guest check runs outside the checkout without those helpers.
 * `test_recovery.py` covers paired archive integrity, fallback and recovery.
 * `test_migration.py` imports a stopped format-6 publication built by `fixtures/format6.py`.
 * `test_migration_fast.py` compares serial and parallel imports, checks SQL ordering and rollback, and exercises sealed preview recovery.
+* `test_installed_evidence.py` interrupts shard publication, retries installation and checks independent recovery after relocation.
+* `test_storage_read_mix.py` compares [training reads](../specs/010-reduce-discovery-storage/quickstart.md#count-historical-reads-during-training) on both installed layouts. Keep its worker replay separate from timed benchmarks.
 * `test_universal_evaluation.py` checks the shared evaluator against independent executions.
 * `test_obligations.py` exercises the production admission boundary and durable pins.
 * `test_evaluation_recovery.py` covers interruption, repeated fuel gaps, explicit repair and the transfer of active work to background checks.

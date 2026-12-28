@@ -20,8 +20,9 @@ tasks cover their original scope only. The [five-save comparisons](live.md)
 and [calibration](validation.md) provide diagnostic evidence. They do
 not qualify a candidate. Keep the format-6 source and its producing reader.
 
-**Local validation.** [Phase 13](#phase-13--sharded-history-and-incremental-training)
-is complete on CPU. See the [measurements and trade-offs](results.md#phase-13--sharded-history-and-incremental-training).
+**Local validation.** [Phase 15](#phase-15--sharded-history-training-reads-and-migration-readiness)
+builds on the [installed CPU comparisons](results.md#installed-validation)
+and [two workstation reviews](results.md#reconciliation-of-the-two-workstation-reviews).
 Earlier checkmarks remain scoped to their own evidence. The outstanding
 workstation and acceptance tasks below are separate.
 
@@ -626,10 +627,10 @@ The remaining conditions are separate from local parity.
 - T022 still needs reproducible same-build rates or a new operator
   decision. A short trace can diagnose variability but cannot qualify
   a comparison. Phase 12 adds no HIP experiment.
-- T127 has the authenticated large source, installed smaller controls
-  and a capacity preflight. The [short workstation samples](validation.md#workstation-storage-samples)
-  add diagnostic evidence on real admissions. Both 401,000-event installations and
-  representative held-out source cuts remain open.
+- T127 has the [initial samples](validation.md#workstation-storage-samples),
+  both [401,000-event installations and held-out cuts](results.md#reconciliation-of-the-two-workstation-reviews)
+  and a [capacity analysis](capacity.md#phase-15--sensitivity-to-reuse-in-the-stopped-archive).
+  The diagnostic pairs cannot establish the formal timing or peak bounds.
 - T035, T043, T058 and T116 need approved build and engine comparisons,
   late rates and a layout decision. The component evidence above does
   not authorize selection.
@@ -755,12 +756,17 @@ qualification, workstation run, conversion or adoption in this phase.
 - [X] T201 [P] [US1] Exercise the coverage and full-volume forecast on both real samples in `scripts/storage_workstation.py` and `tests/test_storage_workstation.py`. Separate occurrence and result reuse, phase scaling, rollback, staging, recovery, next save and unknown peak or runtime terms. Check that missing evidence cannot approve installation.
 - [X] T202 [P] [US4] Exercise interrupted multi-group shard publication, resume, fresh install, independent recovery, tampering and rollback on private copies. Extend the relevant migration and installed recovery tests. Fix verified defects without weakening integrity or enabling a full conversion.
 - [X] T203 [P] [US3] Instrument a representative, deterministic CPU training replay outside production. Count historical reads by purpose and frequency relative to actual work including edits, transfer, saves and updates. Compare the same requests and outcomes on both layouts. Exercise a fallback where the ordinary mix misses cold operations.
-- [ ] T204 [US2] Test authenticated donor selection reuse in memory or indexed SQLite against selective reads, including cold misses, eviction, damage, identity and mutation isolation. Keep only a justified optimization with bounded cost. Preserve exact refit inputs.
-- [ ] T205 [US2] Profile migration verification and stage restoration on both layouts. Add regression and corruption checks before removing measured redundant work. Preserve independent verification, continuation, ordering and source checks.
-- [ ] T206 [US5] With no competing jobs, compare small row groups in larger shards, active and cold reads, replay, migration, file counts, recovery, save costs and the pinned control. Repeat close comparisons in reverse order. Record CPU noise, negative results and the limits of generalization.
-- [ ] T207 [US4] Rehearse readiness and document the remaining production checks and operator decision, including disk reserves, retry and rollback. Remove temporary experiments. Run all local CPU groups, native and offline checks on the installed build, review the diff and publish to the existing PR. Stop before full migration.
+- [X] T204 [US2] Test authenticated donor selection reuse in memory or indexed SQLite against selective reads, including cold misses, eviction, damage, identity and mutation isolation. Keep only a justified optimization with bounded cost. Preserve exact refit inputs.
+- [X] T205 [US2] Profile migration verification and stage restoration on both layouts. Add regression and corruption checks before removing measured redundant work. Preserve independent verification, continuation, ordering and source checks.
+- [X] T206 [US5] With no competing jobs, compare small row groups in larger shards, active and cold reads, replay, migration, file counts, recovery, save costs and the pinned control. Repeat close comparisons in reverse order. Record CPU noise, negative results and the limits of generalization.
+- [X] T207 [US4] Rehearse readiness and document the remaining production checks and operator decision, including disk reserves, retry and rollback. Remove temporary experiments. Run all local CPU groups, native and offline checks on the installed build, review the diff and publish to the existing PR. Stop before full migration.
 
 T200 precedes the design and timing decisions. T201–T203 can use
 independent files. Start each change with a failing or differential check.
 Finish T204–T205 before T206. Keep builds, correctness checks and all
 other workloads outside timed trials. T207 closes only this local phase.
+
+[Measurements and local validation](results.md#phase-15--workstation-evidence-and-cpu-protocol)
+include the low-locality control and both paired repeats on the diverse
+fixture. See [remaining operator checks](quickstart.md#before-scheduling-a-full-migration).
+T022, formal T127 comparison and production rollout remain open.

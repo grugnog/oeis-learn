@@ -2,14 +2,16 @@
 
 ## Status on 2026-12-28
 
-**Keep the workstation on format 6.** On [one synthetic block of 40,100 events](#one-block-of-40100-events),
-compact SQLite cut first-image discovery storage by **16.2%** versus
-format 6. SQLite with sharded Parquet saved **10.2%**. The hybrid's
-smaller working database gave it a **2.6% smaller total installation**
-than compact SQLite after two saves. SQLite had faster historical review
-and lower median donor latency. Neither layout has met the full storage,
-timing and recovery requirements. Preserve the stopped original, its
-complete dependencies and producer for rollback.
+**Keep the workstation on format 6.** Prefer SQLite with immutable
+Parquet history for further investigation. In the [larger real sample](#reconciliation-of-the-two-workstation-reviews),
+the hybrid used **41.5% less discovery space** and **19.1% less installed
+space after two saves** than compact SQLite. On 401,000 synthetic events
+with only 64 results, SQLite used less discovery space. Even there, the
+hybrid saved 2.6% across the installation. SQLite had faster review and
+lower median donor latency. Keep both controls until the remaining
+[capacity](capacity.md#phase-15--sensitivity-to-reuse-in-the-stopped-archive),
+timing and recovery questions are resolved. Preserve the stopped original,
+its complete dependencies and producer for rollback.
 
 On [matched CPU imports](import.md#matched-releases), the shared
 changes at `77ad3ef9` reduced wall time through independent restore
@@ -17,8 +19,9 @@ by **22–28%** versus the preceding implementation of each layout.
 The benefit persisted with both orders on disposable cuts. It does
 not predict training throughput. Keep [one checker](import.md#checker-count)
 for the direct comparisons. The [held-out rehearsal](validation.md#held-out-storage-samples)
-validated the sampling and reporting procedure. The operator's
-401,000-event comparison uses the earlier build.
+validated the sampling and reporting procedure. The 401,000-event
+comparison used the earlier build. See the [local verification changes](#what-migration-verifies)
+for the next set of comparisons.
 
 Reuse matters. The [earlier synthetic direct imports](capacity.md#direct-references-and-exact-template-keys) cut
 candidate discovery bytes by 55–58% on the 9,049-event sample. Relative
@@ -777,9 +780,10 @@ the original producer. Before scaling, check the capacity model on
 representative cuts. The [401,000-event preflight](capacity.md#large-source-preflight)
 and [installed cuts through 40,100](capacity.md#one-block-of-40100-events)
 did not establish a safe installation margin on the original volume.
-Both full fixture installations and held-out cuts still need
-measurements through the next save. Absolute time through
-first cold restore remains unknown. T082 requires a separate decision.
+Both full fixture installations and the held-out cuts now include the
+next save. Neither provides a peak upper bound for the entire archive.
+Absolute time through first cold restore remains unknown. T082 requires
+a separate decision.
 
 ## Phase 15 — Workstation evidence and CPU protocol
 
@@ -851,3 +855,263 @@ uncontrolled. Run in both orders on an otherwise idle executor, isolate
 profiles from timing, collect CPU and wall time, and repeat close calls.
 Count training requests separately. Do not convert diagnostic medians
 into release confidence bounds.
+
+### What migration verifies
+
+Profiled the source comparison and stage reconstruction separately
+with Python's call profiler. The probes ran outside the timing panel
+on the control and the development version of the same code. Counts
+include the underlying Python encoder and SHA-256 constructor, so they
+include other work in those passes too.
+
+| Input and pass | JSON encodings, before → after | SHA-256 calls, before → after | Binding identity calls, before → after |
+| --- | ---: | ---: | ---: |
+| 640 SQLite, publication | 18,371 → 17,731 | 2,699 → 2,064 | 1,280 → 704 |
+| 640 hybrid, publication | 18,376 → 17,736 | 2,694 → 2,059 | 1,280 → 704 |
+| 640 hybrid, stage | 1,925 → 1,925 | 1,281 → 646 | 0 → 0 |
+| 1,069 hybrid, publication | 33,927 → 32,858 | 5,354 → 4,294 | 2,138 → 2,138 |
+| 1,069 hybrid, stage | 3,216 → 3,216 | 2,139 → 1,079 | 0 → 0 |
+
+The canonical record already contains its key and input data. Compare
+the entire source pair including the field boundary against those bytes.
+Re-encoding the copied pair separately was redundant. Ordinary Python
+equality would miss changes such as false versus zero. Hash each verified
+guest object once per block and check the digest claimed by **each** row.
+The stage still decodes all groups and reconstructs the ordered chain.
+
+On each format-6 pass, remember at most 128 successful executable checks
+by exact structure, assignment, WASM and literals. Large inputs bypass
+that cache. In the 130-event regression test this requires 64 native
+reconstructions on each independent pass. A changed assignment on the
+65th event fails. Use a separate binding cache during publication
+verification. Every prepared record still gets its own validation. No
+result from preparing the stage can approve that stage.
+
+### Interrupted migration and recovery
+
+The [fault tests](../../tests/test_installed_evidence.py) interrupt the
+same preview after the first commit, inside the last shard, after sync,
+after rename, after indexing and after the final commit. The first six
+events stay committed. Only the uncommitted three can repeat. The final
+resume needs no qualification. The test damages private orphan files
+between retries and checks both database cuts and the unchanged prefix.
+
+Found a gap on apply retries. A changed group number in the private
+installation could survive if the outer checkpoint was resealed. An
+identical rollback file could also be a hard link to the original.
+On retry, require independent retained files and check the destination's
+own generation, roots, learner continuation, evidence inventory and
+ordered blocks against the approval. This additional full evidence
+read is confined to retrying a private or already published installation.
+The normal install still requires a fresh-process restore before rename.
+
+After relocation, each recovery stands alone. Two damaged generations
+cannot be combined to form a usable one. Losing the newest one permits
+fallback to the older complete pair, then saving generation three with
+generation one as its parent. The original rollback still opens with
+unchanged evidence. These checks cover small disposable copies. They
+leave [production readiness](quickstart.md#before-scheduling-a-full-migration)
+open.
+
+### How often training reads history
+
+The [CPU replay](quickstart.md#count-historical-reads-during-training)
+uses actual fitting, evaluation and learning with fixed batches of
+worker replies. The fixture has 32 historical events, a verified donor,
+near misses and a restored job. It deliberately exercises reuse on a
+small support set. Patching the read boundaries happens only in the
+probe. It counts logical requests, including nested ones, independent
+of whether their pages were in memory.
+
+| 16 pages, per layout | Transfer enabled | Transfer disabled |
+| --- | ---: | ---: |
+| Submissions | 376 | 376 |
+| Model / independent / edits / transfers | 127 / 127 / 97 / 25 | 127 / 127 / 122 / 0 |
+| Fit worker replies / fits | 549 / 264 | 549 / 258 |
+| New verdicts / new eligible | 72 / 6 | 108 / 9 |
+| Optimizer steps / saves | 17 / 2 | 17 / 2 |
+| Donor requests / distinct | 23 / 6 | 0 / 0 |
+| Nested historical selections / distinct | 13 / 3 | 0 / 0 |
+
+With transfer, 23 refits used a donor and two transfers were mutations.
+There were 61.2 donor requests per thousand submissions, of which 34.6
+per thousand needed historical selection. All were in editing. Neither
+updates nor saves issued these requests. No live page, receipt, full
+verification or review queries crossed the instrumented boundaries.
+After restoring each layout, separate cold and warm probes included
+four donors, four receipt requests, four reviews and a page with a
+duplicate and reversed ordinals. Each policy matched across layouts
+on ordered requests and answers, fits, checkpoints, roots and next
+learner proof. The policy difference is a control for access patterns.
+No learning or training throughput decision follows from 16 pages.
+
+### Repeating the installed comparisons
+
+Use the [input and pilot instructions](import.md#inputs-and-controls)
+with separate installed wheels at `3bea6980` and `bd32f0a3`. Add
+`(2048, "balanced")` to the frozen inputs. Set `measure_phases=True`
+in both pilots. Preload Torch Dynamo and, for the hybrid, PyArrow
+Parquet before starting the clocks. For the 640 and 1,069 cuts run
+both builds on each layout, then reverse the entire order. On 2,048
+run the new wheel on SQLite, then the hybrid with `shard_groups`
+set to 2, 8 and 32. Reverse those four runs too. Compare complete
+`work` objects per cut with the original control and check that the
+two recovery images have no shared files. Record the installed
+inventories separately from stage and timing. Independent destination
+names and saved timestamps can move SQLite page boundaries.
+
+### Shard size on 2,048 balanced events
+
+Both orders used the same 16 groups of 128 events. The 32-group limit
+produced one half-full shard. The installation test measures one initial
+copy and two separate saves by the second inventory. The tables give
+allocated KiB (1,024 bytes), with ranges where the two observations
+differ. Discovery includes the first image and its required shards.
+Recovery is included in the installation, which excludes the stage.
+
+| Layout and groups per commit | First shard count | Shards KiB | Discovery KiB | Two recoveries KiB | Installed after save KiB | Longest commit s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SQLite 2 | 0 | 0 | 9,380 | 25,756 | 47,464–47,468 | 1.95 |
+| Hybrid 2 | 8 | 512 | 7,388 | 21,768–21,772 | 40,972–40,980 | 2.46 |
+| Hybrid 8 | 2 | 500 | 7,372–7,376 | 21,740–21,748 | 40,940–40,956 | 8.28 |
+| Hybrid 32 | 1 | 496 | 7,372 | 21,736 | 40,936–40,940 | 13.40 |
+
+Time through installation includes the fresh-process restore. The
+CPU column measures the parent during that same interval and excludes
+the separate process. Reopen is a later in-process operation. Report
+the median of the two observations for each operation, pooling the
+50 requests per run for points, donors and receipts and the eight
+64-ordinal requests per run for pages. All times below are wall
+milliseconds except the two seconds columns.
+
+| Layout | Install incl. preview s | Parent CPU s | Reopen | Save | Replay | Export | Review | Point | Page | Receipt | Donor |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| SQLite 2 | 29.91 | 24.63 | 430 | 262 | 575 | 1,835 | 991 | 0.97 | 60.98 | 0.58 | 0.55 |
+| Hybrid 2 | 29.90 | 24.73 | 381 | 236 | 512 | 1,769 | 1,494 | 2.31 | 77.18 | 0.65 | 0.81 |
+| Hybrid 8 | 30.46 | 25.25 | 385 | 258 | 588 | 1,577 | 1,755 | 2.32 | 81.10 | 0.69 | 0.96 |
+| Hybrid 32 | 30.70 | 23.95 | 434 | 258 | 588 | 1,690 | 1,626 | 2.34 | 81.63 | 0.65 | 0.88 |
+
+A larger file reduces the number of directory entries, opens and
+replicas. The 8-group limit saved 12 KiB in the shards. Raising it
+to 32 saved another 4 KiB. Review and random lookup still favored
+SQLite. The few percentage points separating installation times here
+do not resolve a winner. The rollback cost of an interruption grows
+with uncommitted work. At full packing, two, eight or 32 groups per
+shard require at least 117,073, 29,269 or 7,318 files for the census
+per recovery image. Byte limits can force earlier boundaries. Retain
+two groups for comparisons with existing studies and leave the staged
+importer's eight-group default unchanged. Neither the cost of that
+many files nor a complete 32-group commit was measured here.
+
+### Donor cache economics
+
+Keep the selection projection in each authenticated hybrid reader, up to
+32 groups and 4 MiB of Arrow buffers. There is no second durable index.
+A file eviction or replacement drops all its projections. Every request
+still checks file identity, sizes, indexed row, proposal and binding.
+Restore a fresh history before returning it. The tests cover mutation,
+damaged slots, replacement, eviction and a projection over budget.
+The byte cap excludes Python bookkeeping and the pre-existing reader
+and review caches. Oversized projections remain readable.
+
+Isolated the effect on the new build with the same 1,069 installed
+choices, five files, two groups per file, seed 10073 and 192 random
+donors (182 distinct). Hash requests and returned parents outside
+the clocks. Start a fresh archive session per arm. For the first pass,
+close the reader's group cache before each request. SQLite has no
+equivalent Arrow state to clear. Leave the operating system and
+SQLite page caches alone. Run a warm-up pass and repeat the same
+requests. Compare SQLite, the hybrid with the projection budget set
+to zero, the normal hybrid and each hybrid with only one open file.
+Repeat the entire order reversed, then do both directions again.
+The zero budget and single file are test overrides in the private
+process. No tuning flags were added to training.
+
+| 768 requests per pass | First pass median µs | Repeat median µs | Repeat p95 µs | Repeat CPU median µs |
+| --- | ---: | ---: | ---: | ---: |
+| Compact SQLite | 460 | 460 | 995 | 462 |
+| Hybrid, selective reads | 1,415 | 1,015 | 1,621 | 1,018 |
+| Hybrid with reuse | 1,400 | 674 | 1,182 | 678 |
+| One file, selective reads | 1,349 | 1,310 | 1,990 | 1,314 |
+| One file with reuse | 1,370 | 1,474 | 3,088 | 1,477 |
+
+The ordinary reader retained 234,281 bytes. Each of its four repeat
+medians improved, with a 34% reduction in the pooled median. The
+first-read cost barely changed. SQLite is still faster. With forced
+eviction the median regressed 13%, and the tail moved more. The
+preceding warm-up pass in that same test gave a much smaller difference
+(1,337 vs 1,347 µs). Memory reuse is sensitive to locality.
+
+A follow-up kept the normal eight-file reader and built 67 shards from
+the same choices by using groups of eight rows for this diagnostic
+only. The same request and answer digest matched every arm. Three
+cached / uncached / uncached / cached sequences gave 1,152 calls per
+condition per pass. Repeat medians were 1,351 vs 1,338 µs, p95
+2,086 vs 2,049 µs. CPU medians were 1,354 vs 1,342 µs. Three of six
+paired repeat medians favored each setting. This small difference
+does not establish an advantage with little reuse. The smaller groups
+also change the amount of data read per miss. Keep the bounded
+projection for repeated donors. Avoid paying a second persistent
+SQLite storage and consistency cost for every occurrence.
+
+### Import and verification timings
+
+Isolated the 32 runs from builds, other tests and profiles. Use the
+[previous pilot](import.md#inputs-and-controls) environment with one
+checker and the four-core quota. No comparisons were discarded. After
+the slow 21.64 s control run, repeated both 1,069-event layout pairs
+in both orders. These totals are medians across runs within each
+build. The preview and install wall clocks are added **within** each
+run before taking the median. Parent CPU excludes subprocess time.
+Verification and stage reconstruction are included in the totals.
+
+| Events and layout | Pairs | Verify s, old → new | Restore stage s | Through installation s | Parent CPU s | Wall reduction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 640 SQLite | 2 | 3.16 → 2.70 | 0.69 → 0.70 | 13.23 → 12.50 | 8.74 → 8.03 | 5.5% |
+| 640 hybrid | 2 | 3.29 → 2.28 | 0.80 → 0.64 | 14.28 → 12.13 | 9.77 → 8.00 | 15.1% |
+| 1,069 SQLite | 4 | 3.93 → 3.95 | 0.97 → 0.82 | 18.82 → 17.70 | 13.90 → 12.85 | 6.0% |
+| 1,069 hybrid | 4 | 4.06 → 3.59 | 1.03 → 0.81 | 18.53 → 17.28 | 13.48 → 12.48 | 6.8% |
+
+All work matched within each input (8, 16 and 8 runs respectively).
+The 640-event hybrid improved by 14.6% and 15.6%. On 1,069 hybrid
+events the baseline spanned 18.42–21.64 s and the candidate 16.67–18.49 s.
+Individual changes were −8.1%, −23.0%, +0.4% and −5.4%. SQLite improved
+by 2.8–11.3% across the four pairs while its median verification alone
+was slightly slower. Do not transfer any of these percentages to the
+[workstation forecast](capacity.md#phase-15--sensitivity-to-reuse-in-the-stopped-archive).
+
+During the installed trials the five virtual CPUs recorded 2.27–8.96 s
+of aggregate steal time per run. The slow hybrid control observed
+6.60 s compared with 2.79 s on its candidate. The counters cover all
+virtual CPUs and cannot attribute a delay to a specific process. The
+parent spent 0.029–0.153 s runnable but waiting for a CPU. The cgroup
+was throttled once for 0.070 s across the 32 runs. The full process,
+including startup, restore and filesystem activity, remains variable.
+
+### Local validation and decision
+
+The installed Linux release wheel at `bd32f0a3` passed all 1,397
+non-HIP Python checks (1,346 parallel, 45 serial, one offline compile
+and five interpreted kernel tests), 136 Rust workspace tests and
+26 tests with PyO3. The four scoping probes, CLI smoke tests and
+installed guest outside the checkout passed. The serial group included
+the 8,193-job interruption and repair exercise. The offline compile
+warned that Triton defaults to floating-point fusion. Workspace
+`cargo fmt --all -- --check` reports the same six unchanged Rust files
+as `3bea6980`. Its output matched after normalizing checkout paths.
+No Rust source changed. The patch passed `git diff --check`.
+
+Both 16-page policies on the release wheel reproduced the earlier
+CPU replay on the pre-change application at `77ad3ef9`. Within each
+build the layouts agreed on all raw fingerprints. Across builds only
+the saved snapshots' fingerprints differed. Recomputing the two
+snapshots and restored-state digests in memory with the prior producer
+revision in metadata reproduced all the earlier values for each policy.
+No saved data or production checks were changed for this diagnostic.
+
+Continue with sharded history as the leading candidate and compact
+SQLite as the control. Keep the existing producer and defaults.
+Production timing, capacity, the operator's recovery rehearsal and
+approval remain separate. This phase used prior workstation results
+and disposable local CPU copies only. It did not run a new workstation
+study, convert the production save or qualify either layout for release.
