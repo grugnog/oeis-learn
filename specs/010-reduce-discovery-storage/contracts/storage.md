@@ -17,8 +17,12 @@ working state, Parquet history, one checker, 128 rows per group and eight
 groups per shard. The preflight lock covers the entire scan. Its local
 pin record and aggregate upload cannot authorize installation.
 
-Only the explicit preparation operation may create or resume the
-private build. A repeated preparation on a sealed stage verifies its
+An explicit [guarded start](../quickstart.md#guarded-preparation)
+may create the private build under the same lock after checking the reviewed
+rehearsal fingerprint, integrity, sample coverage, blockers and projected
+space through the next save. Ordinary preflight stays read-only even on
+success. Only explicit preparation using the original directory can
+resume the build. A repeated preparation on a sealed stage verifies its
 report, inputs and entire inventory without running the installer.
 Only an explicit apply with the reviewed digest may install. A fresh
 process validates the private install before publication at the new

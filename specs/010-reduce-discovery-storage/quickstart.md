@@ -2,7 +2,8 @@
 
 ## Current command map
 
-The next workstation step is **read-only preflight**. Keep the
+Choose **read-only preflight** for inspection or [guarded preparation](#guarded-preparation)
+to authorize a private build against a reviewed rehearsal. Keep the
 [401,000-event study and both earlier workstation samples](results.md#reconciliation-of-the-two-workstation-reviews)
 and the [third rehearsal](results.md#phase-17--layout-selection-from-the-third-workstation-cut).
 Earlier commands remain here for reproduction. Local development needs no training save.
@@ -49,10 +50,50 @@ training growth and duration uncertainty. Review the
 Unknown capacity, especially for a population outside the measured
 reuse range, needs a decision. A completed scan confers no approval.
 
+### Guarded preparation
+
+With training stopped, use the same checkout, inputs, backup and volume
+requirements as above. This alternative includes preflight in a fresh workspace.
+
+```bash
+git pull --ff-only && ./scripts/migrate-storage.sh --prepare-if-ready "$REHEARSAL_SHA256"
+```
+
+Use the fingerprint of the reviewed rehearsal. To reproduce it from the
+original rehearsal archive, set `REVIEW` to that ZIP and run
+
+```bash
+REHEARSAL_SHA256=$(python3 - "$REVIEW" <<'PY'
+import hashlib, json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    data = json.loads(z.read("comparison/storage.json"))
+    row = data["samples"]["spread"]
+    assert data["matched"] and row["publication"] == data["samples"]["reuse"]["publication"]
+    identity = {key: row[key] for key in ("publication", "population")}
+    print(hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
+PY
+)
+```
+
+The command checks the publication, event, result and template counts,
+rollback, learner and inventory sizes, source integrity, outstanding work
+and sampled history and layouts. It requires the stress projection through
+the next save to fit after reserve on each writing device, including a live
+space recheck. It checks available inodes for the projected shards where
+the filesystem reports a limit. This explicitly accepts remaining forecast
+uncertainty. The stress case is an estimate and capacity may still be
+`unknown`. Live space checks continue during the build.
+
+On refusal inspect the printed log and `review.zip`. On success keep the
+printed workspace as `WORK`. The command stops at an inactive stage.
+After an interruption following clearance, resume with
+`./scripts/migrate-storage.sh --prepare "$WORK"` on the same checkout.
+Running the guarded command again creates a different workspace.
+
 ### Later operator decisions
 
-**Stop after preflight.** The following operations are documented for
-future authorization. Do not chain them to the command above.
+Do not chain commands on preflight exit status. After a successful
+guarded build, proceed to review in step 2.
 
 1. After [the remaining checks](#before-scheduling-a-full-migration) and
    separate authorization, `./scripts/migrate-storage.sh --prepare "$WORK"`

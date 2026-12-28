@@ -573,7 +573,9 @@ For the stopped format-6 workstation save, use the
 with `./scripts/migrate-storage.sh --preflight`. It checks the source,
 catalog and capacity for SQLite working state with sharded Parquet
 history. Keep the original, producer and independent backup intact.
-Staging and installation require separate decisions. Do not chain
+For a reviewed rehearsal, [guarded preparation](specs/010-reduce-discovery-storage/quickstart.md#guarded-preparation)
+can start a private build after the checks pass. Installation always
+requires a separate decision. Do not chain
 conversions through an intermediate archive.
 
 Use [preview and migration](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore)

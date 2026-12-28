@@ -823,3 +823,13 @@ Workstation observations and authorization of T082 remain separate.
 See the [installed validation](validation.md#phase-17--operator-boundary),
 [updated free-space scenarios](capacity.md#operator-update-after-cleanup)
 and [read-only handoff](quickstart.md#read-only-format-6-preflight).
+
+### Phase 17 follow-up — Guarded start
+
+- [X] T222 [US1, US2] Add an explicit opt-in command for preparation immediately after preflight. Bind it to the reviewed rehearsal fingerprint and census. Check current integrity, blockers, sampled coverage, devices and the stress margin through the next save after reserve before creating the stage. Keep read-only preflight, resumability and manual installation separate. Test pass and refusal paths with disposable inputs and record the operator contract. No workstation action from the development environment.
+
+The operator and capacity suites passed on disposable CPU inputs (51 tests).
+They cover the independent rehearsal fingerprint, changed inputs, a live space
+drop, projected shortfall, blockers, incomplete history or layouts, inode
+pressure, restart, inspection and explicit installation. The opt-in command
+ends at the inactive stage. The workstation run remains an operator action.
