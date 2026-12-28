@@ -51,7 +51,7 @@ If the solver sets `b = 0` in `a * n + b`, the [simplifier](crates/oeis-core/src
 
 The learner [simplifies each fitted program](src/oeis_learn/rewrite.py) and independently checks the selected executable against each matching sequence. New programs start with 16 million fuel per input and a 64 MiB memory limit. Replay and pending admissions retain the limits recorded for their executables.
 
-The current discovery path uses `typed-rewrite/v6`. It can remove a redundant assignment after the same calculation succeeded on every path, remove unused control and boolean locals in loops, and omit a round trip through a control value when both bounds are proven. It also skips a redundant literal pass. New runs use universal matching with background review off. Use the [migration procedure](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore) for a stopped older save.
+The current discovery path uses `typed-rewrite/v6`. It can remove a redundant assignment after the same calculation succeeded on every path, remove unused control and boolean locals in loops, and omit a round trip through a control value when both bounds are proven. It also skips a redundant literal pass. New runs use universal matching with background review off. Use the [direct migration procedure](#format-boundary) for a stopped older save.
 
 See [Track and replay simplifier failures](#track-and-replay-simplifier-failures) to inspect a comparison.
 
@@ -208,9 +208,9 @@ missing sources or free space, then repeat the run with
 `--drain --retry-verification`. A retry covers the jobs suspended when
 the pass began. Further suspensions remain visible for the next decision.
 
-Use [drain and recovery](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore)
-to finish pending checks before migration, retry repaired inputs or raise
-the verification fuel budget.
+Use the producing revision to finish outstanding checks before
+[migration](#format-boundary). Recheck the publication and take a fresh
+backup after any drain that saves new work.
 
 ### Profiling a stopped run
 
@@ -552,7 +552,7 @@ discoveries in the current epoch, excluding migration and review catch-up.
 
 The selected workstation uses `~/oeis-state/` as its backup root. Stop training
 cleanly before copying it. Current runs store the working database in
-`current.sqlite`, paired saves and shared historical ranges in `recovery/`,
+`current.sqlite`, paired saves and indexed historical packs in `recovery/`,
 index inputs in `prompts/` and review controls in `requests.sqlite`.
 Preserve the whole stopped directory, including `recovery/pages/`.
 `cache.sqlite` and `executions.sqlite` are disposable. Progress logs go in
@@ -560,7 +560,11 @@ Preserve the whole stopped directory, including `recovery/pages/`.
 
 The optional `attempt-samples/` directory contains private diagnostic
 examples. Only visible inputs are sampled, at most once per solver and
-failure reason per minute, within a shared 1 MiB budget per UTC hour.
+failure reason per UTC minute, including restarts on the same state.
+All lifetimes share a 1 MiB budget per UTC hour. Each sweep checks the
+current hour and up to eight due buckets. A changed file, an uncertain
+clock or an oversized directory can defer cleanup. The writer reports
+the backlog and training can continue.
 Each example keeps its original expiry when you change the setting.
 Cleanup runs while the writer is active. Disabling collection leaves
 durable counts, replay and checkpoints intact. You can omit this
@@ -578,26 +582,37 @@ can start a private build after the checks pass. Installation always
 requires a separate decision. Do not chain
 conversions through an intermediate archive.
 
-Use [preview and migration](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore)
-on a stopped format-6 source with its matching catalog. Keep the source,
-its history, model files and producing version for rollback. Use that
-version for old reports, bit-ranking queries, preserved model digests and
-cold evidence. The current reader never resumes a format-6 run in place.
-See the [older revision guide](specs/004-harden-discovery/quickstart.md#historical-revisions)
-for earlier layouts.
+A blocked scan may list optional legacy loop probes. Inspect the waiting
+and dispatched counts. If you choose to retire **only** the authenticated
+sampling work, put `--retire-loop-probes` before `--preflight` or
+`--prepare-if-ready`. Pending comparisons, genuine checks and malformed
+records still require attention. Changing this decision requires a new
+preflight. Keep the original, all checkpoints, history, catalogs, matching
+reader and independent backup until a separate cutover decision.
 
-Before a large rebuild, run `oeis-learn migrate --estimate` with the same
-`--state`, `--catalog`, `--destination` and optional `--stage` paths.
-Review [device limits and uncertainties](specs/010-reduce-discovery-storage/capacity.md)
-for conversion, the next save and training separately. The diagnostic
-does not stage or approve anything. A blocked activation lists work to
-drain or cancel before retrying. Use `--reserve-bytes N` to increase
-the minimum protected space per device.
+For local operation, use the same staged workflow for a fresh current
+run or a later catalog activation. Choose the paths once. `--stage` must be a private
+sibling on the destination filesystem. Use the installed `storage` extra
+for Parquet. The workstation image includes it. SQLite-only operation
+needs no Arrow dependency.
 
-For a large archive, pass `--stage PATH` to both `migrate --preview` and
-`migrate --apply DIGEST` to reuse the reviewed rebuild. Choose a fresh
-private sibling of the destination on the same filesystem. Keep the stage
-through any retries. Without it, apply repeats preparation. Read the JSON
-report on stdout and watch phases, event counts and copy progress on stderr
-(`--no-progress` disables these). Use `--workers 1` to cap proof checks at
-one process. Review a fresh preview after changing builds or staging mode.
+```bash
+args=(--state "$OLD" --catalog "$CATALOG" --destination "$NEW" --stage "$STAGE" --layout parquet --workers 1)
+oeis-learn migrate "${args[@]}" --estimate
+oeis-learn migrate "${args[@]}" --preview
+```
+
+Inspect the estimates, the preview digest, the membership changes and any
+blockers. Resume an interrupted private preview with the same options and
+`--preview --resume`. After a separate decision, `--apply "$REVIEWED_DIGEST"`
+uses the sealed stage. Keep both on the same build. Progress goes to stderr.
+Review [storage estimates and uncertainty](specs/010-reduce-discovery-storage/capacity.md)
+and the [complete restart procedure](specs/010-reduce-discovery-storage/quickstart.md#later-operator-decisions).
+
+Use `oeis-learn history --state "$NEW"` to authenticate the original
+epochs and locate the producing readers. Preserve the matching external
+catalog separately. For a stopped save, `oeis-learn cleanup --state "$NEW"`
+inspects reclaimable recovery files. Add `--apply` to remove only verified,
+unreferenced files. Use `oeis-learn repack --state "$NEW" --destination "$COPY"`
+to build an independent copy. Check its page sizes, skipped images and
+required catalog before use.

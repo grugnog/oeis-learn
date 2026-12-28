@@ -562,3 +562,39 @@ test case that behaves as expected passes its control check.
 Report the outcome separately for diagnostics, conversion, live writes,
 caches and recovery. Include remaining growth from unique evidence and
 a measured disk horizon at observed throughput.
+
+## Inspectable private receipts
+
+The direct-cut and release readers in `scripts.compare_storage` check
+both the ledger and adjacent documents named `<sha256>.json`. Hash the
+file bytes. Use ordinary files without duplicate keys. The executable
+examples are `_bind_cut`, `direct_case` and `direct_release` in
+`tests/test_storage_comparison.py`. Keep private files off the branch.
+
+For a direct cut, `target.build` pins the importer. Each `evidence`
+reference repeats its own `kind`, `source_inventory`, `target_root` and
+`build`. Supply these independent records.
+
+| Name | What to reconcile |
+| --- | --- |
+| `source`, `target` | Zero-event baselines on the corresponding layouts and revisions. File roles, hashes and measured allocations must sum to each fixed cost. |
+| `manifest` | Complete installed files and layout. Shards in file order must cover every ordinal exactly once, starting at one. Include hash, first ordinal and positive count. |
+| `exports` | Both order digests, event count and independent decision digest. |
+| `peaks` | Observations on each device through installation, cold restore and next save. |
+| `facts` | For extra facts only, provide the complete list, decision digest, encoding and attribution digests, and method `objects` or `paired_sizing`. Zero facts gives zero allowance. |
+
+Bind each direct, recovery, order and rollback proof to its purpose, the
+complete inventory, build and verified outcome. Record verified proofs,
+uncertainty, findings, review of raw increases and verification of any
+nonzero attribution. A changed fixed cost without new evidence cannot
+turn a loss into a win.
+
+For every release gate include workload digest `work`, `raw` document
+digests and `outcomes` for every key in `GATE_RESULTS[gate]`. Use finite
+measurements or proof digests. Each raw document repeats the study,
+build, gate and work and includes nonempty observation records covering
+the outcomes. Include provenance, limits, uncertainty, exclusions and
+unresolved findings. Preserve each order, prior attempts, mature read
+samples and the retention checks for parity and portable recovery.
+Completeness alone cannot decide attribution, explain a loss or approve
+rollout. Review the underlying private material.

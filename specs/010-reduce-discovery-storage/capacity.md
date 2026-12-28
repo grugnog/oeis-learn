@@ -1,5 +1,11 @@
 # Stopped storage diagnostic
 
+> **Current decision after convergence.** Prepare a direct format-6 copy with
+> SQLite and sharded Parquet, one checker, 128 rows per group and eight groups
+> per shard. T022, T127 and the full migration gates remain open.
+> See the [evidence and limits](convergence.md#decision-record) before using
+> older commands or estimates below.
+
 The production source is the stopped **Spec 007 format-6** publication.
 Use the [workstation recalibration](#phase-17--workstation-recalibration)
 for the compact SQLite and sharded layouts. The command below

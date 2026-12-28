@@ -18,8 +18,9 @@ git pull --ff-only && ./scripts/migrate-storage.sh --preflight
 ```
 
 Allow **10–25 minutes** for planning, plus image setup if needed. This
-is an estimate. The original authentication took minutes. The new
-command scans about 65.6 GiB of rollback assets, 30 million event
+is an estimate. The original authentication took minutes. One earlier scan took 314 seconds. It covered
+65.6 GiB at the old rollback boundary. The current scan includes prior
+scoring assets and also checks 30 million event
 memberships, the training seal, 34.8 million template keys and catalog
 dependencies. The private rehearsal authenticated small copies. Its
 capture time cannot predict the full scan. Slow catalog or foreign key
@@ -49,6 +50,23 @@ training growth and duration uncertainty. Review the
 [asset and sharing assumptions](capacity.md#phase-17--workstation-recalibration).
 Unknown capacity, especially for a population outside the measured
 reuse range, needs a decision. A completed scan confers no approval.
+
+### Legacy loop probes
+
+The earlier scan stopped on 107 optional sampling probes. It did not
+separate dispatched from waiting records. The current read-only scan
+reports both counts, live and consumed entries, and a digest. Check the
+decision in `capacity.loop_probes`. A dispatched sampler has no pending
+qualification owner. A retired sampler contributes no fabricated success.
+The original training membership and historical loop pool stay readable.
+
+To opt in during the fresh scan, use
+`./scripts/migrate-storage.sh --retire-loop-probes --preflight`.
+For a guarded start, put the same option **before** `--prepare-if-ready`.
+Declining leaves outstanding samplers blocked. Unknown records, comparisons
+and required checks cannot be retired. If draining changes the stopped
+save, renew the rehearsal and start with new pins. Do not reuse an earlier
+workspace with another build or a different retirement decision.
 
 ### Guarded preparation
 
@@ -90,10 +108,30 @@ After an interruption following clearance, resume with
 `./scripts/migrate-storage.sh --prepare "$WORK"` on the same checkout.
 Running the guarded command again creates a different workspace.
 
+A single checker handles the selected path. Python controls the pipeline,
+uses native checking and ordered publication, and performs columnar I/O.
+The staged CLI also defaults to one. Setting two workers explicitly in
+the generic CLI adds serialization and a second catalog mapping. See [the worker comparison](convergence.md#checker-count).
+For progress using real measured intervals, follow the [forecast guide](forecasts.md).
+The stage includes an authenticated `membership-changes.jsonl.gz` with
+one row for each gained, lost or changed key and a digest of decompressed
+JSON lines in `preview.json`. Training slots, donor entries, supported
+assignments, the selected assignment and held-out credit inputs are
+separate counts. A missing producer winner snapshot is reported as unknown.
+
 ### Later operator decisions
 
 Do not chain commands on preflight exit status. After a successful
 guarded build, proceed to review in step 2.
+
+Look at `status.json` in `review.zip` after a handled failure. The
+command hint never grants authority. Without a pins file, start a fresh
+preflight. With pins, a repeated preparation validates its own committed
+cut, including a completed sort and exact keys. A sealed stage may coexist
+with private scratch after interruption. Keep both until inspection.
+With a private installation, retry only the previously authorized apply
+with its original digest. If the destination has advanced, preserve it
+and inspect its current head. A hard kill can preclude a status update.
 
 1. After [the remaining checks](#before-scheduling-a-full-migration) and
    separate authorization, `./scripts/migrate-storage.sh --prepare "$WORK"`
@@ -607,8 +645,8 @@ python -m pytest -q -n 0 \
   tests/test_random_proposals.py tests/test_storage_comparison.py tests/test_storage_diagnosis.py
 ```
 
-Use the [existing preview and install exercise](../008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore)
-only as an independent control on bounded format-6 fixtures. Record the
+Use the disposable expanded oracle only for the historical controls.
+Use the staged procedure below for all new deployments. Record the
 source manifest, logical decisions, stage, bytes, device peaks and fresh
 restore. Start each candidate separately from the same format-6 input.
 Never give it the control output, a v1 stage or a previous approval.

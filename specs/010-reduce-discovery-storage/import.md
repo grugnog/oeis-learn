@@ -1,5 +1,29 @@
 # Direct format-6 evidence experiments
 
+> **Current decision after convergence.** Prepare a direct format-6 copy with
+> SQLite and sharded Parquet, one checker, 128 rows per group and eight groups
+> per shard. T022, T127 and the full migration gates remain open.
+> See the [evidence and limits](convergence.md#decision-record) before using
+> older commands or estimates below.
+
+## Current preparation architecture
+
+Python owns the stopped-input lifecycle, ordered batch dispatch, canonical
+records, PyArrow I/O and reconciliation. Rust authenticates source tables
+and admission order, pages the archive, runs native checks and commits
+and verifies typed publication ranges. The independent pass also decodes
+evidence in Python. A second checker is a separate process. It can overlap
+proof work, but introduces serialization, another catalog mapping and
+ordered waits. Both the staged CLI and guarded launcher use one checker by
+default. Only the generic CLI accepts an explicit worker count. The older
+two-worker threshold at 4,096 applies to the expanded control alone.
+In eight isolated two-shard previews at `7a317d01`, median wall time was
+27.25 s with one checker and 27.35 s with two. Two checkers used 43%
+more CPU time. All shard digests agreed. Keep one for the operator and
+leave full-catalog skew open.
+See the [updated comparison](convergence.md#isolated-two-shard-check) and
+[remaining release decisions](convergence.md#release-boundary-and-cleanup).
+
 ## Scope and decision
 
 Keep the format-6 archive and its producing reader. The initial trials

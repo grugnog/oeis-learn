@@ -1,9 +1,29 @@
 # Implementation Plan — Reduce discovery storage
 
+> **Current decision after convergence.** Prepare a direct format-6 copy with
+> SQLite and sharded Parquet, one checker, 128 rows per group and eight groups
+> per shard. T022, T127 and the full migration gates remain open.
+> See the [evidence and limits](convergence.md#decision-record) before using
+> older commands or estimates below.
+
 **Branch** `010-reduce-discovery-storage` · **Updated** 2026-12-28 · [Specification](spec.md)
 
 **Input** [Workstation observations and code review](research.md) against
 [merged main](https://github.com/grugnog/oeis-learn/tree/14ddde5e363f8194d209e4d03cd57ccc47c42614).
+
+## Current preparation architecture
+
+Python owns the stopped-input lifecycle, ordered batch dispatch, canonical
+records, PyArrow I/O and reconciliation. Rust authenticates source tables
+and admission order, pages the archive, runs native checks and commits
+and verifies typed publication ranges. The independent pass also decodes
+evidence in Python. A second checker is a separate process. It can overlap
+proof work, but introduces serialization, another catalog mapping and
+ordered waits. Both the staged CLI and guarded launcher use one checker by
+default. Only the generic CLI accepts an explicit worker count. The older
+two-worker threshold at 4,096 applies to the expanded control alone.
+See the [updated comparison](convergence.md#checker-count) and
+[remaining release decisions](convergence.md#release-boundary-and-cleanup).
 
 ## Summary
 

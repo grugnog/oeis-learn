@@ -1,5 +1,11 @@
 # Storage decision record
 
+> **Current decision after convergence.** Prepare a direct format-6 copy with
+> SQLite and sharded Parquet, one checker, 128 rows per group and eight groups
+> per shard. T022, T127 and the full migration gates remain open.
+> See the [evidence and limits](convergence.md#decision-record) before using
+> older commands or estimates below.
+
 ## Status on 2026-12-28
 
 **Keep the workstation on format 6.** Select SQLite with immutable
@@ -812,7 +818,8 @@ Neither measures sustained training. They predate the changes below.
 | 862 spread | 6,696,960 | 3,555,328 | 2,531,328 | 27.62 / 24.43 |
 | 1,724 including siblings | 11,370,496 | 5,746,688 | 3,362,816 | 38.60 / 31.24 |
 
-Both meet the size target on these inputs without allowances. Each
+Both pass the gross size comparison on these fixtures with zero
+allowance. This result covers the tested inputs only. T127 remains open. Each
 discovery figure counts one image with required commits and segments.
 Installed totals include the working copy, rollback, learners and both
 independent saves. Sealed staging is separate. Observed extra peaks

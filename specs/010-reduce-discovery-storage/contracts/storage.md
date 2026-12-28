@@ -5,7 +5,7 @@ format-6 publication to a new Spec 010 save. Keep the original and its
 reader for rollback. The [reference commands](../../../README.md#format-boundary)
 and [existing estimate](../capacity.md) support controls on disposable
 copies. Specify `--layout sqlite` or `--layout parquet` on a fresh staged
-preview to use the compact trial. The latter needs PyArrow. Repeat the
+preview. SQLite is the generic preview default. Parquet requires the pinned storage extra. Repeat the
 same options to resume. Omission on apply uses the approved geometry.
 A production migration needs explicit authorization.
 
@@ -30,8 +30,20 @@ path. No operation changes the active run selection.
 
 ## Operations
 
+For direct format 6, offer the [explicit probe decision](../quickstart.md#legacy-loop-probes)
+only after signed input, winner, membership, status and ordering validation.
+Keep the observed counts and digest in the preview. The operator launcher
+retains the choice in its pins. Approval always includes the actual
+history, model dependencies and executable inputs. Full analysis of the
+[convergence decisions](../convergence.md) separates this preparation
+policy from the release gates.
+
+
 | Operation | Effect |
 | --- | --- |
+| `history --state PATH` | Authenticate nested rollback inventories. Return the non-additive epochs, producing revisions, scoring gaps and original paths. |
+| `cleanup --state PATH` | Inspect ownership and deferrals. Add `--apply` to retry safe retirements under the stopped lock. |
+| `repack --state PATH --destination COPY` | Check every dependency, optionally requesting `--page-size N`. Read the skipped/pinned list and catalog requirement before using the copy. |
 | `migrate --estimate` | Read-only capacity assessment. Use the same paths and settings as preview. Bound scratch use and remove private samples. Produce no stage or approval. |
 | `migrate --preview --stage PATH` | Prepare a fresh private stage. Check capacity first. A complete preview returns the digest, impacts, blockers and storage report. |
 | `migrate --preview --stage PATH --resume` | Explicit continuation of a compatible incomplete stage. Validate pins, committed chunks and free space before proceeding. |
