@@ -1313,3 +1313,34 @@ Independent parallel convergence review of [PR #91](https://github.com/grugnog/o
 - [ ] T397 [US2, US4] **MEDIUM · F211 · Architecture** Decompose oversized core production modules (`state.py` 1,658 LOC, `migration.py` 1,806 LOC) and separate comparison/test harness logic (`scripts/compare_storage.py` 1,487 LOC) beyond post-acceptance T352 and T366. `state.py` mixes marker I/O, digest caching, checkpoint publication, verification, scoring exports, rotation, cleanup reporting and replay; `migration.py` grew from 1,598 to 1,806 lines combining format-6 reading, continuation reconstruction, catalog matching, historical streaming, staged/direct dispatch and cold-child apply. Once T082/T304 and critical fixes land, split these modules into focused internal components with explicit interfaces while preserving on-disk formats, public CLI surfaces and independent verification boundaries per Constitution IV, plan.md Phase 3, T338–T339, T352, T366 (partial)
 
 - [X] T398 [US1, US2, US5] **MEDIUM · F212 · Documentation** Correct remaining WAL-peak and verification-cost claims in `specs/010-reduce-discovery-storage/capacity.md`, `migration_stage.py:252` and `specs/010-reduce-discovery-storage/convergence-followup.md` (lines 75–86, 165–190; complements T389). Specifically: `capacity.md` and `migration_stage.py:252` budget `98,304` bytes for WAL instead of the reproduced 1x full-image WAL spike under `restore_from` (T390); `convergence-followup.md:77` (T303) omits that `state.py:_select(metadata=True)` still cold-hashes all 29,269 Parquet shards via `open_installed` on every `status`/`list` call (T391); and `convergence-followup.md:84,165-190` (T331/T345/T340) cites 5-event rotation timings (`108–225 ms`) without disclosing full-DB `PRAGMA integrity_check`, `PRAGMA foreign_key_check` and `training_seal(scope="evidence")` inside frozen hourly saves (T394). Qualify these notes against live HEAD until T390–T394 close, then replace with measured workstation timings and peak bytes per FR-010, FR-012, FR-015, SC-001, SC-005, SC-007–008, T342, T389 (contradicts)
+
+## Phase 24 — Local preparation during the protected migration
+
+Work on a separate branch from `fde6f6ad`. Keep the workstation checkout,
+image, input paths, pinned drivers and migration receipts unchanged through
+inspection, retry and any separately approved installation. This phase
+authorizes local CPU work on disposable copies only. The priorities below
+can advance independently where marked. Add failing tests before changing
+the behavior covered by them. Keep timing isolated from correctness runs.
+
+### Review and disk planning (US1, US2, US4)
+
+- [ ] T399 [P] Exercise successful, interrupted and mismatched format-6 review inputs in `tests/test_migration_review.py`. Check that a collected report is compact, excludes personal paths and raw evidence, cannot overwrite either its source or earlier output, and cannot approve installation. Include negative, unknown and inconsistent device margins, changed inputs and mixed runs.
+- [ ] T400 Build a standalone read-only collector in `scripts/collect_migration.py` for the completed pinned format. Package the preflight, observed stage, identity, duration and progress, historical and membership reconciliation, learner, mandatory work, blockers and rollback summaries as available. Bind them to the reviewed run. Explain missing data. Use a separate output and never import a new engine into the pinned checkout. Rehearse on local operator artifacts. Supports T276.
+- [ ] T401 Reconcile measured work, immutable history and input footprints with forecasts by device. Project remaining installation, restore, two independent saves, subsequent rotation and maintenance including scratch, rollback and reserve. Count existing bytes once, preserve uncertainty and show extra space needed under each scenario. Verify the arithmetic against known fixtures and describe its limits. No automatic acceptance.
+
+### Checkpoint costs and proof boundaries (US3, US4)
+
+- [ ] T402 [P] Build reproducible CPU scaling checks with fixed new work, changing imported history and repeated and distinct bindings. Count work, SQL and external reads, bytes, wall and CPU by step. Include new-image verification, exact reporting, immutable evidence and release of the writer. Exercise repeat saves, equivalence and cold reopen. Use isolated trials and record variance and representativeness. Advances T375 and T394.
+- [ ] T403 Evaluate reducing duplicate passes, ordering and reuse on stable data. Exercise the feasibility of letting training advance during verification on an isolated snapshot. Test failure before publication, independent damage detection and fallback. Only retain proven improvements with unchanged semantics. Document deferrals. Do not weaken publication checks, enable an asynchronous writer or start the split-layout prototype without the recovery decision.
+
+### First restart rehearsal (US2, US3, US4, US5)
+
+- [ ] T404 [P] In focused CPU tests prove that the first-run validation command will refuse live, unapproved, mismatched or unsafe sources and insufficient space and will not alter the source. Exercise interruption and incomplete learner or evidence results.
+- [ ] T405 Prepare one opt-in short workstation command to validate an explicitly authorized, installed copy in isolation. Exercise actual restore, worker operation, learning, a new checkpoint and a fresh restart. Verify identity and progress and package bounded results. Test its CPU route locally. No installation, live cutover, extra HIP job or sustained comparison in this phase.
+
+### Maintainability and remaining decisions (US2, US4, US5)
+
+- [ ] T406 [P] Characterize the current interfaces and separate independent responsibilities from `state.py` and `migration.py` under T397. Preserve CLI, verification, retry, publication, fault handling and disk formats. Defer any split requiring T082. Test compatibility in both directions with disposable artifacts.
+- [ ] T407 [P] Reconcile the original acceptance controls with the selected format, worker setting, measured costs and actual calibration. Distinguish completed local evidence, evidence that can be reused, the remaining smallest workstation checks and explicit decision points. Leave thresholds, release holds and adoption unchanged.
+- [ ] T408 Integrate, remove temporary experiments, document commands and measurements, run the CPU, serial, compiler and interpreter groups from `tests/README.md`, verify the packaging and protected checkout, then commit and push the separate branch. Report all omissions and any pending decisions.
