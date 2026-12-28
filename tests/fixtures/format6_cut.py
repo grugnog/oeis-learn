@@ -17,6 +17,8 @@ from .format6 import _SAMPLE_SCHEMA, _train, _write_bundle, digest, encode, temp
 from .publication import IDENTITY
 from .seals import format6_rows
 
+_PRIOR_SIZES = (256, 1024)
+
 
 def _stamp(path):
     if path.is_symlink() or path.resolve() != path:
@@ -30,7 +32,7 @@ def _stamp(path):
 
 
 @contextmanager
-def pinned(state, catalog):
+def pinned(state, catalog, *, population=None):
     """Only seek in immutable images. The producer lock and file stamps cover both samples."""
     if (state/"recovery").exists() or (state/"history").is_symlink():
         raise ValueError("expected a standalone stopped format-6 state")
@@ -47,11 +49,32 @@ def pinned(state, catalog):
             return db
 
         db = open_image(images[0])
-        receipt, _, _ = format6.publication(db)
+        receipt, status, filename = format6.publication(db)
         if db.execute("SELECT max(id) FROM generations").fetchone() != (receipt["generation"],):
             raise ValueError("unpublished format-6 generation")
         history = open_image(images[1]) if pins[images[1]] else None
         inventory = open_image(images[2])
+        if population is not None:
+            # Planning proxies only. SQLite's bare count(*) walks B-tree pages,
+            # without materializing payloads or joining the full archive.
+            head = receipt["generation"]
+            learner, model = state/f"generation-{head:08d}.pt", state/f"model-{head:08d}.pt"
+            pins.update({p: _stamp(p) for p in (learner, model)})
+            if filename != learner.name or not pins[learner]:
+                raise ValueError("missing or unexpected format-6 learner asset")
+            templates = (status.get("random_proposals") or {}).get("distinct_canonical_submissions")
+            if not db.execute("SELECT 1 FROM proposal_templates LIMIT 1").fetchone():
+                templates = 0
+            elif not db.execute("""SELECT 1 FROM pragma_index_list('proposal_templates') i
+                    JOIN pragma_index_info(i.name) p ON p.seqno=0 AND p.name='period'
+                    JOIN pragma_index_info(i.name) d ON d.seqno=1 AND d.name='digest'
+                    WHERE NOT i.partial LIMIT 1""").fetchone():
+                raise ValueError("expected a template index on (period,digest) for bounded sampling")
+            population.update(events=db.execute("SELECT count(*) FROM clean_events").fetchone()[0],
+                              results=db.execute("SELECT count(*) FROM clean_results").fetchone()[0],
+                              templates=templates if type(templates) is int and templates >= 0 else None,
+                              rollback=sum(pins[p][2] for p in (*images[:2], learner, model) if pins[p]),
+                              learner=pins[learner][2], prompts=pins[images[2]][2])
         yield db, history, inventory, receipt
         if any(_stamp(p) != stamp for p, stamp in pins.items()):
             raise ValueError("stopped sample inputs changed during capture")
@@ -92,15 +115,20 @@ def selections(db, size, seed, *, exclude=frozenset()):
         yield "reuse", sorted([*rows, *extra])
 
 
+def _batches(db, keys):
+    return batched(keys, min(256, db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)))
+
+
 def _copy(db, out, table, columns, key, keys, *, required=True):
     """Fetch only indexed dependencies. Never import DDL from the source."""
     unique = sorted(set(keys))
-    for batch in batched(unique, 256):
+    insert = f"INSERT INTO {table} ({columns}) VALUES({','.join('?'*len(columns.split(',')))})"
+    for batch in _batches(db, unique):
         sql = f"SELECT {columns} FROM {table} WHERE {key} IN ({','.join('?'*len(batch))}) ORDER BY {key}"
-        rows = db.execute(sql, batch).fetchall()
-        if required and len(rows) != len(batch):
+        # Bound the number of keys per query, but transfer even large values one row at a time.
+        copied = out.executemany(insert, db.execute(sql, batch))
+        if required and copied.rowcount != len(batch):
             raise ValueError(f"missing or duplicate {table} dependency")
-        out.executemany(f"INSERT INTO {table} ({columns}) VALUES({','.join('?'*len(columns.split(',')))})", rows)
 
 
 def _copy_archive(db, history, out, lineage, rowids, receipt):
@@ -166,12 +194,12 @@ def _original_entries(catalog, db, root):
     for aid, oid in rows:
         if not isinstance(oid, str) or not re.fullmatch("[0-9a-f]{40}", oid):
             raise ValueError(f"invalid original main entry identity for {aid}")
-        blob = subprocess.run(["git", "--no-replace-objects", "--git-dir", source, "cat-file", "blob", oid],
-                              stdout=subprocess.PIPE)
+        with subprocess.Popen(["git", "--no-replace-objects", "--git-dir", source, "cat-file", "blob", oid],
+                              stdout=subprocess.PIPE) as blob:
+            actual = subprocess.check_output(["git", "--git-dir", dest, "hash-object", "-w", "--stdin"],
+                                             stdin=blob.stdout)
         if blob.returncode:
             raise ValueError(f"retryable catalog read for {aid}: missing original main entry in {source}")
-        actual = subprocess.check_output(["git", "--git-dir", dest, "hash-object", "-w", "--stdin"],
-                                         input=blob.stdout)
         if actual.strip() != oid.encode():
             raise ValueError(f"main-entry blob digest mismatch for {aid}")
     return len(rows)
@@ -254,7 +282,7 @@ def _templates(db, out, count, generation, seed, period, exclude):
     return observer.snapshot()
 
 
-def _seal(db, path, receipt, observer):
+def _seal(db, path, receipt, observer, *, streaming=False):
     """Issue subset-only manifests and a fresh test optimizer. Never load the operator's checkpoint."""
     head, revision = receipt["generation"], receipt["catalog_revision"]
     db.executemany("INSERT INTO info VALUES(?,?)", [("revision", revision), ("head", str(head))])
@@ -284,46 +312,59 @@ def _seal(db, path, receipt, observer):
     entries, programs = db.execute("SELECT count(DISTINCT entry),count(*) FROM discovery_members").fetchone()
     full, = db.execute("""SELECT count(DISTINCT e.entry) FROM clean_events e JOIN clean_results r ON r.id=e.result
                           WHERE e.representative AND r.band IN ('100-999','1000-10001')""").fetchone()
+    # The independent fixture encoder joins whole 16,384-row seal blocks in memory.
+    rows = _native.training_seal(db) if streaming else format6_rows(db)
     counts = dict(save_generation=head, model_version=model["version"], training_metrics=dict(optimizer_steps=1),
                   qualification_policy=format6.POLICY, verified_structures=programs, sequences_solved=entries,
                   solved_full=full, solved_short=entries-full, visible_terms_matched=0,
                   compact_weights_sha256=learning.compact_weights_digest(model), run_id="storage-sample",
                   source_revision="diagnostic", catalog_revision=revision, rewrite_metrics={}, cross_target_mode="disabled",
-                  training_seal=digest(f"{format6.TRAINING_VERSION}/{checkpoint}/{format6_rows(db)}"))
+                  training_seal=digest(f"{format6.TRAINING_VERSION}/{checkpoint}/{rows}"))
     summary = dict(counts, elapsed_seconds=1., new_full_solves_per_hour=full*3600.)
     db.execute("UPDATE generations SET bundle=?,digest=?,counts=?,summary=? WHERE id=?",
                (name, checkpoint, encode(counts), encode(summary), head))
 
 
-def capture(state, catalog, root, *, size=256, seed=10073, held_out=False):
+def _exclusions(db, period, generation, controls):
+    """Replay each prior cut against the same publication, excluding all earlier cuts in order."""
+    excluded, templates, fingerprints = set(), set(), []
+    for seed, count in enumerate(_PRIOR_SIZES[:controls], 10073):
+        previous = dict(selections(db, count, seed, exclude=excluded))
+        fingerprints.append({name: digest(encode(ids)) for name, ids in previous.items()})
+        # The larger selection contains every spread event. Its template draws
+        # start at the same seed, so this stream contains the shorter one too.
+        ids = previous.get("reuse", previous["spread"])
+        for batch in _batches(db, ids):
+            excluded.update(r for r, in db.execute(
+                f"SELECT result FROM clean_events WHERE rowid IN ({','.join('?'*len(batch))})", batch))
+        if period is not None:
+            templates.update(key for key, _ in _template_draws(db, period, len(ids), generation, seed))
+    return excluded, templates, fingerprints
+
+
+def capture(state, catalog, root, *, size=256, seed=10073, held_out=False, rehearsal=False):
     """Hold the lock only for capture, then run both writers on the private, sealed inputs."""
+    if held_out and rehearsal:
+        raise ValueError("held-out and rehearsal samples are mutually exclusive")
+    root = root.absolute()
+    if root.resolve() != root or any(root.is_relative_to(p) or p.is_relative_to(root) for p in (state, catalog)):
+        raise ValueError("expected direct, disjoint sample paths")
     samples = {}
-    with pinned(state, catalog) as (db, history, inventory, receipt):
+    population = {} if rehearsal else None
+    with pinned(state, catalog, population=population) as (db, history, inventory, receipt):
         low, = db.execute("SELECT min(rowid) FROM clean_events").fetchone()
         high, = db.execute("SELECT max(rowid) FROM clean_events").fetchone()
         first = db.execute("SELECT period FROM proposal_templates ORDER BY period,digest LIMIT 1").fetchone()
         period = first[0] if first else None
-        excluded, templates_seen = set(), set()
-        calibration = {}
-        if held_out:
-            # Recreate the original spread AND nested sample against this same
-            # stopped publication. Exclude entire results, including unseen
-            # siblings. Keep the calibration fingerprints for independent review.
-            original = dict(selections(db, 256, 10073))
-            calibration = {name: digest(encode(ids)) for name, ids in original.items()}
-            previous = original.get("reuse", original["spread"])
-            for batch in batched(previous, 256):
-                excluded.update(r for r, in db.execute(
-                    f"SELECT result FROM clean_events WHERE rowid IN ({','.join('?'*len(batch))})", batch))
-            if period is not None:
-                templates_seen.update(key for key, _ in _template_draws(
-                    db, period, len(previous), receipt["generation"], 10073))
-            seed += 1
+        controls = 2 if rehearsal else 1 if held_out else 0
+        excluded, templates_seen, prior = _exclusions(db, period, receipt["generation"], controls)
+        seed += controls
         for name, ids in selections(db, size, seed, exclude=excluded):
             thirds = [0, 0, 0]
             for key in ids:
                 thirds[3*(key-low)//(high-low+1)] += 1
             folder = root/str(len(ids))
+            folder.mkdir(parents=True)
             path = folder/"source"
             (path/"history").mkdir(parents=True)
             (path/"writer.lock").touch()
@@ -334,9 +375,9 @@ def capture(state, catalog, root, *, size=256, seed=10073, held_out=False):
                 entries = _copy_archive(db, history, out, lineage, ids, receipt)
                 target, originals = _catalog(catalog, inventory, folder/"catalog", entries)
                 templates = _templates(db, out, len(ids), receipt["generation"], seed, period, templates_seen)
-                _seal(out, path, receipt, templates)
+                _seal(out, path, receipt, templates, streaming=rehearsal)
                 samples[name] = dict(events=len(ids), requested=size, seed=seed, main_entry_blobs=originals,
-                                     held_out=held_out, rowid_thirds=thirds, calibration_rows=calibration,
+                                     held_out=held_out, rowid_thirds=thirds, calibration_rows=prior[0] if prior else {},
                                      excluded_results=len(excluded), excluded_templates=len(templates_seen),
                                      largest_result_group=out.execute("""SELECT max(n) FROM
                                          (SELECT count(*) n FROM clean_events GROUP BY result)""").fetchone()[0],
@@ -345,6 +386,19 @@ def capture(state, catalog, root, *, size=256, seed=10073, held_out=False):
                                      generations=out.execute("SELECT count(DISTINCT generation) FROM clean_events").fetchone()[0],
                                      entries=out.execute("SELECT count(DISTINCT entry) FROM clean_events").fetchone()[0],
                                      payloads=_payloads(out, lineage))
+                if rehearsal:
+                    sample = samples[name]
+                    sample.update(rehearsal=True, held_out_rows=prior[1])
+                    if name == "spread":
+                        sample["population"] = population
+                    for field, sql, previous in (("results", "SELECT id FROM clean_results", excluded),
+                                                 ("templates", "SELECT digest FROM proposal_templates", templates_seen)):
+                        actual = {k for k, in out.execute(sql)}
+                        if actual & previous:
+                            raise ValueError(f"sampled {field} overlap an earlier cut")
+                        sample[field] = len(actual)
+                        sample[f"sampled_{field}"] = digest(encode(sorted(actual)))
+                        sample[f"excluded_{field}_digest"] = digest(encode(sorted(previous)))
     return samples
 
 

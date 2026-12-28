@@ -4,7 +4,8 @@
 
 **T022 remains open.** The [reference history](baseline.md#changes-since-the-freeze)
 separates the original CPU pilot, later diagnostic wheels and deployment
-baseline. Start with the [workstation trace](#workstation-trace-2026-12-27)
+baseline. See the [Phase 16 reassessment](#phase-16-reassessment-of-t022)
+for the effect of the revised SC-008. Start with the [workstation trace](#workstation-trace-2026-12-27)
 and [local traces](#trace-one-group-at-a-time).
 The legacy five-second probe and 36-second paired probe below explain
 the existing data. Neither is a request to rerun the workstation. The
@@ -17,6 +18,39 @@ adds the requested local CPU timings for individual operations. Sustained
 training comparisons, release timing, adoption and production migration
 remain on hold. Import needs separate fit, parity, install and timing
 evidence. Check live performance, reporting and recovery independently.
+
+### Phase 16 reassessment of T022
+
+**Retain the reference.** On 2026-12-28 the operator removed the
+independent historical lookup latency limit. None of the unresolved
+rate or checkpoint controls depended on that limit. No new workstation
+run was made for this reassessment.
+
+| Control | Finding and disposition |
+| --- | --- |
+| Sustained demand | The longer reference trace resolved the two exhausted bursts and empty paced third from the five-second probe. Keep both runs and the slow observations. |
+| SC-007 rates | Recomputing the [paired-only results](#private-transfer-and-safe-retry) matched all 24 metric records from the 72 observations. Twelve met calibration. Ten missed on bounds alone, one on execution order alone and one on both. Every workload still has a miss. Version 3 lacks the preflight files here. It cannot establish a complete version 4 calibration. |
+| SC-005 training | The earlier 102-sample CPU pilot reported stable elapsed time and CPU but [inconclusive save and restore tails](#workstation-latency-retest). It cannot qualify equal work and CPU per unit on the intended fresh and mature workloads. Verified import timing is separate. |
+| SC-008 reads | The [training probe](results.md#how-often-training-reads-history) counted 13 historical selections in 376 submissions with transfer, zero without it. The costs depend on locality. Those small controls cannot supply the full matched read matrix or representative frequency. Require exact results, bounded reads and complete samples. |
+| SC-009 readiness | The reference checks and [reducer tests](#reducer-verification) establish what the tools reject. New builds and driver pins still need formal same-build controls on each target. The CPU migration rehearsal cannot authorize candidate timing, live changes or adoption. |
+
+For the rate breakdown, compare each unrounded lower and upper bound
+and each order estimate to [0.97, 1/0.97]. In the [original table](#hip-calibration-results),
+burst 1× whole steps missed only on the AB median of 0.9684.
+Burst 10× late steps missed on both the AB median of 0.9500 and
+lower bound of 0.9647. All 36 burst observations contained just
+90–105 steps and 1,136–1,344 checks in the last third. Moving one
+typical group of five steps and 64 checks across the cutoff could
+exceed 3% in every case. The second routine save overlapped the last
+third in 9 of 12 fresh bursts and none of 24 populated bursts.
+Keep the separate fixed-work measurement through both saves and drain.
+
+Before a new study, check the [sizing proposal](#sizing-a-new-study)
+against actual completion counts and save placement. A longer window
+may improve resolution. It cannot explain the [fresh paced stalls](#what-varied)
+or recover the missing preflight. The [targeted trace](#workstation-trace-2026-12-27)
+identified rising coordinator cost but did not reproduce those stalls.
+Preserve the current hold pending the [operator decision](#operator-decision).
 
 ### Which evidence carries forward
 
@@ -945,8 +979,13 @@ cuts, offered IDs, completed work, drain, saved generation IDs,
 order-independent verdicts and membership. Check cold and warm point
 reads and 64-item donor pages against their exact outputs. Each cold
 measurement includes opening in a fresh process and verifying the save.
-The OS page cache is unmanaged. A timing clock coarser than the tested
-margin invalidates the observation.
+The OS page cache is unmanaged. Check the cold duration against the sum
+of open and first request. Require more than 20 clock ticks per duration
+to preserve the original measurement precision. Reconcile each read
+with its untimed SQL counts. Require nine sets of counts, one per cold
+or warm request. The counted payload and metadata queries must each
+stay within one for a point and 64 for a donor page. Inspect the
+requested identities and decoded records independently.
 
 Scalar ratios are candidate divided by reference. Weight the two
 order-specific mean log ratios equally. Resample pairs within order
@@ -961,6 +1000,16 @@ has 102 fresh-process and 816 warm observations per arm. Production decisions re
 the [measurement contract](contracts/measurement.md). No aggregate
 score compensates for a failed stratum.
 
+For a complete read block, each arm's `reference` or `observed` value
+is a nearest-rank p95 in nanoseconds. Report the B/A `ratio`, AB and
+BA `orders`, and `lower` and `upper` ratio bounds even for noisy reads.
+The `work` digest covers the number of unrelated donors, starting cut,
+ordered request pages and both sets of results. Include the calibrated
+and candidate summaries, training frequency and investigation in the
+[release review](contracts/measurement.md#release-decision-record).
+In either phase, a read stratum's `pass` establishes admissible data.
+Its timing is diagnostic. Saves and independent restores keep their
+separate SC-005 limits.
 
 ### Reducer verification
 
@@ -974,6 +1023,15 @@ inconclusive and required operator direction. Additional controls reject
 missing strata, wrong ages, exhausted demand, altered donor results,
 inconsistent CPU totals and truncated tails. The private campaign files
 remain in each operator-selected output directory.
+
+Phase 16 tests exercise a twofold pooled p95 change with order ratios
+of 2 and 0.5, and a separate noisy result with bounds of 1 and 2.
+These controls preserve the read observations in A/A and A/B. Six
+cold and 48 warm samples per arm still yield exploratory estimates
+when every planned block is present. They remain inconclusive below
+100 per operation. Missing blocks, changed results, excess loads or
+missing training counts hold the affected review. The same 6% increase
+in save or restore p95 holds calibration and fails a candidate test.
 
 ## Interpreting estimated variety
 
@@ -1108,14 +1166,22 @@ The longer control probes checkpoint latency.
 
 ### Workstation latency retest
 
-Checkpoint calibration remains inconclusive. An adequate sample count
-alone cannot resolve order effects or broad uncertainty. Keep all
-observations. Any warm-up must be specified before collecting data.
+Checkpoint calibration remains inconclusive. The earlier CPU summary
+reported 102 observations per operation per arm. The p95 restore ratio
+was 1.052 with bounds 0.972–1.089. The p95 routine save ratio was
+0.915 with bounds 0.831–1.522 and order ratios 1.250 and 0.831.
+Neither fits the two-sided calibration range [1/1.05, 1.05]. These
+figures come from the earlier report. The paired HIP rate records
+cannot replace the original CPU replay blocks. Preserve every sample
+and predeclare any warm-up.
 
 ### Operator decision
 
 After the [paired HIP run](#hip-calibration-results), the operator chose
-further investigation with the [thresholds unchanged](contracts/measurement.md#unresolved-thresholds).
+further investigation under the existing thresholds. The subsequent
+[SC-008 revision](#phase-16-reassessment-of-t022) affects only historical
+read latency. Follow the [decision procedure](contracts/measurement.md#unresolved-thresholds)
+before changing any other limit.
 Prioritize training throughput and short targeted traces. Keep the
 reference active and T022 open. Diagnostic results cannot qualify a build.
 

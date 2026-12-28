@@ -239,8 +239,8 @@ Test a join from the attached SQLite index to exactly the Parquet files
 in the manifest. Check integer precision, nulls, duplicate keys and
 missing or stale segments against the independent export. Report startup,
 scan and join cost, CPU, memory, spill bytes and any materialization.
-An unavailable adapter leaves this optional result unmeasured. A fast
-aggregate cannot offset a slower required point read or weaker recovery.
+An unavailable adapter leaves this optional result unmeasured. Report
+aggregate and point costs separately. Recovery must pass independently.
 
 Apply the same storage, performance and recovery gates to both viable
 designs. Prefer the simpler SQLite path when no material advantage for
@@ -329,7 +329,7 @@ trial independently against the oracle before comparing performance.
 | Learning steps/hour | Use `3600 × Δtraining_metrics.optimizer_steps / Δdiscovery_clock.active_seconds`. Verify against applied step receipts. The discovery clock already includes routine save stalls. Keep the external wall clock to detect hidden pauses. |
 | CPU | Use `coordination.charged_cpu_ns` from [profile_workload.py](../../../scripts/profile_workload.py), which combines process and shifted CPU. Avoid adding nested owner time. Report per 1,000 admissions and per 1,000 resolved recipients, plus the entire process tree. Missing clocks stay unknown. |
 | Outstanding work | Use `verification_period`, `verification`, `check_balances` and [work_balance](../../../scripts/profile_report.py). Reconcile opening + entered − exited = closing by stage. Verify parked, visible, repairs, unresolved recipients and pending offers separately. Report oldest work in its original units. |
-| Read and save latency | Record raw monotonic durations per request or save in matched blocks. Compute the nearest-rank p95. A coarse histogram alone cannot resolve a 5% margin. Charge application decode and validation to the call that needs them. |
+| Read, save and restore latency | Record raw monotonic durations per request, save or restore in matched blocks. Compute the nearest-rank p95. Charge application decode and validation to the call that needs them. Keep the clock precision check for all three operations. Only checkpoint pauses and recovery have a 5% latency limit. |
 
 In a fixed-time trial the work completed by the cutoff can differ.
 Stop admissions at the agreed deadline. Record both endpoints and record
@@ -362,7 +362,7 @@ deployment. A memory-backed CPU fixture supports development decisions only.
   Require the same-build order medians and both
   one-sided bounds inside the applicable tolerance in both directions
   before candidate timing. Use 3% for elapsed-time calibration, including
-  import, and 5% for tail and CPU calibration. Require rate ratios between
+  import, and 5% for save, restore and CPU calibration. Require rate ratios between
   0.97 and its reciprocal in calibration. For excessive noise, lengthen
   the fixed workload or isolate the host and repeat calibration.
   Pair adjacent runs, alternating AB and BA. Record every observation, order, build, throttle, device and
@@ -378,7 +378,17 @@ deployment. A memory-backed CPU fixture supports development decisions only.
   entire paired runs within order, recomputing each arm's p95 and their
   ratio on every draw. Check the ratio within each order too. Keep the
   number of operations per pair identical. Publish sample counts.
-  If order, noise or sample size prevents a decision, mark inconclusive.
+  If order or noise prevents a decision against a limit, mark inconclusive.
+  Insufficient samples hold every required tail, including historical reads.
+- For SC-008 keep the same paired estimator for A/A and A/B. Report each
+  point and donor-page cold and warm p95 in nanoseconds, the ratio, both
+  orders and both one-sided bounds. Investigate large absolute costs,
+  unstable tails and order effects alongside the frequency of those
+  requests in training. A complete read measurement is `diagnostic only`
+  regardless of the ratio. A read stratum passes when the ordered
+  requests, exact results, bounded access and sample quality checks
+  pass. Never treat a read ratio as evidence of a training speedup.
+  Keep every live lookup inside its training clock and CPU accounting.
 - Report coordinator CPU per 1,000 resolved recipients and per 1,000
   attempts, child and whole-process CPU, peak RSS, allocations, queue
   depth, release latency, learner steps, save stalls and device utilization.
@@ -412,8 +422,8 @@ applicable threshold that remains unmet after normal troubleshooting.
 | SC-005 | Upper bound and both order medians ≤1.03 for equal-work time, ≤1.05 each for coordinator CPU per unit, p95 save pause and p95 restore. Matched format-6 subset imports through verified install and cold restore ≤1.00. Require a strict improvement to select a new engine. Report [absolute hours](#direct-migration-time) at full scale. Assess explicit load and memory tradeoffs before selection. |
 | SC-006 | Optional backup change reduces worst peak additional save allocation by ≥30% over the five matched saves, with no higher whole-run peak, no common new failure and SC-004–005 intact. |
 | SC-007 | Lower 95% bound and order medians ≥0.97 for both completed checks/hour and applied steps/hour on whole and late fixed-duration windows. Reconcile the drain. |
-| SC-008 | Upper 95% bound and both order ratios ≤1.05 for p95 point and donor-page latency separately on mature saves, cold and warm, with exact outputs. |
-| SC-009 | No approval from a missing save, changed work, altered result, incomplete pair, insufficient samples, uncalibrated host or order disagreement. |
+| SC-008 | Require exact bounded, ordered results and complete observations. Report absolute p95, both order ratios and confidence bounds separately for mature point and donor-page reads, cold and warm. Record frequency and explain material differences. Lookup latency is diagnostic with no independent ratio limit. Live costs remain subject to SC-005 and SC-007. |
+| SC-009 | No approval from a missing save, changed work, altered result, incomplete pair, insufficient samples, uncalibrated host or order disagreement on a required performance limit. |
 | SC-010 | Estimator and metadata ≤64 KiB per active period. Exact zero. At least 95 of 100 seeds within 3% relative error in each nonempty cell. Identical results across resumed and uninterrupted processing. All other exact outputs and decisions agree. |
 | SC-011 | No lost required records, obligations or reachable dependencies under cleanup, pin races, interrupted retirement and relocation. Damage each recent copy separately and recover the newest intact generation exactly. A second cleanup at the same cut retires nothing. Include high churn and review-only generations with reused learner data. |
 | SC-012 | On the retention matrix, zero required records lost, zero counter or outcome discrepancies, zero expired examples returned and zero examples written when off. Verify the configured budget across restarts and unchanged scientific state on diagnostic failure. |
@@ -425,7 +435,7 @@ applicable threshold that remains unmet after normal troubleshooting.
    measurements or unsupported target hardware mean **inconclusive**.
    A zero reference rate needs a representative nonzero workload. Zero
    candidate completions against positive demand and reference fail.
-2. For costs, the upper confidence bound and each order estimate must
+2. For costs with limits, the upper confidence bound and each order estimate must
    be at or below the margin. For throughput the lower bound and each
    order estimate must be at or above the floor. Label **within margin**
    when that rule holds. Label a particular metric **improved** only if
@@ -495,6 +505,24 @@ comparison-only store as an installed cut.
   The tool recomputes its classification from the interval and both orders.
   A new native engine must strictly improve on 1.00. Keeping an existing
   engine permits parity under the same import limit.
+- For `mature_reads`, a positive review uses `within margin` for the
+  correctness and completeness checks. The four tail metrics stay
+  `diagnostic only`. Put the following in `measurements` for that
+  component and target.
+  - Copy `read/1`, `read/100` and `read/10000` from each matrix's
+    `strata` into `calibration` and `comparison` respectively. Retain
+    each stratum's `pass`, `work` and `metrics`. Match the work digest
+    across the two phases for each fan-out, the frozen pair counts
+    within each phase and the same block count throughout.
+  - In `training`, give `reference` and `candidate` separate counts
+    of `submissions`, historical `point` and historical `donor` requests
+    during representative training. Use positive submission counts.
+    A measured zero requests is valid. A missing counter stays unknown.
+  - Describe access patterns, costs, uncertainty, investigation and the
+    resulting trade-off in `review`. Retain the raw observations privately.
+    The tool returns only timing and count summaries for this gate. The
+    reviewer checks the traces, explanations and coverage. A placeholder
+    from an older ledger cannot establish this evidence.
 
 | Scope | Reviewed gates |
 | --- | --- |

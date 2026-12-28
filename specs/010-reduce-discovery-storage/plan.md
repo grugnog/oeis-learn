@@ -54,6 +54,25 @@ alongside Phase 1. The existing controls below remain usable for their
 stated purpose. Recheck any decision that used the expanded archive as
 a storage baseline.
 
+## Phase 16 — Readiness on private samples
+
+Update the read-only estimator for compact layouts. Validate both
+with real stopped-sample evidence and exercise pressure, interrupted
+publication and fallback on the sharded candidate. Preserve the two
+earlier samples as controls. The next diagnostic uses up to 16,384
+spread probes plus matched siblings on the same stopped publication.
+Keep the earlier seed sequence distinct, one checker, 128 rows per
+group and two groups per comparison commit. Keep exact work and
+measure the cost of restarting separately from uninterrupted timing.
+Use both build orders for comparisons where applicable. A single
+workstation rehearsal cannot select a release.
+
+The operator relaxed SC-008. Investigate cold and warm tails and
+access frequency. Preserve exact bounded reads, independent recovery,
+training rates, CPU, save and restore requirements. Resolve the
+remaining calibration questions against those requirements. Keep
+full migration subject to the returned evidence and explicit approval.
+
 ## Phase 15 — Preparing the sharded candidate
 
 The [workstation results](results.md#reconciliation-of-the-two-workstation-reviews)
@@ -148,7 +167,7 @@ storage or sustained HIP throughput.
 | Storage | One SQLite writer and shared exact data model. Compare compressed SQLite blocks and indexed immutable Parquet segments. Evaluate DuckDB separately for read-only aggregates. |
 | Tests | Cargo, installed-wheel pytest, legacy fixture, independent direct WASM comparisons, deterministic replay, injected failures, matched CPU and workstation runs. |
 | Scale | 29,970,545 legacy events, 5,000-position stress layouts, uncapped longer files, thousands of recipients per program and hundreds of thousands of pending recipients. |
-| Goals | SC-001–012. Match or beat format-6 storage for equivalent evidence. Aim to migrate in hours and fit the device through the next save. Require elapsed time ≤103%, checks and learning rates ≥97%, and CPU per unit, p95 loads, saves and restore ≤105% of the reference under their respective confidence bounds. Separately qualify diagnostic error, storage and cleanup. |
+| Goals | SC-001–012. Match or beat format-6 storage for equivalent evidence. Aim to migrate in hours and fit the device through the next save. Require elapsed time ≤103%, checks and learning rates ≥97%, and CPU per unit, p95 saves and restore ≤105% of the reference under their respective confidence bounds. Report historical read latencies separately. Qualify diagnostic error, storage and cleanup. |
 | Constraints | Preserve one-action restart, prior saves, exact evidence, scheduling, ordered releases, training and checkpoint cadence. Only explicitly versioned distinct-template reporting may change precision. |
 
 ## Constitution Check

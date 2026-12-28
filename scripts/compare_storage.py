@@ -12,10 +12,11 @@ DRAWS = 10_000
 SEED = 10
 MIN_TAIL_SAMPLES = 100
 RATES = {"checks_hour", "steps_hour", "late_checks_hour", "late_steps_hour"}
-TAILS = {"save", "restore", "point_cold", "point_warm", "donor_cold", "donor_warm"}
+READ_TAILS = {"point_cold", "point_warm", "donor_cold", "donor_warm"}
+TAILS = {"save", "restore"} | READ_TAILS
 COSTS = {"wall": 1.03, "cpu": 1.05, "cpu_per_attempt": 1.05, "import": 1.00,
          "inclusive_cpu": 1.05, "inclusive_cpu_per_attempt": 1.05,
-         **dict.fromkeys(TAILS, 1.05)}
+         "save": 1.05, "restore": 1.05}
 
 
 def held(reason):
@@ -55,6 +56,8 @@ def _bounds(groups, tail):
 
 
 def _classify(metric, lower, upper, orders, calibration):
+    if metric in READ_TAILS:
+        return "diagnostic only"
     rate = metric in RATES
     if calibration:
         factor = 1/.97 if rate else 1.03 if metric in ("wall", "import") else 1.05
@@ -76,7 +79,7 @@ def _classify(metric, lower, upper, orders, calibration):
 
 def paired(rows, metric, *, calibration=False, count=12):
     """Estimate one preselected metric in one stratum after work reconciliation."""
-    if metric not in COSTS and metric not in RATES:
+    if metric not in COSTS and metric not in RATES and metric not in READ_TAILS:
         raise ValueError("unknown storage metric")
     if count not in (12, 24, 48) and not (calibration and count == 6):
         raise ValueError("invalid preselected count")
@@ -128,27 +131,31 @@ def paired(rows, metric, *, calibration=False, count=12):
             return dict(decision="inconclusive" if calibration else "regression",
                         reason="zero candidate completions against positive reference demand")
         samples = expected*(sample_count or 1)
+        result = dict(metric=metric, calibration=calibration, pairs=expected, samples_per_arm=samples)
         if tail and samples < MIN_TAIL_SAMPLES:
-            return dict(held(f"need at least {MIN_TAIL_SAMPLES} matched observations per arm"),
-                        metric=metric, calibration=calibration, pairs=expected,
-                        samples_per_arm=samples, required_samples_per_arm=MIN_TAIL_SAMPLES)
+            result.update(held(f"need at least {MIN_TAIL_SAMPLES} matched observations per arm"),
+                          required_samples_per_arm=MIN_TAIL_SAMPLES)
+            if metric not in READ_TAILS:
+                return result
         point, orders, draws = _bounds(groups, tail)
         if not all(math.isfinite(n) and n > 0 for n in (point, *orders, *draws)):
             return held("non-finite or underflowed paired ratio")
     except INVALID:
         return held("invalid paired samples")
     lower, upper = _quantile(draws, .05), _quantile(draws, .95)
-    decision = _classify(metric, lower, upper, orders, calibration)
+    if "decision" not in result:  # An exploratory read estimate cannot qualify a short sample.
+        result["decision"] = _classify(metric, lower, upper, orders, calibration)
     def absolute(arm):
         values = [pair[arm] for group in groups for pair in group]
         return _quantile([v for block in values for v in block], .95) if tail else median(values)
     reference, observed = absolute(0), absolute(1)
     if not (math.isfinite(reference) and math.isfinite(observed)):
         return held("non-finite sample statistic")
-    return dict(decision=decision, metric=metric, direction="higher" if metric in RATES else "lower",
-                reference=reference, observed=observed,
-                pairs=expected, samples_per_arm=samples, ratio=point, orders=orders, lower=lower, upper=upper,
-                seed=SEED, draws=DRAWS, calibration=calibration)
+    result.update(direction="higher" if metric in RATES else "lower", reference=reference, observed=observed,
+                  ratio=point, orders=orders, lower=lower, upper=upper, seed=SEED, draws=DRAWS)
+    if metric in READ_TAILS:
+        result["unit"] = "ns"
+    return result
 
 
 def _metrics(spec, blocks):
@@ -288,23 +295,41 @@ def _valid_flow(row, waves):
                                        owned=entered-completed, waiting=due-entered, future=waves-due))
 
 
-def _reader_error(row, reference, extra):
+def _reader_error(row, reference, extra=None):
+    from scripts.profile_workload import finite_seconds, is_digest, natural
+
     resolution = row["clock_resolution"]
-    if row["extra"] != extra or type(resolution) not in (int, float) or not math.isfinite(resolution) or resolution <= 0:
+    reads = row["reads"]
+    if not finite_seconds(resolution) or set(reads) != {"point", "donor"}:
         return held("wrong read workload or clock")
-    if not row["start"] or row["start"] != reference["start"]:
-        return held("changed starting cut")
-    for kind in ("point", "donor"):
-        read = row["reads"][kind]
-        if (read["fanout"] != 64 + extra or len(read["warm"]) != 8 or not read["keys"] or not read["result"]
-                or any(type(t) is not int or t * .05 <= 1e9 * resolution
-                       for t in [read["cold"], read["restore"], *read["warm"]])
-                or read["restore"] >= read["cold"]):
+    if extra is not None:
+        if not natural(row["extra"]) or row["extra"] != extra or row["stratum"] != f"read/{extra}":
+            return held("wrong read workload")
+        if not is_digest(row["start"]) or row["start"] != reference["start"]:
+            return held("changed starting cut")
+    for kind, limit in (("point", 1), ("donor", 64)):
+        read = reads[kind]
+        # Preserve clock precision independently of the observed B/A ratio.
+        if (not natural(read["fanout"]) or (extra is not None and read["fanout"] != 64 + extra)
+                or not isinstance(read["warm"], list) or len(read["warm"]) != 8
+                or not isinstance(read["loads"], list) or len(read["loads"]) != 9
+                or any(type(t) is not int or t <= 20 * 1e9 * resolution
+                       for t in [read["cold"], read["restore"], read["first"], *read["warm"]])
+                or read["cold"] != read["restore"] + read["first"]):
             return held("incomplete read block")
+        for load in read["loads"]:
+            if not all(natural(load[k]) for k in ("metadata", "payload", "queries")):
+                return held("invalid read counts")
+            if max(load["metadata"], load["payload"]) > limit:
+                return dict(decision="regression", reason=f"unbounded {kind} read")
+            if load["metadata"] + load["payload"] > load["queries"]:
+                return held("inconsistent read counts")
         for key in ("result", "keys"):
+            if not is_digest(read[key]):
+                return held("incomplete read digest")
             if read[key] != reference["reads"][kind][key]:
                 return dict(decision="regression", reason=f"different {kind} read {key}")
-    if row["reads"]["point"]["keys"] != row["reads"]["donor"]["keys"]:
+    if any(reads["point"][key] != reads["donor"][key] for key in ("keys", "fanout")):
         return held("different requested page")
 
 
@@ -388,11 +413,10 @@ def reduce_stratum(rows, spec, *, count, repeat, calibration):
                     return reject("invalid saves")
                 readings = row["saves"] + [row["restore"]]
                 if spec["reads"]:
-                    for kind in ("point", "donor"):
-                        read = row["reads"][kind]
-                        if not read["keys"] or not read["result"] or len(read["warm"]) != 8:
-                            return reject("incomplete read block")
-                        readings.extend(t / 1e9 for t in [read["cold"], *read["warm"]])
+                    field = "reads"
+                    error = _reader_error(row, rows[index-repeat] if position else row)
+                    if error:
+                        return dict(error, where=where)
                 if any(t*0.05 <= resolution for t in readings):
                     return reject("clock cannot resolve the 5% tail margin")
                 if row["final_steps"] < 1:
@@ -427,11 +451,6 @@ def reduce_stratum(rows, spec, *, count, repeat, calibration):
                     if ("waves" in spec and (spec["mode"] == "paced" or a["delivery_order"] == b["delivery_order"])
                             and any(a[k] != b[k] for k in (*LEARNER_DIGESTS, "version", "roots", "delivery_order"))):
                         return reject("deterministic learning or delivery changed", True)
-                    if spec["reads"]:
-                        for op in ("point", "donor"):
-                            for key in ("result", "keys"):
-                                if a["reads"][op][key] != b["reads"][op][key]:
-                                    return reject(f"different {op} read {key}", True)
             if block == repeat-1:
                 group = rows[index-repeat+1:index+1]
                 values = _read_metrics(group) if "extra" in spec else _metrics(spec, group)
@@ -440,8 +459,15 @@ def reduce_stratum(rows, spec, *, count, repeat, calibration):
                         pair=pair, arm=row["arm"], position=position, stratum=row["stratum"],
                         value=value, build=row["build"]))
         metrics = {k: paired(v, k, count=count, calibration=calibration) for k, v in observations.items()}
-        return {"pass": bool(metrics) and all(v["decision"] in {"within margin", "improved"}
-                                              for v in metrics.values()), "metrics": metrics}
+        passed = all(v["decision"] == "diagnostic only" if k in READ_TAILS
+                     else v["decision"] in {"within margin", "improved"} for k, v in metrics.items())
+        result = {"pass": bool(metrics) and passed, "metrics": metrics}
+        if "extra" in spec and rows:
+            from scripts.profile_storage import fingerprint
+            reads = rows[0]["reads"]
+            result["work"] = fingerprint([spec["extra"], rows[0]["start"], reads["point"]["keys"],
+                                          reads["point"]["result"], reads["donor"]["result"]])
+        return result
     except INVALID:
         return reject(f"incomplete observation in {field}")
 
@@ -1031,6 +1057,59 @@ def required_gates(scope, component):
     return sorted(gates)
 
 
+def _review_reads(measurements):
+    """Check the paired SC-008 summaries. Only export counts and timings."""
+    from scripts.profile_workload import is_digest, natural
+
+    if not isinstance(measurements["review"], str) or not measurements["review"].strip():
+        return None
+    summary = dict(training={})
+    for arm in ("reference", "candidate"):
+        usage = measurements["training"][arm]
+        counts = {key: usage[key] for key in ("submissions", "point", "donor")}
+        if not all(map(natural, counts.values())) or not counts["submissions"]:
+            return None
+        summary["training"][arm] = counts
+
+    labels = {"read/1", "read/100", "read/10000"}
+    fields = ("pairs", "samples_per_arm", "reference", "observed", "ratio", "orders", "lower", "upper", "unit")
+    repeats, work = set(), set()
+    for phase in ("calibration", "comparison"):
+        cases = measurements[phase]
+        calibration = phase == "calibration"
+        if set(cases) != labels:
+            return None
+        summary[phase] = {}
+        counts = set()
+        for name, case in cases.items():
+            metrics = case["metrics"]
+            if (case["pass"] is not True or set(metrics) != READ_TAILS or not is_digest(case["work"])
+                    or case["work"] != measurements["calibration"][name]["work"]):
+                return None
+            work.add(case["work"])
+            summary[phase][name] = {}
+            for key, m in metrics.items():
+                n, pairs, orders = m["samples_per_arm"], m["pairs"], m["orders"]
+                if (m["metric"] != key or m["decision"] != "diagnostic only" or m["unit"] != "ns"
+                        or m["calibration"] is not calibration or m["draws"] != DRAWS or m["seed"] != SEED
+                        or not natural(pairs) or pairs not in ((6,) if calibration else (12, 24, 48))
+                        or not natural(n) or n < MIN_TAIL_SAMPLES
+                        or not isinstance(orders, list) or len(orders) != 2
+                        or not all(type(v) in (int, float) and 0 < v < math.inf for v in
+                                   (m["reference"], m["observed"], m["ratio"], m["lower"], m["upper"], *orders))
+                        or m["lower"] > m["upper"] or m["ratio"] != m["observed"]/m["reference"]):
+                    return None
+                blocks, remainder = divmod(n, pairs * (8 if key.endswith("_warm") else 1))
+                if remainder:
+                    return None
+                repeats.add(blocks)
+                counts.add(pairs)
+                summary[phase][name][key] = {k: m[k] for k in fields}
+        if len(counts) != 1:
+            return None
+    return summary if len(repeats) == 1 and len(work) == len(labels) else None
+
+
 def release_record(directory):
     """Check the private review ledger. No individual observation can authorize a change."""
     import hashlib
@@ -1062,7 +1141,7 @@ def release_record(directory):
         if hashlib.sha256(body).hexdigest() != key or not direct_review(scope, json.loads(body)):
             return hold
 
-        def review(component, target, gate, attempts):
+        def review(component, target, gate, attempts, reads):
             if not isinstance(attempts, list) or not attempts:
                 return "missing"
             for number, attempt in enumerate(attempts):
@@ -1102,23 +1181,28 @@ def release_record(directory):
                         return "invalid install comparison"
             if decision not in ("within margin", "improved"):
                 return decision
+            if gate == "mature_reads":
+                summary = _review_reads(report["measurements"])
+                if decision != "within margin" or summary is None:
+                    return "invalid mature read review"
+                reads[target] = summary
             if gate == "install_time" and scope["native_import"] and decision != "improved":
                 return "no strict engine win"
 
         components, expected = {}, set()
         for component in builds:
-            problems = {}
+            problems, reads = {}, {}
             for target in targets:
                 for gate in required_gates(scope, component):
                     key = f"{component}/{target}/{gate}"
                     expected.add(key)
                     try:
-                        issue = review(component, target, gate, history.get(key))
+                        issue = review(component, target, gate, history.get(key), reads)
                     except INVALID:
                         issue = "invalid evidence"
                     if issue:
                         problems[f"{target}/{gate}"] = issue
-            components[component] = dict(ready=not problems, issues=problems)
+            components[component] = dict(ready=not problems, issues=problems, mature_reads=reads)
         pending = bool(ledger["findings"] or set(history) - expected)
         return dict(components=components, unresolved=pending,
                     keep_reference=pending or any(not v["ready"] for v in components.values()))

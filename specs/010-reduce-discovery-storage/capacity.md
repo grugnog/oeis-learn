@@ -1,9 +1,9 @@
 # Stopped storage diagnostic
 
 The production source is the stopped **Spec 007 format-6** publication.
-The existing diagnostic reports the current importer’s scenarios. Rerun
-the estimate with measured parameters for each proposed layout before
-making a capacity decision. The earlier preview never completed.
+Use the [compact estimates](#phase-16--read-only-compact-estimates)
+for the experimental SQLite and sharded layouts. The command below
+describes the original v1 importer. Its earlier preview never completed.
 
 Use a stopped disposable source with the same stage and destination you
 would use for preview. Use a fresh directory name for each. From the
@@ -1193,3 +1193,126 @@ assert data["matched"] and all(c["matched"] for c in data["cases"].values())
 print(json.dumps(_forecast(data["cases"], samples=data["samples"]), indent=2))
 PY
 ```
+
+## Phase 16 — Read-only compact estimates
+
+Use the same explicit layout, fresh stage name, destination and reserve
+as the intended disposable preview. For example, on a stopped private
+format-6 copy run
+
+```bash
+for layout in sqlite parquet
+do
+  oeis-learn migrate --estimate --layout "$layout" --state "$OLD" \
+    --catalog "$CATALOG" --stage "$WORK/stage-$layout" \
+    --destination "$WORK/new-$layout" > "$WORK/estimate-$layout.json"
+done
+```
+
+The CLI takes the writer defaults of 128 rows and eight groups. The
+comparison calls `migration.migrate` with 128 and two. Preview preflight
+uses the same settings as its writer. Omitting the compact layout keeps
+the earlier v1 estimate. Keep the reports private. Authentication of a
+stopped copy can read every pinned byte. The pure `compact_scenario`
+helper instead accepts counts and sizes, so an inventory-only diagnostic
+can use it without opening a checkpoint or hashing the original archive.
+
+**Read these as conditional costs.** The estimate creates no stage,
+approval or expanded audit database. `scenarios.central` uses the result
+count and the average sampled source length. For a fully sampled cut the
+result count is exact. Otherwise use the normalized result table count,
+capped at the event count. Orphans can inflate it. Missing counts and
+`scenarios.upper` assume a separate result per occurrence. The upper
+scenario uses the largest sampled length, twice the journal allowance,
+twice the learner plus 1 MiB and four times the prompt proxy plus 1 MiB.
+These are sensitivity assumptions. An unsupported upper bound stays null
+even with a positive scenario margin. Only a definite shortage such as
+the mandatory rollback copy exceeding space after reserve warrants
+`insufficient`. Keep conversion, next save and training unqualified
+until measured on representative inputs.
+
+### Reproducing the component estimates
+
+The [two nested cuts](results.md#reconciliation-of-the-two-workstation-reviews)
+at `3bea6980` held 689 results constant across 862 and 1,724 events.
+Use the first installed recovery's `tables` and `indexes` from
+`comparison/storage.json`. Subtract secondary indexes from owning
+tables once. Separate the group directory and its index, embedded file
+inventory and template keys. The remaining 4 KiB pages are
+
+| Component | Fixed | SQLite spread / siblings | Hybrid spread / siblings |
+| --- | ---: | ---: | ---: |
+| Tables including schema | 58 | 645 / 1,078 | 381 / 458 |
+| Secondary indexes | 53 | 176 / 239 | 155 / 197 |
+
+For each row let the increase be D, the spread pages S and fixed pages F.
+Charge F plus the rounded-up sum of D × events / 862 and
+(S − F − D) × results / 689. Fixed pages cover the root pages and
+schema. Cache size, fan-out, extra proof bytes, page occupancy, number of
+periods and index depth can all differ. The 2,003 template keys used
+23 pages. The SQLite inline group payload adds 28 pages per 862 events
+and two startup pages. The [401,000-event control](results.md#reconciliation-of-the-two-workstation-reviews)
+provides the larger directory measurement. Its 3,133 groups used 76
+table and 11 index pages. The 1,567-file inventory used 42 pages.
+Keep a root page for each tree even when empty.
+
+Assume the lesser of the row limit and the 8 MiB group budget divided
+by the sampled length, with at least one row. Actual groups use encoded
+record sizes and can close earlier or reject an oversize row. The report
+shows last-group rows, last-shard groups, average occupancy relative to
+the requested caps and commit counts. For Parquet, PyArrow 27 with the
+writer's schema and settings took 3,895 and 7,207 bytes for one and two
+single-row all-null groups in memory. This gives a 583-byte file term
+and 3,312-byte group term. Allocate the remaining 552,927 − 7 × 583 −
+14 × 3,312 logical bytes across 1,724 events. Round each file separately
+to the destination allocation unit. A partial file has its own row and
+group count. Compression, page alignment and filesystem overhead remain
+uncertain.
+
+The same real cuts used 8,192-byte markers, 98,304 bytes of working
+sidecars, 81,920 bytes of other files including the inbox and cache, and
+106,496 additional SQLite bytes at the second checkpoint. Working
+sidecars grew another 180,224 bytes. Carry these as observed fixed
+amounts. Substitute the actual head bundle length and sum every retained
+rollback name. Existing source allocation is reported once per inode
+and already reduces device free space. The catalog inventory length is
+a proxy for each prompt projection. Neither the converted bundle nor
+future training growth is known from the old save.
+
+`bytes.image` includes indexes, template keys and group metadata.
+Shards live outside that image. Count them in the resumable and sealed
+copies together during preparation, then in the sealed stage and each
+independent recovery. The writable image reads the recovery shards.
+The backup includes a temporary learner copy. Restore includes working,
+SQLite temporary and Python scratch allowances. Journal scenarios use
+one or two SQLite images, sort scratch up to two. Neither a rename nor
+a later retirement creates another simultaneous copy. For each physical
+device, `through_save_bytes` is the maximum across conversion and the
+next save. Subtract that peak and the recorded reserve once. Later
+rotation and maintenance costs are separate.
+
+### Cross-check against the earlier reviews
+
+Substitute measured allocated prompt, rollback and learner bytes and
+the recorded two-group settings to isolate the storage model. Totals
+include the stage after the second save. The last column compares a
+central scenario with the greater of the conversion and next-save
+samples on one device, excluding later replay. Polling can miss
+short-lived files. A retained cut after the save can also include files
+created during replay. All amounts are bytes.
+
+| Events | Layout | After save, projected / observed | Through save, projected / observed |
+| ---: | --- | ---: | ---: |
+| 256 | SQLite | 22,921,216 / 23,101,440 | 24,354,816 / 23,093,248 |
+| 256 | Hybrid | 21,659,648 / 21,782,528 | 22,716,416 / 21,774,336 |
+| 512 | SQLite | 26,906,624 / 26,906,624 | 28,987,392 / 30,425,088 |
+| 512 | Hybrid | 23,924,736 / 24,096,768 | 25,137,152 / 24,096,768 |
+| 862 | SQLite | 36,503,552 / 36,503,552 | 40,050,688 / 36,225,024 |
+| 862 | Hybrid | 32,178,176 / 32,141,312 | 34,435,072 / 35,659,776 |
+| 1,724 | SQLite | 50,475,008 / 50,475,008 | 58,023,936 / 54,001,664 |
+| 1,724 | Hybrid | 40,349,696 / 40,374,272 | 43,139,072 / 40,366,080 |
+
+The larger pair supplied model parameters. The smaller pair used a
+different build. The central estimate missed some peaks in both reviews.
+These checks support a new rehearsal only. They do not establish SC-001,
+full-device fit, training duration or permission to migrate.

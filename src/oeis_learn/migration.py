@@ -1125,11 +1125,10 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
                                              creating=digest is None, inspect_only=True)
         if source.evidence is not None and estimate:
             _installed_assets(source, verify=False)
+        capacity_options = dict(staged=stage is not None, layout=layout, rows=rows, shard_groups=shard_groups)
         if estimate:
             progress.begin("estimate")
-            forecast = migration_capacity.assess(source, catalog, guard, staged=stage is not None)
-            if layout:
-                forecast["requested_storage"] = dict(layout=layout, experimental=True)
+            forecast = migration_capacity.assess(source, catalog, guard, **capacity_options)
             if source.reporting:
                 forecast["reporting"] = source.reporting
             return forecast
@@ -1147,7 +1146,7 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
             required[progress.role] += migration_capacity.CHUNK
             guard.check("preparation", required)
             if stage is not None:
-                forecast = migration_capacity.assess(source, catalog, guard, staged=True)
+                forecast = migration_capacity.assess(source, catalog, guard, **capacity_options)
                 progress.begin("capacity", forecast=forecast)
                 if forecast["conversion"] == "insufficient":
                     raise ValueError("insufficient space for staged conversion, run --estimate for device limits")

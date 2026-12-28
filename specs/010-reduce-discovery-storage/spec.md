@@ -4,7 +4,7 @@
 
 **Created** 2026-12-25
 
-**Updated** 2026-12-27 · Retention and direct format-6 migration. Release acceptance remains open.
+**Updated** 2026-12-28 · Retention and direct format-6 migration. Release acceptance remains open.
 
 **Input** Fit historical discovery and continued training on the workstation.
 Can we remember which catalog a program was checked against and retain just
@@ -190,7 +190,7 @@ reward and subsequent model update to the reference. Change one input at a time.
 6. **Given** the same request for one result or a page of donors, **when**
    unrelated history grows, **then** the answer keeps its order and
    multiplicity. Loading details is confined to requested records and
-   their dependencies.
+   their dependencies. Report cold and warm lookup costs separately.
 7. **Given** a newly settled attempt without an assignment, **when** its
    diagnostic is missing or expired, **then** the correct count and receipt
    survive. Redelivery has no effect and a changed delivery is rejected.
@@ -477,9 +477,13 @@ changing the target or closing the work.
   95% lower bound of at least 0.97 on both completed recipient checks per
   hour and applied learning steps per hour relative to the reference.
   Include final backlog drain in the matching equal-work comparison.
-- **SC-008** On a mature save, keep the 95th percentile time to load one
-  result or a requested donor page within 5% of the reference for each
-  operation. Return exactly the same records in order.
+- **SC-008** On a mature save, return exactly the requested results and
+  donor pages in order, including duplicates. Verify bounded access.
+  Measure cold and warm p95 separately and report absolute cost, ratios,
+  uncertainty and frequency in training. Investigate material slowdowns
+  and record the trade-off. Historical lookup latency is diagnostic.
+  It has no independent percentage veto. Missing or incorrect evidence
+  still withholds approval. Charge live costs to SC-005 and SC-007.
 - **SC-009** Every controlled comparison with missing work, an omitted
   save, a changed result or insufficient evidence must withhold approval.
   Claim an improvement only when the confidence bound clears parity and

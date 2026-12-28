@@ -36,6 +36,116 @@ def test_cli_estimate_stays_read_only(stopped_publication, tmp_path, monkeypatch
         main([*args, "--preview"])
 
 
+@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
+def test_compact_estimate_prices_requested_stage_without_building_it(stopped_publication, tmp_path, monkeypatch,
+                                                                   capsys, layout):
+    old = stopped_publication
+    target = tmp_path/"absent"
+    snapshot = {p: p.read_bytes() for p in old.state.rglob("*") if p.is_file()}
+    monkeypatch.setattr(migration, "_prepare", lambda *a, **kw: pytest.fail("ran preview"))
+    monkeypatch.setattr(migration, "create_history", lambda *a, **kw: pytest.fail("priced expanded history"))
+    args = ["migrate", "--state", str(old.state), "--catalog", str(old.catalog),
+            "--destination", str(target/"new"), "--stage", str(target/"stage"), "--layout", layout,
+            "--reserve-bytes", str(20*capacity.MIB), "--estimate"]
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["layout"] == layout and "digest" not in report
+    assert not target.exists() and snapshot == {p: p.read_bytes() for p in old.state.rglob("*") if p.is_file()}
+    assert report["sample"]["sampled_results"] == 5
+    case = report["scenarios"]["central"]
+    sizes = case["bytes"]
+    assert sizes["learner"] == (old.state/"generation-00000002.pt").stat().st_size
+    assert sizes["rollback"] == sum((old.state/name).stat().st_size for name in report["assets"])
+    assert sizes["image"] == report["image_bytes"]["central"]
+    assert case["events"] == case["results"] == case["last_group_rows"] == 5
+    assert case["shards"] == int(layout == "parquet")
+    assert report["uncertainty"] and report["conversion"] == report["next_save"] == "unknown"
+    volume = report["volumes"][str(tmp_path.stat().st_dev)]
+    assert volume["reserve"] >= 20*capacity.MIB and volume["upper_bound_bytes"] is None
+    for kind in ("central", "upper"):
+        peak = max(volume["conversion_bytes"][kind], volume["next_save_bytes"][kind])
+        assert peak == volume["through_save_bytes"][kind]
+        assert volume["through_save_margin_bytes"][kind] == volume["available_after_reserve"] - peak
+    assert volume["phases"]["central"]["rollback_copy"] == sizes["after_install"]
+
+
+def test_compact_estimate_charges_reuse_and_partial_groups_independently():
+    # Same 689 results on the nested 3bea6980 cuts. Each count comes from
+    # the installed image's own page inventory including secondary indexes.
+    inputs = dict(events=1724, results=689, templates=2003, rollback=14_884_864,
+                  learner=3_526_656, prompts=729_088)
+    sqlite = capacity.compact_scenario("sqlite", **inputs)
+    hybrid = capacity.compact_scenario("parquet", **inputs)
+    for case, image, indexes in ((sqlite, 5_738_496, 983_040), (hybrid, 2_789_376, 811_008)):
+        sizes = case["bytes"]
+        assert sizes["image"] == image and sizes["indexes"] == indexes
+        assert case["groups"] == 14 and case["last_group_rows"] == 60
+        assert sizes["stage"] > image + sizes["segments"] + inputs["learner"]
+        assert sizes["after_install"] == sizes["stage"] + sizes["installed"]
+        assert sizes["after_save"] > sizes["after_install"] + sizes["recovery"]
+        assert sizes["both_recoveries"] >= 2*(image + sizes["segments"] + inputs["learner"])
+        assert sizes["working"] == image + 98_304
+        assert case["phases"]["seal"] == dict(preview=image+sizes["segments"], stage=sizes["stage"])
+        assert sum(case["phases"]["next_save"].values()) == sizes["after_save"] + sizes["journal"]
+        stress = capacity.compact_scenario(case["layout"], low_sharing=True, **inputs)
+        assert stress["results"] == 1724 and stress["bytes"]["image"] > image
+    assert sqlite["shards"] == sqlite["bytes"]["segments"] == 0
+    assert hybrid["shards"] == 7 and hybrid["bytes"]["segments"] >= 552_927
+    partial = capacity.compact_scenario("parquet", group_rows=64, shard_groups=8, **inputs)
+    assert partial["groups"] == 27 and partial["last_group_rows"] == 60
+    assert partial["shards"] == 4 and partial["last_shard_groups"] == 3
+    assert partial["bytes"]["segments"] > hybrid["bytes"]["segments"]
+    assert all(v["status"] == "unknown" for v in (sqlite, hybrid, partial))
+
+
+def test_compact_estimate_routes_scratch_and_only_fails_on_definite_shortage(stopped_publication, tmp_path):
+    old = stopped_publication
+    with migration._read(old.state) as source:
+        guard = capacity.guard_for(old.state, old.catalog, tmp_path/"new", tmp_path/"stage")
+        disk = guard.devices["work"]
+        for role in ("temp", "python_temp"):
+            guard.devices[role] = role
+            guard.volumes[role] = dict(guard.volumes[disk], roles=[role])
+            guard.paths[role] = tmp_path
+        guard.volumes[disk]["initial_free"] = guard.volumes[disk]["reserve"] + 1
+        report = capacity.assess(source, old.catalog, guard, staged=True, layout="parquet", rows=2, shard_groups=2)
+    assert report["conversion"] == report["next_save"] == "insufficient"
+    assert report["volumes"]["temp"]["conversion"] == "unknown"
+    case = report["scenarios"]["central"]
+    assert (case["groups"], case["shards"]) == (3, 2)
+    assert report["volumes"]["python_temp"]["phases"]["central"]["restore"] == case["bytes"]["image"]
+    assert report["volumes"]["temp"]["phases"]["central"]["index"] >= case["bytes"]["indexes"]
+
+
+def test_compact_estimate_uses_global_result_count_and_reports_group_occupancy(catalog, tmp_path):
+    from fixtures.format6 import stopped
+
+    old = stopped(catalog, tmp_path, shared=130)
+    report = migration.migrate(old.state, old.catalog, tmp_path/"new", stage=tmp_path/"stage",
+                               layout="parquet", rows=1024, shard_groups=2, estimate=True)
+    sample = report["sample"]
+    assert sample["unseen"] and sample["max_result_fanout"] > 1
+    assert sample["result_rows"] == 64
+    central, stress = (report["scenarios"][k] for k in ("central", "upper"))
+    assert central["results"] == 64 and stress["results"] == central["events"] == 130
+    assert stress["group_rows"] <= central["group_rows"] < 1024
+    assert central["group_occupancy"] == 130 / (1024*central["groups"])
+    assert central["shard_occupancy"] == central["groups"] / (2*central["shards"])
+    assert stress["bytes"]["after_save"] > central["bytes"]["after_save"]
+
+
+def test_compact_scenario_never_infers_sharing_from_an_unknown_population():
+    inputs = dict(templates=0, rollback=55, prompts=13, learner=16)
+    for n in (0, 10):
+        case = capacity.compact_scenario("parquet", events=n, results=None, **inputs)
+        assert case["status"] == "unknown" and case["results"] == n
+        assert case["groups"] == case["shards"] == int(bool(n))
+        assert bool(case["bytes"]["segments"]) == bool(n)
+    for bad in (dict(results=-1), dict(results=2), dict(rows=0), dict(shard_groups=True), dict(group_rows=129)):
+        with pytest.raises(ValueError):
+            capacity.compact_scenario("sqlite", **dict(inputs, events=1, results=1) | bad)
+
+
 def test_estimated_reporting_keeps_old_keys_and_adds_registers(catalog, tmp_path):
     from fixtures.format6 import stopped
 

@@ -225,17 +225,20 @@ def image_size(db):
     return db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
 
 
-def _sample(source, width=32, *, scratch_dir=None):
+def _sample(source, width=32, *, scratch_dir=None, compact=False, prior=None):
     """Measure lengths through normalized references. Never materialize a large blob."""
     db = source.db
     rows, strata, layouts, entries = [], Counter(), set(), Counter()
     total = 0
     generation = source.receipt["generation"]
-    templates, template_bytes = db.execute("""SELECT count(*),coalesce(sum(
-        length(CAST(period AS BLOB)) + length(CAST(digest AS BLOB))),0)
-        FROM proposal_templates WHERE generation<=?""", (generation,)).fetchone()
+    if prior is None:
+        templates, template_bytes = db.execute("""SELECT count(*),coalesce(sum(
+            length(CAST(period AS BLOB)) + length(CAST(digest AS BLOB))),0)
+            FROM proposal_templates WHERE generation<=?""", (generation,)).fetchone()
+    else:
+        templates, template_bytes = prior["templates"], prior["template_bytes"]
     lineage = origin_bytes = unknown_layouts = missing_history = live_links = 0
-    origins = Counter()
+    origins, results = Counter(), Counter()
     if source.publisher:
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
         for table, body in (("historical_audits", "data"), ("recipient_verdicts", "result")):
@@ -264,16 +267,20 @@ def _sample(source, width=32, *, scratch_dir=None):
                 entries[entry] += 1
                 strata[table] += 1
     else:
-        total, = db.execute("SELECT count(*) FROM clean_events WHERE generation<=?", (generation,)).fetchone()
+        if prior is None:
+            total, = db.execute("SELECT count(*) FROM clean_events WHERE generation<=?", (generation,)).fetchone()
+        else:
+            total = prior["events"]
         keys = window_ids(db, "clean_events", width)
         for key in keys:
             row = db.execute("""SELECT e.generation,e.entry,e.representative,length(CAST(e.extra AS BLOB)),
-                    r.stop_reason,p.structure,p.wasm,p.assignment,p.literals,p.target,r.prompt,r.verdict
+                    r.stop_reason,e.result,p.structure,p.wasm,p.assignment,p.literals,p.target,r.prompt,r.verdict
                     FROM clean_events e LEFT JOIN clean_results r ON e.result=r.id
                     LEFT JOIN clean_programs p ON p.id=r.program WHERE e.rowid=?""", (key,)).fetchone()
-            gen, entry, representative, extra, reason, *refs = row
+            gen, entry, representative, extra, reason, result, *refs = row
             if gen > generation:
                 continue
+            results[result] += 1
             sizes = dict(db.execute("SELECT id,length(CAST(value AS BLOB)) FROM clean_objects "
                                     "WHERE id IN (?,?,?,?,?,?,?)", refs))
             if not set(refs).issubset(sizes):
@@ -310,6 +317,20 @@ def _sample(source, width=32, *, scratch_dir=None):
             rows.append(size)
             entries[entry] += 1
             strata[f"{gen}/{reason}/{representative}/{size.bit_length()}"] += 1
+    dry = {} if compact else _dry_audit(rows, scratch_dir)
+    return dict(events=total, sampled=len(rows), distinct_layouts=len(layouts) if not source.publisher else None,
+                sampled_results=len(results) if not source.publisher else None,
+                max_result_fanout=max(results.values(), default=0),
+                unknown_layouts=unknown_layouts, strata=dict(strata), expanded_history_bytes=lineage,
+                missing_history=missing_history, templates=templates, template_bytes=template_bytes,
+                origin_bytes=origin_bytes, max_origin_fanout=max(origins.values(), default=0),
+                live_origin_recipient_links=live_links,
+                largest=max(rows, default=0), mean=math.ceil(sum(rows)/max(1, len(rows))),
+                max_entry_fanout=max(entries.values(), default=0), source_image_bytes=image_size(db), **dry,
+                windows=["early", "middle", "late"], unseen=max(0, total-len(rows)))
+
+
+def _dry_audit(rows, scratch_dir):
     # Dry page write using actual audit DDL and indexes. Cap each surrogate
     # payload to keep this diagnostic bounded even for adversarial lengths.
     from .migration import create_history, _history_indexes
@@ -337,15 +358,120 @@ def _sample(source, width=32, *, scratch_dir=None):
         index = image_size(scratch)-data
         journal = (sum(p.stat().st_size for p in location.parent.glob("dry.sqlite-*"))
                    if scratch_dir is not None else None)
-    return dict(events=total, sampled=len(rows), distinct_layouts=len(layouts) if not source.publisher else None,
-                unknown_layouts=unknown_layouts, strata=dict(strata), expanded_history_bytes=lineage,
-                missing_history=missing_history, templates=templates, template_bytes=template_bytes,
-                origin_bytes=origin_bytes, max_origin_fanout=max(origins.values(), default=0),
-                live_origin_recipient_links=live_links,
-                largest=max(rows, default=0), mean=math.ceil(sum(rows)/max(1, len(rows))),
-                max_entry_fanout=max(entries.values(), default=0), dry_payload_bytes=payload, dry_sidecar_bytes=journal,
-                dry_page_bytes=data-empty, dry_index_bytes=index, source_image_bytes=image_size(db),
-                windows=["early", "middle", "late"], unseen=max(0, total-len(rows)))
+    return dict(dry_payload_bytes=payload, dry_sidecar_bytes=journal,
+                dry_page_bytes=data-empty, dry_index_bytes=index)
+
+
+def _ceil(n, d):
+    return (n+d-1)//d
+
+
+def _compact_pages(layout, events, results, templates, groups, shards):
+    """Installed dbstat pages on the two 3bea6980 cuts. See capacity.md."""
+    def project(roots, spread, siblings):
+        # Adding 862 siblings at constant result count gives an occurrence
+        # slope. Remove the fixed pages before assigning the rest to results.
+        delta = siblings - spread
+        residual = spread - roots - delta
+        return roots + _ceil(delta*events*689 + residual*results*862, 862*689)
+
+    # Exclude exact keys, group directory, its index and the embedded file
+    # inventory from these projections. Each has its own scaling variable.
+    if layout == "sqlite":
+        tables, indexes = project(58, 645, 1078), project(53, 176, 239)
+    else:
+        tables, indexes = project(58, 381, 458), project(53, 155, 197)
+    # Measured on 3,133 groups and 1,567 files. Inline compressed
+    # payloads add 28 pages per 862 occurrences on the real sibling cut.
+    indexes += max(1, _ceil(11*groups, 3133))
+    blocks = max(1, _ceil(76*groups, 3133))
+    if layout == "sqlite" and events:
+        blocks += 2 + _ceil(28*events, 862)
+    pages = dict(tables=tables, indexes=indexes, group_table=blocks,
+                 template_keys=max(1, _ceil(23*templates, 2003)), inventory=max(1, _ceil(42*shards, 1567)))
+    return {key: value*4096 for key, value in pages.items()}
+
+
+def _segments(events, groups, shards, width, shard_groups, block_size):
+    """Price the last partial file separately. The temporary file is renamed."""
+    if not shards:
+        return 0
+    # Skeletons with one and two groups in the installed PyArrow schema
+    # measured 3,895 and 7,207 bytes. Apportion remaining physical content
+    # of the held-out seven files to rows. No loop over the full archive.
+    header, metadata = 583, 3312
+    data = 552_927 - 7*header - 14*metadata
+
+    def allocated(n, g):
+        length = header + g*metadata + _ceil(n*data, 1724)
+        return _ceil(length, block_size)*block_size
+
+    full = shards-1
+    return (full*allocated(width*shard_groups, shard_groups)
+            + allocated(events-full*width*shard_groups, groups-full*shard_groups))
+
+
+def compact_scenario(layout, *, events, results, templates, rollback, learner, prompts,
+                     rows=128, shard_groups=2, block_size=4096, low_sharing=False, group_rows=None):
+    """Conditional format-6 sizing from counts and file sizes, without opening any files.
+
+    Rows and groups are limits. Pass an occupancy assumption for byte-limited
+    groups. A missing result census uses one result per event, never the
+    apparent reuse of a small window. Nothing here is an upper bound.
+    """
+    width = rows if group_rows is None else group_rows
+    if (layout not in ("sqlite", "parquet") or type(low_sharing) is not bool
+            or any(type(n) is not int or n < 0 for n in (events, templates, rollback, learner, prompts))
+            or any(type(n) is not int or n < 1 for n in (block_size, width, rows, shard_groups))
+            or width > rows or results is not None and (type(results) is not int
+                                                       or not int(bool(events)) <= results <= events)):
+        raise ValueError("invalid compact capacity inputs")
+    unique = events if low_sharing or results is None else results
+    groups = _ceil(events, width)
+    commits = _ceil(groups, shard_groups)
+    shards = commits if layout == "parquet" else 0
+    sizes = _compact_pages(layout, events, unique, templates, groups, shards)
+    image = sum(sizes.values())
+    segments = _segments(events, groups, shards, width, shard_groups, block_size)
+
+    # A mutable SQLite image has no private copy of the immutable files.
+    # Each checkpoint has both. Count the marker, sidecars, request inbox,
+    # execution/cache files and the measured first-save increase separately.
+    marker = 8192
+    working = image + 98_304
+    other = 81_920
+    recovery = image + segments + learner + marker
+    stage = image + segments + learner + prompts + marker
+    installed = rollback + working + prompts + other + recovery
+    both = 2*recovery + 106_496
+    saved = installed - recovery + both + 106_496 + 180_224
+    journal = (2 if low_sharing else 1)*image
+    sizes.update(image=image, segments=segments, working=working, learner=learner, prompts=prompts,
+                 marker=marker, other=other, stage=stage, rollback=rollback, recovery=recovery,
+                 both_recoveries=both, installed=installed, after_install=stage+installed,
+                 after_save=stage+saved, journal=journal)
+    # Retain the resumable image and its shards until sealing the private
+    # copy. During backup a private spool holds the reviewed bundle. The
+    # installation rename and checkpoint promotion do not duplicate files.
+    rotation = saved + image + learner + journal
+    phases = dict(
+        source_load=dict(python_temp=learner),
+        rebuild=dict(preview=image+segments+prompts+journal, temp=image),
+        index=dict(preview=2*(image+segments)+prompts+journal, temp=2*image),
+        seal=dict(preview=image+segments, stage=stage),
+        backup=dict(stage=stage, work=working+prompts+other+learner+recovery+journal),
+        rollback_copy=dict(stage=stage, work=installed),
+        restore=dict(stage=stage, work=installed+image, temp=image, python_temp=image),
+        next_save=dict(stage=stage, work=saved+journal),
+        rotation=dict(stage=stage, work=rotation),
+        maintenance=dict(stage=stage, work=rotation+image+learner, python_temp=image))
+    return dict(layout=layout, status="unknown", events=events, result_rows=results, results=unique,
+                templates=templates, low_sharing=low_sharing, rows=rows, shard_groups=shard_groups,
+                group_rows=width, groups=groups, last_group_rows=events-(groups-1)*width if groups else 0,
+                commits=commits, shards=shards, last_shard_groups=groups-(shards-1)*shard_groups if shards else 0,
+                group_occupancy=events/(rows*groups) if groups else None,
+                shard_occupancy=groups/(shard_groups*shards) if shards else None,
+                block_size=block_size, bytes=sizes, phases=phases)
 
 
 def _phases(image, assets, learner, prompts, staged, *, journal=0):
@@ -411,7 +537,36 @@ def _pinned_assets(source):
     return copies, pins
 
 
-def assess(source, catalog, guard, *, staged, hours=24):
+def _compact_cases(source, sample, guard, layout, rows, shard_groups, rollback, learner, inventory):
+    from .evidence_store import LIMIT, SHARD_GROUPS
+
+    rows = 128 if rows is None else rows
+    shard_groups = SHARD_GROUPS if shard_groups is None else shard_groups
+    count = sample["events"]
+    results = sample["sampled_results"]
+    if sample["unseen"] and not source.publisher:
+        # Use SQLite's simple count on the normalized result tree. Never
+        # sort or group the occurrences by result to estimate reuse.
+        result_rows, = source.db.execute("SELECT count(*) FROM clean_results").fetchone()
+        sample["result_rows"] = result_rows
+        results = min(count, result_rows) or None
+    device = guard.devices["work"]
+    block = os.statvfs(guard.paths[device]).f_frsize
+    cases = {}
+    for name, size in (("central", sample["mean"]), ("upper", sample["largest"])):
+        # Source length approximates the encoded record passed to _groups.
+        # Actual occupancy and oversize failures remain unqualified.
+        width = min(rows, max(1, LIMIT//max(1, size)))
+        stress = name == "upper"
+        cases[name] = compact_scenario(layout, events=count, results=results, templates=sample["templates"],
+            rollback=rollback, learner=2*learner+MIB if stress else learner,
+            prompts=4*inventory+MIB if stress else inventory, rows=rows, shard_groups=shard_groups,
+            block_size=block, group_rows=width, low_sharing=stress)
+    return dict(scenarios=cases, requested_storage=dict(layout=layout, experimental=True, rows=rows,
+                shard_groups=shard_groups, bytes_per_group=LIMIT))
+
+
+def assess(source, catalog, guard, *, staged, hours=24, layout=None, rows=None, shard_groups=None):
     """Return planning scenarios, never a migration receipt or an approval."""
     from . import _native, evidence, matching
     from .tested import encode
@@ -430,18 +585,10 @@ def assess(source, catalog, guard, *, staged, hours=24):
     if (any(scratch_dir.is_relative_to(path) for path in (source.root, catalog, source.previous_root) if path)
             or scratch_free - scratch_reserve < 96*MIB):
         scratch_dir = None
-    sample = _sample(source, scratch_dir=scratch_dir)
+    sample = _sample(source, scratch_dir=scratch_dir, compact=bool(layout))
     count = sample["events"]
     if sample["unseen"] and sample["largest"] > 2*sample["mean"]:
-        sample = _sample(source, 128, scratch_dir=scratch_dir)
-    overhead = math.ceil((sample["dry_index_bytes"] +
-                          max(0, sample["dry_page_bytes"]-sample["dry_payload_bytes"])) /
-                         max(sample["sampled"], 1))
-    # V1 stores JSON audit data and separate verdict, proof and ownership
-    # records. These sensitivity multipliers are not proof of a size bound.
-    templates = sample["template_bytes"] + 32*sample["templates"]
-    central = 2*MIB + 2*templates + count * (2*sample["mean"] + overhead + 4096)
-    upper = 8*MIB + 4*templates + count * (6*sample["largest"] + overhead + 16384)
+        sample = _sample(source, 128, scratch_dir=scratch_dir, compact=bool(layout), prior=sample)
     # Exact historical keys survive the transition. The old bundle is
     # already charged, so add the observer only when seeding a new one.
     observer = source.converted or source.bundle["random_proposals"]
@@ -451,24 +598,46 @@ def assess(source, catalog, guard, *, staged, hours=24):
                                historical_key_bytes=sample["template_bytes"], estimator_bytes=registers,
                                transition_bytes=receipt)
     learner = learner_size(source) + (registers if source.converted else 0) + receipt
-    if source.publisher:
-        central = max(central, sample["source_image_bytes"])
-        upper = max(upper, 4*sample["source_image_bytes"])
     inventory = (catalog / "inventory.sqlite").stat().st_size
-    # Only count unavoidable rollback assets in the lower bound. No
-    # speculative compression, deletion, sparse or hard-link savings.
-    cases = dict(lower=_phases(0, rollback, 0, 0, staged),
-                 central=_phases(central, rollback, learner, inventory, staged, journal=central),
-                 upper=_phases(upper, rollback, 2*learner+MIB, 4*inventory+MIB, staged, journal=2*upper))
-    phases = {name: coexist(guard.devices, values) for name, values in cases.items()}
     margins = {device: min(v["initial_free"], available(guard.paths[device])) - v["reserve"]
                for device, v in guard.volumes.items()}
-    budgets = event_budgets(guard.devices, margins, count, rollback, 2*learner+MIB, 4*inventory+MIB, staged)
+    # Only the mandatory rollback copy supplies a lower bound for the
+    # capacity guard. Neither the sample nor a sensitivity case can approve.
+    cases = dict(lower=_phases(0, rollback, 0, 0, staged))
+    details = {}
+    if layout:
+        if not staged:
+            raise ValueError("compact storage requires a stage")
+        details = _compact_cases(source, sample, guard, layout, rows, shard_groups, rollback, learner, inventory)
+        cases.update({k: v["phases"] for k, v in details["scenarios"].items()})
+        images = {k: v["bytes"]["image"] for k, v in details["scenarios"].items()}
+        budgets = {}  # No single image multiplier for a mix of shards and SQLite.
+        basis = "3bea6980 installed pages and shards, source lengths for group occupancy, inventory as prompt proxy"
+        reasons = ["result rows may include unreferenced results, encoded group occupancy and page density may differ",
+                   "pending work, converted learner, prompts, journal, restore scratch and save growth lack bounds"]
+    else:
+        overhead = math.ceil((sample["dry_index_bytes"] +
+                              max(0, sample["dry_page_bytes"]-sample["dry_payload_bytes"])) /
+                             max(sample["sampled"], 1))
+        # V1 stores JSON audit data and separate verdict, proof and ownership
+        # records. These sensitivity multipliers are not proof of a size bound.
+        templates = sample["template_bytes"] + 32*sample["templates"]
+        central = 2*MIB + 2*templates + count * (2*sample["mean"] + overhead + 4096)
+        upper = 8*MIB + 4*templates + count * (6*sample["largest"] + overhead + 16384)
+        if source.publisher:
+            central = max(central, sample["source_image_bytes"])
+            upper = max(upper, 4*sample["source_image_bytes"])
+        images = dict(central=central, upper=upper)
+        cases.update(central=_phases(central, rollback, learner, inventory, staged, journal=central),
+                     upper=_phases(upper, rollback, 2*learner+MIB, 4*inventory+MIB, staged, journal=2*upper))
+        budgets = event_budgets(guard.devices, margins, count, rollback, 2*learner+MIB, 4*inventory+MIB, staged)
+        basis = "sampled planning scenarios, including low sharing, journal, index and restore scratch"
+        reasons = ["indexed audit dry writes exclude publication and pending-work expansion"]
     volumes = {}
-    reasons = ["indexed audit dry writes exclude publication and pending-work expansion"]
+    phases = {name: coexist(guard.devices, values) for name, values in cases.items()}
     if sample["unknown_layouts"] or sample["missing_history"]:
         reasons.append("incomplete checked positions or rewrite history")
-    if scratch_dir is None:
+    if not layout and scratch_dir is None:
         reasons.append("need private scratch space for WAL measurement")
     if sample["unseen"]:
         reasons.append("unsampled rows and layout fan-out require a bounded dry run on a representative copy")
@@ -478,7 +647,7 @@ def assess(source, catalog, guard, *, staged, hours=24):
         reasons.append("changed catalog needs a measured projection and re-attestation sample")
     if not sample["sampled"]:
         reasons.append("empty sample has no measured publication payload")
-    if sample["largest"] > 65536:
+    if not layout and sample["largest"] > 65536:
         reasons.append("dry payload cap reached, measure the largest layouts separately")
     for device, volume in guard.volumes.items():
         by_phase = {name: group.get(device, {}) for name, group in phases.items()}
@@ -487,12 +656,15 @@ def assess(source, catalog, guard, *, staged, hours=24):
                             if phase not in ("next_save", "rotation", "maintenance")), default=0)
                  for name, row in by_phase.items()}
         saves = {name: row.get("next_save", 0) for name, row in by_phase.items()}
+        through = {k: max(peaks[k], saves[k]) for k in peaks}
         maintenance = {name: max(row.get("rotation", 0), row.get("maintenance", 0))
                        for name, row in by_phase.items()}
         # A read-only source on a separate full volume needs no new allocation.
         can_write = bool(peaks["upper"] or saves["upper"])
         volumes[device] = dict(**volume, phases=by_phase, event_budgets=budgets.get(device, {}),
-                               conversion_bytes=peaks, next_save_bytes=saves,
+                               conversion_bytes=peaks, next_save_bytes=saves, through_save_bytes=through,
+                               available_after_reserve=free, upper_bound_bytes=None,
+                               through_save_margin_bytes={k: free-v for k, v in through.items()},
                                source_pinned_bytes=pins[device], maintenance_bytes=maintenance,
                                maintenance_margin_bytes=free-maintenance["upper"],
                                margin_bytes=free-peaks["upper"], next_save_margin_bytes=free-saves["upper"],
@@ -505,14 +677,14 @@ def assess(source, catalog, guard, *, staged, hours=24):
                     limiting_scenario_device=limiting)
     blocked = blockers(source)
     return dict(operation="activate" if source.publisher else "migrate", build=_native.build_revision(),
-                source=source.receipt, target_revision=revision, layout="migration/v1",
+                source=source.receipt, target_revision=revision, layout=layout or "migration/v1",
                 policy=evidence.ORIGINAL_POLICY,
                 counts={key: source.summary.get(key) for key in ("model_version", "verified_structures",
                         "sequences_solved", "elapsed_seconds", "discovery_events")},
                 blockers=blocked, deferred=["prompt compatibility", "repair availability", "verified install"],
                 advice="drain outstanding work or cancel review requests and save again" if blocked else None,
                 sample=sample, seconds=time.monotonic()-start, rollback_bytes=rollback,
-                assets=assets, image_bytes=dict(central=central, upper=upper),
+                assets=assets, image_bytes=images, **details,
                 volumes=volumes, uncertainty=reasons, training=training,
-                basis="sampled planning scenarios, including low sharing, journal, index and restore scratch",
+                basis=basis,
                 **{name: _status([v[name] for v in volumes.values()]) for name in ("conversion", "next_save")})

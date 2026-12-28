@@ -134,27 +134,89 @@ def test_same_entry_probe_uses_a_fixed_page_and_distinct_distractors():
         assert [donor_program(i) for i in range(64 + extra)][:64] == programs[:64]
 
 
+def read_rows(pairs, repeat, extra=100):
+    for pair in range(pairs):
+        for pos in range(2):
+            arm = pos ^ (pair % 2)
+            # A large change and a reversal across orders. Keep all blocks.
+            scale = (2 if pair % 2 == 0 else .5) if arm else 1
+            for block in range(repeat):
+                yield dict(pair=pair, position=pos, arm=arm, block=block, stratum=f"read/{extra}",
+                           extra=extra, start="a"*64, build="same", clock_resolution=1e-9,
+                           reads={key: dict(keys="b"*64, result=digit*64, fanout=64+extra,
+                                            cold=int(500*scale), restore=int(400*scale), first=int(100*scale),
+                                            warm=[int(100*scale)]*8,
+                                            loads=[dict(metadata=0, payload=1, queries=2) for _ in range(9)])
+                                  for key, digit in (("point", "c"), ("donor", "d"))})
+
+
+@pytest.fixture(scope="module")
+def read_evidence():
+    from scripts.compare_storage import reduce_stratum
+
+    review = dict(training={k: dict(point=0, donor=16, submissions=376) for k in ("reference", "candidate")},
+                  review="Private read cost investigation")
+    for phase, pairs in (("calibration", 6), ("comparison", 12)):
+        review[phase] = {}
+        for extra in (1, 100, 10000):
+            rows = list(read_rows(pairs, 17, extra))
+            review[phase][f"read/{extra}"] = reduce_stratum(
+                rows, {"extra": extra}, count=12, repeat=17, calibration=phase == "calibration")
+    return review
+
+
+@pytest.mark.parametrize(("calibration", "pairs"), [(True, 6), (False, 12)])
+def test_read_tails_are_diagnostic_in_both_study_phases(calibration, pairs, read_evidence):
+    result = read_evidence["calibration" if calibration else "comparison"]["read/100"]
+    assert result["pass"]
+    assert set(result["metrics"]) == {"point_cold", "point_warm", "donor_cold", "donor_warm"}
+    for name, metric in result["metrics"].items():
+        cold = name.endswith("_cold")
+        assert metric["decision"] == "diagnostic only" and metric["unit"] == "ns"
+        assert metric["samples_per_arm"] == pairs*17*(1 if cold else 8)
+        assert metric["reference"] == (500 if cold else 100)
+        assert metric["observed"] == 2*metric["reference"]
+        assert metric["ratio"] == metric["lower"] == metric["upper"] == 2
+        assert metric["orders"] == [2, .5]
+
+    # A diagnostic result cannot turn a failed SC-005 check into a pass.
+    for name in ("save", "restore"):
+        values = [dict(row, value=row["value"]*2) for row in trials(1.06, count=pairs, tail=True)]
+        decision = paired(values, name, calibration=calibration)["decision"]
+        assert decision == ("inconclusive" if calibration else "regression")
+
+
 def test_read_blocks_cannot_mix_sizes_or_pool_warm_and_cold():
     from scripts.compare_storage import reduce_stratum
     spec = {"extra": 100}
-    rows = [dict(pair=pair, position=pos, arm=pos ^ (pair % 2), block=0, stratum="read/100",
-                 extra=100, start="same", build="same", clock_resolution=1e-9,
-                 reads={key: dict(keys="k", result=key, cold=500, restore=400, fanout=164, warm=[100]*8)
-                        for key in ("point", "donor")}) for pair in range(6) for pos in range(2)]
+    rows = list(read_rows(6, 1))
     def reduce():
         return reduce_stratum(rows, spec, count=12, repeat=1, calibration=True)
     result = reduce()
     assert not result["pass"]
     assert result["metrics"]["point_cold"]["samples_per_arm"] == 6
     assert result["metrics"]["donor_warm"]["samples_per_arm"] == 48
+    for metric in result["metrics"].values():
+        assert metric["decision"] == "inconclusive" and metric["required_samples_per_arm"] == 100
+        assert metric["ratio"] == metric["observed"]/metric["reference"] == 2
+        assert metric["lower"] == metric["upper"] == 2
     read = rows[-1]["reads"]["donor"]
-    for key, change in (("warm", [0]*8), ("fanout", 163), ("cold", math.nan), ("restore", 501)):
+    for key, change in (("warm", [0]*8), ("fanout", 163), ("cold", math.nan), ("restore", 501),
+                        ("first", 101), ("loads", read["loads"][:-1]), ("warm", [20]*8)):
         before = read[key]
         read[key] = change
         assert reduce()["decision"] == "inconclusive"
         read[key] = before
-    read["result"] = "different"
+    read["loads"][0].update(payload=65, queries=65)
     assert reduce()["decision"] == "regression"
+    read["loads"][0].update(payload=1, queries=2)
+    for key in ("keys", "result"):
+        before = read[key]
+        read[key] = "e"*64
+        assert reduce()["decision"] == "regression"
+        read[key] = before
+    rows.pop()
+    assert reduce()["decision"] == "inconclusive"
 
 
 def test_sustained_deadline_splits_work_and_keeps_the_drain():
@@ -360,11 +422,14 @@ def test_sustained_control_reopens_genuine_history_and_reconciles_the_tail(tmp_p
 @pytest.mark.serial
 def test_cold_readers_reopen_the_same_entry_and_its_real_checkpoint(tmp_path):
     import sys
+    from scripts.compare_storage import _reader_error
     from scripts.profile_storage import live_env, reader_cut, reader_observation
 
     env = live_env()
     reader_cut(sys.executable, tmp_path, 1, env)
     sample = reader_observation(sys.executable, tmp_path, 1, env)
+    sample["stratum"] = "read/1"
+    assert _reader_error(sample, sample, 1) is None
     for record in sample["reads"].values():
         assert record["fanout"] == 65
         assert record["restore"] > 0 and record["first"] > 0
@@ -410,7 +475,9 @@ def test_tails_resample_whole_blocks_and_preserve_order():
     # happens much more than 5% of the time, even with 120 operations.
     rows = list(trials(lambda p: 2 if p < 2 else 1, tail=True))
     result = paired(rows, "donor_warm")
-    assert result["ratio"] == 2 and result["lower"] == 1 and result["decision"] == "inconclusive"
+    assert result["ratio"] == 2 and result["lower"] == 1 and result["upper"] == 2
+    assert result["decision"] == "diagnostic only"
+    assert paired(rows, "save")["decision"] == "inconclusive"
     assert paired(list(trials(1, count=6, tail=True)), "restore", calibration=True)["decision"] == "inconclusive"
 
 
@@ -1204,7 +1271,8 @@ def test_retention_evidence_rejects_omissions_changed_work_and_optional_writes()
     assert not retention_review(cases, revision)
 
 
-def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_path):
+def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_path, read_evidence):
+    from copy import deepcopy
     import hashlib
     import json
     from scripts.compare_storage import REFERENCE, release_record, required_gates
@@ -1227,9 +1295,11 @@ def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_pat
         (tmp_path/"release.json").write_text(json.dumps(ledger))
         return release_record(tmp_path)
 
-    def bind(component, target, gate, decision="within margin"):
+    def bind(component, target, gate, decision="within margin", measurements=None):
         report = dict(scope=spec, target=target, component=component, gate=gate,
                       decision=decision, measurements={"cut": "private-reviewed-evidence"})
+        if gate == "mature_reads":
+            report["measurements"] = read_evidence if measurements is None else measurements
         if component in ("combined", "live") and gate in ("save_restore", "parity"):
             report["measurements"]["retention"] = retention_evidence(spec["builds"][component])
         if gate == "install_time":
@@ -1257,7 +1327,29 @@ def test_release_record_never_promotes_a_partial_matrix_or_native_parity(tmp_pat
     for component in ("importer", "combined"):
         for target in spec["targets"]:
             add(component, target, "install_time", "improved")
-    assert not verdict()["keep_reference"]
+    result = verdict()
+    assert not result["keep_reference"]
+    reads = result["components"]["combined"]["mature_reads"]["hip"]
+    assert reads["training"]["candidate"]["point"] == 0
+    assert reads["comparison"]["read/100"]["donor_warm"]["orders"] == [2., .5]
+    assert "Private read" not in repr(result)
+    for mutate in (lambda r: r.pop("training"), lambda r: r.update(review=" "),
+                   lambda r: r["training"]["reference"].update(donor=None),
+                   lambda r: r["training"]["candidate"].update(submissions=0),
+                   lambda r: r["comparison"].pop("read/10000"),
+                   lambda r: r["comparison"]["read/1"].update(work="b"*64),
+                   lambda r: r["comparison"]["read/100"].update({"pass": False}),
+                   lambda r: r["comparison"]["read/1"]["metrics"].pop("donor_warm"),
+                   lambda r: r["calibration"]["read/1"]["metrics"]["point_cold"].update(samples_per_arm=99),
+                   lambda r: r["comparison"]["read/1"]["metrics"]["point_warm"].update(ratio=1),
+                   lambda r: r["comparison"]["read/1"]["metrics"]["donor_cold"].update(upper=math.inf)):
+        damaged = deepcopy(read_evidence)
+        mutate(damaged)
+        entry = ledger["history"]["combined/hip/mature_reads"][0]
+        original = entry["report"]
+        entry["report"] = bind("combined", "hip", "mature_reads", measurements=damaged)
+        assert verdict()["keep_reference"]
+        entry["report"] = original
     ledger["version"] = 1
     assert verdict()["keep_reference"]
     ledger["version"] = 2
