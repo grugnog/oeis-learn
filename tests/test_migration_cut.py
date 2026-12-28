@@ -45,13 +45,25 @@ def test_requires_stage_before_opening_source(monkeypatch, tmp_path):
             migration.migrate(tmp_path/"source", tmp_path/"catalog", tmp_path/"new", approval)
 
 
-def test_closed_stage_rejects_broken_continuation(catalog, tmp_path):
+@pytest.mark.parametrize("incomplete,reason", [
+    (True, "incomplete saved fit"), (False, "invalid completed fit identity"),
+])
+def test_closed_stage_rejects_broken_continuation(catalog, tmp_path, incomplete, reason):
     def damage(db, bundle):
-        bundle["pending_search"]["ready_fits"] = [dict(cursor=1, assignment=[], run="wrong", model_version=2)]
+        search = bundle["pending_search"]
+        _, job = search["jobs"].pop()
+        fit = dict(cursor=job["cursor"], assignment=[], run="fixture", model_version=2,
+                   structure=job["structure"], entry=job["prompt"]["entry"], origin=job["origin"],
+                   solver="fast", rng_ref="fixture/1", policy="converted-fit/v1")
+        if incomplete:
+            del fit["policy"]
+        else:
+            fit["run"] = "wrong"
+        search["ready_fits"] = [fit]
 
     src = stopped(catalog, tmp_path, customize=damage)
     stage = tmp_path/"cut"
-    with pytest.raises(ValueError, match="completed fit"):
+    with pytest.raises(ValueError, match=reason):
         migration.migrate(src.state, src.catalog, tmp_path/"new", stage=stage, layout="sqlite")
     assert not stage.exists()
 

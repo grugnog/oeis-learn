@@ -507,7 +507,7 @@ def test_multi_group_resume_rebuilds_only_the_uncommitted_shard(catalog, tmp_pat
                     for i in range(image.num_row_groups)] == groups
 
 
-def test_independent_shards_after_relocation_and_fallback(catalog, tmp_path):
+def test_independent_shards_after_relocation_and_fallback(catalog, tmp_path, monkeypatch):
     pytest.importorskip("pyarrow.parquet")
     old = stopped(catalog, tmp_path, additional=4)
     stage, dest = tmp_path/"preview", tmp_path/"dest"
@@ -540,6 +540,28 @@ def test_independent_shards_after_relocation_and_fallback(catalog, tmp_path):
     assert len(prior) == len(latest) == 2
     assert all(not a.samefile(b) for a, b in zip(prior, latest, strict=True))
     assert not points.learner_path(first).samefile(points.learner_path(second))
+
+    # A missing or incompatible reader must never start a writer or make
+    # healthy evidence look damaged, including the earlier independent copy.
+    import sys
+    import pyarrow
+    from oeis_learn import evidence_parquet
+
+    before_read = inventory(moved)
+    for missing_reader in (True, False):
+        with monkeypatch.context() as env:
+            if missing_reader:
+                env.setitem(sys.modules, "pyarrow", None)
+            else:
+                env.setattr(pyarrow, "__version__", "unqualified")
+            env.setattr(_native, "DiscoveryWriter", lambda *_: pytest.fail("started writer without reader"))
+            with pytest.raises(evidence_parquet.BackendUnavailable, match="oeis-learn"):
+                migration.CurrentArchive(old.catalog, moved)
+            with patch.object(evidence_parquet, "backend", wraps=evidence_parquet.backend) as check:
+                with pytest.raises(evidence_parquet.BackendUnavailable, match="oeis-learn"):
+                    state.saved_status(moved)
+                check.assert_called_once()
+        assert inventory(moved) == before_read
 
     # Each pair must stand alone. Two incomplete sets cannot be spliced
     # together, even if their union still contains every required shard.
