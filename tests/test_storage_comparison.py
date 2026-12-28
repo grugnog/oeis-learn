@@ -706,7 +706,7 @@ def test_legacy_pilot_requires_same_mode_throughout(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["reuse", "build", "stale", "failure", "latency", "live", "hip", "hip-calibrate", "hip-trace", "hip-retry",
-                                  "hip-combined", "hip-partial", "hip-managed", "storage-only", "storage-failure",
+                                  "hip-combined", "hip-partial", "hip-managed", "storage-only", "storage-failure", "held-out",
                                   "long", "long-failure", "invalid", "extra"])
 def test_podman_cpu_pilot(tmp_path, case):
     import json
@@ -773,7 +773,7 @@ fi
             "hip-calibrate": ["--hip-calibrate"], "hip-trace": ["--hip-trace"], "invalid": ["--typo"],
             "extra": ["--latency", "extra"]}.get(case, [])
     combined = case in ("hip-combined", "hip-partial", "hip-managed")
-    compare = combined or case in ("storage-only", "storage-failure")
+    compare = combined or case in ("storage-only", "storage-failure", "held-out")
     synthetic = case in ("long", "long-failure")
     if synthetic:
         args = ["--long-positions", "2048", "401000"]
@@ -783,6 +783,8 @@ fi
             env["OEIS_STORAGE_ROOT"] = str(tmp_path/"scratch")
     if compare:
         args = ["--hip-trace", "--compare-format6"] if combined else ["--compare-format6"]
+        if case == "held-out":
+            args.append("--held-out")
         archive = tmp_path/"oeis-state"
         catalog = tmp_path/("managed catalog" if case == "hip-managed" else "oeis-corpus-001")
         for name, files in (("oeis-state", ["archive.sqlite", "writer.lock"]),
@@ -837,7 +839,8 @@ fi
         mode = "hip-trace" if combined else "compare-format6"
         work, = tmp_path.glob(f"oeis-storage-{mode}.*")
         invocations = [line for line in calls.splitlines() if line.startswith("-m scripts.")]
-        assert invocations[0] == f"-m scripts.storage_workstation {work}/comparison --compare /source /catalog"
+        extra = " --held-out" if case == "held-out" else ""
+        assert invocations[0] == f"-m scripts.storage_workstation {work}/comparison --compare /source /catalog"+extra
         if combined:
             trace, = others
             assert "dst=/source" not in trace and "dst=/catalog" not in trace and "--device" in trace

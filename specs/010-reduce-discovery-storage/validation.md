@@ -542,6 +542,69 @@ module. Real admission diversity, b-file lengths and filesystem latency
 can change both the timing and the size trade-off. Use the workstation
 samples to check those effects before drawing conclusions.
 
+### Held-out storage samples
+
+The [held-out command](quickstart.md#collect-an-independent-format-6-sample)
+reconstructs the two calibration selections above from the locked
+publication. It excludes their result IDs and every occurrence of those
+results. It also excludes the global template keys selected by the longer
+calibration stream. Entries, structures, the shared guest and other
+dependencies can legitimately recur. The unit held out is a result with
+its admissions. Check the publication and both calibration row digests
+against the original run before claiming independence.
+
+Seed 10074 makes 1,024 stratified event seeks. An excluded result or
+duplicate seek can reduce coverage. The second selection adds up to the
+same number of sibling admissions for these fresh results. It includes
+the first selection, so the two estimates are correlated. The sampler
+reports coverage by thirds of the source rowid range, distinct generations
+and entries, largest group, checked layouts, payloads and exclusions.
+It never issues a full count against the real archive. Large gaps, heavy
+reuse or few observed long tails limit generalization.
+
+The pilot records consecutive, exclusive wall intervals for preview and
+installation. The latter already includes the fresh-process restore.
+The separate reopen and next save are independent operation samples.
+Commit spans are a breakdown of evidence preparation and must not be
+added to the enclosing phase. First and last full commits supply the
+early and late rates. Check the throughput of the intervening full
+commits too. Draining a prefetched queue can flatter the last interval.
+A short final commit contributes to observed time.
+With fewer than two full commits there is no late comparison.
+
+For each layout the report explores 29,970,545 events at the fastest
+and slowest observed full-commit rates. One scenario keeps all other
+work fixed, another scales it with event count. These sensitivities can
+miss nonlinear costs in index creation, catalog checks and restoration.
+The discovery projection holds raw bytes per event constant, including
+fixed costs. Per-device peaks during conversion and the next save are
+sampled simultaneously within each phase. Never sum phase maxima or
+credit scientific evidence against disk requirements. Full phase rates,
+device bounds and the effect of the real optimizer remain unknown.
+Use the existing migration forecast before considering any full import.
+
+#### Local held-out rehearsal, 2026-12-28
+
+Ran the installed CPU command at application revision `77ad3ef9` on
+a disposable `stopped(..., shared=2048, sample="balanced")` publication.
+The sampler reproduced the original 245 results and excluded those
+results and 455 template keys. It retained 611 other results spanning
+45 generations. Both layouts matched the control on each input, including
+the second save, independent ordered read and next learner step.
+
+| Cut | Source rowid thirds | Events | Full commits | SQLite discovery bytes | SQLite + Parquet discovery bytes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Spread | 266 / 268 / 261 | 795 | 3 | 5,664,768 | 4,427,776 |
+| Nested reuse | 397 / 384 / 398 | 1,179 | 4 | 5,824,512 | 4,653,056 |
+
+The comparison took 113 s and produced a 39,842-byte review ZIP with
+only the status and comparison report. The largest result group had two
+admissions. This fixture cannot demonstrate heavy fan-out or real program
+diversity. Linux did not expose child process lists during sampling.
+Open, unlinked files in descendants may be missing from peak measurements.
+Both reports correctly left full-duration and peak bounds unknown.
+The real held-out and 401,000-event comparisons remain separate.
+
 ### Local CPU findings, 2026-12-26
 
 Ran the development trace against a release wheel of `cad7e1bd`, Python

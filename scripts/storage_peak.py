@@ -372,7 +372,8 @@ def installed_cut(root, case, count, *, captured=False, reverse=False, record=No
                 mark(name)
 
             result = pilot._installed(root, {str(count): pins}, arm, count, pilot.SEED, settings,
-                                      mark=phase, execute_program=not captured, show_progress=show_progress)
+                                      mark=phase, execute_program=not captured, show_progress=show_progress,
+                                      measure_phases=captured or controlled)
         if bool(result["first"]["segment_count"]) != (arm == "parquet"):
             raise ValueError("wrong installed storage layout")
         results[arm] = dict(result, readings=readings, peaks=peak_summary(readings))

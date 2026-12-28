@@ -15,6 +15,70 @@ from oeis_learn import archive_reader
 from scripts import profile_storage, storage_workstation
 
 
+def test_holdout_excludes_calibration_results_and_template_keys(catalog, tmp_path):
+    old = stopped(catalog, tmp_path, additional=560)
+    with closing(sqlite3.connect(old.state/"archive.sqlite")) as db, db:
+        db.execute("CREATE INDEX clean_event_result ON clean_events(result)")
+        db.executemany("INSERT INTO proposal_templates VALUES(?,?,1)",
+                       [("operator-period", f"{i:03x}"+"0"*61) for i in range(4096)])
+    before = inventory(old.state)
+    seen = []
+    for held_out in (False, True, True):
+        root = tmp_path/f"cut{len(seen)}"
+        cases = format6_cut.capture(old.state, old.catalog, root, size=256, held_out=held_out)
+        sample = cases["spread"]
+        folder = root/str(sample["events"])
+        with closing(archive_reader.immutable_image(folder/"source/archive.sqlite")) as db:
+            seen.append([set(db.execute(sql)) for sql in ("SELECT id FROM clean_events",
+                                                          "SELECT result FROM clean_events",
+                                                          "SELECT digest FROM proposal_templates")])
+        assert sample["held_out"] == held_out
+        assert sum(sample["rowid_thirds"]) == sample["events"]
+        assert min(sample["rowid_thirds"]) > 0
+        if held_out:
+            assert sample["excluded_results"] == 256
+            assert sample["excluded_templates"] > 0
+    assert seen[1] == seen[2]
+    assert all(a and b and not a & b for a, b in zip(*seen[:2], strict=True))
+    assert before == inventory(old.state)
+
+
+def test_holdout_excludes_siblings_even_with_sparse_rowids():
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE clean_events(result INTEGER)")
+        db.execute("CREATE INDEX clean_event_result ON clean_events(result)")
+        db.executemany("INSERT INTO clean_events(rowid,result) VALUES(?,?)",
+                       [(10*i, i%13) for i in range(1, 101)])
+        cuts = dict(format6_cut.selections(db, 10, 17, exclude={1, 4, 6, 10}))
+        assert set(cuts["spread"]) < set(cuts["reuse"])
+        assert all((key//10) % 13 not in {1, 4, 6, 10} for key in cuts["reuse"])
+
+
+def test_cut_forecast_separates_late_slowdown_partial_groups_and_missing_coverage():
+    commits = [dict(events=256, seconds=2), dict(events=256, seconds=8), dict(events=1, seconds=.5)]
+    row = dict(migration=dict(preview={"preparing_evidence": 11, "audit_order": 3}, install={"fresh_restore": 2},
+                              commits=commits), first={"discovery_bytes": 1026},
+               peaks={"test": dict(conversion=4096, next_save=8192)})
+    case = dict(graph={"events": 513}, settings=dict(rows=128, shard_groups=2), arms={"sqlite": row})
+    plan = storage_workstation._forecast({"spread": case}, target=1026)["sqlite"]
+    observed = plan["cuts"]["spread"]
+    assert (observed["first_events_s"], observed["late_events_s"]) == (128, 32)
+    assert observed["projected_discovery_if_unchanged_bytes"] == 2052
+    assert observed["sensitivity_hours"]["fixed_residual"] == [(1026/128+5.5)/3600, (1026/32+5.5)/3600]
+    assert observed["sensitivity_hours"]["proportional_residual"][1] == (1026/32+11)/3600
+    assert observed["after_commits_s"] == .5 and observed["interior_events_s"] is None
+    assert plan["machine"]["upper_hours"] is None and "cold_restore" in plan["machine"]["unknown"]
+    assert plan["machine"]["remaining_ranges_s"]["publication"] == (1026/128, 1026/32)
+    commits.pop()
+    with pytest.raises(ValueError, match="missing migration commits"):
+        storage_workstation._forecast({"spread": case})
+    commits[1:1] = [dict(events=256, seconds=s) for s in (4, 2)]
+    row["migration"]["preview"]["preparing_evidence"] = 17
+    case["graph"]["events"] = 1024
+    cut = storage_workstation._forecast({"spread": case})["sqlite"]["cuts"]["spread"]
+    assert cut["interior_events_s"] == 512/6 and cut["after_commits_s"] == 1
+
+
 def test_stratified_sample_preserves_occurrences_and_bootstrap_inputs(catalog, tmp_path):
     old = stopped(catalog, tmp_path, shared=130)
     with closing(sqlite3.connect(old.state/"archive.sqlite")) as db, db:
@@ -151,6 +215,19 @@ def test_workstation_installs_both_layouts_and_keeps_raw_inputs_private(stopped_
     assert not sqlite["first"]["segment_count"] and parquet["first"]["segment_count"]
     for name, row in case["arms"].items():
         assert row["peaks"] and len(row["second"]["copies"]) == 2
+        sample = row["migration"]
+        assert sample["preview"]["audit_indexes"] > 0
+        assert sample["preview"]["proposal_templates"] > 0
+        assert sample["install"]["fresh_restore"] > 0
+        assert sample["commits"][0]["events"] == 5
+        for phase in ("preview", "install"):
+            assert sum(sample[phase].values()) == pytest.approx(row["timing"][phase][0][0]/1e9, abs=.01)
+        plan = report["forecast"][name]
+        assert plan["machine"]["upper_hours"] is None and plan["machine"]["review"]
+        assert "publication" in plan["machine"]["unknown"]
+        assert plan["peak_upper_bytes"] is None
+        assert plan["cuts"]["spread"]["next_save_bytes"] == {
+            device: peak["next_save"] for device, peak in row["peaks"].items()}
         assert case["summary"][name]["proc_gaps"] == {
             device: peak["proc_gaps"] for device, peak in row["peaks"].items() if peak["proc_gaps"]
         }

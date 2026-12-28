@@ -7,7 +7,12 @@ output_root=$HOME
 comparison_stage=
 comparison=()
 target=()
+options=()
 tags=(oeis-learn:storage-pilot oeis-learn:hip)
+if [[ $# == 2 && $1 == --compare-format6 && $2 == --held-out ]]; then
+    options=(--held-out)
+    set -- "$1"
+fi
 if [[ $# == 1 && $1 == --compare-format6 ]] ||
    [[ $# == 2 && $1 == --hip-trace && $2 == --compare-format6 ]]; then
     state=$(realpath -e -- "${OEIS_RUN:-$HOME/oeis-state}")
@@ -57,7 +62,6 @@ PYTHON
 fi
 runtime=()
 devices=()
-options=()
 previous=()
 if (( $# == 0 )); then
     repeat=2
@@ -87,7 +91,7 @@ elif (( $# == 1 )) && [[ $1 == --live ]]; then
 elif (( $# == 1 )) && [[ $1 == --latency ]]; then
     repeat=17  # Six pairs give 102 routine saves and restores per arm.
 else
-    printf 'Usage: %s [--latency | --live | --hip-throughput | --hip-calibrate | --long-positions N [N ...] | --compare-format6 | --hip-trace [--compare-format6]]\n' "$0" >&2
+    printf 'Usage: %s [--latency | --live | --hip-throughput | --hip-calibrate | --long-positions N [N ...] | --compare-format6 [--held-out] | --hip-trace [--compare-format6]]\n' "$0" >&2
     exit 2
 fi
 
@@ -155,7 +159,7 @@ run_storage_pilot() {
             exec python3 -m scripts.storage_workstation /out/comparison --long-positions "${@:3}"
         fi
         if [[ $2 == comparison ]]; then
-            exec python3 -m scripts.storage_workstation /out/comparison --compare /source /catalog
+            exec python3 -m scripts.storage_workstation /out/comparison --compare /source /catalog "${@:3}"
         fi
         if [[ $2 == hip-trace ]]; then
             exec python3 -m scripts.profile_storage /out/trial --trace-groups --accelerator hip --waves 240

@@ -14,6 +14,7 @@ import tempfile
 import time
 
 from oeis_learn import _native, evidence_store as store, evidence_snapshots as snapshots
+from oeis_learn.migration_io import Progress
 from oeis_learn.tested import encode
 from scripts import profile_storage as profile
 from scripts.profile_report import storage_cut
@@ -107,7 +108,6 @@ def match(first, second):
 def _oracle(root, count):
     from oeis_learn import migration
     from oeis_learn.migration_checks import ordered
-    from oeis_learn.migration_io import Progress
 
     with tempfile.TemporaryDirectory(dir=root) as folder, migration._read(root/"source") as source, \
             migration.CurrentArchive(root/"catalog", Path(folder)/"oracle", epoch=1) as target:
@@ -119,7 +119,7 @@ def streamed_control(root, count, *, show_progress=False):
     """Compute comparison pins on a disposable format-6 fixture. Never create a save."""
     from oeis_learn import compact, evidence, migration, migration_capacity, review
     from oeis_learn.migration_checks import ordered
-    from oeis_learn.migration_io import AuditWriter, Progress
+    from oeis_learn.migration_io import AuditWriter
 
     class RankingWriter(AuditWriter):
         def add(self, fields, link):
@@ -362,8 +362,39 @@ def _image_pages(work):
     return pages, indexes, objects, reusable
 
 
+class _ImportClock(Progress):
+    """Record exclusive wall intervals, independent of the console heartbeat."""
+
+    def __init__(self, enabled):
+        super().__init__(enabled)
+        self.seconds = Counter()
+        self.commits = []
+        self.current = "open"
+        self.changed = time.monotonic()
+
+    def begin(self, phase, **fields):
+        now = time.monotonic()
+        self.seconds[self.current] += now-self.changed
+        self.changed, self.current = now, phase
+        if phase == "preparing_evidence":
+            self.previous = (fields["events"], now)
+        super().begin(phase, **fields)
+
+    def update(self, completed, total, **fields):
+        if self.current == "preparing_evidence" and "last_committed_ordinal" in fields:
+            before, start = self.previous
+            now = time.monotonic()
+            self.commits.append(dict(events=completed-before, seconds=now-start))
+            self.previous = completed, now
+        super().update(completed, total, **fields)
+
+    def finish(self):
+        self.seconds[self.current] += time.monotonic()-self.changed
+        return self.seconds
+
+
 def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None, execute_program=True,
-               show_progress=False):
+               show_progress=False, measure_phases=False):
     """Use the trained fixture only for an unsaved next step. Execute known fixture programs only."""
     from fixtures.storage_replay import learner_proof
     from oeis_learn import migration, review, state
@@ -380,10 +411,16 @@ def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None,
         args = old/"source", catalog, destination
         mark("preview")
         with _clock(times, "preview"):
-            report = migration.migrate(*args, stage=stage, layout=arm, progress=show_progress, **settings)
+            preview = _ImportClock(show_progress) if measure_phases else show_progress
+            report = migration.migrate(*args, stage=stage, layout=arm, progress=preview, **settings)
+            if measure_phases:
+                observation = dict(preview=preview.finish(), commits=preview.commits)
         mark("install")
         with _clock(times, "install"):
-            saved = migration.migrate(*args, report["digest"], stage=stage, progress=show_progress)
+            install = _ImportClock(show_progress) if measure_phases else show_progress
+            saved = migration.migrate(*args, report["digest"], stage=stage, progress=install)
+            if measure_phases:
+                observation["install"] = install.finish()
         if saved["reconciled"] != inputs[str(n)]["expected"] or report["historical"] != inputs[str(n)]["historical"]:
             raise ValueError("installed publication differs from the independent importer")
         mark("restore")
@@ -464,8 +501,11 @@ def _installed(root, inputs, arm, n, seed, settings, *, mark=lambda phase: None,
                     classification=report["historical"]["classification"], roots=report["expected"]["roots"])
         if "ranked" in inputs[str(n)]:
             work["ranked"] = ranked
-        return dict(timing=times, work=work, first=first, second=second, max_rss_kib=process_peak_kib(),
-                    revision=_native.build_revision())
+        result = dict(timing=times, work=work, first=first, second=second, max_rss_kib=process_peak_kib(),
+                      revision=_native.build_revision())
+        if measure_phases:
+            result["migration"] = observation
+        return result
 
 
 def run(output, *, pairs, rows=128, shard_groups=2, installed=False):

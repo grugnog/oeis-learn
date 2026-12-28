@@ -57,7 +57,7 @@ def pinned(state, catalog):
             raise ValueError("stopped sample inputs changed during capture")
 
 
-def selections(db, size, seed):
+def selections(db, size, seed, *, exclude=frozenset()):
     """Stratify by event rowid. Add real same-result admissions separately to measure reuse."""
     if size < 1:
         raise ValueError("expected a positive sample size")
@@ -73,10 +73,10 @@ def selections(db, size, seed):
         start = low+rng.randrange(i*span//n, (i+1)*span//n)
         row = db.execute("SELECT rowid,result FROM clean_events WHERE rowid>=? ORDER BY rowid LIMIT 1",
                          (start,)).fetchone()
-        if row:
+        if row and row[1] not in exclude:
             rows[row[0]] = row[1]
     if not rows:
-        raise ValueError("no events at sampled positions")
+        raise ValueError("no unused results at sampled positions")
     yield "spread", sorted(rows)
     if len(rows) == span or not db.execute("PRAGMA index_info(clean_event_result)").fetchone():
         return
@@ -230,18 +230,23 @@ def _catalog(catalog, inventory, root, entries):
     return _native.CatalogReader(str(root)).revision, originals
 
 
-def _templates(db, out, count, generation, seed):
+def _template_draws(db, period, count, generation, seed):
+    rng = Random(seed)
+    for _ in range(template_sample_size(count)):
+        lower = f"{rng.getrandbits(256):064x}"
+        row = db.execute("""SELECT digest,generation FROM proposal_templates WHERE period=? AND digest>=?
+                            ORDER BY digest LIMIT 1""", (period, lower)).fetchone()
+        if row and row[1] <= generation:
+            yield row
+
+
+def _templates(db, out, count, generation, seed, period, exclude):
     # A repeatable stream of index seeks keeps the smaller key set nested in the larger one.
-    first = db.execute("SELECT period FROM proposal_templates ORDER BY period,digest LIMIT 1").fetchone()
-    period = first[0] if first else "empty"
-    observer = novelty.Novelty(dict(policy="observe", version=novelty.POLICY_VERSION, template_period=period))
-    if first:
-        rng = Random(seed)
-        for _ in range(template_sample_size(count)):
-            lower = f"{rng.getrandbits(256):064x}"
-            row = db.execute("""SELECT digest,generation FROM proposal_templates WHERE period=? AND digest>=?
-                                ORDER BY digest LIMIT 1""", (period, lower)).fetchone()
-            if row and row[1] <= generation:
+    observer = novelty.Novelty(dict(policy="observe", version=novelty.POLICY_VERSION,
+                                    template_period=period if period is not None else "empty"))
+    if period is not None:
+        for row in _template_draws(db, period, count, generation, seed):
+            if row[0] not in exclude:
                 inserted = out.execute("INSERT OR IGNORE INTO proposal_templates VALUES(?,?,?)", (period, *row))
                 if inserted.rowcount:
                     observer.template_count += 1
@@ -290,11 +295,34 @@ def _seal(db, path, receipt, observer):
                (name, checkpoint, encode(counts), encode(summary), head))
 
 
-def capture(state, catalog, root, *, size=256, seed=10073):
+def capture(state, catalog, root, *, size=256, seed=10073, held_out=False):
     """Hold the lock only for capture, then run both writers on the private, sealed inputs."""
     samples = {}
     with pinned(state, catalog) as (db, history, inventory, receipt):
-        for name, ids in selections(db, size, seed):
+        low, = db.execute("SELECT min(rowid) FROM clean_events").fetchone()
+        high, = db.execute("SELECT max(rowid) FROM clean_events").fetchone()
+        first = db.execute("SELECT period FROM proposal_templates ORDER BY period,digest LIMIT 1").fetchone()
+        period = first[0] if first else None
+        excluded, templates_seen = set(), set()
+        calibration = {}
+        if held_out:
+            # Recreate the original spread AND nested sample against this same
+            # stopped publication. Exclude entire results, including unseen
+            # siblings. Keep the calibration fingerprints for independent review.
+            original = dict(selections(db, 256, 10073))
+            calibration = {name: digest(encode(ids)) for name, ids in original.items()}
+            previous = original.get("reuse", original["spread"])
+            for batch in batched(previous, 256):
+                excluded.update(r for r, in db.execute(
+                    f"SELECT result FROM clean_events WHERE rowid IN ({','.join('?'*len(batch))})", batch))
+            if period is not None:
+                templates_seen.update(key for key, _ in _template_draws(
+                    db, period, len(previous), receipt["generation"], 10073))
+            seed += 1
+        for name, ids in selections(db, size, seed, exclude=excluded):
+            thirds = [0, 0, 0]
+            for key in ids:
+                thirds[3*(key-low)//(high-low+1)] += 1
             folder = root/str(len(ids))
             path = folder/"source"
             (path/"history").mkdir(parents=True)
@@ -305,9 +333,13 @@ def capture(state, catalog, root, *, size=256, seed=10073):
                 lineage.execute("CREATE TABLE rewrites(id TEXT PRIMARY KEY,data BLOB)")
                 entries = _copy_archive(db, history, out, lineage, ids, receipt)
                 target, originals = _catalog(catalog, inventory, folder/"catalog", entries)
-                templates = _templates(db, out, len(ids), receipt["generation"], seed)
+                templates = _templates(db, out, len(ids), receipt["generation"], seed, period, templates_seen)
                 _seal(out, path, receipt, templates)
                 samples[name] = dict(events=len(ids), requested=size, seed=seed, main_entry_blobs=originals,
+                                     held_out=held_out, rowid_thirds=thirds, calibration_rows=calibration,
+                                     excluded_results=len(excluded), excluded_templates=len(templates_seen),
+                                     largest_result_group=out.execute("""SELECT max(n) FROM
+                                         (SELECT count(*) n FROM clean_events GROUP BY result)""").fetchone()[0],
                                      sampled_rows=digest(encode(ids)), publication=digest(encode(receipt)),
                                      head=receipt["generation"], target_matches_source=target == receipt["catalog_revision"],
                                      generations=out.execute("SELECT count(DISTINCT generation) FROM clean_events").fetchone()[0],

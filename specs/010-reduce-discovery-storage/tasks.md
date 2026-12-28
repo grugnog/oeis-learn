@@ -719,9 +719,9 @@ layout selection or production migration. Keep T022, T043 and T082 open.
 - [X] T194 [US2] Profile a direct format-6 import at the PR head. Separate reading, checks, evidence encoding, publication and verification on repeated long positions and low-sharing inputs. Freeze the same-layout control and comparison method before timing.
 - [X] T195 [US2] Add differential and damage tests for repeated work in the shared import path. Remove redundant validation, serialization and hashing where the exact dependencies permit it. Bound reuse, preserve occurrence identities, original bytes, failures and every decision.
 - [X] T196 [US2] Move measured costly per-event work into the Rust migration path used by both installed writers. Compare against the pinned reader and verifier, including interrupted and malformed inputs. Preserve independent restore, order, cancellation, stage pins and rollback.
-- [ ] T197 [US5] Measure direct imports with 1, 2, 4 and 8 workers in isolation. Compare matched releases on identical inputs in both orders, check exact outputs, record startup, CPU, wall, late rates and memory limits. Repeat close comparisons and explain any negative result. Keep exploratory measurements separate from T035 and release qualification.
-- [ ] T198 [US1] Prepare reproducible held-out format-6 sampling and phase forecasts. Exercise locally on disposable copies, report coverage and uncertainty, include indexing, install, cold restore and peak through the next save. Leave real observations for a separate decision.
-- [ ] T199 [US4] Record results, reproducible commands and remaining limits. Remove one-off instrumentation and unused branches. Run the installed CPU suites, native tests, recovery, CLI and offline probes from `tests/README.md`. Check the final diff and publish to the existing PR.
+- [X] T197 [US5] Measure direct imports with 1, 2, 4 and 8 workers in isolation. Compare matched releases on identical inputs in both orders, check exact outputs, record startup, CPU, wall, late rates and memory limits. Repeat close comparisons and explain any negative result. Keep exploratory measurements separate from T035 and release qualification.
+- [X] T198 [US1] Prepare reproducible held-out format-6 sampling and phase forecasts. Exercise locally on disposable copies, report coverage and uncertainty, include indexing, install, cold restore and peak through the next save. Leave real observations for a separate decision.
+- [X] T199 [US4] Record results, reproducible commands and remaining limits. Remove one-off instrumentation and unused branches. Run the installed CPU suites, native tests, recovery, CLI and offline probes from `tests/README.md`. Check the final diff and publish to the existing PR.
 
 Run T194 first. Test before implementation in T195–T196 and T198.
 Keep T197 free of profiling, builds and other test activity. Finish with
@@ -736,3 +736,9 @@ writers against the original ordered control and learner proof. Sweep
 1/2/4/8 in both directions on the shared SQLite path. Use new processes
 and disposable destinations, isolate all timed work and distinguish preview,
 install and restore. Record first and later commits and worker overhead.
+
+[Results and reproduction](import.md#direct-import-cpu-work-2026-12-28)
+include the additional 2,048-event sweep and two extra pairs for the
+close one- and two-checker result. The [local rehearsal](validation.md#local-held-out-rehearsal-2026-12-28)
+and [validation record](results.md#installed-validation) close this phase.
+T035 and T127 retain their formal comparisons and real-source requirements.

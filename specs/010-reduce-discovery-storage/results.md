@@ -1,6 +1,6 @@
 # Storage decision record
 
-## Status on 2026-12-27
+## Status on 2026-12-28
 
 **Keep the workstation on format 6.** On [one synthetic block of 40,100 events](#one-block-of-40100-events),
 compact SQLite cut first-image discovery storage by **16.2%** versus
@@ -10,6 +10,15 @@ than compact SQLite after two saves. SQLite had faster historical review
 and lower median donor latency. Neither layout has met the full storage,
 timing and recovery requirements. Preserve the stopped original, its
 complete dependencies and producer for rollback.
+
+On [matched CPU imports](import.md#matched-releases), the shared
+changes at `77ad3ef9` reduced wall time through independent restore
+by **22–28%** versus the preceding implementation of each layout.
+The benefit persisted with both orders on disposable cuts. It does
+not predict training throughput. Keep [one checker](import.md#checker-count)
+for the direct comparisons. The [held-out rehearsal](validation.md#held-out-storage-samples)
+validated the sampling and reporting procedure. The operator's
+401,000-event comparison uses the earlier build.
 
 Reuse matters. The [earlier synthetic direct imports](capacity.md#direct-references-and-exact-template-keys) cut
 candidate discovery bytes by 55–58% on the 9,049-event sample. Relative
@@ -22,7 +31,7 @@ time by 61–83% against the previous wheel.
 
 | Decision | Evidence and remaining work |
 | --- | --- |
-| Writer | Both integrated writers passed the installed-reader and next-step tests. The native reader and range digests protect ordering and SQL publication. The reference checker still supplies decisions. Both layouts passed the [maintenance and activation checks](import.md#repacking-and-reactivation). Native proof preparation and release qualification remain open. |
+| Writer | Both integrated writers passed the installed-reader and next-step tests. Rust validates ordered indices, compares authenticated positions and protects ordering and SQL publication. The reference checker still assembles detached proofs. Both layouts passed the [maintenance and activation checks](import.md#repacking-and-reactivation). Release qualification remains open. |
 | SQLite and Parquet | [Allocation by cut](capacity.md#one-block-of-40100-events) includes the commit marker, indexes and all shards. The first-image ranking changed between 2,048 and 40,100 events. The allowance for additional evidence was zero throughout. |
 | DuckDB | Optional read-only checks on frozen copies matched the SQLite reader, including pending cases and multi-origin support. Duplicate joins and stale inventories failed closed. Startup, scan and spill costs remain unmeasured. No runtime dependency or adoption. |
 | Recovery | [Five-save measurements](recovery.md#five-saves-after-direct-import) support retaining standalone backups, serial rotation, full verification and two independent resume points. Range sharing saved steady space but increased peak save allocation. |
@@ -616,6 +625,25 @@ the control for the outstanding comparison. Prioritize representative
 inputs with varied reuse before extrapolating to the workstation.
 
 ## Installed validation
+
+For T194–T199 the installed release wheel at `77ad3ef9` passed the
+[CPU suites](../../tests/README.md) with PyArrow and DuckDB available.
+The parallel group passed 1,331 tests, the serial group 45, offline AMD
+compilation one and CPU kernel interpretation five. The first parallel
+run found two layout tests that still called the previous private commit
+interface. Both now exercise the real grouping and verify rejection of
+an incorrect preceding hash. The entire parallel group passed on rerun.
+The serial group included the 8,193-job interrupted recovery comparison.
+Offline compilation emitted the Triton default FP fusion warning.
+
+The Rust workspace passed 136 tests and the native library configuration
+with PyO3 passed 26. CLI checks, the installed guest outside the checkout
+and the position, WASM, step and timing probes passed. Formatting checks
+passed for all changed Rust files. The workspace-wide formatting check
+reported existing differences in six untouched files. No HIP tests or
+operator data were used for this phase. See the [CPU profiles and worker
+trials](import.md#direct-import-cpu-work-2026-12-28) and
+[sampling rehearsal](validation.md#local-held-out-rehearsal-2026-12-28).
 
 For T193 the [workstation comparison](quickstart.md#run-the-401000-event-comparison-on-the-hip-workstation)
 ran the installed CPU wheel at `92558c3d` on 64 and 2,048 events in a

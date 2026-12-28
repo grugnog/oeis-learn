@@ -1301,6 +1301,212 @@ precludes a precise speedup claim. Both final reviews still cost more
 than [the earlier layouts](capacity.md#time-and-scale-sensitivity).
 The prior 2,048-event times above predate this correction.
 
+## Direct import CPU work, 2026-12-28
+
+The operator authorized isolated migration timing on disposable CPU
+inputs. The reference wheel was `92558c3d`. Its application sources
+match the running workstation revision `6d6f29ee`. The candidate
+wheel was `77ad3ef9`. The two releases used the same interpreter,
+native toolchain, fixture files, machine and pilot. No reader used
+another arm's installed output. Builds, profiles, timing and test suites
+ran separately.
+
+### Inputs and controls
+
+The repeated cut contains 640 admissions of 64 results with 5,000
+checked positions each. The varied cut contains 1,069 distinct results
+from 45 generations with the balanced signed-position fixture. Every
+result in both samples was reusable. These synthetic shapes test two
+degrees of sharing. They do not reproduce the full source mix.
+
+The reference streamed control fixed the complete ordered SHA-256 before
+candidate timing.
+
+| Events | Ordered digest |
+| ---: | --- |
+| 640 | `7a738f0718bbb3d53e6606b22add1a23de716de90a0454ecec0d1d72a502634d` |
+| 1,069 | `f8a600df316b6374a193c1fa01c046f273632bdb7f772b66c6fbdf3bb96bd621` |
+
+Each run used a fresh interpreter, 128 rows per block, two blocks per
+commit, seed 10073 and a new private destination. The machine had a
+four-CPU quota. OMP, MKL, OpenBLAS and Rayon each used one thread and
+`PYTHONHASHSEED` was zero. File caches could be warm. The pilot checks
+the original decisions, reconciled install, ordered export and ranking.
+The comparison also required equality of point, page, aggregate, review,
+donor, receipt, replay, next-step and RNG results. Both layouts went
+through a second save.
+
+To repeat, install each release separately. Use the checkout's
+`scripts` and `tests` on `PYTHONPATH`. Create both inputs once in the
+reference environment with this script in a fresh directory specified
+by `ROOT`.
+
+```python
+import json, os
+from pathlib import Path
+from fixtures.catalog import fixture_catalog
+from fixtures.format6 import stopped
+from scripts import evidence_pilot as pilot
+
+root = Path(os.environ["ROOT"])
+for n, sample in [(640, None), (1069, "balanced")]:
+    folder = root / str(n)
+    folder.mkdir()
+    stopped(fixture_catalog(folder), folder, shared=n, sample=sample)
+    pins = pilot.streamed_control(folder, n)
+    (root / f"{n}.json").write_text(json.dumps(pins))
+```
+
+Save the following as a file and call it with the event count, layout
+and worker count. Redirect each result to a separate file and compare
+the complete `work` objects for a given count. Use the same catalog
+bytes throughout. The pilot can use `measure_phases=True` with the new
+wheel for commit intervals. The original timing runs observed the same
+phase and commit boundaries outside the wheel on both releases.
+
+```python
+import json, os, sys
+from pathlib import Path
+from scripts import evidence_pilot as pilot
+
+if __name__ == "__main__":
+    root = Path(os.environ["ROOT"])
+    n, layout, workers = sys.argv[1:]
+    inputs = {n: json.loads((root / f"{n}.json").read_text())}
+    settings = dict(rows=128, shard_groups=2, workers=int(workers))
+    print(json.dumps(pilot._installed(root, inputs, layout, int(n), 10073, settings)))
+```
+
+### Matched releases
+
+Each row covers two pairs with one checker, reference first and
+candidate first. Times are arithmetic means in seconds. The last three
+columns include preview and installation through the independent
+fresh-process restore. The additional in-process reopen, read probes,
+second save and learner proof run separately.
+
+| Cut and layout | Preview before | Preview after | Through restore before | Through restore after | Wall reduction |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 640 SQLite | 13.63 | 9.10 | 19.60 | 14.18 | 27.7% |
+| 640 SQLite + Parquet | 13.15 | 8.87 | 19.34 | 14.04 | 27.4% |
+| 1,069 SQLite | 16.56 | 12.23 | 23.40 | 18.19 | 22.3% |
+
+The candidate took less time in both orders in every row. Preview
+process CPU fell from 13.52 to 8.99, 13.00 to 8.76 and 16.42 to
+12.04 seconds respectively. Discovery allocation matched within each
+pair. It was 1,404,928 and 1,298,432 bytes on the repeated inputs.
+The varied input used 9,068,544 bytes in one pair and 9,064,448 in the
+other. A one-page difference between runs is meaningful when checking
+byte totals. These are exploratory comparisons of shared migration
+changes within each layout. Two pairs cannot reliably rank layouts or
+establish a training benefit.
+
+### Where the time went
+
+The first call profiles identified JSON encoding, catalog seeks, position
+ordering and compression as common costs. For a like-for-like diagnostic
+repeat, preload `torch._dynamo` before enabling `cProfile` around a single
+SQLite preview on each frozen input, in the order shown above. Both wheels
+used one checker with progress enabled. Times below are seconds within
+instrumented runs. Rows overlap. Use the unprofiled pairs above for speed.
+
+| Operation | Repeated before | Repeated after | Varied before | Varied after |
+| --- | ---: | ---: | ---: | ---: |
+| Build evidence and links | 8.42 | 4.55 | 10.45 | 9.10 |
+| Verify committed ranges | 4.76 | 3.07 | 5.26 | 5.09 |
+| Format-6 object reader | 1.76 | 0.59 | 1.81 | 0.77 |
+| Position ordering including prompt checks | 1.15 | 0.05 | 1.32 | 0.10 |
+| Authenticated prefix | 1.79 | 0.48 | 0.75 | 0.81 |
+| JSON encoder self time | 3.75 | 2.84 | 3.45 | 3.70 |
+| Compression | 1.14 | 0.13 | 1.94 | 0.25 |
+| Publish groups | 1.59 | 1.27 | 2.33 | 2.83 |
+
+Rust now checks arbitrary-length signed decimal order on each untrusted
+position list. During the original authenticated scan it also establishes
+whether every index forms a consecutive signed 64-bit run. The same
+unchanged original can compare each claim to that run up to the first
+mismatch. Changed originals still require comparing both streams. Gaps,
+overflow and unsupported sources keep the full reader. No compact
+position record supplies authority for reuse.
+
+The writer uses the bytes it had to encode to check the block budget to
+advance the existing hash chain. Verification independently reconstructs
+and hashes its own bytes. The SQL projection uses the audit object that
+produced the digest input. The importer reuses the verified guest digest
+and at most two compressed guest objects with inputs up to 256 KiB each.
+No database keys are cached. The integrated writer validates at publication
+and again on independent verification, cutting receipt checks from three
+to two per reusable event. Standalone copies still validate before writing.
+
+Sharing matters. On the varied cut, the JSON encoder made 104,437 calls
+instead of 118,333 but took longer in this profile. Publication and
+prefix checks also took longer there. The stable savings were position
+validation and guest compression. Independent verification, occurrence
+identity and the format-6 JSON spelling remain substantial costs.
+
+### Checker count
+
+Keep one checker as the default for these direct comparisons. With one,
+the caller performs reassessment. Larger counts spawn processes, pass
+bounded batches to them and publish returned work in the original order.
+Reading the archive, writing transactions and verifying the final copy
+still involve the coordinator. This is a migration setting only.
+
+The candidate swept 1, 2, 4 and 8 in ascending and descending order on
+SQLite. The 1,069-event comparison of one and two changed winner between
+orders. Two more pairs in opposite orders brought those cells to four
+runs each. The short repeated cut had just two full commits, so we added
+2,048 repeated events with the same recipe and eight full commits. Its
+reference ordered digest was
+`74acde30ac6fea491d4e901ce05c037609c40237c6872500b1cd8283508623a8`.
+One extra reference install took 35.00 s for preview and 7.77 s for
+installation. All 41 installs across the paired comparisons, extra
+control and checker sweeps matched their reference work.
+
+The table reports arithmetic means. First commit includes pool startup
+and work through the first 256-event durable boundary. Preview CPU sums
+parent process time and CPU of reaped children. The last column is
+the rate of the last **full** commit. It excludes any partial group
+and pool teardown.
+
+| Events | Checkers | First commit s | Preview wall s | Preview CPU s | Through restore s | Last events/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 640 | 1 | 1.80 | 8.58 | 8.46 | 14.18 | 175 |
+| 640 | 2 | 3.45 | 12.72 | 17.05 | 17.85 | 137 |
+| 640 | 4 | 3.96 | 11.55 | 22.65 | 16.62 | 171 |
+| 640 | 8 | 7.30 | 14.94 | 38.25 | 19.99 | 205 |
+| 1,069 | 1 | 1.52 | 13.59 | 13.40 | 20.10 | 165 |
+| 1,069 | 2 | 2.63 | 12.85 | 17.71 | 18.81 | 231 |
+| 1,069 | 4 | 3.52 | 13.89 | 25.29 | 19.60 | 237 |
+| 1,069 | 8 | 5.51 | 15.37 | 35.98 | 21.37 | 349 |
+| 2,048 | 1 | 1.80 | 23.83 | 23.66 | 30.94 | 165 |
+| 2,048 | 2 | 3.38 | 25.02 | 33.95 | 32.30 | 188 |
+| 2,048 | 4 | 3.87 | 24.96 | 39.93 | 31.83 | 217 |
+| 2,048 | 8 | 6.39 | 28.24 | 54.20 | 35.42 | 273 |
+
+Two checkers won three of the four varied preview pairs, averaging
+5.5% less wall time at 32% more CPU. Preview ranges overlapped
+(12.17–15.53 s versus 12.02–13.90 s). There is no clear universal
+win. On 2,048 events the intervening six commits averaged 163, 176,
+179 and 180 events/s respectively. A pool can drain work already queued
+in the last interval. The average time from the last commit to the
+verification phase was under 0.01, 0.40, 0.50 and 1.07 s respectively.
+The modest interior gain could matter at scale, especially with more
+physical CPUs. Test that hypothesis on representative inputs before
+changing a default.
+
+The VM reported five logical CPUs with a four-CPU quota and a 16 GiB
+memory limit. The change in system steal ticks divided by elapsed
+ticks across all five CPUs was about 2.0–3.5% during the matched release
+previews and 1.4–14.0% across all trials. All elapsed times include
+the observed contention. On 2,048 events, the mean increase
+in the cgroup throttling counter was zero for one or two checkers,
+0.37 s for four and 5.68 s for eight. The parent high-water mark reached
+441 MiB across the sweeps. The largest reaped checker reached 392 MiB.
+These maxima cannot establish simultaneous process-family usage.
+Eight checkers oversubscribe this host. Keep all trials, including the
+slow 15.52 s two-checker preview on 640 events.
+
 ## Remaining evidence
 
 T022 still holds training comparisons and selection. Qualify the release

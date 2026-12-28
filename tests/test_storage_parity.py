@@ -333,8 +333,12 @@ def test_evidence_layout_fallback_and_field_presence(tmp_path, layout):
                for n, data, extra in ((1, original, "{}"), (2, dict(original, origin=None), ' {"origin":null}'))]
     with closing(_native.Store(tmp_path/"index.sqlite")) as db:
         _native.create_evidence_store(db)
-        store._commit(db, tmp_path, layout, 1, 1, b"", [records], lambda _: None, shard=1)
-        assert store._read_block(db, tmp_path, 1, layout)[0] == records
+        groups = store._groups(records, None, len(records), store.Progress(), b"")
+        _, count, chain = store._commit(db, tmp_path, layout, 1, 1, groups, lambda _: None, shard=1)
+        assert count == len(records)
+        assert store._read_block(db, tmp_path, 1, layout, prior_chain=b"") == (records, chain)
+        with pytest.raises(ValueError, match="changed committed range"):
+            store._read_block(db, tmp_path, 1, layout, prior_chain=b"wrong")
         db.execute("UPDATE evidence_blocks SET first_ordinal=2")
         with pytest.raises(ValueError, match="ordinal"):
             store._read_block(db, tmp_path, 1, layout, first_expected=1)

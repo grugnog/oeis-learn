@@ -276,6 +276,31 @@ devices, phases and sample counts. Open files that were already deleted
 may be missing from those peak measurements. The installed sizes and
 work checks use the files directly. Keep the usual container permissions.
 
+### Collect an independent format-6 sample
+
+Use this only after the current large comparison finishes and the operator
+elects to take a fresh sample. This CPU command needs the same stopped
+publication and catalog as the original 256-position comparison.
+
+```bash
+bash scripts/pilot-storage.sh --compare-format6 --held-out
+```
+
+It uses the existing read-only mounts, CPU image and private output folder.
+Keep the previous review ZIP. In the new `comparison/storage.json`, check
+`matched`, each sample's `publication` and `calibration_rows` against
+the previous `publication` and `sampled_rows` for **both** original cuts.
+If they differ, independence from the earlier run is unverified. Retain
+the measurements and describe the change in source.
+
+Inspect `rowid_thirds`, generations, entries, result reuse, position
+layouts and the missing-history and eligibility counts before extrapolating.
+Each arm's `migration` separates the preview, durable commits and installation
+including fresh-process restore. The OS page cache can still be warm.
+The `forecast` section shows [sensitivity to the workload](validation.md#held-out-storage-samples)
+and explicitly lists missing full-size measurements. It cannot approve a
+production conversion or select a storage layout.
+
 ## Check individual training operations
 
 Use the installed CPU wheel and the same isolated setup as the peak
