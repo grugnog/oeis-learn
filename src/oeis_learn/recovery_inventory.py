@@ -45,7 +45,7 @@ def rollback(root, report):
     return expected
 
 
-def walk(points, purpose, *, deep=False, epoch=None, before_image=None):
+def walk(points, purpose, *, deep=False, epoch=None, before_image=None, restored_head=None):
     """Collect paths under the caller's pin. Never grant permission to unlink.
 
     Check both physical replicas even if all logical digests match. Costing
@@ -67,7 +67,8 @@ def walk(points, purpose, *, deep=False, epoch=None, before_image=None):
                 paths.update(item[0] for item in publisher.evidence.groups.files.values())
             return Inventory(purpose, [(marker, head)], paths, {})
     history, paths = points.dependencies(verify=purpose != Purpose.COST, allow_shared=purpose == Purpose.PORTABLE,
-                                         deep=deep, before_image=before_image)
+                                         deep=deep, before_image=before_image,
+                                         _restored_head=restored_head)
     cut = Inventory(purpose, history, paths, {})
     head = history[-1][1]
     if "visible" in head["inputs"]["configuration"]:

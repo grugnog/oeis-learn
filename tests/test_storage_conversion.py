@@ -554,7 +554,13 @@ def test_repack_preserves_rollback_and_fails_closed(tmp_path, stopped_publicatio
     for generation in (1, 2, 3):
         initial, _ = points.record(generation, require_learner=generation > 1)
         after, _ = saved.record(generation, require_learner=generation > 1)
-        assert dict(after, work=initial["work"], parent=initial["parent"]) == initial
+        # Repacking changes physical image and parent hashes. The metadata
+        # proof must authenticate each copy's own layout independently.
+        assert initial["verified_metadata"] == state.metadata_seal(initial)
+        assert after["verified_metadata"] == state.metadata_seal(after)
+        normalized = dict(after, work=initial["work"], parent=initial["parent"])
+        normalized["verified_metadata"] = state.metadata_seal(normalized)
+        assert normalized == initial
         assert saved.scoring_model(after)[1] == initial["compact_weights_sha256"]
     assert state.replay(old.catalog, final, "A000001", generation=1) == history
     (saved.root/after["work"]).write_bytes(b"broken")

@@ -229,6 +229,36 @@ def exercise(root, report, folder, count):
     phase("checks complete")
 
 
+def check_preflight(report):
+    """Display the full-run constraints before any disposable calibration work."""
+    preflight = report["preflight"]
+    capacity = preflight["capacity"]
+    work, = (v for v in capacity["volumes"].values() if "work" in v["roles"])
+    print(f"Stopped generation {preflight['generation']} | {capacity['sample']['events']:,} events"
+          f" | prior rehearsal match {report['matches_prior_rehearsal']}"
+          f" | stress margin through save {work['through_save_margin_bytes']['upper']/2**30:.1f} GiB"
+          f" | later maintenance margin {work['maintenance_margin_bytes']/2**30:.1f} GiB", flush=True)
+    probes = capacity["loop_probes"]
+    if probes:
+        total = probes["waiting"] + probes["dispatched"]
+        print(f"Optional probes {total} (previously 107) | {probes['waiting']} waiting"
+              f" | {probes['dispatched']} dispatched | {probes['live']} live"
+              f" | {probes['consumed']} consumed | no change to the stopped save", flush=True)
+    print("Mandatory queues | " + json.dumps(capacity["mandatory"], sort_keys=True), flush=True)
+    if not report["matches_prior_rehearsal"]:
+        print("Stopped save differs from the prior rehearsal. Review the new census.", flush=True)
+
+    # Only space projections for the full conversion are independent of
+    # this diagnostic. Never use a blocked check as preparation authority.
+    refusals = preflight["refusals"]
+    if refusals:
+        print("Full migration blocked | " + ", ".join(refusals), flush=True)
+        space = ("insufficient capacity", "insufficient inodes for staged and recovery shards",
+                 "stress case exceeds space after reserve on device ")
+        if any(not reason.startswith(space) for reason in refusals):
+            raise ValueError(f"preflight refused: {refusals}")
+
+
 def study(source, catalog, root, *, resume=False, size=16384):
     from fixtures.format6_cut import capture
 
@@ -245,16 +275,7 @@ def study(source, catalog, root, *, resume=False, size=16384):
                                           for k in ("rehearsal", "source_digest")):
             raise ValueError("changed stopped publication since the earlier check")
         report.update(preflight=preflight, matches_prior_rehearsal=preflight["rehearsal"] == REHEARSAL)
-        # Capacity for a full installation is independent of this disposable
-        # sample. Never expose a preparation pin, even on a clear preflight.
-        refusals = preflight["refusals"]
-        if refusals:
-            print("Full migration blocked | " + ", ".join(refusals), flush=True)
-            if any(reason == "outstanding work" or reason.startswith("incomplete layout")
-                   for reason in refusals):
-                raise ValueError(f"preflight refused: {refusals}")
-        if not report["matches_prior_rehearsal"]:
-            print("Stopped save differs from the prior rehearsal. Review the new census.", flush=True)
+        check_preflight(report)
         if "sample" not in report:
             report["phase"] = "capture"
             save(root, report)

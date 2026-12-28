@@ -212,3 +212,91 @@ def test_legacy_pending_visible_inputs_and_versions(tmp_path, catalog):
             ready[2]["origin"]["source_cursor"] = 5
             with pytest.raises(ValueError, match="cross-target"):
                 matching._validate_converted_fit(ready[2], target.index)
+
+
+def test_converted_fits_execute_once_and_keep_provenance(catalog, tmp_path):
+    import json
+    from contextlib import closing
+    from fixtures.format6 import stopped
+    from oeis_learn import _native, attribution
+    from oeis_learn.run import Run
+
+    def pending(db, bundle):
+        search = bundle["pending_search"]
+        job = search["jobs"][0][1]
+        prompt, shape = job["prompt"], job["structure"]
+        cross = dict(job["origin"], route=attribution.CROSS, source_entry=prompt["entry"], source_cursor=3)
+        recipient = dict(prompt, entry="A000002")
+        fit = dict(outcome="fitted", structure=shape, assignment=[],
+                   ground=_native.validate_assignment(shape, [], None, None))
+        executable = json.loads(_native.frozen_package(shape, []))
+        executable["rules"]["fuel"] = 10_000_000
+        bundle["catalog_order_cursor"] = ("A000001", 0, 5, [[(recipient, shape)]])
+        search.update(proposal_version=1, submitted=5,
+                      transfer_ready=[dict(prompt=recipient, structure=shape, origin=job["origin"])],
+                      jobs=[("solver", dict(job, cursor=2)), ("visible", dict(job, cursor=3, fit=fit)),
+                            ("fast", job), ("admit", dict(job, cursor=4, fit=fit, executable=executable)),
+                            ("cross_admit", dict(job, cursor=5, fit=fit, executable=executable,
+                                                 origin=cross, prompt=recipient, reserved=True))])
+
+    entries = {entry: [(i, i) for i in range(32)] for entry in ("A000001", "A000002")}
+    old = stopped(lambda _: catalog(entries), tmp_path, customize=pending)
+    args = old.state, old.catalog, tmp_path/"installed"
+    stage = tmp_path/"stage"
+    preview = migration.migrate(*args, stage=stage)
+    assert preview["pending"]["converted"] == 3
+    migration.migrate(*args, preview["digest"], stage=stage)
+    for restart in range(2):
+        with closing(Run(old.catalog, args[-1], "cpu", fast_workers=1, solver_workers=1, check_workers=1)) as run:
+            assert len(run.decoded_pages) == len(run.transfer_ready) == 1
+            assert [f["cursor"] for f in run.ready_fits] == ([] if restart else [3, 4, 5])
+            run.advance_evaluation([])
+            for _ in range(300):
+                if (not run.ready_fits and not run.workers.depth("fast", "solver", "evaluation")
+                        and not run.archive.feedback_ready() and not run.archive.ledger.pending()):
+                    break
+                run.accept_results(run.workers.poll(.1))
+            else:
+                pytest.fail("pending work did not drain")
+            _, offers, _ = run.archive.db.publication_tables()
+            rows = [json.loads(data) for data, in run.archive.db.execute(
+                f"SELECT data FROM {offers} WHERE json_extract(data,'$.policy')='converted-fit/v1'")]
+            assert run.archive.db.execute("SELECT count(*) FROM proposals_seen").fetchone() == (5,)
+            assert sorted(row["cursor"] for row in rows) == [3, 4, 5]
+            assert all(row["origin"]["model_version_unknown"] for row in rows)
+            cross, = (row for row in rows if row["cursor"] == 5)
+            assert cross["origin"]["source_cursor"] == 3
+            assert cross["origin"]["converted"]["subset"] == list(range(16))
+            assert run.submitted == 5 and not run.worker_failures
+            if not restart:
+                run.save()
+
+
+@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
+def test_stopped_restore_shares_head_proof_only_with_identical_inventory(stopped_publication, tmp_path,
+                                                                        layout, monkeypatch):
+    if layout == "parquet":
+        pytest.importorskip("pyarrow.parquet")
+    old = stopped_publication
+    args = old.state, old.catalog, tmp_path/"installed"
+    stage = tmp_path/"stage"
+    report = migration.migrate(*args, stage=stage, layout=layout)
+    migration.migrate(*args, report["digest"], stage=stage)
+    verified = []
+    check = state.RecoveryPoints._verify_image
+
+    def record(self, db, row, *rest):
+        verified.append(row["generation"])
+        return check(self, db, row, *rest)
+
+    monkeypatch.setattr(state.RecoveryPoints, "_verify_image", record)
+    with migration._read(args[-1]) as source:
+        assert verified == [1]
+        migration._installed_assets(source, verify=False)
+        migration._installed_assets(source, verify=True)
+        assert verified == [1]
+        source.restored_head = dict(source.restored_head, generation=2)
+        with pytest.raises(ValueError, match="changed migration recovery head"):
+            migration._installed_assets(source, verify=True)
+    with migration._read(args[-1]):
+        assert verified == [1, 1]

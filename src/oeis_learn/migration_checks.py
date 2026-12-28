@@ -142,9 +142,11 @@ def _requests(tasks, progress):
             progress.active_ordinal = None
             return
         except ValueError as error:
-            if "budget" in str(error):
-                raise _resource(ordinal, "source") from error
-            raise
+            # A missing object and an oversized object can share a bounded
+            # lookup. Keep its actual explanation with the affected ordinal.
+            failure = ValueError(f"migration occurrence {ordinal}: {error}")
+            failure.ordinal = ordinal
+            raise failure from error
         yield _admit(task, ordinal)
         ordinal += 1
 

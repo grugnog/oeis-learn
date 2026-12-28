@@ -38,20 +38,26 @@ def check_format(db):
 def read_assets(db, key, guests):
     # Reject impossible values inside SQLite before copying them through
     # the Python boundary. The guest is one complete evidence object.
-    rule = db.execute("""SELECT guest,payload FROM rules
-                         WHERE id=? AND typeof(guest)='text' AND typeof(payload)='text'
-                         AND length(CAST(guest AS BLOB))=64
-                         AND length(CAST(payload AS BLOB))<=?""", (key, EVIDENCE_BYTES)).fetchone()
+    rule = db.execute("""SELECT guest,CASE WHEN length(CAST(payload AS BLOB))<=? THEN payload END
+                         FROM rules WHERE id=? AND typeof(guest)='text' AND typeof(payload)='text'
+                         AND length(CAST(guest AS BLOB))=64""", (EVIDENCE_BYTES, key)).fetchone()
     if rule is None:
-        raise ValueError("missing archived rule or rule exceeds evidence budget")
+        raise ValueError("missing or invalid archived rule")
     guest_id, payload = rule
+    if payload is None:
+        raise ValueError("archived rule exceeds evidence budget")
     if hashlib.sha256((guest_id + payload).encode()).hexdigest() != key:
         raise ValueError("archived rule digest mismatch")
     if guest_id not in guests:
-        guest = db.execute("SELECT bytes FROM guests WHERE id=? AND typeof(bytes)='blob' AND length(bytes)<=?",
-                           (guest_id, EVIDENCE_BYTES)).fetchone()
-        if guest is None or hashlib.sha256(guest[0]).hexdigest() != guest_id:
-            raise ValueError("missing or changed archived guest, or guest exceeds evidence budget")
+        guest = db.execute("""SELECT CASE WHEN length(bytes)<=? THEN bytes END
+                              FROM guests WHERE id=? AND typeof(bytes)='blob'""",
+                           (EVIDENCE_BYTES, guest_id)).fetchone()
+        if guest is None:
+            raise ValueError("missing or invalid archived guest")
+        if guest[0] is None:
+            raise ValueError("archived guest exceeds evidence budget")
+        if hashlib.sha256(guest[0]).hexdigest() != guest_id:
+            raise ValueError("changed archived guest")
         guests[guest_id] = guest[0]
     return json.loads(payload), guests[guest_id], guest_id
 

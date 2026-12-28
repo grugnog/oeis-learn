@@ -320,6 +320,34 @@ esac
     assert invoke("--retire-loop-probes", "--preflight", "--retire-loop-probes").returncode == 2
     assert invoke("--retire-loop-probes", "--apply", str(work), "b"*64).returncode == 2
 
+    # Simulate git status so local changes outside this test do not change
+    # the clean-checkout check. The revision still comes from the repository.
+    import shutil
+    git = tmp_path/"git"
+    git.write_text('#!/bin/bash\nif [[ "$3" == status ]]; then exit 0; fi\nexec "$GIT_EXE" "$@"\n')
+    git.chmod(0o755)
+    env["GIT_EXE"] = shutil.which("git")
+
+    def study(*args):
+        return subprocess.run([str(repo/"scripts/check-storage-hip.sh"), *args], cwd=tmp_path,
+                              capture_output=True, text=True, env=env, timeout=15)
+
+    assert study().returncode == 2
+    assert study("--prepare").returncode == 2
+    assert study("--retire-loop-probes").returncode == 17
+    private, = tmp_path.glob("oeis-checkers.*")
+    assert study("--resume", str(work)).returncode == 2
+    assert study("--resume", str(private)).returncode == 17
+    calls = [cmd for cmd in (tmp_path/"calls").read_text().splitlines()
+             if cmd.startswith("run ") and "scripts.storage_checkers" in cmd]
+    assert [cmd.split()[-1] for cmd in calls] == ["fresh", "resume"]
+    for cmd in calls:
+        assert "--network=none" in cmd and "--device" not in cmd
+        assert f"src={state},dst=/source,readonly" in cmd and f"src={catalog},dst=/catalog,readonly" in cmd
+        assert f"src={private},dst=/out" in cmd and "dst=/opt/oeis-learn/tests,readonly" in cmd
+        assert "scripts.migrate_storage" not in cmd and "prepare" not in cmd
+
+
 
 @pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGINT"])
 @pytest.mark.parametrize(("phase", "expected"), [("validate_source", "no_authority"),
@@ -473,5 +501,11 @@ def test_exact_stress_margin_through_sealed_apply(run, tmp_path, monkeypatch, st
     volume, = forecast["capacity"]["volumes"].values()
     assert volume["through_save_margin_bytes"]["upper"] == 0
     assert not forecast["refusals"]
+    # Spend the actual work allocation as the stage and destination grow.
+    # Preflight pins and the review already exist at this starting cut.
+    def allocated():
+        return sum(p.stat().st_blocks*512 for p in work.rglob("*"))
+    initial = allocated()
+    monkeypatch.setattr(migration_capacity, "available", lambda _: required+floor+initial-allocated())
     preview = run("prepare")
     assert run("apply", preview["digest"])["operation"] == "installed"

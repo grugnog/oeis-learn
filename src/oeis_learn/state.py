@@ -1140,7 +1140,7 @@ class RecoveryPoints:
                     report["removed_bytes"] += stat.st_size
                     report["removed_allocated_bytes"] += stat.st_blocks * 512
 
-    def dependencies(self, *, verify=False, allow_shared=False, deep=False, before_image=None):
+    def dependencies(self, *, verify=False, allow_shared=False, deep=False, before_image=None, _restored_head=None):
         """Return all markers and physical dependencies under the caller's pin.
 
         An estimate uses the head's authenticated inventory for each bound
@@ -1149,6 +1149,11 @@ class RecoveryPoints:
         from . import evidence_snapshots
 
         history = self.history()
+        # A stopped migration already restored the head under this pin.
+        # Recheck the bytes and all replicas here. Only the logical scan of
+        # that same certified image can be shared across the two readers.
+        if _restored_head is not None and history[-1][1] != _restored_head:
+            raise ValueError("changed migration recovery head")
         recent = self._recent(history)
         keep, protected, inventories = set(), set(), {}
         head_report = None
@@ -1174,6 +1179,7 @@ class RecoveryPoints:
                         if before_image:
                             before_image(row)
                         with self._select(n, require_learner=paired, _pinned=True,
+                                          metadata=not deep and row == _restored_head,
                                           _cut=(marker, row, parent), _inventories=inventories) as selected:
                             _, publisher, _, _ = selected
                             if ref and key not in inventories:
@@ -1187,7 +1193,7 @@ class RecoveryPoints:
                             self._read_compact(row, score)
                 elif ref and key not in inventories:
                     if head_report is None:
-                        with self.publication(n) as (_, publisher):
+                        with self.publication(n, metadata=row == _restored_head) as (_, publisher):
                             head_report = publisher.evidence.report
                     if hashlib.sha256(encode(head_report)).hexdigest() != ref["digest"]:
                         raise ValueError("changed installed evidence inventory")

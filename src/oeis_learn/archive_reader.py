@@ -92,10 +92,11 @@ def native_source(source):
             before = path.stat()
             db = stack.enter_context(closing(_native.Store(path, readonly=True, immutable=True)))
             from .matching import _stamp
-            if (not os.path.samestat(before, path.stat()) or
-                    (source.stamps and name in source.stamps and source.stamps[name] != _stamp(path)) or
-                    (not (source.stamps and name in source.stamps)
-                     and state.RecoveryPoints.digest(path) != source.assets[name])):
+            if source.stamps and name in source.stamps:
+                verified = source.stamps[name] == (_stamp(path), source.assets.get(name))
+            else:
+                verified = state.RecoveryPoints.digest(path) == source.assets.get(name)
+            if not os.path.samestat(before, path.stat()) or not verified:
                 raise ValueError("changed source during native handoff")
             return db
 

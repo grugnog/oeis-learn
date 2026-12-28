@@ -48,7 +48,7 @@ class Source:
     stamps: dict | None = None
     configuration: dict | None = None
     lock: object | None = None
-    verified_roots: dict | None = None
+    restored_head: dict | None = None
     template_proof: tuple | None = None
     template_census: tuple | None = None
 
@@ -80,7 +80,8 @@ def _asset(source, relative, progress=None):
         raise ValueError("stopped source changed while hashing")
     if source.stamps is None:
         source.stamps = {}
-    source.stamps[str(relative)] = stamp
+    # A reused file identity must still refer to its original content pin.
+    source.stamps[str(relative)] = (stamp, source.assets[str(relative)])
     return path
 
 
@@ -231,7 +232,7 @@ def _current(root, stack, progress=None):
                    archive_format="current", snapshot=config["snapshot"],
                    **{k: summary.get(k) for k in ("catalog_revision", "run_id", "model_version", "source_revision")})
     source = Source(root, db, receipt, saved["bundle"], summary, {}, publisher=publisher, evidence=points.evidence, configuration=config)
-    source.verified_roots = row["inputs"]["roots"]
+    source.restored_head = row
     source.template_proof = points._template_proof
     # A fresh current run has no imported history. Never treat a damaged
     # installation or an expanded comparison copy as such an origin.
@@ -282,7 +283,8 @@ def _installed_assets(source, *, verify):
     """Acquire portable dependencies from a single pinned reader graph."""
     from .recovery_inventory import Purpose, walk
     points = state.RecoveryPoints(source.root)
-    cut = walk(points, Purpose.INSTALL if verify else Purpose.COST, epoch=source.receipt["epoch"])
+    cut = walk(points, Purpose.INSTALL if verify else Purpose.COST, epoch=source.receipt["epoch"],
+               restored_head=source.restored_head)
     if source.receipt.get("initial_current"):
         source.stamps["migration.json"] = None
     elif cut.approval is None and "migration.json" not in {p.name for p in cut.paths}:
@@ -998,7 +1000,8 @@ def _continuation(bundle):
 def _reconcile(target, bundle):
     search = bundle["pending_search"]
     model = bundle["learner"]
-    return dict(current=_counts(target.db), roots=(target.verified_roots if isinstance(target, Source) else target.publisher.verify()),
+    return dict(current=_counts(target.db), roots=(target.restored_head["inputs"]["roots"]
+                                                    if isinstance(target, Source) else target.publisher.verify()),
                 model_version=model["version"], compact_weights_sha256=learning.compact_weights_digest(model),
                 continuation=_continuation(bundle),
                 reporting=novelty.reporting_digest(bundle["random_proposals"]),
@@ -1481,9 +1484,10 @@ def history(root):
 def _unchanged(source):
     if source.lock:
         archive_reader.check_stopped(source.root, current=bool(source.publisher), lock=source.lock)
-    for name, stamp in source.stamps.items():
+    for name, pin in source.stamps.items():
         path = source.root/name
-        if path.is_symlink() or path.resolve() != path or (matching._stamp(path) if path.exists() else None) != stamp:
+        current = (matching._stamp(path), source.assets.get(name)) if path.exists() else None
+        if path.is_symlink() or path.resolve() != path or current != pin:
             raise ValueError(f"changed stopped source asset: {name}")
 
 

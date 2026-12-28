@@ -49,3 +49,21 @@ def test_actual_checker_preview(stopped_publication, tmp_path, workers):
     assert sum(c["events"] for c in row["commits"]) == count
     assert row["preview_s"] > 0
     assert not (old.state.parent/"new").exists()
+
+
+def test_checker_study_reports_both_margins_and_honors_integrity_refusals(capsys):
+    volume = dict(roles=["work"], through_save_margin_bytes={"upper": -(2**30)},
+                  maintenance_margin_bytes=-4*2**30)
+    probes = dict(live=12, waiting=101, dispatched=6, consumed=2)
+    capacity = dict(mandatory={"fast": 3}, volumes={"one": volume}, sample=dict(events=100),
+                    loop_probes=probes)
+    scan = dict(generation=48, capacity=capacity, refusals=["insufficient capacity"])
+    report = dict(preflight=scan, matches_prior_rehearsal=True)
+    study.check_preflight(report)
+    text = capsys.readouterr().out
+    assert "107 (previously 107)" in text and "101 waiting" in text and "6 dispatched" in text
+    assert "-1.0 GiB" in text and "-4.0 GiB" in text and '"fast": 3' in text
+    for refusal in ("outstanding work", "incomplete layout or history sample", "unexpected prerequisite"):
+        scan["refusals"] = [refusal]
+        with pytest.raises(ValueError, match="preflight refused"):
+            study.check_preflight(report)
