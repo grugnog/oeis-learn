@@ -520,7 +520,7 @@ def main():
                           help="Compare larger private samples excluding both controls, then exercise recovery")
     mode.add_argument("--long-positions", type=int, nargs="+", metavar="EVENTS")
     mode.add_argument("--display", action="store_true", help="Show container progress from standard input")
-    mode.add_argument("--migration-display", choices=("preflight", "prepare", "apply"))
+    mode.add_argument("--migration-display", choices=("preflight", "prepare-if-ready", "prepare", "apply"))
     mode.add_argument("--pack", nargs="+", type=int, metavar="EXIT", help="storage exit and optional trace exit")
     args = parser.parse_args()
     if (args.held_out or args.rehearse) and not args.compare:

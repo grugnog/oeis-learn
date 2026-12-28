@@ -58,10 +58,46 @@ def _report(forecast, settings, elapsed, work):
                                     "Full catalog, data skew, eight-group commits and restart cost may differ."))
 
 
-def run(action, source, catalog, work, *, digest=None, reserve=0, progress=False, paths=None):
-    """Never advance from assessment to staging or staging to installation implicitly."""
-    if action not in ("preflight", "prepare", "apply") or (action == "apply") != (digest is not None):
+def _rehearsal(publication, capacity):
+    """Reproduce the spread sample's full source census, independent of cut size and build."""
+    central = capacity["scenarios"]["central"]
+    population = dict(events=central["events"], results=capacity["sample"].get("result_rows", central["result_rows"]),
+                      templates=central["templates"], rollback=capacity["rollback_bytes"],
+                      learner=capacity["source_bytes"]["checkpoint"], prompts=central["bytes"]["prompts"])
+    return hashlib.sha256(encode(dict(publication=publication, population=population))).hexdigest()
+
+
+def _refusals(report, rehearsal, guard):
+    capacity = report["capacity"]
+    if report["rehearsal"] != rehearsal:
+        yield "rehearsal publication or source census changed"
+    if capacity["blockers"]:
+        yield "outstanding work"
+    if any(capacity[k] not in ("fit", "unknown") for k in ("conversion", "next_save")):
+        yield "insufficient capacity"
+    sample = capacity["sample"]
+    if not sample["sampled"] or sample["unknown_layouts"] or sample["missing_history"]:
+        yield "incomplete layout or history sample"
+    free = report["files"]["free_inodes"]
+    if free is not None and free < 3*capacity["scenarios"]["upper"]["shards"]:
+        yield "insufficient inodes for staged and recovery shards"
+    # The stress scenario is a projection. Check both its original margin and
+    # current space after catalog authentication, retaining the initial reserve.
+    guard.observe()
+    for device, volume in capacity["volumes"].items():
+        needed = volume["through_save_bytes"]["upper"]
+        if needed and (volume["through_save_margin_bytes"]["upper"] < 0 or
+                       guard.volumes[device]["free"] - volume["reserve"] < needed):
+            yield f"stress case exceeds space after reserve on device {device}"
+
+
+def run(action, source, catalog, work, *, digest=None, rehearsal=None, reserve=0, progress=False, paths=None):
+    """Only an explicit apply with a reviewed stage digest can install."""
+    guarded = action == "prepare-if-ready"
+    if action not in ("preflight", "prepare-if-ready", "prepare", "apply") or (action == "apply") != (digest is not None):
         raise ValueError("only apply requires a reviewed digest")
+    if guarded != (rehearsal is not None) or (guarded and not re.fullmatch("[0-9a-f]{64}", rehearsal)):
+        raise ValueError("prepare-if-ready requires a rehearsal fingerprint")
     if digest is not None and not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("expected a reviewed digest")
     for path in (source, catalog, work):
@@ -82,7 +118,8 @@ def run(action, source, catalog, work, *, digest=None, reserve=0, progress=False
         raise ValueError("refusing existing empty destination")
     preflight = action == "preflight"
     record = work/"preflight-pins.json"
-    if preflight and any(p.exists() or p.is_symlink() for p in (record, work/"review.zip", stage, preparing)):
+    fresh = preflight or guarded
+    if fresh and any(p.exists() or p.is_symlink() for p in (record, work/"review.zip", stage, preparing)):
         raise ValueError("use a fresh workspace for preflight")
     if not isinstance(progress, migration_io.Progress):
         progress = migration_io.Progress(progress)
@@ -91,18 +128,47 @@ def run(action, source, catalog, work, *, digest=None, reserve=0, progress=False
     request = dict(settings=settings, paths=paths or list(map(str, (source, catalog, work))),
                    build=_build(), device=work.stat().st_dev, directory=work.stat().st_ino)
     pins = {}
-    if not preflight:
+    if not fresh:
         pins = _read(record)
         if pins["request"] != request:
             raise ValueError("changed build, geometry, volume or paths since preflight")
         reserve = max(reserve, pins["reserve"])
 
-    def check_inputs(old, catalogs):
+    def record_preflight(forecast):
+        progress.begin("preflight_complete")
+        report = _report(forecast, settings, round(time.monotonic()-started, 3), work)
+        report["phase_seconds"] = dict(progress.timings)
+        report["publication"] = pins["publication"]
+        report["rehearsal"] = _rehearsal(pins["publication"], report["capacity"])
+        reasons = []
+        if guarded:
+            reasons = list(_refusals(report, rehearsal, progress.guard))
+            report["automatic_preparation"] = dict(allowed=not reasons, reasons=reasons)
+        with zipfile.ZipFile(work/"review.zip", "x", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("preflight.json", encode(report))
+        if reasons:
+            raise ValueError("Refused guarded preparation: " + ", ".join(reasons))
+        if not forecast["blockers"] and "insufficient" not in (forecast["conversion"], forecast["next_save"]):
+            volume = forecast["volumes"][str(work.stat().st_dev)]
+            pins["reserve"] = volume["reserve"]
+            migration_io.write_marker(record, pins)
+            state.fsync_directory(work)
+            if guarded:
+                print(f"Guard passed | projected stress margin through save "
+                      f"{volume['through_save_margin_bytes']['upper']/2**30:.1f} GiB after reserve "
+                      f"| starting private preparation only", flush=True)
+        return report
+
+    def check_inputs(old, catalogs, *, forecast=None):
         stamp = hashlib.sha256(encode([old.receipt, old.assets, catalogs])).hexdigest()
-        if preflight:
+        if fresh:
             pins.update(inputs=stamp, request=request)
             # Same head fingerprint as the private rehearsal, without exposing the run id.
             pins["publication"] = hashlib.sha256(encode(format6.publication(old.db)[0])).hexdigest()
+            if guarded:
+                if forecast is None:
+                    raise ValueError("missing forecast for guarded preparation")
+                record_preflight(forecast)
         elif pins["inputs"] != stamp:
             raise ValueError("changed source or catalog since preflight")
 
@@ -113,37 +179,29 @@ def run(action, source, catalog, work, *, digest=None, reserve=0, progress=False
     result = migration.migrate(source, catalog, new, digest=digest, previous_catalog=catalog, stage=stage,
                                estimate=preflight, reserve_bytes=reserve, check_inputs=check_inputs,
                                progress=progress, resume=resume, inspect_only=inspect, **settings)
-    elapsed = round(time.monotonic()-started, 3)
     if preflight:
-        progress.begin("preflight_complete")
-        report = _report(result, settings, elapsed, work)
-        report["phase_seconds"] = dict(progress.timings)
-        report["publication"] = pins["publication"]
-        with zipfile.ZipFile(work/"review.zip", "x", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("preflight.json", encode(report))
-        if not result["blockers"] and "insufficient" not in (result["conversion"], result["next_save"]):
-            pins["reserve"] = result["volumes"][str(work.stat().st_dev)]["reserve"]
-            migration_io.write_marker(record, pins)
-            state.fsync_directory(work)
-        return report
-    return dict(operation="prepared" if action == "prepare" else "installed", digest=result["digest"],
+        return record_preflight(result)
+    elapsed = round(time.monotonic()-started, 3)
+    return dict(operation="installed" if action == "apply" else "prepared", digest=result["digest"],
                 blockers=result["pending"]["blockers"], seconds=elapsed, resumed=resume, inspected=inspect,
                 events=result["historical"]["events"], stage_bytes=result["stage"]["bytes"])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("preflight", "prepare", "apply"))
-    parser.add_argument("digest", nargs="?")
+    parser.add_argument("action", choices=("preflight", "prepare-if-ready", "prepare", "apply"))
+    parser.add_argument("key", nargs="?")
     args = parser.parse_args()
     work = Path("/out")
     paths = [os.environ[name] for name in ("OEIS_SOURCE_PATH", "OEIS_CATALOG_PATH", "OEIS_WORK_PATH")]
     progress = migration_io.Progress(True)
     try:
-        report = run(args.action, Path("/source"), Path("/catalog"), work, digest=args.digest, progress=progress,
+        guarded = args.action == "prepare-if-ready"
+        report = run(args.action, Path("/source"), Path("/catalog"), work, progress=progress,
+                     digest=None if guarded else args.key, rehearsal=args.key if guarded else None,
                      paths=paths, reserve=int(os.getenv("OEIS_RESERVE_BYTES", "0")))
     except Exception as error:
-        if args.action == "preflight":
+        if args.action in ("preflight", "prepare-if-ready"):
             failure_review(work, error, progress.phase)
         raise
     if args.action == "preflight":
@@ -159,7 +217,7 @@ def main():
         print("No stage or destination created. Review estimates and uncertainties before deciding.")
     else:
         print(json.dumps(report, sort_keys=True))
-        if args.action == "prepare":
+        if args.action in ("prepare", "prepare-if-ready"):
             print("Inactive. Review stage/preview.json before any separate installation decision.")
 
 

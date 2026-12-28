@@ -1,6 +1,7 @@
 """Exercise the operator boundary on stopped disposable format-6 saves."""
 
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ from contextlib import closing
 import pytest
 
 from oeis_learn import migration, migration_capacity
+from oeis_learn.tested import encode
 from scripts import migrate_storage as operator
 
 
@@ -60,6 +62,70 @@ def test_read_only_preflight(run, stopped_publication, tmp_path, monkeypatch):
     assert before == (snapshot(old.state), snapshot(old.catalog))
     with pytest.raises(ValueError, match="fresh"):
         run()
+
+
+@pytest.fixture
+def rehearsal(stopped_publication):
+    from fixtures.format6_cut import pinned
+
+    population = {}
+    with pinned(stopped_publication.state, stopped_publication.catalog, population=population) as inputs:
+        publication = hashlib.sha256(encode(inputs[-1])).hexdigest()
+    return hashlib.sha256(encode(dict(publication=publication, population=population))).hexdigest()
+
+
+def test_guarded_start_only_prepares(run, rehearsal, stopped_publication, tmp_path, monkeypatch):
+    work = tmp_path/"work"
+    old = stopped_publication
+    before = snapshot(old.state), snapshot(old.catalog)
+    monkeypatch.setattr(migration, "_install", lambda *a, **kw: pytest.fail("installed"))
+    with pytest.raises(ValueError, match="rehearsal"):
+        run("prepare-if-ready")
+    with pytest.raises(ValueError, match="digest"):
+        run("prepare-if-ready", digest=rehearsal)
+    result = run("prepare-if-ready", rehearsal=rehearsal)
+    assert result["operation"] == "prepared"
+    with zipfile.ZipFile(work/"review.zip") as archive:
+        report = json.loads(archive.read("preflight.json"))
+    assert report["capacity"]["conversion"] == "unknown"
+    assert report["rehearsal"] == rehearsal and report["automatic_preparation"]["allowed"]
+    assert run("prepare")["digest"] == result["digest"]
+    assert not (work/"new").exists()
+    assert before == (snapshot(old.state), snapshot(old.catalog))
+
+
+@pytest.mark.parametrize("reason", ["rehearsal", "blockers", "unknown_layouts", "missing_history",
+                                    "stress", "live space", "inodes"])
+def test_guarded_start_refuses_before_staging(run, rehearsal, tmp_path, monkeypatch, reason):
+    assess = migration_capacity.assess
+    work = tmp_path/"work"
+
+    def limited(source, catalog, guard, **kw):
+        forecast = assess(source, catalog, guard, **kw)
+        device = forecast["volumes"][guard.devices["work"]]
+        if reason == "rehearsal":
+            forecast["rollback_bytes"] += 1
+        elif reason == "blockers":
+            forecast["blockers"] = {"drain_loop_probes": 1}
+        elif reason in ("unknown_layouts", "missing_history"):
+            forecast["sample"][reason] = 1
+        elif reason == "stress":
+            device["through_save_margin_bytes"]["upper"] = -1
+        elif reason == "live space":
+            free = device["reserve"] + device["through_save_bytes"]["upper"] - 1
+            monkeypatch.setattr(migration_capacity, "available", lambda path: free)
+        elif reason == "inodes":
+            forecast["scenarios"]["upper"]["shards"] = 2**60
+        return forecast
+
+    monkeypatch.setattr(migration_capacity, "assess", limited)
+    monkeypatch.setattr(migration, "CurrentArchive", lambda *a, **kw: pytest.fail("created target"))
+    with pytest.raises(ValueError, match="guarded preparation"):
+        run("prepare-if-ready", rehearsal=rehearsal)
+    assert {p.name for p in work.iterdir()} == {"review.zip"}
+    with zipfile.ZipFile(work/"review.zip") as archive:
+        decision = json.loads(archive.read("preflight.json"))["automatic_preparation"]
+    assert not decision["allowed"] and decision["reasons"]
 
 
 def test_resumable_preparation_and_separate_install(run, stopped_publication, tmp_path, monkeypatch, capsys):
@@ -210,6 +276,8 @@ esac
                               capture_output=True, text=True, env={**env, **updates}, timeout=15)
 
     assert invoke("--apply", str(tmp_path)).returncode
+    assert invoke("--prepare-if-ready").returncode == 2
+    assert invoke("--prepare-if-ready", "bad").returncode == 2
     assert invoke("--preflight", OEIS_STORAGE_ROOT=str(state)).returncode
     assert invoke("--prepare", str(state)).returncode
     with (state/"writer.lock").open("rb") as lock:
@@ -242,3 +310,5 @@ esac
     runs = [line for line in (tmp_path/"calls").read_text().splitlines() if line.startswith("run ")]
     assert len(runs) == 3 and runs[1].endswith("scripts.migrate_storage prepare")
     assert runs[2].endswith("scripts.migrate_storage apply " + "b"*64)
+    assert invoke("--prepare-if-ready", "a"*64).returncode == 17
+    assert (tmp_path/"calls").read_text().splitlines()[-1].endswith("scripts.migrate_storage prepare-if-ready " + "a"*64)

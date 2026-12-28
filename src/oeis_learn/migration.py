@@ -1190,7 +1190,8 @@ def migrate(state_path, catalog_path, destination_path, digest=None, *, archive_
         elif stage is not None:
             catalogs = migration_stage.pins(source, catalog, progress)
             if check_inputs is not None:
-                check_inputs(source, catalogs)
+                # Decide on the authenticated source under its lock, before creating the private archive.
+                check_inputs(source, catalogs, forecast=forecast)
         parent = destination.parent if digest is not None else stage.parent if stage else None
         directory = stack.enter_context(tempfile.TemporaryDirectory(dir=parent))
         work = Path(directory) / "import"

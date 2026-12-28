@@ -5,8 +5,11 @@ umask 077
 source "$(dirname -- "$0")/storage-runtime.sh"
 
 args=()
-if [[ $# == 1 && $1 == --preflight ]]; then
-    action=preflight
+fresh=0
+if [[ $# == 1 && $1 == --preflight ]] || [[ $# == 2 && $1 == --prepare-if-ready && $2 =~ ^[0-9a-f]{64}$ ]]; then
+    fresh=1
+    action=${1#--}
+    args=("${@:2}")
     root=$(realpath -e -- "${OEIS_STORAGE_ROOT:-$HOME}")
 elif [[ $# == 2 && $1 == --prepare ]] || [[ $# == 3 && $1 == --apply && $3 =~ ^[0-9a-f]{64}$ ]]; then
     action=${1#--}
@@ -18,7 +21,7 @@ elif [[ $# == 2 && $1 == --prepare ]] || [[ $# == 3 && $1 == --apply && $3 =~ ^[
         exit 2
     fi
 else
-    echo "Usage: $0 --preflight | --prepare DIRECTORY | --apply DIRECTORY REVIEWED_DIGEST" >&2
+    echo "Usage: $0 --preflight | --prepare-if-ready REHEARSAL_SHA256 | --prepare DIRECTORY | --apply DIRECTORY REVIEWED_DIGEST" >&2
     exit 2
 fi
 if [[ ! -d $root || ! -w $root || $root == *[,$'\n\r']* || ! ${OEIS_RESERVE_BYTES:-0} =~ ^[0-9]+$ ]]; then
@@ -26,7 +29,7 @@ if [[ ! -d $root || ! -w $root || $root == *[,$'\n\r']* || ! ${OEIS_RESERVE_BYTE
     exit 2
 fi
 storage_inputs "$root"
-if [[ $action == preflight ]]; then
+if (( fresh )); then
     work=$(mktemp -d "$root/oeis-migration.XXXXXXXX")
     touch "$work/operator.lock"
     mkdir "$work/tmp"
@@ -58,7 +61,7 @@ podman run --rm --init --network=none --userns=keep-id --workdir /opt/oeis-learn
     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=sha256:$image" \
     --entrypoint python3 "$image" -u -m scripts.migrate_storage "$action" "${args[@]}" 2>&1 |
     tee "$log" | python3 -B "$repo/scripts/storage_workstation.py" "$work" --migration-display "$action" || status=$?
-if [[ $action == preflight ]]; then
+if (( fresh )); then
     if [[ ! -f $work/review.zip ]]; then
         if (( status == 0 )); then status=1; fi
         python3 -B - "$work" "$status" <<'PYTHON'
