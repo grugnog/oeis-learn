@@ -2,11 +2,64 @@
 
 ## Current command map
 
-Choose **read-only preflight** for inspection or [guarded preparation](#guarded-preparation)
+For the next diagnostic use [the combined checker study](#workstation-checker-study).
+For later operator decisions choose **read-only preflight** for inspection or [guarded preparation](#guarded-preparation)
 to authorize a private build against a reviewed rehearsal. Keep the
 [401,000-event study and both earlier workstation samples](results.md#reconciliation-of-the-two-workstation-reviews)
 and the [third rehearsal](results.md#phase-17--layout-selection-from-the-third-workstation-cut).
 Earlier commands remain here for reproduction. Local development needs no training save.
+
+### Workstation checker study
+
+Leave training stopped on the same format-6 save. Use a clean checkout
+and the input and output settings below. Run once on the HIP workstation.
+
+```bash
+git pull --ff-only && ./scripts/check-storage-hip.sh --retire-loop-probes
+```
+
+This checks eligibility for retiring optional loop samplers. The real
+archive and catalog are mounted read-only. No real sampler is retired.
+The study uses the workstation CPUs and the revision-pinned
+`storage-comparison` image. It needs no GPU, training loop or network
+inside the container. The private output filesystem must support SQLite
+journals, hard links, user extended attributes and directory sync.
+
+1. Authenticate the full stopped source, catalog and history. Compare
+   the rehearsal fingerprint. Review the prior 107 probes against the
+   actual waiting, dispatched and consumed records, ordered witnesses,
+   mandatory queues, converted fits and buffered prompts. Review bytes,
+   free inodes and margins including the next save. A space warning for
+   the full operation can coexist with a useful private sample. Integrity
+   errors and unresolved work stop the study.
+2. Draw up to 16,384 spread positions, excluding results from the
+   earlier two calibration cuts. Include related occurrences where
+   available. This reuses the rehearsal sampling method and can overlap
+   the third rehearsal. Keep only the chosen private cut. Check one
+   independent ordered control against eight fresh previews on that cut.
+   Test 1, 2, 4, 8, 8, 4, 2 and 1 checkers at 128 rows per group and
+   eight groups per shard. Compare whole preview time, CPU, memory,
+   phases and interior commits including early and late rates. Exclude
+   startup and flush only from the interior rate. Too few commits leave
+   that rate unavailable.
+3. Install only disposable copies in each layout, check independent
+   cold recovery, ordered evidence, scattered reads, continuation and
+   the following save. Interrupt a private build, exercise low-space
+   refusal and resume, check both recovery slots and compare rollback.
+   The sampled checkpoint uses a fixture learner and cannot demonstrate
+   full learner continuity or cover unsampled jobs.
+
+Allow roughly **25–45 minutes plus image setup** for this first
+screen. The historical full scan took 314 seconds. The added historical
+checks and data skew can extend this estimate. There is no elapsed-time
+cutoff. Keep the printed private directory and return only its
+`review.zip`. After interruption use
+`./scripts/check-storage-hip.sh --resume "$WORK"` with the same build,
+reserve, directory and inputs. The study repeats preflight and reuses
+complete positions. A partial position restarts. The ZIP contains
+`checks.json`. Inspect `preflight.refusals` and `matches_prior_rehearsal`
+even if `status` is `complete`. No pins survive for full preparation.
+See [the decision boundaries](convergence-followup.md#remaining-decisions).
 
 ### Read-only format-6 preflight
 
@@ -62,9 +115,14 @@ The original training membership and historical loop pool stay readable.
 
 To opt in during the fresh scan, use
 `./scripts/migrate-storage.sh --retire-loop-probes --preflight`.
-For a guarded start, put the same option **before** `--prepare-if-ready`.
-Declining leaves outstanding samplers blocked. Unknown records, comparisons
-and required checks cannot be retired. If draining changes the stopped
+Either order of the flags works for a fresh scan or guarded start.
+The wrapper remembers the decision through preparation and apply. The
+direct CLI requires repeating it on every invocation, including apply.
+Declining leaves outstanding samplers blocked. A single-solution entry
+can wait indefinitely. Check `capacity.mandatory` (fast, solver, visible,
+admission, ready fits, transfers and rewrite comparisons) and
+`capacity.queue_validation` separately. Eligible work is carried forward.
+Unknown records, comparisons and required checks cannot be retired. If draining changes the stopped
 save, renew the rehearsal and start with new pins. Do not reuse an earlier
 workspace with another build or a different retirement decision.
 
@@ -113,6 +171,9 @@ uses native checking and ordered publication, and performs columnar I/O.
 The staged CLI also defaults to one. Setting two workers explicitly in
 the generic CLI adds serialization and a second catalog mapping. See [the worker comparison](convergence.md#checker-count).
 For progress using real measured intervals, follow the [forecast guide](forecasts.md).
+The direct CLI can read a matching local `OEIS_MIGRATION_FORECAST` file.
+The workstation wrapper does not forward this variable or mount the file.
+Its live rates describe individual phases. A forecast grants no extra space.
 The stage includes an authenticated `membership-changes.jsonl.gz` with
 one row for each gained, lost or changed key and a digest of decompressed
 JSON lines in `preview.json`. Training slots, donor entries, supported
@@ -156,8 +217,8 @@ and inspect its current head. A hard kill can preclude a status update.
    investigation. No command here edits the original run or its launcher.
    Switching a training process to the new installation remains separate.
    Verify any proposed runtime can open the shards first. This branch's
-   `storage-comparison` image includes PyArrow 27. The ordinary `runtime`
-   image omits it. Keep the pinned migration image and verify the
+   `storage-comparison` and `runtime` targets both inherit PyArrow 27
+   from `workstation`. Keep the pinned migration image and verify the
    independent backup and old reader before cutover. After new learning
    starts, rollback cannot merge those later updates.
 
@@ -674,8 +735,14 @@ oeis-learn migrate "${args[@]}" --estimate
 ```
 
 1. **US1** Check per-volume categories, confidence, reserve and upper bound.
-   Test a separate constrained temporary volume first. Continue with a fit
-   result on the normal fixture. Compare actual peaks to the forecast.
+   Test a separate constrained temporary volume first. For `insufficient`,
+   free space or choose a larger volume and repeat the estimate. The compact
+   projections normally report `unknown` because the stress case is not
+   an upper bound. Review each device's `through_save_margin_bytes.upper`
+   after reserve, inode count and unsampled risks. Continue only on an
+   approved disposable fixture with room for the stress case. Compare
+   actual peaks to the forecast. For a reviewed guarded start see
+   [the separate operator command](#guarded-preparation).
    Test a known activation blocker before spending time on a rebuild.
    Compare immediate fit, the next save and the stated training horizon.
    Missing growth data must leave that last estimate unknown. Verify the

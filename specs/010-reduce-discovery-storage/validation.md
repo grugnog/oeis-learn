@@ -1,16 +1,16 @@
 # Storage comparison controls
 
-> **Current decision after convergence.** Prepare a direct format-6 copy with
-> SQLite and sharded Parquet, one checker, 128 rows per group and eight groups
-> per shard. T022, T127 and the full migration gates remain open.
-> See the [evidence and limits](convergence.md#decision-record) before using
-> older commands or estimates below.
+> **Next workstation check.** Run the [checker study](quickstart.md#workstation-checker-study)
+> on the stopped format-6 save. The current candidate uses SQLite and sharded
+> Parquet, one checker, 128 rows per group and eight groups per shard.
+> Earlier estimates are historical. [The remaining decisions](convergence-followup.md#remaining-decisions)
+> include T022, T127 and separate authorization for full migration and deployment.
 
 ## Convergence checks
 
-The [local test record](convergence.md#local-validation) identifies the
-release wheel, test corrections, independent package checks and unrun HIP
-cases. The [two-shard checker comparison](convergence.md#isolated-two-shard-check)
+The [latest validation](convergence-followup.md#validation) and the
+[first two reviews](convergence.md#local-validation) identify the tested
+builds, corrections, independent package checks and remaining HIP cases. The [two-shard checker comparison](convergence.md#isolated-two-shard-check)
 supports retaining one checker on the measured cut. Both results leave the
 release calibration below open.
 

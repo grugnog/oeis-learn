@@ -1,5 +1,9 @@
 # Direct migration and recovery review
 
+> See [the Phase 20–21 corrections and open decisions](convergence-followup.md)
+> before using these results. Earlier builds and free-space readings are historical.
+> No previous timing or rehearsal authorizes full migration or deployment.
+
 ## Decision record
 
 Keep the stopped Spec 007 format-6 publication and its producer. Use

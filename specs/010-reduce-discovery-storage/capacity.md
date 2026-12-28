@@ -1,10 +1,10 @@
 # Stopped storage diagnostic
 
-> **Current decision after convergence.** Prepare a direct format-6 copy with
-> SQLite and sharded Parquet, one checker, 128 rows per group and eight groups
-> per shard. T022, T127 and the full migration gates remain open.
-> See the [evidence and limits](convergence.md#decision-record) before using
-> older commands or estimates below.
+> **Next workstation check.** Run the [checker study](quickstart.md#workstation-checker-study)
+> on the stopped format-6 save. The current candidate uses SQLite and sharded
+> Parquet, one checker, 128 rows per group and eight groups per shard.
+> Earlier estimates are historical. [The remaining decisions](convergence-followup.md#remaining-decisions)
+> include T022, T127 and separate authorization for full migration and deployment.
 
 The production source is the stopped **Spec 007 format-6** publication.
 Use the [workstation recalibration](#phase-17--workstation-recalibration)
@@ -1478,7 +1478,9 @@ residuals. It excludes transient space. Earlier reports without a census
 retain the original assumptions. Partial asset counts or an inconsistent
 target population invalidate the calculation.
 
-For the component scenarios below pass `samples.spread.population` to
+The following component scenarios use the earlier capacity model.
+See [the updated sensitivity](#phase-21--revised-single-volume-sensitivity) for the
+additional restore and reserve costs. For historical reproduction pass `samples.spread.population` to
 [`compact_scenario`](../../src/oeis_learn/migration_capacity.py) with
 `rows=128`, `block_size=4096` and the stated `shard_groups`. Use the
 catalog inventory length for each prompt projection. Sum roles within
@@ -1536,3 +1538,30 @@ the publication fingerprint and required history after cleanup. An image
 build can consume space on this volume before the preflight starts.
 Neither the low-sharing case nor the new free-space reading establishes
 a worst-case bound or a continued-training horizon.
+
+
+## Phase 21 — Revised single-volume sensitivity
+
+The Phase 17 scenario table above predates the new independent-restore
+and device-reserve accounting. For an arithmetic check, reuse only the
+old **generation 48** preflight's `scenarios.central` and
+`scenarios.upper` inputs. For each invoke `compact_scenario` with the
+original counts, result rows, sharing choice, block size, occupancy,
+geometry, learner, projection and rollback bytes. Sum co-located roles
+at each phase on the same volume. The following values in GiB assume
+the old inputs unchanged, before adding any previously uncharged
+scoring files or observing a new allocation.
+
+| Historical inputs | Index | Independent restore | Next save | Later maintenance |
+| --- | ---: | ---: | ---: | ---: |
+| Central | 175.75 | 284.35 | 242.27 | 354.53 |
+| Low sharing | 522.35 | 612.83 | 554.70 | 849.94 |
+
+The low-sharing image alone raises the illustrative reserve to at least
+**143.91 GiB** on this volume. Through the following save that gives a
+combined requirement of about **756.74 GiB** including reserve. A later
+maintenance operation in the same stress case could require about
+**993.85 GiB** including reserve. Recompute each phase and floor using
+the actual source, mount arrangement and new scan. These examples
+establish neither a guaranteed maximum nor a current free-space margin.
+A short successful diagnostic cannot settle later training growth.

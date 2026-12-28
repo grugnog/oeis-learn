@@ -582,10 +582,16 @@ can start a private build after the checks pass. Installation always
 requires a separate decision. Do not chain
 conversions through an intermediate archive.
 
+For a combined CPU calibration and recovery rehearsal on the workstation,
+use [the checker study](specs/010-reduce-discovery-storage/quickstart.md#workstation-checker-study).
+It only installs disposable samples. Review its findings before authorizing
+any work on the full archive.
+
 A blocked scan may list optional legacy loop probes. Inspect the waiting
 and dispatched counts. If you choose to retire **only** the authenticated
-sampling work, put `--retire-loop-probes` before `--preflight` or
-`--prepare-if-ready`. Pending comparisons, genuine checks and malformed
+sampling work, add `--retire-loop-probes` to `--preflight` or
+`--prepare-if-ready` in either order. The wrapper pins the choice.
+A sampler can wait indefinitely. Pending comparisons, genuine checks and malformed
 records still require attention. Changing this decision requires a new
 preflight. Keep the original, all checkpoints, history, catalogs, matching
 reader and independent backup until a separate cutover decision.
@@ -601,6 +607,12 @@ args=(--state "$OLD" --catalog "$CATALOG" --destination "$NEW" --stage "$STAGE" 
 oeis-learn migrate "${args[@]}" --estimate
 oeis-learn migrate "${args[@]}" --preview
 ```
+
+For the direct CLI, include any `--retire-loop-probes` choice and
+`--previous-catalog "$PREVIOUS"` in `args` from the beginning. Repeat
+the same arguments on resume and apply. A matching catalog revision
+authenticates the previous prompts directly. Supply the prior catalog
+when changing revisions to check which visible search state survives.
 
 Inspect the estimates, the preview digest, the membership changes and any
 blockers. Resume an interrupted private preview with the same options and

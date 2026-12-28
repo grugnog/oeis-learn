@@ -473,7 +473,11 @@ def verify_signed_import(producer, candidate, reviews):
         assert digest(producer.bundle[name]) == digest(candidate.bundle[name]), name
     (stage, job), = producer.bundle["pending_search"]["jobs"]
     prompt = dict(job["prompt"], revision="extended")
-    assert candidate.bundle["pending_search"]["jobs"] == [(stage, dict(job, prompt=prompt, model_version=2))]
+    # The source stores the head version, but no proposing version for this job.
+    assert "model_version" not in job
+    legacy = dict(job, prompt=prompt, model_version=2,
+                  origin=dict(job["origin"], model_version_unknown=True))
+    assert candidate.bundle["pending_search"]["jobs"] == [(stage, legacy)]
     weights = set()
     for path, expected, counts in producer.db.execute("SELECT bundle,digest,counts FROM generations"):
         with (candidate.root / "history" / "epoch-0" / path).open("rb") as reader:

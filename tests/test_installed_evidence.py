@@ -205,8 +205,15 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
         statements = source.db.trace(False)
         inspected = set()
         for statement in statements:
+            if "SELECT position,source FROM audit_order" in statement:
+                assert "LIMIT 2" in statement
+                plan = [row[3] for row in source.db.execute("EXPLAIN QUERY PLAN " + statement, (0, 0))]
+                assert any("SEARCH audit_order " in item for item in plan), plan
+                inspected.add("ranks")
+                continue
             if "WITH page AS MATERIALIZED" in statement:
-                parameters = dict(qualify=0, position=0, size=65)
+                # Only the decoded, bounded page crosses into json_each.
+                parameters = dict(qualify=0, position=0, size=65, ranks="[1,2,3,4,5]")
                 inspected.add("history")
             elif "END AS eligible" in statement and "CROSS JOIN proposal_keys" in statement:
                 parameters = (1, 64, 0, 64, 64)
@@ -216,7 +223,7 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
             plan = [row[3] for row in source.db.execute("EXPLAIN QUERY PLAN " + statement, parameters)]
             assert not any(item.startswith(("SCAN o ", "SCAN k", "SCAN review_selections"))
                            or "AUTOMATIC COVERING INDEX" in item for item in plan), plan
-        assert inspected == {"history", "links"}
+        assert inspected == {"ranks", "history", "links"}
         # An origin can support several recipients. Seek the origin, then the
         # exact recipient without scanning all imported owners or verdicts.
         plan = list(source.db.execute("""EXPLAIN QUERY PLAN

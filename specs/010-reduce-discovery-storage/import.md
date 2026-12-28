@@ -1,10 +1,10 @@
 # Direct format-6 evidence experiments
 
-> **Current decision after convergence.** Prepare a direct format-6 copy with
-> SQLite and sharded Parquet, one checker, 128 rows per group and eight groups
-> per shard. T022, T127 and the full migration gates remain open.
-> See the [evidence and limits](convergence.md#decision-record) before using
-> older commands or estimates below.
+> **Next workstation check.** Run the [checker study](quickstart.md#workstation-checker-study)
+> on the stopped format-6 save. The current candidate uses SQLite and sharded
+> Parquet, one checker, 128 rows per group and eight groups per shard.
+> Earlier estimates are historical. [The remaining decisions](convergence-followup.md#remaining-decisions)
+> include T022, T127 and separate authorization for full migration and deployment.
 
 ## Current preparation architecture
 

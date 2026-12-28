@@ -473,13 +473,32 @@ reviewer's conclusions.
 
 The v2 host record is separate from the per-accelerator training reports.
 The `scope.migration` fields are `producer`, `source`, `inventory`,
-`layout`, `policy` and `evidence`. The last is the SHA-256 of an adjacent
+`layout`, `policy`, `engine`, `geometry` and `evidence`. The last is the SHA-256 of an adjacent
 JSON record with `version`, `build`, `combined`, `fixture`, `held_out`,
 `full`, `proofs`, `duration` and `layout_review`. The checks recompute the
 source inventory pin, retained ratios and device margins and require a
 distinct full cut. The human reviewer still verifies attribution of
 extra facts, proof contents and the physical measurements. Never use a
-comparison-only store as an installed cut.
+comparison-only store as an installed cut. Use the installed package for
+this review, including its geometry limits and import phase definitions.
+
+All four proofs (`direct`, `recovery`, `order`, `rollback`) must bind the
+same installed cut and root, two replicas, layout, policy, order, engine,
+row and group geometry, catalog, source inventory, importer and combined
+builds, decision digest and timing digest. Include every machine phase
+once in `duration.included` and `duration.seconds`. The required names are
+`authentication`, `catalog`, `publication`, `templates`, `indexes`,
+`reconciliation`, `sealing`, `installation` and `cold_restore`. Positive
+durations sum to machine time. The last must equal the separately recorded
+first cold restore. Keep approval wait outside the total. Supply the actual
+row counts of each group and contiguous record ranges for every shard.
+
+Inventory the two matching empty stores under the same role, device,
+inode, hash and physical allocation rules as the measured stores. Distinct
+inodes may have equal contents. Charge each physical file once. Preserve
+at least 10% of initial free space and twice the largest indivisible write
+on each writing device. Subtractions for approved extra facts only affect
+the adjusted discovery ratio. They cannot reduce physical peak or reserve.
 
 - Set `version` to 2. Freeze `scope` with the format-6 producer and
   source manifest, layout and target policy, full `reference` revision,
@@ -499,8 +518,20 @@ comparison-only store as an installed cut.
 - Each reviewed evidence file repeats `scope`, `component`, `target`,
   `gate`, a four-way `decision` and a nonempty `measurements` object.
   Include workload identities, required results, limits, provenance,
-  raw input references, exclusions and remaining uncertainty. The reviewer
-  is responsible for checking the underlying per-stratum evidence. For
+  raw input references, exclusions and remaining uncertainty. In each
+  raw evidence file, bind the study, gate, build, combined build, reference
+  and work digest. Supply complete paired `observations`. Each has a
+  unique stratum, the same work digest, a positive integer denominator
+  and both `reference` and `candidate` containing the metric set of that
+  gate. Two incomplete observations cannot jointly establish a pair.
+  Supply actual SHA-256 roots for proof gates. Supply finite costs and
+  counts, with `bounds` by metric for paired timings (pairs, samples per
+  arm, lower, upper and both execution orders). Recompute `outcomes`
+  and retain the least favorable result. For a positive decision,
+  `measurements.reviewed` must identify `by`, `rationale`, `decision`,
+  the same ordered `raw` digests and `work`. Leave human judgments
+  inconclusive until reviewed. The reviewer checks the underlying
+  per-stratum evidence. For
   `install_time`, supply the paired import result as `measurements`.
   The tool recomputes its classification from the interval and both orders.
   A new native engine must strictly improve on 1.00. Keeping an existing
