@@ -7,7 +7,13 @@
 > evidence and outstanding decisions](local-recovery.md). Installation,
 > validation on a copy, cutover and release remain separate decisions.
 
-**Branch** `010-reduce-discovery-storage` · **Updated** 2026-12-28 · [Specification](spec.md)
+> **Cleanup plan.** [Phase 25](tasks.md#phase-25--cleanup-during-private-preparation)
+> removes unused code on the separate branch. [Phase 26](tasks.md#phase-26--cleanup-after-verified-installation)
+> retires superseded systems after installation, recovery and the relevant
+> evidence decisions. See [the dependency inventory](cleanup.md) for what
+> must stay available until then. Neither phase changes the running migration.
+
+**Branch** `010-reduce-discovery-storage` · **Updated** 2026-12-29 · [Specification](spec.md)
 
 The local branch `010-phase-24-local` descends directly from `fde6f6ad`.
 The original driver owns preflight, retries and any separately approved
