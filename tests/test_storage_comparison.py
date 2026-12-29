@@ -2,7 +2,6 @@
 
 import math
 from pathlib import Path
-import runpy
 
 import pytest
 
@@ -27,13 +26,18 @@ def test_wall(factor, decision):
     assert paired(list(trials(factor)), "wall")["decision"] == decision
 
 
-def test_probe():
-    probe = runpy.run_path(str(Path(__file__).resolve().parents[1] /
-                               "specs/010-reduce-discovery-storage/timing_probe.py"))
-    rows = list(trials(lambda p: .97 + p * .005))
-    logs = [[math.log(r["value"]) for r in rows if r["arm"] and r["pair"] % 2 == i] for i in range(2)]
+def test_paired_bounds_preserve_both_orders():
+    # One order has three ratios of 1 and three of 4. The other is constant.
+    # The number of 4s drawn with replacement is Binomial(6, 1/2), with
+    # 5th and 95th percentiles of 1 and 5. Each 4 multiplies the overall
+    # geometric mean by 4**(1/12).
+    rows = list(trials(lambda pair: (1, .25, 4, .25)[pair % 4]))
     result = paired(rows, "wall")
-    assert (result["ratio"], *result["orders"], result["upper"]) == pytest.approx(probe["estimate"](logs))
+    assert result["orders"] == pytest.approx([2, .25])
+    assert result["ratio"] == pytest.approx(2**(-1/2))
+    assert result["lower"] == pytest.approx(2**(-5/6))
+    assert result["upper"] == pytest.approx(2**(-1/6))
+    assert result["decision"] == "inconclusive"
 
 
 def test_rate_direction_and_zero():

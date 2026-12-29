@@ -78,6 +78,33 @@ def test_shared_step_history_matches_every_prefix_and_point(catalog, tmp_path):
     assert replay(False) == replay(True)
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_verifying_next_step_checks_the_whole_saved_prefix(catalog, tmp_path, shared):
+    from random import Random
+    from fixtures.publication import evaluated
+    from oeis_learn import compact, publication, training_snapshot as history
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(tmp_path / "steps")) as db:
+        owner = publication.Publisher(db, snapshot)
+        owner.publish(publication.prepare(*evaluate()))
+        view = owner.training()
+        if shared:
+            compact.enable_live_trial(db, steps=True)
+        # Start at zero and add one step beyond the original 128-row read page.
+        rng = Random(1)
+        for version in range(129):
+            if version == 128:
+                previous = {"step_history": history.step_coverage(db)}
+            ticket, _ = view.sample_batch(rng, (2,), version)
+            assert view.apply(ticket, version, lambda: None)
+        current = {"step_history": history.step_coverage(db)}
+        history.verify_steps(db, current, previous)
+        db.execute("UPDATE learning_steps SET consumed=1 WHERE step=1")
+        with pytest.raises(ValueError, match="history"):
+            history.verify_steps(db, current, previous)
+
+
 def test_inline_parent_rows_preserve_aliases_and_integer_keys():
     parent = dict(structure="x", assignment=["0"], score={"exact": 1, "errors": [0.0, 0.1]})
     search = dict(parents={"a": (parent, {8: parent, 2: parent.copy()})}, tied_parents={"a": [parent]})

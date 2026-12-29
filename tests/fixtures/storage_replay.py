@@ -478,7 +478,9 @@ def variety_trial(base, variant, count, history, *, seed=8181, recording=None):
     from fixtures.catalog import fixture_catalog
     from fixtures.drivers import drain_run
     from fixtures.storage_oracle import digest
-    from fixtures.storage_variety import LEGACY, compact_trial_schema, draws, estimate, registers, storage_key
+    from fixtures.storage_variety import (
+        LEGACY, compact_trial_schema, draws, estimate, estimated_observer, registers, storage_key,
+    )
     from oeis_learn import _native, novelty
     from oeis_learn.run import Run
 
@@ -512,7 +514,7 @@ def variety_trial(base, variant, count, history, *, seed=8181, recording=None):
         observer = run.novelty
         observer.period = period
         if variant == "estimated":
-            observer = run.novelty = novelty.Novelty.experimental_estimate(period)
+            observer = run.novelty = estimated_observer(period)
             observer.attach(run.archive)
 
         def compact_probe(key):

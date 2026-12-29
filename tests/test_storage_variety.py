@@ -118,10 +118,10 @@ def test_native_variety_cross_reader_and_malformed_states():
 
 
 def test_estimator_switch_can_lower_the_report_after_one_more_distinct_key():
-    from fixtures.storage_variety import draws, estimate, registers
+    from fixtures.storage_variety import draws, estimate, estimated_observer, registers
     from oeis_learn.novelty import Novelty
 
-    observer = Novelty.experimental_estimate("switch")
+    observer = estimated_observer("switch")
     keys = list(draws(111806, 26001, "unique"))
     assert len(set(keys)) == len(keys)
     for key in keys[:-1]:

@@ -1,6 +1,8 @@
-"""Only disposable experiments can create the candidate observer."""
+"""Check estimated reporting on disposable runs and approved transitions."""
 
 import pytest
+
+from fixtures.storage_variety import estimated_observer
 
 
 @pytest.mark.serial
@@ -29,8 +31,8 @@ def test_bounded_observer_skips_database_and_replays_exact_contexts():
 
     archive = SimpleNamespace(generation=1, db=None)
     with pytest.raises(ValueError, match="64 KiB"):
-        Novelty.experimental_estimate("x"*20000)
-    bounded = Novelty.experimental_estimate("trial")
+        estimated_observer("x"*20000)
+    bounded = estimated_observer("trial")
     history = Novelty()
     keys = []
     history.record_template = keys.append
@@ -66,14 +68,13 @@ def test_bounded_observer_skips_database_and_replays_exact_contexts():
 
 def test_disposable_estimator_survives_save_without_promoting_exact_keys(catalog, tmp_path):
     from fixtures.drivers import next_page
-    from oeis_learn.novelty import Novelty
     from oeis_learn.run import Run
 
     root = catalog({"A000001": [(i, i) for i in range(24)]})
     source = tmp_path / "disposable"
     with Run(root, source, "cpu") as run:
         assert "distinct_canonical_submissions" in run.novelty.report()
-        run.novelty = Novelty.experimental_estimate("trial")
+        run.novelty = estimated_observer("trial")
         run.novelty.attach(run.archive)
         prompt, = next_page(run)
         db = run.archive.db
@@ -91,13 +92,13 @@ def test_disposable_estimator_survives_save_without_promoting_exact_keys(catalog
 
 
 def test_exact_generation_to_disposable_observer_is_bound_to_approved_cut(catalog, tmp_path):
-    """Exercise a transition on a private copy. No normal CLI can select this layout."""
+    """Exercise the authenticated period boundary on a private copy."""
     from contextlib import closing
     from hashlib import sha256
     import shutil
     from fixtures.storage_oracle import observer_cut
     from fixtures.storage_variety import LEGACY
-    from oeis_learn.novelty import Novelty, verify_templates
+    from oeis_learn.novelty import verify_templates
     from oeis_learn.run import Run
     from oeis_learn.tested import encode
 
@@ -121,7 +122,7 @@ def test_exact_generation_to_disposable_observer_is_bound_to_approved_cut(catalo
         current = run.novelty.snapshot()
         assert current == exact
         verify_templates(current, archive.db, archive.generation)
-        observer = Novelty.experimental_estimate(period)
+        observer = estimated_observer(period)
         for key, in archive.db.execute("SELECT digest FROM proposal_templates WHERE period=? AND generation<=?",
                                        (period, archive.generation)):
             observer.record_template(key)

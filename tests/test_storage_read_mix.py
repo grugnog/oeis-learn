@@ -1,15 +1,14 @@
 """Installed CPU replay counts training reads separately from deliberate cold probes."""
 
-from importlib import import_module
-
 import pytest
+
+from fixtures import storage_reads
 
 
 @pytest.mark.parametrize("transfer", [True, False])
 def test_training_reads_and_cold_control(tmp_path, transfer):
     pytest.importorskip("pyarrow")
-    probe = import_module("specs.010-reduce-discovery-storage.read_probe")
-    result = probe.compare(tmp_path, pages=4, transfer=transfer)
+    result = storage_reads.compare(tmp_path, pages=4, transfer=transfer)
     sqlite, parquet = result["sqlite"], result["parquet"]
     assert sqlite == parquet
     work = sqlite["work"]
@@ -38,16 +37,14 @@ def test_training_reads_and_cold_control(tmp_path, transfer):
 
 @pytest.mark.parametrize("request_id, answer", [(2, "a"), (1, "b")])
 def test_equal_counts_cannot_hide_changed_reads(monkeypatch, request_id, answer):
-    probe = import_module("specs.010-reduce-discovery-storage.read_probe")
-
     def recorded(key, result):
-        monkeypatch.setattr(probe.Reader, "audit", lambda _, ordinal: result)
-        trace = probe.Reads()
+        monkeypatch.setattr(storage_reads.Reader, "audit", lambda _, ordinal: result)
+        trace = storage_reads.Reads()
         with trace.observe():
-            probe.Reader.audit(None, key)
+            storage_reads.Reader.audit(None, key)
         return trace
 
     left, right = recorded(1, "a"), recorded(request_id, answer)
     assert left.counts == right.counts
     with pytest.raises(ValueError, match="unequal"):
-        probe.reconcile(left.events, right.events)
+        storage_reads.reconcile(left.events, right.events)

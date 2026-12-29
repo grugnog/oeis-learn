@@ -229,15 +229,6 @@ class Novelty:
             self.remember(key, self.fingerprint(key))
 
     @classmethod
-    def experimental_estimate(cls, period):
-        """Fresh disposable comparisons only. No implicit change of an existing period."""
-        observer = cls()
-        observer.period = period
-        observer.variety = _native.TemplateVariety(period)
-        check_estimate_size(period, observer.variety.snapshot())
-        return observer
-
-    @classmethod
     def restore(cls, saved, report):
         observer = cls(saved)
         expected = observer.report()

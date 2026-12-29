@@ -14,6 +14,15 @@ mixes = {"unique": 1, "copies": 4, "skew": 10, "shuffled": 1}
 M = 1 << 15
 
 
+def estimated_observer(period):
+    """Construct an empty estimated period using the normal checkpoint reader."""
+    from oeis_learn import _native, novelty
+
+    return novelty.Novelty(dict(policy="observe", version=novelty.POLICY_VERSION,
+                                template_period=period, template_method=novelty.ESTIMATOR,
+                                template_variety=_native.TemplateVariety(period).snapshot()))
+
+
 def draws(size, seed, mode):
     """The logical distinct set is fixed across all orders for each seed."""
     def key(ordinal):

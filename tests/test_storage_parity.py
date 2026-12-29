@@ -17,11 +17,12 @@ def test_reporting_approval_is_scoped_to_the_authenticated_period_and_nothing_el
     from contextlib import closing
     from types import SimpleNamespace
     from fixtures.storage_oracle import compare_reporting
+    from fixtures.storage_variety import estimated_observer
     from oeis_learn import _native
     from oeis_learn.novelty import Novelty
 
     exact = Novelty()
-    bounded = Novelty.experimental_estimate(exact.period)
+    bounded = estimated_observer(exact.period)
     draws = ["(program (return $index))", "invalid", "(program (return (add $index (int 0))))"]
     prompt = {"entry": "A000001", "terms": [["1", "1"]]}
     with closing(_native.Store(":memory:")) as db:
