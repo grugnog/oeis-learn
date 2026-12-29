@@ -136,8 +136,10 @@ instantaneous maximum or identifies every child scratch file.
 
 ## Visible results after restart
 
-Run `PYTHONPATH="$PWD/tests" python specs/010-reduce-discovery-storage/screen_probe.py "$work/screen"`
-against a fresh directory. At `cde49ac2`, 12 alternating pairs per case
+The [historical screen experiment](https://github.com/grugnog/oeis-learn/blob/cde49ac2d9aa4bd978413a4f1bf62a86636fae1e/specs/010-reduce-discovery-storage/screen_probe.py) used the `cde49ac2`
+checkout and CPU wheel. Its command was
+`PYTHONPATH="$PWD/tests" python specs/010-reduce-discovery-storage/screen_probe.py "$work/screen"`
+with a fresh directory. Twelve alternating pairs per case
 compared the existing shared execution pages with a second persistent
 result in an 8 MiB tested cache. Each result packs survivors into groups
 of up to 64. The comparison includes visible answers, order and origin
@@ -157,7 +159,7 @@ cost of about 0.4–0.9 ms on the initial miss. It would take several
 repeat requests per key to repay that cost, depending on fan-out.
 SQLite allocation and eviction could raise it further. Production reuse
 at the same complete key is unknown. Retain shared execution without a
-second durable screen. The cross-process test also checks that shared
+second durable screen. The [cross-process test](../../tests/test_shared_execution.py) checks that shared
 answers cannot grant credit to a different recipient.
 
 ## Terminal attempts and diagnostics

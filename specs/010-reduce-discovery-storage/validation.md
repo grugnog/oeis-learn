@@ -417,12 +417,17 @@ or speedup.
 All nine driver digests matched. The six preflight summaries agreed
 with the log. Their separate raw files were unavailable for this review.
 The reducer reproduced all 24 decisions from the 72 paired records,
-including the slowest trial. The independent [timing probe](timing_probe.py)
+including the slowest trial. The independent [timing probe](https://github.com/grugnog/oeis-learn/blob/76d89fb978bcb17f6697cbdec8c919e954a21fac/specs/010-reduce-discovery-storage/timing_probe.py)
 agreed on the ratios, order medians and upper bounds. Every trial had
 continuing demand, reconciled its drain and reproduced its own roots.
 The full traces, including drain, completed 32,832 offers, 525,312 fresh
 checks and 50,112 updates. Each trial saved twice, saved at shutdown
 and reopened independently.
+
+The [current estimator test](../../tests/test_storage_comparison.py)
+uses a fixed input with an independently calculable binomial distribution.
+The [original timing script](research.md#isolating-one-repeated-field)
+remains available with its input data.
 
 Each row has six adjacent pairs. Whole covers 36 seconds and late
 covers the last 12 seconds. A and B are median rates per hour. The

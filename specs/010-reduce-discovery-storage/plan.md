@@ -8,7 +8,7 @@
 > validation on a copy, cutover and release remain separate decisions.
 
 > **Cleanup plan.** [Phase 25](tasks.md#phase-25--cleanup-during-private-preparation)
-> removes unused code on the separate branch. [Phase 26](tasks.md#phase-26--cleanup-after-verified-installation)
+> removed unused code on `010-phase-24-local`. [Phase 26](tasks.md#phase-26--cleanup-after-verified-installation)
 > retires superseded systems after installation, recovery and the relevant
 > evidence decisions. See [the dependency inventory](cleanup.md) for what
 > must stay available until then. Neither phase changes the running migration.
@@ -76,12 +76,13 @@ re-attestations. That makes compact history the first place to reduce disk use.
 **Keep performance decisions separate from byte savings.** Compare the
 same arrivals through drain and save, then check sustained completions
 and actual learning steps on a populated run. The [historical timing
-check](timing_probe.py) shows why. Even a same-build comparison that
+check](research.md#separate-storage-gains-from-changes-in-useful-throughput) shows why. Even a same-build comparison that
 averaged close to parity could not rule out a 9.2% increase in elapsed
 time. Calibrate first and withhold a decision when the data are noisy.
 
-The [layout](probe.py), [binary WASM](wasm_probe.py), [learning
-step](step_probe.py) and timing probes run now without touching a save.
+The [four scoping probes](research.md#isolating-one-repeated-field) remain
+reproducible at their planning revision. Current checks use the installed
+reader, the real learning history and independent estimator expectations.
 Keep format 6 untouched pending authorization and qualification.
 
 Follow the [direct import tasks](tasks.md#phase-11--direct-format-6-migration)

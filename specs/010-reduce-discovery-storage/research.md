@@ -163,12 +163,25 @@ factor for the final database.
 
 ## Isolating one repeated field
 
-[probe.py](probe.py) uses Python 3.12 and SQLite 3.55.0 here. It writes
+[The layout experiment](https://github.com/grugnog/oeis-learn/blob/76d89fb978bcb17f6697cbdec8c919e954a21fac/specs/010-reduce-discovery-storage/probe.py) used Python 3.12 and SQLite 3.55.0. It wrote
 256 events with 5,000 signed decimal index strings each in separate
 in-memory databases. Each variant reads all 256 occurrences in order and
 checks byte equality. The shared case uses 0 through 4,999. The unique case
-varies the negative start, includes gaps and ends beyond 64 bits. Repeat with
-`python3 specs/010-reduce-discovery-storage/probe.py` from the repository root.
+varies the negative start, includes gaps and ends beyond 64 bits.
+
+The four historical probes here ran on synthetic data or committed timings.
+To reproduce them, extract the original scripts and their CSV in a private
+directory. Use Python 3.12 or later and the standard library.
+
+```bash
+scratch=$(mktemp -d)
+git archive 76d89fb978bcb17f6697cbdec8c919e954a21fac \
+  specs/010-reduce-discovery-storage specs/009-migrate-coordinator-to-rust/phase-9-pairs.csv |
+  tar -x -C "$scratch"
+for probe in probe wasm_probe step_probe timing_probe; do
+  python3 "$scratch/specs/010-reduce-discovery-storage/$probe.py"
+done
+```
 
 | Inputs | Inline bytes | Dictionary + occurrence bytes | Dictionary + level-1 zlib bytes |
 | --- | ---: | ---: | ---: |
@@ -185,7 +198,7 @@ on unique data. The probe makes **no performance claim**.
 
 ## Binary WASM and load cost
 
-[wasm_probe.py](wasm_probe.py) stores 4,096 attempt IDs referring to 64
+[wasm_probe.py](https://github.com/grugnog/oeis-learn/blob/76d89fb978bcb17f6697cbdec8c919e954a21fac/specs/010-reduce-discovery-storage/wasm_probe.py) stores 4,096 attempt IDs referring to 64
 small valid WASM modules. Each exports a function returning a different
 integer. Every pass materializes the same ordered array of IDs and exact
 module bytes. One warm-up precedes 12 alternating passes in separate
@@ -313,7 +326,7 @@ No automatic expiry of evidence or weakening of pending-work guarantees.
 
 ### Separate storage gains from changes in useful throughput
 
-[Replaying the earlier paired data](timing_probe.py) exercises the proposed
+[Replaying the earlier paired data](https://github.com/grugnog/oeis-learn/blob/76d89fb978bcb17f6697cbdec8c919e954a21fac/specs/010-reduce-discovery-storage/timing_probe.py) exercises the proposed
 scalar estimator against the [Spec 009 CSV](../009-migrate-coordinator-to-rust/phase-9-pairs.csv).
 It also checks a tie, a 6% delay, missing and duplicate arms, a changed
 membership root and a non-finite time. Ratios below divide the second arm's
@@ -345,7 +358,7 @@ No historical row establishes the performance of Spec 010.
 
 [Learning history](../../crates/oeis-core/src/discovery/history.rs) writes
 the same snapshot and epoch with every step and verifies both against
-the boundary. [step_probe.py](step_probe.py) keeps individual receipts and
+the boundary. [step_probe.py](https://github.com/grugnog/oeis-learn/blob/76d89fb978bcb17f6697cbdec8c919e954a21fac/specs/010-reduce-discovery-storage/step_probe.py) keeps individual receipts and
 moves just these fields to a single header. It reconstructs every column
 of 65,536 two-draw steps, including the same 8-byte support IDs, and checks
 4,096 seeded point reads. Each run uses one warm-up and eight alternating

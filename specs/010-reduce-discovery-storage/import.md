@@ -166,10 +166,13 @@ temporary roots. Set `shared=64` or `shared=576` for repeated attempts,
 or `length=40` and `length=5000` with `additional=0` and `additional=256`
 for the two distinct-assignment cases. The full source inventory uses
 `shared=401000`. Keep the source and catalog the same for both writers.
-Use fresh output paths for `inline`, `shared`, `sqlite` and `parquet`.
-Repeat the two compressed arms at 16 and 1 rows. Supply the digest from
-the matching completed command to the optional aggregate check. For a
-private interrupted stage, repeat the preparation command with
+Use a fresh path for each `sqlite` and `parquet` run. Repeat those
+two compressed arms at 16 and 1 rows. The earlier `inline` and `shared`
+controls were private experiments. To reproduce those tables, use the
+[original driver](https://github.com/grugnog/oeis-learn/blob/7ed06b062831dae5b4682c40f63eda80b7030f21/scripts/profile_storage.py)
+and matching wheel at `7ed06b06` with separate paths for all four arms.
+Supply the digest from the matching completed command to the optional
+aggregate check. For an interrupted private stage, repeat preparation with
 `--resume-evidence` and its original settings. Never pass a comparison
 directory to the migration installer.
 

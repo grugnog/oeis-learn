@@ -1,7 +1,7 @@
 # Storage cleanup decisions
 
-[Phase 25](tasks.md#phase-25--cleanup-during-private-preparation) can proceed on
-the isolated development branch. [Phase 26](tasks.md#phase-26--cleanup-after-verified-installation)
+[Phase 25](tasks.md#phase-25--cleanup-during-private-preparation) was completed on
+`010-phase-24-local`. [Phase 26](tasks.md#phase-26--cleanup-after-verified-installation)
 starts after the selected installation has worked through recovery and continued
 learning. Both phases retire **code**. Neither grants permission to install,
 change the selected run, discard data, prune an image, expire a backup or
@@ -15,7 +15,73 @@ package matched the tracked Python modules byte for byte. Before editing,
 158 focused CPU checks passed. We retained one small independent
 installation per candidate layout with the producer's approval, ordered
 records, status, generation-one replay and source and stage inventories.
-All inputs for these checks are synthetic.
+The migration inputs for these checks were synthetic.
+
+The [cleaned build](https://github.com/grugnog/oeis-learn/commit/5545b5a739c896c1ac833b50a0189b0fcc378135)
+and `a562490a` read each other's installed SQLite and Parquet copies. For
+each direction and layout, all five ordered records, status and four
+replay results matched exactly. A foreign approval failed without changing
+the source, sealed stage or installed copy. The outside-checkout wheel
+check covered the guest, native revision, startup and resume. All 63
+installed Python modules matched their tracked sources.
+
+A separate 640-event CPU exercise used a local Docker adapter with the
+wheel and drivers mounted read-only. It ran preflight, guarded preparation,
+collection, inspection, apply and repeat apply. The rollback archive matched
+the stopped source byte for byte. The collector distinguished a sealed stage
+from a destination already present. It omitted duration for a log with an
+unrecognized name and included progress with the supported log name.
+
+The first restart check stopped because the cloud test volume had
+804 MB free and needed 929 MB including reserve. Compressing debug test
+executables freed space without changing the reserve or approval.
+The retry restored the copied pair, completed two optimizer steps on 57
+examples and published generation two. A fresh process verified model
+version four and the same 640 historical events. Input hashes and the
+installation inventory stayed unchanged. This tested the CPU workflow only.
+
+The four operator drivers matched `fde6f6ad` byte for byte. The separate
+study fingerprint covers nine driver files and seven fixtures, including
+`storage_replay.py` and `storage_variety.py`. The pilot mounts the scripts
+and tests read-only. The standalone read comparison is outside that
+fingerprint. Keep old study records bound to their original producer.
+The main CLI, migration, comparison and diagnostic help matched the baseline.
+Only the disposable evidence command's help changed to name its two layouts.
+
+From a clean Git export, DuckDB agreed with the five ordered occurrences
+in each sealed study layout, including one pending occurrence. With
+transfer enabled and again with it disabled, the read fixture compared
+four pages, 88 submissions, six updates and two saves per layout.
+SQLite and Parquet agreed on requests, answers and proofs within each
+policy. The historical scripts also ran from their archived revision.
+Replaying the committed pairs reproduced the same-build upper ratio of
+1.0921. This preserves the inconclusive finding.
+
+The installed operation comparison ran separately after the CPU suite,
+using 128 rows per group and eight groups per shard. Both the distinct
+and repeated inputs passed one warm-up pair and two pairs in opposite
+orders. Every pair had equal work digests. This short check establishes
+functional parity on the fixtures. It makes no speed claim.
+
+### Local validation on `5545b5a7`
+
+The [CPU groups](../../tests/README.md#cpu) ran sequentially with Python
+3.12, an installed release wheel and optional storage readers. Rust used
+the locked workspace and the additional PyO3 library configuration.
+
+| Group | Passed |
+| --- | ---: |
+| Rust workspace | 136 |
+| Rust with PyO3 | 27 |
+| Parallel CPU | 1,829 |
+| Serial CPU, including recovery of 8,193 suspended jobs | 45 |
+| Offline AMD kernel compilation | 1 |
+| Triton CPU interpreter | 5 |
+
+Triton warned about its default floating-point fusion setting during
+offline compilation. No kernel settings changed. These results cover
+local correctness. The protected workstation run, T022, installation
+approval and all Phase 26 decisions stay separate.
 
 ## What depends on what
 
@@ -23,8 +89,9 @@ This inventory compares [the merged starting point](https://github.com/grugnog/o
 with [the Phase 24 tree](https://github.com/grugnog/oeis-learn/tree/a562490ae4bcb89344449827537d7c71411de1c2)
 across 217 changed files. It follows Python imports and call sites, Rust
 bindings and SQL, script dispatch, tests, package inputs and documented
-commands. Recheck the consumers at implementation time. A name search alone
-misses PyO3 export names, CLI dispatch, subprocesses and file-based imports.
+commands. Phase 25 rechecked each removal against the branch, including
+PyO3 export names, CLI dispatch, subprocesses, image inputs and file-based
+imports. Recheck consumers before the next round of deletions.
 
 | Storage or operation | Present consumer | Intended disposition |
 | --- | --- | --- |
@@ -32,7 +99,7 @@ misses PyO3 export names, CLI dispatch, subprocesses and file-based imports.
 | Fresh working database and compact active SQLite publication | Admission, queue, mutable training data, live additions, statistics, lookup and checkpoint restoration | Keep. A clean start and an imported start have different initial facts. Exercise both. |
 | SQLite index and postings alongside immutable Parquet shards | Selected history, ordered reads, donor lookup, repack and independent recovery copies | Keep together if accepted. Test copied saves with no access to the original paths. |
 | Compact SQLite **history payload** | Second installed layout, current generic migration default and matched control | Keep through selection. On a Parquet decision remove the alternate creator, SQL payload path, lookup branch and selectors. Account for real retained artifacts before deleting any required reader. |
-| `inline` and `shared` standalone study layouts | Early [size controls](import.md), disposable `--evidence-stage` and a test matrix | Retire in Phase 25. Neither is an approved installation layout. Keep inline fields and shared objects that occur in real records. |
+| `inline` and `shared` standalone study layouts | Early [size controls](import.md), disposable `--evidence-stage` and a test matrix | Removed in Phase 25. Neither was an approved installation layout. Current records still use inline details and shared objects. |
 | Expanded conversion, standalone stores and backup trials | Independent control, recovery exercises, installed versus standalone probes | Keep isolated through their last open comparisons. Retire the creation and dispatch code together in Phase 26. Keep small independent expected results and failure cases. |
 | Current-to-current activation, selective reads, historical inspection and scoring | Catalog or policy changes, existing history and new discoveries | Keep a single path for each operation. Current activation is also a consumer of the migration modules. |
 
@@ -44,23 +111,21 @@ must reject a foreign approval before writing. It must still open supported
 **installed** data independently of that approval. Never repin the stage to
 make a test pass.
 
-## Phase 25 boundaries
+## Phase 25 removals
 
-| Remove or simplify | Evidence and limits |
+Six of the [eight research scripts](https://github.com/grugnog/oeis-learn/tree/a562490ae4bcb89344449827537d7c71411de1c2/specs/010-reduce-discovery-storage)
+were retired. One moved to the CPU fixtures. The [operation comparison](operation_probe.py)
+remains in this directory until the installed comparison is settled.
+
+| Retired path or entry point | Surviving owner and coverage |
 | --- | --- |
-| Initial layout, WASM and learning-step probes, persistent screen prototype | Keep the commands, assumptions and results at an immutable Git revision. The screen cache was rejected. Keep live shared execution, result coverage and the cross-process test. |
-| Historical timing CLI and verification microbenchmark | `test_storage_comparison.py` loads the timing script with `runpy`. Retain independent expectations for both orders and the bound. Preserve damage checks from the zero-baseline chain experiment. `checkpoint_scale.py` measures the real save and remains needed for T375/T394. |
-| File-based dependency on `read_probe.py` | `test_storage_read_mix.py` imports the probe by module name. Keep one callable implementation and a short documented entry for the open read decision. `operation_probe.py` still needs the installed comparison helpers. Do not drop either investigation. |
-| Dead reference functions, imports and test constructors | T289 replaced the Python order scan with `_native.legacy_seals` under the source lock. `audit_digest` is used to make a fixture. Three checkpoint internals are re-exported by `state.py`. `Novelty.experimental_estimate` builds an observer for tests, distinct from the approved transition. |
-| Test machinery exposed as application code | `capacity_control` is used by the capacity regression. `copy_verified` exercises a standalone copy. Move unique proof into tests or an existing supported operation, then remove redundant implementations. Preserve the actual backup and relocation contract. |
-
-The eight executable research files total 894 lines at the reviewed revision.
-Keep one implementation of each supported operation. Do not move a complete old implementation
-into tests, retain compatibility aliases, or replace small removals with a new
-framework. Preserve independent oracles, tiny pre-change examples and measured
-results. Give historical commands their actual revision and environment.
-For a script retired now, the [last complete inventory](https://github.com/grugnog/oeis-learn/tree/a562490ae4bcb89344449827537d7c71411de1c2/specs/010-reduce-discovery-storage)
-is a starting point. Use the producing revision when it differs.
+| `probe.py`, `wasm_probe.py`, `step_probe.py`, `timing_probe.py` | [Original scripts, CSV and commands](research.md#isolating-one-repeated-field). The [estimator test](../../tests/test_storage_comparison.py) uses a fixed distribution with independently derived bounds for both orders. Real publication size and learning history remain covered. |
+| `screen_probe.py` and `verification_probe.py` | [Cross-process reuse](live.md#visible-results-after-restart) and [whole-prefix validation](recovery.md#constant-new-work-with-growing-history) retain recipient isolation and first-step tampering after a full page. Checkpoint scaling remains needed for T375 and T394. |
+| `read_probe.py` and its dynamic imports | [The shared fixture](../../tests/fixtures/storage_reads.py) owns the CLI and the tests. It compares ordered requests and answers, including deliberately cold reads. See the [read commands](quickstart.md#count-historical-reads-during-training). |
+| Raw study arms in `evidence_store.py` and `scripts/profile_storage.py` | The disposable stage accepts SQLite and Parquet. Rejection of the old names precedes creation and resume. Packed indices, Parquet detail, current sharing and the independent expanded control remain. |
+| `format6.validate_order`, `format6.audit_digest` and a stale scoring import | `migration_source.py` pins the scoring assets and checks `_native.legacy_seals` under the stopped lock. Both format-6 fixtures use one independent streaming digest in `tests/fixtures/format6.py`. Tests distinguish rowid gaps from a changed admission order. |
+| Three private `state.py` aliases and `Novelty.experimental_estimate` | Tests import `_entry_receipts`, `_rebuild_selection` and `_replay_check` from `checkpoint_reports.py`. The reporting fixtures use the real observer reader and size guard in `novelty.py`. |
+| `profile_storage.capacity_control` and `evidence_store.copy_verified` | `test_migration_capacity.py` samples the real forecast through the next save. `test_storage_conversion.py` checks offline relocation, missing and truncated files. Repack and independent recovery still exercise supported copy operations. |
 
 ### Dependencies worth checking before deleting a runner
 

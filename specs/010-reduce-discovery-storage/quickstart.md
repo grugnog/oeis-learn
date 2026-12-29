@@ -375,27 +375,10 @@ retention. An operator decision is still needed for release.
 Do not run the comparison matrix or a production conversion from this guide
 while their prerequisites are outstanding.
 
-## Run the four scoping probes now
-
-From the repository root, use Python 3.12+ with standard-library SQLite.
-Three programs use in-memory synthetic data. One replays committed timings.
-
-```bash
-python3 specs/010-reduce-discovery-storage/probe.py
-python3 specs/010-reduce-discovery-storage/wasm_probe.py
-python3 specs/010-reduce-discovery-storage/step_probe.py
-python3 specs/010-reduce-discovery-storage/timing_probe.py
-```
-
-The first checks both shared and unique arrays and reproduces the observed
-preview slope. The second reads back every WASM module in occurrence order
-for each representation. The third checks every synthetic learning row
-and 4,096 random lookups with and without a shared boundary. The fourth
-replays earlier Spec 009 comparisons and rejects deliberately broken
-pairs. Expect the same-build upper elapsed ratio to exceed 1.03 even
-though its geometric mean is below 1.00. Compare to the [reference
-observations](research.md). Exact local timings vary. The probes establish
-neither full-save performance nor capacity.
+The [historical scoping probes](research.md#isolating-one-repeated-field)
+are pinned with their reproduction commands. They measured synthetic
+layouts and replayed earlier timings. Use the installed checks below
+for decisions about current saves.
 
 ## Observe compact saves on CPU
 
@@ -664,8 +647,8 @@ Use a separate process per policy. Both commands create temporary saves.
 ```bash
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export PYTHONPATH="$PWD/tests:$PWD${PYTHONPATH:+:$PYTHONPATH}"
-python specs/010-reduce-discovery-storage/read_probe.py --pages 16
-python specs/010-reduce-discovery-storage/read_probe.py --pages 16 --no-transfer
+python -m fixtures.storage_reads --pages 16
+python -m fixtures.storage_reads --pages 16 --no-transfer
 ```
 
 Compare the two layouts **within** each policy. Check actual submissions,
@@ -891,8 +874,6 @@ export PYTHONPATH="$PWD/tests${PYTHONPATH:+:$PYTHONPATH}"
 python -m fixtures.storage_variety "$scratch/accuracy" > "$scratch/accuracy.json"
 python -m fixtures.storage_variety "$scratch/draws" --confirm
 python -m scripts.profile_storage "$scratch/variety" --variety-trial --repeat 2 --draw-count 32 --history-keys 1024
-python specs/010-reduce-discovery-storage/screen_probe.py "$scratch/visible"
-python specs/010-reduce-discovery-storage/verification_probe.py "$scratch/verification"
 python -m scripts.profile_storage "$scratch/receipts" --retention-trial --repeat 4
 python -m scripts.profile_storage "$scratch/ranges" --range-trial --repeat 2 --copies 1 --updates 1
 OEIS_PHASE_TIMING=summary python -m scripts.storage_peak "$scratch/recovery" --cases recovery-1 recovery-8
@@ -901,9 +882,10 @@ python -m scripts.storage_peak "$scratch/sizes" --summarize > "$scratch/accounti
 ```
 
 The seed matrix checks distinct counts against independent sets and
-registers. The visible probe compares a bounded store of completed
-visible answers with the existing worker caches. Neither can supply
-hidden qualification. The receipt trial requires identical ordered
+registers. See the retired [screen cache](live.md#visible-results-after-restart)
+and [step verifier](recovery.md#constant-new-work-with-growing-history)
+experiments for historical results. The current CPU suite checks execution
+reuse and full-prefix verification directly. The receipt trial requires identical ordered
 deliveries, training and retry behavior across nine settings. The
 range trials compare standalone recovery with two independent stores
 at the same logical cuts. Compare capture costs separately. Keep the

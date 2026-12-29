@@ -201,7 +201,7 @@ profiler output and has no role in training checkpoint construction.
 
 ### Constant new work with growing history
 
-The [verification probe](verification_probe.py) applied one new step
+The [verification probe](https://github.com/grugnog/oeis-learn/blob/549e3af026a87cd42692289a2d274d5d5e4d4a30/specs/010-reduce-discovery-storage/verification_probe.py) at `549e3af0` applied one new step
 after a history of 63, 511 or 4,095. Each original and shared boundary
 used identical draws and a zero aggregate baseline. A Python reader
 recomputed ordered step hashes, bound each reference to its verdict,
@@ -211,6 +211,12 @@ steps per batch. Native verification additionally reconciles the
 baseline, usage, membership and revocations. All three paths rejected
 a changed first step at every cut. The native checker verified the
 repaired history again after rollback.
+
+The [current prefix regression](../../tests/test_training_snapshot.py)
+changes the first consumed step after another page of valid history. For the
+historical timing series use the `549e3af0` checkout and its CPU wheel, with
+`PYTHONPATH="$PWD/tests" python specs/010-reduce-discovery-storage/verification_probe.py "$work/verification"`
+in a fresh scratch directory. For current costs use [checkpoint scaling](local-recovery.md#checkpoint-scaling).
 
 | Steps | Boundary | Native full ms | One row ms | 128 rows ms |
 | ---: | --- | ---: | ---: | ---: |
