@@ -7,6 +7,16 @@ learning. Both phases retire **code**. Neither grants permission to install,
 change the selected run, discard data, prune an image, expire a backup or
 delete a study directory.
 
+## Phase 25 checks
+
+Work started at `4c92ec3aa8e2d04f07cbd71b9f2da219fb477c67`. That revision
+added only documentation to the `a562490a` wheel sources. The installed
+package matched the tracked Python modules byte for byte. Before editing,
+158 focused CPU checks passed. We retained one small independent
+installation per candidate layout with the producer's approval, ordered
+records, status, generation-one replay and source and stage inventories.
+All inputs for these checks are synthetic.
+
 ## What depends on what
 
 This inventory compares [the merged starting point](https://github.com/grugnog/oeis-learn/tree/14ddde5e363f8194d209e4d03cd57ccc47c42614)

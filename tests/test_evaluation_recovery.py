@@ -9,7 +9,7 @@ import pytest
 from fixtures.admission import proposal
 from fixtures.drivers import FittedReplay, advance_check, drain_checks, open_groups
 from fixtures.receipts import learning_summary, membership_events
-from oeis_learn import _native, attribution, compact, matching, rewrite, state
+from oeis_learn import _native, attribution, checkpoint_reports, compact, matching, rewrite, state
 from oeis_learn.evaluation import CurrentArchive, unpack
 from oeis_learn.obligations import WorkLedger, WorkPressure
 
@@ -558,10 +558,10 @@ def test_replay_regenerates_instructions_and_preserves_bound_limits(catalog, tmp
         session.publish({}, {}, lambda: 0)
         verdict, = session.view.support.values()
         proof = session.publisher.verdict(verdict)
-        state._rebuild_selection(proof)
+        checkpoint_reports._rebuild_selection(proof)
         proof["proposals"][0]["rewrite"]["original"]["executable"]["wasm"] = "wrong"
         with pytest.raises(ValueError, match="rebuilt original"):
-            state._rebuild_selection(proof)
+            checkpoint_reports._rebuild_selection(proof)
     report, = state.replay(root, path, ENTRY)
     assert report["outcome"] == "pass" and report["membership"] == "active"
 

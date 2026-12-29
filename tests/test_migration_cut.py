@@ -264,6 +264,31 @@ def test_private_repair_is_distinct_from_an_external_request(tmp_path):
         migration._installation_mailbox(tmp_path, tmp_path, report)
 
 
+def test_admission_order_uses_generation_then_sparse_rowid(stopped_publication):
+    from oeis_learn import _native
+
+    old = stopped_publication
+    archive = old.state / "archive.sqlite"
+    with migration._read(old.state) as saved:
+        expected = saved.bundle["admission_order"]
+    # The two generations now interleave physically. The logical order within
+    # each is unchanged, so the producer's original chain must still match.
+    with closing(sqlite3.connect(archive)) as db, db:
+        db.executemany("UPDATE clean_events SET rowid=? WHERE rowid=?",
+                       [(10, 1), (30, 2), (50, 3), (20, 4), (40, 5)])
+    assert _native.legacy_seals(archive, 2, manifests=True)[1] == expected
+    with pytest.raises(ValueError, match="training seal"):
+        with migration._read(old.state):
+            pass
+    # Reordering two admissions leaves identity-sorted membership unchanged.
+    with closing(sqlite3.connect(archive)) as db, db:
+        db.execute("UPDATE clean_events SET rowid=60 WHERE rowid=20")
+    assert _native.legacy_seals(archive, 2, manifests=True)[1] != expected
+    with pytest.raises(ValueError, match="admission order"):
+        with migration._read(old.state):
+            pass
+
+
 def test_manifest_native_generation_check_and_page_budget(stopped_publication):
     from oeis_learn import _native
     old = stopped_publication

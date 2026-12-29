@@ -14,7 +14,9 @@ import subprocess
 import torch
 
 from oeis_learn import _native, archive_reader, catalog_build, format6, learning, novelty
-from .format6 import _SAMPLE_SCHEMA, _train, _write_bundle, digest, encode, template_sample_size
+from .format6 import (
+    _SAMPLE_SCHEMA, _train, _write_bundle, audit_digest, digest, encode, template_sample_size,
+)
 from .publication import IDENTITY
 from .seals import format6_rows
 
@@ -314,7 +316,7 @@ def _seal(db, path, receipt, observer, *, streaming=False):
         members = db.execute("SELECT entry,structure FROM discovery_members WHERE generation=? ORDER BY 1,2", (n,))
         membership = format6.membership_digest(membership, n, members)
         events = db.execute("SELECT id,representative FROM clean_events WHERE generation=? ORDER BY id", (n,))
-        audits = format6.audit_digest(audits, n, events)
+        audits = audit_digest(audits, n, events)
         db.execute("INSERT INTO qualification_manifests VALUES(?,?)", (n, audits))
         for key, first in db.execute("SELECT id,representative FROM clean_events WHERE generation=? ORDER BY rowid", (n,)):
             order = digest(f"{order}/{n}/{key}/{first}")

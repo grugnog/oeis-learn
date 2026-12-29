@@ -10,7 +10,7 @@ import pytest
 
 from fixtures.admission import proposal
 from fixtures.drivers import drain_checks
-from oeis_learn import _native, checkpoint_pages as pages, cli, review, state
+from oeis_learn import _native, checkpoint_pages as pages, checkpoint_reports, cli, review, state
 from oeis_learn.evaluation import CurrentArchive
 
 ENTRY = "A000001"
@@ -216,7 +216,7 @@ def test_entry_receipts_are_one_ordered_scan_with_interleaved_entries(tmp_path):
         with closing(sqlite3.connect(path)) as probe:
             probe.execute("SELECT * FROM recipient_verdicts LIMIT 0")
             probe.set_progress_handler(count, 1)
-            assert list(state._entry_receipts(probe, ENTRY)) == expected
+            assert list(checkpoint_reports._entry_receipts(probe, ENTRY)) == expected
             return steps
 
     path = tmp_path / "entry.sqlite"
@@ -241,7 +241,7 @@ def test_entry_receipts_are_one_ordered_scan_with_interleaved_entries(tmp_path):
                     expected.append((key, membership))
             db.execute("COMMIT")
             db.trace(True)
-            assert list(state._entry_receipts(db, ENTRY)) == expected
+            assert list(checkpoint_reports._entry_receipts(db, ENTRY)) == expected
             queries = db.trace(False)
             assert len(queries) == 1
             plan = [r[-1] for r in db.execute("EXPLAIN QUERY PLAN " + queries[0], (ENTRY,))]

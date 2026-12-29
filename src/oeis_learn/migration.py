@@ -22,7 +22,7 @@ from .migration_checks import ordered
 from .migration_io import AuditWriter, Progress, locked_directory, write_marker
 from .migration_pending import census as _pending_census, convert as _pending
 # Keep the input helpers available to format-6 readers through this module.
-from .migration_source import Source, _asset, _format6, _legacy_records, _scoring_assets
+from .migration_source import Source, _asset, _format6, _legacy_records
 from .tested import encode
 
 

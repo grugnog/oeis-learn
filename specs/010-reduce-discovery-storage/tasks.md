@@ -1362,7 +1362,7 @@ to defer that specific deletion. Keep all earlier acceptance tasks open.
 
 ### Establish the baseline
 
-- [ ] T409 Record the starting SHA and reproduce the caller inventory in `specs/010-reduce-discovery-storage/cleanup.md`. Check Python imports, string dispatch, PyO3 names, SQL, command help, CI, image copies, tests and documented reproduction commands. Identify one surviving owner per shared operation. Capture pre-change outputs for affected commands and small disposable installed copies in both candidate layouts. Never import development code into the running study.
+- [X] T409 Record the starting SHA and reproduce the caller inventory in `specs/010-reduce-discovery-storage/cleanup.md`. Check Python imports, string dispatch, PyO3 names, SQL, command help, CI, image copies, tests and documented reproduction commands. Identify one surviving owner per shared operation. Capture pre-change outputs for affected commands and small disposable installed copies in both candidate layouts. Never import development code into the running study.
 
 ### US1 — Keep the forecast while removing test apparatus
 
@@ -1372,8 +1372,8 @@ to defer that specific deletion. Keep all earlier acceptance tasks open.
 
 - [ ] T411 [P] [US2] Capture exact reconstruction, requested-row-only loading, repeated ordinals, pending outcomes, corruption and resume cases for compact SQLite and Parquet in `tests/test_storage_loading.py`. Cover rejection of obsolete standalone layout names before directory creation, append or replacement. Verify no approved or outstanding study input needs an early layout.
 - [ ] T412 [US2] After T411, remove the standalone `inline` and `shared` options, raw payload branches and dedicated decoding cases in `src/oeis_learn/evidence_store.py` and reject them in `scripts/profile_storage.py`. Preserve inline Parquet details, live sharing, old source decoding, both installed candidates and the expanded control. Retain one exact selective-read regression per distinct behavior in `tests/test_storage_loading.py`.
-- [ ] T413 [P] [US2] Verify invalid order, interleaved generations, rowid gaps, changed membership and altered seals under the stopped lock in `tests/test_migration_cut.py` and `tests/test_migration_fast.py`. Remove unused `validate_order` in `src/oeis_learn/format6.py` after confirming T289 uses `_native.legacy_seals` in `src/oeis_learn/migration_source.py`. Compare against independent expected bytes. Keep full qualification and archive validation.
-- [ ] T414 [US2] After T413, move fixture-only `audit_digest` construction to `tests/fixtures/format6_cut.py` and remove its application copy from `src/oeis_learn/format6.py`. Remove the stale `_scoring_assets` import from `src/oeis_learn/migration.py` while retaining the actual pinning call in `src/oeis_learn/migration_source.py`. Check sampled cuts, changed older models and order against the pre-change fixtures.
+- [X] T413 [P] [US2] Verify invalid order, interleaved generations, rowid gaps, changed membership and altered seals under the stopped lock in `tests/test_migration_cut.py` and `tests/test_migration_fast.py`. Remove unused `validate_order` in `src/oeis_learn/format6.py` after confirming T289 uses `_native.legacy_seals` in `src/oeis_learn/migration_source.py`. Compare against independent expected bytes. Keep full qualification and archive validation.
+- [X] T414 [US2] After T413, move fixture-only `audit_digest` construction to `tests/fixtures/format6_cut.py` and remove its application copy from `src/oeis_learn/format6.py`. Remove the stale `_scoring_assets` import from `src/oeis_learn/migration.py` while retaining the actual pinning call in `src/oeis_learn/migration_source.py`. Check sampled cuts, changed older models and order against the pre-change fixtures.
 
 ### US3 — Keep live invariants without historical microbenchmarks
 
@@ -1382,7 +1382,7 @@ to defer that specific deletion. Keep all earlier acceptance tasks open.
 
 ### US4 — Remove obsolete interfaces around recovery
 
-- [ ] T417 [P] [US4] Point private receipt and selection checks in `tests/test_rotation_convergence.py` and `tests/test_evaluation_recovery.py` at `src/oeis_learn/checkpoint_reports.py`. Remove the `_entry_receipts`, `_rebuild_selection` and `_replay_check` re-exports from `src/oeis_learn/state.py`. Run interleaved ordering, altered witness and CLI replay tests through the public path.
+- [X] T417 [P] [US4] Point private receipt and selection checks in `tests/test_rotation_convergence.py` and `tests/test_evaluation_recovery.py` at `src/oeis_learn/checkpoint_reports.py`. Remove the `_entry_receipts`, `_rebuild_selection` and `_replay_check` re-exports from `src/oeis_learn/state.py`. Run interleaved ordering, altered witness and CLI replay tests through the public path.
 - [ ] T418 [US4] After T412, trace standalone `copy_verified` uses in `tests/test_storage_conversion.py` and `tests/test_storage_loading.py`. Exercise independent relocation, repeat copy, overlapping roots, missing files and corrupt payloads using supported copy or repack operations where applicable. Retire the test-only API in `src/oeis_learn/evidence_store.py` once those checks survive. Keep the installed evidence inventory, pairing and recovery paths intact.
 
 ### US5 — Preserve independent measurements and remove stale probes

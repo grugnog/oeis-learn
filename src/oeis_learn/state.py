@@ -18,8 +18,6 @@ import torch
 
 from . import _native, checkpoint_cleanup, checkpoint_pages, checkpoint_reports, qualification
 from .archive_reader import require_current
-# Existing read tools also use these checks directly.
-from .checkpoint_reports import _entry_receipts, _rebuild_selection, _replay_check
 from .learning import compact_model, compact_weights_digest
 from .tested import encode
 from .timing import CoordinatorTiming

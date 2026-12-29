@@ -67,6 +67,13 @@ def digest(data):
     return hashlib.sha256(data if isinstance(data, bytes) else data.encode()).hexdigest()
 
 
+def audit_digest(previous, generation, identities):
+    digest = hashlib.sha256(f"{previous}/{generation}\n".encode())
+    for identity, representative in identities:
+        digest.update(f"{identity}/{int(representative)}\n".encode())
+    return digest.hexdigest()
+
+
 def template_sample_size(events):
     """Global templates have no per-event key. Use the stopped inventory's observed ratio."""
     return round(events * 34_837_741 / 29_970_545)
@@ -303,7 +310,7 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
             members = db.execute("SELECT entry,structure FROM discovery_members WHERE generation=? ORDER BY 1,2", (n,))
             membership = digest(f"{membership}/{n}\n" + "".join(encode(row) + "\n" for row in members))
             events = db.execute("SELECT id,representative FROM clean_events WHERE generation=? ORDER BY id", (n,))
-            audits = digest(f"{audits}/{n}\n" + "".join(f"{key}/{first}\n" for key, first in events))
+            audits = audit_digest(audits, n, events)
             for key, first in db.execute("SELECT id,representative FROM clean_events WHERE generation=? ORDER BY rowid", (n,)):
                 order = digest(f"{order}/{n}/{key}/{first}")
             db.execute("INSERT INTO qualification_manifests VALUES(?,?)", (n, audits))

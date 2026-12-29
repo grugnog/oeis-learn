@@ -338,23 +338,6 @@ def identifier_from_digest(entry, structure, rule, wasm_digest, payload):
     return hashlib.sha256(encode(fields).encode()).hexdigest()
 
 
-def audit_digest(previous, generation, identities):
-    digest = hashlib.sha256(f"{previous}/{generation}\n".encode())
-    for identity, representative in identities:
-        digest.update(f"{identity}/{int(representative)}\n".encode())
-    return digest.hexdigest()
-
-
-def validate_order(db, generation, bundle):
-    """Incremental commitment to admission order, independent of SQLite rowid gaps."""
-    result = ""
-    for number, identity, representative in db.execute("""SELECT generation,id,representative FROM clean_events
-            WHERE generation<=? ORDER BY generation,rowid""", (generation,)):
-        result = hashlib.sha256(f"{result}/{number}/{identity}/{representative}".encode()).hexdigest()
-    if bundle.get("admission_order") != result:
-        raise ValueError("changed qualification admission order")
-
-
 EXECUTION_STOPS = {"mismatch", "invalid_operation", "fuel_exhausted", "memory_exhausted", "worker_failure"}
 SOURCE_STOPS = {"source_end", "cap", "source_conflict", "source_unavailable", "source_limited"}
 FULL_MATCH_STOPS = ("source_end", "source_limited", "cap")
