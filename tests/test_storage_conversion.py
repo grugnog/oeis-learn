@@ -1,6 +1,7 @@
 """Small stopped-cut checks. Keep activation distinct from a physical repack."""
 
 import hashlib
+import shutil
 from unittest.mock import patch
 
 import pytest
@@ -211,15 +212,18 @@ def test_direct_stage_restores_exact_decisions_without_reading_old_stage(stopped
         assert [encode(r) for r in archive.page([5, 2, 5, 1])] == [expected[i-1] for i in (5, 2, 5, 1)]
         with pytest.raises(ValueError, match="missing"):
             archive.page([6])
-    moved = tmp_path/"moved"
-    evidence_store.copy_verified(directory, moved, report["digest"])
-    evidence_store.copy_verified(directory, moved, report["digest"])
+    moved = shutil.copytree(directory, tmp_path/"moved")
     old.state.rename(tmp_path/"offline")
     directory.rename(tmp_path/"elsewhere")
     with evidence_store.Reader(moved, report["digest"]) as archive:
         assert [encode(r) for r in archive.records()] == expected
     part = next(moved.glob("*.parquet"), moved/"index.sqlite")
-    part.write_bytes(part.read_bytes()[:-1])
+    payload = part.read_bytes()
+    part.unlink()
+    with pytest.raises(ValueError, match="inventory"):
+        with evidence_store.Reader(moved, report["digest"]):
+            pytest.fail("opened incomplete store")
+    part.write_bytes(payload[:-1])
     with pytest.raises(ValueError, match="inventory"):
         with evidence_store.Reader(moved, report["digest"]):
             pytest.fail("opened truncated store")

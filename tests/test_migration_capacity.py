@@ -268,17 +268,74 @@ def test_pressure_and_cancellation(stopped_publication, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("length", [32, 5000])
-def test_held_out_peak_and_following_save(tmp_path, length):
-    from scripts.profile_storage import capacity_control
-    result = capacity_control(tmp_path, length)
-    assert result["stage"] < result["installed"] <= result["peak"] <= result["upper"]
-    assert result["next_peak"] >= result["peak"]
-    assert result["next_peak"] <= result["next_upper"]
-    assert result["forecast"]["layout"] == "sqlite"
-    assert result["forecast"]["scenarios"]["upper"]["bytes"]["journal"] > 0
-    assert [cut["phase"] for cut in result["boundaries"]] == [
+def test_held_out_peak_and_following_save(catalog, tmp_path, length):
+    """Compare the device forecast to a real installation and its next save."""
+    from concurrent.futures import ThreadPoolExecutor
+    import shutil
+    from threading import Event
+    from fixtures.format6 import stopped
+    from oeis_learn.run import Run
+    from oeis_learn.state import RecoveryPoints
+    from scripts.profile_report import storage_cut
+
+    source = stopped(catalog, tmp_path, length=length)
+    work = tmp_path / "volume"
+    work.mkdir()
+    args = source.state, source.catalog, work / "new"
+    stage = work / "preview"
+    forecast = migration.migrate(*args, stage=stage, estimate=True)
+    observations, free, boundaries = [], [], []
+    stop = Event()
+
+    def observe(phase=None):
+        cut = storage_cut({"work": work})
+        available = shutil.disk_usage(work).free
+        observations.append(cut["allocated"])
+        free.append(available)
+        if phase:
+            boundaries.append(dict(phase=phase, logical=cut["logical"], allocated=cut["allocated"],
+                                   free=available, vanished=cut["vanished"]))
+        return cut["allocated"]
+
+    def sample():
+        while not stop.wait(.01):
+            observe()
+
+    observe("before")
+    pool = ThreadPoolExecutor(max_workers=1)
+    reader = pool.submit(sample)
+    try:
+        preview = migration.migrate(*args, stage=stage, workers=1)
+        stage_bytes = observe("sealed")
+        applied = migration.migrate(*args, preview["digest"], stage=stage)
+        assert applied["reconciled"] == preview["expected"]
+        installed = observe("verified_install")
+        peak = max(observations)
+        with Run(source.catalog, args[-1], "cpu", fast_workers=1, solver_workers=1, check_workers=1) as run:
+            version = run.writer.version
+            run.update_learner(8, 8)
+            assert run.writer.version == version + 1
+            first_save_sample = len(observations)
+            observe("trained")
+        record = RecoveryPoints(args[-1]).record()[0]
+        assert record["generation"] == 2 and record["summary"]["model_version"] == version + 1
+        observe("retired")
+    finally:
+        stop.set()
+        pool.shutdown()
+        reader.result()
+
+    volume = forecast["volumes"][str(work.stat().st_dev)]
+    assert stage_bytes < installed <= peak <= volume["conversion_bytes"]["upper"]
+    assert peak <= max(observations) <= volume["next_save_bytes"]["upper"]
+    extra_save_bytes = max(observations[first_save_sample:]) - boundaries[-2]["allocated"]
+    assert 0 <= extra_save_bytes <= volume["next_save_bytes"]["upper"]
+    assert forecast["layout"] == "sqlite"
+    assert forecast["scenarios"]["upper"]["bytes"]["journal"] > 0
+    assert [cut["phase"] for cut in boundaries] == [
         "before", "sealed", "verified_install", "trained", "retired"]
-    assert result["minimum_free"] <= min(cut["free"] for cut in result["boundaries"])
+    # Free space also reflects unrelated writes to the same device.
+    assert min(free) <= min(cut["free"] for cut in boundaries)
 
 
 def test_late_pressure_preserves_approved_stage(stopped_publication, tmp_path, monkeypatch):

@@ -13,7 +13,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import tempfile
 import zlib
 
@@ -27,7 +26,7 @@ from .tested import encode
 
 SHARD_GROUPS = MAX_GROUPS
 MAX_REQUESTS = 4096
-LAYOUTS = ("inline", "shared", "sqlite", "parquet")
+LAYOUTS = ("sqlite", "parquet")
 INDEX = "index.sqlite"
 SEAL = "inventory.json"
 LIMIT = _native.EVIDENCE_BYTES
@@ -112,7 +111,7 @@ def _split(record, guest, extra, layout, *, lengths=None):
     positions = {}
     if "checked_indices" in qualification:
         raw = encode(qualification.pop("checked_indices"))
-        positions["layout"] = raw if layout == "inline" else _native.pack_positions(raw)
+        positions["layout"] = _native.pack_positions(raw)
     history = data.pop("history")
     prompt = data.pop("prompt")
     envelope = json.loads(extra)
@@ -151,18 +150,13 @@ def _split(record, guest, extra, layout, *, lengths=None):
             body["prompts"] = body["prompts"].copy()
             offer["prompt"] = offer["prompt"].copy()
             evidence_parquet.factor(detail, key[2], prompt, result)
-    elif layout == "inline":
-        for field in ("layout", "qualification", "prompt"):
-            if field in shared:
-                detail[field] = json.loads(shared.pop(field))
     else:
         shared.update({k: encode(v) for k, v in detail.items()})
         detail = {}
     if lengths is not None:
         lengths.update((k, len(v)) for k, v in shared.items())
-    if layout in ("sqlite", "parquet"):
-        shared = {k: _pack_guest(v) if k == "guest" and len(v) <= 256 << 10 else compact.pack_object(v)
-                  for k, v in shared.items()}
+    shared = {k: _pack_guest(v) if k == "guest" and len(v) <= 256 << 10 else compact.pack_object(v)
+              for k, v in shared.items()}
     return shared, [list(key), data, extra, detail]
 
 
@@ -200,9 +194,8 @@ def _join(row, objects, proposal, evaluation, *, audit=False):
     binding = decoded("binding")
     binding["executable"]["wasm"] = list(raw("wasm"))
     check = decoded("qualification")
-    if "layout" in inline or "layout" in refs:
-        check["checked_indices"] = (inline["layout"] if "layout" in inline else
-                                    _positions(raw("layout")))
+    if "layout" in refs:
+        check["checked_indices"] = _positions(raw("layout"))
     data = dict(data, binding=binding, qualification=check, prompt=decoded("prompt"),
                 history=_restore(decoded("selection"), binding))
     decision = decoded("proof")
@@ -288,7 +281,7 @@ def _commit(db, root, layout, number, first, groups, fault, *, shard, sink=None,
                     length = len(raw)
                     if length > LIMIT:
                         raise ValueError("encoded block exceeds budget")
-                    payload = zlib.compress(raw, 1) if layout == "sqlite" else raw
+                    payload = zlib.compress(raw, 1)
                     size = len(payload)
                 _check_budget(len(rows), length, size)
                 info = number, first, len(rows), length, size
@@ -365,7 +358,7 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
         slots = range(n)
     if not 1 <= len(slots) <= n or any(i < 0 or i >= n for i in slots):
         raise ValueError("wrong evidence slot")
-    point = layout in ("sqlite", "parquet") and not full and len(slots) == 1
+    point = not full and len(slots) == 1
     if audit is not None and (not point or first+slots[0] != audit):
         raise ValueError("wrong evidence projection")
     lo, hi = (first+slots[0],)*2 if point else (first, first+n-1)
@@ -392,7 +385,7 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
             # requested row afresh so a caller can never mutate a future read.
             rows = [json.loads(split(payload, length, n)[slots[0]])]
         else:
-            raw = _native.expand_reply(payload, length) if layout == "sqlite" else payload
+            raw = _native.expand_reply(payload, length)
             rows = json.loads(raw)
             if len(rows) != n or len(raw) != length:
                 raise ValueError("changed evidence length")
@@ -402,9 +395,8 @@ def _read_block(db, root, number, layout, *, first_expected=None, slots=None, gr
     objects = {}
     left = LIMIT
     for key, (kind, value) in zip(keys, _native.read_evidence(db, keys, LIMIT), strict=True):
-        if layout in ("parquet", "sqlite"):
-            unpack = decode_guest if kind == "guest" and decode_guest else _unpack
-            value = unpack(value, left)
+        unpack = decode_guest if kind == "guest" and decode_guest else _unpack
+        value = unpack(value, left)
         left -= len(value)
         objects[key] = kind, value
     if audit is not None:
@@ -904,8 +896,6 @@ class Reader:
         """Recover the review dependency. Publication and guest belong to full verification."""
         if type(budget) is not int or not 0 <= budget <= LIMIT:
             raise ValueError("invalid audit budget")
-        if self.layout not in ("sqlite", "parquet"):
-            return self.page([ordinal], budget=budget)[0][:3]
         if type(ordinal) is not int or not 1 <= ordinal <= self.report["events"]:
             raise ValueError("missing occurrence")
         row = self.db.execute("SELECT block,slot FROM evidence_occurrences WHERE ordinal=?", (ordinal,)).fetchone()
@@ -946,27 +936,3 @@ class Reader:
                     raise ValueError("evidence page exceeds budget")
                 result[ordinal] = record
         return [result[n] for n in requests]
-
-
-def copy_verified(source, destination, digest):
-    """Move the sealed dependency closure to an independently readable copy."""
-    source, destination = Path(source).absolute(), Path(destination).absolute()
-    if (destination.resolve() != destination or source.resolve() != source or
-            destination.is_relative_to(source) or source.is_relative_to(destination)):
-        raise ValueError("invalid copy destination")
-    with locked_directory(destination.parent), Reader(source, digest) as reader:
-        if destination.exists():
-            with Reader(destination, digest):
-                return
-        with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
-            private = Path(tmp)
-            for name in (*reader.report["files"], SEAL):
-                with (source/name).open("rb") as src, (private/name).open("xb") as dst:
-                    shutil.copyfileobj(src, dst)
-                    dst.flush()
-                    os.fsync(dst.fileno())
-            state.fsync_directory(private)
-            with Reader(private, digest):
-                pass
-            private.rename(destination)
-            state.fsync_directory(destination.parent)

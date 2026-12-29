@@ -115,7 +115,24 @@ def test_ten_thousand_same_entry_structures_keep_order_and_counted_point_reads(c
             view.donor(SHORT, keys[-1])
 
 
-@pytest.mark.parametrize("layout", ["inline", "shared", "sqlite", "parquet"])
+@pytest.mark.parametrize("layout", ["inline", "shared"])
+def test_retired_study_layout_cannot_create_or_resume(tmp_path, stopped_publication, layout):
+    from oeis_learn import evidence_store as store
+
+    old = stopped_publication
+    path = tmp_path / "private"
+    with pytest.raises(ValueError, match="layout"):
+        store.prepare(old.state, old.catalog, path, layout=layout)
+    assert not path.exists()
+    path.mkdir()
+    index = path / store.INDEX
+    index.write_bytes(b"existing study")
+    with pytest.raises(ValueError, match="layout"):
+        store.prepare(old.state, old.catalog, path, layout=layout, resume=True)
+    assert list(path.iterdir()) == [index] and index.read_bytes() == b"existing study"
+
+
+@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
 def test_evidence_detail_controls_resolve_only_the_requested_row(stopped_publication, tmp_path, layout, monkeypatch):
     if layout == "parquet":
         pytest.importorskip("pyarrow.parquet")
@@ -150,15 +167,12 @@ def test_evidence_detail_controls_resolve_only_the_requested_row(stopped_publica
         monkeypatch.setattr(store, "encode", measured)
         a, b = reader.page([2, 2])
         assert a == b and len(decoded) == len(canonical) == 1
-        if layout in ("sqlite", "parquet"):
-            reader.page([2])
-            assert reader._guest.cache_info().hits >= 1
+        reader.page([2])
+        assert reader._guest.cache_info().hits >= 1
         with pytest.raises(ValueError, match="budget"):
             reader.page([2, 2], budget=len(encode(a)))
         with pytest.raises(ValueError):
             reader.page([True])
-        with pytest.raises(ValueError):
-            store.copy_verified(path, path, report["digest"])
 
 
 @pytest.mark.parametrize("layout", ["sqlite", "parquet"])

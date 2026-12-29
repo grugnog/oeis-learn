@@ -480,74 +480,6 @@ def check_evidence_queries(root, digest):
                 multi_origin_groups=sum(r[7] for r in observed))
 
 
-def capacity_control(directory, length):
-    """Validate both forecast windows against a real staged round trip."""
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
-    from fixtures.catalog import fixture_catalog
-    from fixtures.format6 import stopped
-    from oeis_learn.migration import migrate
-    from oeis_learn.run import Run
-    from scripts.profile_report import storage_cut
-
-    source = stopped(fixture_catalog(directory), directory, length=length)
-    work = directory / "volume"
-    work.mkdir()
-    args = source.state, source.catalog, work / "new"
-    stage = work / "preview"
-    forecast = migrate(*args, stage=stage, estimate=True)
-    observations, free, boundaries = [], [], []
-    stop = Event()
-
-    def observe(phase=None):
-        cut = storage_cut({"work": work})
-        available = shutil.disk_usage(work).free
-        observations.append(cut["allocated"])
-        free.append(available)
-        if phase:
-            boundaries.append(dict(phase=phase, logical=cut["logical"], allocated=cut["allocated"],
-                                   free=available, vanished=cut["vanished"]))
-        return cut["allocated"]
-
-    def sample():
-        while not stop.wait(.01):
-            observe()
-
-    observe("before")
-    pool = ThreadPoolExecutor(max_workers=1)
-    reader = pool.submit(sample)
-    try:
-        preview = migrate(*args, stage=stage, workers=1)
-        stage_bytes = observe("sealed")
-        applied = migrate(*args, preview["digest"], stage=stage)
-        if applied["reconciled"] != preview["expected"]:
-            raise ValueError("restore mismatch")
-        installed = observe("verified_install")
-        peak = max(observations)
-        with Run(source.catalog, args[-1], "cpu", fast_workers=1, solver_workers=1, check_workers=1) as run:
-            version = run.writer.version
-            run.update_learner(8, 8)
-            if run.writer.version != version + 1:
-                raise ValueError("next-save control did not train")
-            first_save_sample = len(observations)
-            observe("trained")
-        from oeis_learn.state import RecoveryPoints
-        record = RecoveryPoints(args[-1]).record()[0]
-        if record["generation"] != 2 or record["summary"]["model_version"] != version + 1:
-            raise ValueError("next save did not retain the trained model")
-        observe("retired")
-    finally:
-        stop.set()
-        pool.shutdown()
-        reader.result()
-    volume = forecast["volumes"][str(work.stat().st_dev)]
-    return dict(length=length, forecast=forecast, observations=len(observations), stage=stage_bytes,
-                installed=installed, peak=peak, next_peak=max(observations), boundaries=boundaries,
-                minimum_free=min(free), device_delta=boundaries[0]["free"]-min(free),
-                trained_save_extra=max(observations[first_save_sample:])-boundaries[-2]["allocated"],
-                upper=volume["conversion_bytes"]["upper"], next_upper=volume["next_save_bytes"]["upper"])
-
-
 @contextmanager
 def private_scratch(output):
     """Keep failed child output before the disposable cut and its private data disappear."""
@@ -1399,7 +1331,7 @@ if __name__ == "__main__":
     operation.add_argument("--evidence-pilot", action="store_true",
                            help="paired CPU diagnostics on disposable synthetic format-6 inputs")
     operation.add_argument("--evidence-stage", nargs=3, metavar=("SOURCE", "CATALOG", "LAYOUT"),
-                           help="prepare a disposable, sealed evidence copy")
+                           help="prepare a disposable, sealed evidence copy (sqlite or parquet)")
     operation.add_argument("--evidence-queries", metavar="DIGEST", help="check aggregates on an isolated copy")
     parser.add_argument("--resume-evidence", action="store_true")
     parser.add_argument("--evidence-rows", type=int, help="maximum rows in a byte-bounded block")
@@ -1481,6 +1413,8 @@ if __name__ == "__main__":
         from oeis_learn.migration_io import Progress
         from scripts.profile_report import migration_forecast
         source, catalog, layout = args.evidence_stage
+        if layout not in evidence_store.LAYOUTS:
+            parser.error(f"--evidence-stage layout must be one of {', '.join(evidence_store.LAYOUTS)}")
         progress = Progress(enabled=True)
         if args.evidence_forecast:
             progress.forecast = migration_forecast(**json.loads(args.evidence_forecast.read_text()))
