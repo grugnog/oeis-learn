@@ -1,13 +1,21 @@
 # Implementation Plan — Reduce discovery storage
 
-> **Workstation decision.** The [checker study](convergence-migration.md#workstation-evidence-and-operator-choice)
-> completed. Use [guarded preparation](quickstart.md#guarded-preparation) on
-> the same stopped format-6 save. Select four checkers explicitly for this
-> workstation, SQLite with immutable Parquet history, 128 rows per group and
-> eight groups per shard. Preserve the source. Review the inactive stage
-> before any installation. T022, T127 and deployment remain separate.
+> **Phase 24.** Guarded preparation started at `fde6f6ad` with the
+> [workstation selection](convergence-migration.md#workstation-evidence-and-operator-choice).
+> Keep the protected checkout and image pinned. Once the operator exits,
+> [collect one external review](migration-review.md). See the [local CPU
+> evidence and outstanding decisions](local-recovery.md). Installation,
+> validation on a copy, cutover and release remain separate decisions.
 
 **Branch** `010-reduce-discovery-storage` · **Updated** 2026-12-28 · [Specification](spec.md)
+
+The local branch `010-phase-24-local` descends directly from `fde6f6ad`.
+The original driver owns preflight, retries and any separately approved
+installation. The external reader checks a completed directory without
+loading either wheel. A separate first-restart exercise uses the original
+image. The local module split moves source reading, reporting and cleanup
+accounting behind the existing locks. It changes the build fingerprint.
+Never substitute it for the migration build on an in-progress stage.
 
 **Input** [Workstation observations and code review](research.md) against
 [merged main](https://github.com/grugnog/oeis-learn/tree/14ddde5e363f8194d209e4d03cd57ccc47c42614).

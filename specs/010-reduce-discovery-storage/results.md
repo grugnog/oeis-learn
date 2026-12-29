@@ -1,16 +1,16 @@
 # Storage decision record
 
-> **Workstation decision.** The [checker study](convergence-migration.md#workstation-evidence-and-operator-choice)
-> completed. Use [guarded preparation](quickstart.md#guarded-preparation) on
-> the same stopped format-6 save. Select four checkers explicitly for this
-> workstation, SQLite with immutable Parquet history, 128 rows per group and
-> eight groups per shard. Preserve the source. Review the inactive stage
-> before any installation. T022, T127 and deployment remain separate.
+> **Phase 24.** Guarded preparation started at `fde6f6ad` with the
+> [workstation selection](convergence-migration.md#workstation-evidence-and-operator-choice).
+> Keep the protected checkout and image pinned. Once the operator exits,
+> [collect one external review](migration-review.md). See the [local CPU
+> evidence and outstanding decisions](local-recovery.md). Installation,
+> validation on a copy, cutover and release remain separate decisions.
 
 ## Status on 2026-12-28
 
-**Keep format 6 as the original.** Prepare the inactive SQLite and
-Parquet stage under the [operator guard](quickstart.md#guarded-preparation).
+**Keep format 6 as the original.** Reuse the single private SQLite
+and Parquet preparation under the [operator guard](quickstart.md#guarded-preparation).
 The new review [distinguishes full-source checks from sample execution](convergence-migration.md).
 The producer statistics pass, scheduler checks, file hashing, SQL and
 payload verification have different costs. Anchor the next capacity

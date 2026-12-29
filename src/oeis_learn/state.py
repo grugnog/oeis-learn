@@ -16,8 +16,10 @@ from pathlib import Path
 
 import torch
 
-from . import _native, checkpoint_pages, qualification
+from . import _native, checkpoint_cleanup, checkpoint_pages, checkpoint_reports, qualification
 from .archive_reader import require_current
+# Existing read tools also use these checks directly.
+from .checkpoint_reports import _entry_receipts, _rebuild_selection, _replay_check
 from .learning import compact_model, compact_weights_digest
 from .tested import encode
 from .timing import CoordinatorTiming
@@ -58,131 +60,16 @@ def saved_status(state, entry=None):
             db.execute("SELECT summary FROM training_status").fetchone()[0]))
         summary.update(checkpoint_digest=record["work"], recovery_warnings=reasons)
         if entry:
-            qualifications, audits, active = [], [], []
-            for identity, membership in _entry_receipts(db, entry):
-                proof = publisher.status_verdict(identity)
-                candidate = dict(structure=proof["binding"]["structure"], audit_id=identity,
-                                 assignment=proof["binding"]["assignment"],
-                                 origin=proof["supporting_proposal"]["origin"],
-                                 qualification=proof["check"], membership=membership,
-                                 representative=membership == "active")
-                qualifications.append(candidate)
-                if membership in ("active", "support"):
-                    audits.append(proof["check"])
-                if membership == "active":
-                    active.append(candidate)
-            summary.update(entry=entry, first_solution=next(iter(active), None), alternatives=active[1:],
-                           qualifications=qualifications, audits=audits)
+            summary.update(checkpoint_reports.entry_status(publisher, entry))
         return summary
-
-
-def _entry_receipts(db, entry):
-    # Keep insertion order, including withdrawn and superseded receipts.
-    # The (entry,evaluation) tree cannot seek in rowid order. Sort once
-    # and stream the native cursor, which spills above its 1 MiB window.
-    yield from db.execute("""SELECT v.id, CASE
-            WHEN EXISTS(SELECT 1 FROM membership_events m WHERE m.verdict=v.id AND m.kind='withdrawal')
-                THEN 'withdrawn'
-            WHEN NOT json_extract(v.result,'$.eligible') THEN 'failed'
-            WHEN EXISTS(SELECT 1 FROM current_examples e WHERE e.verdict=v.id) THEN 'active'
-            ELSE 'support' END
-        FROM recipient_verdicts v WHERE v.entry=? ORDER BY v.rowid""", (entry,))
-
-
-def _rebuild_selection(proof):
-    """Redo binding, lowering and rule selection before admitting any saved WASM."""
-    from . import rewrite
-
-    entries, first, probe = set(), None, False
-    for proposal in proof["proposals"]:
-        source, assignment = proposal["structure"], proposal["assignment"]
-        package = json.loads(_native.frozen_package(source, assignment))
-        history = proposal["rewrite"]
-        # Binding limits are part of the signed input. Preserve them across
-        # changes to defaults, while deriving the instructions independently.
-        package["rules"] = history["preconditions"]["rules"]
-        selected, trace = rewrite.select_bound(
-            source, assignment, package, _native.guest_bytes(), rules=proof["rules"][1])
-        if (trace["original"] != history["original"] or trace["version"] != history["version"]
-                or trace["trace"] != history["trace"] or selected != proof["binding"]
-                or history["selected"] != selected):
-            raise ValueError("saved selection differs from rebuilt original")
-        proposal["rewrite"]["selected"] = selected
-        entries.add(proposal["prompt"]["entry"])
-        probe |= rewrite.changed(proposal)
-        key = proposal["run"], proposal["cursor"], proposal["id"]
-        if first is None or key < first[0]:
-            first = key, proposal
-    if first is None:
-        raise ValueError("missing saved selection")
-    return first[1], sorted(entries), probe
-
-
-def _replay_check(verifier, group, entry, check):
-    probes = [(entry, s["ordinal"]) for s in check.get("sparse", ())]
-    escalating = json.loads(group.policy)[1] == _native.PREFIX_FUEL
-    cursor = verifier.start(group, escalating=escalating, exclusive=True,
-                            allowance=check.get("allowance", 0), probes=probes)
-    while True:
-        delta = cursor.advance(256)
-        if entry in delta["checks"]:
-            return delta["checks"][entry]
-        if not delta["pending"] or not (delta["positions"] or delta["new_calls"]):
-            raise ValueError("recipient replay made no progress")
 
 
 def replay(catalog, state, entry, *, generation=None):
     """Re-execute the saved selection from its original inputs, with a private empty cache."""
-    from . import evaluation, matching
-
     points = RecoveryPoints(state)
     directory = Path(state) / "prompts"
-    rows = []
     with points.publication(generation) as (record, publisher):
-        inputs = record["inputs"]["configuration"]
-        if inputs["guest"] != evaluation.address(_native.guest_bytes()):
-            raise ValueError("use the original guest to replay this generation")
-        snapshot = matching.read_projection(directory, expected=inputs["snapshot"])
-        with matching.open_ranges(directory, inputs["visible"]) as mapping, tempfile.TemporaryDirectory() as scratch:
-            index = _native.CatalogIndex(mapping, inputs["visible"]["digest"])
-            for identity, membership in _entry_receipts(publisher.db, entry):
-                proof = publisher.verdict(identity, surviving_only=membership in ("active", "support"), replay=True)
-                first, entries, probe = _rebuild_selection(proof)
-                check = proof["check"]
-                row = dict(audit_id=identity, generation=record["generation"], recorded=check, membership=membership,
-                           structure=proof["binding"]["structure"], assignment=proof["binding"]["assignment"],
-                           ordinals=proof["ordinals"])
-                payload = dict(identity=proof["evaluation"], proposals=[first], policy=proof["policy"])
-                group = matching.reopen_group(index, snapshot, payload, origins=(entries, probe))
-                if group.binding != proof["binding"] or list(map(list, index.prompt(entry))) != proof["prompt"]:
-                    raise ValueError("wrong frozen selection or visible prompt")
-                if proof["conflicts"]:
-                    rows.append(dict(row, outcome="conflict"))
-                    continue
-                # Authenticate the visible match again before entering the
-                # verifier. Recheck the entire original from ordinal zero.
-                allowance = check.get("allowance", 0)
-                group.work.allowance(allowance)
-                while entry not in (group.recipients or ()):
-                    visible = group.advance(256)
-                    if visible["complete"] or not visible["new_calls"]:
-                        break
-                if entry not in group.recipients:
-                    rows.append(dict(row, outcome="different", detail="visible membership changed"))
-                    continue
-                group.recipients = (entry,)
-                with closing(evaluation.TestedStore(Path(scratch) / identity)) as empty:
-                    verifier = qualification.OriginalVerifier(catalog, snapshot, empty)
-                    actual = _replay_check(verifier, group, entry, check)
-                    extra = [_replay_check(verifier, group, entry, report) for report in proof["supplements"]]
-                row.update(executed=actual["executed"], outcome="pass" if actual == check else "different")
-                if actual != check:
-                    row["actual"] = actual
-                if proof["supplements"]:
-                    row["supplements"] = proof["supplements"]
-                    if extra != proof["supplements"]:
-                        row.update(outcome="different", actual_supplements=extra)
-                rows.append(row)
+        rows = checkpoint_reports.replay(catalog, directory, entry, record, publisher)
     if not rows:
         raise ValueError("no saved discovery for " + entry)
     return rows
@@ -1254,37 +1141,13 @@ class RecoveryPoints:
                     yield row, path
 
     def _cache_report(self, report):
-        """Observe cache pressure without opening a writer or evicting any rows."""
-        from .evaluation import CurrentArchive
-
-        root = self.root.parent
-        cache = root / "executions.sqlite"
-        if cache.is_symlink() or not cache.is_file():
-            return
-        try:
-            with closing(_native.Store(cache, readonly=True, immutable=True)) as db:
-                size, owners, idle = db.execute("""SELECT bytes,
-                        (SELECT count(*) FROM owners), (SELECT count(*) FROM idle)
-                        FROM usage WHERE singleton=1""").fetchone()
-                report["execution_cache"] = dict(
-                    logical_bytes=size, owners=owners, idle=idle, target_bytes=CurrentArchive.execution_target,
-                    overage_bytes=max(0, size - CurrentArchive.execution_target))
-        except self._damaged as exc:
-            # A disposable cache with a pending WAL cannot serve as an
-            # immutable observation. Its contents never grant delete rights.
-            report["execution_cache"] = dict(unavailable=str(exc))
+        checkpoint_cleanup.observe_cache(report, self.root.parent, self._damaged)
 
     def cleanup_report(self, *, apply=False):
         """Inspect deferred work, or retry only positively owned retirements."""
         from .recovery_inventory import Purpose, census, walk
 
-        report = dict(status="complete" if apply else "inspection", reasons=[], expected_allocated_bytes=0,
-                      removed_bytes=0, removed_allocated_bytes=0, removed_files=0, sqlite_free_pages=None,
-                      sqlite_free_pages_scope="unavailable without an authenticated standalone head",
-                      staged_allocated_bytes=0, cache_allocated_bytes=0, scratch_allocated_bytes=0,
-                      unowned_allocated_bytes=0, remaining_allocated_bytes=0, rewritten=0,
-                      live_allocated_bytes=0, created_allocated_bytes=0, cache_recomputations=0,
-                      inventory_complete=False, retained=[])
+        report = checkpoint_cleanup.start(apply=apply)
         keep, reclaimable, pending = set(), {}, {}
         before = None
         try:
@@ -1297,16 +1160,7 @@ class RecoveryPoints:
                 for _, row in history:
                     if row["generation"] in self._recent(history):
                         self._pin_inputs(row, prompts)
-                head = history[-1][1]
-                if "ranges" not in head and self.work_path(head).is_file():
-                    with closing(_native.Store(self.work_path(head), readonly=True, immutable=True)) as db:
-                        report["sqlite_free_pages"] = db.execute("PRAGMA freelist_count").fetchone()[0]
-                        report["sqlite_free_pages_scope"] = "latest committed work image"
-                report["generations"] = len(history)
-                report["fallbacks"] = [
-                    dict(generation=row["generation"], parent=row["parent"][0],
-                         rejected=row.get("rejected"), reasons_recorded="rejected" in row)
-                    for _, row in history if self.forked(row)]
+                checkpoint_cleanup.observe_history(report, self, history)
                 candidates = {}
                 for row, path in self._candidates(history):
                     stamp = checkpoint_pages.owned(path)
@@ -1370,36 +1224,7 @@ class RecoveryPoints:
             report["status"] = "deferred"
             report["reasons"].append("reader or publisher holds a pin" if isinstance(exc, BlockingIOError)
                                      else f"{exc}. Repair the exact damaged assets from backup before retrying.")
-        try:
-            # Include partially installed files after a failed replacement,
-            # even when verification never authorized a single deletion.
-            observed = (before if before and not apply else
-                        census(self.root.parent, keep, reclaimable, verified=report["inventory_complete"]))
-            report.update(observed)
-            if apply and report["status"] == "complete" and report["remaining_files"]:
-                report["status"] = "deferred"
-                report["reasons"].append("Cleanup batch complete. Repeat cleanup --apply to continue.")
-            groups = Counter(observed["allocation_by_role"])
-            report.update(unowned_allocated_bytes=groups["unknown"], staged_allocated_bytes=groups["staged"],
-                          pinned_allocated_bytes=groups["pinned"], cache_allocated_bytes=groups["cache"],
-                          live_allocated_bytes=groups["live"] + groups["pinned"],
-                          scratch_allocated_bytes=groups["scratch"] + report.get("external_scratch_allocated_bytes", 0),
-                          remaining_allocated_bytes=groups["reclaimable"] + groups["staged"] + groups["unknown"]
-                          + groups["scratch"] + report.get("external_scratch_allocated_bytes", 0))
-            if before and apply:
-                report["created_allocated_bytes"] = max(0, observed["physical_allocated_bytes"]
-                        - before["physical_allocated_bytes"] + report["removed_allocated_bytes"])
-        except OSError as exc:
-            report.update(status="deferred", inventory_complete=False)
-            report["reasons"].append(f"Physical census incomplete ({exc})")
-        report["net_reclaimed_allocated_bytes"] = report["removed_allocated_bytes"] - report["created_allocated_bytes"]
-        if report["unowned_allocated_bytes"]:
-            report["retained"].append("unknown file ownership")
-        if report["staged_allocated_bytes"]:
-            report["retained"].append("unverified staging files")
-        if report["scratch_allocated_bytes"]:
-            report["retained"].append("scratch files are checked on exclusive publisher startup")
-        return report
+        return checkpoint_cleanup.finish(report, self.root.parent, before, keep, reclaimable, apply=apply)
 
     def cleanup(self):
         """Compatibility wrapper for the measurement harness."""

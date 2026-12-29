@@ -1,11 +1,19 @@
 # Storage comparison controls
 
-> **Workstation decision.** The [checker study](convergence-migration.md#workstation-evidence-and-operator-choice)
-> completed. Use [guarded preparation](quickstart.md#guarded-preparation) on
-> the same stopped format-6 save. Select four checkers explicitly for this
-> workstation, SQLite with immutable Parquet history, 128 rows per group and
-> eight groups per shard. Preserve the source. Review the inactive stage
-> before any installation. T022, T127 and deployment remain separate.
+> **Phase 24.** Guarded preparation started at `fde6f6ad` with the
+> [workstation selection](convergence-migration.md#workstation-evidence-and-operator-choice).
+> Keep the protected checkout and image pinned. Once the operator exits,
+> [collect one external review](migration-review.md). See the [local CPU
+> evidence and outstanding decisions](local-recovery.md). Installation,
+> validation on a copy, cutover and release remain separate decisions.
+
+## Phase 24
+
+The [scaling checks](local-recovery.md#checkpoint-scaling) exercise
+installed history, read costs and the frozen writer. See the [remaining
+decisions](local-recovery.md#remaining-decisions) before scheduling any
+additional host work. The first restart is a short functional check. It
+cannot qualify a sustained rate, a latency tail or a different engine.
 
 ## Convergence checks
 

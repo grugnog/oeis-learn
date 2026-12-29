@@ -1105,7 +1105,8 @@ class _ArchiveSession:
         return data
 
     def save(self, bundle, *, summary=None, reuse_learner=False):
-        manifest = dict(configuration=self.configuration, roots=self.publisher.roots())
+        with self.points.timing.span("publication_roots"):
+            manifest = dict(configuration=self.configuration, roots=self.publisher.roots())
         return self.points.save(self.db, manifest, bundle, summary=summary, reuse_learner=reuse_learner)
 
     def feedback_ready(self):

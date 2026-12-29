@@ -1,0 +1,537 @@
+"""Verify a separately approved first installation on a private, short-lived copy."""
+
+import argparse
+from contextlib import closing, contextmanager, ExitStack
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def read(path, limit=64 << 10):
+    before = stamp(path)
+    if not path.is_file() or before[2] > limit or path.resolve() != path:
+        raise ValueError("invalid or oversized restart input")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
+        raw = stream.read(limit+1)
+        if len(raw) > limit or not os.path.samestat(path.lstat(), os.fstat(stream.fileno())) or before != stamp(path):
+            raise ValueError("changed restart input")
+    return raw
+
+
+def write(path, result):
+    with path.open("xb") as stream:
+        stream.write(json.dumps(result, allow_nan=False, sort_keys=True).encode())
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def stamp(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+        raise ValueError("indirect dependency")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@contextmanager
+def lock(path, *, shared):
+    before = stamp(path)
+    if path.name.endswith(".lock") and not path.is_file():
+        raise ValueError("invalid writer lock")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        if not os.path.samestat(os.fstat(fd), path.lstat()) or stamp(path) != before:
+            raise ValueError("lock changed")
+        yield
+        if stamp(path) != before:
+            raise ValueError("lock changed")
+    finally:
+        os.close(fd)
+
+
+def bindings(work):
+    # Reuse the reader for this pinned format. The image needs no new imports.
+    if __package__:
+        from . import collect_migration as reader
+    else:
+        import collect_migration as reader
+    pins = reader.load_pins(work)
+    marker = reader.validate_marker(reader.read(work/"new/migration.json", reader.MARKER_LIMIT), pins)
+    floors = reader.load_floors(work, pins, marker)
+    return pins["request"], marker, floors
+
+
+def directory(path):
+    if (not path.is_dir() or path.resolve() != path or path == Path("/")
+            or any(c in str(path) for c in ',"\n\r')):
+        raise ValueError("expected a direct directory suitable for a bind mount")
+
+
+def inventory(new):
+    def walk(folder):
+        for path in folder.iterdir():
+            yield path, stamp(path)
+            if path.is_dir():
+                yield from walk(path)
+    return dict(walk(new))
+
+
+def input_files(old, catalog):
+    paths = [old/"archive.sqlite", catalog/"inventory.sqlite", catalog/"snapshot.json"]
+    if os.path.lexists(catalog/"result.json"):
+        paths.append(catalog/"result.json")
+    for path in paths:
+        if not path.is_file() or path.resolve() != path:
+            raise ValueError("missing or indirect input")
+        if path.suffix == ".sqlite":
+            for suffix in ("-wal", "-journal", "-shm"):
+                other = path.with_name(path.name + suffix)
+                if os.path.lexists(other) and (not other.is_file() or stamp(other)[2] and suffix != "-shm"):
+                    raise ValueError("unsettled source journal")
+    return {p: stamp(p) for p in paths}
+
+
+@contextmanager
+def protected(work, parent, approval):
+    if not re.fullmatch("[0-9a-f]{64}", approval or ""):
+        raise ValueError("supply the separately reviewed installation digest")
+    new = work/"new"
+    for path in (work, parent, new, new/"recovery"):
+        directory(path)
+    if work.stat().st_uid != os.getuid() or work.stat().st_mode & 0o077:
+        raise ValueError("expected a private operator workspace")
+    with ExitStack() as locks:
+        for path, shared in ((work/"operator.lock", False), (new/"publisher.lock", True),
+                             (new, False), (new/"recovery", True)):
+            locks.enter_context(lock(path, shared=shared))
+        install = json.loads(read(new/"installation.json"))
+        if install.get("approval") != approval:
+            raise ValueError("installation approval mismatch")
+        request, marker, floors = bindings(work)
+        old, catalog, pinned = map(Path, request["paths"])
+        for source in (work, old, catalog):
+            directory(source)
+            if parent.is_relative_to(source):
+                raise ValueError("choose an output volume outside all inputs")
+        if (pinned != work or marker["digest"] != approval or marker["pending"]["blockers"]
+                or old.is_relative_to(catalog) or catalog.is_relative_to(old)):
+            raise ValueError("wrong workspace or blocked installation")
+        locks.enter_context(lock(old/"writer.lock", shared=True))
+        if (os.path.lexists(old/"switch.pending") or os.path.lexists(work/".new.migrating")
+                or any(os.path.lexists(new / name) for name in ("launch.json", "launch.json.lock", "records",
+                                                                "switch.pending", "archive.sqlite", "progress",
+                                                                ".scratch"))
+                or any(new.glob("*.sqlite-wal")) or any(new.glob("*.sqlite-journal"))
+                or any(new.glob("*.sqlite-shm"))):
+            raise ValueError("expected a stopped, newly installed publication")
+        records = list((new/"recovery").glob("*.commit"))
+        if (len(records) != 1 or records[0].name != install["marker"]
+                or not re.fullmatch(r"0000000000000001-[0-9a-f]{64}\.commit", records[0].name)
+                or hashlib.sha256(read(records[0], 8 << 20)).hexdigest() != records[0].stem[17:]
+                or read(new/"recovery-generation") != b"published/v1 0000000000000001\n"):
+            raise ValueError("missing, changed or advanced installation")
+        before = inventory(new), input_files(old, catalog)
+        requested = int(os.environ.get("OEIS_RESERVE_BYTES", "0"))
+        if requested < 0:
+            raise ValueError("negative operator reserve")
+        reserve = max(floors.get(str(parent.stat().st_dev), 0), requested)
+        yield new, catalog, request, reserve
+        if before != (inventory(new), input_files(old, catalog)) or bindings(work) != (request, marker, floors):
+            raise ValueError("protected inputs changed")
+
+
+def budget(root, pair, image, files, floor, *, largest=0):
+    """Include two independent pairs, live image, restore overlap, journal and temp work."""
+    fs = os.statvfs(root)
+    free = fs.f_bavail * fs.f_frsize
+    reserve = max(floor, (free + 9)//10, 2*image, 2*largest)
+    # Cache, verification, growth and scratch allowance for the few new pages.
+    additional = 2*pair + 4*image + (768 << 20)
+    inodes = 2*files + 256
+    print(f"Private copy and restart need an estimated {additional:,} extra bytes plus "
+          f"{reserve:,} reserve and {inodes:,} inodes. Free now {free:,} bytes.", flush=True)
+    if fs.f_files and fs.f_favail < inodes:
+        raise ValueError("insufficient inodes")
+    if free < additional + reserve:
+        raise ValueError("insufficient space for private restore and save")
+    return dict(free_bytes=free, reserve_bytes=reserve, additional_bytes=additional, inodes=inodes)
+
+
+def check_space(root, remaining, reserve, files=0):
+    fs = os.statvfs(root)
+    if fs.f_bavail * fs.f_frsize < reserve + remaining or fs.f_files and fs.f_favail < files:
+        raise ValueError("insufficient space or inodes during restart")
+
+
+def inspect_image(image, revision):
+    if not re.fullmatch("[0-9a-f]{64}", image) or not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("missing immutable image or code revision")
+    info, = json.loads(subprocess.check_output(["podman", "image", "inspect", image]))
+    if (info["Id"].removeprefix("sha256:") != image or
+            info["Config"]["Labels"]["org.opencontainers.image.revision"] != revision):
+        raise ValueError("local image differs from pinned migration image")
+
+
+def container(trial, catalog, revision, image, script, *, device, installed=None):
+    cmd = ["podman", "--runtime=crun", "run", "--rm", "--init", "--pull=never", "--network=none",
+           "--read-only", "--userns=keep-id", "--workdir", "/opt/oeis-learn"]
+    if device == "hip":
+        render = os.environ.get("OEIS_RENDER_NODE", "/dev/dri/renderD128")
+        if not re.fullmatch("/dev/dri/renderD[0-9]+", render):
+            raise ValueError("invalid render node")
+        cmd.extend(["--group-add=keep-groups", "--device", "/dev/kfd", "--device", render])
+    elif device != "cpu":
+        raise ValueError("unknown restart device")
+    for setting in ("TMPDIR=/trial/tmp", "SQLITE_TMPDIR=/trial/tmp", "HOME=/trial/tmp", "PYTHONHASHSEED=0",
+                    "OMP_NUM_THREADS=1", "MKL_NUM_THREADS=1", "OPENBLAS_NUM_THREADS=1", "RAYON_NUM_THREADS=1",
+                    "PYTHONDONTWRITEBYTECODE=1", "OEIS_PHASE_TIMING=summary",
+                    f"OEIS_CODE_REVISION={revision}", f"OEIS_IMAGE_DIGEST=sha256:{image}"):
+        cmd.extend(["-e", setting])
+    mounts = [(script, "/opt/oeis-learn/verify_migrated_run.py"), (catalog, "/catalog"), (trial, "/trial")]
+    if installed is not None:
+        mounts.append((installed, "/installed"))
+    for source, dest in mounts:
+        if any(ch in str(source) for ch in ',"\n\r'):
+            raise ValueError("invalid mount path")
+        cmd.extend(["--mount", f"type=bind,src={source},dst={dest}" + ("" if dest == "/trial" else ",readonly")])
+    action = "prepare" if installed is not None else "exercise"
+    return [*cmd, "--entrypoint", "python3", image, "-u", "-B", "-c",
+            f"import verify_migrated_run as v; v.{action}()"]
+
+
+def verify(work, parent, approval, device):
+    result = dict(format="first-restart/v1", status="failed", device=device)
+    out = None
+    try:
+        with protected(work, parent, approval) as (new, catalog, request, reserve):
+            build = request["build"]
+            image, revision = build["image"].removeprefix("sha256:"), build["build"]["revision"]
+            inspect_image(image, revision)
+            out = Path(tempfile.mkdtemp(prefix="oeis-restart.", dir=parent))
+            print(f"Private restart report in {out}", flush=True)
+            with tempfile.TemporaryDirectory(dir=out) as scratch:
+                trial = Path(scratch)
+                (trial/"tmp").mkdir()
+                write(trial/"inputs.json", dict(approval=approval, build=build, drivers=request["drivers"],
+                                               reserve=reserve, device=device))
+                args = trial, catalog, revision, image, Path(__file__).resolve()
+                result["phase"] = "copy"
+                subprocess.run(container(*args, device="cpu", installed=new), check=True)
+                result["phase"] = "restart"
+                subprocess.run(container(*args, device=device), check=True)
+                result["phase"] = "verify"
+                summary = checked_summary(trial, new)
+    except BaseException as error:
+        if out is not None:
+            if isinstance(error, KeyboardInterrupt):
+                result["status"] = "interrupted"
+            write(out/"restart.json", result)
+        raise
+    result.update(status="complete", phase="verified", revision=revision, image=image, **summary)
+    write(out/"restart.json", result)
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("work", type=Path)
+    parser.add_argument("--approved-copy", required=True, metavar="REVIEWED_DIGEST")
+    parser.add_argument("--device", choices=("cpu", "hip"), required=True)
+    args = parser.parse_args(argv)
+    parent = Path(os.environ.get("OEIS_STORAGE_ROOT", args.work.parent))
+    result = verify(args.work, parent, args.approved_copy, args.device)
+    print(json.dumps(result, sort_keys=True))
+
+
+# These functions run with the original installed wheel. The host imports only the standard library.
+TRIAL = Path("/trial")
+CATALOG = Path("/catalog")
+
+
+def prepare(root=TRIAL, catalog=CATALOG, new=Path("/installed")):
+    """Authenticate the approved inputs, then copy one complete diagnostic generation."""
+    from types import SimpleNamespace
+    from oeis_learn import (archive_reader, evidence, migration, migration_io, migration_stage,
+                            recovery_inventory, state)
+    from oeis_learn.tested import encode
+    from scripts.storage_runtime import checked_build, drivers
+
+    pins = json.loads(read(root/"inputs.json", 8 << 20))
+    if checked_build() != pins["build"] or drivers() != pins["drivers"]:
+        raise ValueError("changed migration runtime")
+    raw = read(new/"migration.json", 64 << 20)
+    report = json.loads(raw)
+    approval = report.pop("digest")
+    if (approval != pins["approval"] or evidence.receipt_key(migration_stage.COMPACT_DOMAIN, encode(report)) != approval
+            or report["pending"]["blockers"] or report["source"]["archive_format"] != 6):
+        raise ValueError("changed reviewed migration")
+    report["digest"] = approval
+    migration._install_seal(new, report)
+    migration._installation_mailbox(new, catalog, report)
+    points = state.RecoveryPoints(new)
+    marker, = points._records(strict=True)
+    first = points._marker(marker)
+    history = report["storage"]["inventory"]
+    if (first["parent"] is not None or first["evidence"] != dict(digest=digest(history), slot=0, through=history["events"])
+            or history["events"] != report["expected"]["audits"] or not history["events"]
+            or digest(first["summary"]) != report["installation"]["summary"]
+            or first["inputs"]["roots"] != report["expected"]["roots"]
+            or points._watermark() != 1 or "ranges" in first):
+        raise ValueError("changed installed learner or evidence")
+
+    # The manifest binds every shard. Refuse surprises instead of recursively copying
+    # mutable state, unsupported dependencies or another generation.
+    files = {points.work_path(first): first["work"], points.learner_path(first): first["learner"],
+             marker: marker.stem[17:], points.receipt: None, new/"migration.json": hashlib.sha256(raw).hexdigest(),
+             new/"installation.json": None, new/"requests.sqlite": None}
+    for path in points.prompt_paths(first):
+        files[path] = report["stage"]["files"][str(path.relative_to(new))]
+    for _, key in history["files"].values():
+        if not re.fullmatch("[0-9a-f]{64}", key):
+            raise ValueError("invalid evidence address")
+        files[points.root/f"{key}.0.parquet"] = key
+    if (any(set(folder.iterdir()) != {p for p in files if p.parent == folder}
+            for folder in (points.root, new/"prompts"))
+            or any(path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1 for path in files)):
+        raise ValueError("incomplete or indirect installed inventory")
+    block = os.statvfs(root).f_frsize
+    sizes = {p: ((p.stat().st_size+block-1)//block)*block for p in files}
+    image = sizes[points.work_path(first)]
+    space = budget(root, sum(sizes.values()), image, len(files), pins["reserve"], largest=max(sizes.values()))
+
+    # Reproduce preflight's catalog fingerprint, including original files for
+    # the entries from format 6. Its retained archive stays on the input volume.
+    print("Authenticating rollback and catalog", flush=True)
+    for path, expected in recovery_inventory.rollback(new, report).items():
+        if points.digest(path) != expected:
+            raise ValueError("changed retained source")
+    with closing(archive_reader.immutable_image(new/"history/epoch-0/archive.sqlite")) as db:
+        source = SimpleNamespace(db=db, receipt=report["source"], publisher=None, previous_root=None)
+        catalogs = migration_stage.pins(source, catalog, migration_io.Progress())
+        if catalogs != report["stage"]["catalogs"]:
+            raise ValueError("changed catalog or originals")
+        remaining = copy_files(root, new, files, space)
+        if migration_stage.pins(source, catalog, migration_io.Progress()) != catalogs:
+            raise ValueError("changed catalog during copy")
+    write(root/"space.json", dict(space, after_copy=remaining, image_bytes=image,
+                                  save_inodes=space["inodes"]-len(files)))
+
+
+def copy_files(root, new, files, space):
+    print("Copying the first recovery point", flush=True)
+    state_copy = root/"state"
+    state_copy.mkdir(mode=0o700)
+    remaining = space["additional_bytes"]
+    for index, (path, expected) in enumerate(files.items()):
+        dest = state_copy/path.relative_to(new)
+        dest.parent.mkdir(exist_ok=True)
+        hashed = hashlib.sha256()
+        with path.open("rb") as src, dest.open("xb") as output:
+            while data := src.read(8 << 20):
+                check_space(root, remaining, space["reserve_bytes"], space["inodes"]-index)
+                output.write(data)
+                hashed.update(data)
+                remaining -= len(data)
+        if expected and hashed.hexdigest() != expected:
+            raise ValueError("changed checkpoint dependency")
+    return remaining
+
+
+def snapshot(run):
+    from oeis_learn import learning
+    points = run.archive.points
+    row = points.head
+    record = row["summary"]
+    model = run.learner.capture()
+    weights = learning.compact_weights_digest(model)
+    training = record["training_metrics"]
+    generation = row["generation"]
+    marker, = [p for p in points._records(strict=True) if p.name.startswith(f"{generation:016d}-")]
+    metrics = run.training_metrics
+    evidence = row["evidence"]
+    step = record["verification"]["learning_step"]
+    if (run.archive.rejected or run.execution_full or points._marker(marker) != row
+            or run.archive.generation != generation or points._watermark() != generation
+            or record["save_generation"] != generation or run.run_id != record["run_id"]
+            or weights != row["compact_weights_sha256"] or model["version"] != record["model_version"]
+            or metrics["optimizer_steps"] != training["optimizer_steps"]
+            or metrics["examples"] != training.get("examples", 0)
+            or generation == 2 and row["step_history"]["last"] != step):
+        raise ValueError("incomplete checkpoint or fallback")
+    identity = [record[k] for k in ("run_id", "catalog_revision", "catalog_snapshot", "policy_epoch",
+                                    "qualification_policy", "discovery_policy", "archive_transfer")]
+    return dict(identity=digest(identity), marker=marker.stem[17:], generation=generation,
+                model_version=model["version"], weights=weights, learning_step=step, examples=metrics["examples"],
+                optimizer_steps=metrics["optimizer_steps"], history=evidence["digest"],
+                events=evidence["through"], slot=evidence["slot"])
+
+
+def progress(before, after, reopened, completed):
+    hashes = {"identity", "weights", "marker", "history"}
+    counts = {"model_version", "optimizer_steps", "learning_step", "examples", "events", "generation", "slot"}
+    for row in (before, after, reopened):
+        if (set(row) != hashes | counts or any(not re.fullmatch("[0-9a-f]{64}", row[k]) for k in hashes)
+                or any(type(row[k]) is not int or not 0 <= row[k] < 2**64 for k in counts)):
+            raise ValueError("invalid progress evidence")
+    steps = after["optimizer_steps"] - before["optimizer_steps"]
+    examples = after["examples"] - before["examples"]
+    if (before["generation"] != 1 or after["generation"] != 2 or after != reopened
+            or before["slot"] != 0 or after["slot"] != 1
+            or any(before[k] != after[k] for k in ("identity", "history", "events")) or before["events"] <= 0
+            or any(before[k] == after[k] for k in ("weights", "marker"))
+            or steps <= 0 or examples <= 0
+            or any(after[k]-before[k] != steps for k in ("model_version", "learning_step"))
+            or set(completed) != {"fast", "evaluation", "solver"}
+            or any(type(n) is not int or n < 0 for n in completed.values()) or not sum(completed.values())):
+        raise ValueError("missing worker completion, learner update, evidence or exact restart")
+    return dict(optimizer_steps=steps, examples=examples, completed=completed, initial=before, restarted=after)
+
+
+# Keep a single observation for the reviewer. Missing phases stay unknown.
+DURATIONS = {"first_open_ns", "save_ns", "save_cpu_ns", "fresh_process_ns"}
+SAVE_PHASES = ("publish", "evidence_pair", "freeze_ledger", "sqlite_backup", "archive_ranges", "verify_ranges",
+               "verify_new", "verify_imported", "verify_ledger", "verify_transition", "verify_publication",
+               "verify_steps", "verify_training", "verify_fallback", "commit_generation", "rotate", "retire")
+SAVE_COUNTERS = {"verified_imported_events", "verified_imported_blocks", "verified_template_keys",
+                 "verified_template_logical_bytes", "verified_file_bytes", "reused_verified_file_bytes",
+                 "new_work_image_bytes", "bundle_written_bytes", "evidence_written_bytes", "evidence_reused_bytes"}
+
+
+def save_observations(timing, start):
+    fields = {k: timing.counters[k]-start.get(k, 0) for k in SAVE_COUNTERS if k in timing.counters}
+    if timing.publications:
+        last = timing.publications[-1]
+        if last["generation"] == 2 and last["outcome"] == "complete":
+            fields.update({k+"_ns": last["phases"][k][0] for k in SAVE_PHASES if k in last["phases"]})
+    return fields
+
+
+def check_observations(values):
+    allowed = DURATIONS | SAVE_COUNTERS | {k+"_ns" for k in SAVE_PHASES}
+    if (not isinstance(values, dict) or not DURATIONS <= set(values) <= allowed
+            or any(type(v) is not int or not 0 <= v < 2**64 for v in values.values())):
+        raise ValueError("invalid restart observations")
+
+
+def checked_summary(root, new):
+    row = json.loads(read(root/"result.json", 8192))
+    required = {"initial", "restarted", "completed", "space", "optimizer_steps", "examples", "observations"}
+    if not isinstance(row, dict) or set(row) != required:
+        raise ValueError("missing restart results")
+    observations = row.pop("observations")
+    check_observations(observations)
+    space = json.loads(read(root/"space.json"))
+    reopened = json.loads(read(root/"reopened.json"))
+    checked = progress(row["initial"], row["restarted"], reopened, row["completed"])
+    fields = {"free_bytes", "reserve_bytes", "additional_bytes", "image_bytes", "inodes", "after_copy", "save_inodes"}
+    marker = json.loads(read(new/"installation.json"))["marker"]
+    if (set(space) != fields or any(type(n) is not int or not 0 < n < 2**64 for n in space.values())
+            or space["additional_bytes"] + space["reserve_bytes"] > space["free_bytes"]
+            or marker != f'0000000000000001-{row["initial"]["marker"]}.commit'
+            or row != dict(checked, space=space)):
+        raise ValueError("unbound or incomplete restart report")
+    return dict(checked, space=space, observations=observations)
+
+
+def open_run(root, catalog, device, *, first):
+    from oeis_learn import migration
+    from oeis_learn.run import Run
+    report = json.loads(read(root/"state/migration.json", 64 << 20))
+
+    class CheckedRun(Run):
+        def start_workers(self, bundle, summary, pending, stopped, recovered):
+            # Compare the actual recovered bundle before handing any pending job to a worker.
+            saved = self.archive.points
+            if (self.archive.rejected or self.archive.generation != (1 if first else 2)
+                    or saved.evidence is None or saved.evidence.report != report["storage"]["inventory"]):
+                raise ValueError("missing expected installation or evidence")
+            if first and migration._reconcile(self.archive, bundle) != report["expected"]:
+                raise ValueError("initial learner or pending work differs from installation")
+            super().start_workers(bundle, summary, pending, stopped, recovered)
+
+    return CheckedRun(catalog, root/"state", device, fast_workers=1, solver_workers=1, check_workers=1,
+                      proposal_batch_size=64, training_batch_size=32, maintenance="off", attempt_sample_hours=0)
+
+
+def reopen(root, catalog, device):
+    print("Verifying the new checkpoint in a fresh process", flush=True)
+    with closing(open_run(root, catalog, device, first=False)) as run:
+        run.archive.points.evidence.verify()
+        write(root/"reopened.json", snapshot(run))
+
+
+def exercise(root=TRIAL, catalog=CATALOG):
+    device = json.loads(read(root/"inputs.json", 8 << 20))["device"]
+    space = json.loads(read(root/"space.json"))
+    reserve = space["reserve_bytes"]
+    image = space["image_bytes"]
+    check_space(root, space["after_copy"], reserve, space["save_inodes"])
+    print("Restoring the private copy", flush=True)
+    opened = time.monotonic_ns()
+    with closing(open_run(root, catalog, device, first=True)) as run:
+        observations = dict(first_open_ns=time.monotonic_ns()-opened)
+        before = snapshot(run)
+        original = run.archive.points.head
+        failures = run.worker_failures, run.source_errors
+        completed = {}
+        started = time.monotonic()
+        for _ in range(64):
+            check_space(root, space["after_copy"]-image, reserve, space["save_inodes"])
+            if run.execution_full or time.monotonic()-started >= 60:
+                break
+            run.batch()
+            completed = {s: run.workers.flow[s+".completed"] for s in run.workers.stages}
+            if sum(completed.values()) and run.writer.version > before["model_version"]:
+                break
+        if (run.execution_full or not sum(completed.values()) or run.writer.version <= before["model_version"]
+                or failures != (run.worker_failures, run.source_errors)):
+            raise ValueError("no clean worker and learning interval")
+        print("Publishing one private checkpoint", flush=True)
+        check_space(root, space["after_copy"]-image, reserve, space["save_inodes"])
+        counters = run.timing.counters.copy()
+        start, cpu = time.monotonic_ns(), time.process_time_ns()
+        run.save()
+        observations.update(save_ns=time.monotonic_ns()-start, save_cpu_ns=time.process_time_ns()-cpu)
+        observations.update(save_observations(run.timing, counters))
+        after = snapshot(run)
+        if (run.archive.points.head["parent"] != [1, original["work"]]
+                or failures != (run.worker_failures, run.source_errors)):
+            raise ValueError("failed worker or incorrect recovery parent")
+    check_space(root, 2*image, reserve)
+    command = ("import runpy,sys; from pathlib import Path; "
+               "runpy.run_path(sys.argv[1])['reopen'](Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4])")
+    start = time.monotonic_ns()
+    subprocess.run([sys.executable, "-B", "-c", command, str(Path(__file__).resolve()), str(root), str(catalog),
+                    device], check=True)
+    observations["fresh_process_ns"] = time.monotonic_ns()-start
+    check_space(root, 0, reserve)
+    reopened = json.loads(read(root/"reopened.json"))
+    write(root/"result.json", dict(space=space, observations=observations,
+                                   **progress(before, after, reopened, completed)))
+
+
+if __name__ == "__main__":
+    def cancel(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, cancel)
+    try:
+        main()
+    except KeyboardInterrupt:
+        raise SystemExit(130)
+    except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError) as error:
+        message = str(error) if isinstance(error, ValueError) else type(error).__name__
+        raise SystemExit(f"Restart refused or incomplete. {message}") from None

@@ -3,9 +3,13 @@
 ## Current command map
 
 The generation-48 [workstation study](convergence-migration.md#workstation-evidence-and-operator-choice)
-is complete. Go directly to [guarded preparation](#guarded-preparation)
-for the same stopped source. It runs preflight and prepares a private
-copy only after the checks pass. Keep the
+is complete. **One guarded preparation is in progress at `fde6f6ad`.**
+Keep the launcher, checkout, driver files, image and input paths unchanged.
+After it exits, use the [read-only collector](migration-review.md) on
+the existing workspace. Keep the original `review.zip` in place. It
+describes preflight. The new, external ZIP includes the stage review.
+See [what remains open](local-recovery.md#remaining-decisions).
+Keep the
 [401,000-event study and both earlier workstation samples](results.md#reconciliation-of-the-two-workstation-reviews)
 and the [third rehearsal](results.md#phase-17--layout-selection-from-the-third-workstation-cut).
 Earlier commands remain here for reproduction. Local development needs no training save.
@@ -233,7 +237,9 @@ and inspect its current head. A hard kill can preclude a status update.
    original reserve. Stop on pressure and recover free space elsewhere.
    A hard kill can leave additional temporary files. Account for those
    before retry and preserve the private workspace for inspection.
-2. Review `$WORK/stage/preview.json` locally, including historical event
+2. Use the [external review ZIP](migration-review.md) to reconcile the
+   completed preparation with preflight. Review `$WORK/stage/preview.json`
+   locally, including historical event
    counts, support, pending work, blocked requests, learner and rollback
    identity. Check the disk margin again. Preserve the exact digest
    reviewed. Never source the approval automatically from a marker.
@@ -249,6 +255,9 @@ and inspect its current head. A hard kill can preclude a status update.
    from `workstation`. Keep the pinned migration image and verify the
    independent backup and old reader before cutover. After new learning
    starts, rollback cannot merge those later updates.
+4. With separate authorization after installation, the [first restart
+   check](first-restart.md) can exercise the pinned build on a disposable
+   copy. Leave the installed generation idle and keep the original intact.
 
 ### Rehearse on the stopped workstation
 
@@ -389,6 +398,10 @@ observations](research.md). Exact local timings vary. The probes establish
 neither full-save performance nor capacity.
 
 ## Observe compact saves on CPU
+
+For the fixed-update experiment and the verified restart, use
+[checkpoint scaling](local-recovery.md#checkpoint-scaling). The command
+below measures disk occupancy and recovery under the earlier workloads.
 
 Use the installed release wheel with the test dependencies on Linux.
 Keep tests and other benchmarks idle during collection. Give this
