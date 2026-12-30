@@ -100,7 +100,7 @@ def identity_check(prompt, pairs):
 
 
 def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, simplified=False,
-            generation=1, pool=None, optional=False, loop=False):
+            generation=1, pool=None, optional=False, loop=False, repeat_binding=False):
     guest = bytes(_native.guest_bytes())
     db.execute("INSERT OR IGNORE INTO guests VALUES(?,?)", (digest(guest), guest))
     binding, lineage, passed = identity_check(prompt, length if occurrence is None else list(occurrence.pairs()))
@@ -125,9 +125,14 @@ def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, si
         rows = [(generation, BRANCH, occurrence.offered()["assignment"], passed, int(first))]
     entry, revision = prompt["entry"], prompt["revision"]
     terms = encode(prompt["terms"])
-    rules = json.dumps(binding["executable"]["rules"], sort_keys=True)
-    rule = digest(digest(guest) + rules)
-    db.execute("INSERT OR IGNORE INTO rules VALUES(?,?,?)", (rule, digest(guest), rules))
+
+    def store_rules(package):
+        rules = json.dumps(package["rules"], sort_keys=True)
+        rule = digest(digest(guest) + rules)
+        db.execute("INSERT OR IGNORE INTO rules VALUES(?,?,?)", (rule, digest(guest), rules))
+        return rule
+
+    default_rule = store_rules(binding["executable"])
 
     def store(raw):
         if pool is not None and raw in pool:
@@ -139,7 +144,15 @@ def _events(db, history, prompt, length=32, additional=0, *, occurrence=None, si
         return ref
 
     for generation, structure, args, check, first in rows:
+        # Two distinct frozen evaluations can support one assignment.
+        repeated = repeat_binding and structure == BRANCH and args == [cutoff, "1"]
+        if repeated:
+            args = [cutoff, "2"]
         package = json.loads(_native.frozen_package(structure, args))
+        rule = default_rule
+        if repeated:
+            package["rules"]["fuel"] -= 1
+            rule = store_rules(package)
         wasm = bytes(package["wasm"])
         original = dict(structure=structure, assignment=args, executable=package)
         if simplified and structure == IDENTITY:
@@ -236,6 +249,44 @@ def _shared_events(db, history, reader, seeds, count, generations):
     db.executemany("INSERT INTO clean_events VALUES (?,?,?,?,?,?)", repeat())
 
 
+def waiting_probe(db, bundle):
+    """Restore the original winner snapshot, with one waiting record per loop winner."""
+    import base64
+    import zlib
+
+    from oeis_learn import format6
+    policy = "visible-loop/v2"
+    winners = {}
+    for entry, structure, audit, rule, assignment, prompt, target, verdict, extra in db.execute("""
+        SELECT e.entry,s.value,e.id,p.rule,a.value,q.value,t.value,v.value,e.extra
+        FROM clean_events e JOIN clean_results r ON r.id=e.result
+        JOIN clean_programs p ON p.id=r.program JOIN clean_objects s ON s.id=p.structure
+        JOIN clean_objects a ON a.id=p.assignment JOIN clean_objects q ON q.id=r.prompt
+        JOIN clean_objects t ON t.id=p.target JOIN clean_objects v ON v.id=r.verdict
+        ORDER BY e.generation,e.rowid"""):
+        q, terms, tokens = json.loads(verdict), json.loads(prompt), json.loads(target)
+        if not q["eligible"]:
+            continue
+        key = entry, structure
+        rank = [-q["matched"], len(tokens), assignment, audit]
+        if key not in winners or rank[:3] < winners[key][0][2][:3]:
+            signature = digest(encode([entry, structure, rule, json.loads(assignment), terms, q["policy"]]))
+            tags = json.loads(extra)["origin"]
+            tags.setdefault("reference", attribution.reference(entry, structure, json.loads(assignment)))
+            row = [entry, structure, rank, terms, tokens, q["held_out"], q["band"], json.dumps(tags, sort_keys=True)]
+            winners[key] = row, signature
+    block = [row for row, _ in winners.values()]
+    for row in block[1:]:
+        if row[0] == block[0][0] and row[3] == block[0][3]:
+            row[3] = None
+    records = [[row[0], row[1], row[2][-1], signature, None, 0, False]
+               for row, signature in winners.values() if "(loop " in row[1]]
+    bundle["training_snapshot"] = dict(policy=format6.training_policy(),
+                                       generation=bundle["generation"], revision=bundle["revision"],
+                                       rows=[base64.b64encode(zlib.compress(encode(block).encode())).decode()])
+    bundle["loop_pool"] = dict(policy=policy, records=records)
+
+
 def _train(learner, prompt, inputs, labels):
     # Exercise a nonempty optimizer and real teacher-forced identity targets.
     learner.optimizer.zero_grad(set_to_none=True)
@@ -257,7 +308,7 @@ def _write_bundle(path, bundle):
 
 
 def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=False, sample=None,
-            optional=False, customize=None, loop=False, strategy_metrics=None):
+            optional=False, customize=None, loop=False, strategy_metrics=None, repeat_binding=False):
     generations = 2
     if sample is not None:
         from .storage import sample_seeds
@@ -291,7 +342,8 @@ def stopped(catalog, tmp_path, *, length=32, additional=0, shared=0, simplified=
         if shared:
             _shared_events(db, history, _native.CatalogReader(str(root)), seeds, shared, generations)
         else:
-            _events(db, history, prompt, length, additional, simplified=simplified, optional=optional, loop=loop)
+            _events(db, history, prompt, length, additional, simplified=simplified, optional=optional,
+                    loop=loop, repeat_binding=repeat_binding)
         torch.manual_seed(321)
         learner = learning.Learner("cpu")
         search = random.Random(321)

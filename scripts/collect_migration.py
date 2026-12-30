@@ -2,7 +2,7 @@
 
 import argparse
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 from hashlib import sha256
 import io
@@ -294,7 +294,108 @@ def preflight_summary(pre):
                 upper_bound_hours=None)
 
 
-def stage_summary(marker, pre, measured):
+def support_counts(db):
+    """Count the verdict rows and the keys used by migration_impact._rows separately."""
+    from itertools import groupby
+    from operator import itemgetter
+
+    repeated = set()
+    verdicts = assignments = 0
+    differences = dict(differing_fuel=0, differing_memory=0, differing_policy=0,
+                       differing_revision=0, differing_held_out=0)
+    start = last = time.monotonic()
+
+    def progress():
+        # The sort can run for minutes before SQLite delivers its first row.
+        nonlocal last
+        now = time.monotonic()
+        if now - last >= 30:
+            print(f"Checking support | {verdicts:,} verdicts grouped | elapsed {now-start:.0f}s",
+                  file=sys.stderr, flush=True)
+            last = now
+        return 0
+
+    db.set_progress_handler(progress, 250_000)
+    rows = db.execute("""SELECT entry,structure,assignment,verdict FROM current_support
+                         ORDER BY entry,structure,assignment""")
+    for key, group in groupby(rows, itemgetter(0, 1, 2)):
+        ids = [r[3] for r in group]
+        verdicts += len(ids)
+        assignments += 1
+        if len(ids) == 1:
+            continue
+        repeated.add(key)
+        # Only look up the execution contracts of the repeated assignments.
+        details = [db.execute("""
+            SELECT json_extract(e.binding,'$.executable.rules.fuel') AS differing_fuel,
+                   json_extract(e.binding,'$.executable.rules.memory_bytes') AS differing_memory,
+                   e.policy AS differing_policy, e.revision AS differing_revision,
+                   json_extract(v.result,'$.held_out') AS differing_held_out, v.evaluation
+            FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id=v.evaluation
+            WHERE v.id=?""", (identity,)).fetchone() for identity in ids]
+        require(all(details) and len({r["evaluation"] for r in details}) == len(ids),
+                "repeated support lacks distinct evaluations")
+        for name in differences:
+            values = {r[name] for r in details}
+            require(None not in values, "incomplete evaluation for repeated support")
+            differences[name] += len(values) > 1
+    return repeated, dict(verdicts=verdicts, distinct_assignments=assignments,
+                          repeated_assignments=len(repeated), extra_verdicts=verdicts-assignments,
+                          **differences)
+
+
+def check_support(root, marker, membership):
+    """Opt-in only, after the stage inventory and all component hashes match."""
+    import gzip
+    try:
+        import sqlite3
+    except ImportError as exc:
+        raise ReviewError("--verify-support requires Python with SQLite support") from exc
+
+    print("Checking eligible verdicts and distinct assignments on the sealed image", file=sys.stderr, flush=True)
+    image = root/"work.sqlite"
+    try:
+        with opened(image), closing(sqlite3.connect(image.as_uri()+"?mode=ro&immutable=1", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA temp_store=MEMORY")
+            repeated, result = support_counts(db)
+    except sqlite3.Error as exc:
+        code = getattr(exc, "sqlite_errorname", "SQLite error")
+        raise ReviewError(f"cannot recount sealed support ({code}, SQLite {sqlite3.sqlite_version})") from exc
+
+    support, credit = membership["support"], membership["credit"]
+    require(support.keys() <= {"retained", "withheld", "newly_eligible"}
+            and credit.keys() <= {"retained", "withheld", "newly_eligible", "changed"},
+            "unexpected support or credit status")
+    require(result["verdicts"] == marker["current"]["bindings"]
+            and result["distinct_assignments"] == support.get("retained", 0)+support.get("newly_eligible", 0),
+            "sealed support counts differ from the current verdicts or distinct assignments")
+    require(credit.get("retained", 0)+credit.get("changed", 0) == support.get("retained", 0)
+            and all(credit.get(k, 0) == support.get(k, 0) for k in ("newly_eligible", "withheld")),
+            "inconsistent credit and support counts")
+
+    # Compare the sealed change export locally. Only aggregate counts leave the host.
+    overlap = 0
+    if repeated:
+        h = sha256()
+        new = 0
+        with opened(root/"membership-changes.jsonl.gz") as stream, gzip.GzipFile(fileobj=stream) as changes:
+            for raw in changes:
+                h.update(raw)
+                change = json.loads(raw)
+                if change["kind"] == "supplier" and change["status"] == "newly_eligible":
+                    new += 1
+                    key = change["entry"], change["structure"], encode(change["assignment"]).decode()
+                    overlap += key in repeated
+        require(h.hexdigest() == marker["impact"]["sha256"]
+                and new == membership["supplier"].get("newly_eligible", 0),
+                "supplier changes differ from impact")
+    return dict(result, new_suppliers_on_repeats=overlap)
+
+
+def stage_summary(marker, pre, measured, *, support_root=None):
     cap = pre["capacity"]
     history, expected, impact = marker["historical"], marker["expected"], marker["impact"]
     storage, source = marker["storage"]["inventory"], marker["source"]
@@ -330,11 +431,18 @@ def stage_summary(marker, pre, measured):
             membership[kind] = dict(unavailable=True)
         else:
             membership[kind] = histogram(values, "retained withheld newly_eligible changed unknown")
-    for kind, field in (("training", "programs"), ("donor", "entries"), ("support", "bindings")):
+    for kind, field in (("training", "programs"), ("donor", "entries")):
         row = membership[kind]
         require(row.get("retained", 0)+row.get("newly_eligible", 0) == expected["current"][field],
-                "current membership differs from impact")
-    return dict(footprint=measured,
+                f"current {kind} membership differs from impact")
+    extra = {}
+    if support_root is None:
+        row = membership["support"]
+        require(row.get("retained", 0)+row.get("newly_eligible", 0) == expected["current"]["bindings"],
+                "support assignments differ from verdict count. Recount with --verify-support")
+    else:
+        extra["support_check"] = check_support(support_root, marker, membership)
+    return dict(footprint=measured, **extra,
                 historical=dict(counts(history, "events programs entries compatible_prefix_pairs quarantined "
                                        "extensions missing_originals changed_splits"),
                                 classification=classes, reasons=reasons, decisions_sha256=checksum(history["digest"])),
@@ -560,7 +668,7 @@ def log_summary(path, marker, pre, guarded):
                                 if k in ("publication", "proof_preparation", "source_checks", "worker_wait")})
 
 
-def inspect_workspace(work, pins):
+def inspect_workspace(work, pins, *, verify_support=False):
     pre, failure = load_review(work, pins)
     missing = ["Installation, cold restore, save growth and the 24-hour training horizon require observations."]
     state = "interrupted" if failure or (work/".stage.preparing").exists() else "preflight"
@@ -585,7 +693,7 @@ def inspect_workspace(work, pins):
             identity["producer"] = None
         identity["catalogs_sha256"] = digest(marker["stage"]["catalogs"])
         measured = footprint(root, raw, marker, os.statvfs(root).f_frsize)
-        stage = stage_summary(marker, pre, measured)
+        stage = stage_summary(marker, pre, measured, support_root=root if verify_support else None)
         state = "sealed_with_scratch" if (work/".stage.preparing").exists() else "sealed"
         for path in work.iterdir():
             if re.fullmatch(r"(?:prepare(?:-if-ready)?\.[a-zA-Z0-9]{8}\.log|joblog-prepare(?:-if-ready)?)", path.name):
@@ -614,7 +722,7 @@ def inspect_workspace(work, pins):
     return report
 
 
-def collect(work, output):
+def collect(work, output, *, verify_support=False):
     """Write exactly one fresh private file outside the workspace and both inputs."""
     work, output = Path(work).absolute(), Path(output).absolute()
     require(work == work.resolve(strict=True) and output.parent == output.parent.resolve(strict=True),
@@ -627,11 +735,14 @@ def collect(work, output):
         require(not os.path.lexists(output), "choose a new output")
         watch = [work, work/"preflight-pins.json", work/"review.zip", work/".stage.reserve.json",
                  work/"stage", work/"stage/preview.json", work/"stage/shards", work/"stage/prompts"]
+        if verify_support:
+            watch.extend((work/"stage/work.sqlite", work/"stage/membership-changes.jsonl.gz"))
         def stamps():
             return {p: stamp(p.lstat()) for p in watch if os.path.lexists(p)}
         before = stamps()
         try:
-            report = inspect_workspace(work, pins)
+            report = inspect_workspace(work, pins, verify_support=verify_support)
+            require(not verify_support or report["stage"] is not None, "support verification needs a sealed stage")
         except (KeyError, TypeError, AttributeError, OverflowError) as exc:
             raise ReviewError("missing or malformed migration field") from exc
         require(before == stamps(), "workspace changed during collection")
@@ -647,9 +758,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workspace", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--verify-support", action="store_true",
+                        help="recount verdicts and distinct assignments on the verified read-only stage")
     args = parser.parse_args()
     try:
-        report = collect(args.workspace, args.output)
+        report = collect(args.workspace, args.output, verify_support=args.verify_support)
     except BlockingIOError:
         parser.error("operator busy. Wait for it to exit.")
     except ReviewError as error:
@@ -659,6 +772,9 @@ def main():
     print("Review only |", report["state"], "| generation", report["identity"]["generation"])
     if report["stage"]:
         print(report["stage"]["historical"]["events"], "historical events")
+        if check := report["stage"].get("support_check"):
+            print(f"Verified {check['verdicts']:,} verdicts across {check['distinct_assignments']:,} "
+                  f"distinct assignments, {check['repeated_assignments']:,} with multiple verdicts")
     for device, record in report["devices"].items():
         if record["remaining"] and "work" in record["roles"]:
             for scenario, result in record["remaining"].items():

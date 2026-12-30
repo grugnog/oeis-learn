@@ -12,15 +12,16 @@ import zipfile
 
 import pytest
 
+from fixtures.format6 import stopped, waiting_probe
 from oeis_learn import evidence
 from oeis_learn.tested import encode
 from scripts import collect_migration as review, migrate_storage as operator
 
 
 @pytest.fixture
-def workspace(stopped_publication, tmp_path):
+def workspace(catalog, tmp_path, request):
     pytest.importorskip("pyarrow.parquet")
-    old = stopped_publication
+    old = stopped(catalog, tmp_path, **getattr(request, "param", {}))
     parent = tmp_path/"private-personal-name"
     parent.mkdir()
     work = parent/"oeis-migration.12345678"
@@ -81,6 +82,7 @@ def test_standalone_after_guarded_preparation(sealed, tmp_path):
     assert report["identity"]["generation"] == 2 and report["identity"]["settings"]["workers"] == 1
     assert report["stage"]["historical"]["events"] == report["progress"]["last_committed_ordinal"] == 5
     assert report["stage"]["membership"]["winner"]["unavailable"]
+    assert "support_check" not in report["stage"]
     assert report["stage"]["learner"]["model_version"] == 2
     assert report["stage"]["pending"]["jobs"] == report["preflight"]["mandatory"]["fast"] == 1
     assert report["stage"]["pending"]["blockers"] == {}
@@ -104,12 +106,66 @@ def test_standalone_after_guarded_preparation(sealed, tmp_path):
     after.pop(output)
     assert before == after and not (work/"new").exists()
 
+    checked = review.collect(work, tmp_path/"verified.zip", verify_support=True)["stage"]
+    check = checked.pop("support_check")
+    assert checked == report["stage"]
+    assert check["verdicts"] == check["distinct_assignments"] == 4
+    assert check["extra_verdicts"] == check["repeated_assignments"] == 0
+    assert snapshot(work) == {p: info for p, info in before.items() if p.is_relative_to(work)}
+
+
+@pytest.mark.parametrize("workspace", [dict(repeat_binding=True, loop=True, customize=waiting_probe)], indirect=True)
+def test_support_recount_requires_both_verdicts_and_distinct_assignments(sealed, tmp_path):
+    work, _, _ = sealed
+    output = tmp_path/"recount.zip"
+    before = snapshot(work)
+    with pytest.raises(review.ReviewError, match="--verify-support"):
+        review.collect(work, output)
+    assert not output.exists()
+    child = subprocess.run([sys.executable, "-I", "-S", review.__file__, "--verify-support", work, output],
+                           capture_output=True, check=True)
+    raw = read_zip(output)
+    stage = json.loads(raw)["stage"]
+    assert stage["current"] == dict(entries=1, programs=3, bindings=4)
+    assert stage["membership"]["support"] == {"retained": 3}
+    assert stage["membership"]["winner"] == {"retained": 3}
+    assert stage["membership"]["supplier"] == dict(retained=2, withheld=1, newly_eligible=1)
+    assert stage["support_check"] == dict(
+        verdicts=4, distinct_assignments=3, repeated_assignments=1, extra_verdicts=1,
+        differing_fuel=1, differing_memory=0, differing_policy=0, differing_revision=0, differing_held_out=0,
+        new_suppliers_on_repeats=1)
+    for secret in (b"A000001", b"(program", b"15999999", str(work).encode()):
+        assert secret not in raw + child.stdout + child.stderr
+    assert snapshot(work) == before
+
+    marker = work/"stage/preview.json"
+    original = marker.read_bytes()
+    for field in ("bindings", "support", "credit", "supplier"):
+        preview = json.loads(original)
+        if field == "bindings":
+            for owner in (preview, preview["expected"]):
+                owner["current"]["bindings"] += 1
+        elif field == "supplier":
+            preview["impact"]["membership"]["supplier"]["newly_eligible"] += 1
+        else:
+            preview["impact"]["membership"][field]["retained"] += 1
+        del preview["digest"]
+        preview["digest"] = evidence.receipt_key("migration/staged/v2", encode(preview))
+        marker.write_bytes(encode(preview))
+        refused = tmp_path/"refused.zip"
+        with pytest.raises(review.ReviewError, match="support|credit|supplier"):
+            review.collect(work, refused, verify_support=True)
+        assert not refused.exists()
+
 
 def test_preflight_then_interruption_is_not_completion(workspace, tmp_path):
     old, work = workspace
     operator.run("preflight", old.state, old.catalog, work)
     report = review.collect(work, tmp_path/"preflight.zip")
     assert report["state"] == "preflight" and report["stage"] is None
+    with pytest.raises(review.ReviewError, match="sealed stage"):
+        review.collect(work, tmp_path/"premature.zip", verify_support=True)
+    assert not (tmp_path/"premature.zip").exists()
     (work/".stage.preparing").mkdir()
     operator.failure_review(work, KeyboardInterrupt("secret"), "preparing_evidence")
     before = snapshot(work)
@@ -178,6 +234,8 @@ def test_changed_stage_mixed_receipts_and_missing_log(sealed, tmp_path):
         os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
         with pytest.raises(ValueError):
             review.collect(work, output)
+        with pytest.raises(ValueError):
+            review.collect(work, output, verify_support=True)
         assert not output.exists()
         path.write_bytes(original)
     log.unlink()

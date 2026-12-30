@@ -8,48 +8,14 @@ import zlib
 
 import pytest
 
-from fixtures.format6 import stopped, digest, encode
+from fixtures.format6 import encode, stopped, waiting_probe
 from oeis_learn import migration
 from scripts import migrate_storage as operator
 
 
-def waiting(db, bundle):
-    from oeis_learn import attribution, format6
-    policy = "visible-loop/v2"
-    winners = {}
-    for entry, structure, audit, rule, assignment, prompt, target, verdict, extra in db.execute("""
-        SELECT e.entry,s.value,e.id,p.rule,a.value,q.value,t.value,v.value,e.extra
-        FROM clean_events e JOIN clean_results r ON r.id=e.result
-        JOIN clean_programs p ON p.id=r.program JOIN clean_objects s ON s.id=p.structure
-        JOIN clean_objects a ON a.id=p.assignment JOIN clean_objects q ON q.id=r.prompt
-        JOIN clean_objects t ON t.id=p.target JOIN clean_objects v ON v.id=r.verdict
-        ORDER BY e.generation,e.rowid"""):
-        q, terms, tokens = json.loads(verdict), json.loads(prompt), json.loads(target)
-        if not q["eligible"]:
-            continue
-        key = entry, structure
-        rank = [-q["matched"], len(tokens), assignment, audit]
-        if key not in winners or rank[:3] < winners[key][0][2][:3]:
-            signature = digest(encode([entry, structure, rule, json.loads(assignment), terms, q["policy"]]))
-            tags = json.loads(extra)["origin"]
-            tags.setdefault("reference", attribution.reference(entry, structure, json.loads(assignment)))
-            row = [entry, structure, rank, terms, tokens, q["held_out"], q["band"], json.dumps(tags, sort_keys=True)]
-            winners[key] = row, signature
-    block = [row for row, _ in winners.values()]
-    for row in block[1:]:
-        if row[0] == block[0][0] and row[3] == block[0][3]:
-            row[3] = None
-    records = [[row[0], row[1], row[2][-1], signature, None, 0, False]
-               for row, signature in winners.values() if "(loop " in row[1]]
-    bundle["training_snapshot"] = dict(policy=format6.training_policy(),
-                                       generation=bundle["generation"], revision=bundle["revision"],
-                                       rows=[base64.b64encode(zlib.compress(encode(block).encode())).decode()])
-    bundle["loop_pool"] = dict(policy=policy, records=records)
-
-
 def test_verified_sampling_retirement(catalog, tmp_path, monkeypatch):
     pytest.importorskip("pyarrow")
-    src = stopped(catalog, tmp_path, customize=waiting, loop=True)
+    src = stopped(catalog, tmp_path, customize=waiting_probe, loop=True)
     work = tmp_path/"work"
     work.mkdir()
     monkeypatch.setattr(operator, "_build", lambda: {"build": "local"})
@@ -79,7 +45,7 @@ def test_verified_sampling_retirement(catalog, tmp_path, monkeypatch):
 @pytest.mark.parametrize("index,wrong", [(1,"bad"),(2,"a"*64),(3,"b"*64),(4,0),(5,1),(6,1)])
 def test_corrupt_probe_cannot_be_retired(catalog, tmp_path, index, wrong):
     def damage(db, bundle):
-        waiting(db, bundle)
+        waiting_probe(db, bundle)
         bundle["loop_pool"]["records"][0][index] = wrong
     src = stopped(catalog, tmp_path, customize=damage, loop=True)
     with pytest.raises(ValueError, match="loop"):
@@ -89,7 +55,7 @@ def test_corrupt_probe_cannot_be_retired(catalog, tmp_path, index, wrong):
 @pytest.mark.parametrize("bad_stage", [False, True])
 def test_blocked_before_target(catalog, tmp_path, monkeypatch, bad_stage):
     def job(db, bundle):
-        waiting(db, bundle)
+        waiting_probe(db, bundle)
         if bad_stage:
             bundle["pending_search"]["jobs"][0] = ("untranslatable", {})
             bundle["loop_pool"]["records"][0][-2:] = [None, True]
@@ -106,7 +72,7 @@ def test_blocked_before_target(catalog, tmp_path, monkeypatch, bad_stage):
 @pytest.mark.parametrize("status", ["dispatched", "live", "consumed"])
 def test_legacy_sampler_inventory_and_approval(catalog, tmp_path, status):
     def customize(db, bundle):
-        waiting(db, bundle)
+        waiting_probe(db, bundle)
         row, = bundle["loop_pool"]["records"]
         row[4:] = [0 if status == "live" else None, None, status == "dispatched"]
     old = stopped(catalog, tmp_path, customize=customize, loop=True)
@@ -123,7 +89,7 @@ def test_legacy_sampler_inventory_and_approval(catalog, tmp_path, status):
 @pytest.mark.parametrize("field", ["compare_rewrites", "rewrite_fallback"])
 def test_sampler_retirement_cannot_drop_comparisons(catalog, tmp_path, field):
     def customize(db, bundle):
-        waiting(db, bundle)
+        waiting_probe(db, bundle)
         bundle["pending_search"]["jobs"][0][1][field] = True
     src = stopped(catalog, tmp_path, customize=customize, loop=True)
     result = migration.migrate(src.state, src.catalog, tmp_path/"dest", stage=tmp_path/"stage", retire_loop_probes=True)
@@ -136,7 +102,7 @@ def test_sampler_retirement_cannot_drop_comparisons(catalog, tmp_path, field):
                                      "tags", "wrong_prompt", "short", "fuel", "rules"])
 def test_complete_ordered_membership_required_before_retirement(catalog, tmp_path, damage):
     def change(db, bundle):
-        waiting(db, bundle)
+        waiting_probe(db, bundle)
         snapshot = bundle["training_snapshot"]
         rows = json.loads(zlib.decompress(base64.b64decode(snapshot["rows"][0])))
         if damage == "null_first":
@@ -193,7 +159,7 @@ def test_retired_mixed_queue_installs_saves_and_rolls_back(catalog, tmp_path, mo
     monkeypatch.setattr(producer, "BRANCH", shape)
 
     def mixed(db, bundle):
-        waiting(db, bundle)
+        waiting_probe(db, bundle)
         first, dispatched = bundle["loop_pool"]["records"]
         assert first[2] != db.execute("SELECT audit_id FROM discovery_members WHERE structure=?", (shape,)).fetchone()[0]
         dispatched[-2:] = [None, True]
@@ -251,7 +217,7 @@ def test_retired_mixed_queue_installs_saves_and_rolls_back(catalog, tmp_path, mo
 @pytest.mark.parametrize("bad", ["job", "transfer", "origin", "program", "version", "page"])
 def test_scan_refuses_malformed_work_even_with_waiting_probe(catalog, tmp_path, monkeypatch, retire, bad):
     def customize(db, bundle):
-        waiting(db, bundle)
+        waiting_probe(db, bundle)
         search = bundle["pending_search"]
         source = search["jobs"][0][1]
         page = [(source["prompt"], source["structure"])]
@@ -285,7 +251,7 @@ def test_winning_supplier_export_on_replacement(catalog, tmp_path, layout):
     from oeis_learn import migration_impact as impact
     from oeis_learn.training_snapshot import unpack
 
-    old = stopped(catalog, tmp_path, customize=waiting, loop=True)
+    old = stopped(catalog, tmp_path, customize=waiting_probe, loop=True)
     with migration._read(old.state) as source:
         entry, shape, rank, *_ = next(unpack(source.bundle["training_snapshot"]["rows"]))
         first, = source.db.execute("SELECT audit_id FROM discovery_members WHERE entry=? AND structure=?",

@@ -27,9 +27,9 @@ Choose a fresh output outside the workspace, source and catalog. The command
 takes the launcher's shared operator lock and refuses a busy workspace. Allow
 one sequential read of the stage, including the large SQLite image and every
 Parquet shard. The reader reports bytes checked about every 30 seconds during
-the scan. It hashes these files without opening a database,
-loading the learner or extracting evidence. It never opens the original run
-or catalog. The only write is the new private ZIP.
+the scan. By default the collector hashes these files without opening a
+database. Neither mode opens the original run or catalog, loads the learner
+or changes the stage. The only write is the new private ZIP.
 
 Return **only this new ZIP** for review. It contains one `migration.json`
 limited to 64 KiB before compression. Keep the original `review.zip`, pins,
@@ -37,6 +37,37 @@ logs, preview, membership rows, model and all other files private. The new
 report excludes personal paths, raw identifiers, examples, executable inputs
 and the installation key. Its `binding` and `stage_file_sha256` identify the
 review and preview file. Neither can authorize installation.
+
+## Reconcile verdicts with assignments
+
+The preview counts eligible verdicts in `current.bindings`. The impact
+report groups them by entry, program structure and constant assignment.
+Distinct evaluations of the same assignment can therefore produce more
+verdicts than support keys. The default collector stops if those counts
+differ. To check the reason, rerun with a fresh output and `--verify-support`.
+
+```bash
+git fetch origin 010-phase-24-local &&
+  git show FETCH_HEAD:scripts/collect_migration.py |
+    python3 -I -S - --verify-support "$WORK" "${WORK%/}-review.zip"
+```
+
+This option needs Python with SQLite support and a sealed stage. After
+checking the component hashes it opens only the staged `work.sqlite` in
+immutable, read-only mode. The query groups current support in memory.
+Allow extra time for the database scan and sort. The collector checks both
+counts independently, verifies that repeated keys have distinct evaluations
+and reconciles the credit totals. If it finds repeats it also checks the
+uncompressed membership export digest and the count of newly eligible
+suppliers. Inconsistent counts stop collection.
+
+The ZIP adds only aggregate counts under `stage.support_check`. Compare
+`extra_verdicts` with `repeated_assignments`. Each `differing_*` field
+counts repeated assignments where the evaluations disagree on that field.
+Several differences can occur together. `new_suppliers_on_repeats` counts
+new supplier records for these same keys. An overlap alone cannot establish
+why a supplier changed. No additional training credit or installation
+approval follows from this check.
 
 ## Read the report
 
@@ -134,7 +165,12 @@ and [acceptance checks](contracts/measurement.md#format-6-comparison) stay open.
 five-event guarded preparation and the standalone reader with site packages
 disabled. It checks privacy, exclusive output, locking, interrupted and
 resumed work, changed assets, mismatched inputs, inconsistent margins and
-known shared and split device arithmetic.
+known shared and split device arithmetic. A second five-event preparation
+varies the fuel budget by one for the same assignment. The collector
+reconciled four eligible verdicts with three assignments and one new
+supplier. All three winners and their credit were retained. Altered verdict,
+assignment, credit and new supplier totals each stopped collection. A
+640-event control returned 64 verdicts for 64 assignments and no repeats.
 
 The read-only parser also processed both retained local CPU container
 rehearsals from native revision `1500acf7`. Each had a separate preflight
