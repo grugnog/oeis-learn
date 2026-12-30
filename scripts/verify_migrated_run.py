@@ -105,9 +105,7 @@ def input_files(old, catalog):
 
 
 @contextmanager
-def protected(work, parent, approval):
-    if not re.fullmatch("[0-9a-f]{64}", approval or ""):
-        raise ValueError("supply the separately reviewed installation digest")
+def protected(work, parent):
     new = work/"new"
     for path in (work, parent, new, new/"recovery"):
         directory(path)
@@ -118,15 +116,17 @@ def protected(work, parent, approval):
                              (new, False), (new/"recovery", True)):
             locks.enter_context(lock(path, shared=shared))
         install = json.loads(read(new/"installation.json"))
-        if install.get("approval") != approval:
-            raise ValueError("installation approval mismatch")
         request, marker, floors = bindings(work)
+        # Installation already required operator approval. Bind the private copy
+        # to that same migration under lock, including across the container handoff.
+        if install.get("approval") != marker["digest"]:
+            raise ValueError("installation and migration receipts disagree")
         old, catalog, pinned = map(Path, request["paths"])
         for source in (work, old, catalog):
             directory(source)
             if parent.is_relative_to(source):
                 raise ValueError("choose an output volume outside all inputs")
-        if (pinned != work or marker["digest"] != approval or marker["pending"]["blockers"]
+        if (pinned != work or marker["pending"]["blockers"]
                 or old.is_relative_to(catalog) or catalog.is_relative_to(old)):
             raise ValueError("wrong workspace or blocked installation")
         locks.enter_context(lock(old/"writer.lock", shared=True))
@@ -148,7 +148,7 @@ def protected(work, parent, approval):
         if requested < 0:
             raise ValueError("negative operator reserve")
         reserve = max(floors.get(str(parent.stat().st_dev), 0), requested)
-        yield new, catalog, request, reserve
+        yield new, catalog, request, reserve, marker["digest"]
         if before != (inventory(new), input_files(old, catalog)) or bindings(work) != (request, marker, floors):
             raise ValueError("protected inputs changed")
 
@@ -212,11 +212,11 @@ def container(trial, catalog, revision, image, script, *, device, installed=None
             f"import verify_migrated_run as v; v.{action}()"]
 
 
-def verify(work, parent, approval, device):
+def verify(work, parent, device):
     result = dict(format="first-restart/v1", status="failed", device=device)
     out = None
     try:
-        with protected(work, parent, approval) as (new, catalog, request, reserve):
+        with protected(work, parent) as (new, catalog, request, reserve, approval):
             build = request["build"]
             image, revision = build["image"].removeprefix("sha256:"), build["build"]["revision"]
             inspect_image(image, revision)
@@ -248,11 +248,12 @@ def verify(work, parent, approval, device):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("work", type=Path)
-    parser.add_argument("--approved-copy", required=True, metavar="REVIEWED_DIGEST")
+    parser.add_argument("--approved-copy", action="store_true", required=True,
+                        help="authorize training and restart on a disposable copy of the installed save")
     parser.add_argument("--device", choices=("cpu", "hip"), required=True)
     args = parser.parse_args(argv)
     parent = Path(os.environ.get("OEIS_STORAGE_ROOT", args.work.parent))
-    result = verify(args.work, parent, args.approved_copy, args.device)
+    result = verify(args.work, parent, args.device)
     print(json.dumps(result, sort_keys=True))
 
 

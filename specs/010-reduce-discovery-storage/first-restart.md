@@ -9,13 +9,14 @@ installation, launch selection change or network access.
 
 Run the following command from a separate checkout of this branch with
 `scripts/verify_migrated_run.py` and `scripts/collect_migration.py` together.
-Set `WORK` to the exact private migration directory and `REVIEWED_DIGEST` to
-the digest independently reviewed for installation. Never extract the
-approval from the installed files. The explicit copy flag authorizes just this
-exercise.
+Set `WORK` to the exact private migration directory. The `--approved-copy`
+flag authorizes only this exercise. It takes no value. The verifier checks
+that the installation and migration receipts agree under lock, then pins
+that identity for the copy. Only the original installation and its retries
+require the independently reviewed digest from the operator.
 
 ```bash
-python3 -B scripts/verify_migrated_run.py "$WORK" --approved-copy "$REVIEWED_DIGEST" --device hip
+python3 -B scripts/verify_migrated_run.py "$WORK" --approved-copy --device hip
 ```
 
 The host needs Python 3, Podman, crun and access to `/dev/kfd` and

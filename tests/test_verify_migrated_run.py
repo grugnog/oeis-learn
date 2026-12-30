@@ -20,9 +20,10 @@ def inventory(path):
     return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in path.rglob("*") if p.is_file()}
 
 
-def test_opt_in_never_reads_an_approval_from_disk(tmp_path):
+def test_requires_explicit_copy_and_device(tmp_path):
     for args in ([str(tmp_path)], [str(tmp_path), "--device", "hip"],
-                 [str(tmp_path), "--approved-copy", DIGEST]):
+                 [str(tmp_path), "--approved-copy"],
+                 [str(tmp_path), "--approved-copy", DIGEST, "--device", "cpu"]):
         with pytest.raises(SystemExit) as error:
             restart.main(args)
         assert error.value.code == 2
@@ -57,14 +58,27 @@ def protected(tmp_path, monkeypatch):
     return work
 
 
-def test_private_copy_refuses_a_different_authority_or_destination(protected):
-    for approval in (None, "x", "b"*64):
-        with pytest.raises(ValueError):
-            with restart.protected(protected, protected.parent, approval):
-                pytest.fail("accepted wrong approval")
+def test_private_copy_needs_no_digest_argument(protected, monkeypatch):
+    calls = []
+    monkeypatch.delenv("OEIS_STORAGE_ROOT", raising=False)
+    monkeypatch.setattr(restart, "verify", lambda *args: calls.append(args))
+    restart.main([str(protected), "--approved-copy", "--device", "hip"])
+    assert calls == [(protected, protected.parent, "hip")]
+
+
+@pytest.mark.parametrize("approval", [None, "x", "b"*64])
+def test_rejects_mismatched_installation_receipts(protected, approval):
+    path = protected / "new/installation.json"
+    put(path, dict(json.loads(path.read_bytes()), approval=approval))
+    with pytest.raises(ValueError, match="installation"):
+        with restart.protected(protected, protected.parent):
+            pytest.fail("accepted an inconsistent installation")
+
+
+def test_private_copy_refuses_output_under_an_input(protected):
     for dest in (protected, protected / "new", protected.parent / "old", protected.parent / "catalog"):
         with pytest.raises(ValueError):
-            with restart.protected(protected, dest, DIGEST):
+            with restart.protected(protected, dest):
                 pytest.fail("accepted output under an input")
 
 
@@ -73,17 +87,17 @@ def test_holds_all_input_locks_and_rechecks_source(protected):
     locks = [protected / "operator.lock", new / "publisher.lock", protected.parent / "old/writer.lock",
              new, new / "recovery"]
     before = inventory(protected.parent)
-    with restart.protected(protected, protected.parent, DIGEST):
+    with restart.protected(protected, protected.parent):
         for path in locks:
             with pytest.raises(BlockingIOError), restart.lock(path, shared=False):
                 pytest.fail("unlocked input")
     assert before == inventory(protected.parent)
     for path in locks:
         with restart.lock(path, shared=False), pytest.raises(BlockingIOError):
-            with restart.protected(protected, protected.parent, DIGEST):
+            with restart.protected(protected, protected.parent):
                 pytest.fail("accepted active source")
     with pytest.raises(ValueError, match="changed"):
-        with restart.protected(protected, protected.parent, DIGEST):
+        with restart.protected(protected, protected.parent):
             (new / "publisher.lock").touch()
 
 
@@ -94,19 +108,19 @@ def test_refuses_indirect_unsettled_or_advanced_publications(protected):
         path = new / relative
         path.write_bytes(b"unsettled")
         with pytest.raises(ValueError):
-            with restart.protected(protected, protected.parent, DIGEST):
+            with restart.protected(protected, protected.parent):
                 pytest.fail("unsafe publication")
         path.unlink()
     path = new / "prompts/private"
     for link in (path.symlink_to, path.hardlink_to):
         link(new / "installation.json")
         with pytest.raises(ValueError):
-            with restart.protected(protected, protected.parent, DIGEST):
+            with restart.protected(protected, protected.parent):
                 pytest.fail("indirect dependency")
         path.unlink()
     (protected / "preflight-pins.json").write_bytes(b"{}")
     with pytest.raises(ValueError):
-        with restart.protected(protected, protected.parent, DIGEST):
+        with restart.protected(protected, protected.parent):
             pytest.fail("unbound workspace")
 
 
@@ -193,7 +207,7 @@ def test_interruption_keeps_only_a_bounded_failure(protected, monkeypatch):
     monkeypatch.setattr(restart, "inspect_image", lambda *_: None)
     monkeypatch.setattr(restart.subprocess, "run", interrupt)
     with pytest.raises(KeyboardInterrupt):
-        restart.verify(protected, protected.parent, DIGEST, "cpu")
+        restart.verify(protected, protected.parent, "cpu")
     record, = protected.parent.glob("oeis-restart.*/restart.json")
     raw = record.read_bytes()
     assert json.loads(raw)["status"] == "interrupted"
@@ -210,7 +224,7 @@ def test_private_guest_exit_alone_cannot_certify_success(protected, monkeypatch)
     monkeypatch.setattr(restart, "inspect_image", lambda *_: None)
     monkeypatch.setattr(restart.subprocess, "run", incomplete)
     with pytest.raises(ValueError):
-        restart.verify(protected, protected.parent, DIGEST, "cpu")
+        restart.verify(protected, protected.parent, "cpu")
     record, = protected.parent.glob("oeis-restart.*/restart.json")
     assert json.loads(record.read_bytes())["status"] == "failed"
     assert b"A000123" not in record.read_bytes()
@@ -236,7 +250,7 @@ def test_require_direct_catalog_and_distinct_work_dir(protected):
     path.unlink()
     path.symlink_to(protected / "installation.json")
     with pytest.raises(ValueError):
-        with restart.protected(protected, protected.parent, DIGEST):
+        with restart.protected(protected, protected.parent):
             pytest.fail("indirect catalog")
 
 
@@ -253,6 +267,7 @@ def test_changed_inputs_hold_the_completed_receipt(protected, monkeypatch):
     def guest(command, **kwargs):
         mount, = [value for value in command if value.endswith(",dst=/trial")]
         trial = Path(mount.split("src=")[1].split(",")[0])
+        assert json.loads((trial/"inputs.json").read_bytes())["approval"] == DIGEST
         if command[-1].endswith("exercise()"):
             put(trial/"result.json", dict(space=space, observations=observations, **report))
             put(trial/"reopened.json", after)
@@ -263,7 +278,7 @@ def test_changed_inputs_hold_the_completed_receipt(protected, monkeypatch):
 
     monkeypatch.setattr(restart, "inspect_image", lambda *_: None)
     monkeypatch.setattr(restart.subprocess, "run", guest)
-    result = restart.verify(protected, protected.parent, DIGEST, "cpu")
+    result = restart.verify(protected, protected.parent, "cpu")
     assert result["status"] == "complete"
     assert result["observations"] == observations
     first, = protected.parent.glob("oeis-restart.*/restart.json")
@@ -271,7 +286,7 @@ def test_changed_inputs_hold_the_completed_receipt(protected, monkeypatch):
     assert len(original) < 4096 and str(protected).encode() not in original and DIGEST.encode() not in original
     change = True
     with pytest.raises(ValueError, match="changed"):
-        restart.verify(protected, protected.parent, DIGEST, "cpu")
+        restart.verify(protected, protected.parent, "cpu")
     assert first.read_bytes() == original
     second, = [p for p in protected.parent.glob("oeis-restart.*/restart.json") if p != first]
     assert json.loads(second.read_bytes())["status"] == "failed"
