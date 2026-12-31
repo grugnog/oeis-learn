@@ -929,3 +929,13 @@ Apply the [full gate matrix](contracts/measurement.md) separately. These
 commands check basic usability. They cannot establish throughput or safe
 capacity for the operator archive. Preserve the previous installation
 and original stopped save until recovery and rollback are demonstrated.
+
+### Local checkpoint overlap check
+
+Use the [fixed CPU workload](checkpoint-overlap.md#how-much-work-actually-overlaps)
+on disposable fixtures. It compares explicit synchronous saves with
+periodic captures, drains, restarts and checks the next optimizer update.
+For an in-progress training run, `pending_generation` is informational.
+Only `save_generation` is available for recovery. On a verification error
+investigate the reported failure before restarting. Do not promote a
+private marker manually.

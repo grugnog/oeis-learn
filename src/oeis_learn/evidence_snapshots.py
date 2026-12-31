@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
+import time
 
 from . import _native, checkpoint_pages, evidence_store as store, state
 from .migration_io import locked_directory, write_marker
@@ -68,17 +70,37 @@ def restore(directory):
             yield saved["generation"], reader
 
 
-def _copy(source, paths, report, tmp):
+def _copy(source, paths, report, tmp, *, timing=None):
+    metrics = timing.counters if timing is not None and timing.enabled else None
     copied = reused = 0
     for name, path in paths.items():
         size, digest = report["files"][name]
-        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
+        if metrics is not None:
+            start = time.monotonic_ns()
+            metrics["evidence_files"] += 1
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            info = None
+        if info and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
             raise ValueError("indirect evidence replica")
-        if path.exists() and path.stat().st_size == size and state.RecoveryPoints.digest(path) == digest:
-            reused += size
-            continue
-        replaced = checkpoint_pages.owned(path, digest=digest) if path.exists() else None
-        if path.exists() and not replaced:
+        if metrics is not None:
+            metrics["evidence_metadata_ns"] += time.monotonic_ns() - start
+        if info and info.st_size == size:
+            if metrics is not None:
+                start, before = time.monotonic_ns(), metrics["verified_files"]
+            match = state.RecoveryPoints.digest(path) == digest
+            if metrics is not None:
+                metrics["evidence_digest_ns"] += time.monotonic_ns() - start
+                hit = before == metrics["verified_files"]
+                metrics["evidence_digest_hits" if hit else "evidence_digest_misses"] += 1
+            if match:
+                reused += size
+                continue
+        if metrics is not None:
+            start = time.monotonic_ns()
+        replaced = checkpoint_pages.owned(path, digest=digest) if info else None
+        if info and not replaced:
             raise ValueError("unowned conflicting evidence replica")
         part = tmp/"part"
         origin = source[name][0] if isinstance(source, dict) else source/name
@@ -95,6 +117,9 @@ def _copy(source, paths, report, tmp):
         elif path.exists() or path.is_symlink():
             raise ValueError("unexpected evidence replica")
         os.replace(part, path)
+        if metrics is not None:
+            metrics["evidence_repairs"] += int(bool(replaced))
+            metrics["evidence_copy_ns"] += time.monotonic_ns() - start
         copied += size
     return copied, reused
 
@@ -189,7 +214,7 @@ def verify_imported(db, report, row, parent, points):
         raise ValueError("changed imported evidence partition")
 
 
-def inventory(db):
+def _manifest(db):
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='evidence_session'").fetchone():
         return None
     saved = db.execute("SELECT data FROM evidence_inventory WHERE id=1").fetchone()
@@ -203,6 +228,15 @@ def inventory(db):
             or layout != report["layout"] or sha256(pins).hexdigest() != report["pins"]
             or encode(report) != raw):
         raise ValueError("inconsistent installed evidence inventory")
+    return report
+
+
+def inventory(db, *, timing=None):
+    report = _manifest(db)
+    if report is None:
+        return None
+    if timing is not None and timing.enabled:
+        started = time.monotonic_ns()
     # Ordinals are unique integer primary keys. Count plus both ends proves
     # that the indexed archive covers precisely 1..N before the live tail.
     events = report["events"]
@@ -210,6 +244,8 @@ def inventory(db):
         (SELECT coalesce(min(ordinal),0) FROM evidence_occurrences),
         (SELECT coalesce(max(ordinal),0) FROM evidence_occurrences),
         (SELECT count(*) FROM evidence_blocks)""").fetchone()
+    if timing is not None and timing.enabled:
+        timing.counters["evidence_bounds_ns"] += time.monotonic_ns() - started
     if type(events) is not int or bounds != (events, int(events > 0), events, report["blocks"]):
         raise ValueError("changed sealed evidence boundary")
     return report
@@ -239,8 +275,8 @@ def recheck(reader, dependencies=None):
             dependencies[path] = state._stamp(info)
 
 
-def open_installed(db, root, record, *, inventories=None):
-    report = inventory(db)
+def open_installed(db, root, record, *, inventories=None, timing=None):
+    report = inventory(db, timing=timing)
     if report is None or record.get("evidence", {}).get("digest") != sha256(encode(report)).hexdigest():
         raise ValueError("missing or changed installed evidence")
     slot = record["evidence"]["slot"]
@@ -256,8 +292,14 @@ def open_installed(db, root, record, *, inventories=None):
     return store.Reader.embedded(db, root, report, _paths(root, report, slot))
 
 
-def pair(db, root, head, reader, record, tmp):
-    report = inventory(db)
+def pair(db, root, head, reader, record, tmp, *, timing=None):
+    # Pairing needs only the authenticated file list. The mandatory
+    # open_installed on the frozen backup checks every ordinal boundary
+    # before publication, without counting the entire live table twice.
+    measured = timing is not None and timing.enabled
+    if measured:
+        start = time.monotonic_ns()
+    report = _manifest(db)
     if reader is None or report != reader.report:
         raise ValueError("missing or changed live evidence")
     digest = sha256(encode(report)).hexdigest()
@@ -266,8 +308,13 @@ def pair(db, root, head, reader, record, tmp):
     # After fallback the next generation number may skip a slot. Always
     # alternate from the actual parent, never from the marker number.
     slot = 1-head["evidence"]["slot"] if head else 0
+    if measured:
+        timing.counters["evidence_inventory_ns"] += time.monotonic_ns() - start
+        start = time.monotonic_ns()
     paths = _paths(root, report, slot)
-    copied = _copy(reader.groups.files, paths, report, tmp)
+    if measured:
+        timing.counters["evidence_paths_ns"] += time.monotonic_ns() - start
+    copied = _copy(reader.groups.files, paths, report, tmp, timing=timing)
     record["evidence"] = dict(slot=slot, digest=digest, through=report["events"])
     return copied
 

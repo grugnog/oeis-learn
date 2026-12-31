@@ -359,57 +359,72 @@ const SUPPLEMENTS: [(&str, &str); 3] = [
     ),
 ];
 
-// This is an in-process comparison key, never a public root. Hash the actual
-// inputs to the logical projections, including shared payloads and their types.
-// Full table scans avoid the random lookups and expansion in ID order. The
-// independent membership rebuild uses only these bindings, verdicts and events.
-// Keep this list together with the logical queries below.
-fn publication_inputs(db: &Connection) -> rusqlite::Result<String> {
-    let mut hash = Sha256::new();
-    hash.update(b"publication-inputs/v1\0");
-    hash.update(sql_digest(
+// Reuse only complete ordered leaves of the original logical seal. These
+// are the three joins in active.rs. Changing a binding or its executable
+// also invalidates offers. A withdrawal alone needs none of those joins.
+pub(crate) type EvidenceParts = [Option<[u8; 32]>; 3];
+
+pub(crate) fn publication_inputs(db: &Connection) -> rusqlite::Result<[String; 4]> {
+    let mut schema = Sha256::new();
+    schema.update(b"publication-inputs/v2\0");
+    schema.update(sql_digest(
         db,
         "SELECT * FROM main.sqlite_schema ORDER BY rowid",
     )?);
-    let tables = [
-        "discovery_epoch",
-        "active_publication",
-        "evidence_objects",
-        "fitted_evaluations",
-        "fitted_proposals",
-        "recipient_sources",
-        "recipient_verdicts",
-        "verdict_conflicts",
-        "membership_events",
-    ];
-    // fitted_proposals is a view on installed archives. Always read it:
-    // the table metadata API does not recognise views. Its projection
-    // includes the profile, target and the audit owner's original identity.
-    let mut include = |table: &str| -> rusqlite::Result<()> {
-        hash.update(table.as_bytes());
-        hash.update(sql_digest(
+    schema.update(sql_digest(db, "SELECT * FROM main.active_publication")?);
+    let mut groups = [schema.clone(), schema.clone(), schema.clone(), schema];
+    // Scan the shared dictionary only once. Unknown kinds still participate
+    // in the full comparison, even though no active projection uses them.
+    let mut stmt =
+        db.prepare_cached("SELECT id,kind,digest,payload FROM main.evidence_objects NOT INDEXED")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let group = match row.get_ref(1)? {
+            ValueRef::Text(b"wasm") => 0,
+            ValueRef::Text(b"offer") => 1,
+            ValueRef::Text(b"proof") => 2,
+            _ => 3,
+        };
+        hash_sql_row(&mut groups[group], row, 4)?;
+    }
+    // fitted_proposals is a view on installed archives. Its projection
+    // includes the profile, target and original audit identity.
+    let mut include = |i: usize, table: &str| -> rusqlite::Result<()> {
+        groups[i].update(table.as_bytes());
+        groups[i].update(sql_digest(
             db,
             &format!("SELECT * FROM main.{table} NOT INDEXED"),
         )?);
         Ok(())
     };
-    for table in tables {
-        include(table)?;
+    include(0, "fitted_evaluations")?;
+    include(1, "fitted_proposals")?;
+    include(2, "recipient_verdicts")?;
+    for table in [
+        "discovery_epoch",
+        "recipient_sources",
+        "verdict_conflicts",
+        "membership_events",
+    ] {
+        include(3, table)?;
     }
     for (table, _) in SUPPLEMENTS {
         if db.table_exists(Some("main"), table)? {
-            include(table)?;
+            include(3, table)?;
         }
     }
-    Ok(crate::catalog::hex_digest(&hash.finalize()))
+    let bindings = groups[0].clone().finalize();
+    groups[1].update(bindings);
+    Ok(groups.map(|group| crate::catalog::hex_digest(&group.finalize())))
 }
 
-fn current_seal(db: &Connection, scope: &str) -> PyResult<String> {
+pub(crate) fn current_seal(
+    db: &Connection,
+    scope: &str,
+    parts: &mut EvidenceParts,
+) -> PyResult<String> {
     let (bindings, offers, verdicts) =
         crate::discovery::active::tables(db).map_err(sqlite_error)?;
-    if scope == "publication_inputs" {
-        return publication_inputs(db).map_err(sqlite_error);
-    }
     let queries: &[&str] = match scope {
         "evidence" if offers != "fitted_proposals" => &[
             &format!("SELECT id,revision,policy,rules,binding,target,structure,assignment FROM {bindings} ORDER BY id"),
@@ -444,9 +459,22 @@ fn current_seal(db: &Connection, scope: &str) -> PyResult<String> {
     hash.update(format!("current-{domain}/v1\0"));
     // Supplementary evidence cannot affect learning or membership. Omit
     // absent tables to preserve roots for images predating observations.
-    let base = std::iter::once("SELECT * FROM discovery_epoch").chain(queries.iter().copied());
-    for query in base {
-        hash.update(sql_digest(db, query).map_err(sqlite_error)?);
+    hash.update(sql_digest(db, "SELECT * FROM discovery_epoch").map_err(sqlite_error)?);
+    for (index, query) in queries.iter().enumerate() {
+        let leaf = match (scope, index) {
+            ("evidence", 0) => Some(0), // bindings
+            ("evidence", 1) => Some(1), // offers
+            ("evidence", 3) => Some(2), // verdicts
+            _ => None,
+        };
+        let digest = match leaf.and_then(|i| parts[i]) {
+            Some(digest) => digest,
+            None => sql_digest(db, query).map_err(sqlite_error)?,
+        };
+        if let Some(i) = leaf {
+            parts[i] = Some(digest);
+        }
+        hash.update(digest);
     }
     if scope == "evidence" {
         for (name, query) in SUPPLEMENTS {
@@ -464,7 +492,7 @@ pub(crate) fn training_seal(db: &Bound<'_, PyAny>, scope: Option<&str>) -> PyRes
         let owner = db.cast::<Store>()?.get();
         return db
             .py()
-            .detach(|| owner.with_db(|sql| current_seal(sql, scope)));
+            .detach(|| owner.with_db(|sql| current_seal(sql, scope, &mut [None; 3])));
     }
     let mut result = BTreeMap::new();
     for &table in TABLES {

@@ -47,6 +47,10 @@ def sha(data):
 FAMILIES = re.compile(
     r"verified_(?:files|file_bytes|integrity_ns|imported_events|imported_blocks|template_keys|template_logical_bytes)|"
     r"reused_verified_file_bytes|evidence_(?:written|reused)_bytes|new_work_image_bytes|bundle_written_bytes|"
+    r"evidence_(?:(?:inventory|bounds|paths|metadata|digest|copy)_ns|digest_hits|digest_misses|repairs|files)|"
+    r"checkpoint_(?:(?:queued|packing|deferred)_bytes|(?:background|background_cpu|wait|settle|verification_lag)_ns)|"
+    r"background_(?:archive_ranges|rotate|verify_[a-z_]+|publication_[a-z_]+|bundle_[a-z_]+|"
+    r"deserialize_bundle|export_[a-z_]+|other)_ns|"
     r"shared\.(?:hits|writes|bypasses|reads|read_bytes|write_bytes)|indexed_(?:probes|evaluations)_sampled|"
     r"indexed\.(?:local_hits|shared_hits|executions)|"
     r"wasm\.(?:compilations|compile_ns|module_hits|prepared_hits|executions|execute_ns|"
@@ -242,7 +246,7 @@ def add_pass(root, name, meta, data, tables):
         for kind, keys in (("gc", ("generation", "start_ns", "end_ns", "thread_cpu_ns", "collected", "uncollectable")),
                            ("pauses", ("start_ns", "end_ns", "wall_ns", "cpu_ns")),
                            ("publications", ("generation", "start_ns", "end_ns", "last_update_ns", "next_update_ns",
-                                             "export_bytes", *workload.PAYLOAD))):
+                                             "export_bytes", "settled_ns", "settle_ns", *workload.PAYLOAD))):
             records = list(w.get(kind, []))
             if kind == "publications":
                 records.extend(data.get("exit_saves", []))
@@ -258,7 +262,7 @@ def add_pass(root, name, meta, data, tables):
                         values["phase"] = row["phase"]
                 if kind == "publications":
                     values["trigger"] = "exit" if row.get("trigger") == "exit" else "periodic"
-                    if row.get("outcome") in ("failed", "complete"):
+                    if row.get("outcome") in ("failed", "pending", "complete"):
                         values["outcome"] = row["outcome"]
                     hit = [r["values"] for r in resources if row["start_ns"] <= r["start_ns"] <= row["end_ns"]]
                     values["samples"] = len(hit)

@@ -515,7 +515,25 @@ class _ArchiveSession:
         return self
 
     def close(self):
-        self._resources.close()
+        try:
+            if self.points.pending is not None:
+                self.settle_checkpoint(wait=True)
+        finally:
+            self._resources.close()
+
+    @property
+    def admission_generation(self):
+        pending = self.points.pending
+        return pending.generation if pending else self.generation
+
+    def settle_checkpoint(self, *, wait):
+        row = self.points.settle(wait=wait)
+        if row is not None:
+            self.generation = row["generation"]
+            if hasattr(self, "service"):
+                self.service.committed(self.generation, self._captured_reviews)
+                self._captured_reviews = None
+        return row
 
     def __exit__(self, *args):
         self.close()
@@ -553,7 +571,7 @@ class _ArchiveSession:
 
         def unseen(rows, failed):
             # Pin the opening generation independently of the producing cursor.
-            fresh = _native.admit_proposals(self.db, [(p["id"], encode(p)) for p in rows], failed, self.generation)
+            fresh = _native.admit_proposals(self.db, [(p["id"], encode(p)) for p in rows], failed, self.admission_generation)
             return [p for p, accepted in zip(rows, fresh, strict=True) if accepted]
 
         count = admitted = 0
@@ -1104,11 +1122,13 @@ class _ArchiveSession:
             data[f"rewrite.{channel}.{metric}"] = n
         return data
 
-    def save(self, bundle, *, summary=None, reuse_learner=False):
+    def save(self, bundle, *, summary=None, reuse_learner=False, background=False):
+        self.settle_checkpoint(wait=True)
         with self.points.timing.span("publication_roots"):
             seals = self.points.seals if self.points.evidence is not None else None
             manifest = dict(configuration=self.configuration, roots=self.publisher.roots(seals=seals))
-        return self.points.save(self.db, manifest, bundle, summary=summary, reuse_learner=reuse_learner)
+        return self.points.save(self.db, manifest, bundle, summary=summary,
+                                reuse_learner=reuse_learner, background=background)
 
     def feedback_ready(self):
         return _native.feedback_ready(self.db)
@@ -1195,7 +1215,8 @@ class CurrentArchive(_ArchiveSession):
 
         return retained.live_donor_parent(self.view, self.db, entry, structure, self.points.evidence)
 
-    def publish(self, bundle, progress, elapsed, *, reuse_learner=False):
+    def publish(self, bundle, progress, elapsed, *, reuse_learner=False, background=False):
+        self.settle_checkpoint(wait=True)
         n = self.points.next_generation()
         observer = bundle.get("random_proposals") or {}
         if "template_method" in observer or "template_variety" in observer:
@@ -1215,6 +1236,11 @@ class CurrentArchive(_ArchiveSession):
         with publication_transaction(self.db):
             self.db.execute("DELETE FROM training_status")
             self.db.execute("INSERT INTO training_status VALUES(?)", (encode(summary).decode(),))
-        self.generation = self.save(dict(bundle=bundle), summary=summary, reuse_learner=reuse_learner)["generation"]
+        reports = self.service.checkpoint_reports() if background and hasattr(self, "service") else None
+        row = self.save(dict(bundle=bundle), summary=summary, reuse_learner=reuse_learner, background=background)
+        if row is None:
+            self._captured_reviews = reports
+            return
+        self.generation = row["generation"]
         if hasattr(self, "service"):
-            self.service.committed(self.generation)
+            self.service.committed(self.generation, reports)

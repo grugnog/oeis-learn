@@ -21,7 +21,9 @@ def test_profile_carries_the_new_image_verification_costs(profile_cli):
     assert profile_review.phases(dict(phases, private=[9, 0])) == phases
     assert set(phases) <= profile_review.STORAGE
     counters = {"verified_integrity_ns": 9, "publication_reuses": 2, "verified_imported_events": 5, "verified_template_logical_bytes": 450,
-                "reused_verified_file_bytes": 17, "evidence_written_bytes": 90, "new_work_image_bytes": 80}
+                "reused_verified_file_bytes": 17, "evidence_written_bytes": 90, "new_work_image_bytes": 80,
+                "checkpoint_wait_ns": 4, "checkpoint_queued_bytes": 5, "background_verify_ledger_ns": 9,
+                "evidence_digest_hits": 32, "evidence_bounds_ns": 4, "checkpoint_deferred_bytes": 6}
     assert profile_review.counters(dict(counters, verified_private=1, evidence_name=2)) == counters
 
 
@@ -82,6 +84,8 @@ def test_checkpoint_increasing_history_exercises_real_saves(tmp_path):
     for row in result["saves"]:
         assert row["counters"]["verified_imported_events"] == 128
         assert row["counters"]["verified_template_keys"] == 6
+        for key in ("evidence_files", "evidence_inventory_ns", "evidence_bounds_ns", "evidence_paths_ns"):
+            assert row["counters"][key] > 0
         assert row["work_bytes"] > 0
         assert row["examples"] == 16
         assert sum(p["counters"].get("verified_file_bytes", 0) for p in row["phases"].values()) == (
@@ -132,24 +136,44 @@ def test_compact_checkpoint_witness_rejects_changes_without_row_growth(catalog, 
                     "UPDATE proposal_profiles SET data='{}'",
                     "DELETE FROM current_examples WHERE entry='"+SHORT+"'"):
             db.execute("SAVEPOINT fault")
-            key = _native.training_seal(db, scope="publication_inputs")
+            key = db.publication_inputs()
             assert db.execute(sql).rowcount
             if not sql.startswith("DELETE"):
-                assert _native.training_seal(db, scope="publication_inputs") != key
+                assert db.publication_inputs() != key
             with pytest.raises(ValueError):
                 owner.verify(seals=cache)
             db.execute("ROLLBACK TO fault")
             db.execute("RELEASE fault")
             assert owner.verify(seals=cache) == owner.verify()
+        before_parts = timing.counters["publication_parts_reused"]
         owner.publish(withdraw=[ids[SHORT]])
         withdrawn = owner.verify()
         assert owner.roots(seals=cache) == owner.verify(seals=cache) == withdrawn
         assert withdrawn["membership"] != expected["membership"]
+        assert timing.counters["publication_parts_reused"] == before_parts + 3
+        # Proofs and offers can change independently of the binding.
+        for kind in ("wasm", "offer", "proof"):
+            db.execute("SAVEPOINT dictionary")
+            changed = db.execute("UPDATE evidence_objects SET payload=zeroblob(length(payload)) WHERE kind=?", (kind,))
+            if changed.rowcount:
+                with pytest.raises(ValueError):
+                    owner.verify(seals=cache)
+            db.execute("ROLLBACK TO dictionary")
+            db.execute("RELEASE dictionary")
+            assert owner.verify(seals=cache) == withdrawn
         db.execute("CREATE TABLE IF NOT EXISTS extension_observations(verdict TEXT PRIMARY KEY, observation TEXT)")
         db.execute("INSERT INTO extension_observations VALUES(?,?)", (ids[SHORT], "same"))
         before = owner.roots(seals=cache)
         db.execute("UPDATE extension_observations SET observation=?", (b"same",))
         assert owner.verify(seals=cache) == owner.verify() != before
+
+        # A second offer for an existing binding must invalidate its own
+        # leaf, even when the original executable stays byte-for-byte equal.
+        prior = db.publication_inputs()
+        owner.publish(publication.prepare(*evaluate(2)))
+        updated = db.publication_inputs()
+        assert updated[0] == prior[0] and updated[1] != prior[1]
+        assert owner.roots(seals=cache) == owner.verify(seals=cache) == owner.verify()
 
 
 def test_partial_ledger_check_misses_damage_outside_work_tables(tmp_path):
@@ -197,9 +221,81 @@ def test_warm_save_rechecks_physical_copy_and_retry(stopped_publication, tmp_pat
             with pytest.raises(ValueError, match="changed membership"):
                 review.checkpoint(run)
         assert points.head == head and len(points._records()) == 2
+
+        def truncate_ordinals(path, **fields):
+            if fields["field"] == "work":
+                with closing(_native.Store(path)) as db:
+                    db.execute("PRAGMA foreign_keys=OFF")
+                    assert db.execute("DELETE FROM audit_events WHERE ordinal=1").rowcount == 1
+            return install(path, **fields)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(points, "_install", truncate_ordinals)
+            with pytest.raises(ValueError, match="sealed evidence boundary"):
+                review.checkpoint(run)
+        assert points.head == head and len(points._records()) == 2
         review.checkpoint(run)
         assert points.head["generation"] == 3
         assert points.head["inputs"]["roots"] == run.publisher.verify()
     with CurrentArchive(old.catalog, path) as cold:
         assert cold.generation == 3 and not cold.rejected
         assert cold.publisher.verify() == cold.points.head["inputs"]["roots"]
+
+
+def test_replica_measurement_discriminates_reuse_damage_and_repair(tmp_path):
+    import hashlib
+    from oeis_learn import evidence_snapshots as replicas, state
+    from oeis_learn.timing import CoordinatorTiming
+
+    original = tmp_path/"block.parquet"
+    original.write_bytes(b"payload")
+    key = hashlib.sha256(original.read_bytes()).hexdigest()
+    report = {"files": {original.name: [7, key]}}
+    paths = replicas._paths(tmp_path, report, 0)
+    target = paths[original.name]
+    timer = CoordinatorTiming("summary")
+    cache = {}
+
+    def pair():
+        with state.verified_files(timing=timer, previous=cache):
+            return replicas._copy(tmp_path, paths, report, tmp_path, timing=timer)
+
+    assert pair() == (7, 0)
+    assert pair() == pair() == (0, 7)
+    assert timer.counters["evidence_digest_hits"] == timer.counters["evidence_digest_misses"] == 1
+    assert timer.counters["evidence_files"] == 3
+    target.write_bytes(b"damaged")
+    assert pair() == (7, 0)
+    assert timer.counters["evidence_repairs"] == 1
+    assert target.read_bytes() == original.read_bytes()
+    replacement = tmp_path/"independent"
+    replacement.write_bytes(b"corrupt")
+    replacement.replace(target)
+    with pytest.raises(ValueError, match="unowned"):
+        pair()
+    assert target.read_bytes() == b"corrupt"
+
+
+def test_checkpoint_overlap_preserves_learning_work_and_shutdown(tmp_path):
+    pytest.importorskip("pyarrow.parquet")
+    from scripts.checkpoint_scale import trial
+
+    runs = []
+    for periodic in (True, False):
+        root = tmp_path/str(periodic)
+        root.mkdir()
+        result = trial(root, "repeated", 64, 2, overlap_updates=2, periodic=periodic)
+        assert result["resumed"] == 4 and result["steps"] == 5
+        assert result["window"]["peak_sample_bytes"] > 0
+        assert result["window"]["shutdown_ns"] > 0
+        assert result["window"]["completed"]["fast.completed"] == 2
+        for row in result["saves"]:
+            assert row["outcome"] == "complete"
+            assert row["examples"] == 32
+            assert row["counters"]["verified_imported_events"] == 64
+            if periodic:
+                assert row["counters"]["checkpoint_queued_bytes"] > 0
+                assert 0 < row["counters"]["checkpoint_background_ns"] <= row["counters"]["checkpoint_verification_lag_ns"]
+                assert row["settle_ns"] > 0
+        runs.append(result["proof"])
+    assert runs[0] == runs[1]

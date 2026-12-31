@@ -473,7 +473,10 @@ SAVE_COUNTERS = {"verified_imported_events", "verified_imported_blocks", "verifi
                  "verified_template_logical_bytes", "verified_file_bytes", "reused_verified_file_bytes",
                  "new_work_image_bytes", "bundle_written_bytes", "verified_integrity_ns",
                  "publication_expansions", "publication_reuses", "publication_rebuilds", "publication_rebuild_reuses",
-                 "range_written_bytes", "range_reused_bytes", "export_written_bytes", "evidence_written_bytes", "evidence_reused_bytes"}
+                 "checkpoint_packing_bytes", "checkpoint_deferred_bytes", "publication_parts_reused", "evidence_files", "evidence_digest_hits", "evidence_digest_misses",
+                 "evidence_inventory_ns", "evidence_bounds_ns", "evidence_paths_ns", "evidence_metadata_ns",
+                 "evidence_digest_ns", "evidence_copy_ns", "evidence_repairs", "range_written_bytes",
+                 "range_reused_bytes", "export_written_bytes", "evidence_written_bytes", "evidence_reused_bytes"}
 
 
 def save_observations(timing, start, generation=2):

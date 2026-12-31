@@ -1682,3 +1682,46 @@ with checkpoint_pages.readable(p.work_path(row), header=row["ranges"]) as image:
             assert session.generation == 1 and len(list(scratch.iterdir())) == 2
     with CurrentArchive(root, source) as session:
         assert session.generation == 1 and list(scratch.iterdir()) == [foreign]
+
+
+def test_completed_private_verification_dies_with_its_owner(catalog, tmp_path):
+    """Even a finished worker cannot publish while the owner is absent."""
+    import subprocess
+    import sys
+    from oeis_learn import state
+
+    root = catalog({ENTRY: [(i, i) for i in range(30)]})
+    dest = tmp_path/"pending"
+    code = """
+import os, sys
+from oeis_learn.evaluation import CurrentArchive
+with CurrentArchive(*sys.argv[1:]) as session:
+    session.publish({}, {}, lambda: 0)
+    session.publish({}, {}, lambda: 0)
+    session.publish({}, {}, lambda: 0, background=True)
+    session.points.pending.future.result(timeout=30)
+    os._exit(21)
+"""
+    result = subprocess.run([sys.executable, "-c", code, root, dest])
+    assert result.returncode == 21
+    with CurrentArchive(root, dest) as restarted:
+        assert restarted.generation == 2 and not restarted.rejected
+        assert len(restarted.points._records()) == 2
+        restarted.publish({}, {}, lambda: 0)
+    assert state.RecoveryPoints(dest).record()[0]["generation"] == 3
+
+
+def test_new_freeze_cannot_prepare_two_markers(catalog, tmp_path):
+    root = catalog({ENTRY: [(i, i) for i in range(30)]})
+    with CurrentArchive(root, tmp_path/"one") as session:
+        row = session.save({})
+        staging = session.points.root/"staging"
+        staging.mkdir()
+        token = session.db.freeze(2, None)
+        try:
+            raw = json.dumps(dict(row, generation=2)).encode()
+            session.db.prepare_marker(token, staging/"first", raw)
+            with pytest.raises(RuntimeError, match="already prepared"):
+                session.db.prepare_marker(token, staging/"second", raw)
+        finally:
+            session.db.thaw(token)

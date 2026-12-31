@@ -20,6 +20,17 @@ OWNER = "user.oeis.recovery"
 _NO_ATTRIBUTES = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM)
 
 
+def account_originals(timing, paths, counter):
+    """Charge originals still present, including a partially deferred retirement."""
+    if timing.enabled:
+        for path in paths:
+            try:
+                timing.counters[counter] += path.lstat().st_size
+            except OSError:
+                # Missing or unreadable originals are not a measured byte count.
+                continue
+
+
 def archive_bound(size):
     return size + ((size + PAGE_BYTES - 1) // PAGE_BYTES) * (1024 + 76) + 512
 

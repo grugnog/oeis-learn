@@ -269,7 +269,8 @@ class Novelty:
         if self.variety is not None:
             self.variety.observe(digest)
             return
-        if _native.record_template(self.archive.db, self.period, digest, self.archive.generation):
+        generation = getattr(self.archive, "admission_generation", self.archive.generation)
+        if _native.record_template(self.archive.db, self.period, digest, generation):
             self.template_count += 1
             self.template_sum += template_term(self.period, digest)
 

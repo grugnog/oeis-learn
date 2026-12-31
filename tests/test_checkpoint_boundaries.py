@@ -328,3 +328,106 @@ def test_cleanup_rechecks_transaction_before_removing_its_children(catalog, tmp_
     result = points.cleanup_report(apply=True)
     assert result["status"] == "deferred" and result["removed_files"] == 1
     assert not orphan.exists() and child.read_bytes() == data
+
+
+def test_periodic_capture_allows_later_work_without_publishing_it(catalog, tmp_path, monkeypatch):
+    from threading import Event, get_ident
+    import torch
+    from oeis_learn.run import Run
+
+    root = catalog({ENTRY: [(n, n) for n in range(32)]})
+    path = tmp_path/"overlap"
+    entered, release = Event(), Event()
+    owner = get_ident()
+    original = state.RecoveryPoints._verify_new
+    probe = state.RecoveryPoints._check_training
+
+    def blocked(points, row):
+        if row["generation"] == 2:
+            assert get_ident() != owner
+            entered.set()
+            assert release.wait(30)
+        return original(points, row)
+
+    def training(*args, **kwargs):
+        assert get_ident() == owner
+        return probe(*args, **kwargs)
+
+    with closing(Run(root, path, "cpu", seed=3)) as run:
+        run.save()
+        monkeypatch.setattr(state.RecoveryPoints, "_verify_new", blocked)
+        monkeypatch.setattr(state.RecoveryPoints, "_check_training", training)
+        run.last_save -= 3601
+        try:
+            assert run.maybe_save() and entered.wait(15)
+            assert run.progress()["save_generation"] == state.saved_status(path)["save_generation"] == 1
+            assert run.archive.admission_generation == run.progress()["pending_generation"] == 2
+            assert not run.maybe_save()
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=1) as outsider:
+                with pytest.raises(RuntimeError, match="owner"):
+                    outsider.submit(run.archive.points.settle, wait=True).result(5)
+            assert run.archive.points.pending is not None
+            run.archive.db.execute("INSERT INTO evaluation_counts VALUES('later',1)")
+            torch.rand(2)
+            advanced = torch.get_rng_state()
+        finally:
+            release.set()
+        run.settle_checkpoint()
+        assert torch.equal(advanced, torch.get_rng_state())
+        assert run.archive.generation == 2
+        with run.archive.points.publication(2) as (_, image):
+            assert image.db.execute("SELECT n FROM evaluation_counts WHERE key='later'").fetchone() is None
+        assert run.archive.db.execute("SELECT n FROM evaluation_counts WHERE key='later'").fetchone() == (1,)
+        run.finish()
+    with closing(Run(root, path, "cpu")) as run:
+        assert run.archive.generation == 3
+        assert run.archive.db.execute("SELECT n FROM evaluation_counts WHERE key='later'").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("loss", ["disk", "worker", "marker", "learner", "work", "journal", "generation"])
+def test_pending_failure_is_terminal_and_keeps_two_pairs(catalog, tmp_path, monkeypatch, loss):
+    from oeis_learn.run import Run
+
+    root = catalog({ENTRY: [(n, n) for n in range(32)]})
+    path = tmp_path/"abort"
+    original = state.RecoveryPoints._verify_new
+
+    def fail(points, row):
+        if loss == "disk":
+            raise OSError(errno.ENOSPC, "disk full")
+        if loss == "worker":
+            raise RuntimeError("lost verifier")
+        if loss == "learner":
+            os.utime(points.learner_path(row), ns=(0, 0))
+        return original(points, row)
+
+    with closing(Run(root, path, "cpu")) as run:
+        run.save()
+        run.save()
+        prior = run.archive.points._records()
+        monkeypatch.setattr(state.RecoveryPoints, "_verify_new", fail)
+        run.last_save -= 3601
+        assert run.maybe_save()
+        pending = run.archive.points.pending
+        if loss == "generation":
+            pending.future.result(timeout=30)
+            run.archive.points._remember(pending.generation)
+        if loss in ("work", "journal", "marker"):
+            pending.future.result(timeout=30)
+            target = run.archive.points.work_path(pending.record)
+            if loss == "marker":
+                pending.marker.write_bytes(b"{}")
+            elif loss == "work":
+                os.utime(target, ns=(0, 0))
+            else:
+                target.with_name(target.name+"-journal").write_bytes(b"bad")
+        with pytest.raises((RuntimeError, ValueError, OSError)):
+            run.settle_checkpoint()
+        with pytest.raises(RuntimeError, match="checkpoint"):
+            run.batch()
+        with pytest.raises(RuntimeError, match="checkpoint"):
+            run.finish()
+        assert run.archive.points._records() == prior
+    points = state.RecoveryPoints(path)
+    assert [points.record(k)[0]["generation"] for k in (1, 2)] == [1, 2]

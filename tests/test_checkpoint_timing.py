@@ -106,9 +106,9 @@ def test_run_deadline_and_hourly_save_share_one_generation(catalog, tmp_path, mo
 
     publish = CurrentArchive.publish
 
-    def write(archive, *args):
+    def write(archive, *args, **kwargs):
         clock.advance(2)
-        return publish(archive, *args)
+        return publish(archive, *args, **kwargs)
 
     monkeypatch.setattr(Run, "batch", batch)
     monkeypatch.setattr(CurrentArchive, "publish", write)
@@ -152,7 +152,7 @@ def test_clean_stop_persists_timeout_collected_after_hourly_save(catalog, tmp_pa
 
     write_bundle = CurrentArchive.publish
 
-    def write(archive, *args):
+    def write(archive, *args, **kwargs):
         if archive.generation == 0:
             pool = active[0].workers
             pool.dispatch()
@@ -160,7 +160,7 @@ def test_clean_stop_persists_timeout_collected_after_hourly_save(catalog, tmp_pa
             slot.process.join(timeout=8)
             assert not slot.process.is_alive()
             clock.advance(2)
-        return write_bundle(archive, *args)
+        return write_bundle(archive, *args, **kwargs)
 
     monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=clock))
     monkeypatch.setattr(Run, "batch", batch)
@@ -206,7 +206,7 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(
 
     write_bundle = CurrentArchive.publish
 
-    def write(archive, *args):
+    def write(archive, *args, **kwargs):
         # Neither publication nor the drain between them may rearm it.
         assert stall_timer == expected_timer
         if archive.generation == 0:
@@ -216,7 +216,7 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(
             solver.process.join(timeout=8)
             assert not solver.process.is_alive()
             assert (tmp_path / "started").exists()
-        return write_bundle(archive, *args)
+        return write_bundle(archive, *args, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(runner, "Workers", partial(Workers, handler=solver_stall))
@@ -395,3 +395,25 @@ def test_periodic_current_save_restores_last_step_after_uncommitted_update(catal
         resumed.update_learner(1)
         assert resumed.writer.version == version + 1
     assert saved_status(state)["save_generation"] == 2
+
+
+def test_clean_stop_settles_pending_hourly_save_once(catalog, tmp_path, stall_timer, capsys):
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    dest, clock = tmp_path/"study", Clock()
+    with closing(Run(root, dest, "cpu", clock=clock)) as run, run.timing.watch_stalls():
+        run.save()
+        clock.advance(3601)
+        assert run.maybe_save()
+        item = run.timing.publications[-1]
+        assert item["outcome"] == "pending"
+        assert run.archive.generation == 1 and run.archive.admission_generation == 2
+        assert not run.finish(saved=True)
+        assert stall_timer[-1] == "cancel"
+        assert item["outcome"] == "complete" and item["settled_ns"] >= item["end_ns"]
+        assert item["settle_ns"] > 0
+        assert run.archive.points.pending is None
+        assert run.archive.generation == 2 and "pending_generation" not in run.progress()
+        assert len(run.timing.publications) == 2
+    assert saved_status(dest)["save_generation"] == 2
+    lines = [line for line in capsys.readouterr().err.splitlines() if "checkpoint generation=2 " in line]
+    assert "phase=pending " in lines[-2] and "phase=complete " in lines[-1]

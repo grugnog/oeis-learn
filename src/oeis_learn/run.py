@@ -487,15 +487,41 @@ class Run:
             self.accept_results(results)
         return bool(results)
 
-    def save(self):
+    def settle_checkpoint(self, *, wait=True):
+        points = self.archive.points
+        if points.pending is None:
+            return points.settle(wait=False)
+        if not wait and not points.pending.future.done():
+            return
+        resume = self.timing.watchdog
+        self.timing.stop_watchdog()
+        start = self.clock()
+        started = time.monotonic_ns()
+        outcome = "failed"
+        try:
+            self.archive.settle_checkpoint(wait=True)
+            outcome = "complete"
+        finally:
+            if self.active_start is not None:
+                self.save_stalls += self.clock() - start
+            if self.timing.enabled:
+                self.timing.settled_checkpoint(outcome, started)
+            if resume:
+                self.timing.watchdog = True
+                self.timing.heartbeat()
+
+    def save(self, *, periodic=False):
+        self.settle_checkpoint()
         self.learner.ensure_ready()
         # Release the captured bundle before the next stall deadline starts.
-        with self.timing.checkpoint(self.archive.generation + 1):
-            self._publish_checkpoint()
+        generation = self.archive.points.next_generation() if self.timing.enabled else self.archive.generation + 1
+        with self.timing.checkpoint(generation):
+            self._publish_checkpoint(periodic=periodic)
+            self.timing.capture_pending = self.archive.points.pending is not None
         if self.timing.enabled:
             self.timing.publications[-1]["trigger"] = "exit" if getattr(self, "_finishing", False) else "periodic"
 
-    def _publish_checkpoint(self):
+    def _publish_checkpoint(self, *, periodic):
         saving = self.clock()
         self.collect_results()
         with self.timing.span("capture_state"):
@@ -514,7 +540,10 @@ class Run:
                                 save_stalls=self.save_stalls + end - saving,
                                 active_seconds=self.active_base + end - self.active_start)
                 self.archive.points.clock_at_commit = clock_at_commit
-            self.archive.publish(bundle, progress, self.elapsed)
+            if periodic:
+                self.archive.publish(bundle, progress, self.elapsed, background=True)
+            else:
+                self.archive.publish(bundle, progress, self.elapsed)
         self.timeout_receipts.clear()
         self.last_save = self.clock()
         if self.active_start is not None:
@@ -526,6 +555,7 @@ class Run:
 
     def drain_step(self):
         """Finish saved proposals and review work, preserving a finite intake watermark."""
+        self.settle_checkpoint(wait=False)
         self.poll_results(0.05)
         self.advance_evaluation([])
         if self.workers.depth():
@@ -551,7 +581,8 @@ class Run:
         self.timing.stop_watchdog()
         self._finishing = True
         started = time.monotonic_ns()
-        publication_ns = 0
+        self.settle_checkpoint()
+        publication_ns = time.monotonic_ns() - started
 
         def publish():
             nonlocal publication_ns
@@ -572,8 +603,9 @@ class Run:
         return bool(results)
 
     def maybe_save(self):
+        self.settle_checkpoint(wait=False)
         if self.clock() - self.last_save >= 3600.0:
-            self.save()
+            self.save(periodic=True)
             return True
         return False
 
@@ -1019,8 +1051,8 @@ class Run:
         if scaler.split != (self.fast_workers, self.solver_workers, self.check_workers):
             self.fast_workers, self.solver_workers, self.check_workers = scaler.split
             period = self.settings_history[-1]
-            if period["from_generation"] <= self.archive.generation:
-                period = dict(from_generation=self.archive.generation + 1, settings=period["settings"].copy())
+            if period["from_generation"] <= self.archive.admission_generation:
+                period = dict(from_generation=self.archive.admission_generation + 1, settings=period["settings"].copy())
                 self.settings_history.append(period)
             period["settings"].update(solver_workers=self.solver_workers, check_workers=self.check_workers)
         if scaler.settled:
@@ -1033,6 +1065,7 @@ class Run:
                     self.workers.timing = None
 
     def batch(self):
+        self.settle_checkpoint(wait=False)
         self.learner.ensure_ready()
         self.poll_results()
         if self.worker_scaler and not self.worker_scaler.settled:
@@ -1195,6 +1228,8 @@ class Run:
         stages = dict(counts["pending_by_stage"], admission=len(self.ready_fits))
         counts["coordinator_state"] = coordinator_state(counts["verification"], stages,
                                                         self.draining, self.execution_full)
+        if self.archive.points.pending:
+            counts["pending_generation"] = self.archive.points.pending.generation
         counts["waiting_fits"] = len(self.ready_fits)
         counts.update(self.archive.rewrite_settings(), current_discovery=discovery,
                       rewrite_checks=self.archive.rewrite_report(),

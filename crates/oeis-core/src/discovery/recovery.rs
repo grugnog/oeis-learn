@@ -636,6 +636,7 @@ pub(super) struct Freeze {
     pub ticket: u64,
     generation: u64,
     changes: u64,
+    prepared: bool,
 }
 
 impl Freeze {
@@ -663,6 +664,7 @@ impl Freeze {
             ticket: rand::random(),
             generation,
             changes: db.total_changes(),
+            prepared: false,
         })
     }
 
@@ -676,13 +678,20 @@ impl Freeze {
     /// Prepare a synced marker while the owner is paused. The caller then
     /// performs the directory barriers and atomic rename, in that order.
     pub fn prepare(
-        &self,
+        &mut self,
         db: &Connection,
         ticket: u64,
         path: &Path,
         data: &[u8],
     ) -> PyResult<String> {
         self.check(db, ticket)?;
+        // The owner can hold these exact bytes privately across thaw. A
+        // second proposal from the same freeze must never compete with it.
+        if self.prepared {
+            return Err(PyRuntimeError::new_err(
+                "checkpoint marker already prepared",
+            ));
+        }
         let record: serde_json::Value =
             serde_json::from_slice(data).map_err(|_| invalid("invalid recovery marker"))?;
         let n = self.generation;
@@ -752,6 +761,7 @@ impl Freeze {
         let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
         file.write_all(data)?;
         file.sync_all()?;
+        self.prepared = true;
         Ok(format!(
             "{n:016}-{}.commit",
             crate::catalog::hex_digest(&Sha256::digest(data))

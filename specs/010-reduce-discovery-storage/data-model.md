@@ -188,3 +188,18 @@ state. Policy activation deliberately creates a new epoch after reassessment.
 The sequence is design locked → calibrated → collected → reconciled →
 evaluated. An invalid comparison is held with an explanation. A semantic
 discrepancy rejects the change even if its measured time improves.
+
+## Periodic checkpoint states
+
+| State | Owner and visible result |
+| --- | --- |
+| Capturing | The writer freezes one generation and pairs its learner, work, roots, evidence, clocks and pending work. |
+| Pending | A private marker binds those bytes. Training may advance against the captured generation. Status and readers still see the last published generation. |
+| Verified | The worker returns file dependencies and independent logical checks. Only the coordinator finishes the learner probe and rechecks the exact capture, parent and dependencies. |
+| Published | A single marker rename and directory sync advance recovery. Only now may cleanup retire an older complete image under an exclusive pin. |
+| Failed or interrupted | Before the rename, the candidate has no authority. Stop on failure and resume from a verified publication. After a rename, recovery examines the durable inventory even if acknowledgement failed. |
+
+A pending capture has no restart path of its own. There is no second
+writer, extra recoverable generation, new on-disk format or replay of
+speculative work. An interruption can cost the interval since the last
+complete checkpoint, including any training during verification.

@@ -574,3 +574,26 @@ verified chunk state and optional independent history stores each need an
 explicit retirement or fallback test. Reject any component that requires
 a second live writer, a dependency on the source after installation, an
 unbounded lookup, or a weaker trust or recovery boundary.
+
+## Phase 28 — Periodic capture and verification
+
+The operator approved continued training while one periodic checkpoint
+is verified. The [workstation series](checkpoint-investigation.md#workstation-result-and-phase-28-baseline)
+establishes the synchronous control. Keep the native freeze authority.
+Prepare a private, synced marker during the freeze and require its exact
+bytes to match the independently checked result. Only the writer may
+publish. Give the background worker immutable files, a separate timing
+context and no live connection. Run the learner restore probe at a safe
+coordinator boundary because PyTorch's default RNG is process-wide.
+
+Measure capture, concurrent work, finalization, durable completion and
+shutdown separately. Include the cost of overlap in the training result.
+Keep first publication, explicit saves and clean shutdown synchronous.
+On failure stop training and preserve the previous verified pairs.
+See the [storage contract](contracts/storage.md#periodic-publication)
+and [recovery states](data-model.md#periodic-checkpoint-states).
+
+The [overlap measurements](checkpoint-overlap.md) select SQLite
+verification and packing for background work. Keep PyTorch bundle
+loading, the independent restore probe and scoring export on the
+coordinator. Training may proceed between capture and settlement.

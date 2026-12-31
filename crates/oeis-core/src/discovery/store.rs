@@ -495,6 +495,25 @@ impl Store {
         })
     }
 
+    fn publication_inputs(&self, py: Python<'_>) -> PyResult<[String; 4]> {
+        py.detach(|| {
+            self.with_db(|db| crate::training_seal::publication_inputs(db).map_err(sqlite_error))
+        })
+    }
+
+    fn checkpoint_evidence(
+        &self,
+        py: Python<'_>,
+        mut parts: crate::training_seal::EvidenceParts,
+    ) -> PyResult<(String, crate::training_seal::EvidenceParts)> {
+        py.detach(|| {
+            self.with_db(|db| {
+                let root = crate::training_seal::current_seal(db, "evidence", &mut parts)?;
+                Ok((root, parts))
+            })
+        })
+    }
+
     fn verified_membership(&self, py: Python<'_>) -> PyResult<String> {
         py.detach(|| self.with_db(crate::training_seal::verified_membership))
     }
@@ -599,9 +618,9 @@ impl Store {
         self.learning.ready()?;
         py.detach(|| {
             self.with_connection(|db| {
-                let guard = self.frozen.lock().unwrap();
+                let mut guard = self.frozen.lock().unwrap();
                 let paused = guard
-                    .as_ref()
+                    .as_mut()
                     .ok_or_else(|| PyRuntimeError::new_err("checkpoint is not frozen"))?;
                 paused.prepare(db, token, &path, &data)
             })

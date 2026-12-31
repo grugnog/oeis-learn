@@ -297,11 +297,12 @@ class CoordinatorTiming:
             "training_row_block_bytes", "parent_entries", "parent_block_bytes", "loop_records", "loop_text_bytes",
         )}
         self._checkpoint = generation, self.wall
+        self.capture_pending = False
         outcome = "failed"
         try:
             self._checkpoint_progress("begin")
             yield
-            outcome = "complete"
+            outcome = "pending" if self.capture_pending else "complete"
         finally:
             self._checkpoint_progress(outcome)
             self.switch(self.phase)
@@ -317,10 +318,16 @@ class CoordinatorTiming:
                 self.watchdog = True
                 self.heartbeat()
 
-    def _checkpoint_progress(self, phase):
+    def settled_checkpoint(self, outcome, started):
+        row = self.publications[-1]
+        now = time.monotonic_ns()
+        row.update(outcome=outcome, settled_ns=now, settle_ns=now-started)
+        self._checkpoint_progress(outcome, (row["generation"], row["start_ns"]))
+
+    def _checkpoint_progress(self, phase, checkpoint=None):
         # Keep the JSON progress stream clean even if stderr is unavailable.
         if sys.stderr is not None:
-            generation, started = self._checkpoint
+            generation, started = checkpoint or self._checkpoint
             elapsed = (time.monotonic_ns() - started) / 1e9
             with suppress(OSError, ValueError):
                 print(f"checkpoint generation={generation} phase={phase} elapsed={elapsed:.3f}s",

@@ -330,3 +330,24 @@ extending cleanup. Evict verified disposable cache entries under a budget,
 recompute on misses and charge pinned overage. Record freed pages separately
 from actual filesystem space returned. Never delete evidence, old saves,
 unsettled work, active request history or the operator's source by age.
+
+## Periodic publication
+
+After the first complete checkpoint the operator permits one periodic
+checkpoint to overlap training. The freeze still authorizes exactly one
+private marker with fixed content. A released ticket cannot issue or
+modify it. The worker may read an immutable copy and prepare historical
+replacements under a pin. It cannot change the published generation.
+Full integrity, foreign keys, imported prefix, transition, roots, step,
+learner, fallback and final dependency checks remain mandatory.
+A later save must settle its predecessor first. Measure the next hour
+from the end of foreground capture. A clean stop joins pending work and
+saves subsequent progress before reporting success.
+
+At the next coordinator boundary after a verification error, stop with a
+visible failure. Never publish the failed image or an exit save over it.
+A crash leaves only published markers eligible for restore. Keep both
+prior recovery points through replacement and retain unverified or pinned
+historical originals. Failure to compress an older image can defer
+reclamation independently of checkpoint validity. Count this debt and
+the time spent waiting, including at shutdown.

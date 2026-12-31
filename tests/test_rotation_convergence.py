@@ -592,3 +592,64 @@ def test_profile_categories_work_with_only_stdlib_and_an_installed_guest(tmp_pat
                     "import profile_report as report; "
                     "assert report.storage_category('state', ('recovery', 'a.parquet')) == 'segments'"],
                    cwd=tmp_path, env={}, check=True)
+
+
+def test_periodic_pack_is_bounded_and_precedes_retirement(catalog, tmp_path, monkeypatch):
+    from threading import Event, get_ident
+    from oeis_learn.run import Run
+
+    root, path = _study(catalog, tmp_path)
+    owner, packing, resume = get_ident(), Event(), Event()
+    archive = pages.archive
+
+    def pause(*args, **kw):
+        assert get_ident() != owner
+        packing.set()
+        assert resume.wait(30)
+        return archive(*args, **kw)
+
+    with closing(Run(root, path, "cpu")) as run:
+        run.save()
+        previous = run.archive.points.work_path(run.archive.points.head)
+        run.save()
+        run.last_save -= 3601
+        with monkeypatch.context() as patch:
+            patch.setattr(pages, "archive", pause)
+            try:
+                assert run.maybe_save() and packing.wait(20)
+                assert previous.exists()
+                assert state.saved_status(path)["save_generation"] == 2
+            finally:
+                resume.set()
+            run.settle_checkpoint()
+        assert run.archive.generation == 3
+        assert not previous.exists()
+        assert run.archive.points.record(1, require_learner=False)[0]["generation"] == 1
+        run.last_save -= 3601
+        assert run.maybe_save()
+        run.save()
+        assert run.archive.generation == 5
+        assert run.archive.points.pending is None
+
+
+def test_reader_pin_defers_retirement_after_background_pack(catalog, tmp_path):
+    from oeis_learn.timing import CoordinatorTiming
+
+    root, path = _study(catalog, tmp_path)
+    timer = CoordinatorTiming("summary")
+    with CurrentArchive(root, path, timing=timer) as session:
+        session.publish({}, {}, lambda: 0)
+        first = session.points.work_path(session.points.head)
+        session.publish({}, {}, lambda: 0)
+        with pages.pin(session.points.root):
+            session.publish({}, {}, lambda: 0, background=True)
+            assert session.settle_checkpoint(wait=True)["generation"] == 3
+            assert first.exists()
+    points = state.RecoveryPoints(path)
+    assert points.record()[0]["generation"] == 3
+    assert points.record(1)[0]["generation"] == 1
+    assert timer.counters["checkpoint_deferred_bytes"] >= first.stat().st_size
+    assert timer.counters["checkpoint_packing_bytes"] == timer.counters["checkpoint_deferred_bytes"]
+    assert points.cleanup_report(apply=True)["status"] == "complete"
+    assert not first.exists()
+    assert points.record(1, require_learner=False)[0]["generation"] == 1

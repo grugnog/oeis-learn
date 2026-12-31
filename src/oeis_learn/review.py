@@ -424,7 +424,7 @@ class Service:
         if scan or pin:
             generation, digest, through = scan or pin
             return generation, digest, tuple(json.loads(through))
-        generation, through = self.session.generation, watermark(self.db)
+        generation, through = self.session.admission_generation, watermark(self.db)
         return generation, address(encode([generation, identity, through])), through
 
     def enroll(self, row, draining=False):
@@ -456,11 +456,16 @@ class Service:
         row = self.inbox.execute("SELECT * FROM requests WHERE id=?", (job,)).fetchone()
         return dict(status(dict(row, report=None)), **(summary(self.db, row) or {}))
 
-    def committed(self, generation):
+    def checkpoint_reports(self):
+        # Bind status to the captured cut before subsequent jobs advance.
+        return [(job, self.report(job)) for job, in self.db.execute("SELECT id FROM review_jobs")]
+
+    def committed(self, generation, reports=None):
         # Status also reads the sealed image directly, so a crash between
         # publishing the commit marker and updating this mailbox is harmless.
-        for job, in self.db.execute("SELECT id FROM review_jobs"):
-            report = self.report(job)
+        if reports is None:
+            reports = self.checkpoint_reports()
+        for job, report in reports:
             text = json.dumps(dict(report, generation=generation))
             self.inbox.execute("UPDATE requests SET report=? WHERE id=?", (text, job))
 

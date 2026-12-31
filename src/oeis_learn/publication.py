@@ -171,13 +171,20 @@ class CheckpointSeals:
     def __init__(self, timing):
         self.timing = timing
         self.inputs = self.evidence = self.rebuilt = None
+        self.parts = (None, None, None)
 
     def roots(self, db, *, verify):
         with self.timing.span("publication_inputs"):
-            key = _native.training_seal(db, scope="publication_inputs")
+            key = db.publication_inputs()
         if key != self.inputs:
             with self.timing.span("publication_expand"):
-                evidence = _native.training_seal(db, scope="evidence")
+                # The first three keys bind the complete expanded joins.
+                # Small tables and supplements are always resealed on a miss.
+                reuse = [part if self.inputs and self.inputs[i] == key[i] else None
+                         for i, part in enumerate(self.parts)]
+                evidence, self.parts = db.checkpoint_evidence(reuse)
+                if self.timing.enabled:
+                    self.timing.counters["publication_parts_reused"] += sum(p is not None for p in reuse)
             self.inputs, self.evidence, self.rebuilt = key, evidence, None
             self._count("publication_expansions")
         else:

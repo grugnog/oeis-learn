@@ -132,7 +132,13 @@ scripts/run-hip.sh --monitor
 Exit the attached monitor with Ctrl+C. To stop a detached run, use
 `podman stop --time -1 "${OEIS_CONTAINER:-oeis-discovery}"` and allow the final save to complete.
 For foreground training run `scripts/run-hip.sh` and press Ctrl+C once to stop.
-Training saves roughly hourly. Repeating the start command resumes the same run.
+Training saves roughly hourly. After the first save, training can continue
+while one periodic checkpoint is verified. During that interval
+`pending_generation` identifies the capture and `save_generation` stays at
+the last verified save. A clean stop waits for verification and saves any
+later work. A verification error stops training. Check the reported error
+before restarting with the same command. Recovery uses a verified save,
+so work since that save, including training during verification, can be lost.
 
 ### Configuration
 

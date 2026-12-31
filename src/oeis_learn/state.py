@@ -153,8 +153,8 @@ def _unchanged(files):
 def metadata_seal(row):
     """Bind the verified logical publication to the exact frozen SQL image.
 
-    Only a writer which completed full validation issues this receipt.
-    The last clock sample is collected after validation. It has no effect
+    Only a writer which completed full validation publishes this receipt.
+    The last clock sample is collected under the freeze. It has no effect
     on the queries and is still authenticated by the outer commit digest.
     """
     payload = {k: v for k, v in row.items() if k not in ("verified_metadata", "discovery_clock")}
@@ -187,6 +187,10 @@ class RecoveryPoints:
         self._validated = {}
         self._writer_digests = {}
         self._verified_scores = {}
+        self.pending = None
+        self._failed = False
+        self._frozen_learner = None
+        self._score_export = None
         self._marker_names = None
         self._template_proof = None
         self._template_census = None
@@ -313,8 +317,8 @@ class RecoveryPoints:
                     owner.unlink()
                 fsync_directory(directory)
 
-    def next_generation(self):
-        records = self._records()
+    def next_generation(self, *, refresh=False):
+        records = self._records(refresh=refresh)
         return max(self._watermark() or 0, int(records[0].name[:16]) if records else 0) + 1
 
     def _records(self, *, strict=False, refresh=False):
@@ -464,7 +468,9 @@ class RecoveryPoints:
                 or not {"evidence", "membership", "learning"}.issubset(roots)):
             raise ValueError("missing recovery configuration or membership roots")
 
-    def save(self, db, manifest, bundle, *, summary=None, reuse_learner=False):
+    def save(self, db, manifest, bundle, *, summary=None, reuse_learner=False, background=False):
+        if self.pending or self._failed:
+            raise RuntimeError("unresolved checkpoint")
         self._check_inputs(manifest)
         if db.in_transaction:
             raise RuntimeError("cannot checkpoint a partially published slice")
@@ -502,22 +508,23 @@ class RecoveryPoints:
         model = bundle.get("bundle", {}).get("learner")
         if model is not None and model["version"] != version:
             raise ValueError("learner version differs from checkpoint")
-        with ExitStack() as stack:
-            staging = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=self.root)))
+        with ExitStack() as assets, ExitStack() as stack:
+            staging = Path(assets.enter_context(tempfile.TemporaryDirectory(dir=self.root)))
             split = self.split or self.head and "ranges" in self.head
-            stack.enter_context(checkpoint_pages.pin(self.root))
+            assets.enter_context(checkpoint_pages.pin(self.root))
             stack.enter_context(verified_files(timing=self.timing, previous=self._writer_digests))
             if self.evidence is not None or self.head and "evidence" in self.head:
                 from .evidence_snapshots import pair
 
                 with self.timing.span("evidence_pair"):
-                    copied, reused = pair(db, self.root, self.head, self.evidence, record, staging)
+                    copied, reused = pair(db, self.root, self.head, self.evidence, record, staging, timing=self.timing)
                     if self.timing.enabled:
                         self.timing.counters["evidence_written_bytes"] += copied
                         self.timing.counters["evidence_reused_bytes"] += reused
+            background = background and summary is not None and self._can_defer(db, split)
             with self.timing.span("freeze_ledger"):
                 # The immutable backup must pass the full integrity scan in
-                # _verify_new before its marker can be prepared.
+                # _verify_new before its marker can become selectable.
                 token = db.freeze(n, version, defer_integrity=True)
                 stack.callback(db.thaw, token)
             with self.timing.span("sqlite_backup"):
@@ -555,48 +562,97 @@ class RecoveryPoints:
                         record["compact_weights_sha256"] = self.head["compact_weights_sha256"]
                     else:
                         record["compact_weights_sha256"] = compact_weights_digest(model)
-            with self.timing.span("verify_new"):
-                dependencies = self._verify_new(record) or {}
-            if self.head:
-                with self.timing.span("verify_fallback"):
-                    previous = self._retained_pair(self.head["generation"], require_learner=True,
-                                                   dependencies=dependencies)
-                    if previous != self.head:
-                        raise ValueError("changed fallback checkpoint")
-            with self.timing.span("rotate"):
-                if split:
-                    self.range_fault("before_rotation")
-                retire = self._compact(record, staging)
-            # Sample after both large images are installed. The commit carries
-            # the final interval without rewriting either image.
-            if getattr(self, "clock_at_commit", None):
-                record["discovery_clock"] = self.clock_at_commit()
-            with self.timing.span("commit_generation"):
-                self.range_fault("before_marker")
-                marker = staging / "commit"
-                raw = json.dumps(record, allow_nan=False, sort_keys=True).encode()
-                name = db.prepare_marker(token, marker, raw)
-                fsync_directory(self.root)
-                if split:
-                    self.range_fault("marker_synced")
-                if not _unchanged(dependencies):
-                    raise ValueError("changed verified checkpoint before publication")
-                if n == 1:
-                    # Consume the first-start proof in the very same rename
-                    # that publishes the first commit. A crash just afterwards
-                    # cannot leave a zero watermark authorizing a fresh start.
-                    os.replace(marker, self.receipt)
-                    fsync_directory(self.root.parent)
-                    marker = self.receipt
-                os.replace(marker, self.root / name)
-                self._marker_names = None
-                fsync_directory(self.root)
-                self._remember(n)
-                fsync_directory(self.root)
-            # Retain the immutable JSON representation. The live writer
-            # can own tuples or reuse mutable parts of the submitted report.
-            self.head = json.loads(raw)
-            self._remember_validation(self.head)
+            if background:
+                from .pending_checkpoint import PendingCheckpoint
+
+                # Fixed fields only. The verifier recomputes these receipts
+                # from scratch and must produce exactly this private marker.
+                for field in ("transition", "imported"):
+                    if field in self.head:
+                        record[field] = self.head[field]
+                record["verified_metadata"] = metadata_seal(record)
+                marker, raw, name = self._prepare(db, token, staging, record)
+                current, _, previous = _reads.get()
+                try:
+                    self.pending = PendingCheckpoint(self, marker, raw, name, assets.pop_all(),
+                                                     {**previous, **current})
+                except BaseException:
+                    self._failed = True
+                    raise
+                return None
+            dependencies, retire = self._check_pair(record, staging, split)
+            marker, raw, name = self._prepare(db, token, staging, record)
+            self._commit(marker, raw, name, dependencies, split)
+        self._reclaim(record, dependencies, retire)
+        return record
+
+    def _can_defer(self, db, split):
+        if not self.head or split or self.head["generation"] not in self._validated:
+            return False
+        if "transition" not in self.head and (self.evidence is not None or db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name IN ('historical_firsts','template_keys','audit_rank_guard')"
+        ).fetchone()):
+            return False
+        return self.evidence is None or self.evidence.report.get("imported") is not None or "imported" in self.head
+
+    def _check_pair(self, record, staging, split=False):
+        with self.timing.span("verify_new"):
+            dependencies = self._verify_new(record) or {}
+        if self.head:
+            with self.timing.span("verify_fallback"):
+                previous = self._retained_pair(self.head["generation"], require_learner=True,
+                                               dependencies=dependencies)
+                if previous != self.head:
+                    raise ValueError("changed fallback checkpoint")
+        with self.timing.span("rotate"):
+            if split:
+                self.range_fault("before_rotation")
+            retire = self._compact(record, staging)
+        return dependencies, retire
+
+    def _prepare(self, db, token, staging, record):
+        # The original freeze is the sole authority to prepare a marker.
+        # Pending files live below a private directory outside the inventory.
+        if getattr(self, "clock_at_commit", None):
+            record["discovery_clock"] = self.clock_at_commit()
+        marker = staging / "commit"
+        raw = json.dumps(record, allow_nan=False, sort_keys=True).encode()
+        name = db.prepare_marker(token, marker, raw)
+        return marker, raw, name
+
+    def _commit(self, marker, raw, name, dependencies, split=False):
+        n = int(name[:16])
+        with self.timing.span("commit_generation"):
+            self.range_fault("before_marker")
+            fsync_directory(self.root)
+            if split:
+                self.range_fault("marker_synced")
+            if (marker.is_symlink() or marker.stat().st_nlink != 1 or marker.read_bytes() != raw
+                    or name != f"{n:016d}-{hashlib.sha256(raw).hexdigest()}.commit"):
+                raise ValueError("changed private checkpoint marker")
+            if self.pending is not None and (self.next_generation(refresh=True) != n
+                                             or self._records() != self.pending.markers):
+                raise ValueError("changed generation before publication")
+            if not _unchanged(dependencies):
+                raise ValueError("changed verified checkpoint before publication")
+            if n == 1:
+                # Consume the first-start proof in the very same rename
+                # that publishes the first commit. A crash just afterwards
+                # cannot leave a zero watermark authorizing a fresh start.
+                os.replace(marker, self.receipt)
+                fsync_directory(self.root.parent)
+                marker = self.receipt
+            os.replace(marker, self.root / name)
+            self._marker_names = None
+            fsync_directory(self.root)
+            self._remember(n)
+            fsync_directory(self.root)
+        # Retain the immutable JSON representation. The live writer
+        # can own tuples or reuse mutable parts of the submitted report.
+        self.head = json.loads(raw)
+        self._remember_validation(self.head)
+
+    def _reclaim(self, record, dependencies, retire):
         # Never upgrade a reader's shared lock in place. Recheck the whole
         # inventory after taking the exclusive lock on this side of commit.
         if retire:
@@ -610,8 +666,23 @@ class RecoveryPoints:
                     self._pin_scores(history, retire, dependencies)
                     self._retire(history, retire, dependencies=dependencies)
             except self._damaged as exc:
+                checkpoint_pages.account_originals(self.timing, retire, "checkpoint_deferred_bytes")
                 print(f"Checkpoint cleanup deferred ({exc})", file=sys.stderr)
-        return record
+
+    def settle(self, *, wait):
+        if self._failed:
+            raise RuntimeError("checkpoint verification failed, restart from a verified save")
+        pending = self.pending
+        if pending is None or not wait and not pending.future.done():
+            return None
+        pending.check_owner()
+        try:
+            return pending.finish(self)
+        except BaseException:
+            self._failed = True
+            raise
+        finally:
+            self.pending = None
 
     def _verify_new(self, row):
         """Publication is mandatory verification. Only reclamation may defer."""
@@ -629,11 +700,16 @@ class RecoveryPoints:
         with checkpoint_pages.readable(self.work_path(row), header=row.get("ranges")) as image:
             if self.digest(image) != row["work"]:
                 raise ValueError("corrupt work segment")
-            saved = self._load_learner(row)
+            if self._frozen_learner is None:
+                saved = self._load_learner(row)
+            else:
+                stamp, saved = self._frozen_learner
+                if files[self.learner_path(row)] != stamp:
+                    raise ValueError("changed frozen learner")
             with closing(_native.Store(image, readonly=True, immutable=True)) as db:
                 report = None
                 if "evidence" in row:
-                    with evidence_snapshots.open_installed(db, self.root, row) as reader:
+                    with evidence_snapshots.open_installed(db, self.root, row, timing=self.timing) as reader:
                         report = reader.report
                         with self.timing.span("verify_imported"):
                             evidence_snapshots.verify_imported(db, report, row, self.head, self)
@@ -697,9 +773,9 @@ class RecoveryPoints:
 
     def _compact(self, record, staging):
         """Prepare replacements, retaining two verified standalone pairs."""
-        retire = {}
+        candidates = []
         if not self.head or not self.head.get("parent") or self.profile_only():
-            return retire
+            return {}
         try:
             generation, work = self.head["parent"]
             with self.timing.span("verify_prior"):
@@ -713,12 +789,28 @@ class RecoveryPoints:
             if "ranges" not in prior and work not in (self.head["work"], record["work"]):
                 path = self.work_path(prior)
                 if path.is_file():
-                    retire[path] = self._replacement(prior, path, staging)
+                    candidates.append(path)
             old = self.learner_path(prior)
             if (old not in (self.learner_path(self.head), self.learner_path(record))
                     and "compact_weights_sha256" in prior and old.is_file()):
-                retire[old] = self._replacement(prior, old, staging)
+                if self._frozen_learner is None:
+                    candidates.append(old)
+                else:
+                    # Leave all PyTorch serialization to the coordinator.
+                    self._score_export = prior
         except self._damaged as exc:
+            print(f"Kept historical checkpoint assets ({exc})", file=sys.stderr)
+            return {}
+        return self._pack_originals(prior, staging, candidates, {})
+
+    def _pack_originals(self, prior, staging, candidates, retire):
+        checkpoint_pages.account_originals(self.timing, candidates, "checkpoint_packing_bytes")
+        try:
+            for path in candidates:
+                retire[path] = self._replacement(prior, path, staging)
+        except self._damaged as exc:
+            self._score_export = None
+            checkpoint_pages.account_originals(self.timing, set(candidates).union(retire), "checkpoint_deferred_bytes")
             print(f"Kept historical checkpoint assets ({exc})", file=sys.stderr)
             return {}
         return retire
@@ -1297,7 +1389,9 @@ class RecoveryPoints:
                 raise ValueError("inconsistent recovery configuration")
         with self.timing.span("verify_steps"):
             verify_steps(db, row, parent)
-        if saved is not None and "summary" in saved:
+        if publishing and self._frozen_learner is not None:
+            self._training_proof = proof
+        elif saved is not None and "summary" in saved:
             with self.timing.span("verify_training"):
                 publisher.verified_templates = self._check_training(db, row, saved, projection, template_proof=proof)
             if proof is not None:
