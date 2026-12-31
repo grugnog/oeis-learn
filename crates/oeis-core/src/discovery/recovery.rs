@@ -355,9 +355,39 @@ fn copy(source: &Connection, dest: &mut Connection) -> PyResult<()> {
     }
 }
 
+// Bind partial files to the private directory before the first large write.
+// A missing receipt can never grant the sweeper permission to unlink.
+fn create_stage(path: &Path) -> PyResult<File> {
+    let file = OpenOptions::new().create_new(true).write(true).open(path)?;
+    if let Some(folder) = path.parent().filter(|p| {
+        p.file_name()
+            .is_some_and(|n| n.as_bytes().starts_with(b".checkpoint-"))
+    }) {
+        use rustix::fs::{fsetxattr, XattrFlags};
+        let tag = format!(
+            "stage/v1 {} {} {}",
+            folder.symlink_metadata()?.ino(),
+            file.metadata()?.ino(),
+            path.file_name().unwrap().to_string_lossy()
+        );
+        if let Err(error) = fsetxattr(
+            &file,
+            "user.oeis.checkpoint",
+            tag.as_bytes(),
+            XattrFlags::CREATE,
+        ) {
+            use rustix::io::Errno;
+            if !matches!(error, Errno::OPNOTSUPP | Errno::NOSYS | Errno::PERM) {
+                return Err(std::io::Error::from(error).into());
+            }
+        }
+    }
+    Ok(file)
+}
+
 pub(super) fn backup(source: &Connection, path: &Path) -> PyResult<()> {
     // Never truncate a predecessor or reuse a partially written destination.
-    OpenOptions::new().create_new(true).write(true).open(path)?;
+    create_stage(path)?;
     copy_into(source, path, |_| Ok(()))
 }
 
@@ -758,7 +788,7 @@ impl Freeze {
                 return Err(invalid("missing or indirect recovery segment"));
             }
         }
-        let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
+        let mut file = create_stage(path)?;
         file.write_all(data)?;
         file.sync_all()?;
         self.prepared = true;

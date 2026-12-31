@@ -179,7 +179,10 @@ class CoordinatorTiming:
             for save in reversed(self.publications):
                 if save["next_update_ns"] is not None:
                     break
-                save["next_update_ns"] = self.wall
+                if save["outcome"] == "pending":
+                    save["overlap_updates"] += 1
+                elif save["outcome"] == "complete":
+                    save["next_update_ns"] = self.wall
             self.gap_start = self.wall, self.cpu
             self.gap_phases = {}
             if self.mark:
@@ -281,7 +284,7 @@ class CoordinatorTiming:
             faulthandler.cancel_dump_traceback_later()
 
     @contextmanager
-    def checkpoint(self, generation):
+    def checkpoint(self, generation, *, trigger="explicit"):
         if not self.enabled:
             yield
             return
@@ -297,6 +300,9 @@ class CoordinatorTiming:
             "training_row_block_bytes", "parent_entries", "parent_block_bytes", "loop_records", "loop_text_bytes",
         )}
         self._checkpoint = generation, self.wall
+        self._commit_ns = None
+        self._export_base = exported
+        self._cut_counts = self._checkpoint_counts()
         self.capture_pending = False
         outcome = "failed"
         try:
@@ -310,6 +316,8 @@ class CoordinatorTiming:
                       for k, v in self.totals.items() if initial.get(k) != v}
             self.publications.append(dict(generation=generation, start_ns=self._checkpoint[1],
                 end_ns=self.wall, phases=phases, outcome=outcome, last_update_ns=self.last_update,
+                trigger=trigger, overlap_updates=0, commit_ns=self._commit_ns,
+                counters=self._checkpoint_changes(),
                 next_update_ns=None, export_bytes=self.counters["export_written_bytes"]-exported,
                 bundle_bytes=self.counters["bundle_written_bytes"] - before,
                 **{k: self.counters[k] - n for k, n in payload.items()}))
@@ -318,10 +326,28 @@ class CoordinatorTiming:
                 self.watchdog = True
                 self.heartbeat()
 
+    def _checkpoint_counts(self):
+        prefixes = ("verified_", "reused_verified_", "evidence_", "new_work_", "publication_",
+                    "background_", "checkpoint_", "settle_", "export_", "bundle_", "range_")
+        return Counter({k: n for k, n in self.counters.items() if k.startswith(prefixes)})
+
+    def _checkpoint_changes(self):
+        current = self._checkpoint_counts()
+        return {k: n if k.startswith("checkpoint_outstanding_") else n - self._cut_counts[k]
+                for k, n in current.items()}
+
+    def committed(self, generation):
+        if self.enabled:
+            self._commit_ns = time.monotonic_ns()
+            if self._checkpoint is None and self.publications and self.publications[-1]["generation"] == generation:
+                self.publications[-1]["commit_ns"] = self._commit_ns
+
     def settled_checkpoint(self, outcome, started):
         row = self.publications[-1]
         now = time.monotonic_ns()
-        row.update(outcome=outcome, settled_ns=now, settle_ns=now-started)
+        row.update(outcome=outcome, settle_start_ns=started, settled_ns=now, settle_ns=now-started,
+                   export_bytes=self.counters["export_written_bytes"]-self._export_base,
+                   counters=self._checkpoint_changes())
         self._checkpoint_progress(outcome, (row["generation"], row["start_ns"]))
 
     def _checkpoint_progress(self, phase, checkpoint=None):

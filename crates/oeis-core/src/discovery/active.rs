@@ -168,6 +168,10 @@ pub(super) struct OfferChecks {
 }
 
 impl OfferChecks {
+    pub fn capacity(&self) -> (usize, usize) {
+        (self.verified.len(), MAX_OFFER_CHECKS)
+    }
+
     pub fn begin(&mut self) {
         self.counts = Some([0; 2]);
     }

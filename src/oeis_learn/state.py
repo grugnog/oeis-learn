@@ -7,8 +7,10 @@ import pickle
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
+import threading
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -16,8 +18,10 @@ from pathlib import Path
 
 import torch
 
+from . import checkpoint_staging
 from . import _native, checkpoint_cleanup, checkpoint_pages, checkpoint_reports, qualification
 from .archive_reader import require_current
+from .evidence_scratch import publish as publish_marker
 from .learning import compact_model, compact_weights_digest
 from .tested import encode
 from .timing import CoordinatorTiming
@@ -27,6 +31,7 @@ from .timing import CoordinatorTiming
 # writes, which a directory timestamp alone cannot detect. Bound that work
 # independently of a backlog left by an interrupted publication.
 CLEANUP_BATCH = 32
+ORPHAN_BATCH = 65536
 
 
 def check_model_receipt(model, expected, weight_digest):
@@ -150,6 +155,21 @@ def _unchanged(files):
     return all(_observed(p) == stamp for p, stamp in files.items())
 
 
+def _read_marker(path):
+    """Return the identity of the descriptor that supplied the authenticated bytes."""
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise ValueError("indirect recovery marker")
+    stamp = _stamp(before)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if _stamp(os.fstat(stream.fileno())) != stamp:
+            raise ValueError("changed recovery marker")
+        raw = stream.read()
+        if _stamp(os.fstat(stream.fileno())) != stamp or _observed(path) != stamp:
+            raise ValueError("changed recovery marker")
+    return raw, stamp
+
+
 def metadata_seal(row):
     """Bind the verified logical publication to the exact frozen SQL image.
 
@@ -180,6 +200,9 @@ class RecoveryPoints:
         self.range_fault = lambda point: None
         # A rejected head still reserves its number, but cannot be the parent.
         self.head = None
+        self.closed = False
+        self.owner = threading.current_thread()
+        self.writer = None
         self.rejected = []
         self.evidence = None
         from .publication import CheckpointSeals
@@ -187,6 +210,8 @@ class RecoveryPoints:
         self._validated = {}
         self._writer_digests = {}
         self._verified_scores = {}
+        self._verified_images = {}
+        self._deferred = {}
         self.pending = None
         self._failed = False
         self._frozen_learner = None
@@ -194,6 +219,26 @@ class RecoveryPoints:
         self._marker_names = None
         self._template_proof = None
         self._template_census = None
+
+    def check_owner(self):
+        if threading.current_thread() is not self.owner:
+            raise RuntimeError("only the checkpoint owner can publish or close")
+
+    def check_writer(self):
+        self.check_owner()
+        if self.closed or self.writer is None:
+            raise RuntimeError("no checkpoint writer")
+        self.writer.check_writer()
+
+    def cancel(self):
+        self.check_owner()
+        if self.pending is not None:
+            self._failed = True
+            pending, self.pending = self.pending, None
+            pending.future.cancel()
+            # The executor is last on the stack. Join it before dropping the
+            # shared pin or stage, without observing or publishing its result.
+            pending.assets.close()
 
     @staticmethod
     def digest(path):
@@ -272,22 +317,26 @@ class RecoveryPoints:
 
     def initialized(self):
         """Establish a durable first-start cut under the publisher lock."""
-        if not self.has_publication():
+        published = self.has_publication()
+        if not published:
             if self._watermark() is None:
                 self._remember(0)
-            return False
-        latest = int(self._records()[0].name[:16])
-        if latest > (self._watermark() or 0):
-            self._remember(latest)
-        self._sweep_restore()
+            if not self.root.exists():
+                return False
+        else:
+            latest = int(self._records()[0].name[:16])
+            if latest > (self._watermark() or 0):
+                self._remember(latest)
+            self._sweep_restore()
         try:
             with checkpoint_pages.pin(self.root, exclusive=True):
+                checkpoint_staging.sweep(self.root)
                 checkpoint_pages.sweep_scratch(self.root, remove=True)
         except BlockingIOError:
             pass  # A reader may still be materializing one of these images.
         except (OSError, ValueError) as error:
             print(f"Recovery scratch cleanup deferred ({error})", file=sys.stderr)
-        return True
+        return published
 
     def _sweep_restore(self):
         directory = self.root.parent
@@ -322,6 +371,8 @@ class RecoveryPoints:
         return max(self._watermark() or 0, int(records[0].name[:16]) if records else 0) + 1
 
     def _records(self, *, strict=False, refresh=False):
+        if not strict and not refresh and getattr(self, "_checking", None) is not None:
+            return list(self._checking)
         if self.root.is_symlink():
             raise ValueError("indirect recovery directory")
         try:
@@ -442,7 +493,7 @@ class RecoveryPoints:
         # Repair a missing or damaged alternate only from verified bytes.
         if pending is None:
             pending = staging / "replica"
-            with source.open("rb") as reader, pending.open("xb") as writer:
+            with source.open("rb") as reader, checkpoint_staging.create(pending) as writer:
                 shutil.copyfileobj(reader, writer, 1 << 20)
                 if self.timing.enabled:
                     self.timing.counters["bundle_written_bytes"] += writer.tell()
@@ -469,13 +520,25 @@ class RecoveryPoints:
             raise ValueError("missing recovery configuration or membership roots")
 
     def save(self, db, manifest, bundle, *, summary=None, reuse_learner=False, background=False):
+        self.check_owner()
+        if self.writer is None:
+            # Standalone publishers have no session to own a pending capture.
+            ensure_durable_directory(self.root.parent)
+            with closing(_native.DiscoveryWriter(self.root.parent)) as writer:
+                self.writer = writer
+                try:
+                    return self.save(db, manifest, bundle, summary=summary, reuse_learner=reuse_learner)
+                finally:
+                    self.writer = None
+        self.check_writer()
         if self.pending or self._failed:
             raise RuntimeError("unresolved checkpoint")
         self._check_inputs(manifest)
         if db.in_transaction:
             raise RuntimeError("cannot checkpoint a partially published slice")
         ensure_durable_directory(self.root)
-        n = self.next_generation()
+        n = self.next_generation(refresh=True)
+        cut = self._records(), _observed(self.receipt), encode(self.head)
         parent = [self.head["generation"], self.head["work"]] if self.head else None
         if n > 1 and not parent:
             raise ValueError("restore the existing checkpoint before saving")
@@ -484,6 +547,8 @@ class RecoveryPoints:
             # Keep all rejected names and reserve their numbers permanently.
             # The marker records why this writer resumed on a different parent.
             reasons = dict(self.rejected)
+            if n-1 not in reasons:
+                raise ValueError("changed generation since recovery")
             if n > parent[0] + 1_000_000:
                 raise ValueError("implausible missing generation range, repair the publication")
             record["rejected"] = [[g, reasons.get(g, "missing recovery marker")]
@@ -509,9 +574,9 @@ class RecoveryPoints:
         if model is not None and model["version"] != version:
             raise ValueError("learner version differs from checkpoint")
         with ExitStack() as assets, ExitStack() as stack:
-            staging = Path(assets.enter_context(tempfile.TemporaryDirectory(dir=self.root)))
-            split = self.split or self.head and "ranges" in self.head
             assets.enter_context(checkpoint_pages.pin(self.root))
+            staging = assets.enter_context(checkpoint_staging.directory(self.root))
+            split = self.split or self.head and "ranges" in self.head
             stack.enter_context(verified_files(timing=self.timing, previous=self._writer_digests))
             if self.evidence is not None or self.head and "evidence" in self.head:
                 from .evidence_snapshots import pair
@@ -552,6 +617,8 @@ class RecoveryPoints:
             else:
                 path = staging / "learner"
                 with self.timing.span("serialize_bundle"):
+                    with checkpoint_staging.create(path):
+                        pass
                     torch.save(bundle, path)
                 if self.timing.enabled:
                     self.timing.counters["bundle_written_bytes"] += path.stat().st_size
@@ -574,15 +641,19 @@ class RecoveryPoints:
                 marker, raw, name = self._prepare(db, token, staging, record)
                 current, _, previous = _reads.get()
                 try:
-                    self.pending = PendingCheckpoint(self, marker, raw, name, assets.pop_all(),
+                    self.pending = PendingCheckpoint(self, marker, raw, name, cut, assets.pop_all(),
                                                      {**previous, **current})
                 except BaseException:
                     self._failed = True
                     raise
                 return None
-            dependencies, retire = self._check_pair(record, staging, split)
+            self._checking = cut[0]
+            try:
+                dependencies, retire = self._check_pair(record, staging, split)
+            finally:
+                self._checking = None
             marker, raw, name = self._prepare(db, token, staging, record)
-            self._commit(marker, raw, name, dependencies, split)
+            self._commit(marker, raw, name, cut, dependencies, split)
         self._reclaim(record, dependencies, retire)
         return record
 
@@ -618,23 +689,27 @@ class RecoveryPoints:
         marker = staging / "commit"
         raw = json.dumps(record, allow_nan=False, sort_keys=True).encode()
         name = db.prepare_marker(token, marker, raw)
-        return marker, raw, name
+        return (marker, _observed(marker)), raw, name
 
-    def _commit(self, marker, raw, name, dependencies, split=False):
+    def _commit(self, prepared, raw, name, cut, dependencies, split=False):
+        marker, identity = prepared
         n = int(name[:16])
         with self.timing.span("commit_generation"):
             self.range_fault("before_marker")
             fsync_directory(self.root)
             if split:
                 self.range_fault("marker_synced")
-            if (marker.is_symlink() or marker.stat().st_nlink != 1 or marker.read_bytes() != raw
+            if (_read_marker(marker) != (raw, identity)
                     or name != f"{n:016d}-{hashlib.sha256(raw).hexdigest()}.commit"):
                 raise ValueError("changed private checkpoint marker")
-            if self.pending is not None and (self.next_generation(refresh=True) != n
-                                             or self._records() != self.pending.markers):
+            if (self.next_generation(refresh=True) != n
+                    or (self._records(), _observed(self.receipt), encode(self.head)) != cut):
                 raise ValueError("changed generation before publication")
             if not _unchanged(dependencies):
                 raise ValueError("changed verified checkpoint before publication")
+            self.check_writer()
+            if _observed(marker) != identity:
+                raise ValueError("changed private checkpoint marker")
             if n == 1:
                 # Consume the first-start proof in the very same rename
                 # that publishes the first commit. A crash just afterwards
@@ -642,13 +717,19 @@ class RecoveryPoints:
                 os.replace(marker, self.receipt)
                 fsync_directory(self.root.parent)
                 marker = self.receipt
-            os.replace(marker, self.root / name)
+                first, moved = _read_marker(marker)
+                if first != raw or moved[:2] != identity[:2]:
+                    raise ValueError("changed first recovery marker")
+            if os.path.lexists(self.root / name):
+                raise ValueError("changed generation before publication")
+            publish_marker(marker, self.root / name)
             self._marker_names = None
             fsync_directory(self.root)
             self._remember(n)
             fsync_directory(self.root)
         # Retain the immutable JSON representation. The live writer
         # can own tuples or reuse mutable parts of the submitted report.
+        self.timing.committed(n)
         self.head = json.loads(raw)
         self._remember_validation(self.head)
 
@@ -658,18 +739,23 @@ class RecoveryPoints:
         if retire:
             try:
                 with self.timing.span("retire"), checkpoint_pages.pin(self.root, exclusive=True):
-                    history = self.history()
+                    self.check_writer()
+                    history = self.history(dependencies)
                     if any(self.forked(row) for _, row in history):
                         raise ValueError("fallback history requires explicit complete cleanup")
                     if history[-1][1] != record or not _unchanged(dependencies):
                         raise ValueError("changed recovery pair")
-                    self._pin_scores(history, retire, dependencies)
+                    from .recovery_inventory import pin_history
+                    with verified_files(timing=self.timing):
+                        pin_history(self, history, retire, dependencies)
+                        self._pin_scores(history, retire, dependencies)
                     self._retire(history, retire, dependencies=dependencies)
             except self._damaged as exc:
-                checkpoint_pages.account_originals(self.timing, retire, "checkpoint_deferred_bytes")
+                self._defer(retire, "reader" if isinstance(exc, BlockingIOError) else "inventory")
                 print(f"Checkpoint cleanup deferred ({exc})", file=sys.stderr)
 
     def settle(self, *, wait):
+        self.check_owner()
         if self._failed:
             raise RuntimeError("checkpoint verification failed, restart from a verified save")
         pending = self.pending
@@ -750,12 +836,14 @@ class RecoveryPoints:
         selected = [p for p in markers if int(p.name[:16]) == generation]
         if len(selected) != 1:
             raise ValueError("missing or ambiguous fallback marker")
+        if dependencies is not None:
+            dependencies[selected[0]] = _observed(selected[0])
         row = self._marker(selected[0])
         if self._validated[generation] != hashlib.sha256(encode(row)).digest():
             raise ValueError("changed fallback checkpoint")
         if dependencies is not None:
             self._pin_inputs(row, dependencies)
-            for path in [selected[0], self.learner_path(row), *self.work_paths(row)]:
+            for path in [self.learner_path(row), *self.work_paths(row)]:
                 dependencies[path] = _stamp(path.lstat())
         if require_learner:
             path = self.learner_path(row)
@@ -771,6 +859,33 @@ class RecoveryPoints:
                         recheck(reader, dependencies)
         return row
 
+    def _defer(self, paths, reason):
+        if not self.timing.enabled:
+            return
+        fresh = set(paths) - self._deferred.keys()
+        for path in fresh.copy():
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                fresh.remove(path)
+            except OSError:
+                pass
+        self._deferred.update(dict.fromkeys(fresh, reason))
+        self.timing.counters["checkpoint_defer_" + reason] += len(fresh)
+        checkpoint_pages.account_originals(self.timing, fresh, "checkpoint_deferred_bytes")
+        self._account_debt()
+
+    def _account_debt(self):
+        if self.timing.enabled:
+            for path in list(self._deferred):
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    del self._deferred[path]
+                except OSError:
+                    pass
+            checkpoint_pages.account_originals(self.timing, self._deferred, "checkpoint_outstanding_bytes", gauge=True)
+
     def _compact(self, record, staging):
         """Prepare replacements, retaining two verified standalone pairs."""
         candidates = []
@@ -778,6 +893,17 @@ class RecoveryPoints:
             return {}
         try:
             generation, work = self.head["parent"]
+            # Identify superseded originals before proving their contents.
+            # A failed proof is a reason to retain them, never to lose the cost.
+            if work not in (self.head["work"], record["work"]):
+                candidates.extend((self.root / work, self.root / (work + ".replica")))
+            if self.timing.enabled:
+                old = next((p for p in self._records() if int(p.name[:16]) == generation), None)
+                if old is not None:
+                    row = self._marker(old)
+                    if ("compact_weights_sha256" in row and self.learner_path(row) not in
+                            (self.learner_path(self.head), self.learner_path(record))):
+                        candidates.append(self.learner_path(row))
             with self.timing.span("verify_prior"):
                 prior = self._retained_pair(generation, require_learner=False)
             if prior["work"] != work:
@@ -786,6 +912,7 @@ class RecoveryPoints:
             # reclamation on it to an explicit complete cleanup walk.
             if self.forked(record) or self.forked(self.head):
                 raise ValueError("fallback history requires explicit complete cleanup")
+            candidates.clear()
             if "ranges" not in prior and work not in (self.head["work"], record["work"]):
                 path = self.work_path(prior)
                 if path.is_file():
@@ -799,6 +926,7 @@ class RecoveryPoints:
                     # Leave all PyTorch serialization to the coordinator.
                     self._score_export = prior
         except self._damaged as exc:
+            self._defer(candidates, "proof")
             print(f"Kept historical checkpoint assets ({exc})", file=sys.stderr)
             return {}
         return self._pack_originals(prior, staging, candidates, {})
@@ -809,8 +937,11 @@ class RecoveryPoints:
             for path in candidates:
                 retire[path] = self._replacement(prior, path, staging)
         except self._damaged as exc:
+            affected = set(candidates).union(retire)
+            if self._score_export:
+                affected.add(self.learner_path(self._score_export))
             self._score_export = None
-            checkpoint_pages.account_originals(self.timing, set(candidates).union(retire), "checkpoint_deferred_bytes")
+            self._defer(affected, "replacement")
             print(f"Kept historical checkpoint assets ({exc})", file=sys.stderr)
             return {}
         return retire
@@ -838,7 +969,7 @@ class RecoveryPoints:
             pending = staging / "scoring"
             with self.timing.span("export_model"):
                 compact = compact_model(model, dict(model_version=model["version"]))
-                with pending.open("xb") as stream:
+                with checkpoint_staging.create(pending) as stream:
                     torch.save(compact, stream)
                     stream.flush()
                     os.fsync(stream.fileno())
@@ -977,12 +1108,13 @@ class RecoveryPoints:
                     return observer.saved_membership, observer.template_count, observer.template_sum
 
     def _marker(self, path):
-        if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
-            raise ValueError("indirect recovery marker")
-        raw = path.read_bytes()
+        raw, stamp = _read_marker(path)
         if hashlib.sha256(raw).hexdigest() != path.stem[17:]:
             raise ValueError("commit digest")
-        return self._parse_marker(raw, int(path.stem[:16]))
+        row = self._parse_marker(raw, int(path.stem[:16]))
+        if _observed(path) != stamp:
+            raise ValueError("changed recovery marker")
+        return row
 
     def _parse_marker(self, raw, generation):
         row = json.loads(raw)
@@ -1012,7 +1144,7 @@ class RecoveryPoints:
             raise ValueError("indirect recovery work")
         return [work] if work.is_file() else list(checkpoint_pages.segments(work))
 
-    def history(self):
+    def history(self, dependencies=None):
         """Complete physical inventory in publication order, including repaired forks.
 
         Generation numbers are never reused. A fallback's child names its
@@ -1027,6 +1159,8 @@ class RecoveryPoints:
             raise ValueError("incomplete recovery inventory, repair missing or duplicate markers from backup")
         rows = []
         for n, marker in enumerate(reversed(markers), 1):
+            if dependencies is not None:
+                dependencies.setdefault(marker, _observed(marker))
             row = self._marker(marker)
             parent = row.get("parent")
             if (row["generation"] != n or n == 1 and parent is not None
@@ -1110,11 +1244,20 @@ class RecoveryPoints:
         try:
             for path, assets in pending.items():
                 self.range_fault("before_unlink")
+                if self.writer is not None:
+                    self.check_writer()
                 if dependencies and not _unchanged(dependencies):
                     raise ValueError("changed recovery pair before retirement")
                 if any(_stamp(item.lstat()) != stamp for item, stamp in assets.items()):
                     raise ValueError("changed recovery replacement")
-                self._unlink(path, assets[path], report)
+                info = path.lstat()
+                try:
+                    self._unlink(path, assets[path], report)
+                finally:
+                    if self.timing.enabled and _observed(path) is None:
+                        self.timing.counters["checkpoint_reclaimed_bytes"] += info.st_size
+                        self.timing.counters["checkpoint_reclaimed_allocated_bytes"] += info.st_blocks*512
+                        self._deferred.pop(path, None)
         finally:
             fsync_directory(self.root)
 
@@ -1241,11 +1384,23 @@ class RecoveryPoints:
         """Inspect deferred work, or retry only positively owned retirements."""
         from .recovery_inventory import Purpose, census, walk
 
+        if self.closed and apply:
+            # A retained reader is not a former writer's authority. Obtain
+            # a new stopped-source pin before starting a maintenance session.
+            from .archive_reader import stopped
+            from .migration_io import locked_directory
+            with stopped(self.root.parent, current=True), locked_directory(self.root.parent):
+                return RecoveryPoints(self.root.parent, timing=self.timing).cleanup_report(apply=True)
+        if self.writer is not None and apply:
+            self.check_writer()
+
         report = checkpoint_cleanup.start(apply=apply)
         keep, reclaimable, pending = set(), {}, {}
         before = None
         try:
             with checkpoint_pages.pin(self.root, exclusive=True), verified_files(timing=self.timing):
+                if apply:
+                    checkpoint_staging.sweep(self.root)
                 cut = walk(self, Purpose.RETIREMENT if apply else Purpose.INSPECTION)
                 report["evidence_check"] = "full" if apply else "replica hashes, no Parquet payload audit"
                 history, keep = cut.history, cut.paths
@@ -1256,16 +1411,22 @@ class RecoveryPoints:
                         self._pin_inputs(row, prompts)
                 checkpoint_cleanup.observe_history(report, self, history)
                 candidates = {}
+                reserved = set()
                 for row, path in self._candidates(history):
+                    if path == self.work_path(row):
+                        reserved.add(row["work"])
                     stamp = checkpoint_pages.owned(path)
                     if not stamp:
-                        keep.discard(path)
+                        keep.add(path)
+                        if "missing retirement ownership" not in report["retained"]:
+                            report["retained"].append("missing retirement ownership")
+                            if apply:
+                                report["status"] = "deferred"
+                                report["reasons"].append("Verified original retained without ownership attributes.")
                         continue
                     candidates[path] = row, stamp
                 # These packs may be partially installed. The exact retry
                 # must finish them before either source can be retired.
-                reserved = {row["work"] for path, (row, _) in candidates.items()
-                            if path == self.work_path(row)}
                 transactions = {}
                 orphans = checkpoint_pages.orphans(self.root, keep, reserved=reserved,
                                                     directories=transactions)
@@ -1277,12 +1438,14 @@ class RecoveryPoints:
                 report["expected_allocated_bytes"] = before["allocation_by_role"].get("reclaimable", 0)
                 report["inventory_complete"] = True
                 if apply:
-                    with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                    with checkpoint_staging.directory(self.root) as tmp:
                         for path, (row, stamp) in candidates.items():
                             if len(pending) >= CLEANUP_BATCH:
                                 break
                             if stamp != _stamp(path.lstat()):
                                 raise ValueError("changed retirement candidate")
+                            if path == self.work_path(row):
+                                checkpoint_pages.repair_partial(path, keep, lambda p, st: self._unlink(p, st, report))
                             pending[path] = self._replacement(row, path, Path(tmp))
                             keep.update(pending[path])
                             # A completed replacement can borrow a range
@@ -1302,14 +1465,27 @@ class RecoveryPoints:
                     self._retire(history, pending, report, dependencies=prompts)
                     changed = set()
                     try:
-                        for path, stamp in orphans.items():
-                            if report["removed_files"] >= CLEANUP_BATCH:
+                        # The pin excludes legitimate publishers. Check the large
+                        # immutable shard set at both boundaries and the small
+                        # current cut and each target before every unlink.
+                        critical = {p: guard[p] for marker, row in history
+                                    if row["generation"] in self._recent(history)
+                                    for p in (marker, self.learner_path(row), self.work_path(row)) if p in guard}
+                        removed = 0
+                        if not _unchanged(prompts):
+                            raise ValueError("changed recovery dependency during cleanup")
+                        for group in checkpoint_pages.orphan_groups(self.root, orphans):
+                            if removed and removed + len(group) > ORPHAN_BATCH:
                                 break
-                            if not _unchanged(prompts):
-                                raise ValueError("changed recovery dependency during cleanup")
-                            checkpoint_pages.check_orphan_parent(path.parent, transactions)
-                            changed.add(path.parent)
-                            self._unlink(path, stamp, report)
+                            for path in group:
+                                if not _unchanged(critical):
+                                    raise ValueError("changed recovery dependency during cleanup")
+                                checkpoint_pages.check_orphan_parent(path.parent, transactions)
+                                changed.add(path.parent)
+                                self._unlink(path, orphans[path], report)
+                                removed += 1
+                        if not _unchanged(prompts):
+                            raise ValueError("changed recovery dependency during cleanup")
                     finally:
                         for directory in changed:
                             fsync_directory(directory)
@@ -1318,6 +1494,7 @@ class RecoveryPoints:
             report["status"] = "deferred"
             report["reasons"].append("reader or publisher holds a pin" if isinstance(exc, BlockingIOError)
                                      else f"{exc}. Repair the exact damaged assets from backup before retrying.")
+        self._account_debt()
         return checkpoint_cleanup.finish(report, self.root.parent, before, keep, reclaimable, apply=apply)
 
     def cleanup(self):
@@ -1394,12 +1571,12 @@ class RecoveryPoints:
         elif saved is not None and "summary" in saved:
             with self.timing.span("verify_training"):
                 publisher.verified_templates = self._check_training(db, row, saved, projection, template_proof=proof)
-            if proof is not None:
-                publisher.verified_template_census = proof[-1]
-                if self.timing.enabled:
-                    keys, logical = proof[-1]
-                    self.timing.counters["verified_template_keys"] += keys
-                    self.timing.counters["verified_template_logical_bytes"] += logical
+        if proof is not None:
+            publisher.verified_template_census = proof[-1]
+            if self.timing.enabled:
+                keys, logical = proof[-1]
+                self.timing.counters["verified_template_keys"] += keys
+                self.timing.counters["verified_template_logical_bytes"] += logical
         return publisher
 
     def _metadata(self, db, row, require_learner):
@@ -1589,6 +1766,7 @@ class RecoveryPoints:
         self.seals = CheckpointSeals(self.timing)
         self._writer_digests.clear()
         self._verified_scores.clear()
+        self._verified_images.clear()
         self._template_proof = None
         self._template_census = None
         with (verified_files(timing=self.timing, previous=self._writer_digests),

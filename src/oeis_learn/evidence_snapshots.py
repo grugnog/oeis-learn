@@ -11,6 +11,7 @@ import stat
 import tempfile
 import time
 
+from . import checkpoint_staging
 from . import _native, checkpoint_pages, evidence_store as store, state
 from .migration_io import locked_directory, write_marker
 from .tested import encode
@@ -104,7 +105,7 @@ def _copy(source, paths, report, tmp, *, timing=None):
             raise ValueError("unowned conflicting evidence replica")
         part = tmp/"part"
         origin = source[name][0] if isinstance(source, dict) else source/name
-        with origin.open("rb") as src, part.open("xb") as dst:
+        with origin.open("rb") as src, checkpoint_staging.create(part) as dst:
             shutil.copyfileobj(src, dst)
             checkpoint_pages.claim(part, path, digest)
             dst.flush()

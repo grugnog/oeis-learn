@@ -250,12 +250,12 @@ def helper_clock(slots=()):
 
 
 def execute(base, mode="paced", *, depth=0, duration=None, audit=False, waves=None, held_out=False,
-            accelerator="cpu", diagnostic=False):
+            accelerator="cpu", diagnostic=False, periodic=False):
     from fixtures.drivers import drain_run
     from oeis_learn.run import Run
 
     if waves is not None:
-        return sustained(base, mode, depth, duration, waves, held_out, accelerator, diagnostic)
+        return sustained(base, mode, depth, duration, waves, held_out, accelerator, diagnostic, periodic)
     root, requests = coordinator_inputs(base, "mixed")
     state = base / "state"
     schedule = [(0, 8), (.5, 16), (1., 24), (1.5, 32), (2., 64), (2., 88), (2.01, 97),
@@ -746,7 +746,7 @@ def restore_identity(run):
                     run.writer.version, a.publisher.verify(), run.learning_rng.getstate()])
 
 
-def sustained(base, mode, depth, duration, waves, held_out, accelerator, diagnostic):
+def sustained(base, mode, depth, duration, waves, held_out, accelerator, diagnostic, periodic=False):
     from fixtures.drivers import drain_run
     from fixtures.storage_oracle import digest
     from oeis_learn.run import Run
@@ -759,7 +759,7 @@ def sustained(base, mode, depth, duration, waves, held_out, accelerator, diagnos
     saves_at = [waves//3, 2*waves//3]
     trace = Trace()
     flow, queue, pauses, save_ids = [], [], [], []
-    routine_windows = []
+    routine_windows, settlements = [], []
     prepare_ns = time.monotonic_ns()-preparation
     start_open = time.monotonic()
     with Run(root, state, accelerator, **options) as run:
@@ -800,6 +800,23 @@ def sustained(base, mode, depth, duration, waves, held_out, accelerator, diagnos
         if diagnostic:
             from fixtures.storage_trace import GroupTrace
             timing = GroupTrace(run)
+        if periodic:
+            settle = run.settle_checkpoint
+            def settle_cut(*, wait=True):
+                pending = archive.points.pending
+                if pending is None:
+                    return settle(wait=wait)
+                before = time.monotonic()
+                result = settle(wait=wait)
+                if archive.points.pending is None:
+                    after = time.monotonic()
+                    if archive.generation != pending.generation or settlements[-1] is not None:
+                        raise ValueError("unbound settlement")
+                    settlements[-1] = [before-start, after-start]
+                    pauses[-1] += after-before
+                    save_ids.append(archive.generation)
+                return result
+            run.settle_checkpoint = settle_cut
         with timing as detail:
             worker_start = helper_clock(run.workers.slots)
             cpu, start = time.process_time(), time.monotonic()
@@ -831,13 +848,24 @@ def sustained(base, mode, depth, duration, waves, held_out, accelerator, diagnos
                 if detail:
                     detail.end(n, start, trace, queue[-1])
                 if n in saves_at:
+                    if periodic:
+                        run.settle_checkpoint()  # Charge backpressure to the prior capture.
+                        run.last_save = run.clock()-3601
                     before = time.monotonic()
-                    run.save()
+                    if periodic:
+                        if not run.maybe_save():
+                            raise ValueError("missing due save")
+                    else:
+                        run.save()
                     after = time.monotonic()
                     routine_windows.append([before-start, after-start])
+                    settlements.append(None)
                     pauses.append(after-before)
-                    save_ids.append(archive.generation)
+                    if not periodic or archive.points.pending is None:
+                        save_ids.append(archive.generation)
                     routine_version = run.writer.version
+            if periodic:
+                run.settle_checkpoint()
         final_start = time.monotonic()
     stop, spent = time.monotonic(), time.process_time()
     worker_stop = helper_clock()
@@ -895,7 +923,7 @@ def sustained(base, mode, depth, duration, waves, held_out, accelerator, diagnos
                 save_ns=[round(p*1e9) for p in pauses], routine=round(pauses[0]*1e9)/1e9,
                 final=round(pauses[-1]*1e9)/1e9, cleanup=stop-final_start, stop=stop-final_start,
                 restore=restore, clock_resolution=time.get_clock_info("monotonic").resolution,
-                queue=queue, duration=duration, thirds=parts, cutoff=at_cut, routine_windows=routine_windows,
+                queue=queue, duration=duration, thirds=parts, cutoff=at_cut, routine_windows=routine_windows, settlement_windows=settlements,
                 completions=completions(trace.points, start),
                 demand_exhausted=bool(duration and at_cut["completed"] == waves),
                 drain=wall-duration if duration else shutdown["drain_seconds"],
@@ -1077,6 +1105,7 @@ def arrival_control(base, catalog, *, pages, period):
                 waited += time.monotonic_ns()-now
             run.batch()
             if run.maybe_save():
+                run.settle_checkpoint()
                 saves.append(run.archive.generation)
         active_end = time.monotonic_ns()
         while not run.drain_step():

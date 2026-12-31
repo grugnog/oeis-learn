@@ -1,30 +1,72 @@
 //! The live writer has a new identity on every open, including a rollback
 //! to a previously used durable lease number. The lock spans recovery and save.
-use rustix::fs::{flock, FlockOperation};
+use rustix::fs::{flock, FlockOperation, OFlags};
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
 #[cfg_attr(feature = "pyo3", pyo3::pyclass(name = "DiscoveryWriter"))]
 pub struct Writer {
-    lock: Option<File>,
+    lock: Option<(File, File, File)>,
+    root: PathBuf,
     pub incarnation: u128,
     sequence: u64,
 }
 
 impl Writer {
     pub fn open(root: &Path) -> io::Result<Self> {
-        let lock = File::options()
-            .create(true)
-            .append(true)
-            .read(true)
-            .open(root.join("publisher.lock"))?;
-        flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
-        Ok(Self {
-            lock: Some(lock),
+        // A replaced lock pathname must not admit a second writer into the
+        // directory while the first one is still using its live database.
+        let directory = File::open(root)?;
+        // Review mailboxes also take a shared directory lock. A separate
+        // live-only guard survives replacement of either lock file alone.
+        flock(&directory, FlockOperation::NonBlockingLockShared)?;
+        let acquire = |name| -> io::Result<File> {
+            let file = File::options()
+                .create(true)
+                .append(true)
+                .read(true)
+                .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+                .open(root.join(name))?;
+            flock(&file, FlockOperation::NonBlockingLockExclusive)?;
+            Ok(file)
+        };
+        let lock = acquire("publisher.lock")?;
+        let guard = acquire("publisher.guard")?;
+        let writer = Self {
+            lock: Some((lock, guard, directory)),
+            root: root.to_owned(),
             incarnation: rand::random(),
             sequence: 0,
-        })
+        };
+        writer.check()?;
+        Ok(writer)
+    }
+    pub fn check(&self) -> io::Result<()> {
+        let (lock, guard, directory) = self
+            .lock
+            .as_ref()
+            .ok_or_else(|| io::Error::other("closed discovery writer"))?;
+        let matches = |file: &File, path: &Path| -> io::Result<bool> {
+            let held = file.metadata()?;
+            let current = path.symlink_metadata()?;
+            Ok(held.dev() == current.dev() && held.ino() == current.ino())
+        };
+        let info = lock.metadata()?;
+        if !guard.metadata()?.is_file()
+            || guard.metadata()?.nlink() != 1
+            || !matches(guard, &self.root.join("publisher.guard"))?
+            || !info.is_file()
+            || info.nlink() != 1
+            || !matches(directory, &self.root)?
+            || !matches(lock, &self.root.join("publisher.lock"))?
+        {
+            return Err(io::Error::other(
+                "changed discovery writer lock or directory",
+            ));
+        }
+        Ok(())
     }
     pub fn next_event(&mut self) -> io::Result<u64> {
         if self.lock.is_none() {
@@ -76,6 +118,9 @@ mod bindings {
         #[pyo3(name = "close")]
         fn release(&mut self) {
             self.close();
+        }
+        fn check_writer(&self) -> PyResult<()> {
+            Ok(self.check()?)
         }
         fn advance(
             &mut self,

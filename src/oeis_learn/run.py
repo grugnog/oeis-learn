@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from collections import Counter, deque
-from contextlib import closing, nullcontext, suppress
+from contextlib import ExitStack, closing, nullcontext, suppress
 from itertools import islice
 from pathlib import Path
 from uuid import uuid4
@@ -489,6 +489,7 @@ class Run:
 
     def settle_checkpoint(self, *, wait=True):
         points = self.archive.points
+        points.check_owner()
         if points.pending is None:
             return points.settle(wait=False)
         if not wait and not points.pending.future.done():
@@ -503,7 +504,9 @@ class Run:
             outcome = "complete"
         finally:
             if self.active_start is not None:
-                self.save_stalls += self.clock() - start
+                pause = self.clock() - start
+                self.save_stalls += pause
+                self._settlement_due = pause > 0
             if self.timing.enabled:
                 self.timing.settled_checkpoint(outcome, started)
             if resume:
@@ -511,15 +514,16 @@ class Run:
                 self.timing.heartbeat()
 
     def save(self, *, periodic=False):
+        self.archive.points.check_writer()
         self.settle_checkpoint()
         self.learner.ensure_ready()
         # Release the captured bundle before the next stall deadline starts.
         generation = self.archive.points.next_generation() if self.timing.enabled else self.archive.generation + 1
-        with self.timing.checkpoint(generation):
+        trigger = "exit" if getattr(self, "_finishing", False) else "periodic" if periodic else "explicit"
+        with self.timing.checkpoint(generation, trigger=trigger):
             self._publish_checkpoint(periodic=periodic)
             self.timing.capture_pending = self.archive.points.pending is not None
-        if self.timing.enabled:
-            self.timing.publications[-1]["trigger"] = "exit" if getattr(self, "_finishing", False) else "periodic"
+        self._settlement_due = False
 
     def _publish_checkpoint(self, *, periodic):
         saving = self.clock()
@@ -540,10 +544,13 @@ class Run:
                                 save_stalls=self.save_stalls + end - saving,
                                 active_seconds=self.active_base + end - self.active_start)
                 self.archive.points.clock_at_commit = clock_at_commit
-            if periodic:
-                self.archive.publish(bundle, progress, self.elapsed, background=True)
-            else:
-                self.archive.publish(bundle, progress, self.elapsed)
+            try:
+                if periodic:
+                    self.archive.publish(bundle, progress, self.elapsed, background=True)
+                else:
+                    self.archive.publish(bundle, progress, self.elapsed)
+            finally:
+                self.archive.points.clock_at_commit = None
         self.timeout_receipts.clear()
         self.last_save = self.clock()
         if self.active_start is not None:
@@ -575,32 +582,33 @@ class Run:
         return True
 
     def finish(self, *, saved=False):
+        self.archive.points.check_writer()
         self.learner.ensure_ready()
         # Neither the first save nor a late worker result should rearm the
         # timer while draining, publishing again or reporting the final state.
         self.timing.stop_watchdog()
         self._finishing = True
         started = time.monotonic_ns()
-        self.settle_checkpoint()
-        publication_ns = time.monotonic_ns() - started
-
-        def publish():
-            nonlocal publication_ns
-            before = time.monotonic_ns()
-            self.save()
-            publication_ns += time.monotonic_ns() - before
-
-        if not saved or self.collect_results():
-            publish()
-        # A worker can time out during publication. Stop the watchdogs before deciding
-        # whether the recovery point needs a timeout receipt.
+        # Requeue each unconsumed suffix and apply any watchdog receipts
+        # before the synchronous write. No active timer spans that write.
+        pending = self.archive.points.pending
+        if pending is not None and pending.future.done() and pending.future.exception() is not None:
+            self.settle_checkpoint()
+        changed = self.collect_results()
         results = self.workers.quiesce()
         if results:
             self.accept_results(results)
-            publish()
+        publishing = time.monotonic_ns()
+        self.settle_checkpoint()
+        # A periodic marker is immutable at capture. Persist a final measured
+        # settlement stall even when the deadline coincided with that cut.
+        additional = changed or results or getattr(self, "_settlement_due", False)
+        if not saved or additional:
+            self.save()
+        publication_ns = time.monotonic_ns() - publishing
         self.shutdown_timing = dict(publication_seconds=publication_ns / 1e9,
                                     drain_seconds=(time.monotonic_ns() - started - publication_ns) / 1e9)
-        return bool(results)
+        return bool(results or saved and additional)
 
     def maybe_save(self):
         self.settle_checkpoint(wait=False)
@@ -620,12 +628,15 @@ class Run:
             self.close()
 
     def close(self):
-        self.timing.stop_watchdog()
-        self.archive.attempt_samples.sweep()
-        try:
-            self.workers.close()
-        finally:
-            self.archive.close()
+        self.archive.points.check_owner()
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        with ExitStack() as stack:
+            stack.callback(self.archive.close)
+            stack.callback(self.workers.close)
+            self.timing.stop_watchdog()
+            self.archive.attempt_samples.sweep()
 
     def catalog_pages(self, count, *, wrap=True):
         pages = []

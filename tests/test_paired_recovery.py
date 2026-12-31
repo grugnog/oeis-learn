@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from fixtures.drivers import drain_checks
-from oeis_learn import attribution, cli, matching, rewrite
+from oeis_learn import attribution, cli, matching, rewrite, state
 from oeis_learn.evaluation import CurrentArchive
 
 
@@ -102,7 +102,7 @@ def test_first_save_syncs_state_before_publishing(catalog, tmp_path, monkeypatch
                     session.publish({}, {}, lambda: 0)
             assert not points._records()
         with monkeypatch.context() as patch:
-            patch.setattr(os, "replace", fail)
+            patch.setattr(state, "publish_marker", fail)
             with pytest.raises(OSError, match="before commit"):
                 session.publish({}, {}, lambda: 0)
         assert not points._records()
@@ -457,7 +457,7 @@ def test_rotation_preserves_exact_historical_models(catalog, tmp_path, monkeypat
                     replace(src, dst)
 
                 with monkeypatch.context() as patch:
-                    patch.setattr(os, "replace", interrupt)
+                    patch.setattr(state, "publish_marker", interrupt)
                     with pytest.raises(OSError, match="before commit"):
                         session.publish(bundle, progress, lambda: i)
                 assert all(p.is_file() for p in files)
@@ -1084,7 +1084,7 @@ def test_interrupted_first_save_can_retry(catalog, tmp_path, monkeypatch):
             return replace(src, dst)
 
         with monkeypatch.context() as patch:
-            patch.setattr(os, "replace", fail)
+            patch.setattr(state, "publish_marker", fail)
             with pytest.raises(InterruptedError):
                 session.publish({"first": False}, {}, lambda: 0)
     with CurrentArchive(root, directory) as retry:

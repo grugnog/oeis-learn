@@ -411,3 +411,50 @@ def test_checkpoint_space_allows_for_four_retired_packs(tmp_path, monkeypatch):
     expanded = restart.budget(*args, saves=5)
     assert expanded["additional_bytes"] >= budget["additional_bytes"] + 4 * (2 << 30)
     assert expanded["inodes"] >= budget["inodes"]
+
+
+def test_late_allocation_is_rebased_before_write(tmp_path, monkeypatch):
+    root = tmp_path/"state"
+    root.mkdir()
+    (root/"current.sqlite").write_bytes(bytes(10000))
+    volume = SimpleNamespace(f_bavail=101, f_frsize=1, f_files=500, f_favail=0)
+    monkeypatch.setattr(restart.os, "statvfs", lambda _: volume)
+    budget = dict(reserve_bytes=100, image_bytes=1, after_copy=500, save_inodes=300)
+    with pytest.raises(ValueError, match="space"):
+        restart.before_write(tmp_path, budget, 2, 1)
+    volume.f_favail = 500
+    volume.f_bavail = 2000
+    with pytest.raises(ValueError, match="space"):
+        restart.before_write(tmp_path, budget, 2, 1)
+
+
+def test_final_sample_and_sampler_error_hold_success(protected, monkeypatch):
+    from contextlib import contextmanager
+    monkeypatch.setattr(restart, "inspect_image", lambda *_: None)
+    monkeypatch.setattr(restart.subprocess, "run", lambda *a, **k: None)
+    monkeypatch.setattr(restart, "checked_summary", lambda *a, **k: dict(space=dict(reserve_bytes=500)))
+
+    @contextmanager
+    def monitor(out, result):
+        result["minimum_free_bytes"] = 501
+        yield
+        result["minimum_free_bytes"] = 499
+
+    with monkeypatch.context() as patch:
+        patch.setattr(restart, "monitor", monitor)
+        with pytest.raises(ValueError, match="reserve"):
+            restart.verify(protected, protected.parent, "cpu")
+    first, = protected.parent.glob("oeis-restart.*/restart.json")
+    assert json.loads(first.read_bytes())["status"] == "failed"
+
+    import threading
+    done = threading.Event()
+    def volume(root):
+        if threading.current_thread() is not threading.main_thread():
+            done.set()
+            raise OSError("lost sampler")
+        return SimpleNamespace(f_bavail=500, f_frsize=1)
+    monkeypatch.setattr(restart.os, "statvfs", volume)
+    with pytest.raises(RuntimeError, match="sampler"):
+        with restart.monitor(protected, {}):
+            assert done.wait(10)

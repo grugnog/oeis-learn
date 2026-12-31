@@ -464,6 +464,7 @@ class _ArchiveSession:
         self.points = RecoveryPoints(self.root, timing=timing)
         with ExitStack() as stack:
             self.writer = _native.DiscoveryWriter(self.root)
+            self.points.writer = self.writer
             stack.callback(self.writer.close)
             restore = self._recovering()
             directory = self.root / "prompts"
@@ -515,10 +516,11 @@ class _ArchiveSession:
         return self
 
     def close(self):
+        self.points.check_owner()
         try:
-            if self.points.pending is not None:
-                self.settle_checkpoint(wait=True)
+            self.points.cancel()
         finally:
+            self.points.closed = True
             self._resources.close()
 
     @property

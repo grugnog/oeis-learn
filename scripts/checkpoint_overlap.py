@@ -133,7 +133,7 @@ def delta(current, previous):
 CAUSES = ("worker_loss", "handler_error", "transport_timeout", "solver_wall_timeout")
 STAGE_ERRORS = {f"{stage}.{kind}" for stage in STAGES for kind in ("lost", "failed", "timeout")}
 FAILURE_PHASES = ("before_save", "verification", "settlement", "after_save", "before_shutdown",
-                  "shutdown", "continuation")
+                  "shutdown", "continuation", "restore", "audit", "initial_restore", "initial_audit", "capture")
 ERROR_TYPES = {"AssertionError", "BufferError", "DatabaseError", "FileNotFoundError", "IndexError",
                "IntegrityError", "KeyError", "MemoryError", "OperationalError", "OSError", "OverflowError",
                "RuntimeError", "TimeoutError", "TypeError", "ValueError", "other"}
@@ -158,13 +158,35 @@ def verification_state(future):
     return "failed" if future.exception() is not None else "finished"
 
 
+SQLITE_CODES = {"SQLITE_BUSY", "SQLITE_LOCKED", "SQLITE_FULL", "SQLITE_CORRUPT", "SQLITE_IOERR",
+                "SQLITE_NOTADB", "SQLITE_READONLY", "SQLITE_CANTOPEN"}
+
+
+def sqlite_code(error, detail):
+    name = getattr(error, "sqlite_errorname", "") or ""
+    for code in SQLITE_CODES:
+        if name == code or name.startswith(code+"_") or code in detail:
+            return code
+    for message, code in (("database is locked", "SQLITE_BUSY"), ("database table is locked", "SQLITE_LOCKED"),
+                          ("database or disk is full", "SQLITE_FULL"),
+                          ("database disk image is malformed", "SQLITE_CORRUPT"), ("disk i/o error", "SQLITE_IOERR")):
+        if message in detail.lower():
+            return code
+
+
 def record_failure(root, run, baseline, phase, generation, *, pending=None, error=None, **progress):
     """Report before close waits for pending work. Keep private text on the local terminal."""
-    changes = delta(failure_counts(run), baseline)
+    changes = delta(failure_counts(run), baseline) if run else {}
     changes = {k: n for k, n in changes.items() if n}
     row = dict(phase=phase, generation=generation, verification=verification_state(pending),
-               execution_full=run.execution_full, changes=changes, progress=progress)
-    worker = run.last_worker_failure or {}
+               execution_full=run.execution_full if run else None, changes=changes, progress=progress)
+    if run is not None:
+        try:
+            size, owners, idle = run.archive.worker.executions.occupancy()
+            row["execution_occupancy"] = dict(bytes=size, owners=owners, idle=idle)
+        except Exception:
+            pass  # The cache itself may be unreadable. Preserve the original failure.
+    worker = (run.last_worker_failure or {}) if run else {}
     detail = worker.get("detail", "") if changes.get("handler_error") else ""
     if changes.get("unexpected_worker_failures") and worker.get("cause") != "solver_wall_timeout":
         row["worker_stage"] = worker.get("stage", "unknown")
@@ -176,6 +198,8 @@ def record_failure(root, run, baseline, phase, generation, *, pending=None, erro
         # Evaluation workers send a formatted traceback. Keep its location
         # without exporting paths, source lines, IDs or exception messages.
         detail = detail[-4096:]
+        if code := sqlite_code(error, detail):
+            row["sqlite_error_code"] = code
         frames = re.findall(r'File "[^"]*/oeis_learn/([a-z_0-9]+\.py)", line ([0-9]{1,8})\b', detail)
         if frames:
             row["file"], line = frames[-1]
@@ -188,7 +212,9 @@ def record_failure(root, run, baseline, phase, generation, *, pending=None, erro
     if changes.get("handler_error") and worker.get("detail"):
         print("Worker error", ascii(worker["detail"][-4096:]), file=sys.stderr, flush=True)
     try:
-        base.write(root/"failure.json", row)
+        pending = root/"failure.next"
+        base.write(pending, row)
+        os.replace(pending, root/"failure.json")
     except OSError as write_error:
         # A full volume can be the original cause. Preserve the stop and its traceback.
         print("Cannot write checkpoint diagnostics", type(write_error).__name__, file=sys.stderr, flush=True)
@@ -201,15 +227,19 @@ def read_failure(root):
         row = json.loads(base.read(root/"failure.json", 4096))
         if (not isinstance(row, dict) or row.keys() - {"phase", "generation", "verification", "execution_full",
                                                        "changes", "progress", "worker_stage", "exception",
-                                                       "file", "line"}
+                                                       "file", "line", "execution_occupancy", "sqlite_error_code"}
                 or row["phase"] not in FAILURE_PHASES
                 or row["verification"] not in ("idle", "pending", "cancelled", "failed", "finished")
                 or row.get("worker_stage", "unknown") not in (*STAGES, "solver_fit", "unknown")
                 or row.get("exception", "other") not in ERROR_TYPES
                 or ("file" in row) != ("line" in row)
                 or "file" in row and row["file"] not in {p.name for p in (REPO/"src/oeis_learn").glob("*.py")}
-                or type(row["execution_full"]) is not bool):
+                or "sqlite_error_code" in row and row["sqlite_error_code"] not in SQLITE_CODES
+                or type(row["execution_full"]) is not bool and not (
+                    row["execution_full"] is None and row["phase"] in ("restore", "initial_restore"))):
             return None
+        if "execution_occupancy" in row:
+            numeric(row["execution_occupancy"], ("bytes", "owners", "idle"))
         numeric({"generation": row["generation"], "line": row.get("line", 0)}, {"generation", "line"})
         numeric(row["changes"], (), {*CAUSES, *STAGE_ERRORS, "source_errors", "unexpected_worker_failures"})
         numeric(row["progress"], (), {*STAGES, "optimizer_steps", "examples", "pages", "solver_timeouts",
@@ -225,7 +255,7 @@ WORKLOAD = {"fast_workers", "solver_workers", "check_workers", "worker_budget", 
 
 
 def workload(run):
-    """Snapshot sizing and backlog once at the end of an activity window."""
+    """Sample sizing and backlog, independently of the last credited batch."""
     scaler = run.worker_scaler
     return dict(fast_workers=run.fast_workers, solver_workers=run.solver_workers, check_workers=run.check_workers,
                 worker_budget=scaler.budget, sizing_settled=int(scaler.settled),
@@ -234,7 +264,7 @@ def workload(run):
                 **{stage+"_depth": run.workers.depth(stage) for stage in STAGES})
 
 
-def train(run, root, reserve, *, seconds=0, pending=None, phase="before_save", generation=None, save_ns=0):
+def train(run, root, reserve, *, seconds=0, pending=None, phase="before_save", generation=None, save_ns=0, boundary=None):
     """Only count entire batches observed while the verifier was still running."""
     failures = health(run)
     counts = failure_counts(run)
@@ -243,6 +273,9 @@ def train(run, root, reserve, *, seconds=0, pending=None, phase="before_save", g
     gauges = {}
     batches = longest = 0
     start = end = sampled = time.monotonic_ns()
+    idle = base.limit("IDLE", 1800)*10**9
+    maximum = base.limit("MAX", 21600)*10**9
+    learned = worked = start
     begin_cpu = cpu = time.process_time_ns()
     due, log = start, start + 30_000_000_000
 
@@ -261,7 +294,8 @@ def train(run, root, reserve, *, seconds=0, pending=None, phase="before_save", g
             due = end + 1_000_000_000
         if end >= log:
             print(f"Training {batches} batches, {last['optimizer_steps']-initial['optimizer_steps']} updates "
-                  f"in {(end-start)/1e9:.0f}s, verifying={pending is not None}", flush=True)
+                  f"in {(end-start)/1e9:.0f}s, verifying={verification_state(pending)}, "
+                  f"worker idle {(end-worked)/1e9:.0f}s, learner idle {(end-learned)/1e9:.0f}s", flush=True)
             log = end + 30_000_000_000
         batch = time.monotonic_ns()
         try:
@@ -281,7 +315,12 @@ def train(run, root, reserve, *, seconds=0, pending=None, phase="before_save", g
         # batch or its settlement stall to concurrent training.
         if pending is not None and pending.done():
             break
-        last = activity(run)
+        current = activity(run)
+        if current["optimizer_steps"] > last["optimizer_steps"]:
+            learned = finished
+        if any(current[k] > last[k] for k in STAGES):
+            worked = finished
+        last = current
         end, cpu = finished, spent
         longest = max(longest, end-batch)
         batches += 1
@@ -289,12 +328,23 @@ def train(run, root, reserve, *, seconds=0, pending=None, phase="before_save", g
                 and any(last[k] > initial[k] for k in STAGES)):
             latest, sampled = resources(), time.monotonic_ns()
             break
+        if pending is None and end-min(worked, learned) >= idle:
+            error = TimeoutError("no " + ("worker" if worked <= learned else "learner") + " progress")
+            stopped(error)
+            raise error
+        if pending is not None and end-start >= maximum:
+            error = TimeoutError("verification diagnostic budget exhausted")
+            stopped(error)
+            raise error
+    if boundary is not None:
+        boundary.update(crossing=delta(activity(run), last), observed_ns=time.monotonic_ns()-start)
     result = dict(delta(last, initial), wall_ns=end-start, process_cpu_ns=cpu-begin_cpu,
                   batches=batches, max_batch_ns=longest)
     if batches:
         result.update(gauges)
         if getattr(run, "worker_scaler", None) is not None:
             result.update(workload(run))
+            result["workload_sample_ns"] = time.monotonic_ns()-start
     if sampled > start:
         result.update(counter_span_ns=sampled-start)
         result.update({k: v for k, v in delta(latest, baseline).items() if v >= 0})
@@ -322,9 +372,11 @@ def periodic(run, root, space, seconds, total):
     base.check_space(root, remaining, reserve, space["save_inodes"] if index == 1 else 256)
     print(f"Training before periodic save {index}/{total}", flush=True)
     before = train(run, root, reserve, seconds=seconds)
+    completed_training = activity(run)
     counters = run.timing.counters.copy()
     # Advance just the due time. The live clock, cadence implementation
     # and storage path are the trainer's own.
+    base.before_write(root, space, index, total-index+3)
     run.last_save = run.clock()-3601
     start, cpu = time.monotonic_ns(), time.process_time_ns()
     if not run.maybe_save() or points.pending is None or points.head != parent:
@@ -334,11 +386,14 @@ def periodic(run, root, space, seconds, total):
     probe = time.monotonic_ns()
     captured = base.learner_snapshot(run)
     obs["learner_probe_ns"] = time.monotonic_ns()-probe
+    capture = activity(run)
     completed = base.completions(run)
     print(f"Captured generation {index+1} in {obs['save_ns']/1e9:.1f}s. Training during verification.", flush=True)
-    during = train(run, root, reserve, pending=pending.future, phase="verification", generation=index+1,
+    boundary = {}
+    during = train(run, root, reserve, pending=pending.future, phase="verification", generation=index+1, boundary=boundary,
                    save_ns=obs["save_ns"])
     counts = failure_counts(run)
+    after_crossing = activity(run)
     try:
         run.settle_checkpoint()
     except Exception as error:
@@ -346,12 +401,15 @@ def periodic(run, root, space, seconds, total):
                        save_ns=obs["save_ns"], batches=during["batches"], wall_ns=during["wall_ns"],
                        optimizer_steps=during["optimizer_steps"])
         raise
+    boundary["settlement"] = delta(activity(run), after_crossing)
     item = run.timing.publications[-1]
     if (item["outcome"] != "complete" or item["generation"] != index+1 or item["trigger"] != "periodic"
             or points.pending is not None or points.head != pending.record
             or points.head["parent"] != [index, parent["work"]]):
         raise ValueError("unexpected periodic checkpoint or parent")
-    obs.update(settle_ns=item["settle_ns"], total_ns=item["settled_ns"]-start)
+    # A crossing batch can settle the verifier on entry and continue training.
+    # The observation ends at the coordinator, even in that case.
+    obs.update(settle_ns=item["settle_ns"], total_ns=time.monotonic_ns()-start)
     obs.update(base.save_observations(run.timing, counters, index+1))
     obs.update({k: run.timing.counters[k]-counters.get(k, 0) for k in ASYNC_COUNTERS if k in run.timing.counters})
     point = base.snapshot(run, captured=captured)
@@ -362,7 +420,10 @@ def periodic(run, root, space, seconds, total):
     print(f"Committed generation {index+1}, slot {point['slot']}, settlement {item['settle_ns']/1e9:.2f}s, "
           f"verification {obs['checkpoint_background_ns']/1e9:.1f}s, "
           f"{during['optimizer_steps']} concurrent updates, retired older pair {retired}", flush=True)
-    return dict(checkpoint=point, observations=obs, before=before, during=during, retired=retired), completed
+    receipt = base.cut_receipt(run, parent, points.head, obs, retired)
+    return dict(checkpoint=point, observations=obs, before=before, during=during, retired=retired,
+                receipt=receipt, boundary=boundary, at_capture=capture,
+                foreground=delta(capture, completed_training)), completed
 
 
 # Sample the two complete private images after the timed exit save. Keep
@@ -431,7 +492,7 @@ def exit_observations(timing, start, parent, late):
     out = dict(exit_saves=len(rows), exit_capture_ns=sum(v["end_ns"]-v["start_ns"] for v in rows))
     for key in base.SAVE_COUNTERS:
         if key in timing.counters:
-            out[key] = timing.counters[key]-start.get(key, 0)
+            out[key] = timing.counters[key] - (0 if key in base.SAVE_GAUGES else start.get(key, 0))
     for key in base.SAVE_PHASES:
         if any(key in v["phases"] for v in rows):
             out[key+"_ns"] = sum(v["phases"].get(key, (0,))[0] for v in rows)
@@ -443,12 +504,30 @@ def shutdown(run, root, space, seconds, counts, *, production):
     parent = points.head
     print("Measuring training after verification, then saving on clean stop", flush=True)
     after = train(run, root, space["reserve_bytes"], seconds=seconds, phase="before_shutdown")
-    base.check_space(root, 8*space["image_bytes"], space["reserve_bytes"], 256)
+    completed_training = activity(run)
+    base.before_write(root, space, parent["generation"], 2)
     counters = run.timing.counters.copy()
-    late = run.finish()
-    extra = {}
-    if production:
-        extra["observations"] = exit_observations(run.timing, counters, parent["generation"], late)
+    receipts = run.finish()
+    # Watchdog receipts are now folded into the first synchronous write.
+    late = points.head["generation"] == parent["generation"]+2
+    end = activity(run)
+    extra = dict(at_capture=end, foreground=delta(end, completed_training), folded_receipt=bool(receipts and not late))
+    extra["observations"] = exit_observations(run.timing, counters, parent["generation"], late)
+    # Each marker has its own receipt. Never estimate a single publication
+    # by dividing two exit writes or subtracting nested spans.
+    writes = []
+    prior = parent
+    for item in (e for e in run.timing.publications if e["trigger"] == "exit"):
+        row = previous(points, item["generation"])
+        stats = {k: item["counters"].get(k, 0) for k in base.SAVE_COUNTERS}
+        stats.update({k+"_ns": v[0] for k, v in item["phases"].items() if k in base.SAVE_PHASES})
+        old = previous(points, row["generation"]-2)
+        retired = not points.work_path(old).exists() and not points.learner_path(old).exists()
+        writes.append(dict(receipt=base.cut_receipt(run, prior, row, stats, retired),
+                           observations=stats, duration_ns=item["end_ns"]-item["start_ns"],
+                           weights=row["compact_weights_sha256"]))
+        prior = row
+    extra["writes"] = writes
     if late:
         prior = previous(points, parent["generation"]+1)
         if (prior["parent"] != [parent["generation"], parent["work"]]
@@ -477,6 +556,27 @@ def audit_mode(pins):
     return pins["review"]
 
 
+def restore(root, catalog, pins, generation, *, first=False):
+    try:
+        return base.open_run(root, catalog, pins["device"], generation=generation,
+                             production=pins["overlap"] == "production")
+    except BaseException as error:
+        record_failure(root, None, None, "initial_restore" if first else "restore", generation, error=error)
+        raise
+
+
+def audit(root, run, proof, initial, *, first=False):
+    try:
+        if proof:
+            check_prefix(run.archive.points.evidence, initial)
+        else:
+            run.archive.points.evidence.verify()
+    except BaseException as error:
+        record_failure(root, run, failure_counts(run), "initial_audit" if first else "audit",
+                       run.archive.generation, error=error)
+        raise
+
+
 def reopen(root, catalog):
     pins = json.loads(base.read(root/"inputs.json", 8 << 20))
     base.candidate_build(pins)
@@ -485,8 +585,7 @@ def reopen(root, catalog):
     initial, expected = handoff["initial"], handoff["checkpoint"]
     check_initial(initial, proof)
     start = time.monotonic_ns()
-    with closing(base.open_run(root, catalog, pins["device"], generation=expected["generation"],
-                               production=pins["overlap"] == "production")) as run:
+    with closing(restore(root, catalog, pins, expected["generation"])) as run:
         fresh = dict(restore_ns=time.monotonic_ns()-start, restarted=base.snapshot(run))
         if fresh["restarted"] != expected:
             raise ValueError("different checkpoint after restart")
@@ -494,11 +593,11 @@ def reopen(root, catalog):
         started = time.monotonic_ns()
         if proof:
             print("Rechecking imported evidence against the reviewed audit", flush=True)
-            check_prefix(run.archive.points.evidence, initial)
+            audit(root, run, proof, initial)
             fresh["prefix_ns"] = time.monotonic_ns()-started
         else:
             print("Performing the requested exhaustive audit", flush=True)
-            run.archive.points.evidence.verify()
+            audit(root, run, proof, initial)
             fresh["audit_ns"] = time.monotonic_ns()-started
         space = json.loads(base.read(root/"space.json"))
         fresh["continued"] = train(run, root, space["reserve_bytes"], phase="continuation")
@@ -516,13 +615,15 @@ def exercise(root, catalog, pins):
     print(f"Restoring a private copy for {total} periodic saves, automatic workers={production}", flush=True)
     start = time.monotonic_ns()
     seconds = 15 if pins["device"] == "hip" else 0
-    with closing(base.open_run(root, catalog, pins["device"], generation=1, production=production)) as run:
+    with closing(restore(root, catalog, pins, 1, first=True)) as run:
         obs = dict(first_open_ns=time.monotonic_ns()-start)
         initial = base.snapshot(run)
+        facts = base.inventory_facts(run.archive.points)
+        opening = activity(run)
         check_initial(initial, proof)
         if proof:
             started = time.monotonic_ns()
-            check_prefix(run.archive.points.evidence, initial)
+            audit(root, run, proof, initial, first=True)
             obs["initial_prefix_ns"] = time.monotonic_ns()-started
         saves = []
         counts = base.completions(run)
@@ -546,14 +647,14 @@ def exercise(root, catalog, pins):
             raise ValueError("unexpected source or worker failure at shutdown")
         start = time.monotonic_ns()
     final["close_ns"] = time.monotonic_ns()-start
-    base.check_space(root, 2*space["image_bytes"], reserve)
+    base.before_write(root, space, final["checkpoint"]["generation"], 0)
     base.write(root/"handoff.json", dict(initial=initial, checkpoint=final["checkpoint"]))
     print("Checking recovery and continuation in a fresh process", flush=True)
     start = time.monotonic_ns()
     subprocess.run([sys.executable, "-u", "-B", str(Path(__file__).resolve()), str(root), str(catalog)], check=True)
     obs["fresh_process_ns"] = time.monotonic_ns()-start
     base.check_space(root, 0, reserve)
-    base.write(root/"result.json", dict(initial=initial, saves=saves, shutdown=final, observations=obs))
+    base.write(root/"result.json", dict(initial=initial, saves=saves, shutdown=final, observations=obs, inventory=facts, opening=opening))
 
 
 def numeric(row, required, optional=()):
@@ -567,9 +668,10 @@ def window(row, *, quiet=False, production=False):
     required = WORKLOAD if production and isinstance(row, dict) and row.get("batches") else set()
     numeric(row, {*required, *STAGES, "optimizer_steps", "examples", "pages", "solver_timeouts", "wall_ns", "process_cpu_ns",
                   "batches", "max_batch_ns"},
-            {"counter_span_ns", "cpu_usec", "read_bytes", "write_bytes", "memory_pressure_usec", "io_pressure_usec",
+            {"counter_span_ns", "workload_sample_ns", "cpu_usec", "read_bytes", "write_bytes", "memory_pressure_usec", "io_pressure_usec",
              "peak_memory_bytes", *(name+suffix for name in busy for suffix in ("_sum", "_samples"))})
     if (not quiet and (not row["optimizer_steps"] or not sum(row[k] for k in STAGES))
+            or row.get("workload_sample_ns", row["wall_ns"]) < row["wall_ns"]
             or bool(row["optimizer_steps"]) != bool(row["examples"])
             or row["max_batch_ns"] > row["wall_ns"]
             or not row["batches"] and any(row.values()) or row["batches"] and not row["wall_ns"]):
@@ -582,6 +684,36 @@ def window(row, *, quiet=False, production=False):
         if ((name+"_samples" in row) != (name+"_sum" in row)
                 or row.get(name+"_sum", 0) > 100*row.get(name+"_samples", 0)):
             raise ValueError("invalid utilization samples")
+
+
+ACTIVITY = (*STAGES, "optimizer_steps", "examples", "solver_timeouts", "pages")
+
+
+def totals(window):
+    return {k: window[k] for k in ACTIVITY}
+
+
+def reconcile_activity(cut, previous, end, before, progress, carried):
+    """Carry complete overlap and its explicitly uncredited suffix to the next cut."""
+    numeric(end, ACTIVITY)
+    actual = delta(end, previous)
+    numeric(cut["foreground"], ACTIVITY)
+    if any(actual[k] != before[k] + carried.get(k, 0) + cut["foreground"][k] for k in ACTIVITY):
+        raise ValueError("unbalanced worker or learner interval")
+    if (any(actual[k] != cut["completed"][k] for k in STAGES)
+            or any(actual[k] != progress[k] for k in ("optimizer_steps", "examples"))):
+        raise ValueError("activity differs from published cut")
+    if "during" not in cut:
+        return {}
+    boundary = cut["boundary"]
+    if set(boundary) != {"crossing", "settlement", "observed_ns"}:
+        raise ValueError("incomplete crossing observation")
+    for stage in ("crossing", "settlement"):
+        numeric(boundary[stage], ACTIVITY)
+    if (type(boundary["observed_ns"]) is not int
+            or not cut["during"]["wall_ns"] <= boundary["observed_ns"] <= cut["observations"]["total_ns"]):
+        raise ValueError("inconsistent boundary time")
+    return {k: cut["during"][k]+boundary["crossing"][k]+boundary["settlement"][k] for k in ACTIVITY}
 
 
 def measurements(obs, events, history_bytes):
@@ -613,14 +745,15 @@ def check_exit(final, events, previous_bytes):
             or obs["new_work_image_bytes"] != (final["ranges"]["target_bytes"]
                                                 + final["late_receipt"]*final["ranges"]["source_bytes"])
             or not final["late_receipt"] and final["ranges"]["source_bytes"] != previous_bytes
-            or not 0 < obs["verified_integrity_ns"] <= obs["verify_ledger_ns"]
+            or not 0 < obs["verified_integrity_ns"] <= obs["verify_ledger_ns"] <= obs["exit_capture_ns"]
             or not 0 < obs["sqlite_backup_ns"] <= obs["exit_capture_ns"] <= final["publication_ns"]):
         raise ValueError("inconsistent exit save")
 
 
 def validate(result, fresh, proof, *, production=False):
     """Reconstruct totals on the host from directly checked cuts and fresh process evidence."""
-    if set(result) != {"initial", "saves", "shutdown", "observations"}:
+    detailed = "inventory" in result
+    if set(result) != {"initial", "saves", "shutdown", "observations"} | ({"inventory", "opening"} if detailed else set()):
         raise ValueError("invalid overlap record")
     first, saves, final, obs = (result[k] for k in ("initial", "saves", "shutdown", "observations"))
     if production and not proof:
@@ -641,6 +774,15 @@ def validate(result, fresh, proof, *, production=False):
     fields = {"checkpoint", "completed", "after", "late_receipt", "drain_ns", "publication_ns", "close_ns"}
     if production:
         fields.update(("observations", "ranges"))
+    if detailed:
+        fields.update(("observations", "at_capture", "foreground", "folded_receipt", "writes"))
+        inventory = result["inventory"]
+        sizes = [inventory["image_bytes"]]
+        opening = result["opening"]
+        numeric(opening, ACTIVITY)
+        if any(opening[k] != first[k] for k in ("optimizer_steps", "examples")):
+            raise ValueError("unbound opening activity")
+        carried = {}
     if (set(final) != fields
             or type(final["late_receipt"]) is not bool):
         raise ValueError("missing shutdown measurements")
@@ -652,7 +794,8 @@ def validate(result, fresh, proof, *, production=False):
     total = dict.fromkeys(STAGES, 0)
     for i, cut in enumerate([*saves, final], 1):
         exit_save = i == count+1
-        if not exit_save and (set(cut) != {"checkpoint", "completed", "observations", "before", "during", "retired"}
+        if not exit_save and (set(cut) != {"checkpoint", "completed", "observations", "before", "during", "retired"} | (
+                {"receipt", "at_capture", "foreground", "boundary"} if detailed else set())
                               or type(cut["retired"]) is not bool or i == 1 and cut["retired"]):
             raise ValueError("invalid periodic checkpoint")
         point, completed = cut["checkpoint"], cut["completed"]
@@ -660,6 +803,14 @@ def validate(result, fresh, proof, *, production=False):
                                  generation=i, late_receipt=exit_save and final["late_receipt"])
         before = cut["after"] if exit_save else cut["before"]
         window(before, production=production)
+        if detailed:
+            carried = reconcile_activity(cut, opening, cut["at_capture"], before, progress, carried)
+            opening = cut["at_capture"]
+            if not exit_save:
+                values = cut["observations"]
+                base.check_cut(cut["receipt"], values, inventory, sizes, background=True, duration=values["total_ns"])
+                if cut["retired"] != cut["receipt"]["retired"]:
+                    raise ValueError("conflicting retirement")
         for key in (*STAGES, "optimizer_steps", "examples"):
             if before[key]+during.get(key, 0) > (completed[key] if key in STAGES else progress[key]):
                 raise ValueError("activities exceed published work")
@@ -675,9 +826,34 @@ def validate(result, fresh, proof, *, production=False):
                         or sum(obs[k] for k in SETTLEMENT) + obs["checkpoint_wait_ns"] != obs["checkpoint_settle_ns"]
                         or obs["checkpoint_settle_ns"] > obs["settle_ns"]):
                     raise ValueError("inconsistent settlement cost")
-            if during["wall_ns"] > cut["observations"]["checkpoint_background_ns"]:
+            if during["wall_ns"] > cut["observations"]["checkpoint_verification_lag_ns"]:
                 raise ValueError("overlap exceeds background work")
         prior = point
+    if detailed:
+        writes = final["writes"]
+        if (type(final["folded_receipt"]) is not bool or final["folded_receipt"] and final["late_receipt"]
+                or len(writes) != 1+final["late_receipt"] or len(writes) != final["observations"]["exit_saves"]
+                or sum(w["duration_ns"] for w in writes) != final["observations"]["exit_capture_ns"]
+                or final["observations"]["exit_capture_ns"] > final["publication_ns"]):
+            raise ValueError("incomplete exit receipts")
+        for write in writes:
+            if (set(write) != {"receipt", "duration_ns", "observations", "weights"}
+                    or type(write["duration_ns"]) is not int or not 0 < write["duration_ns"] <= final["publication_ns"]
+                    or write["weights"] != final["checkpoint"]["weights"]):
+                raise ValueError("unbound exit receipt")
+            values = write["observations"]
+            numeric(values, base.SAVE_COUNTERS, {k+"_ns" for k in base.SAVE_PHASES})
+            if (values["verified_imported_events"] != first["events"]
+                    or not 0 < values["verified_integrity_ns"] <= values.get("verify_ledger_ns", 0)):
+                raise ValueError("inconsistent exit verification")
+            base.check_cut(write["receipt"], values, inventory, sizes, background=False, duration=write["duration_ns"])
+        for key, value in final["observations"].items():
+            if key in ("exit_capture_ns", "exit_saves"):
+                continue
+            expected = (writes[-1]["observations"][key] if key in base.SAVE_GAUGES
+                        else sum(w["observations"].get(key, 0) for w in writes))
+            if value != expected:
+                raise ValueError("unbalanced exit counters")
     if production:
         check_exit(final, first["events"], saves[-1]["observations"]["new_work_image_bytes"])
     learner = fresh["learner"]
@@ -697,6 +873,7 @@ def validate(result, fresh, proof, *, production=False):
 def checked_summary(root, new, proof, *, production=False):
     summary = validate(json.loads(base.read(root/"result.json", 128 << 10)),
                        json.loads(base.read(root/"reopened.json")), proof, production=production)
+    base.check_facts(summary["inventory"], new, summary["initial"])
     space = json.loads(base.read(root/"space.json"))
     base.check_space_report(space, new, summary["initial"])
     return dict(summary, space=space)

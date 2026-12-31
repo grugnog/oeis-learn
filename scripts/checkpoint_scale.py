@@ -209,6 +209,40 @@ def trial(root, shape, events, saves, *, overlap_updates=None, periodic=False):
                     steps=last-start, resumed=live.generation, restore_ns=restore, proof=expected, window=window)
 
 
+def learner_costs(root, mib, repeat):
+    """Isolate the export I/O of an already authenticated CPU bundle."""
+    import torch
+    from oeis_learn.state import RecoveryPoints, _observed, verified_files
+    from oeis_learn.timing import CoordinatorTiming
+
+    path = root / "learner"
+    weights = torch.arange(mib * (1 << 16), dtype=torch.float32)
+    torch.save({"weights": weights, "optimizer": torch.zeros(3 * len(weights))}, path)
+    digest = RecoveryPoints.digest(path)
+    stamp = _observed(path)
+    for i in range(repeat):
+        for reuse in ((True, False) if i % 2 else (False, True)):
+            timer = CoordinatorTiming("summary")
+            start = time.perf_counter_ns()
+            with verified_files(timing=timer, previous={stamp: digest} if reuse else {}):
+                if RecoveryPoints.digest(path) != digest:
+                    raise ValueError("changed learner")
+            hashed = time.perf_counter_ns()
+            model = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+            loaded = time.perf_counter_ns()
+            with (root / "export").open("wb") as dst:
+                torch.save(model["weights"], dst)
+                dst.flush()
+                written = time.perf_counter_ns()
+                os.fsync(dst.fileno())
+            synced = time.perf_counter_ns()
+            if not torch.equal(weights, torch.load(root/"export", weights_only=True)):
+                raise ValueError("different exported weights")
+            yield dict(reuse=reuse, bundle_bytes=stamp[4], reads=timer.counters["verified_files"],
+                       read_bytes=timer.counters["verified_file_bytes"], hash_ns=hashed-start,
+                       deserialize_ns=loaded-hashed, export_ns=written-loaded, sync_ns=synced-written)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--events", type=int, nargs="+", default=[128, 1024])
@@ -216,9 +250,19 @@ def main():
     parser.add_argument("--shape", choices=("repeated", "distinct"), nargs="+", default=["repeated", "distinct"])
     parser.add_argument("--overlap-updates", type=int, help="compare sync and periodic cuts with N updates after each")
     parser.add_argument("--repeat", type=int, default=1, help="alternate the first arm on successive pairs")
+    parser.add_argument("--learner-mib", type=int, nargs="+",
+                        help="only isolate learner hashing, deserialization, tensor export and file sync")
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("expected positive repeat count")
+    if args.learner_mib:
+        for mib in args.learner_mib:
+            if mib <= 0:
+                parser.error("expected positive bundle size")
+            with tempfile.TemporaryDirectory() as work:
+                for row in learner_costs(Path(work), mib, args.repeat):
+                    print(json.dumps(row, sort_keys=True))
+        return
     for index, n in enumerate(args.events):
         for shape in reversed(args.shape) if index % 2 else args.shape:
             for iteration in range(args.repeat):

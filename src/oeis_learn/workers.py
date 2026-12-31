@@ -113,6 +113,8 @@ def worker(pipe, catalog, handler):
                     if stage == "evaluation":
                         import traceback
                         detail = traceback.format_exc()
+                        if code := getattr(exc, "sqlite_errorname", None):
+                            detail += f"SQLite error code {code}"
                     pipe.send(("done", [None], (time.monotonic_ns(), detail)))
     except (EOFError, BrokenPipeError):
         pass

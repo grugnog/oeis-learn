@@ -314,3 +314,27 @@ def test_checkpoint_overlap_preserves_learning_work_and_shutdown(tmp_path):
                 assert row["settle_ns"] > 0
         runs.append(result["proof"])
     assert runs[0] == runs[1]
+
+
+def test_export_hash_reuse_is_inode_and_content_bound(tmp_path):
+    from oeis_learn.state import RecoveryPoints, _observed, verified_files
+    from oeis_learn.timing import CoordinatorTiming
+    from scripts.checkpoint_scale import learner_costs
+
+    cold, warm = learner_costs(tmp_path, 1, 1)
+    assert cold["reads"] == 1 and cold["read_bytes"] == warm["bundle_bytes"]
+    assert warm["reads"] == warm["read_bytes"] == 0
+    learner = tmp_path/"learner"
+    timer = CoordinatorTiming(True)
+    proof = {_observed(learner): RecoveryPoints.digest(learner)}
+    original, = proof.values()
+    other = tmp_path/"other"
+    other.write_bytes(learner.read_bytes())
+    other.replace(learner)
+    with verified_files(timing=timer, previous=proof):
+        assert RecoveryPoints.digest(learner) == original
+    assert timer.counters["verified_files"] == 1
+    learner.write_bytes(b"x"*warm["bundle_bytes"])
+    with verified_files(timing=timer, previous=proof):
+        assert RecoveryPoints.digest(learner) != original
+    assert timer.counters["verified_files"] == 2

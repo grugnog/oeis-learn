@@ -13,6 +13,9 @@ from .tested import encode
 EXPORT = "membership-changes.jsonl.gz"
 
 
+from .format6 import ordered_winners
+
+
 def _current(db):
     from .migration import _source_rows
     for entry, structure, assignment, held, selected in _source_rows(db, """
@@ -94,7 +97,7 @@ def _rows(source, db, progress):
 
         snapshot = source.bundle.get("training_snapshot")
         if not source.publisher:
-            ordered = snapshot is not None and "rows" in snapshot
+            ordered = ordered_winners(snapshot)
             if ordered:
                 for entry, shape, rank, *_ in unpack(snapshot["rows"]):
                     assignment = json.loads(rank[2])
@@ -121,7 +124,7 @@ def _rows(source, db, progress):
                 if selected:
                     add(column, "training", entry, structure)
                     add(column, "donor", entry)
-                    if source.publisher or snapshot:
+                    if source.publisher or ordered:
                         add(column, "winner", entry, structure, assignment)
                 progress.update(n, None, unit="bindings")
         # Missing evidence on one side cannot prove a change on the other.
@@ -176,7 +179,7 @@ def reconcile(source, target, history, progress):
     with (target.root/EXPORT).open("xb") as file, gzip.GzipFile(
             filename="", mode="wb", compresslevel=1, fileobj=file, mtime=0) as out:
         result = compare(_rows(source, db, progress), out)
-    if not source.publisher and not source.bundle.get("training_snapshot"):
+    if not source.publisher and not ordered_winners(source.bundle.get("training_snapshot")):
         result["membership"]["winner"] = {"unavailable": "source has no winner snapshot"}
     queued = 0
     if _has(db, "review_items"):

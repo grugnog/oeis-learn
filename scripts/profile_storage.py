@@ -616,8 +616,9 @@ def measure(python, directory, mode, *, settings=None, env=None):
         opening, closing = row["active_interval"]
         active = [s for s in samples if opening <= start+s[0] <= closing]
         row["active_samples"] = len(active)
-        row["save_peaks"] = [max((s[1] for s in active if lo <= (start+s[0]-opening)/1e9 <= hi), default=None)
-                             for lo, hi in row["routine_windows"]]
+        row["save_peaks"] = [max((s[1] for s in active
+                                  if any(w and w[0] <= (start+s[0]-opening)/1e9 <= w[1] for w in spans)), default=None)
+                             for spans in zip(row["routine_windows"], row.get("settlement_windows", [None, None]))]
     row.update(tree_cpu=tree, independent_cpu=independent, exit_cpu=independent-tree, samples=samples,
                initial_inventory_cpu_ns=inventory_cpu, sampler_cpu_ns=sample_cpu, peak_active_bytes=max((s[1] for s in active), default=None),
                peak_unlinked_bytes=max(s[4] for s in samples), peak_logical_bytes=max(s[3] for s in samples),
@@ -947,7 +948,7 @@ def observe(python, directory, spec, env):
     """Run one fixed cut. A cold point and a cold page require distinct processes."""
     before = throttle()
     row = measure(python, directory, spec["mode"], env=env,
-                  settings=dict(audit=True, depth=spec["depth"], duration=spec["duration"],
+                  settings=dict(audit=True, depth=spec["depth"], duration=spec["duration"], periodic=spec.get("periodic", False),
                                 waves=spec.get("waves"), held_out=spec.get("held_out", False),
                                 accelerator=spec.get("accelerator", "cpu"), diagnostic=spec.get("diagnostic", False)))
     row.update(throttle_before=before, throttle_after=throttle(), reads={})
@@ -1079,7 +1080,7 @@ def throughput_result(row, waves):
     if "routine_windows" in row:
         # Only the overlap delays work in a timed window. Keep full save durations for the drain.
         rates["routine_in_window"] = sum(max(0., min(end, row["duration"])-start)
-                                         for start, end in row["routine_windows"])
+                                         for start, end in row["routine_windows"] + [v for v in row.get("settlement_windows", []) if v])
     return dict(rates, diagnostic=True, issues=issues, mode=row["mode"], depth=row["depth"],
                 accelerator=row["accelerator"], wall=row["wall"], seconds=row["duration"],
                 remaining_at_cutoff=waves-row["cutoff"]["completed"], last_completion=row["flow"][-1][-1],
@@ -1291,7 +1292,7 @@ def collect_matrix(output, design, interpreters, env, calibration, stopped, esti
                                             source = stopped / "converted" / kind
                                         copy_stopped(source, Path(directory), frozen["arms"][index])
                                     row = observe(interpreters[index], Path(directory),
-                                                  dict(spec, held_out=bool(calibration), accelerator=accelerator), env)
+                                                  dict(spec, held_out=bool(calibration), periodic=bool(index), accelerator=accelerator), env)
                             if row["revision"] != design["arms"][index]["revision"]:
                                 raise ValueError("running a different wheel")
                         except BaseException as exc:

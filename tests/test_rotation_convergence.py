@@ -453,7 +453,9 @@ def test_installed_metadata_and_hourly_save_work(stopped_publication, tmp_path, 
             assert timing.counters["verified_imported_blocks"] == (n-1) * points.evidence.report["blocks"]
             assert prior not in hashed
             assert sum(p.suffix == ".parquet" for p in hashed) == (expected if n == 2 else 0)
-            assert timing.counters["recovery_directory_walks"] - walks <= 3
+            # A fresh cut before capture and another at rename are
+            # mandatory even on a filesystem with coarse directory stamps.
+            assert timing.counters["recovery_directory_walks"] - walks <= 4
         if expected:
             # Replacing a same-sized shard must invalidate the warm writer's
             # receipt even if the attacker restores its original mtime.
@@ -653,3 +655,103 @@ def test_reader_pin_defers_retirement_after_background_pack(catalog, tmp_path):
     assert points.cleanup_report(apply=True)["status"] == "complete"
     assert not first.exists()
     assert points.record(1, require_learner=False)[0]["generation"] == 1
+
+
+def test_invalid_unrelated_pack_blocks_automatic_retirement(catalog, tmp_path):
+    source, path = _study(catalog, tmp_path)
+    with CurrentArchive(source, path) as live:
+        points = live.points
+        for n in range(4):
+            live.publish(dict(n=n), {}, lambda: n)
+        first, _, third, _ = points.history()
+        old = points.work_path(third[1])
+        index = points.root/"pages"/(first[1]["work"]+".idx")
+        raw = index.read_bytes()
+        index.write_bytes(bytes(len(raw)))
+        live.publish(dict(n=4), {}, lambda: 4)
+        assert old.is_file() and points.head["generation"] == 5
+        index.write_bytes(raw)
+        assert points.cleanup_report(apply=True)["status"] == "complete"
+        assert not old.exists()
+        assert points.cleanup_report(apply=True)["removed_files"] == 0
+
+
+@pytest.mark.parametrize("missing", ["json", "idx", "pack"])
+def test_interrupted_cleanup_repairs_owned_pack(catalog, tmp_path, missing, monkeypatch):
+    source, path = _study(catalog, tmp_path)
+    with CurrentArchive(source, path) as live:
+        points = live.points
+        live.publish({}, {}, lambda: 1)
+        old = points.work_path(points.head)
+        live.publish({}, {}, lambda: 2)
+        pages.archive(old, retire=False)
+        (points.root/"pages"/(old.name+"."+missing)).unlink()
+        with monkeypatch.context() as patch:
+            patch.setattr(points, "_compact", lambda *args: {})
+            live.publish({}, {}, lambda: 3)
+        assert points.cleanup_report(apply=True)["status"] == "complete"
+        assert not old.exists() and points.record(1, require_learner=False)[0]["generation"] == 1
+
+
+def test_orphan_shards_are_reclaimed_without_rewalking_all_shards(catalog, tmp_path):
+    source, path = _study(catalog, tmp_path)
+    with CurrentArchive(source, path) as live:
+        live.publish({}, {}, lambda: 1)
+        for i in range(2048):
+            p = live.points.root/f"{i:064x}.1.parquet"
+            p.write_bytes(b"orphan")
+            pages.claim(p, p, hashlib.sha256(b"orphan").hexdigest())
+        report = live.points.cleanup_report(apply=True)
+        assert report["removed_files"] == 2048 and report["status"] == "complete"
+
+
+def test_early_failure_charges_outstanding_original_once(catalog, tmp_path):
+    from oeis_learn.timing import CoordinatorTiming
+    root, path = _study(catalog, tmp_path)
+    timer = CoordinatorTiming("summary")
+    with CurrentArchive(root, path, timing=timer) as session:
+        session.publish({}, {}, lambda: 0)
+        points = session.points
+        work = points.work_path(points.head)
+        session.publish({}, {}, lambda: 0)
+        raw = work.read_bytes()
+        work.write_bytes(bytes(len(raw)))
+        session.publish({}, {}, lambda: 0)
+        assert timer.counters["checkpoint_deferred_bytes"] == len(raw)
+        assert timer.counters["checkpoint_outstanding_allocated_bytes"] == work.stat().st_blocks * 512
+        points._defer([work], "proof")
+        assert timer.counters["checkpoint_deferred_bytes"] == len(raw)
+        work.write_bytes(raw)
+        assert points.cleanup_report(apply=True)["status"] == "complete"
+        assert not timer.counters["checkpoint_outstanding_bytes"]
+
+
+def test_unowned_historical_original_and_replacement_are_reserved(catalog, tmp_path):
+    source, path = _study(catalog, tmp_path)
+    with CurrentArchive(source, path) as live:
+        points = live.points
+        live.publish({}, {}, lambda: 1)
+        old = points.work_path(points.head)
+        live.publish({}, {}, lambda: 2)
+        pages.archive(old, retire=False)
+        pack = set((points.root/"pages").glob(old.name+".*"))
+        assert len(pack) == 3
+        os.removexattr(old, pages.OWNER)
+        live.publish({}, {}, lambda: 3)
+        report = points.cleanup_report(apply=True)
+        assert report["status"] == "deferred" and "missing retirement ownership" in report["retained"]
+        assert all(p.is_file() for p in [*pack, old])
+        assert points.record(1, require_learner=False)[0]["generation"] == 1
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+def test_unexpected_generation_before_capture_needs_recovery(catalog, tmp_path, periodic):
+    source, path = _study(catalog, tmp_path)
+    with CurrentArchive(source, path) as live:
+        live.publish({}, {}, lambda: 1)
+        points = live.points
+        other = points.root / ("0000000000000002-" + "0"*64 + ".commit")
+        other.write_bytes(b"unverified")
+        with pytest.raises(ValueError, match="changed generation"):
+            live.publish({}, {}, lambda: 2, background=periodic)
+        assert points.head["generation"] == 1 and other.read_bytes() == b"unverified"

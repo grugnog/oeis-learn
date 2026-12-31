@@ -504,6 +504,10 @@ impl Store {
         })
     }
 
+    fn offer_capacity(&self) -> (usize, usize) {
+        self.offer_checks.lock().unwrap().capacity()
+    }
+
     fn checkpoint_evidence(
         &self,
         py: Python<'_>,

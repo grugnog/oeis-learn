@@ -283,10 +283,14 @@ def _valid_flow(row, waves):
         windows = row["routine_windows"]
         if len(windows) != 2 or len(row["saves"]) != 3:
             return False
+        settlements = row.get("settlement_windows", [None, None])
+        if len(settlements) != 2:
+            return False
         for i, (start, end) in enumerate(windows):
+            extra = settlements[i][1]-settlements[i][0] if settlements[i] else 0
             cut = (i+1)*waves//3
             if (not flow[cut-1][3] <= start < end <= flow[cut][2]
-                    or not math.isclose(end-start, row["saves"][i], rel_tol=0, abs_tol=1e-9)):
+                    or not math.isclose(end-start+extra, row["saves"][i], rel_tol=0, abs_tol=1e-9)):
                 return False
     if type(row["drain"]) not in (int, float) or not 0 <= row["drain"] <= row["wall"]:
         return False

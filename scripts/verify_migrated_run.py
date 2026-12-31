@@ -200,6 +200,28 @@ def check_space(root, remaining, reserve, files=0):
         raise ValueError("insufficient space or inodes during restart")
 
 
+def before_write(root, space, generation, saves):
+    """Re-price future copies from the live file and WAL after each training interval."""
+    initial = space["image_bytes"]
+    db = root/"state/current.sqlite"
+    size = sum(p.stat().st_size for p in (db, db.with_name("current.sqlite-wal")) if p.exists())
+    image = max(initial, size)
+    # Outstanding saves can each retain an original and a pack. The first
+    # write also needs a second replica of all immutable evidence.
+    extra = (2 + 3*saves)*image
+    if generation == 1:
+        extra = max(extra, space["after_copy"] - initial + (2 + 3*saves)*(image-initial))
+    check_space(root, extra, max(space["reserve_bytes"], 2*image),
+                max(256 + 16*saves, space["save_inodes"] if generation == 1 else 0))
+
+
+def limit(name, default):
+    value = int(os.environ.get("OEIS_CHECKPOINT_"+name+"_SECONDS", default))
+    if value < 1:
+        raise ValueError("checkpoint diagnostic limits must be positive seconds")
+    return value
+
+
 def inspect_image(image, revision):
     if not re.fullmatch("[0-9a-f]{64}", image) or not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("missing immutable image or code revision")
@@ -228,6 +250,9 @@ def container(trial, catalog, revision, image, script, *, device, installed=None
     if installed is not None:
         mounts.append((installed, "/installed"))
     if overlap and installed is None:
+        cmd.extend(["--timeout", str(limit("MAX", 21600)), "--stop-timeout", "30",
+                    "-e", "OEIS_CHECKPOINT_MAX_SECONDS="+str(limit("MAX", 21600)),
+                    "-e", "OEIS_CHECKPOINT_IDLE_SECONDS="+str(limit("IDLE", 1800))])
         mounts.append((script.with_name("checkpoint_overlap.py"), "/opt/oeis-learn/checkpoint_overlap.py"))
         if device == "hip":
             cmd.extend(["-e", f"OEIS_RENDER_NODE={render}"])
@@ -251,7 +276,14 @@ def monitor(root, result):
         result["minimum_free_bytes"] = min(result.get("minimum_free_bytes", free), free)
         return free
 
+    errors = []
     def heartbeat():
+        try:
+            observe()
+        except Exception as error:
+            errors.append(error)
+
+    def observe():
         due = start+60
         while not stopped.wait(1):
             free = sample()
@@ -271,14 +303,16 @@ def monitor(root, result):
         thread.join()
         sample()
         result["elapsed_ns"] = int((time.monotonic()-start)*1e9)
+        if errors:
+            raise RuntimeError("private trial volume sampler failed") from errors[0]
 
 
 def verify(work, parent, device, *, candidate=None, overlap=None):
-    result = dict(format="checkpoint-series/v1" if candidate else "first-restart/v1", status="failed", device=device)
+    result = dict(format="checkpoint-series/v2" if candidate else "first-restart/v1", status="failed", device=device)
     if overlap:
         if not candidate or overlap not in OVERLAP_MODES:
             raise ValueError("overlap requires a separate checkpoint build and an audit choice")
-        result["format"] = "checkpoint-production/v1" if overlap == "production" else "checkpoint-overlap/v1"
+        result["format"] = "checkpoint-production/v2" if overlap == "production" else "checkpoint-overlap/v2"
     out = None
     try:
         with protected(work, parent) as (new, catalog, request, reserve, approval):
@@ -312,10 +346,13 @@ def verify(work, parent, device, *, candidate=None, overlap=None):
                 if overlap:
                     result["phase"] = "periodic saves, shutdown and restart"
                 try:
-                    subprocess.run(container(*args, device=device, overlap=bool(overlap)), check=True)
-                except subprocess.CalledProcessError:
+                    command = container(*args, device=device, overlap=bool(overlap))
+                    subprocess.run(command, check=True, timeout=limit("MAX", 21600)+90 if overlap else None)
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired, KeyboardInterrupt):
                     if overlap:
                         failure = overlap_tools().read_failure(trial)
+                        result["failure_status"] = ("recorded" if failure else
+                            "rejected" if os.path.lexists(trial/"failure.json") else "absent")
                         if failure is not None:
                             result["failure"] = failure
                     raise
@@ -324,8 +361,9 @@ def verify(work, parent, device, *, candidate=None, overlap=None):
                     summary = overlap_tools().checked_summary(trial, new, review, production=overlap == "production")
                 else:
                     summary = checked_summary(trial, new, series=bool(candidate))
-                if result["minimum_free_bytes"] < summary["space"]["reserve_bytes"]:
-                    raise ValueError("private trial crossed the reserve")
+            if (summary["space"]["reserve_bytes"] < reserve
+                    or result["minimum_free_bytes"] < max(reserve, summary["space"]["reserve_bytes"])):
+                raise ValueError("private trial crossed the reserve")
     except BaseException as error:
         if out is not None:
             if isinstance(error, KeyboardInterrupt):
@@ -532,10 +570,16 @@ SAVE_COUNTERS = {"verified_imported_events", "verified_imported_blocks", "verifi
                  "evidence_inventory_ns", "evidence_bounds_ns", "evidence_paths_ns", "evidence_metadata_ns",
                  "evidence_digest_ns", "evidence_copy_ns", "evidence_repairs", "range_written_bytes",
                  "range_reused_bytes", "export_written_bytes", "evidence_written_bytes", "evidence_reused_bytes"}
+SAVE_GAUGES = {"checkpoint_outstanding_" + suffix for suffix in ("bytes", "allocated_bytes", "unknown")}
+SAVE_COUNTERS.update(SAVE_GAUGES)
+SAVE_COUNTERS.update({"checkpoint_" + kind + "_" + suffix for kind in ("packing", "deferred", "reclaimed")
+                      for suffix in ("bytes", "allocated_bytes", "unknown")})
+SAVE_COUNTERS.update({"checkpoint_defer_" + reason for reason in ("proof", "replacement", "reader", "inventory")})
 
 
 def save_observations(timing, start, generation=2):
-    fields = {k: timing.counters[k]-start.get(k, 0) for k in SAVE_COUNTERS if k in timing.counters}
+    fields = {k: timing.counters[k] - (0 if k in SAVE_GAUGES else start.get(k, 0))
+              for k in SAVE_COUNTERS if k in timing.counters}
     if timing.publications:
         last = timing.publications[-1]
         if last["generation"] == generation and last["outcome"] == "complete":
@@ -550,7 +594,118 @@ def check_observations(values, *, required=DURATIONS):
         raise ValueError("invalid restart observations")
 
 
-def series_progress(initial, saves, reopened):
+def inventory_facts(points):
+    report = points.evidence.report
+    return dict(blocks=report["blocks"], shards=len(report["files"]),
+                history_bytes=sum(n for n, _ in report["files"].values()),
+                image_bytes=points.work_path(points.head).stat().st_size,
+                learner_bytes=points.learner_path(points.head).stat().st_size)
+
+
+def check_facts(facts, new, initial):
+    history = json.loads(read(new/"migration.json", 64 << 20))["storage"]["inventory"]
+    name = json.loads(read(new/"installation.json"))["marker"]
+    first = json.loads(read(new/"recovery"/name, 8 << 20))
+    if (digest(history) != initial["history"] or facts["blocks"] != history["blocks"]
+            or facts["shards"] != len(history["files"])
+            or facts["history_bytes"] != sum(n for n, _ in history["files"].values())
+            or any(facts[key+"_bytes"] != (new/"recovery"/first[field]).stat().st_size
+                   for key, field in (("image", "work"), ("learner", "learner")))):
+        raise ValueError("trial inventory differs from installed checkpoint")
+
+
+def cut_receipt(run, parent, row, obs, retired):
+    """Identify the older image actually rotated, independently of the new image."""
+    points = run.archive.points
+    pack = None
+    if parent["parent"]:
+        old, = [p for p in points._records() if int(p.name[:16]) == parent["parent"][0]]
+        prior = points._marker(old)
+        path = points.work_path(prior)
+        manifest = points.root/"pages"/(prior["work"]+".json")
+        size = path.stat().st_size if path.exists() else None
+        if size is None:
+            size = json.loads(read(manifest, 8 << 20))["bytes"]
+        complete = all(manifest.with_suffix(ext).is_file() for ext in (".idx", ".pack", ".json"))
+        pack = dict(generation=prior["generation"], image_bytes=size,
+                    original=path.exists(), learner=points.learner_path(prior).exists(),
+                    outcome=("written" if obs.get("range_frames") else "reused") if complete
+                            else "partial" if obs.get("range_frames") else "deferred")
+    from oeis_learn import _native
+    used, limit = run.archive.db.offer_capacity()
+    # Concurrent training may already have published more offers on the live
+    # connection. Count only the keys in this cut, outside the timed pause.
+    with closing(_native.Store(points.work_path(row), readonly=True, immutable=True)) as frozen:
+        keys, = frozen.execute("SELECT count(*) FROM proposal_keys").fetchone()
+    return dict(generation=row["generation"], parent=parent["generation"], slot=row["evidence"]["slot"],
+                image_bytes=points.work_path(row).stat().st_size, learner_bytes=points.learner_path(row).stat().st_size,
+                offer_keys=keys, offer_receipts=used, offer_limit=limit, pack=pack, retired=retired)
+
+
+def check_cut(receipt, obs, facts, sizes, *, background, duration):
+    """One generation, including a partial last frame. Nested spans are never added."""
+    if (set(facts) != {"blocks", "shards", "history_bytes", "image_bytes", "learner_bytes"}
+            or any(type(n) is not int or not 0 < n < 2**64 for n in facts.values())):
+        raise ValueError("missing immutable inventory")
+    n = len(sizes)+1
+    fields = {"generation", "parent", "slot", "image_bytes", "learner_bytes",
+              "offer_keys", "offer_receipts", "offer_limit"}
+    prefix = "background_" if background else ""
+    required = {"new_work_image_bytes", "verified_imported_blocks", "evidence_files",
+                "evidence_written_bytes", "evidence_reused_bytes", "verified_integrity_ns"}
+    if background:
+        required.add("checkpoint_queued_bytes")
+    verification = obs.get("checkpoint_background_ns", 0) if background else duration
+    capture = obs.get("save_ns", 0) if background else duration
+    if (not required <= obs.keys() or set(receipt) != fields | {"retired", "pack"} or type(receipt["retired"]) is not bool
+            or any(type(receipt[k]) is not int or not 0 <= receipt[k] < 2**64 for k in fields)
+            or receipt["generation"] != n or receipt["parent"] != n-1 or receipt["slot"] != (n-1)%2
+            or not receipt["offer_limit"] or receipt["offer_receipts"] > receipt["offer_limit"]
+            or receipt["image_bytes"] != obs["new_work_image_bytes"] or not receipt["learner_bytes"]
+            or not receipt["image_bytes"] or obs["verified_imported_blocks"] != facts["blocks"]
+            or obs["evidence_files"] != facts["shards"]
+            or obs["evidence_written_bytes"]+obs["evidence_reused_bytes"] != facts["history_bytes"]
+            or obs.get("evidence_repairs", 0) > facts["shards"]
+            or n == 2 and (obs["evidence_reused_bytes"] or obs.get("evidence_repairs"))
+            or background and obs["checkpoint_queued_bytes"] != receipt["learner_bytes"]+receipt["image_bytes"]
+            or any(not 0 < obs.get(prefix+phase+"_ns", 0) <= verification <= duration
+                   for phase in ("verify_ledger", "verify_imported", "verify_references"))
+            or not 0 < obs["verified_integrity_ns"] <= obs[prefix+"verify_ledger_ns"]
+            or any(not 0 < obs.get(key, 0) <= capture <= duration for key in ("publication_inputs_ns", "sqlite_backup_ns"))):
+        raise ValueError("inconsistent checkpoint inventory or timings")
+    pack = receipt["pack"]
+    frames = obs.get("range_frames", 0)
+    if n == 2:
+        if receipt["retired"] or pack is not None:
+            raise ValueError("no older generation to retire")
+    else:
+        size = sizes[-2]
+        if (not isinstance(pack, dict) or set(pack) != {"generation", "image_bytes", "outcome", "original", "learner"}
+                or type(pack["generation"]) is not int or pack["generation"] != n-2
+                or type(pack["image_bytes"]) is not int or pack["image_bytes"] != size
+                or any(type(pack[k]) is not bool for k in ("original", "learner"))
+                or receipt["retired"] != (not pack["original"] and not pack["learner"])
+                or pack["outcome"] not in ("written", "partial", "reused", "deferred")
+                or pack["outcome"] in ("partial", "deferred") and not pack["original"]
+                or (pack["outcome"] in ("written", "partial")) != bool(frames)):
+            raise ValueError("inconsistent retirement")
+    if frames:
+        if not {"range_changed_bytes", "range_index_bytes", "range_written_bytes", "range_reused_bytes"} <= obs.keys():
+            raise ValueError("missing archived frame measurements")
+        changed = obs["range_changed_bytes"]
+        if (pack is None or frames != (size+65535)//65536 or obs["range_index_bytes"] != 76*frames
+                or changed > size or changed%65536 not in (0, size%65536)
+                or obs["range_written_bytes"] > changed+1024*frames
+                or bool(changed) != bool(obs["range_written_bytes"])
+                or obs["range_reused_bytes"] > size+1024*frames):
+            raise ValueError("impossible archived frame measurements")
+    elif any(obs.get(k) for k in ("range_changed_bytes", "range_written_bytes", "range_index_bytes",
+                                   "range_reused_bytes")):
+        raise ValueError("unbound archived bytes")
+    sizes.append(receipt["image_bytes"])
+
+
+def series_progress(initial, saves, reopened, *, inventory=None):
     if not isinstance(saves, list) or len(saves) != SERIES:
         raise ValueError("incomplete checkpoint series")
     before = initial
@@ -558,12 +713,20 @@ def series_progress(initial, saves, reopened):
     required = {"save_ns", "save_cpu_ns", "publication_inputs_ns", "verified_integrity_ns", "verify_ledger_ns",
                 "verify_references_ns", "verify_publication_ns", "new_work_image_bytes", "verified_imported_events",
                 "evidence_written_bytes", "evidence_reused_bytes"}
+    sizes = [inventory["image_bytes"]] if inventory else []
+    required_fields = {"checkpoint", "completed", "observations", "retired"}
+    if inventory:
+        required_fields.add("receipt")
     for generation, item in enumerate(saves, 1):
-        if set(item) != {"checkpoint", "completed", "observations", "retired"} or type(item["retired"]) is not bool:
+        if set(item) != required_fields or type(item["retired"]) is not bool:
             raise ValueError("invalid checkpoint record")
         after, counts, obs = item["checkpoint"], item["completed"], item["observations"]
         progress(before, after, reopened if generation == SERIES else after, counts, generation=generation)
         check_observations(obs, required=required)
+        if inventory:
+            check_cut(item["receipt"], obs, inventory, sizes, background=False, duration=obs["save_ns"])
+            if item["receipt"]["retired"] != item["retired"]:
+                raise ValueError("conflicting retirement")
         total = obs["evidence_written_bytes"]+obs["evidence_reused_bytes"]
         if generation == 1:
             history_bytes = total
@@ -574,7 +737,7 @@ def series_progress(initial, saves, reopened):
         for stage, value in counts.items():
             completed[stage] += value
         before = after
-    return dict(initial=initial, restarted=reopened, completed=completed, saves=saves,
+    return dict(**(dict(inventory=inventory) if inventory else {}), initial=initial, restarted=reopened, completed=completed, saves=saves,
                 optimizer_steps=reopened["optimizer_steps"]-initial["optimizer_steps"],
                 examples=reopened["examples"]-initial["examples"])
 
@@ -582,13 +745,14 @@ def series_progress(initial, saves, reopened):
 def checked_summary(root, new, *, series=False):
     row = json.loads(read(root/"result.json", 64 << 10))
     required = {"initial", "restarted", "completed", "space", "optimizer_steps", "examples", "observations"}
-    if not isinstance(row, dict) or set(row) != (required | {"saves"} if series else required):
+    if not isinstance(row, dict) or set(row) != (required | {"saves", "inventory"} if series else required):
         raise ValueError("missing restart results")
     observations = row.pop("observations")
     space = json.loads(read(root/"space.json"))
     reopened = json.loads(read(root/"reopened.json"))
     if series:
-        checked = series_progress(row["initial"], row["saves"], reopened)
+        check_facts(row["inventory"], new, row["initial"])
+        checked = series_progress(row["initial"], row["saves"], reopened, inventory=row["inventory"])
         audit = json.loads(read(root/"audit.json"))
         if (set(audit) != {"restore_ns", "audit_ns"} or set(observations) != {"first_open_ns", "fresh_process_ns", *audit}
                 or not audit.items() <= observations.items()
@@ -697,7 +861,7 @@ def interval(run, root, space, before, total):
             or failures != (run.worker_failures, run.source_errors)):
         raise ValueError("no clean worker and learning interval")
     print(f"Publishing private save {generation}/{total}", flush=True)
-    check_space(root, remaining, reserve, inodes)
+    before_write(root, space, generation, total-generation+1)
     counters = run.timing.counters.copy()
     start, cpu = time.monotonic_ns(), time.process_time_ns()
     run.save()
@@ -716,7 +880,10 @@ def interval(run, root, space, before, total):
         retired = not points.work_path(prior).exists() and not points.learner_path(prior).exists()
     print(f"Saved generation {generation+1} in {observations['save_ns']/1e9:.1f}s, "
           f"slot {after['slot']}, retired older pair {retired}, completed {completed}", flush=True)
-    return dict(checkpoint=after, completed=completed, observations=observations, retired=retired)
+    row = dict(checkpoint=after, completed=completed, observations=observations, retired=retired)
+    if total > 1:
+        row["receipt"] = cut_receipt(run, previous, points.head, observations, retired)
+    return row
 
 
 def exercise(root=TRIAL, catalog=CATALOG):
@@ -736,11 +903,12 @@ def exercise(root=TRIAL, catalog=CATALOG):
     with closing(open_run(root, catalog, device, generation=1)) as run:
         observations = dict(first_open_ns=time.monotonic_ns()-opened)
         initial = snapshot(run)
+        inventory = inventory_facts(run.archive.points) if series else None
         rows = []
         for _ in range(total):
             before = rows[-1]["checkpoint"] if rows else initial
             rows.append(interval(run, root, space, before, total))
-    check_space(root, 2*space["image_bytes"], reserve)
+    before_write(root, space, total+1, 0)
     command = ("import runpy,sys; from pathlib import Path; "
                "runpy.run_path(sys.argv[1])['reopen'](Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4])")
     start = time.monotonic_ns()
@@ -751,7 +919,7 @@ def exercise(root=TRIAL, catalog=CATALOG):
     reopened = json.loads(read(root/"reopened.json"))
     if series:
         observations.update(json.loads(read(root/"audit.json")))
-        summary = series_progress(initial, rows, reopened)
+        summary = series_progress(initial, rows, reopened, inventory=inventory)
     else:
         observations.update(rows[0]["observations"])
         summary = progress(initial, rows[0]["checkpoint"], reopened, rows[0]["completed"])

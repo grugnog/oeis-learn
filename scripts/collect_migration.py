@@ -365,17 +365,10 @@ def check_support(root, marker, membership):
         code = getattr(exc, "sqlite_errorname", "SQLite error")
         raise ReviewError(f"cannot recount sealed support ({code}, SQLite {sqlite3.sqlite_version})") from exc
 
-    support, credit = membership["support"], membership["credit"]
-    require(support.keys() <= {"retained", "withheld", "newly_eligible"}
-            and credit.keys() <= {"retained", "withheld", "newly_eligible", "changed"},
-            "unexpected support or credit status")
+    support = membership["support"]
     require(result["verdicts"] == marker["current"]["bindings"]
             and result["distinct_assignments"] == support.get("retained", 0)+support.get("newly_eligible", 0),
             "sealed support counts differ from the current verdicts or distinct assignments")
-    require(credit.get("retained", 0)+credit.get("changed", 0) == support.get("retained", 0)
-            and all(credit.get(k, 0) == support.get(k, 0) for k in ("newly_eligible", "withheld")),
-            "inconsistent credit and support counts")
-
     # Compare the sealed change export locally. Only aggregate counts leave the host.
     overlap = 0
     if repeated:
@@ -393,6 +386,38 @@ def check_support(root, marker, membership):
                 and new == membership["supplier"].get("newly_eligible", 0),
                 "supplier changes differ from impact")
     return dict(result, new_suppliers_on_repeats=overlap)
+
+
+def check_membership(membership, ordered):
+    support, credit = membership["support"], membership["credit"]
+    require(support.keys() <= {"retained", "withheld", "newly_eligible"}
+            and credit.keys() <= {"retained", "withheld", "newly_eligible", "changed"},
+            "unexpected support or credit status")
+    require(credit.get("retained", 0)+credit.get("changed", 0) == support.get("retained", 0)
+            and all(credit.get(k, 0) == support.get(k, 0) for k in ("newly_eligible", "withheld")),
+            "inconsistent credit and support counts")
+
+    training = membership["training"]
+    names = {"retained", "withheld", "newly_eligible"}
+    require(training.keys() <= names and membership["donor"].keys() <= names,
+            "unexpected membership status")
+    winner = membership["winner"]
+    available = "unavailable" not in winner
+    require(ordered is None or ordered == available, "winner availability differs from source")
+    def totals(row):
+        return tuple(row.get("retained", 0) + row.get(k, 0) for k in ("withheld", "newly_eligible"))
+    if available:
+        require(winner.keys() <= names and totals(winner) == totals(training)
+                and winner.get("retained", 0) <= training.get("retained", 0),
+                "winner counts differ from training")
+    supplier = membership["supplier"]
+    # Unavailable provenance can hide either side of an unchanged slot.
+    old, new = (total - known for total, known in zip(totals(training), totals(supplier)))
+    unknown = supplier.get("unknown", 0)
+    require(supplier.keys() <= names | {"unknown"} and min(old, new) >= 0
+            and max(old, new) <= unknown <= old+new
+            and old+new-unknown+supplier.get("retained", 0) <= training.get("retained", 0),
+            "supplier counts differ from training")
 
 
 def stage_summary(marker, pre, measured, *, support_root=None):
@@ -424,10 +449,18 @@ def stage_summary(marker, pre, measured, *, support_root=None):
             and pending["loop_probes"] == cap["loop_probes"]
             and pending["transfers"] == cap["mandatory"]["transfers"]
             and expected["original_repairs"] == impact["mandatory_repairs"], "unreconciled pending work")
+    mandatory = cap["mandatory"]
+    require(queue["blockers"] == {} and not cap["blockers"] and not mandatory["rewrite_comparisons"]
+            and sum(mandatory.get(k, 0) for k in ("fast", "solver")) == pending["jobs"]
+            and sum(mandatory.get(k, 0) for k in ("admit", "cross_admit", "visible")) == pending["converted"]
+            and mandatory["ready_fits"] == queue["prior_ready"]
+            and queue["unknown_versions"] <= pending["jobs"] + pending["converted"],
+            "pending stage counts differ from preflight")
     membership = {}
     for kind in ("training", "donor", "support", "credit", "supplier", "winner"):
         values = impact["membership"][kind]
         if kind == "winner" and "unavailable" in values:
+            require(values == {"unavailable": "source has no winner snapshot"}, "ambiguous winner evidence")
             membership[kind] = dict(unavailable=True)
         else:
             membership[kind] = histogram(values, "retained withheld newly_eligible changed unknown")
@@ -435,6 +468,7 @@ def stage_summary(marker, pre, measured, *, support_root=None):
         row = membership[kind]
         require(row.get("retained", 0)+row.get("newly_eligible", 0) == expected["current"][field],
                 f"current {kind} membership differs from impact")
+    check_membership(membership, source.get("verified_fields", {}).get("ordered_winners"))
     extra = {}
     if support_root is None:
         row = membership["support"]

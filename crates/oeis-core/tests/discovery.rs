@@ -18,6 +18,7 @@ fn restart_reuses_saved_ticks_but_never_a_live_incarnation() {
     assert_eq!(second.next_event().unwrap(), 1);
     drop(second);
     std::fs::remove_file(path.join("publisher.lock")).unwrap();
+    std::fs::remove_file(path.join("publisher.guard")).unwrap();
     std::fs::remove_dir(path).unwrap();
 }
 

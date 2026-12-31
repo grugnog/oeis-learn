@@ -213,6 +213,15 @@ class _Statistics:
             raise ValueError("incomplete training snapshot winner membership")
 
 
+def ordered_winners(snapshot):
+    """A verified empty list is evidence. Histograms alone have no ordering."""
+    if snapshot is None:
+        return False
+    if not isinstance(snapshot, dict) or ("rows" in snapshot and not isinstance(snapshot["rows"], list)):
+        raise ValueError("invalid training snapshot winner rows")
+    return "rows" in snapshot
+
+
 def validate_counters(db, summary, snapshot):
     """Reconcile each available publication against its authenticated event range.
 
@@ -226,9 +235,7 @@ def validate_counters(db, summary, snapshot):
     snapshot = snapshot or {}
     stats_keys = {"qualification_stop_reasons", "qualification_bands", "full_matches", "possible_extensions"}
     full = bool(stats_keys & summary.keys() or {"stops", "bands", "matches", "extensions"} & snapshot.keys())
-    has_winners = "rows" in snapshot
-    if has_winners and not isinstance(snapshot["rows"], list):
-        raise ValueError("invalid training snapshot winner rows")
+    has_winners = ordered_winners(snapshot)
     stats = _Statistics(db, has_winners) if full or has_winners else None
     diagnostic = summary.get("source_revision") == "diagnostic"
     first_bands = Counter({b: 0 for b in BANDS})
@@ -239,17 +246,32 @@ def validate_counters(db, summary, snapshot):
             "SELECT id,summary,bundle,digest,counts FROM generations ORDER BY id"):
         if stats:
             stats.observe(db, n)
-        for entry, first, record, band, held, representative in db.execute("""
-                SELECT m.entry,t.first_solution,t.record,r.band,r.held_out,e.representative
+        for entry, first, record, band, held, representative, extra, shape, actual, assignment in db.execute("""
+                SELECT m.entry,t.first_solution,t.record,r.band,r.held_out,e.representative,
+                       e.extra,m.structure,s.value,a.value
                 FROM discovery_members m LEFT JOIN solution_tags t
                   ON (t.revision,t.entry,t.structure)=(?,m.entry,m.structure)
                 LEFT JOIN clean_events e ON e.id=m.audit_id AND e.entry=m.entry AND e.generation=m.generation
-                LEFT JOIN clean_results r ON r.id=e.result
+                LEFT JOIN clean_results r ON r.id=e.result AND r.entry=m.entry
+                LEFT JOIN clean_programs p ON p.id=r.program
+                LEFT JOIN clean_objects s ON s.id=p.structure
+                LEFT JOIN clean_objects a ON a.id=p.assignment
                 WHERE m.generation=? ORDER BY m.rowid""", (summary["catalog_revision"], n)):
             if (first not in (0, 1) or not diagnostic and first != int(entry not in seen)
                     or band not in BANDS or type(held) is not int or representative != 1):
                 raise ValueError(f"inconsistent first solution marker or missing compact result at generation {n}")
             tags = json.loads(record)
+            # The first accepted representative owns the tag, even if
+            # a later assignment won the ordered training slot.
+            origin = json.loads(extra).get("origin")
+            if origin is None:
+                origin = attribution.historical()
+                if "reference" in tags:
+                    origin["reference"] = attribution.reference(entry, shape, json.loads(assignment))
+            if (shape != actual or assignment is None or encode(origin) != encode(tags)
+                    or "reference" in tags and tags["reference"] != attribution.reference(
+                        entry, shape, json.loads(assignment))):
+                raise ValueError(f"inconsistent solution attribution at generation {n}")
             attribution.validate(tags)
             if "audit_lane" in tags and (tags["route"] != attribution.CROSS
                                          or tags["audit_lane"] not in ("general", "reserved")):
@@ -605,7 +627,7 @@ def loop_inventory(db, bundle):
     if (pool is not None and (not isinstance(pool, dict) or set(pool) != {"policy", "records"}
             or pool["policy"] != LOOP_POLICY or not isinstance(pool["records"], list))
             or not isinstance(snapshot, dict) or snapshot.get("generation") != bundle["generation"]
-            or not isinstance(snapshot.get("rows"), list) or not isinstance(snapshot.get("policy"), list)
+            or not ordered_winners(snapshot) or not isinstance(snapshot.get("policy"), list)
             or snapshot.get("revision") != bundle["revision"]
             or encode(snapshot["policy"]) != encode(training_policy())):
         raise ValueError("unknown or unbound format-6 loop policy")

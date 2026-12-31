@@ -48,7 +48,8 @@ FAMILIES = re.compile(
     r"verified_(?:files|file_bytes|integrity_ns|imported_events|imported_blocks|template_keys|template_logical_bytes)|"
     r"reused_verified_file_bytes|evidence_(?:written|reused)_bytes|new_work_image_bytes|bundle_written_bytes|"
     r"evidence_(?:(?:inventory|bounds|paths|metadata|digest|copy)_ns|digest_hits|digest_misses|repairs|files)|"
-    r"checkpoint_(?:(?:queued|packing|deferred)_bytes|(?:background|background_cpu|wait|settle|verification_lag)_ns)|"
+    r"checkpoint_(?:queued_bytes|(?:background|background_cpu|wait|settle|verification_lag)_ns|"
+    r"(?:packing|deferred|outstanding|reclaimed)_(?:bytes|allocated_bytes|unknown)|defer_(?:proof|reader|inventory|replacement))|"
     r"settle_(?:recheck|training|export|commit|retire)_ns|range_(?:frames|(?:written|reused|changed|index)_bytes)|"
     r"background_(?:archive_ranges|rotate|verify_[a-z_]+|publication_[a-z_]+|bundle_[a-z_]+|"
     r"deserialize_bundle|export_[a-z_]+|other)_ns|"
@@ -247,7 +248,8 @@ def add_pass(root, name, meta, data, tables):
         for kind, keys in (("gc", ("generation", "start_ns", "end_ns", "thread_cpu_ns", "collected", "uncollectable")),
                            ("pauses", ("start_ns", "end_ns", "wall_ns", "cpu_ns")),
                            ("publications", ("generation", "start_ns", "end_ns", "last_update_ns", "next_update_ns",
-                                             "export_bytes", "settled_ns", "settle_ns", *workload.PAYLOAD))):
+                                             "export_bytes", "settled_ns", "settle_ns", "commit_ns",
+                                             "settle_start_ns", "overlap_updates", *workload.PAYLOAD))):
             records = list(w.get(kind, []))
             if kind == "publications":
                 records.extend(data.get("exit_saves", []))
@@ -262,7 +264,9 @@ def add_pass(root, name, meta, data, tables):
                     if row.get("phase") in PHASES:
                         values["phase"] = row["phase"]
                 if kind == "publications":
-                    values["trigger"] = "exit" if row.get("trigger") == "exit" else "periodic"
+                    values["trigger"] = row["trigger"] if row.get("trigger") in ("exit", "explicit") else "periodic"
+                    if "counters" in row:
+                        values["counters"] = counters(row["counters"])
                     if row.get("outcome") in ("failed", "pending", "complete"):
                         values["outcome"] = row["outcome"]
                     hit = [r["values"] for r in resources if row["start_ns"] <= r["start_ns"] <= row["end_ns"]]
@@ -405,6 +409,8 @@ def between_pauses(window, timeline):
     if window.get("save_stalls") and not any(r["saves_s"] for r in work):
         return
     pauses = full + [r for r in rows if r["kind"] == "publications" and r["trigger"] == "periodic"]
+    pauses += [dict(start_ns=r["settle_start_ns"], end_ns=r["settled_ns"]) for r in pauses
+               if "settle_start_ns" in r and "settled_ns" in r]
     starts, ends = [], []
     for pause in sorted(pauses, key=lambda r: r["start_ns"]):
         starts.append(pause["start_ns"])
@@ -1083,6 +1089,8 @@ def chart(name, tables):
         elif r["kind"] in ("gc","publications","gap"):
             lane = {"gc":"GC","publications":"Save","gap":"Device idle ≥10 ms"}[r["kind"]]
             lanes[lane].append((t,r["end_ns"],1))
+            if r["kind"] == "publications" and "settle_start_ns" in r and "settled_ns" in r:
+                lanes[lane].append((r["settle_start_ns"], r["settled_ns"], 1))
     out = ['<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="780" viewBox="0 0 1100 780">',
            '<rect width="1100" height="780" fill="#f6f9fc"/><g font-family="sans-serif" fill="#17324a">',
            f'<text x="16" y="28" font-size="19">{escape(name)} · {span/1e9:.3f} seconds · empty lanes lack samples</text>']

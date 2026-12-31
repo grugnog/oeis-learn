@@ -20,6 +20,8 @@ mod membership;
 #[cfg(feature = "pyo3")]
 mod migration;
 #[cfg(feature = "pyo3")]
+pub(crate) use migration::publish::proposal_view;
+#[cfg(feature = "pyo3")]
 mod objects;
 #[cfg(feature = "pyo3")]
 mod publication;

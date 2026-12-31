@@ -397,3 +397,24 @@ def test_rules_and_lineage_are_bounded_before_expansion(monkeypatch):
             record = dict(history_ref=digest(data))
         with pytest.raises(ValueError, match="history.*budget"):
             format6.expand(record, db)
+
+
+@pytest.mark.parametrize("change", ["operation", "route", "reference", "audit_lane"])
+def test_original_solution_tags_must_match_admission(catalog, tmp_path, change):
+    def modify(db, bundle):
+        key, raw = db.execute("SELECT rowid, record FROM solution_tags ORDER BY rowid LIMIT 1").fetchone()
+        tags = json.loads(raw)
+        if change == "operation":
+            tags["operation"] = "independent"
+        elif change == "reference":
+            del tags["reference"]
+        else:
+            tags["route"] = "cross_target"
+            if change == "audit_lane":
+                tags["audit_lane"] = "reserved"
+        db.execute("UPDATE solution_tags SET record=? WHERE rowid=?", (json.dumps(tags), key))
+
+    old = stopped(catalog, tmp_path, customize=modify)
+    with pytest.raises(ValueError, match="solution attribution"):
+        with migration._read(old.state):
+            pass

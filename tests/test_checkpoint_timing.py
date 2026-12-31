@@ -182,7 +182,7 @@ def test_clean_stop_persists_timeout_collected_after_hourly_save(catalog, tmp_pa
 
 
 @pytest.mark.parametrize("entrypoint", ["cli", "context"])
-def test_clean_stop_reconciles_solver_expiry_during_final_save(
+def test_clean_stop_reconciles_solver_expiry_before_final_save(
     catalog, tmp_path, monkeypatch, entrypoint, stall_timer, capsys,
 ):
     from oeis_learn import cli, run as runner
@@ -205,20 +205,24 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(
         clock.advance(1)
 
     write_bundle = CurrentArchive.publish
+    quiesce = Workers.quiesce
+
+    def stop(pool):
+        assert stall_timer == expected_timer
+        pool.dispatch()
+        solver = next(slot for slot in pool.slots if slot.lane == "solver")
+        solver.process.join(timeout=8)
+        assert not solver.process.is_alive()
+        assert (tmp_path / "started").exists()
+        return quiesce(pool)
 
     def write(archive, *args, **kwargs):
-        # Neither publication nor the drain between them may rearm it.
+        assert not active[0].workers.slots
         assert stall_timer == expected_timer
-        if archive.generation == 0:
-            pool = active[0].workers
-            pool.dispatch()
-            solver = next(slot for slot in pool.slots if slot.lane == "solver")
-            solver.process.join(timeout=8)
-            assert not solver.process.is_alive()
-            assert (tmp_path / "started").exists()
         return write_bundle(archive, *args, **kwargs)
 
     with monkeypatch.context() as patch:
+        patch.setattr(Workers, "quiesce", stop)
         patch.setattr(runner, "Workers", partial(Workers, handler=solver_stall))
         patch.setattr(CurrentArchive, "publish", write)
         patch.setenv("OEIS_TEST_READY", str(tmp_path / "started"))
@@ -236,11 +240,11 @@ def test_clean_stop_reconciles_solver_expiry_during_final_save(
                 batch(run)
 
     logs = capsys.readouterr()
-    assert logs.err.count("phase=complete ") == 2
+    assert logs.err.count("phase=complete ") == 1
     assert stall_timer == expected_timer
     if entrypoint == "cli":
         final = json.loads(logs.out.splitlines()[-1])
-        assert final["save_generation"] == 2 and "shutdown_timing" in final
+        assert final["save_generation"] == 1 and "shutdown_timing" in final
     durable = saved_status(dest)
     receipt, = durable["timeout_receipts"]
     assert durable["worker_failures"] == 1 and durable["pending_by_stage"]["solver"] == 2
@@ -421,3 +425,37 @@ def test_clean_stop_settles_pending_hourly_save_once(catalog, tmp_path, stall_ti
     assert saved_status(dest)["save_generation"] == 2
     lines = [line for line in capsys.readouterr().err.splitlines() if "checkpoint generation=2 " in line]
     assert "phase=pending " in lines[-2] and "phase=complete " in lines[-1]
+
+
+def test_post_commit_update_and_settlement_cost_are_distinct():
+    from oeis_learn.timing import CoordinatorTiming
+    timing = CoordinatorTiming("summary")
+    with timing.checkpoint(2, trigger="periodic"):
+        timing.capture_pending = True
+    timing.optimizer_returned()
+    row = timing.publications[-1]
+    assert row["overlap_updates"] == 1 and row["next_update_ns"] is None
+    timing.counters["export_written_bytes"] += 11
+    timing.committed(2)
+    timing.settled_checkpoint("complete", row["end_ns"])
+    assert row["export_bytes"] == 11 and row["next_update_ns"] is None
+    timing.optimizer_returned()
+    assert row["end_ns"] <= row["commit_ns"] <= row["settled_ns"] <= row["next_update_ns"]
+
+
+def test_final_periodic_settlement_is_durable(catalog, tmp_path, monkeypatch):
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    dest, clock = tmp_path/"study", Clock()
+    with closing(Run(root, dest, "cpu", clock=clock)) as run:
+        run.save()
+        clock.advance(3601)
+        assert run.maybe_save()
+        original = run.archive.settle_checkpoint
+        def slow(**kwargs):
+            if run.archive.points.pending is not None:
+                clock.advance(7)
+            return original(**kwargs)
+        monkeypatch.setattr(run.archive, "settle_checkpoint", slow)
+        run.finish(saved=True)
+        assert run.archive.points.clock_at_commit is None
+        assert saved_status(dest)["discovery_clock"]["save_stalls"] == run.save_stalls == 7

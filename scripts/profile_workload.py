@@ -268,6 +268,9 @@ def checkpoint(event, recovery):
     elapsed = event.get("phase_ns", {}).get(phase, [0])[0]
     complete = event.get("deserialize_calls") == 1 if load else event.get("outcome") == "complete"
     speed = payload["bundle_bytes"] * 1000 / elapsed if complete and elapsed and "bundle_bytes" in payload else None
+    if not load:
+        payload.update({k: event[k] for k in ("settle_ns", "overlap_updates", "commit_ns", "export_bytes",
+                                             "next_update_ns", "outcome", "counters") if k in event})
     return dict(payload, trigger="restore" if load else event["trigger"], mb_per_second=speed,
                 memory=recovery if load else {key: event[key] for key in MEMORY if key in event})
 
@@ -1018,16 +1021,25 @@ def durable_error(row):
                 or not row["saves"][-1] <= row["stop"] < row["wall"]):
             return "invalid save windows"
         prior = 0
+        settlement = row.get("settlement_windows", [None, None])
+        if len(settlement) != 2:
+            return "missing settlement windows"
+        last_capture = 0
         for i, (start, end) in enumerate(intervals):
             if (not finite_seconds(start) or not finite_seconds(end)
                     or not prior < start < end <= row["wall"]-row["stop"]
-                    or abs((end-start)*1e9-row["save_ns"][i]) > 1):
+                    or settlement[i] is not None and not (
+                        len(settlement[i]) == 2 and all(map(finite_seconds, settlement[i]))
+                        and end <= settlement[i][0] < settlement[i][1] <= row["wall"]-row["stop"])
+                    or abs((end-start + (settlement[i][1]-settlement[i][0] if settlement[i] else 0))*1e9
+                           - row["save_ns"][i]) > 1):
                 return "invalid routine window"
-            prior = end
+            prior = settlement[i][1] if settlement[i] else end
+            last_capture = end
         if row["version"] != initial["version"] + row["steps"]:
             return "unreconciled version"
         if not row["final_steps"] or row["final_steps"] != sum(
-                step for ns, _, step in row["completions"] if ns/1e9 >= prior):
+                step for ns, _, step in row["completions"] if ns/1e9 >= last_capture):
             return "wrong post-save updates"
     except KeyError as exc:
         return f"missing durable field {exc}"

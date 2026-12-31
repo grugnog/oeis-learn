@@ -14,21 +14,34 @@ import tempfile
 import zlib
 
 
+from . import checkpoint_staging
 PAGE_BYTES = 64 << 10
 ARCHIVE_FILES = 3
 OWNER = "user.oeis.recovery"
 _NO_ATTRIBUTES = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM)
 
 
-def account_originals(timing, paths, counter):
-    """Charge originals still present, including a partially deferred retirement."""
-    if timing.enabled:
-        for path in paths:
-            try:
-                timing.counters[counter] += path.lstat().st_size
-            except OSError:
-                # Missing or unreadable originals are not a measured byte count.
-                continue
+def account_originals(timing, paths, counter, *, gauge=False):
+    """Measure logical and allocated bytes separately, never infer free space."""
+    if not timing.enabled:
+        return
+    logical = allocated = unknown = 0
+    for path in set(paths):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            unknown += 1
+        else:
+            logical += info.st_size
+            allocated += 512*info.st_blocks
+    prefix = counter.removesuffix("_bytes")
+    for key, value in ((counter, logical), (prefix+"_allocated_bytes", allocated), (prefix+"_unknown", unknown)):
+        if gauge:
+            timing.counters[key] = value
+        else:
+            timing.counters[key] += value
 
 
 def archive_bound(size):
@@ -86,7 +99,7 @@ def remove_owned(path, stamp):
 
 def _stage_range(path, block):
     """A worker may write only a private, previously absent staging file."""
-    with path.open("xb") as out:
+    with checkpoint_staging.create(path) as out:
         encoded = zlib.compress(block, 1)
         out.write(encoded)
         claim(path, path, hashlib.sha256(encoded).hexdigest())
@@ -218,7 +231,7 @@ def _write_pack(image, folder, digest, base, workers):
         index.write(raw)
         index_sha.update(raw)
 
-    with (folder / "archive.pack").open("xb") as pack, (folder / "archive.idx").open("xb") as index, (
+    with checkpoint_staging.create(folder / "archive.pack") as pack, checkpoint_staging.create(folder / "archive.idx") as index, (
             ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()) as pool:
         while block := image.read(PAGE_BYTES):
             sha.update(block)
@@ -257,7 +270,9 @@ def _transaction(folder, digest, path, base, workers, timing):
     txn = folder / (".archive-" + digest)
     marker = folder / (digest + ".json")
     if not os.path.lexists(txn):
-        with tempfile.TemporaryDirectory(dir=folder) as temp, path.open("rb") as image:
+        if any(os.path.lexists(marker.with_suffix(ext)) for ext in (".pack", ".idx")):
+            raise ValueError("partial recovery pack requires exclusive cleanup")
+        with checkpoint_staging.directory(folder) as temp, path.open("rb") as image:
             temp = Path(temp)
             data, reused, changed = _write_pack(image, temp, digest, base, workers)
             if timing is not None and timing.enabled:
@@ -271,7 +286,7 @@ def _transaction(folder, digest, path, base, workers, timing):
             owners = {item.hex() for _, item, *_ in _index(manifest, data)} - {digest}
             data["borrowed"] = {key: RecoveryPoints.digest(_regular(folder / (key + ".pack")))
                                 for key in sorted(owners)}
-            with manifest.open("x") as out:
+            with checkpoint_staging.create(manifest, "x") as out:
                 json.dump(data, out, separators=(",", ":"))
                 out.flush()
                 os.fsync(out.fileno())
@@ -475,7 +490,7 @@ def freeze(source, root, slot, workers, fault, *, timing=None):
         raise ValueError("expected one or two archive workers")
     folder = _replica(root / "pages", slot)
     ensure_durable_directory(folder)
-    with tempfile.TemporaryDirectory(dir=folder) as tmp, source.open("rb") as stream:
+    with checkpoint_staging.directory(folder) as tmp, source.open("rb") as stream:
         tmp = Path(tmp)
         fault("before_range")
         digest, keys, reused, written = _stage_image(stream, folder, tmp, workers)
@@ -494,7 +509,7 @@ def freeze(source, root, slot, workers, fault, *, timing=None):
         with timing.span("range_sync") if timing is not None else nullcontext():
             if not manifest.exists():
                 path = tmp / "manifest"
-                with path.open("xb") as data:
+                with checkpoint_staging.create(path) as data:
                     data.write(raw)
                     claim(path, manifest, hashlib.sha256(raw).hexdigest())
                     data.flush()
@@ -710,6 +725,9 @@ def orphans(root, keep, *, reserved=(), directories=None):
     """Return only positively owned deletion candidates. Census all files separately."""
     from .evidence_snapshots import OBJECT
 
+    # A borrowed frame may retain only its owner's data file. Preserve the
+    # whole stem until its last consumer disappears.
+    reserved = set(reserved) | {p.stem for p in keep if p.suffix == ".pack"}
     candidates = {}
     for path in root.iterdir():
         if path in keep:
@@ -747,3 +765,38 @@ def orphans(root, keep, *, reserved=(), directories=None):
             if stamp := owned(path):
                 candidates[path] = stamp
     return candidates
+
+
+def repair_partial(path, keep, unlink):
+    """Under exclusive cleanup, discard a torn orphan set before repacking.
+
+    Never remove a borrowed pack, a transaction's files or an unproved remnant.
+    The standalone source remains durable throughout any interrupted retry.
+    """
+    from .state import RecoveryPoints, fsync_directory
+
+    folder, digest = path.parent / "pages", path.name[:64]
+    files = [folder / (digest + ext) for ext in (".json", ".idx", ".pack")]
+    found = [p for p in files if os.path.lexists(p)]
+    if not found or found == files or os.path.lexists(folder / (".archive-" + digest)):
+        return
+    if not keep.isdisjoint(found) or RecoveryPoints.digest(_regular(path)) != digest:
+        raise ValueError("cannot repair shared or unverified recovery pack")
+    checked = {p: owned(p) or (p.suffix == ".json" and _sealed(_regular(p))) for p in found}
+    if not all(checked.values()):
+        raise ValueError("unowned partial recovery pack")
+    for item, stamp in checked.items():
+        unlink(item, stamp)
+    fsync_directory(folder)
+
+
+def orphan_groups(root, orphans):
+    """Do not split a pack at a cleanup batch boundary. Drop its marker first."""
+    groups = {}
+    for path in orphans:
+        if path.parent == root / "pages":
+            groups.setdefault(path.stem, []).append(path)
+        else:
+            yield [path]
+    for members in groups.values():
+        yield sorted(members, key=lambda p: p.suffix != ".json")

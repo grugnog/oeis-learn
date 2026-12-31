@@ -6,6 +6,11 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
+pub(crate) fn proposal_view() -> &'static str {
+    let start = SCHEMA.find("CREATE VIEW fitted_proposals AS").unwrap();
+    SCHEMA[start..].split_once(';').unwrap().0
+}
+
 const SCHEMA: &str = r#"
 -- Both stores are empty. Replace the standalone projection before any
 -- tables refer to it. Rename the proposal parent to retarget all foreign keys,

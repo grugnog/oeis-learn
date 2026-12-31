@@ -391,6 +391,10 @@ def training(rows, *, windows=None):
             result[key] = phases(a, b, key)
         result["input_gaps"] = b["input_gaps"] - a["input_gaps"]
         result["counters"] = delta(a["counters"], b["counters"])
+        # Outstanding originals describe the end of the window. A successful
+        # retry may reduce this gauge even while the cumulative counters rise.
+        result["counters"].update({k: n for k, n in b["counters"].items()
+                                   if k.startswith("checkpoint_outstanding_")})
         result["calls"] = {
             name: histogram_delta(a.get("calls", {}).get(name, {}).get("bins", [0]*64), hist["bins"])
             for name, hist in b.get("calls", {}).items()}
@@ -402,7 +406,11 @@ def training(rows, *, windows=None):
         result["startup"].update({k: v for k, v in a["counters"].items() if k.startswith("recovery_")})
         result["startup"]["deserialize_calls"] = a["counters"].get("calls.deserialize_bundle")
         result["residual_ns"] = round(result["active_seconds"]*1e9)-sum(t[0] for t in result["phase_ns"].values())
-        result["publications"] = [p for p in b.get("publications", []) if p["end_ns"] >= first["monotonic_ns"]]
+        # A capture can precede this window and settle inside it. Retain
+        # the newest observed state even if the last sample evicted the cut.
+        result["publications"] = list({p["generation"]: p for row in rows
+            for p in row["coordinator_timing"].get("publications", [])
+            if p.get("settled_ns", p["end_ns"]) >= first["monotonic_ns"] or p.get("outcome") == "pending"}.values())
         result["updates"] = list({u["batch"]: u for r in rows for u in r["coordinator_timing"].get("updates", [])
                                   if u["end_ns"] >= first["monotonic_ns"]}.values())
         result["pauses"] = [r["coordinator_timing"]["longest_input_gap"] for r in rows[1:]

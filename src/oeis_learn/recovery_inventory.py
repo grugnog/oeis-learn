@@ -147,7 +147,7 @@ def census(root, keep, candidates, *, verified):
                 return "staged"
             return "unknown" if verified else "pinned"
         if (first.startswith(("current.sqlite", "requests.sqlite"))
-                or first in {"history", "prompts", "publisher.lock", "recovery-generation",
+                or first in {"history", "prompts", "publisher.lock", "publisher.guard", "recovery-generation",
                              "migration.json", "installation.json", "attempt-samples", "progress"}):
             return "live"
         return "unknown"
@@ -189,3 +189,56 @@ def census(root, keep, candidates, *, verified):
                 physical_allocated_bytes=sum(totals.values()), physical_devices=devices,
                 physical_logical_bytes=sum(row["logical"] for row in devices.values()),
                 allocation_by_role=dict(totals), allocation_by_category=dict(categories))
+
+
+def pin_history(points, history, pending, dependencies):
+    """Prove all older images, including the physical owners of borrowed frames.
+
+    Called under the exclusive pin. The two current replicas and pending
+    replacements already have full proofs. Cache only unchanged file identities
+    and recheck their union again immediately before retiring any originals.
+    """
+    from . import checkpoint_pages
+    from .state import _observed, _unchanged
+
+    recent = points._recent(history)
+    replicas = {(ref["slot"], ref["digest"]) for _, row in history
+                if row["generation"] in recent and (ref := row.get("evidence"))}
+    checked = {}
+    for _, row in history:
+        if row["generation"] in recent:
+            continue
+        if (ref := row.get("evidence")) and (ref["slot"], ref["digest"]) not in replicas:
+            raise ValueError("unverified historical evidence replica")
+        path = points.work_path(row)
+        key = path, repr(row.get("ranges"))
+        if "ranges" not in row:
+            for suffix in ("-wal", "-shm", "-journal"):
+                sibling = path.with_name(path.name + suffix)
+                if _observed(sibling) is not None:
+                    raise ValueError("unexpected historical checkpoint sidecar")
+                dependencies[sibling] = None
+        if path in pending:
+            # Keep borrowed owners even after the first original disappears.
+            proof = {p: stamp for p, stamp in pending[path].items() if p != path}
+            # archive() has already materialized and checked this replacement.
+            # A surviving standalone image will force a new check next time.
+            checked[key] = proof
+        else:
+            if key in checked:
+                continue
+            proof = points._verified_images.get(key)
+            if not proof or not _unchanged(proof) or (path.is_file() and path not in proof and "ranges" not in row):
+                assets = points.work_paths(row)
+                proof = {p: _observed(p) for p in assets}
+                if "ranges" in row or not checkpoint_pages.verify_pack(path, assets):
+                    with checkpoint_pages.readable(path, header=row.get("ranges")) as image:
+                        if points.digest(image) != row["work"]:
+                            raise ValueError("changed historical work image")
+                if not _unchanged(proof):
+                    raise ValueError("changed historical work dependencies")
+            checked[key] = proof
+        for asset, stamp in proof.items():
+            if stamp is None or dependencies.setdefault(asset, stamp) != stamp:
+                raise ValueError("changed historical dependency")
+    points._verified_images = checked

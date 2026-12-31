@@ -430,3 +430,113 @@ def test_production_exit_with_late_receipt_includes_both_verified_images():
         point.update(generation=6, slot=1)
     final["ranges"]["generation"] = 6
     assert overlap.validate(result, fresh, proof, production=True)["restarted"]["generation"] == 6
+
+
+def test_no_update_budget_reports_unknown_and_preserves_worker_progress(tmp_path, run, monkeypatch):
+    monkeypatch.setenv("OEIS_CHECKPOINT_IDLE_SECONDS", "1")
+    now = [0]
+    monkeypatch.setattr(overlap.time, "monotonic_ns", lambda: now[0])
+    def batch():
+        now[0] += 600_000_000
+        run.workers.flow["solver.completed"] += 1
+    run.batch = batch
+    with pytest.raises(TimeoutError, match="learner"):
+        overlap.train(run, tmp_path, 0)
+    assert overlap.read_failure(tmp_path)["progress"]["solver"] == 2
+
+
+def test_crossing_batch_timeout_is_accounted_once(tmp_path, run):
+    future = Future()
+    def batch():
+        run.training_metrics["optimizer_steps"] += 1
+        run.training_metrics["examples"] += 32
+        if run.training_metrics["optimizer_steps"] == 2:
+            run.worker_failure_causes["solver_wall_timeout"] = 1
+            run.worker_failures += 1
+            future.set_result(None)
+    run.batch = batch
+    extra = {}
+    window = overlap.train(run, tmp_path, 0, pending=future, boundary=extra)
+    assert window["optimizer_steps"] == 1 and not window["solver_timeouts"]
+    assert extra["crossing"]["solver_timeouts"] == extra["crossing"]["optimizer_steps"] == 1
+
+
+def test_bounded_restore_diagnostics_and_second_failure(tmp_path, run):
+    import sqlite3
+    overlap.record_failure(tmp_path, None, None, "restore", 5, error=RuntimeError("private"))
+    assert overlap.read_failure(tmp_path)["execution_full"] is None
+    run.archive.worker = SimpleNamespace(executions=SimpleNamespace(occupancy=lambda: (45, 3, 2)))
+    overlap.record_failure(tmp_path, run, overlap.failure_counts(run), "audit", 5,
+                           error=sqlite3.OperationalError("database is locked"))
+    report = overlap.read_failure(tmp_path)
+    assert report["phase"] == "audit" and report["sqlite_error_code"] == "SQLITE_BUSY"
+    assert report["execution_occupancy"] == dict(bytes=45, owners=3, idle=2)
+    assert "private" not in str(report)
+
+
+def detailed_report():
+    result, fresh, proof = production_report()
+    result["inventory"] = dict(blocks=1, shards=1, history_bytes=5, image_bytes=65533, learner_bytes=1)
+    zero = dict.fromkeys(overlap.ACTIVITY, 0)
+    activity = dict(zero, optimizer_steps=1, examples=32)
+    result["opening"] = activity
+    final = result["shutdown"]
+    for n, cut in enumerate([*result["saves"], final], 2):
+        values = cut["observations"]
+        before = cut.get("before", cut.get("after"))
+        activity = {k: activity[k]+before[k] for k in zero}
+        cut.update(at_capture=activity, foreground=zero.copy())
+        size = 65533 if n == 3 else 65536
+        pack = None
+        values.update(verified_imported_blocks=1, evidence_files=1)
+        if n > 2:
+            pack = dict(generation=n-2, image_bytes=size, original=False, learner=False, outcome="written")
+            values.update(range_frames=1, range_changed_bytes=size, range_index_bytes=76,
+                          range_written_bytes=100, range_reused_bytes=0)
+        receipt = dict(generation=n, parent=n-1, slot=(n-1)%2, retired=n>2, pack=pack,
+                       image_bytes=65536, learner_bytes=1, offer_keys=n, offer_receipts=n, offer_limit=10)
+        if cut is final:
+            values.update(verify_imported_ns=1, verify_references_ns=1, publication_inputs_ns=1,
+                          evidence_reused_bytes=5, evidence_written_bytes=0)
+            write = dict.fromkeys(restart.SAVE_COUNTERS, 0)
+            write.update({k: v for k, v in values.items() if not k.startswith("exit_")})
+            final.update(folded_receipt=False, writes=[dict(duration_ns=22, observations=write,
+                                                           receipt=receipt, weights=final["checkpoint"]["weights"])])
+        else:
+            values.update(sqlite_backup_ns=1, checkpoint_queued_bytes=65537)
+            cut.update(receipt=receipt, boundary=dict(crossing=zero.copy(), settlement=zero.copy(), observed_ns=0))
+    return result, fresh, proof
+
+
+@pytest.mark.parametrize("change", [
+    lambda s, f: s[1]["observations"].update(range_frames=999),
+    lambda s, f: s[1]["observations"].update(range_changed_bytes=65536),
+    lambda s, f: s[1]["observations"].update(range_index_bytes=1),
+    lambda s, f: s[1]["observations"].update(verified_imported_blocks=0),
+    lambda s, f: s[1]["observations"].update(background_verify_imported_ns=0),
+    lambda s, f: s[1]["receipt"]["pack"].update(generation=2),
+    lambda s, f: s[2]["receipt"].update(offer_receipts=11),
+    lambda s, f: s[2]["boundary"]["crossing"].update(solver_timeouts=1),
+    lambda s, f: s[1]["at_capture"].update(solver=1),
+    lambda s, f: f["writes"][0]["observations"].update(verify_ledger_ns=23),
+    lambda s, f: f["observations"].update(verify_ledger_ns=23),
+    lambda s, f: f["writes"][0]["receipt"].update(parent=1),
+])
+def test_reconcile_periodic_and_exit_receipts(change):
+    result, fresh, proof = detailed_report()
+    overlap.validate(result, fresh, proof, production=True)
+    change(result["saves"], result["shutdown"])
+    with pytest.raises(ValueError):
+        overlap.validate(result, fresh, proof, production=True)
+
+
+@pytest.mark.parametrize("waiting", [True, False])
+def test_no_runnable_work_or_stuck_verification(tmp_path, run, monkeypatch, waiting):
+    monkeypatch.setenv("OEIS_CHECKPOINT_IDLE_SECONDS", "2")
+    monkeypatch.setenv("OEIS_CHECKPOINT_MAX_SECONDS", "3")
+    now = [0]
+    monkeypatch.setattr(overlap.time, "monotonic_ns", lambda: now[0])
+    run.batch = lambda: now.__setitem__(0, now[0]+1_000_000_000)
+    with pytest.raises(TimeoutError, match="verification" if waiting else "worker"):
+        overlap.train(run, tmp_path, 0, pending=Future() if waiting else None)
+    assert overlap.read_failure(tmp_path)["progress"]["batches"] == (3 if waiting else 2)

@@ -304,3 +304,21 @@ def test_remaining_bytes_by_device():
     unknown = review.project(phases, ["work"], None, 16*m)
     assert unknown["extra_free_needed_bytes"] is None and unknown["phases"]["restore"]["margin_bytes"] is None
     assert review.project(phases, ["source", "catalog"], 0, 16*m)["extra_free_needed_bytes"] == 0
+
+
+def test_default_and_recount_share_membership_invariants():
+    from copy import deepcopy
+
+    known = dict(retained=3, withheld=1, newly_eligible=1)
+    membership = dict(training=known, donor={"retained": 2}, winner=known,
+                      credit=known, support=known, supplier=known)
+    review.check_membership(membership, True)
+    for key in ("support", "credit", "winner", "supplier"):
+        invalid = {k: deepcopy(value) for k, value in membership.items()}
+        invalid[key]["retained"] = 9
+        with pytest.raises(review.ReviewError):
+            review.check_membership(invalid, True)
+    membership.update(winner=dict(unavailable=True), supplier=dict(unknown=5))
+    review.check_membership(membership, False)
+    with pytest.raises(review.ReviewError):
+        review.check_membership(dict(membership, supplier=dict(unknown=9)), False)

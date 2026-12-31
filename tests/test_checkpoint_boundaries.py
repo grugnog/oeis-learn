@@ -219,7 +219,7 @@ def test_cleanup_limits_dependency_probes_and_detects_mid_batch_damage(catalog, 
     assert report["status"] == "deferred" and report["removed_files"] == 1
     assert sum(p.exists() for p in paths) == total - 1
     newest.write_bytes(original)
-    monkeypatch.setattr(state, "CLEANUP_BATCH", 4)
+    monkeypatch.setattr(state, "ORPHAN_BATCH", 4)
     remaining = total - 1
     while remaining:
         report = points.cleanup_report(apply=True)
@@ -251,7 +251,7 @@ def test_cleanup_dependency_probes_are_independent_of_backlog(catalog, tmp_path,
 
     monkeypatch.setattr(recovery_inventory, "walk", inventory)
     monkeypatch.setattr(Path, "lstat", count)
-    monkeypatch.setattr(state, "CLEANUP_BATCH", 4)
+    monkeypatch.setattr(state, "ORPHAN_BATCH", 4)
     counts = []
     for added in (8, 64):
         for n in range(added):
@@ -431,3 +431,163 @@ def test_pending_failure_is_terminal_and_keeps_two_pairs(catalog, tmp_path, monk
         assert run.archive.points._records() == prior
     points = state.RecoveryPoints(path)
     assert [points.record(k)[0]["generation"] for k in (1, 2)] == [1, 2]
+
+
+def test_wrong_thread_close_keeps_pending_writer(catalog, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from oeis_learn.run import Run
+
+    source = catalog({ENTRY: [(n, n) for n in range(32)]})
+    root = tmp_path / "owner"
+    with closing(Run(source, root, "cpu")) as run, ThreadPoolExecutor(1) as other:
+        run.save()
+        run.save(periodic=True)
+        run.archive.points.pending.future.result(timeout=30)
+        for close in (run.close, run.archive.close):
+            with pytest.raises(RuntimeError, match="owner"):
+                other.submit(close).result(5)
+            with pytest.raises(BlockingIOError):
+                CurrentArchive(source, root)
+        run.settle_checkpoint()
+        assert run.archive.generation == 2
+    run.close()
+    with CurrentArchive(source, root) as live:
+        assert live.generation == 2
+
+
+def test_abnormal_close_cancels_verified_capture(catalog, tmp_path):
+    from oeis_learn.run import Run
+
+    source = catalog({ENTRY: [(n, n) for n in range(32)]})
+    root = tmp_path / "cancel"
+    with pytest.raises(KeyboardInterrupt):
+        with Run(source, root, "cpu") as run:
+            run.save()
+            run.save(periodic=True)
+            points = run.archive.points
+            pending = points.pending
+            pending.future.result(timeout=30)
+            raise KeyboardInterrupt()
+    assert points.pending is None and points._failed and not pending.marker.exists()
+    assert points._watermark() == 1
+    with CurrentArchive(source, root) as live:
+        assert live.generation == 1
+
+
+def test_lock_replacement_revokes_publication(catalog, tmp_path):
+    from oeis_learn.run import Run
+    source = catalog({ENTRY: [(n, n) for n in range(32)]})
+    root = tmp_path / "replace"
+    with closing(Run(source, root, "cpu")) as run:
+        run.save()
+        run.save(periodic=True)
+        path = root / "publisher.lock"
+        path.unlink()
+        path.touch()
+        with pytest.raises(BlockingIOError):
+            CurrentArchive(source, root)
+        with pytest.raises((ValueError, OSError), match="writer"):
+            run.settle_checkpoint()
+    with CurrentArchive(source, root) as live:
+        assert live.generation == 1
+
+
+@pytest.mark.parametrize("fault", ["competing", "watermark", "private", "fallback"])
+def test_synchronous_marker_rechecks_capture(catalog, tmp_path, fault):
+    from oeis_learn.run import Run
+
+    source = catalog({ENTRY: [(n, n) for n in range(32)]})
+    root = tmp_path / "conflict"
+    with closing(Run(source, root, "cpu")) as run:
+        run.save()
+        points = run.archive.points
+        old, = points._records()
+
+        def change(where):
+            if where != "before_marker":
+                return
+            if fault == "competing":
+                (points.root / ("0000000000000002-" + "0"*64 + ".commit")).touch()
+            elif fault == "watermark":
+                points._remember(2)
+            else:
+                path = old if fault == "fallback" else next(points.root.glob("*/commit"))
+                new = tmp_path/"copy"
+                new.write_bytes(path.read_bytes())
+                new.replace(path)
+
+        points.range_fault = change
+        with pytest.raises(ValueError, match="changed"):
+            run.save()
+        assert len(points._records(refresh=True)) == 1 + (fault == "competing")
+
+
+def test_stage_reclamation_requires_same_child_and_directory(tmp_path):
+    from oeis_learn import checkpoint_staging as stage
+
+    with stage.directory(tmp_path) as directory:
+        with stage.create(directory/"learner") as out:
+            out.write(b"owned")
+        with stage.create(directory/"part") as out:
+            out.write(b"old")
+        other = tmp_path/"new"
+        other.write_bytes(b"old")
+        other.replace(directory/"part")
+        (directory/"notes").write_bytes(b"operator")
+        (directory/"indirect").symlink_to(directory/"notes")
+    assert {p.name for p in directory.iterdir()} == {"notes", "part", "indirect"}
+    stage.sweep(tmp_path)
+    assert (directory/"part").read_bytes() == b"old"
+
+
+def test_dead_private_pack_stage_reclaimed_on_writer_open(catalog, tmp_path):
+    import subprocess
+    import sys
+    root, path, points = _study(catalog, tmp_path)
+    folder = points.root/"pages"
+    folder.mkdir(exist_ok=True)
+    subprocess.run([sys.executable, "-c", """
+import os, sys
+from pathlib import Path
+from oeis_learn import checkpoint_staging as stage
+with stage.directory(Path(sys.argv[1])) as temp:
+    with stage.create(temp/"archive.pack") as pack:
+        pack.write(b'pending')
+        pack.flush()
+    os._exit(0)
+""", str(folder)], check=True)
+    assert list(folder.glob(".checkpoint-*"))
+    with CurrentArchive(root, path):
+        assert not list(folder.glob(".checkpoint-*"))
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+@pytest.mark.parametrize("fault", ["rewrite", "replace"])
+def test_authenticated_fallback_cannot_change_after_read(catalog, tmp_path, monkeypatch, periodic, fault):
+    from oeis_learn.run import Run
+
+    source = catalog({ENTRY: [(n, n) for n in range(32)]})
+    root = tmp_path/"changed"
+    with closing(Run(source, root, "cpu")) as run:
+        run.save()
+        points = run.archive.points
+        old, = points._records()
+        marker = type(points)._marker
+        reads = []
+        def change(self, path):
+            row = marker(self, path)
+            if path == old:
+                reads.append(1)
+                if len(reads) == 2:
+                    if fault == "rewrite":
+                        path.write_bytes(b"0"*path.stat().st_size)
+                    else:
+                        copy = tmp_path/"swap"
+                        copy.write_bytes(path.read_bytes())
+                        copy.replace(path)
+            return row
+        monkeypatch.setattr(type(points), "_marker", change)
+        with pytest.raises(ValueError, match="changed"):
+            run.save(periodic=periodic)
+            run.settle_checkpoint()
+        assert len(reads) >= 2 and points._records(refresh=True) == [old]

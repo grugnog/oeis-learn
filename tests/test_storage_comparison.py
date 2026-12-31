@@ -405,14 +405,16 @@ def test_reference_rates_preflight_pairs_and_reduction(tmp_path):
 
 
 @pytest.mark.serial
-def test_sustained_control_reopens_genuine_history_and_reconciles_the_tail(tmp_path):
+@pytest.mark.parametrize("periodic", [False, True])
+def test_sustained_control_reopens_genuine_history_and_reconciles_the_tail(tmp_path, periodic):
     import sys
     from scripts.profile_storage import live_env, observe
     from scripts.profile_workload import storage_work_errors
     from scripts.compare_storage import _valid_flow
 
     spec = dict(mode="burst", waves=6, duration=.001, depth=1, reads=False)
-    row = observe(sys.executable, tmp_path, spec, live_env())
+    row = observe(sys.executable, tmp_path, dict(spec, periodic=periodic), live_env())
+    assert [bool(w) for w in row["settlement_windows"]] == [periodic, periodic]
     assert row["start_counts"]["new_verdicts"] == 8 * 16
     assert row["resolved"] == 6 * 16 and row["steps"] >= 6
     assert row["cutoff"]["completed"] < 6 and _valid_flow(row, 6)

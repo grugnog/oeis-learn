@@ -366,7 +366,7 @@ pub(crate) type EvidenceParts = [Option<[u8; 32]>; 3];
 
 pub(crate) fn publication_inputs(db: &Connection) -> rusqlite::Result<[String; 4]> {
     let mut schema = Sha256::new();
-    schema.update(b"publication-inputs/v2\0");
+    schema.update(b"publication-inputs/v3\0");
     schema.update(sql_digest(
         db,
         "SELECT * FROM main.sqlite_schema ORDER BY rowid",
@@ -398,7 +398,12 @@ pub(crate) fn publication_inputs(db: &Connection) -> rusqlite::Result<[String; 4
         Ok(())
     };
     include(0, "fitted_evaluations")?;
-    include(1, "fitted_proposals")?;
+    let compact: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='view' AND name='fitted_proposals' AND sql=?1)",
+        [crate::discovery::proposal_view()], |row| row.get(0))?;
+    if !compact {
+        include(1, "fitted_proposals")?;
+    }
     include(2, "recipient_verdicts")?;
     for table in [
         "discovery_epoch",
@@ -411,6 +416,18 @@ pub(crate) fn publication_inputs(db: &Connection) -> rusqlite::Result<[String; 4
     for (table, _) in SUPPLEMENTS {
         if db.table_exists(Some("main"), table)? {
             include(3, table)?;
+        }
+    }
+    if compact {
+        // Only an invalidation key. Rebuild the original public leaf on any
+        // change. Bind raw owner identities too, even before prefix verification.
+        for sql in [
+            "SELECT k.rowid,k.id,k.target,k.profile,k.owner,e.identity FROM main.proposal_keys k NOT INDEXED
+                LEFT JOIN main.audit_events e ON e.ordinal=k.owner",
+            "SELECT id,data FROM main.proposal_profiles NOT INDEXED",
+            "SELECT ref,evaluation FROM main.evaluation_sizes NOT INDEXED",
+        ] {
+            groups[1].update(sql_digest(db, sql)?);
         }
     }
     let bindings = groups[0].clone().finalize();
