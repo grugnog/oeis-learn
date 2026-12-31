@@ -1,5 +1,8 @@
 # First restart on a private copy
 
+For five saves with a separately built candidate, see the
+[checkpoint investigation](checkpoint-investigation.md#one-private-workstation-run).
+
 Use this check **only after separate approval and successful installation** at
 `$WORK/new`, followed by permission for this short training exercise. Keep the
 original run stopped, the installation idle at generation 1 and the independent

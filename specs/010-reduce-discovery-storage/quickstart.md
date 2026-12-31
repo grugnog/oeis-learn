@@ -2,12 +2,14 @@
 
 ## Current command map
 
-The generation-48 [workstation study](convergence-migration.md#workstation-evidence-and-operator-choice)
-is complete. **One guarded preparation is in progress at `fde6f6ad`.**
-Keep the launcher, checkout, driver files, image and input paths unchanged.
-After it exits, use the [read-only collector](migration-review.md) on
-the existing workspace. Keep the original `review.zip` in place. It
-describes preflight. The new, external ZIP includes the stage review.
+The generation-48 [workstation study](convergence-migration.md#workstation-evidence-and-operator-choice),
+guarded preparation, installation and [first restart](first-restart.md)
+are complete. Keep the launcher, checkout, driver files, image and input
+paths at `fde6f6ad` for the existing installation. Retain the preflight
+review, [external review](migration-review.md) and rollback files.
+Use the [five-save trial](checkpoint-investigation.md#one-private-workstation-run)
+for the next private checkpoint investigation. Keep training stopped.
+A new conversion is unnecessary.
 See [what remains open](local-recovery.md#remaining-decisions).
 Keep the
 [401,000-event study and both earlier workstation samples](results.md#reconciliation-of-the-two-workstation-reviews)

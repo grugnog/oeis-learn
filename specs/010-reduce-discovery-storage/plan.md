@@ -2,8 +2,8 @@
 
 > **Phase 24.** Guarded preparation started at `fde6f6ad` with the
 > [workstation selection](convergence-migration.md#workstation-evidence-and-operator-choice).
-> Keep the protected checkout and image pinned. Once the operator exits,
-> [collect one external review](migration-review.md). See the [local CPU
+> Keep the protected checkout, image and [external review](migration-review.md).
+> See the [local CPU
 > evidence and outstanding decisions](local-recovery.md). Installation,
 > validation on a copy, cutover and release remain separate decisions.
 
@@ -11,9 +11,9 @@
 > removed unused code on `010-phase-24-local`. [Phase 26](tasks.md#phase-26--cleanup-after-verified-installation)
 > retires superseded systems after installation, recovery and the relevant
 > evidence decisions. See [the dependency inventory](cleanup.md) for what
-> must stay available until then. Neither phase changes the running migration.
+> must stay available until then. Keep the original migration build pinned.
 
-**Branch** `010-reduce-discovery-storage` · **Updated** 2026-12-29 · [Specification](spec.md)
+**Branch** `010-reduce-discovery-storage` · **Updated** 2026-12-31 · [Specification](spec.md)
 
 The local branch `010-phase-24-local` descends directly from `fde6f6ad`.
 The original driver owns preflight, retries and any separately approved
@@ -22,6 +22,11 @@ loading either wheel. A separate first-restart exercise uses the original
 image. The local module split moves source reading, reporting and cleanup
 accounting behind the existing locks. It changes the build fingerprint.
 Never substitute it for the migration build on an in-progress stage.
+
+Installation and the first private restart succeeded. Phase 27 measures [five private checkpoints](checkpoint-investigation.md).
+The migration build authenticates the original installation. The separate
+candidate receives only a disposable copy and the read-only catalog.
+Keep the existing backup strategy and defer Phase 26.
 
 **Input** [Workstation observations and code review](research.md) against
 [merged main](https://github.com/grugnog/oeis-learn/tree/14ddde5e363f8194d209e4d03cd57ccc47c42614).
