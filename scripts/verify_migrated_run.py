@@ -157,6 +157,16 @@ def protected(work, parent):
 SERIES = 5
 
 
+def overlap_tools():
+    # This module is mounted only for candidate training. The original
+    # migration image and first-restart procedure have no new dependency.
+    if __package__:
+        from . import checkpoint_overlap
+    else:
+        import checkpoint_overlap
+    return checkpoint_overlap
+
+
 def budget(root, pair, image, files, floor, *, largest=0, saves=1):
     """Include two independent pairs, live image, restore overlap, journal and temp work."""
     fs = os.statvfs(root)
@@ -192,7 +202,7 @@ def inspect_image(image, revision):
         raise ValueError("local image differs from pinned migration image")
 
 
-def container(trial, catalog, revision, image, script, *, device, installed=None):
+def container(trial, catalog, revision, image, script, *, device, installed=None, overlap=False):
     cmd = ["podman", "--runtime=crun", "run", "--rm", "--init", "--pull=never", "--network=none",
            "--read-only", "--userns=keep-id", "--workdir", "/opt/oeis-learn"]
     if device == "hip":
@@ -210,6 +220,10 @@ def container(trial, catalog, revision, image, script, *, device, installed=None
     mounts = [(script, "/opt/oeis-learn/verify_migrated_run.py"), (catalog, "/catalog"), (trial, "/trial")]
     if installed is not None:
         mounts.append((installed, "/installed"))
+    if overlap and installed is None:
+        mounts.append((script.with_name("checkpoint_overlap.py"), "/opt/oeis-learn/checkpoint_overlap.py"))
+        if device == "hip":
+            cmd.extend(["-e", f"OEIS_RENDER_NODE={render}"])
     for source, dest in mounts:
         if any(ch in str(source) for ch in ',"\n\r'):
             raise ValueError("invalid mount path")
@@ -252,13 +266,21 @@ def monitor(root, result):
         result["elapsed_ns"] = int((time.monotonic()-start)*1e9)
 
 
-def verify(work, parent, device, *, candidate=None):
+def verify(work, parent, device, *, candidate=None, overlap=None):
     result = dict(format="checkpoint-series/v1" if candidate else "first-restart/v1", status="failed", device=device)
+    if overlap:
+        if not candidate or overlap not in ("reviewed", "full"):
+            raise ValueError("overlap requires a separate checkpoint build and an audit choice")
+        result["format"] = "checkpoint-overlap/v1"
     out = None
     try:
         with protected(work, parent) as (new, catalog, request, reserve, approval):
             build = request["build"]
             image, revision = build["image"].removeprefix("sha256:"), build["build"]["revision"]
+            review = None
+            if overlap == "reviewed":
+                marker = json.loads(read(new/"installation.json"))["marker"]
+                review = overlap_tools().approved(revision, image, device, Path(marker).stem[17:], candidate[0])
             inspect_image(image, revision)
             if candidate:
                 test_revision, test_image = candidate
@@ -273,15 +295,21 @@ def verify(work, parent, device, *, candidate=None):
                 trial = Path(scratch)
                 (trial/"tmp").mkdir()
                 write(trial/"inputs.json", dict(approval=approval, build=build, drivers=request["drivers"],
-                                               reserve=reserve, device=device, candidate=candidate))
+                                               reserve=reserve, device=device, candidate=candidate,
+                                               overlap=overlap, review=review))
                 args = trial, catalog, revision, image, Path(__file__).resolve()
                 subprocess.run(container(*args, device="cpu", installed=new), check=True)
                 if candidate:
                     args = trial, catalog, test_revision, test_image, Path(__file__).resolve()
                 result["phase"] = "checkpoint series and restart" if candidate else "restart"
-                subprocess.run(container(*args, device=device), check=True)
+                if overlap:
+                    result["phase"] = "periodic saves, shutdown and restart"
+                subprocess.run(container(*args, device=device, overlap=bool(overlap)), check=True)
                 result["phase"] = "verify"
-                summary = checked_summary(trial, new, series=bool(candidate))
+                if overlap:
+                    summary = overlap_tools().checked_summary(trial, new, review)
+                else:
+                    summary = checked_summary(trial, new, series=bool(candidate))
                 if result["minimum_free_bytes"] < summary["space"]["reserve_bytes"]:
                     raise ValueError("private trial crossed the reserve")
     except BaseException as error:
@@ -303,9 +331,15 @@ def main(argv=None):
     parser.add_argument("--device", choices=("cpu", "hip"), required=True)
     parser.add_argument("--checkpoint-series", nargs=2, metavar=("REVISION", "IMAGE"),
                         help="run five consecutive saves with this separate installed build")
+    parser.add_argument("--overlap", choices=("reviewed", "full"),
+                        help="exercise periodic saves with the reviewed import audit or a fresh full audit")
     args = parser.parse_args(argv)
+    if args.overlap and not args.checkpoint_series:
+        parser.error("--overlap requires --checkpoint-series")
     parent = Path(os.environ.get("OEIS_STORAGE_ROOT", args.work.parent))
     options = dict(candidate=args.checkpoint_series) if args.checkpoint_series else {}
+    if args.overlap:
+        options["overlap"] = args.overlap
     result = verify(args.work, parent, args.device, **options)
     print(json.dumps(result, sort_keys=True))
 
@@ -365,7 +399,7 @@ def prepare(root=TRIAL, catalog=CATALOG, new=Path("/installed")):
     sizes = {p: ((p.stat().st_size+block-1)//block)*block for p in files}
     image = sizes[points.work_path(first)]
     space = budget(root, sum(sizes.values()), image, len(files), pins["reserve"], largest=max(sizes.values()),
-                   saves=SERIES if pins.get("candidate") else 1)
+                   saves=SERIES+2 if pins.get("overlap") else SERIES if pins.get("candidate") else 1)
 
     # Reproduce preflight's catalog fingerprint, including original files for
     # the entries from format 6. Its retained archive stays on the input volume.
@@ -413,36 +447,40 @@ def copy_files(root, new, files, space):
     return remaining
 
 
-def snapshot(run):
+def learner_snapshot(run):
     from oeis_learn import learning
+    model = run.learner.capture()
+    return dict(weights=learning.compact_weights_digest(model), model_version=model["version"],
+                examples=run.training_metrics["examples"], optimizer_steps=run.training_metrics["optimizer_steps"])
+
+
+def snapshot(run, *, captured=None):
     points = run.archive.points
     row = points.head
     record = row["summary"]
-    model = run.learner.capture()
-    weights = learning.compact_weights_digest(model)
+    # The live learner can be several steps ahead when a periodic save settles.
+    learner = learner_snapshot(run) if captured is None else captured
     training = record["training_metrics"]
     generation = row["generation"]
     marker, = [p for p in points._records(strict=True) if p.name.startswith(f"{generation:016d}-")]
-    metrics = run.training_metrics
     evidence = row["evidence"]
     step = record["verification"]["learning_step"]
     if (run.archive.rejected or run.execution_full or points._marker(marker) != row
             or run.archive.generation != generation or points._watermark() != generation
             or record["save_generation"] != generation or run.run_id != record["run_id"]
-            or weights != row["compact_weights_sha256"] or model["version"] != record["model_version"]
-            or metrics["optimizer_steps"] != training["optimizer_steps"]
-            or metrics["examples"] != training.get("examples", 0)
+            or learner["weights"] != row["compact_weights_sha256"] or learner["model_version"] != record["model_version"]
+            or learner["optimizer_steps"] != training["optimizer_steps"]
+            or learner["examples"] != training.get("examples", 0)
             or generation >= 2 and row["step_history"]["last"] != step):
         raise ValueError("incomplete checkpoint or fallback")
     identity = [record[k] for k in ("run_id", "catalog_revision", "catalog_snapshot", "policy_epoch",
                                     "qualification_policy", "discovery_policy", "archive_transfer")]
     return dict(identity=digest(identity), marker=marker.stem[17:], generation=generation,
-                model_version=model["version"], weights=weights, learning_step=step, examples=metrics["examples"],
-                optimizer_steps=metrics["optimizer_steps"], history=evidence["digest"],
+                **learner, learning_step=step, history=evidence["digest"],
                 events=evidence["through"], slot=evidence["slot"])
 
 
-def progress(before, after, reopened, completed, *, generation=1):
+def progress(before, after, reopened, completed, *, generation=1, late_receipt=False):
     hashes = {"identity", "weights", "marker", "history"}
     counts = {"model_version", "optimizer_steps", "learning_step", "examples", "events", "generation", "slot"}
     for row in (before, after, reopened):
@@ -451,8 +489,8 @@ def progress(before, after, reopened, completed, *, generation=1):
             raise ValueError("invalid progress evidence")
     steps = after["optimizer_steps"] - before["optimizer_steps"]
     examples = after["examples"] - before["examples"]
-    if (before["generation"] != generation or after["generation"] != generation+1 or after != reopened
-            or before["slot"] != (generation-1)%2 or after["slot"] != generation%2
+    if (before["generation"] != generation or after["generation"] != generation+1+late_receipt or after != reopened
+            or before["slot"] != (generation-1)%2 or after["slot"] != (generation+late_receipt)%2
             or any(before[k] != after[k] for k in ("identity", "history", "events")) or before["events"] <= 0
             or any(before[k] == after[k] for k in ("weights", "marker"))
             or steps <= 0 or examples <= 0
@@ -543,14 +581,19 @@ def checked_summary(root, new, *, series=False):
     else:
         check_observations(observations)
         checked = progress(row["initial"], row["restarted"], reopened, row["completed"])
+    check_space_report(space, new, row["initial"])
+    if row != dict(checked, space=space):
+        raise ValueError("unbound or incomplete restart report")
+    return dict(checked, space=space, observations=observations)
+
+
+def check_space_report(space, new, initial):
     fields = {"free_bytes", "reserve_bytes", "additional_bytes", "image_bytes", "inodes", "after_copy", "save_inodes"}
     marker = json.loads(read(new/"installation.json"))["marker"]
     if (set(space) != fields or any(type(n) is not int or not 0 < n < 2**64 for n in space.values())
             or space["additional_bytes"] + space["reserve_bytes"] > space["free_bytes"]
-            or marker != f'0000000000000001-{row["initial"]["marker"]}.commit'
-            or row != dict(checked, space=space)):
+            or marker != f'0000000000000001-{initial["marker"]}.commit'):
         raise ValueError("unbound or incomplete restart report")
-    return dict(checked, space=space, observations=observations)
 
 
 def open_run(root, catalog, device, *, generation):
@@ -662,6 +705,8 @@ def exercise(root=TRIAL, catalog=CATALOG):
     series = pins.get("candidate")
     if series:
         candidate_build(pins)
+    if pins.get("overlap"):
+        return overlap_tools().exercise(root, catalog, pins)
     total = SERIES if series else 1
     space = json.loads(read(root/"space.json"))
     reserve = space["reserve_bytes"]

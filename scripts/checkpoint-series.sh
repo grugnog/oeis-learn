@@ -3,8 +3,11 @@
 set -euo pipefail
 umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
-if [[ $# != 2 || $1 != --approved-copy ]]; then
-    echo "Usage: $0 --approved-copy /absolute/migration-workspace" >&2
+options=()
+if [[ $# == 4 && $1 == --approved-copy && $3 == --overlap && ($4 == reviewed || $4 == full) ]]; then
+    options=("$3" "$4")
+elif [[ $# != 2 || $1 != --approved-copy ]]; then
+    echo "Usage: $0 --approved-copy /absolute/migration-workspace [--overlap reviewed|full]" >&2
     exit 2
 fi
 if [[ -n $(git -C "$here/.." status --porcelain --untracked-files=normal) ]]; then
@@ -17,4 +20,4 @@ tags=("localhost/oeis-learn:checkpoint-$(git -C "$here" rev-parse --short=12 HEA
 target=(--target storage-comparison)
 unset OEIS_HIP_IMAGE
 storage_image
-exec python3 -B "$here/verify_migrated_run.py" "$2" --approved-copy --device hip --checkpoint-series "$revision" "$image"
+exec python3 -B "$here/verify_migrated_run.py" "$2" --approved-copy --device hip --checkpoint-series "$revision" "$image" "${options[@]}"

@@ -597,3 +597,23 @@ The [overlap measurements](checkpoint-overlap.md) select SQLite
 verification and packing for background work. Keep PyTorch bundle
 loading, the independent restore probe and scoring export on the
 coordinator. Training may proceed between capture and settlement.
+
+### Phase 29 — Private workstation check
+
+Use the same stopped installation, copied by the approved migration
+image, and the same fixed worker counts as the earlier private series.
+Exercise five due periodic publications under real training, then the
+ordinary shutdown path and an independent restart. Count work on both
+sides of each freeze. Separate verifier wall time from the time when
+training had to wait. This is a short contention and recovery check.
+The short intervals and changed training work prevent a matched rate or
+hourly growth claim.
+
+The [reviewed audit](reviewed-audit.json) binds the earlier exhaustive
+HIP verification to one installation, starting snapshot and reviewed
+reader. Only the repeated logical decoding of those immutable blocks
+can be omitted. Check the import seal and shard inventory on the new
+copy and again after restart. Verify each new publication normally.
+An unrecognized proof stops the short procedure. An explicit full
+procedure remains available for different inputs. No approval or
+checkpoint rule in the application changes.

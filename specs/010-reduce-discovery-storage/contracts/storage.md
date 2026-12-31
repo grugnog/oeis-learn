@@ -351,3 +351,26 @@ prior recovery points through replacement and retain unverified or pinned
 historical originals. Failure to compress an older image can defer
 reclamation independently of checkpoint validity. Count this debt and
 the time spent waiting, including at shutdown.
+
+### Private audit reuse
+
+A diagnostic may reuse the result of reconstructing every historical
+occurrence only for the reviewed installation. Check its original image,
+revision, device and first marker before copying. Reproduce its entire
+starting snapshot and the reviewed reader source hashes. Require a
+Parquet inventory with a committed immutable prefix. Authenticate each
+shard of the restored slot, check the installed bounds and recompute the
+sealed SQLite projections, events, profiles, block metadata and bounded
+dictionary rows on both the starting and restarted copies. Recheck file
+stamps after each scan. The same manifest and event count must persist
+through all generations. A different or missing binding requires separate
+review or an explicit fresh audit.
+
+All normal publication checks still run on each new frozen image. Check
+the captured learner against its committed marker even when live training
+has advanced. Reopen the last clean exit generation in a new process,
+verify that exact recovery point before another update, and distinguish
+that update from persisted learning. A partial series or failed verifier
+cannot provide passing evidence. A short trial grants no new authority
+to switch the installation, prune the rollback archive or change reader
+semantics.

@@ -1530,3 +1530,18 @@ workstation command or change to formal acceptance thresholds in this phase.
 - [X] T473 [US4] Evaluate incremental SQLite backup and filesystem copy-on-write against the frozen backup in `discovery/recovery.rs` on isolated CPU files. Check support, journal and WAL state, fallback, physical independence, fsync, peak space and exact restored bytes after churn and damage. Do not count shared extents as two independent recovery copies. Retain the portable backup where a safe win is unproven.
 - [X] T474 [US4, US5] Extend the isolated checkpoint workload and timing reports to measure background work during training. Compare identical learning work, stalls, verification lag, CPU, bytes, peak space, worker completions, drain and shutdown, including first rotation and later saves. Alternate order and repeat close results without competing tests. Verify restart, next-step parity and error recovery. Distinguish shifted work from a net improvement.
 - [X] T475 [US5] Record measurements, limits and any open decisions. Remove discarded prototypes. Validate the release wheel, Rust workspace and bindings, all CPU, serial, offline compiler and interpreter tests in `tests/README.md`. Rehearse the private procedure on CPU, review the diff, commit and push only `010-phase-24-local`. Keep T274, T375, T394 and SC-005–007 open wherever evidence is missing.
+
+## Phase 29 — Measure periodic checkpoints during training on a private copy
+
+Keep the authenticated installation stopped and untouched. Use one short
+workstation trial on the side branch. Separate capture, verification and
+settlement from useful training and from shutdown. Reuse only the already
+reviewed audit of identical imported evidence. No deployment, production
+migration, full throughput comparison, Phase 26 retirement or release.
+
+- [X] T476 [US4, US5] Recheck the workstation controls, identify the exact audit inputs and reader, and document which checks can be shared. Preserve fresh generation, file, learner, database and imported-prefix verification. Refuse stale proof before a long run and never silently switch to a long audit.
+- [X] T477 [US4] Add failing tests for overlap scheduling, identity and prefix drift, incomplete or inconsistent reports, worker progress, rotation, errors and exact restart. Keep earlier full-audit procedures intact.
+- [X] T478 [US4] Extend the approved private copy procedure with a short, explicitly selected overlap trial. Exercise five due periodic saves under real training, settlement, shutdown and a separate fresh learner process. Authenticate the same imported history throughout and compare committed snapshots with the captured learner.
+- [X] T479 [US5] Collect bounded activity and contention evidence before, during and after verification, capture and settlement stalls, lag, packing, slot reuse, retirement, shutdown and free space. Distinguish missing counters from zeros. Check the compact report independently on the host.
+- [X] T480 [US4, US5] Rehearse the trial on a disposable installed CPU publication, including the audited and reuse paths. Check copy isolation, both rotations, clean close, restart and a further update. Run all local validation groups in tests/README.md on the release wheel and review the complete diff.
+- [X] T481 [US5] Document the one workstation command, expected cost, outputs, interpretation and limitations. Commit and push only 010-phase-24-local. Leave workstation execution, review of measured overlap and acceptance to the operator follow-up. Keep T274, T375, T394 and SC-005–007 open where evidence is missing.

@@ -939,3 +939,13 @@ For an in-progress training run, `pending_generation` is informational.
 Only `save_generation` is available for recovery. On a verification error
 investigate the reported failure before restarting. Do not promote a
 private marker manually.
+
+### Private HIP checkpoint overlap check
+
+Keep both the original save and installed migration stopped. From a
+checkout of the repository, use the [private procedure](checkpoint-overlap.md#workstation-procedure)
+with the reviewed audit. The launcher builds a separate image and
+writes a compact restart.json under the printed output directory.
+No original migration program or workstation training configuration
+needs editing. The full-audit option is separate and takes considerably
+longer.
