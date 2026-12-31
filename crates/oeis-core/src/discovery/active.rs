@@ -201,18 +201,23 @@ fn expand_offer(
     }
     let projection: Value = parse(data)?;
     let rng = projection["rng_ref"].as_str().unwrap_or_default();
-    let mut out = Vec::new();
-    for &byte in body {
-        let part = match byte {
-            0 => binding.as_bytes(),
-            1 => id.as_bytes(),
-            2 if rng.len() == 64 && rng.bytes().all(|c| c.is_ascii_hexdigit()) => rng.as_bytes(),
+    // Copy the literal runs between placeholder bytes in bulk. Only
+    // inspect the template, even when substitutions also contain escapes.
+    let mut out = Vec::with_capacity(body.len().min(LIMIT));
+    for chunk in body.split_inclusive(|&byte| byte <= 2) {
+        let (literal, part) = match chunk.last().unwrap() {
+            0 => (&chunk[..chunk.len() - 1], binding.as_bytes()),
+            1 => (&chunk[..chunk.len() - 1], id.as_bytes()),
+            2 if rng.len() == 64 && rng.bytes().all(|c| c.is_ascii_hexdigit()) => {
+                (&chunk[..chunk.len() - 1], rng.as_bytes())
+            }
             2 => return Err(invalid()),
-            _ => std::slice::from_ref(&byte),
+            _ => (chunk, &[][..]),
         };
-        if part.len() > LIMIT - out.len() {
+        if literal.len() + part.len() > LIMIT - out.len() {
             return Err(invalid());
         }
+        out.extend_from_slice(literal);
         out.extend_from_slice(part);
     }
     let text = String::from_utf8(out).map_err(|_| invalid())?;
@@ -385,4 +390,35 @@ pub(super) fn register(db: &Connection, checks: Arc<Mutex<OfferChecks>>) -> Resu
             coverage(std::str::from_utf8(&proof).map_err(|_| invalid())?)?.get(),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offer_splices_only_original_tokens_and_revalidates_changed_inputs() {
+        let id = "a".repeat(64);
+        let rng = "b".repeat(64);
+        let binding = r#"{"literal":"\u0002","other":123}"#;
+        let data = format!(r#"{{"solver":"z3","rng_ref":"{rng}","rewrite":{{"version":"v"}}}}"#);
+        let body = b"{\"id\":\"\x01\",\"solver\":\"z3\",\"rng_ref\":\"\x02\",\"rewrite\":{\"version\":\"v\"},\"copy\":\"\x01\x01\",\"bind\":\x00}";
+        let expected = format!(
+            r#"{{"id":"{id}","solver":"z3","rng_ref":"{rng}","rewrite":{{"version":"v"}},"copy":"{id}{id}","bind":{binding}}}"#
+        );
+        assert_eq!(offer(&data, &id, binding, body).unwrap(), expected);
+        let mut checks = OfferChecks::default();
+        checks.begin();
+        for _ in 0..2 {
+            assert_eq!(
+                expand_offer(&data, &id, binding, body, Some(&mut checks)).unwrap(),
+                expected
+            );
+        }
+        assert!(expand_offer(&data, &id, "]", body, Some(&mut checks)).is_err());
+        assert!(expand_offer(&data, &id, "]", body, Some(&mut checks)).is_err());
+        assert_eq!(checks.finish(), [1, 3]);
+        assert!(offer("{}", &id, binding, b"\x02").is_err());
+        assert!(offer(&data, &id, &"x".repeat(LIMIT), body).is_err());
+    }
 }
