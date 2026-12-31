@@ -1,6 +1,6 @@
 """Private periodic checkpoint trial. The installed trainer needs no diagnostic switches."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
 import os
@@ -174,12 +174,14 @@ def sqlite_code(error, detail):
             return code
 
 
-def record_failure(root, run, baseline, phase, generation, *, pending=None, error=None, **progress):
+def record_failure(root, run, baseline, phase, generation, *, pending=None, error=None, stalled=None, **progress):
     """Report before close waits for pending work. Keep private text on the local terminal."""
     changes = delta(failure_counts(run), baseline) if run else {}
     changes = {k: n for k, n in changes.items() if n}
     row = dict(phase=phase, generation=generation, verification=verification_state(pending),
                execution_full=run.execution_full if run else None, changes=changes, progress=progress)
+    if stalled is not None:
+        row["stalled"] = stalled
     if run is not None:
         try:
             size, owners, idle = run.archive.worker.executions.occupancy()
@@ -227,7 +229,8 @@ def read_failure(root):
         row = json.loads(base.read(root/"failure.json", 4096))
         if (not isinstance(row, dict) or row.keys() - {"phase", "generation", "verification", "execution_full",
                                                        "changes", "progress", "worker_stage", "exception",
-                                                       "file", "line", "execution_occupancy", "sqlite_error_code"}
+                                                       "file", "line", "execution_occupancy", "sqlite_error_code", "stalled"}
+                or "stalled" in row and row["stalled"] not in ("worker", "learner", "verification")
                 or row["phase"] not in FAILURE_PHASES
                 or row["verification"] not in ("idle", "pending", "cancelled", "failed", "finished")
                 or row.get("worker_stage", "unknown") not in (*STAGES, "solver_fit", "unknown")
@@ -279,10 +282,10 @@ def train(run, root, reserve, *, seconds=0, pending=None, phase="before_save", g
     begin_cpu = cpu = time.process_time_ns()
     due, log = start, start + 30_000_000_000
 
-    def stopped(error=None):
+    def stopped(error=None, *, stalled=None):
         # Preserve the last fully observed interval, excluding the failing batch.
         return record_failure(root, run, counts, phase, generation or run.archive.generation, pending=pending,
-                              error=error, batches=batches, wall_ns=end-start, batch_ns=time.monotonic_ns()-batch,
+                              error=error, stalled=stalled, batches=batches, wall_ns=end-start, batch_ns=time.monotonic_ns()-batch,
                               save_ns=save_ns, **delta(last, initial))
 
     while pending is None or not pending.done():
@@ -300,7 +303,7 @@ def train(run, root, reserve, *, seconds=0, pending=None, phase="before_save", g
         batch = time.monotonic_ns()
         try:
             run.batch()
-        except Exception as error:
+        except BaseException as error:
             stopped(error)
             raise
         finished, spent = time.monotonic_ns(), time.process_time_ns()
@@ -329,12 +332,13 @@ def train(run, root, reserve, *, seconds=0, pending=None, phase="before_save", g
             latest, sampled = resources(), time.monotonic_ns()
             break
         if pending is None and end-min(worked, learned) >= idle:
-            error = TimeoutError("no " + ("worker" if worked <= learned else "learner") + " progress")
-            stopped(error)
+            stalled = "worker" if worked <= learned else "learner"
+            error = TimeoutError("no " + stalled + " progress")
+            stopped(error, stalled=stalled)
             raise error
         if pending is not None and end-start >= maximum:
             error = TimeoutError("verification diagnostic budget exhausted")
-            stopped(error)
+            stopped(error, stalled="verification")
             raise error
     if boundary is not None:
         boundary.update(crossing=delta(activity(run), last), observed_ns=time.monotonic_ns()-start)
@@ -363,6 +367,16 @@ def previous(points, generation):
     return points._marker(path)
 
 
+@contextmanager
+def diagnose(root, run, phase, generation):
+    baseline = failure_counts(run)
+    try:
+        yield
+    except BaseException as error:
+        record_failure(root, run, baseline, phase, generation, error=error)
+        raise
+
+
 def periodic(run, root, space, seconds, total):
     points = run.archive.points
     parent = points.head
@@ -379,8 +393,9 @@ def periodic(run, root, space, seconds, total):
     base.before_write(root, space, index, total-index+3)
     run.last_save = run.clock()-3601
     start, cpu = time.monotonic_ns(), time.process_time_ns()
-    if not run.maybe_save() or points.pending is None or points.head != parent:
-        raise ValueError("periodic checkpoint did not enter pending verification")
+    with diagnose(root, run, "capture", index+1):
+        if not run.maybe_save() or points.pending is None or points.head != parent:
+            raise ValueError("periodic checkpoint did not enter pending verification")
     obs = dict(save_ns=time.monotonic_ns()-start, save_cpu_ns=time.process_time_ns()-cpu)
     pending = points.pending
     probe = time.monotonic_ns()
@@ -507,7 +522,8 @@ def shutdown(run, root, space, seconds, counts, *, production):
     completed_training = activity(run)
     base.before_write(root, space, parent["generation"], 2)
     counters = run.timing.counters.copy()
-    receipts = run.finish()
+    with diagnose(root, run, "shutdown", parent["generation"]+1):
+        receipts = run.finish()
     # Watchdog receipts are now folded into the first synchronous write.
     late = points.head["generation"] == parent["generation"]+2
     end = activity(run)
@@ -566,15 +582,11 @@ def restore(root, catalog, pins, generation, *, first=False):
 
 
 def audit(root, run, proof, initial, *, first=False):
-    try:
+    with diagnose(root, run, "initial_audit" if first else "audit", run.archive.generation):
         if proof:
             check_prefix(run.archive.points.evidence, initial)
         else:
             run.archive.points.evidence.verify()
-    except BaseException as error:
-        record_failure(root, run, failure_counts(run), "initial_audit" if first else "audit",
-                       run.archive.generation, error=error)
-        raise
 
 
 def reopen(root, catalog):
@@ -586,9 +598,10 @@ def reopen(root, catalog):
     check_initial(initial, proof)
     start = time.monotonic_ns()
     with closing(restore(root, catalog, pins, expected["generation"])) as run:
-        fresh = dict(restore_ns=time.monotonic_ns()-start, restarted=base.snapshot(run))
-        if fresh["restarted"] != expected:
-            raise ValueError("different checkpoint after restart")
+        with diagnose(root, run, "restore", expected["generation"]):
+            fresh = dict(restore_ns=time.monotonic_ns()-start, restarted=base.snapshot(run))
+            if fresh["restarted"] != expected:
+                raise ValueError("different checkpoint after restart")
         print(f"Restored generation {expected['generation']} in {fresh['restore_ns']/1e9:.1f}s", flush=True)
         started = time.monotonic_ns()
         if proof:
@@ -617,10 +630,11 @@ def exercise(root, catalog, pins):
     seconds = 15 if pins["device"] == "hip" else 0
     with closing(restore(root, catalog, pins, 1, first=True)) as run:
         obs = dict(first_open_ns=time.monotonic_ns()-start)
-        initial = base.snapshot(run)
-        facts = base.inventory_facts(run.archive.points)
-        opening = activity(run)
-        check_initial(initial, proof)
+        with diagnose(root, run, "initial_restore", 1):
+            initial = base.snapshot(run)
+            facts = base.inventory_facts(run.archive.points)
+            opening = activity(run)
+            check_initial(initial, proof)
         if proof:
             started = time.monotonic_ns()
             audit(root, run, proof, initial, first=True)

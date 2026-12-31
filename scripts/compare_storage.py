@@ -286,12 +286,19 @@ def _valid_flow(row, waves):
         settlements = row.get("settlement_windows", [None, None])
         if len(settlements) != 2:
             return False
+        prior = 0
         for i, (start, end) in enumerate(windows):
-            extra = settlements[i][1]-settlements[i][0] if settlements[i] else 0
+            span = settlements[i]
+            if span is not None and (not isinstance(span, (list, tuple)) or len(span) != 2
+                    or not all(type(t) in (int, float) and math.isfinite(t) for t in span)
+                    or not end <= span[0] < span[1] <= row["wall"]-row["stop"]):
+                return False
+            extra = span[1]-span[0] if span else 0
             cut = (i+1)*waves//3
-            if (not flow[cut-1][3] <= start < end <= flow[cut][2]
+            if (not prior <= start or not flow[cut-1][3] <= start < end <= flow[cut][2]
                     or not math.isclose(end-start+extra, row["saves"][i], rel_tol=0, abs_tol=1e-9)):
                 return False
+            prior = span[1] if span else end
     if type(row["drain"]) not in (int, float) or not 0 <= row["drain"] <= row["wall"]:
         return False
     if duration is None:
@@ -537,6 +544,11 @@ def observation_error(row, design, index):
         return "unmatched execution host, driver or wheel"
     if "extra" not in row and row.get("restored_install") != expected:
         return "unmatched restore host, driver or wheel"
+    if "routine_windows" in row:
+        spans = row.get("settlement_windows", [None, None])
+        if (len(spans) != 2 or (index == 0 and any(spans))
+                or (index != 0 and (not spans[1] or not spans[0] and row["save_ids"][0] != 1))):
+            return "unmatched checkpoint schedule"
     if any(r.get("observed") != expected for r in row["reads"].values()):
         return "unmatched reader host, driver or wheel"
 

@@ -657,7 +657,8 @@ def test_reader_pin_defers_retirement_after_background_pack(catalog, tmp_path):
     assert points.record(1, require_learner=False)[0]["generation"] == 1
 
 
-def test_invalid_unrelated_pack_blocks_automatic_retirement(catalog, tmp_path):
+@pytest.mark.parametrize("periodic", [False, True])
+def test_invalid_unrelated_pack_blocks_automatic_retirement(catalog, tmp_path, periodic):
     source, path = _study(catalog, tmp_path)
     with CurrentArchive(source, path) as live:
         points = live.points
@@ -668,7 +669,9 @@ def test_invalid_unrelated_pack_blocks_automatic_retirement(catalog, tmp_path):
         index = points.root/"pages"/(first[1]["work"]+".idx")
         raw = index.read_bytes()
         index.write_bytes(bytes(len(raw)))
-        live.publish(dict(n=4), {}, lambda: 4)
+        live.publish(dict(n=4), {}, lambda: 4, background=periodic)
+        if periodic:
+            live.settle_checkpoint(wait=True)
         assert old.is_file() and points.head["generation"] == 5
         index.write_bytes(raw)
         assert points.cleanup_report(apply=True)["status"] == "complete"

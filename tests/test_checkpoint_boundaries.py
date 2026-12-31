@@ -591,3 +591,42 @@ def test_authenticated_fallback_cannot_change_after_read(catalog, tmp_path, monk
             run.save(periodic=periodic)
             run.settle_checkpoint()
         assert len(reads) >= 2 and points._records(refresh=True) == [old]
+
+
+def test_sweep_failure_cancels_capture_and_releases_both_locks(catalog, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from oeis_learn.pending_checkpoint import Capture
+    from oeis_learn.run import Run
+
+    source = catalog({ENTRY: [(n, n) for n in range(32)]})
+    path = tmp_path/"sweep-error"
+    entered, release = Event(), Event()
+    verify = Capture.verify
+
+    def wait(capture):
+        assert not hasattr(capture, "writer") and not hasattr(capture, "assets")
+        assert capture.seals.timing is None
+        entered.set()
+        assert release.wait(30)
+        return verify(capture)
+
+    monkeypatch.setattr(Capture, "verify", wait)
+    with closing(Run(source, path, "cpu")) as run, ThreadPoolExecutor(1) as other:
+        run.save()
+        run.save(periodic=True)
+        pending = run.archive.points.pending
+        try:
+            assert entered.wait(30)
+            with pytest.raises(RuntimeError, match="owner"):
+                other.submit(run.close).result(10)
+            with pytest.raises(BlockingIOError):
+                CurrentArchive(source, path)
+        finally:
+            release.set()
+        monkeypatch.setattr(run.archive.attempt_samples, "sweep", Mock(side_effect=OSError("sweep failed")))
+        with pytest.raises(OSError, match="sweep failed"):
+            run.close()
+        assert pending.future.done() and not pending.marker.exists()
+    with CurrentArchive(source, path) as replacement:
+        assert replacement.generation == 1

@@ -1105,7 +1105,9 @@ def arrival_control(base, catalog, *, pages, period):
                 waited += time.monotonic_ns()-now
             run.batch()
             if run.maybe_save():
-                run.settle_checkpoint()
+                # The synchronous reference returns a published generation.
+                if getattr(run.archive.points, "pending", None) is not None:
+                    run.settle_checkpoint()
                 saves.append(run.archive.generation)
         active_end = time.monotonic_ns()
         while not run.drain_step():

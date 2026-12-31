@@ -1751,3 +1751,46 @@ def test_historical_pack_measures_changed_offsets_and_full_index(tmp_path):
     assert measured["range_frames"] == 3 and measured["range_reused_bytes"] > 0
     with pages.readable(second) as restored:
         assert restored.read_bytes() == b"a" + data[1:] + b"tail"
+
+
+@pytest.mark.parametrize("phase", ["first-work", "pack"])
+def test_killed_private_stage_releases_only_owned_work(catalog, tmp_path, phase):
+    import subprocess
+    import sys
+
+    source = catalog({ENTRY: [(n, n) for n in range(32)]})
+    destination = tmp_path/phase
+    code = """
+import os, sys
+from oeis_learn import checkpoint_pages
+from oeis_learn.evaluation import CurrentArchive
+with CurrentArchive(*sys.argv[1:3]) as run:
+    if sys.argv[3] == 'first-work':
+        def stop(path, **kwargs):
+            assert kwargs['field'] == 'work' and path.stat().st_size
+            os._exit(32)
+        run.points._install = stop
+    else:
+        run.publish({}, {}, lambda: 1)
+        run.publish({}, {}, lambda: 2)
+        write = checkpoint_pages._write_pack
+        def stop(*args):
+            write(*args)
+            os._exit(32)
+        checkpoint_pages._write_pack = stop
+    run.publish({}, {}, lambda: 3)
+"""
+    killed = subprocess.run([sys.executable, "-c", code, source, destination, phase])
+    assert killed.returncode == 32
+    recovery = destination/"recovery"
+    stages = list(recovery.rglob(".checkpoint-*"))
+    assert stages and sum(p.stat().st_blocks for stage in stages for p in stage.iterdir())
+    legacy = recovery/"tmp-legacy"
+    legacy.mkdir()
+    (legacy/"notes").write_text("retain")
+    with CurrentArchive(source, destination) as live:
+        assert live.generation == (0 if phase == "first-work" else 2)
+        assert not any(stage.exists() for stage in stages)
+        live.publish({}, {}, lambda: 3)
+        assert live.generation == (1 if phase == "first-work" else 3)
+        assert (legacy/"notes").read_text() == "retain"

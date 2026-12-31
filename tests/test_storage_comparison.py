@@ -418,6 +418,10 @@ def test_sustained_control_reopens_genuine_history_and_reconciles_the_tail(tmp_p
     assert row["start_counts"]["new_verdicts"] == 8 * 16
     assert row["resolved"] == 6 * 16 and row["steps"] >= 6
     assert row["cutoff"]["completed"] < 6 and _valid_flow(row, 6)
+    if periodic:
+        late = row["settlement_windows"][1]
+        for bad in (None, late[::-1], [late[0], row["wall"]+1]):
+            assert not _valid_flow(dict(row, settlement_windows=[row["settlement_windows"][0], bad]), 6)
     assert not _valid_flow(dict(row, routine_windows=row["routine_windows"][::-1]), 6)
     assert row["roots"] == row["replay"] and len(row["save_ids"]) == 3
     assert row["coordination"]["inclusive_cpu_ns"] > row["cpu"] * 1e9

@@ -540,3 +540,57 @@ def test_no_runnable_work_or_stuck_verification(tmp_path, run, monkeypatch, wait
     with pytest.raises(TimeoutError, match="verification" if waiting else "worker"):
         overlap.train(run, tmp_path, 0, pending=Future() if waiting else None)
     assert overlap.read_failure(tmp_path)["progress"]["batches"] == (3 if waiting else 2)
+
+
+def test_detailed_exit_can_reconcile_two_distinct_publications():
+    from copy import deepcopy
+    result, fresh, proof = detailed_report()
+    final = result["shutdown"]
+    first, = final["writes"]
+    second = deepcopy(first)
+    final["writes"].append(second)
+    second["receipt"].update(generation=6, parent=5, slot=1)
+    second["receipt"]["pack"].update(generation=4, outcome="reused")
+    for k in second["observations"]:
+        if k.startswith("range_"):
+            second["observations"][k] = 0
+    final.update(late_receipt=True, publication_ns=47)
+    for key in final["observations"]:
+        if not key.startswith("exit_"):
+            final["observations"][key] += second["observations"][key]
+    final["observations"].update(exit_saves=2, exit_capture_ns=44)
+    for point in (final["checkpoint"], fresh["restarted"]):
+        point.update(generation=6, slot=1)
+    final["ranges"]["generation"] = 6
+    assert overlap.validate(result, fresh, proof, production=True)["restarted"]["generation"] == 6
+    second["receipt"]["parent"] = 4
+    with pytest.raises(ValueError):
+        overlap.validate(result, fresh, proof, production=True)
+
+
+def test_deferred_pack_never_counts_as_retirement():
+    result, fresh, proof = detailed_report()
+    cut = result["saves"][2]
+    cut["retired"] = cut["receipt"]["retired"] = False
+    cut["receipt"]["pack"].update(outcome="deferred", original=True, learner=True)
+    for k in cut["observations"]:
+        if k.startswith("range_"):
+            cut["observations"][k] = 0
+    overlap.validate(result, fresh, proof, production=True)
+    cut["retired"] = cut["receipt"]["retired"] = True
+    with pytest.raises(ValueError, match="retirement"):
+        overlap.validate(result, fresh, proof, production=True)
+
+
+def test_reopen_failure_reports_exact_stage(tmp_path, run, monkeypatch):
+    def fail(*a, **kw):
+        raise OSError("path and sequence details stay private")
+    monkeypatch.setattr(restart, "open_run", fail)
+    with pytest.raises(OSError):
+        overlap.restore(tmp_path, tmp_path, dict(device="cpu", overlap="production"), 5)
+    assert overlap.read_failure(tmp_path)["phase"] == "restore"
+    run.archive.points = SimpleNamespace(evidence=SimpleNamespace(verify=fail))
+    with pytest.raises(OSError):
+        overlap.audit(tmp_path, run, None, {})
+    assert overlap.read_failure(tmp_path)["phase"] == "audit"
+    assert b"private" not in (tmp_path/"failure.json").read_bytes()
