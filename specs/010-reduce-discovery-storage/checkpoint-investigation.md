@@ -312,3 +312,48 @@ the remaining synchronous cost on the workstation before considering
 an asynchronous design. This trial supplies no matched training-rate
 control for T274. It does not authorize a launch change, retirement of
 the original backup, Phase 26 cleanup or release.
+
+## Workstation result and Phase 28 baseline
+
+The private HIP series at `a79cfa9e` passed. Replaying the report checks
+in `scripts/verify_migrated_run.py` confirmed the same generation 1,
+image and revision as the `fde6f6ad` control. Generation 2 matched the
+earlier learner weights and all other reported checkpoint fields except
+the marker digest. The two runs dispatched different amounts of work.
+The series completed 384 fast jobs, 181 solver jobs, 37 evaluations and
+five optimizer updates on 160 examples. The fresh process reopened
+generation 6 exactly with all 29,970,545 imported events.
+
+| Generation | Save s | SQLite backup s | Integrity s | Foreign keys s | Pair shards s | Pack s | Verify pack s | Rebuilt winners |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 2 | 455.0 | 38.1 | 92.1 | 36.2 | 89.2 | — | — | Yes |
+| 3 | 620.0 | 50.2 | 99.0 | 36.4 | 2.2 | 165.0 | 49.8 | Yes |
+| 4 | 475.0 | 27.2 | 92.2 | 36.7 | 30.8 | 31.1 | 49.5 | Yes |
+| 5 | 377.8 | 27.8 | 93.4 | 36.8 | 30.8 | 24.7 | 49.5 | No |
+| 6 | 369.9 | 27.3 | 91.5 | 36.0 | 30.7 | 20.3 | 49.9 | No |
+
+Generation 2 took 5.1% less wall time than the original 479.4 s save.
+All four subsequent saves reused the full 7,008,198,940 bytes of Parquet
+and retired the eligible older pair. The first SQLite pack wrote 10.37 GB.
+The next three wrote 8.2, 20.3 and 20.3 MB, reusing at least 99.8% of
+the encoded range bytes. Verification still decodes the complete image.
+File reuse alone does not explain the 2.2 to 30.8 s pairing change.
+
+The report measured 10,247.9 s including the initial 484.8 s open and
+2,297.7 s spent saving. The fresh process took 7,283.6 s including
+347.5 s to restore and 6,933.1 s to audit. Minimum free space was
+683.6 GiB, down 109.7 GiB from the first space check, with 144.2 GiB
+reserved. Filesystem samples include unrelated activity. These five short
+intervals do not establish the hourly change rate, a tail percentile,
+the SC-006 matched space reduction or sustained training throughput.
+
+The last two saves averaged 373.8 s. Integrity and foreign keys took
+128.9 s, packing and verifying the older image another 72.2 s. Moving
+this work off the training path could recover part of that time, subject
+to contention and final drain. The native freeze contract still rejects
+a thawed ticket even after a successful detached read. Phase 28 reran
+`test_private_verification_cannot_commit_after_the_writer_advances`
+on the installed CPU wheel and confirmed both rejection and recovery
+of the last committed generation. Before changing publication, decide
+whether updates may proceed while the next recovery point remains
+unverified and what happens to those updates on failure.
