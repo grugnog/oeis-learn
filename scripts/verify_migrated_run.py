@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -153,14 +154,20 @@ def protected(work, parent):
             raise ValueError("protected inputs changed")
 
 
-def budget(root, pair, image, files, floor, *, largest=0):
+SERIES = 5
+
+
+def budget(root, pair, image, files, floor, *, largest=0, saves=1):
     """Include two independent pairs, live image, restore overlap, journal and temp work."""
     fs = os.statvfs(root)
     free = fs.f_bavail * fs.f_frsize
     reserve = max(floor, (free + 9)//10, 2*image, 2*largest)
     # Cache, verification, growth and scratch allowance for the few new pages.
     additional = 2*pair + 4*image + (768 << 20)
-    inodes = 2*files + 256
+    # Each subsequent save may leave an unretired copy AND a complete
+    # archive pack on disk. Allow for both even if no ranges are reused.
+    additional += (saves-1) * (2*image + pair)
+    inodes = 2*files + 256 + 16*(saves-1)
     print(f"Private copy and restart need an estimated {additional:,} extra bytes plus "
           f"{reserve:,} reserve and {inodes:,} inodes. Free now {free:,} bytes.", flush=True)
     if fs.f_files and fs.f_favail < inodes:
@@ -212,28 +219,71 @@ def container(trial, catalog, revision, image, script, *, device, installed=None
             f"import verify_migrated_run as v; v.{action}()"]
 
 
-def verify(work, parent, device):
-    result = dict(format="first-restart/v1", status="failed", device=device)
+@contextmanager
+def monitor(root, result):
+    """Observe free space on the trial volume. This includes unrelated activity."""
+    stopped = threading.Event()
+    start = time.monotonic()
+    def sample():
+        fs = os.statvfs(root)
+        free = fs.f_bavail*fs.f_frsize
+        result["minimum_free_bytes"] = min(result.get("minimum_free_bytes", free), free)
+        return free
+
+    def heartbeat():
+        due = start+60
+        while not stopped.wait(1):
+            free = sample()
+            now = time.monotonic()
+            if now >= due:
+                print(f"[{time.strftime('%H:%M:%S', time.gmtime())} UTC] {result['phase']} | "
+                      f"elapsed {now-start:.0f}s, free {free/2**30:.1f} GiB", flush=True)
+                due = now+60
+
+    sample()
+    thread = threading.Thread(target=heartbeat, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        thread.join()
+        sample()
+        result["elapsed_ns"] = int((time.monotonic()-start)*1e9)
+
+
+def verify(work, parent, device, *, candidate=None):
+    result = dict(format="checkpoint-series/v1" if candidate else "first-restart/v1", status="failed", device=device)
     out = None
     try:
         with protected(work, parent) as (new, catalog, request, reserve, approval):
             build = request["build"]
             image, revision = build["image"].removeprefix("sha256:"), build["build"]["revision"]
             inspect_image(image, revision)
+            if candidate:
+                test_revision, test_image = candidate
+                if test_revision == revision or test_image == image:
+                    raise ValueError("expected a separate candidate build")
+                inspect_image(test_image, test_revision)
+                result.update(candidate_revision=test_revision, candidate_image=test_image)
             out = Path(tempfile.mkdtemp(prefix="oeis-restart.", dir=parent))
             print(f"Private restart report in {out}", flush=True)
-            with tempfile.TemporaryDirectory(dir=out) as scratch:
+            result["phase"] = "copy"
+            with monitor(out, result), tempfile.TemporaryDirectory(dir=out) as scratch:
                 trial = Path(scratch)
                 (trial/"tmp").mkdir()
                 write(trial/"inputs.json", dict(approval=approval, build=build, drivers=request["drivers"],
-                                               reserve=reserve, device=device))
+                                               reserve=reserve, device=device, candidate=candidate))
                 args = trial, catalog, revision, image, Path(__file__).resolve()
-                result["phase"] = "copy"
                 subprocess.run(container(*args, device="cpu", installed=new), check=True)
-                result["phase"] = "restart"
+                if candidate:
+                    args = trial, catalog, test_revision, test_image, Path(__file__).resolve()
+                result["phase"] = "checkpoint series and restart" if candidate else "restart"
                 subprocess.run(container(*args, device=device), check=True)
                 result["phase"] = "verify"
-                summary = checked_summary(trial, new)
+                summary = checked_summary(trial, new, series=bool(candidate))
+                if result["minimum_free_bytes"] < summary["space"]["reserve_bytes"]:
+                    raise ValueError("private trial crossed the reserve")
     except BaseException as error:
         if out is not None:
             if isinstance(error, KeyboardInterrupt):
@@ -251,13 +301,16 @@ def main(argv=None):
     parser.add_argument("--approved-copy", action="store_true", required=True,
                         help="authorize training and restart on a disposable copy of the installed save")
     parser.add_argument("--device", choices=("cpu", "hip"), required=True)
+    parser.add_argument("--checkpoint-series", nargs=2, metavar=("REVISION", "IMAGE"),
+                        help="run five consecutive saves with this separate installed build")
     args = parser.parse_args(argv)
     parent = Path(os.environ.get("OEIS_STORAGE_ROOT", args.work.parent))
-    result = verify(args.work, parent, args.device)
+    options = dict(candidate=args.checkpoint_series) if args.checkpoint_series else {}
+    result = verify(args.work, parent, args.device, **options)
     print(json.dumps(result, sort_keys=True))
 
 
-# These functions run with the original installed wheel. The host imports only the standard library.
+# Only preparation requires the original installed wheel. The host imports only the standard library.
 TRIAL = Path("/trial")
 CATALOG = Path("/catalog")
 
@@ -311,7 +364,8 @@ def prepare(root=TRIAL, catalog=CATALOG, new=Path("/installed")):
     block = os.statvfs(root).f_frsize
     sizes = {p: ((p.stat().st_size+block-1)//block)*block for p in files}
     image = sizes[points.work_path(first)]
-    space = budget(root, sum(sizes.values()), image, len(files), pins["reserve"], largest=max(sizes.values()))
+    space = budget(root, sum(sizes.values()), image, len(files), pins["reserve"], largest=max(sizes.values()),
+                   saves=SERIES if pins.get("candidate") else 1)
 
     # Reproduce preflight's catalog fingerprint, including original files for
     # the entries from format 6. Its retained archive stays on the input volume.
@@ -325,6 +379,14 @@ def prepare(root=TRIAL, catalog=CATALOG, new=Path("/installed")):
         if catalogs != report["stage"]["catalogs"]:
             raise ValueError("changed catalog or originals")
         remaining = copy_files(root, new, files, space)
+        if pins.get("candidate"):
+            # Byte copies omit the ownership attributes needed to retire
+            # generation one. Reproduce only verified, path-bound receipts.
+            from oeis_learn import checkpoint_pages
+            for path in (points.work_path(first), points.learner_path(first)):
+                dest = root/"state"/path.relative_to(new)
+                if checkpoint_pages.owned(path, digest=files[path]):
+                    checkpoint_pages.claim(dest, dest, files[path])
         if migration_stage.pins(source, catalog, migration_io.Progress()) != catalogs:
             raise ValueError("changed catalog during copy")
     write(root/"space.json", dict(space, after_copy=remaining, image_bytes=image,
@@ -370,7 +432,7 @@ def snapshot(run):
             or weights != row["compact_weights_sha256"] or model["version"] != record["model_version"]
             or metrics["optimizer_steps"] != training["optimizer_steps"]
             or metrics["examples"] != training.get("examples", 0)
-            or generation == 2 and row["step_history"]["last"] != step):
+            or generation >= 2 and row["step_history"]["last"] != step):
         raise ValueError("incomplete checkpoint or fallback")
     identity = [record[k] for k in ("run_id", "catalog_revision", "catalog_snapshot", "policy_epoch",
                                     "qualification_policy", "discovery_policy", "archive_transfer")]
@@ -380,7 +442,7 @@ def snapshot(run):
                 events=evidence["through"], slot=evidence["slot"])
 
 
-def progress(before, after, reopened, completed):
+def progress(before, after, reopened, completed, *, generation=1):
     hashes = {"identity", "weights", "marker", "history"}
     counts = {"model_version", "optimizer_steps", "learning_step", "examples", "events", "generation", "slot"}
     for row in (before, after, reopened):
@@ -389,8 +451,8 @@ def progress(before, after, reopened, completed):
             raise ValueError("invalid progress evidence")
     steps = after["optimizer_steps"] - before["optimizer_steps"]
     examples = after["examples"] - before["examples"]
-    if (before["generation"] != 1 or after["generation"] != 2 or after != reopened
-            or before["slot"] != 0 or after["slot"] != 1
+    if (before["generation"] != generation or after["generation"] != generation+1 or after != reopened
+            or before["slot"] != (generation-1)%2 or after["slot"] != generation%2
             or any(before[k] != after[k] for k in ("identity", "history", "events")) or before["events"] <= 0
             or any(before[k] == after[k] for k in ("weights", "marker"))
             or steps <= 0 or examples <= 0
@@ -401,42 +463,83 @@ def progress(before, after, reopened, completed):
     return dict(optimizer_steps=steps, examples=examples, completed=completed, initial=before, restarted=after)
 
 
-# Keep a single observation for the reviewer. Missing phases stay unknown.
+# Missing phases stay unknown. Each measurement is a delta for one save.
 DURATIONS = {"first_open_ns", "save_ns", "save_cpu_ns", "fresh_process_ns"}
-SAVE_PHASES = ("publish", "evidence_pair", "freeze_ledger", "sqlite_backup", "archive_ranges", "verify_ranges",
+SAVE_PHASES = ("publish", "publication_roots", "publication_inputs", "publication_expand", "publication_membership",
+               "verify_references", "verify_prior", "range_sync", "export_model", "evidence_pair", "freeze_ledger", "sqlite_backup", "archive_ranges", "verify_ranges",
                "verify_new", "verify_imported", "verify_ledger", "verify_transition", "verify_publication",
                "verify_steps", "verify_training", "verify_fallback", "commit_generation", "rotate", "retire")
 SAVE_COUNTERS = {"verified_imported_events", "verified_imported_blocks", "verified_template_keys",
                  "verified_template_logical_bytes", "verified_file_bytes", "reused_verified_file_bytes",
-                 "new_work_image_bytes", "bundle_written_bytes", "evidence_written_bytes", "evidence_reused_bytes"}
+                 "new_work_image_bytes", "bundle_written_bytes", "verified_integrity_ns",
+                 "publication_expansions", "publication_reuses", "publication_rebuilds", "publication_rebuild_reuses",
+                 "range_written_bytes", "range_reused_bytes", "export_written_bytes", "evidence_written_bytes", "evidence_reused_bytes"}
 
 
-def save_observations(timing, start):
+def save_observations(timing, start, generation=2):
     fields = {k: timing.counters[k]-start.get(k, 0) for k in SAVE_COUNTERS if k in timing.counters}
     if timing.publications:
         last = timing.publications[-1]
-        if last["generation"] == 2 and last["outcome"] == "complete":
+        if last["generation"] == generation and last["outcome"] == "complete":
             fields.update({k+"_ns": last["phases"][k][0] for k in SAVE_PHASES if k in last["phases"]})
     return fields
 
 
-def check_observations(values):
+def check_observations(values, *, required=DURATIONS):
     allowed = DURATIONS | SAVE_COUNTERS | {k+"_ns" for k in SAVE_PHASES}
-    if (not isinstance(values, dict) or not DURATIONS <= set(values) <= allowed
+    if (not isinstance(values, dict) or not required <= set(values) <= allowed
             or any(type(v) is not int or not 0 <= v < 2**64 for v in values.values())):
         raise ValueError("invalid restart observations")
 
 
-def checked_summary(root, new):
-    row = json.loads(read(root/"result.json", 8192))
+def series_progress(initial, saves, reopened):
+    if not isinstance(saves, list) or len(saves) != SERIES:
+        raise ValueError("incomplete checkpoint series")
+    before = initial
+    completed = dict(fast=0, solver=0, evaluation=0)
+    required = {"save_ns", "save_cpu_ns", "publication_inputs_ns", "verified_integrity_ns", "verify_ledger_ns",
+                "verify_references_ns", "verify_publication_ns", "new_work_image_bytes", "verified_imported_events",
+                "evidence_written_bytes", "evidence_reused_bytes"}
+    for generation, item in enumerate(saves, 1):
+        if set(item) != {"checkpoint", "completed", "observations", "retired"} or type(item["retired"]) is not bool:
+            raise ValueError("invalid checkpoint record")
+        after, counts, obs = item["checkpoint"], item["completed"], item["observations"]
+        progress(before, after, reopened if generation == SERIES else after, counts, generation=generation)
+        check_observations(obs, required=required)
+        total = obs["evidence_written_bytes"]+obs["evidence_reused_bytes"]
+        if generation == 1:
+            history_bytes = total
+        if (not total or total != history_bytes or not obs["save_ns"] or not obs["new_work_image_bytes"]
+                or obs["verified_integrity_ns"] > obs["verify_ledger_ns"]
+                or obs["verified_imported_events"] != initial["events"]):
+            raise ValueError("inconsistent checkpoint measurements")
+        for stage, value in counts.items():
+            completed[stage] += value
+        before = after
+    return dict(initial=initial, restarted=reopened, completed=completed, saves=saves,
+                optimizer_steps=reopened["optimizer_steps"]-initial["optimizer_steps"],
+                examples=reopened["examples"]-initial["examples"])
+
+
+def checked_summary(root, new, *, series=False):
+    row = json.loads(read(root/"result.json", 64 << 10))
     required = {"initial", "restarted", "completed", "space", "optimizer_steps", "examples", "observations"}
-    if not isinstance(row, dict) or set(row) != required:
+    if not isinstance(row, dict) or set(row) != (required | {"saves"} if series else required):
         raise ValueError("missing restart results")
     observations = row.pop("observations")
-    check_observations(observations)
     space = json.loads(read(root/"space.json"))
     reopened = json.loads(read(root/"reopened.json"))
-    checked = progress(row["initial"], row["restarted"], reopened, row["completed"])
+    if series:
+        checked = series_progress(row["initial"], row["saves"], reopened)
+        audit = json.loads(read(root/"audit.json"))
+        if (set(audit) != {"restore_ns", "audit_ns"} or set(observations) != {"first_open_ns", "fresh_process_ns", *audit}
+                or not audit.items() <= observations.items()
+                or any(type(n) is not int or not 0 < n < 2**64 for n in observations.values())
+                or sum(audit.values()) > observations["fresh_process_ns"]):
+            raise ValueError("invalid fresh process measurements")
+    else:
+        check_observations(observations)
+        checked = progress(row["initial"], row["restarted"], reopened, row["completed"])
     fields = {"free_bytes", "reserve_bytes", "additional_bytes", "image_bytes", "inodes", "after_copy", "save_inodes"}
     marker = json.loads(read(new/"installation.json"))["marker"]
     if (set(space) != fields or any(type(n) is not int or not 0 < n < 2**64 for n in space.values())
@@ -447,7 +550,7 @@ def checked_summary(root, new):
     return dict(checked, space=space, observations=observations)
 
 
-def open_run(root, catalog, device, *, first):
+def open_run(root, catalog, device, *, generation):
     from oeis_learn import migration
     from oeis_learn.run import Run
     report = json.loads(read(root/"state/migration.json", 64 << 20))
@@ -456,10 +559,10 @@ def open_run(root, catalog, device, *, first):
         def start_workers(self, bundle, summary, pending, stopped, recovered):
             # Compare the actual recovered bundle before handing any pending job to a worker.
             saved = self.archive.points
-            if (self.archive.rejected or self.archive.generation != (1 if first else 2)
+            if (self.archive.rejected or self.archive.generation != generation
                     or saved.evidence is None or saved.evidence.report != report["storage"]["inventory"]):
                 raise ValueError("missing expected installation or evidence")
-            if first and migration._reconcile(self.archive, bundle) != report["expected"]:
+            if generation == 1 and migration._reconcile(self.archive, bundle) != report["expected"]:
                 raise ValueError("initial learner or pending work differs from installation")
             super().start_workers(bundle, summary, pending, stopped, recovered)
 
@@ -467,51 +570,109 @@ def open_run(root, catalog, device, *, first):
                       proposal_batch_size=64, training_batch_size=32, maintenance="off", attempt_sample_hours=0)
 
 
+def candidate_build(pins):
+    from scripts.storage_runtime import checked_build
+
+    candidate = pins["candidate"]
+    actual = checked_build()
+    installed = pins["build"]
+    if ([actual["build"]["revision"], actual["image"].removeprefix("sha256:")] != candidate
+            or actual["pyarrow"] != installed["pyarrow"]
+            or any(actual["build"][key] != installed["build"][key] for key in ("guest", "sqlite", "torch", "z3"))):
+        raise ValueError("candidate runtime differs from expected build or dependencies")
+
+
 def reopen(root, catalog, device):
+    pins = json.loads(read(root/"inputs.json", 8 << 20))
+    series = pins.get("candidate")
+    if series:
+        candidate_build(pins)
     print("Verifying the new checkpoint in a fresh process", flush=True)
-    with closing(open_run(root, catalog, device, first=False)) as run:
+    start = time.monotonic_ns()
+    with closing(open_run(root, catalog, device, generation=SERIES+1 if series else 2)) as run:
+        restored = time.monotonic_ns()
+        print(f"Restored in {(restored-start)/1e9:.1f}s. Auditing all imported evidence.", flush=True)
         run.archive.points.evidence.verify()
+        if series:
+            write(root/"audit.json", dict(restore_ns=restored-start, audit_ns=time.monotonic_ns()-restored))
         write(root/"reopened.json", snapshot(run))
 
 
+def completions(run):
+    flow = run.workers.flow
+    return {s: flow[s+".completed"] for s in run.workers.stages}
+
+
+def interval(run, root, space, before, total):
+    points = run.archive.points
+    previous = points.head
+    generation = previous["generation"]
+    reserve, image = space["reserve_bytes"], space["image_bytes"]
+    # Charge the second slot until first replication, then only the work
+    # images still to come, allowing for deferred retirement.
+    remaining = space["after_copy"]-image if generation == 1 else (2 + 3*(total-generation+1))*image
+    inodes = space["save_inodes"] if generation == 1 else 256
+    failures = run.worker_failures, run.source_errors
+    initial = completions(run)
+    print(f"Training before save {generation}/{total}", flush=True)
+    started = time.monotonic()
+    for _ in range(64):
+        check_space(root, remaining, reserve, inodes)
+        if run.execution_full or time.monotonic()-started >= 60:
+            break
+        run.batch()
+        counts = completions(run)
+        # Give later intervals a chance to exercise changed publications.
+        # A quiet evaluation queue is useful evidence in its own right.
+        if (counts != initial and run.writer.version > before["model_version"]
+                and (generation <= 2 or counts["evaluation"] > initial["evaluation"])):
+            break
+    if (run.execution_full or completions(run) == initial or run.writer.version <= before["model_version"]
+            or failures != (run.worker_failures, run.source_errors)):
+        raise ValueError("no clean worker and learning interval")
+    print(f"Publishing private save {generation}/{total}", flush=True)
+    check_space(root, remaining, reserve, inodes)
+    counters = run.timing.counters.copy()
+    start, cpu = time.monotonic_ns(), time.process_time_ns()
+    run.save()
+    observations = dict(save_ns=time.monotonic_ns()-start, save_cpu_ns=time.process_time_ns()-cpu)
+    observations.update(save_observations(run.timing, counters, generation+1))
+    after = snapshot(run)
+    if (points.head["parent"] != [generation, previous["work"]]
+            or failures != (run.worker_failures, run.source_errors)):
+        raise ValueError("failed worker or incorrect recovery parent")
+    completed = {k: v-initial[k] for k, v in completions(run).items()}
+    progress(before, after, after, completed, generation=generation)
+    retired = False
+    if generation >= 2:
+        parent, = [p for p in points._records(strict=True) if p.name.startswith(f"{generation-1:016d}-")]
+        prior = points._marker(parent)
+        retired = not points.work_path(prior).exists() and not points.learner_path(prior).exists()
+    print(f"Saved generation {generation+1} in {observations['save_ns']/1e9:.1f}s, "
+          f"slot {after['slot']}, retired older pair {retired}, completed {completed}", flush=True)
+    return dict(checkpoint=after, completed=completed, observations=observations, retired=retired)
+
+
 def exercise(root=TRIAL, catalog=CATALOG):
-    device = json.loads(read(root/"inputs.json", 8 << 20))["device"]
+    pins = json.loads(read(root/"inputs.json", 8 << 20))
+    device = pins["device"]
+    series = pins.get("candidate")
+    if series:
+        candidate_build(pins)
+    total = SERIES if series else 1
     space = json.loads(read(root/"space.json"))
     reserve = space["reserve_bytes"]
-    image = space["image_bytes"]
     check_space(root, space["after_copy"], reserve, space["save_inodes"])
     print("Restoring the private copy", flush=True)
     opened = time.monotonic_ns()
-    with closing(open_run(root, catalog, device, first=True)) as run:
+    with closing(open_run(root, catalog, device, generation=1)) as run:
         observations = dict(first_open_ns=time.monotonic_ns()-opened)
-        before = snapshot(run)
-        original = run.archive.points.head
-        failures = run.worker_failures, run.source_errors
-        completed = {}
-        started = time.monotonic()
-        for _ in range(64):
-            check_space(root, space["after_copy"]-image, reserve, space["save_inodes"])
-            if run.execution_full or time.monotonic()-started >= 60:
-                break
-            run.batch()
-            completed = {s: run.workers.flow[s+".completed"] for s in run.workers.stages}
-            if sum(completed.values()) and run.writer.version > before["model_version"]:
-                break
-        if (run.execution_full or not sum(completed.values()) or run.writer.version <= before["model_version"]
-                or failures != (run.worker_failures, run.source_errors)):
-            raise ValueError("no clean worker and learning interval")
-        print("Publishing one private checkpoint", flush=True)
-        check_space(root, space["after_copy"]-image, reserve, space["save_inodes"])
-        counters = run.timing.counters.copy()
-        start, cpu = time.monotonic_ns(), time.process_time_ns()
-        run.save()
-        observations.update(save_ns=time.monotonic_ns()-start, save_cpu_ns=time.process_time_ns()-cpu)
-        observations.update(save_observations(run.timing, counters))
-        after = snapshot(run)
-        if (run.archive.points.head["parent"] != [1, original["work"]]
-                or failures != (run.worker_failures, run.source_errors)):
-            raise ValueError("failed worker or incorrect recovery parent")
-    check_space(root, 2*image, reserve)
+        initial = snapshot(run)
+        rows = []
+        for _ in range(total):
+            before = rows[-1]["checkpoint"] if rows else initial
+            rows.append(interval(run, root, space, before, total))
+    check_space(root, 2*space["image_bytes"], reserve)
     command = ("import runpy,sys; from pathlib import Path; "
                "runpy.run_path(sys.argv[1])['reopen'](Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4])")
     start = time.monotonic_ns()
@@ -520,8 +681,13 @@ def exercise(root=TRIAL, catalog=CATALOG):
     observations["fresh_process_ns"] = time.monotonic_ns()-start
     check_space(root, 0, reserve)
     reopened = json.loads(read(root/"reopened.json"))
-    write(root/"result.json", dict(space=space, observations=observations,
-                                   **progress(before, after, reopened, completed)))
+    if series:
+        observations.update(json.loads(read(root/"audit.json")))
+        summary = series_progress(initial, rows, reopened)
+    else:
+        observations.update(rows[0]["observations"])
+        summary = progress(initial, rows[0]["checkpoint"], reopened, rows[0]["completed"])
+    write(root/"result.json", dict(space=space, observations=observations, **summary))
 
 
 if __name__ == "__main__":

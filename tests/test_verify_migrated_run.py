@@ -302,3 +302,75 @@ def test_save_observations_expose_only_measured_phases():
         restart.check_observations(dict(first_open_ns=1, save_ns=2, fresh_process_ns=3, save_cpu_ns=4, path=5))
     with pytest.raises(ValueError):
         restart.check_observations(dict(first_open_ns=True, save_ns=2, fresh_process_ns=3, save_cpu_ns=4))
+
+
+def series():
+    initial, _ = checkpoints()
+    rows = []
+    for n in range(1, 6):
+        after = dict(initial, generation=n+1, slot=n%2, marker=f"{n:064x}", weights=f"{n+5:064x}")
+        for k in ("examples", "model_version", "optimizer_steps", "learning_step"):
+            after[k] += n
+        observations = dict(save_ns=200, save_cpu_ns=170, publication_inputs_ns=10,
+                            verified_integrity_ns=11, verify_ledger_ns=12, verify_references_ns=6,
+                            verify_publication_ns=2, new_work_image_bytes=66,
+                            evidence_written_bytes=45 if n == 1 else 0, evidence_reused_bytes=0 if n == 1 else 45,
+                            verified_imported_events=initial["events"], publication_reuses=1)
+        rows.append(dict(checkpoint=after, completed=dict(evaluation=0, solver=1, fast=4),
+                         observations=observations, retired=n > 1))
+    return initial, rows
+
+
+def test_series_requires_each_learner_step_and_exact_reopened_checkpoint():
+    import copy
+    before, rows = series()
+    end = rows[-1]["checkpoint"]
+    report = restart.series_progress(before, rows, end)
+    assert report["optimizer_steps"] == 5 and report["completed"]["fast"] == 20
+    for path, value in ((("checkpoint", "learning_step"), 200), (("checkpoint", "slot"), 0),
+                        (("observations", "verified_integrity_ns"), 30), (("observations", "save_ns"), -1),
+                        (("observations", "verified_imported_events"), 0), (("observations", "private"), 9),
+                        (("completed", "fast"), -2)):
+        broken = copy.deepcopy(rows)
+        broken[2][path[0]][path[1]] = value
+        with pytest.raises(ValueError):
+            restart.series_progress(before, broken, end)
+    with pytest.raises(ValueError):
+        restart.series_progress(before, rows[:-1], end)
+    with pytest.raises(ValueError):
+        restart.series_progress(before, rows, rows[-2]["checkpoint"])
+    # A valid but costly repair or deferred retirement is an observation.
+    rows[2]["retired"] = False
+    rows[2]["observations"].update(evidence_written_bytes=45, evidence_reused_bytes=0)
+    assert restart.series_progress(before, rows, end)["optimizer_steps"] == 5
+
+
+def test_checkpoint_series_separates_candidate_from_approved_copy(protected, monkeypatch):
+    candidate = ("9"*40, "d"*64)
+    seen = []
+
+    def guest(command, **kw):
+        seen.append(command)
+        if len(seen) == 2:
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(restart, "inspect_image", lambda *_: None)
+    monkeypatch.setattr(restart.subprocess, "run", guest)
+    with pytest.raises(ValueError, match="candidate"):
+        restart.verify(protected, protected.parent, "hip", candidate=("1"*40, "c"*64))
+    assert not seen
+    with pytest.raises(KeyboardInterrupt):
+        restart.verify(protected, protected.parent, "hip", candidate=candidate)
+    copy, run = seen
+    assert "c"*64 in copy and "/dev/kfd" not in copy and any("dst=/installed,readonly" in x for x in copy)
+    assert candidate[1] in run and "/dev/kfd" in run and not any("/installed" in x for x in run)
+
+
+def test_checkpoint_space_allows_for_four_retired_packs(tmp_path, monkeypatch):
+    fs = SimpleNamespace(f_bavail=10**10, f_frsize=4096, f_files=1, f_favail=100_000)
+    monkeypatch.setattr(restart.os, "statvfs", lambda _: fs)
+    args = tmp_path, 3 << 30, 2 << 30, 20_000, 0
+    budget = restart.budget(*args)
+    expanded = restart.budget(*args, saves=5)
+    assert expanded["additional_bytes"] >= budget["additional_bytes"] + 4 * (2 << 30)
+    assert expanded["inodes"] >= budget["inodes"]
