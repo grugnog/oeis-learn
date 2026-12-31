@@ -1554,9 +1554,16 @@ restart generations. Test isolated alternatives before enabling them. No
 installation, automatic rollout, Phase 26 retirement or release decision.
 
 - [X] T482 [US4, US5] Reconcile the two workstation reports, rotation lag and training load. Establish repeatable CPU controls for changing and unchanged publications, sparse writes, backup and settlement. Add regression tests before changing each path.
-- [ ] T483 [US3, US4] Investigate incremental evidence hashing when only some publication rows change. Compare the full canonical seal, repeated saves, insertions, same-count damage, withdrawals and dictionary changes. Bound retained memory and prove exact roots on both live and frozen inputs.
-- [ ] T484 [US4, US5] Attribute historical SQLite range churn to the correct retired generation. Measure page locality, bytes, index cost, peak allocation and restore time for alternatives. Validate old history, ownership, damage refusal, lossless reconstruction and independence of both live slots.
-- [ ] T485 [US4] Investigate foreground SQLite backup cost including a real WAL, durable installation and source isolation. Compare alternatives on disposable copies, retaining the portable control unless a safe improvement is measurable.
-- [ ] T486 [US4, US5] Separate verification waits, training state checks, packing, publication and reclamation during settlement and shutdown. Check timing reconciliation, failure handling, shutdown writes and restart. Keep changes that are justified by measurements.
-- [ ] T487 [US4, US5] Provide a shorter private workstation exercise using normal HIP batch and worker settings, live training through verification, first and changed rotations, shutdown and an independent fresh restart. Verify the report, imported evidence and prior audit eligibility. Reject unsafe reuse without automatically extending the trial.
-- [ ] T488 [US4, US5] Rehearse on CPU, run all local validation groups in tests/README.md and review the diff. Document evidence, retained and rejected changes, outstanding risks, one short command and ETA. Commit and push only 010-phase-24-local. Leave the workstation run and T274, T375, T394 and SC-005–007 open where evidence is missing.
+- [X] T483 [US3, US4] Investigate incremental evidence hashing when only some publication rows change. Compare the full canonical seal, repeated saves, insertions, same-count damage, withdrawals and dictionary changes. Bound retained memory and prove exact roots on both live and frozen inputs.
+- [X] T484 [US4, US5] Attribute historical SQLite range churn to the correct retired generation. Measure page locality, bytes, index cost, peak allocation and restore time for alternatives. Validate old history, ownership, damage refusal, lossless reconstruction and independence of both live slots.
+- [X] T485 [US4] Investigate foreground SQLite backup cost including a real WAL, durable installation and source isolation. Compare alternatives on disposable copies, retaining the portable control unless a safe improvement is measurable.
+- [X] T486 [US4, US5] Separate verification waits, training state checks, packing, publication and reclamation during settlement and shutdown. Check timing reconciliation, failure handling, shutdown writes and restart. Keep changes that are justified by measurements.
+- [X] T487 [US4, US5] Provide a shorter private workstation exercise using normal HIP batch and worker settings, live training through verification, first and changed rotations, shutdown and an independent fresh restart. Verify the report, imported evidence and prior audit eligibility. Reject unsafe reuse without automatically extending the trial.
+- [X] T488 [US4, US5] Rehearse on CPU, run all local validation groups in tests/README.md and review the diff. Document evidence, retained and rejected changes, outstanding risks, one short command and ETA. Commit and push only 010-phase-24-local. Leave the workstation run and T274, T375, T394 and SC-005–007 open where evidence is missing.
+
+
+**Phase 30 local outcome.** See [checkpoint costs](checkpoint-costs.md)
+for the isolated evidence and six matched scheduling pairs, the
+retained backup and range format, and the private workstation command.
+The three-capture rehearsal passed on CPU. The pending HIP observation
+does not authorize deployment or close the earlier release holds.

@@ -949,3 +949,12 @@ writes a compact restart.json under the printed output directory.
 No original migration program or workstation training configuration
 needs editing. The full-audit option is separate and takes considerably
 longer.
+
+### Short private checkpoint check with ordinary workers
+
+For the same stopped workstation installation, follow the
+[three-save procedure](checkpoint-costs.md#workstation-procedure).
+Use `--overlap production` to select automatic sizing and the standard
+HIP batches on a disposable copy. It rechecks the reviewed import
+identity, includes exit and fresh restart and produces a single
+`restart.json`. The option never starts training on the installed save.

@@ -4,10 +4,10 @@ set -euo pipefail
 umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 options=()
-if [[ $# == 4 && $1 == --approved-copy && $3 == --overlap && ($4 == reviewed || $4 == full) ]]; then
+if [[ $# == 4 && $1 == --approved-copy && $3 == --overlap && ($4 == reviewed || $4 == full || $4 == production) ]]; then
     options=("$3" "$4")
 elif [[ $# != 2 || $1 != --approved-copy ]]; then
-    echo "Usage: $0 --approved-copy /absolute/migration-workspace [--overlap reviewed|full]" >&2
+    echo "Usage: $0 --approved-copy /absolute/migration-workspace [--overlap reviewed|full|production]" >&2
     exit 2
 fi
 if [[ -n $(git -C "$here/.." status --porcelain --untracked-files=normal) ]]; then

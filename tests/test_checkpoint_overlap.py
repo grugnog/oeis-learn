@@ -227,3 +227,115 @@ def test_guest_cannot_downgrade_or_change_reader(monkeypatch):
     monkeypatch.setattr(overlap, "reader_digest", lambda *_: "0"*64)
     with pytest.raises(ValueError, match="installed reader"):
         overlap.audit_mode(dict(overlap="reviewed", review=overlap.receipt()))
+
+
+def production_report():
+    result, fresh = fixture_report()
+    proof = dict(initial=restart.digest(result["initial"]), report_sha256="a"*64)
+    result["observations"]["initial_prefix_ns"] = 2
+    fresh["prefix_ns"] = fresh.pop("audit_ns")
+    result["saves"] = result["saves"][:3]
+    settings = dict(fast_workers=2, solver_workers=12, check_workers=14, worker_budget=30, sizing_settled=1,
+                    proposal_batch_size=64, training_batch_size=32, fast_depth=3, evaluation_depth=8, solver_depth=9,
+                    ready_training=4)
+    final = result["shutdown"]
+    final["ranges"] = dict(generation=5, source_bytes=65536, target_bytes=65536, frames=1, elapsed_ns=7)
+    for size in (4, 8, 16, 32, 64):
+        final["ranges"].update({f"changed_{size}": 1024*size, f"compressed_{size}": size, f"index_{size}": 76*64//size})
+    final["observations"] = dict(verified_imported_events=15, new_work_image_bytes=65536, sqlite_backup_ns=4,
+                                 exit_saves=1, exit_capture_ns=22, verify_ledger_ns=9, verified_integrity_ns=6)
+    for cut in result["saves"]:
+        cut["before"].update(settings)
+        cut["observations"].update(new_work_image_bytes=65536, checkpoint_settle_ns=4, settle_recheck_ns=1, settle_training_ns=1,
+                                   settle_export_ns=0, settle_commit_ns=1, settle_retire_ns=0)
+    for action in [final["after"], fresh["continued"]]:
+        action.update(settings)
+    for point in (final["checkpoint"], fresh["restarted"], fresh["learner"]):
+        for key in ("learning_step", "model_version", "optimizer_steps", "generation"):
+            if key in point:
+                point[key] -= 2
+        point["examples"] -= 64
+    return result, fresh, proof
+
+
+def test_short_exercise_requires_reviewed_audit_and_three_production_saves(tmp_path, monkeypatch):
+    args = [str(tmp_path), "--approved-copy", "--device", "cpu", "--checkpoint-series", "1"*40, "2"*64]
+    calls = []
+    monkeypatch.setattr(restart, "verify", lambda *a, **kw: calls.append(kw))
+    restart.main(args + ["--overlap", "production"])
+    assert calls == [dict(candidate=args[-2:], overlap="production")]
+    with pytest.raises(ValueError, match="audit"):
+        overlap.audit_mode(dict(overlap="production", review=None))
+    result, fresh, proof = production_report()
+    checked = overlap.validate(result, fresh, proof, production=True)
+    assert checked["restarted"]["generation"] == 5 and checked["optimizer_steps"] == 4
+    with pytest.raises(ValueError):
+        overlap.validate(result, fresh, proof)
+    with pytest.raises(ValueError):
+        overlap.validate(result, fresh, None, production=True)
+
+
+@pytest.mark.parametrize("alter", [
+    lambda r, f: r["saves"].pop(),
+    lambda r, f: r["saves"][0]["before"].pop("worker_budget"),
+    lambda r, f: r["saves"][2]["before"].update(fast_workers=1),
+    lambda r, f: r["saves"][0]["before"].update(training_batch_size=8),
+    lambda r, f: r["saves"][1]["observations"].update(settle_training_ns=55),
+    lambda r, f: r["shutdown"]["observations"].update(verified_imported_events=14),
+    lambda r, f: r["shutdown"]["observations"].update(exit_capture_ns=25),
+    lambda r, f: r["shutdown"]["observations"].update(exit_saves=2),
+    lambda r, f: r["shutdown"]["ranges"].update(source_bytes=7),
+    lambda r, f: r["shutdown"].pop("observations"),
+    lambda r, f: f["continued"].update(check_workers=0),
+])
+def test_short_exercise_rejects_unaccounted_stalls_or_missing_workload(alter):
+    result, fresh, proof = production_report()
+    alter(result, fresh)
+    with pytest.raises(ValueError):
+        overlap.validate(result, fresh, proof, production=True)
+
+
+def test_exit_spans_cover_both_saves_and_exclude_periodic():
+    def save(trigger, generation, start):
+        return dict(trigger=trigger, generation=generation, start_ns=start, end_ns=start+30,
+                    phases={"sqlite_backup": [7, 1], "verify_ledger": [11, 4]}, outcome="complete")
+    timing = SimpleNamespace(publications=[save("periodic", 4, 0), save("exit", 5, 100), save("exit", 6, 160)],
+                             counters={"verified_imported_events": 45})
+    assert overlap.exit_observations(timing, {"verified_imported_events": 15}, 4, True) == dict(
+        exit_saves=2, exit_capture_ns=60, verified_imported_events=30, sqlite_backup_ns=14, verify_ledger_ns=22)
+    timing.publications[1]["generation"] = 4
+    with pytest.raises(ValueError):
+        overlap.exit_observations(timing, {}, 4, True)
+
+
+def test_frame_sample_distinguishes_sparse_changes_and_appends(tmp_path):
+    from random import getstate
+
+    before, after = tmp_path/"before", tmp_path/"after"
+    image = bytes(65536*2)
+    before.write_bytes(image)
+    after.write_bytes(b"x"+image[1:] + bytes(4096))
+    state = getstate()
+    sizes = overlap.sample_ranges(before, after, 5)
+    assert getstate() == state and before.read_bytes() == image
+    assert sizes["frames"] == 3 and sizes["generation"] == 5
+    assert sizes["changed_64"] == 65536 + 4096 and sizes["changed_4"] == 8192
+    assert sizes["compressed_4"] < sizes["compressed_64"]
+    assert sizes["index_4"] == 33 * 76 and sizes["index_64"] == 3 * 76
+    overlap.check_ranges(sizes, 5)
+    for field, value in (("frames", 0), ("generation", 4), ("changed_4", 10**7), ("index_16", 5)):
+        with pytest.raises(ValueError):
+            overlap.check_ranges(dict(sizes, **{field: value}), 5)
+    with pytest.raises(ValueError):
+        overlap.sample_ranges(before, before, 6)
+
+
+def test_production_exit_with_late_receipt_includes_both_verified_images():
+    result, fresh, proof = production_report()
+    final = result["shutdown"]
+    final["late_receipt"] = True
+    final["observations"].update(exit_saves=2, verified_imported_events=30, new_work_image_bytes=131072)
+    for point in (final["checkpoint"], fresh["restarted"]):
+        point.update(generation=6, slot=1)
+    final["ranges"]["generation"] = 6
+    assert overlap.validate(result, fresh, proof, production=True)["restarted"]["generation"] == 6

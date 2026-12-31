@@ -155,6 +155,13 @@ def protected(work, parent):
 
 
 SERIES = 5
+OVERLAP_MODES = ("reviewed", "full", "production")
+
+
+def periodic_saves(mode):
+    # Three captures plus the exit save retire both the installed image
+    # and an image containing updates made during background verification.
+    return 3 if mode == "production" else SERIES
 
 
 def overlap_tools():
@@ -269,16 +276,16 @@ def monitor(root, result):
 def verify(work, parent, device, *, candidate=None, overlap=None):
     result = dict(format="checkpoint-series/v1" if candidate else "first-restart/v1", status="failed", device=device)
     if overlap:
-        if not candidate or overlap not in ("reviewed", "full"):
+        if not candidate or overlap not in OVERLAP_MODES:
             raise ValueError("overlap requires a separate checkpoint build and an audit choice")
-        result["format"] = "checkpoint-overlap/v1"
+        result["format"] = "checkpoint-production/v1" if overlap == "production" else "checkpoint-overlap/v1"
     out = None
     try:
         with protected(work, parent) as (new, catalog, request, reserve, approval):
             build = request["build"]
             image, revision = build["image"].removeprefix("sha256:"), build["build"]["revision"]
             review = None
-            if overlap == "reviewed":
+            if overlap in ("reviewed", "production"):
                 marker = json.loads(read(new/"installation.json"))["marker"]
                 review = overlap_tools().approved(revision, image, device, Path(marker).stem[17:], candidate[0])
             inspect_image(image, revision)
@@ -307,7 +314,7 @@ def verify(work, parent, device, *, candidate=None, overlap=None):
                 subprocess.run(container(*args, device=device, overlap=bool(overlap)), check=True)
                 result["phase"] = "verify"
                 if overlap:
-                    summary = overlap_tools().checked_summary(trial, new, review)
+                    summary = overlap_tools().checked_summary(trial, new, review, production=overlap == "production")
                 else:
                     summary = checked_summary(trial, new, series=bool(candidate))
                 if result["minimum_free_bytes"] < summary["space"]["reserve_bytes"]:
@@ -330,9 +337,9 @@ def main(argv=None):
                         help="authorize training and restart on a disposable copy of the installed save")
     parser.add_argument("--device", choices=("cpu", "hip"), required=True)
     parser.add_argument("--checkpoint-series", nargs=2, metavar=("REVISION", "IMAGE"),
-                        help="run five consecutive saves with this separate installed build")
-    parser.add_argument("--overlap", choices=("reviewed", "full"),
-                        help="exercise periodic saves with the reviewed import audit or a fresh full audit")
+                        help="measure consecutive saves with this separate installed build")
+    parser.add_argument("--overlap", choices=OVERLAP_MODES,
+                        help="five periodic saves with reviewed or full audit, or three with automatic workers and reviewed audit")
     args = parser.parse_args(argv)
     if args.overlap and not args.checkpoint_series:
         parser.error("--overlap requires --checkpoint-series")
@@ -399,7 +406,7 @@ def prepare(root=TRIAL, catalog=CATALOG, new=Path("/installed")):
     sizes = {p: ((p.stat().st_size+block-1)//block)*block for p in files}
     image = sizes[points.work_path(first)]
     space = budget(root, sum(sizes.values()), image, len(files), pins["reserve"], largest=max(sizes.values()),
-                   saves=SERIES+2 if pins.get("overlap") else SERIES if pins.get("candidate") else 1)
+                   saves=periodic_saves(pins["overlap"])+2 if pins.get("overlap") else SERIES if pins.get("candidate") else 1)
 
     # Reproduce preflight's catalog fingerprint, including original files for
     # the entries from format 6. Its retained archive stays on the input volume.
@@ -503,13 +510,16 @@ def progress(before, after, reopened, completed, *, generation=1, late_receipt=F
 
 # Missing phases stay unknown. Each measurement is a delta for one save.
 DURATIONS = {"first_open_ns", "save_ns", "save_cpu_ns", "fresh_process_ns"}
-SAVE_PHASES = ("publish", "publication_roots", "publication_inputs", "publication_expand", "publication_membership",
+SAVE_PHASES = ("capture_state", "bundle_hash", "bundle_fsync", "serialize_bundle", "deserialize_bundle",
+               "bundle_replica", "compact_weights", "publish", "publication_roots", "publication_inputs", "publication_expand", "publication_membership",
                "verify_references", "verify_prior", "range_sync", "export_model", "evidence_pair", "freeze_ledger", "sqlite_backup", "archive_ranges", "verify_ranges",
                "verify_new", "verify_imported", "verify_ledger", "verify_transition", "verify_publication",
                "verify_steps", "verify_training", "verify_fallback", "commit_generation", "rotate", "retire")
 SAVE_COUNTERS = {"verified_imported_events", "verified_imported_blocks", "verified_template_keys",
                  "verified_template_logical_bytes", "verified_file_bytes", "reused_verified_file_bytes",
                  "new_work_image_bytes", "bundle_written_bytes", "verified_integrity_ns",
+                 "publication_offer_hits", "publication_offer_misses",
+                 "range_index_bytes", "range_frames", "range_changed_bytes",
                  "publication_expansions", "publication_reuses", "publication_rebuilds", "publication_rebuild_reuses",
                  "checkpoint_packing_bytes", "checkpoint_deferred_bytes", "publication_parts_reused", "evidence_files", "evidence_digest_hits", "evidence_digest_misses",
                  "evidence_inventory_ns", "evidence_bounds_ns", "evidence_paths_ns", "evidence_metadata_ns",
@@ -596,7 +606,7 @@ def check_space_report(space, new, initial):
         raise ValueError("unbound or incomplete restart report")
 
 
-def open_run(root, catalog, device, *, generation):
+def open_run(root, catalog, device, *, generation, production=False):
     from oeis_learn import migration
     from oeis_learn.run import Run
     report = json.loads(read(root/"state/migration.json", 64 << 20))
@@ -612,8 +622,11 @@ def open_run(root, catalog, device, *, generation):
                 raise ValueError("initial learner or pending work differs from installation")
             super().start_workers(bundle, summary, pending, stopped, recovered)
 
-    return CheckedRun(catalog, root/"state", device, fast_workers=1, solver_workers=1, check_workers=1,
-                      proposal_batch_size=64, training_batch_size=32, maintenance="off", attempt_sample_hours=0)
+    # Match run-hip.sh defaults, including the saved review setting and
+    # normal attempt retention. The earlier diagnostic has a single worker per lane.
+    options = (dict(auto_workers=True) if production else
+               dict(fast_workers=1, solver_workers=1, check_workers=1, maintenance="off", attempt_sample_hours=0))
+    return CheckedRun(catalog, root/"state", device, proposal_batch_size=64, training_batch_size=32, **options)
 
 
 def candidate_build(pins):

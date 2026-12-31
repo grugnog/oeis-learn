@@ -617,3 +617,22 @@ copy and again after restart. Verify each new publication normally.
 An unrecognized proof stops the short procedure. An explicit full
 procedure remains available for different inputs. No approval or
 checkpoint rule in the application changes.
+
+### Phase 30 — Cost of periodic and exit saves
+
+Use the [checkpoint cost study](checkpoint-costs.md) to distinguish
+changed logical evidence from physically changed SQLite ranges. Preserve
+the canonical seal, the original marker protocol, a standalone SQLite
+backup, the two independent restart pairs and every historical score.
+Reuse a validated proposal projection only for byte-identical selector
+inputs. Compare frame widths and backup policies on disposable data
+before changing any persistent layout or durability choice.
+
+Run a single short, private three-capture exercise with automatic workers
+and the launcher's ordinary batch sizes. Include a synchronous exit
+publication, any late receipt, two-generation range comparisons and an
+independent restart and update. Reuse the already reviewed immutable
+prefix audit for the same stopped installation under the existing
+[storage contract](contracts/storage.md#private-audit-reuse). Different
+worker loads and forced due times make this a diagnosis of checkpoint
+costs. Sustained throughput and hourly growth still need separate evidence.

@@ -374,3 +374,33 @@ that update from persisted learning. A partial series or failed verifier
 cannot provide passing evidence. A short trial grants no new authority
 to switch the installation, prune the rollback archive or change reader
 semantics.
+
+### Changed evidence and cost attribution
+
+A writer may remember successful selector checks for an offer. The
+receipt covers the length-delimited compact projection, proposal ID
+and complete reconstructed text. Always check dictionary contents,
+substitution bounds, UTF-8 and typed SQL inputs. Cache hits must still
+contribute the same bytes to the ID-ordered evidence seal. Never persist
+a cache entry, share it with another writer, trust a count or skip
+independent membership, reference, imported-prefix or integrity checks.
+The frozen reader independently authenticates the inputs before using
+any complete ordered digest from the writer.
+
+In `checkpoint-production/v1`, require the reviewed audit, three
+periodic captures and a separate shutdown. Require measured automatic
+worker counts and ordinary batch settings in every nonempty activity
+interval. Report unsettled sizing and little or no concurrent learning
+as observations. For each periodic publication, reconcile the wait,
+dependency check, learner probe, score export, commit and retirement
+with the measured settlement. Distinguish a second synchronous exit
+receipt. Include its cost, generation and verified image in the exit
+totals without inventing an extra optimizer step.
+
+Historical range counts refer to the image being retired, usually two
+generations behind the writer. Range payload bytes exclude the separate
+fixed-width index. Report the sampled sizes for alternative frame widths
+independently of bytes actually written. Read the two retained images
+after the timed exit. Leave the installed files, archive format and
+source unchanged. Complete the existing fresh-process checks before
+reporting success. Timing and sample outcomes have no release authority.
