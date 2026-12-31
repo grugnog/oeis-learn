@@ -3,6 +3,7 @@
 from hashlib import sha256
 import json
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -228,6 +229,42 @@ def test_private_guest_exit_alone_cannot_certify_success(protected, monkeypatch)
     record, = protected.parent.glob("oeis-restart.*/restart.json")
     assert json.loads(record.read_bytes())["status"] == "failed"
     assert b"A000123" not in record.read_bytes()
+
+
+@pytest.mark.parametrize("corrupt", [None, "raw", "oversized", "indirect", "invalid_count", "missing"])
+def test_failed_overlap_preserves_only_bounded_diagnostics_before_cleanup(protected, monkeypatch, corrupt):
+    before = inventory(protected)
+    failure = dict(phase="verification", generation=2, verification="pending", execution_full=False,
+                   changes={"unexpected_worker_failures": 1, "transport_timeout": 1},
+                   worker_stage="evaluation", progress={"batches": 30117, "optimizer_steps": 89})
+
+    def fail(command, **kwargs):
+        if not command[-1].endswith("exercise()"):
+            return
+        mount, = [s for s in command if s.endswith(",dst=/trial")]
+        path = Path(mount.split("src=")[1].split(",")[0])/"failure.json"
+        if corrupt == "indirect":
+            put(path.parent/"elsewhere", failure)
+            path.symlink_to(path.parent/"elsewhere")
+        elif corrupt == "oversized":
+            path.write_text(" "*4096+json.dumps(failure))
+        elif corrupt == "raw":
+            put(path, dict(failure, status="complete", detail="A000123"))
+        elif corrupt == "invalid_count":
+            put(path, dict(failure, changes={"transport_timeout": True}))
+        elif corrupt is None:
+            put(path, failure)
+        raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(restart, "inspect_image", lambda *_: None)
+    monkeypatch.setattr(restart.subprocess, "run", fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        restart.verify(protected, protected.parent, "cpu", candidate=("9"*40, "d"*64), overlap="full")
+    record, = protected.parent.glob("oeis-restart.*/restart.json")
+    assert list(record.parent.iterdir()) == [record] and before == inventory(protected)
+    result = json.loads(record.read_bytes())
+    assert result["status"] == "failed" and result["phase"] != "verified"
+    assert result.get("failure") == (None if corrupt else failure)
 
 
 def test_refuses_changed_image_or_late_pressure_and_accounts_for_largest_copy(tmp_path, monkeypatch):

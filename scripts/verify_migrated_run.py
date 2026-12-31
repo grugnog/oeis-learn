@@ -311,7 +311,14 @@ def verify(work, parent, device, *, candidate=None, overlap=None):
                 result["phase"] = "checkpoint series and restart" if candidate else "restart"
                 if overlap:
                     result["phase"] = "periodic saves, shutdown and restart"
-                subprocess.run(container(*args, device=device, overlap=bool(overlap)), check=True)
+                try:
+                    subprocess.run(container(*args, device=device, overlap=bool(overlap)), check=True)
+                except subprocess.CalledProcessError:
+                    if overlap:
+                        failure = overlap_tools().read_failure(trial)
+                        if failure is not None:
+                            result["failure"] = failure
+                    raise
                 result["phase"] = "verify"
                 if overlap:
                     summary = overlap_tools().checked_summary(trial, new, review, production=overlap == "production")

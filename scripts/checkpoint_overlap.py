@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import time
+import traceback
 import zlib
 
 if __package__:
@@ -129,6 +130,95 @@ def delta(current, previous):
     return {k: v-previous[k] for k, v in current.items() if k in previous}
 
 
+CAUSES = ("worker_loss", "handler_error", "transport_timeout", "solver_wall_timeout")
+STAGE_ERRORS = {f"{stage}.{kind}" for stage in STAGES for kind in ("lost", "failed", "timeout")}
+FAILURE_PHASES = ("before_save", "verification", "settlement", "after_save", "before_shutdown",
+                  "shutdown", "continuation")
+ERROR_TYPES = {"AssertionError", "BufferError", "DatabaseError", "FileNotFoundError", "IndexError",
+               "IntegrityError", "KeyError", "MemoryError", "OperationalError", "OSError", "OverflowError",
+               "RuntimeError", "TimeoutError", "TypeError", "ValueError", "other"}
+
+
+def failure_counts(run):
+    # Restored runs include earlier failures. A single poll can deliver several
+    # errors, including a solver deadline that overwrites last_worker_failure.
+    sources, workers = health(run)
+    return dict(source_errors=sources, unexpected_worker_failures=workers,
+                **{k: run.worker_failure_causes.get(k, 0) for k in CAUSES},
+                **{k: run.workers.flow.get(k, 0) for k in STAGE_ERRORS})
+
+
+def verification_state(future):
+    if future is None:
+        return "idle"
+    if not future.done():
+        return "pending"
+    if future.cancelled():
+        return "cancelled"
+    return "failed" if future.exception() is not None else "finished"
+
+
+def record_failure(root, run, baseline, phase, generation, *, pending=None, error=None, **progress):
+    """Report before close waits for pending work. Keep private text on the local terminal."""
+    changes = delta(failure_counts(run), baseline)
+    changes = {k: n for k, n in changes.items() if n}
+    row = dict(phase=phase, generation=generation, verification=verification_state(pending),
+               execution_full=run.execution_full, changes=changes, progress=progress)
+    worker = run.last_worker_failure or {}
+    detail = worker.get("detail", "") if changes.get("handler_error") else ""
+    if changes.get("unexpected_worker_failures") and worker.get("cause") != "solver_wall_timeout":
+        row["worker_stage"] = worker.get("stage", "unknown")
+        if "elapsed_seconds" in worker:
+            progress["worker_elapsed_ns"] = round(worker["elapsed_seconds"] * 1e9)
+    if error is not None:
+        detail = "".join(traceback.format_exception(error))
+    if detail:
+        # Evaluation workers send a formatted traceback. Keep its location
+        # without exporting paths, source lines, IDs or exception messages.
+        detail = detail[-4096:]
+        frames = re.findall(r'File "[^"]*/oeis_learn/([a-z_0-9]+\.py)", line ([0-9]{1,8})\b', detail)
+        if frames:
+            row["file"], line = frames[-1]
+            row["line"] = int(line)
+        kinds = re.findall(r"^(?:\w+\.)*(\w+Error)(?::|$)", detail, re.MULTILINE)
+        row["exception"] = kinds[-1] if kinds and kinds[-1] in ERROR_TYPES else "other"
+    print("Checkpoint trial stopped", json.dumps(row, sort_keys=True), file=sys.stderr, flush=True)
+    if changes.get("source_errors"):
+        print("Catalog error", ascii(str(run.last_source_error)[-1024:]), file=sys.stderr, flush=True)
+    if changes.get("handler_error") and worker.get("detail"):
+        print("Worker error", ascii(worker["detail"][-4096:]), file=sys.stderr, flush=True)
+    try:
+        base.write(root/"failure.json", row)
+    except OSError as write_error:
+        # A full volume can be the original cause. Preserve the stop and its traceback.
+        print("Cannot write checkpoint diagnostics", type(write_error).__name__, file=sys.stderr, flush=True)
+    return row
+
+
+def read_failure(root):
+    """Only accept bounded counters and known labels from the disposable guest."""
+    try:
+        row = json.loads(base.read(root/"failure.json", 4096))
+        if (not isinstance(row, dict) or row.keys() - {"phase", "generation", "verification", "execution_full",
+                                                       "changes", "progress", "worker_stage", "exception",
+                                                       "file", "line"}
+                or row["phase"] not in FAILURE_PHASES
+                or row["verification"] not in ("idle", "pending", "cancelled", "failed", "finished")
+                or row.get("worker_stage", "unknown") not in (*STAGES, "solver_fit", "unknown")
+                or row.get("exception", "other") not in ERROR_TYPES
+                or ("file" in row) != ("line" in row)
+                or "file" in row and row["file"] not in {p.name for p in (REPO/"src/oeis_learn").glob("*.py")}
+                or type(row["execution_full"]) is not bool):
+            return None
+        numeric({"generation": row["generation"], "line": row.get("line", 0)}, {"generation", "line"})
+        numeric(row["changes"], (), {*CAUSES, *STAGE_ERRORS, "source_errors", "unexpected_worker_failures"})
+        numeric(row["progress"], (), {*STAGES, "optimizer_steps", "examples", "pages", "solver_timeouts",
+                                      "batches", "wall_ns", "batch_ns", "save_ns", "worker_elapsed_ns"})
+        return row
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
 WORKLOAD = {"fast_workers", "solver_workers", "check_workers", "worker_budget", "sizing_settled",
             "proposal_batch_size", "training_batch_size", "fast_depth", "solver_depth", "evaluation_depth",
             "ready_training"}
@@ -144,9 +234,10 @@ def workload(run):
                 **{stage+"_depth": run.workers.depth(stage) for stage in STAGES})
 
 
-def train(run, root, reserve, *, seconds=0, pending=None):
+def train(run, root, reserve, *, seconds=0, pending=None, phase="before_save", generation=None, save_ns=0):
     """Only count entire batches observed while the verifier was still running."""
     failures = health(run)
+    counts = failure_counts(run)
     initial = last = activity(run)
     baseline = latest = resources()
     gauges = {}
@@ -154,6 +245,13 @@ def train(run, root, reserve, *, seconds=0, pending=None):
     start = end = sampled = time.monotonic_ns()
     begin_cpu = cpu = time.process_time_ns()
     due, log = start, start + 30_000_000_000
+
+    def stopped(error=None):
+        # Preserve the last fully observed interval, excluding the failing batch.
+        return record_failure(root, run, counts, phase, generation or run.archive.generation, pending=pending,
+                              error=error, batches=batches, wall_ns=end-start, batch_ns=time.monotonic_ns()-batch,
+                              save_ns=save_ns, **delta(last, initial))
+
     while pending is None or not pending.done():
         if end >= due:
             base.check_space(root, 0, reserve)
@@ -166,10 +264,19 @@ def train(run, root, reserve, *, seconds=0, pending=None):
                   f"in {(end-start)/1e9:.0f}s, verifying={pending is not None}", flush=True)
             log = end + 30_000_000_000
         batch = time.monotonic_ns()
-        run.batch()
+        try:
+            run.batch()
+        except Exception as error:
+            stopped(error)
+            raise
         finished, spent = time.monotonic_ns(), time.process_time_ns()
         if run.execution_full or health(run) != failures:
-            raise ValueError("storage, source or worker failure during checkpoint trial")
+            failure = stopped()
+            triggers = [k for k in ("source_errors", "worker_loss", "handler_error", "transport_timeout")
+                        if k in failure["changes"]]
+            if failure["execution_full"]:
+                triggers.append("execution_full")
+            raise ValueError(f"checkpoint trial training health check failed ({', '.join(triggers) or 'worker failure'})")
         # Run.batch can itself settle at entry. Never assign the crossing
         # batch or its settlement stall to concurrent training.
         if pending is not None and pending.done():
@@ -229,8 +336,16 @@ def periodic(run, root, space, seconds, total):
     obs["learner_probe_ns"] = time.monotonic_ns()-probe
     completed = base.completions(run)
     print(f"Captured generation {index+1} in {obs['save_ns']/1e9:.1f}s. Training during verification.", flush=True)
-    during = train(run, root, reserve, pending=pending.future)
-    run.settle_checkpoint()
+    during = train(run, root, reserve, pending=pending.future, phase="verification", generation=index+1,
+                   save_ns=obs["save_ns"])
+    counts = failure_counts(run)
+    try:
+        run.settle_checkpoint()
+    except Exception as error:
+        record_failure(root, run, counts, "settlement", index+1, pending=pending.future, error=error,
+                       save_ns=obs["save_ns"], batches=during["batches"], wall_ns=during["wall_ns"],
+                       optimizer_steps=during["optimizer_steps"])
+        raise
     item = run.timing.publications[-1]
     if (item["outcome"] != "complete" or item["generation"] != index+1 or item["trigger"] != "periodic"
             or points.pending is not None or points.head != pending.record
@@ -327,7 +442,7 @@ def shutdown(run, root, space, seconds, counts, *, production):
     points = run.archive.points
     parent = points.head
     print("Measuring training after verification, then saving on clean stop", flush=True)
-    after = train(run, root, space["reserve_bytes"], seconds=seconds)
+    after = train(run, root, space["reserve_bytes"], seconds=seconds, phase="before_shutdown")
     base.check_space(root, 8*space["image_bytes"], space["reserve_bytes"], 256)
     counters = run.timing.counters.copy()
     late = run.finish()
@@ -386,7 +501,7 @@ def reopen(root, catalog):
             run.archive.points.evidence.verify()
             fresh["audit_ns"] = time.monotonic_ns()-started
         space = json.loads(base.read(root/"space.json"))
-        fresh["continued"] = train(run, root, space["reserve_bytes"])
+        fresh["continued"] = train(run, root, space["reserve_bytes"], phase="continuation")
         fresh["learner"] = base.learner_snapshot(run)
     base.write(root/"reopened.json", fresh)
 
@@ -412,6 +527,7 @@ def exercise(root, catalog, pins):
         saves = []
         counts = base.completions(run)
         failures = health(run)
+        baseline = failure_counts(run)
         for index in range(total):
             # Give the ordinary startup scaler its observation windows before
             # the first HIP cut. A still-unsettled pool is reported as such.
@@ -420,10 +536,13 @@ def exercise(root, catalog, pins):
             row["completed"] = delta(current, counts)
             counts = current
             if health(run) != failures:
+                record_failure(root, run, baseline, "after_save", run.archive.generation,
+                               save_ns=row["observations"]["save_ns"])
                 raise ValueError("unexpected source or worker failure")
             saves.append(row)
         final = shutdown(run, root, space, seconds, counts, production=production)
         if health(run) != failures:
+            record_failure(root, run, baseline, "shutdown", run.archive.generation, save_ns=final["publication_ns"])
             raise ValueError("unexpected source or worker failure at shutdown")
         start = time.monotonic_ns()
     final["close_ns"] = time.monotonic_ns()-start

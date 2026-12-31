@@ -184,18 +184,20 @@ From the repository on the same workstation, use a temporary checkout.
 
 ```bash
 (
-  set -eu
+  set -euo pipefail
   git fetch origin 010-phase-24-local
   trial=$(mktemp -d)
   git worktree add --quiet --detach "$trial" FETCH_HEAD
   trap 'git worktree remove "$trial"' EXIT
+  log=$(mktemp "${OEIS_STORAGE_ROOT:-$HOME}/oeis-checkpoint.XXXXXXXX.log")
+  echo "Private console log in $log"
   "$trial/scripts/checkpoint-series.sh" --approved-copy \
-    "${OEIS_STORAGE_ROOT:-$HOME}/oeis-migration.ZWnrAr8O" --overlap production
+    "${OEIS_STORAGE_ROOT:-$HOME}/oeis-migration.ZWnrAr8O" --overlap production 2>&1 | tee "$log"
 )
 ```
 
-Upload the printed `oeis-restart.*/restart.json`. Keep the console
-output in case the launcher refuses a changed input before copying.
+Upload only the printed `oeis-restart.*/restart.json`. Keep the console
+log local. It can contain catalog identifiers and worker error text.
 The option selects the usual HIP workload on the private copy. It
 has no authority to train on the installation or modify the rollback.
 
@@ -233,6 +235,27 @@ previous filesystem and reserve, preflight asks for about 315.4 GiB
 of scratch allowance plus 144.2 GiB reserve. The measured peak for
 the longer predecessor was about 115.5 GiB. The launcher recomputes
 requirements and checks free space as it runs.
+
+### Diagnosing a stopped trial
+
+The HIP attempt at `47b5ddf7` stopped after 1,472 s with 654.3 GiB
+free at the low point. The last training sample showed 89 updates in
+300 s during verification. The training guard fired before the fresh
+restart. Its original report cannot distinguish execution storage
+pressure, a catalog error or a worker failure. The sample duration
+alone does not establish a transport timeout.
+
+On a training stop the trial now prints a diagnostic before waiting for
+cleanup. The host reads `failure` into the failed report before deleting
+the private copy. Check `phase`, `generation`, `verification`,
+`execution_full` and `changes`. These counters exclude prior history.
+Ordinary solver wall timeouts remain nonfatal. Stage counters can identify
+multiple failures in one poll even when only the last error has details.
+`progress` counts completed batches before the failing batch and records
+its duration separately. A finished background check alone does not
+establish publication. A missing or malformed diagnostic, a full disk
+or a killed process can leave only the host summary. Failed observations
+cannot certify a save, restore or throughput result.
 
 ## Evidence boundary
 
@@ -345,3 +368,12 @@ The offline check emitted the existing Triton notice about the
 future FP fusion default. Changed Rust files passed formatting.
 Script syntax, whitespace, source fingerprints and the prior host
 reports were checked again. No HIP run or production write was made.
+
+After the failed HIP attempt, 89 focused CPU tests passed across overlap,
+restart and checkpoint timing. The three-save Docker rehearsal restored
+generation 5 and continued training. A separate simulated evaluation
+error during generation 2 reached the host with its stage, exception
+class, source location and one completed batch. The report retained
+the failed status after scratch removal and excluded the private text.
+Both rehearsals left the original fixture unchanged. The injected error
+tests reporting only. The workstation cause remains unknown.

@@ -1,5 +1,6 @@
 """Bounded private checkpoint observations, independent of a GPU or production save."""
 
+from concurrent.futures import Future
 from hashlib import sha256
 from types import SimpleNamespace
 
@@ -76,15 +77,17 @@ def test_reuse_recomputes_prefix_and_rechecks_shards(monkeypatch):
         overlap.check_prefix(reader, first)
 
 
-def test_activity_stops_counting_at_boundary_and_propagates_verification_failure(tmp_path):
-    from concurrent.futures import Future
+@pytest.fixture
+def run():
+    workers = SimpleNamespace(stages=overlap.STAGES, flow={stage+".completed": 0 for stage in overlap.STAGES})
+    return SimpleNamespace(archive=SimpleNamespace(generation=1), workers=workers, execution_full=False,
+                           worker_failures=9, source_errors=3, worker_failure_causes={"worker_loss": 9},
+                           last_worker_failure=None, last_source_error=None,
+                           training_metrics=dict(optimizer_steps=0, examples=0, released_pages=0))
 
+
+def test_activity_stops_counting_at_boundary_and_propagates_verification_failure(tmp_path, run):
     future = Future()
-    run = SimpleNamespace(archive=SimpleNamespace(points=SimpleNamespace(pending=SimpleNamespace(future=future))),
-                          workers=SimpleNamespace(stages=("fast", "solver", "evaluation"), flow={
-                              stage+".completed": 0 for stage in ("fast", "solver", "evaluation")}),
-                          worker_failures=0, source_errors=0, worker_failure_causes={}, execution_full=False,
-                          training_metrics=dict(optimizer_steps=0, examples=0, released_pages=0))
     calls = []
 
     def batch():
@@ -101,6 +104,94 @@ def test_activity_stops_counting_at_boundary_and_propagates_verification_failure
     assert len(calls) == 2 and window["optimizer_steps"] == 1
     with pytest.raises(ValueError, match="verification failed"):
         future.result()
+
+
+@pytest.mark.parametrize("reason", ["execution_full", "source_errors", "worker_loss",
+                                    "transport_timeout", "handler_error"])
+def test_training_stop_reports_only_new_faults_and_completed_progress(tmp_path, run, reason, capsys):
+    pending = Future()
+
+    def batch():
+        run.training_metrics["optimizer_steps"] += 1
+        if run.training_metrics["optimizer_steps"] == 1:
+            # An ordinary solver timeout is allowed and has its own receipt.
+            run.worker_failures += 1
+            run.worker_failure_causes["solver_wall_timeout"] = 1
+        elif reason == "execution_full":
+            run.execution_full = True
+        elif reason == "source_errors":
+            run.source_errors += 1
+            run.last_source_error = "A000123: malformed source"
+        else:
+            run.worker_failures += 1
+            run.worker_failure_causes[reason] = run.worker_failure_causes.get(reason, 0)+1
+            run.last_worker_failure = dict(stage="evaluation", cursor=218)
+            if reason == "handler_error":
+                run.last_worker_failure["detail"] = ('File "/private/oeis_learn/evaluation.py", line 119, in advance\n'
+                                                      'sqlite3.OperationalError: A000123')
+            elif reason == "transport_timeout":
+                run.last_worker_failure.update(cause=reason, elapsed_seconds=300)
+            else:
+                run.workers.flow["evaluation.lost"] = 1
+                run.worker_failures += 1
+                run.worker_failure_causes["solver_wall_timeout"] += 1
+                run.last_worker_failure = dict(stage="solver_fit", cause="solver_wall_timeout")
+
+    run.batch = batch
+    with pytest.raises(ValueError, match=f"health check.*{reason}"):
+        overlap.train(run, tmp_path, 0, pending=pending, phase="verification", generation=2, save_ns=71)
+    pending.set_result(None)  # Later close/settlement cannot change the observation.
+    row = overlap.read_failure(tmp_path)
+    assert row["phase"] == "verification" and row["generation"] == 2 and row["verification"] == "pending"
+    assert row["progress"]["optimizer_steps"] == row["progress"]["batches"] == 1
+    assert row["progress"]["save_ns"] == 71
+    assert row["execution_full"] == (reason == "execution_full")
+    assert row["changes"].get("source_errors", 0) == (reason == "source_errors")
+    assert row["changes"]["solver_wall_timeout"] >= 1
+    if reason in overlap.CAUSES:
+        assert row["changes"][reason] == row["changes"]["unexpected_worker_failures"] == 1
+    if reason == "worker_loss":
+        assert row["changes"]["evaluation.lost"] == 1 and "worker_stage" not in row
+    if reason == "transport_timeout":
+        assert row["worker_stage"] == "evaluation" and row["progress"]["worker_elapsed_ns"] == 300_000_000_000
+    if reason == "handler_error":
+        assert (row["exception"], row["file"], row["line"]) == ("OperationalError", "evaluation.py", 119)
+    if reason in ("handler_error", "source_errors"):
+        assert "A000123" in capsys.readouterr().err
+    assert "A000123" not in str(row) and "/private" not in str(row)
+
+
+def test_diagnostics_do_not_mask_the_original_exception(tmp_path, run, monkeypatch, capsys):
+    def broken():
+        raise RuntimeError("original exception")
+
+    def full(*args):
+        raise OSError("disk full")
+
+    run.batch = broken
+    monkeypatch.setattr(restart, "write", full)
+    with pytest.raises(RuntimeError, match="original exception"):
+        overlap.train(run, tmp_path, 0)
+    assert "Cannot write checkpoint diagnostics" in capsys.readouterr().err
+
+
+def test_failed_settlement_keeps_verifier_exception_and_last_window(tmp_path, run, monkeypatch):
+    future = Future()
+    future.set_exception(ValueError("bad checkpoint data"))
+    run.archive.points = SimpleNamespace(head={"generation": 1}, pending=SimpleNamespace(future=future))
+    run.clock = lambda: 7200
+    run.maybe_save = lambda: True
+    run.settle_checkpoint = future.result
+    run.timing = SimpleNamespace(counters={})
+    space = dict(reserve_bytes=0, image_bytes=1, after_copy=2, save_inodes=1)
+    monkeypatch.setattr(overlap, "train", lambda *a, **kw: dict(batches=3, wall_ns=77, optimizer_steps=1))
+    monkeypatch.setattr(restart, "learner_snapshot", lambda *_: {})
+    with pytest.raises(ValueError, match="bad checkpoint data"):
+        overlap.periodic(run, tmp_path, space, 0, 3)
+    row = overlap.read_failure(tmp_path)
+    assert row["phase"] == "settlement" and row["verification"] == "failed" and not row["changes"]
+    assert row["progress"]["batches"] == 3 and row["exception"] == "ValueError"
+    assert "bad checkpoint data" not in str(row)
 
 
 def test_missing_optional_telemetry_is_not_a_zero(tmp_path):
