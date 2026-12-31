@@ -160,6 +160,46 @@ def live_origins(db):
         CROSS JOIN origin_summary a ON a.proposal=p.id WHERE a.solver!='reattest')"""
 
 
+class CheckpointSeals:
+    """One writer's last expanded evidence and independently rebuilt winners.
+
+    Every lookup reads the raw compact rows again on the caller's pinned
+    transaction. A hit proves equal inputs, never that a file or a marker is
+    valid. The learning root and actual membership are always read afresh.
+    """
+
+    def __init__(self, timing):
+        self.timing = timing
+        self.inputs = self.evidence = self.rebuilt = None
+
+    def roots(self, db, *, verify):
+        with self.timing.span("publication_inputs"):
+            key = _native.training_seal(db, scope="publication_inputs")
+        if key != self.inputs:
+            with self.timing.span("publication_expand"):
+                evidence = _native.training_seal(db, scope="evidence")
+            self.inputs, self.evidence, self.rebuilt = key, evidence, None
+            self._count("publication_expansions")
+        else:
+            self._count("publication_reuses")
+        with self.timing.span("publication_membership"):
+            if verify and self.rebuilt is None:
+                self.rebuilt = db.verified_membership()
+                self._count("publication_rebuilds")
+                membership = self.rebuilt
+            else:
+                membership = _native.training_seal(db, scope="membership")
+                if verify:
+                    if membership != self.rebuilt:
+                        raise ValueError("current membership differs from rebuilt evidence")
+                    self._count("publication_rebuild_reuses")
+        return self.evidence, membership
+
+    def _count(self, name):
+        if self.timing.enabled:
+            self.timing.counters[name] += 1
+
+
 class Publisher:
     """One fixed current policy, sharing its owner's SQLite connection."""
 
@@ -540,20 +580,29 @@ class Publisher:
             view.refresh(keys, generation)
             return changed, prior
 
-    def roots(self):
-        with publication_transaction(self.db):
-            return dict(generation=self.generation, **{
-                key: _native.training_seal(self.db, scope=key)
-                for key in ("evidence", "membership", "learning")})
+    def _roots(self, seals, *, verify):
+        # Temporary objects can shadow main tables in the logical queries.
+        # Only the registered compact schema qualifies for shared work.
+        if (seals is not None and self.db.compact_publication()
+                and not self.db.execute("""SELECT 1 FROM sqlite_temp_schema t JOIN main.sqlite_schema m
+                    ON t.name=m.name COLLATE NOCASE WHERE t.type IN ('table','view') LIMIT 1""").fetchone()):
+            evidence, membership = seals.roots(self.db, verify=verify)
+        else:
+            evidence = _native.training_seal(self.db, scope="evidence")
+            membership = self.db.verified_membership() if verify else _native.training_seal(self.db, scope="membership")
+        return dict(generation=self.generation, evidence=evidence, membership=membership,
+                    learning=_native.training_seal(self.db, scope="learning"))
 
-    def verify(self):
+    def roots(self, *, seals=None):
         with publication_transaction(self.db):
-            roots = dict(generation=self.generation,
-                         evidence=_native.training_seal(self.db, scope="evidence"),
-                         membership=self.db.verified_membership(),
-                         learning=_native.training_seal(self.db, scope="learning"))
-            if self.db.execute("PRAGMA foreign_key_check").fetchone():
-                raise ValueError("broken publication reference")
+            return self._roots(seals, verify=False)
+
+    def verify(self, *, seals=None):
+        with publication_transaction(self.db):
+            roots = self._roots(seals, verify=True)
+            with seals.timing.span("verify_references") if seals is not None else nullcontext():
+                if self.db.execute("PRAGMA foreign_key_check").fetchone():
+                    raise ValueError("broken publication reference")
             if self.db.compact_publication() and self.db.execute(
                     "SELECT version FROM active_publication WHERE singleton=1").fetchone() == (2,):
                 if self.db.execute("""SELECT EXISTS(

@@ -45,7 +45,7 @@ def sha(data):
 # Export numeric fields from known counter families only. Raw names, path
 # fragments, symbols, process identities and exception messages stay local.
 FAMILIES = re.compile(
-    r"verified_(?:files|file_bytes|imported_events|imported_blocks|template_keys|template_logical_bytes)|"
+    r"verified_(?:files|file_bytes|integrity_ns|imported_events|imported_blocks|template_keys|template_logical_bytes)|"
     r"reused_verified_file_bytes|evidence_(?:written|reused)_bytes|new_work_image_bytes|bundle_written_bytes|"
     r"shared\.(?:hits|writes|bypasses|reads|read_bytes|write_bytes)|indexed_(?:probes|evaluations)_sampled|"
     r"indexed\.(?:local_hits|shared_hits|executions)|"
@@ -70,7 +70,8 @@ RESOURCE = re.compile(
 ROLES = (*POOLS, "coordinator", "other", "unresolved", "background")
 CHECKPOINT_COSTS = {"bundle_replica", "verify_live_steps", "freeze_ledger", "sqlite_backup", "verify_prior",
                     "verify_fallback", "verify_new", "archive_ranges", "verify_ranges",
-                    "publication_roots", "evidence_pair", "verify_imported", "verify_ledger",
+                    "publication_roots", "publication_inputs", "publication_expand", "publication_membership",
+                    "verify_references", "evidence_pair", "verify_imported", "verify_ledger",
                     "verify_transition", "verify_publication", "verify_steps", "verify_training", "retire"}
 SITES = ("allocation", "qualification", "simplification", "solving", "fitting", "execution", "data",
          "supervision", "scheduling", "shared_execution", "retained", "sqlite", "z3_integer", "anonymous", "extension",

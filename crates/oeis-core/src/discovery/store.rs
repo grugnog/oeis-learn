@@ -556,7 +556,8 @@ impl Store {
         })
     }
 
-    fn verify_ledger(&self, py: Python<'_>) -> PyResult<()> {
+    /// Always verify both layers. Report the SQLite share of the total ledger time.
+    fn verify_ledger(&self, py: Python<'_>) -> PyResult<u64> {
         py.detach(|| self.with_db(recovery::verify_ledger))
     }
 

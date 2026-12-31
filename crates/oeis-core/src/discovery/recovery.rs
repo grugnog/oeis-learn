@@ -403,20 +403,23 @@ fn invalid(reason: &'static str) -> PyErr {
 /// Reconstruct the ledger independently of the writer's incremental charges.
 /// One object may occur repeatedly within a manifest. The bytes encode
 /// every occurrence, while the pin count is per consuming manifest.
-pub(super) fn verify_ledger(db: &Connection) -> PyResult<()> {
+pub(super) fn verify_ledger(db: &Connection) -> PyResult<u64> {
     check_ledger(db, true, false)
 }
 
-fn check_ledger(db: &Connection, integrity: bool, live: bool) -> PyResult<()> {
+fn check_ledger(db: &Connection, integrity: bool, live: bool) -> PyResult<u64> {
     // Both Freeze::begin and immutable recovery selection pass this boundary.
     // A failed trial must be rejected before a damaged point wins selection.
     check_layout(db).map_err(|_| invalid("invalid storage layout"))?;
     // A paired save runs the full SQLite check on the exact immutable
     // backup before publication. Standalone freezes always check here.
+    let mut integrity_ns = 0;
     if integrity {
+        let start = std::time::Instant::now();
         let check: String = db
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .map_err(sqlite_error)?;
+        integrity_ns = start.elapsed().as_nanos() as u64;
         if check != "ok" {
             return Err(invalid("work image failed SQLite integrity check"));
         }
@@ -444,7 +447,7 @@ fn check_ledger(db: &Connection, integrity: bool, live: bool) -> PyResult<()> {
             return Err(invalid("missing work manifests"));
         }
         // A standalone publication without a replay ledger can be listed.
-        return Ok(());
+        return Ok(integrity_ns);
     }
     if (live && !current) || (sealed && !flow) || current && !(flow && sealed) {
         return Err(invalid("incomplete continuation ledger schema"));
@@ -626,7 +629,7 @@ fn check_ledger(db: &Connection, integrity: bool, live: bool) -> PyResult<()> {
             return Err(invalid("damaged continuation or visible delivery"));
         }
     }
-    Ok(())
+    Ok(integrity_ns)
 }
 
 pub(super) struct Freeze {

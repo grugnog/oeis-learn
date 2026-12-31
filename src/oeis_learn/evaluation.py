@@ -1106,7 +1106,8 @@ class _ArchiveSession:
 
     def save(self, bundle, *, summary=None, reuse_learner=False):
         with self.points.timing.span("publication_roots"):
-            manifest = dict(configuration=self.configuration, roots=self.publisher.roots())
+            seals = self.points.seals if self.points.evidence is not None else None
+            manifest = dict(configuration=self.configuration, roots=self.publisher.roots(seals=seals))
         return self.points.save(self.db, manifest, bundle, summary=summary, reuse_learner=reuse_learner)
 
     def feedback_ready(self):

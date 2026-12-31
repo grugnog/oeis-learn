@@ -182,6 +182,8 @@ class RecoveryPoints:
         self.head = None
         self.rejected = []
         self.evidence = None
+        from .publication import CheckpointSeals
+        self.seals = CheckpointSeals(self.timing)
         self._validated = {}
         self._writer_digests = {}
         self._verified_scores = {}
@@ -1270,7 +1272,9 @@ class RecoveryPoints:
         from .training_snapshot import verify_steps
 
         with self.timing.span("verify_ledger"):
-            db.verify_ledger()
+            integrity_ns = db.verify_ledger()
+            if self.timing.enabled:
+                self.timing.counters["verified_integrity_ns"] += integrity_ns
         with self.timing.span("verify_transition"):
             proof = evidence_snapshots.verify_baseline(
                 db, row, parent, self, publishing=publishing, report=report,
@@ -1282,7 +1286,8 @@ class RecoveryPoints:
         snapshot, epoch = db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone()
         publisher = Publisher(db, snapshot, epoch) if snapshot == config["snapshot"] else None
         with self.timing.span("verify_publication"):
-            if publisher is None or publisher.verify() != row["inputs"]["roots"]:
+            seals = self.seals if publishing and report is not None else None
+            if publisher is None or publisher.verify(seals=seals) != row["inputs"]["roots"]:
                 raise ValueError("changed membership at recovery")
         if db.execute("SELECT 1 FROM sqlite_schema WHERE name='replay_inputs'").fetchone():
             stored, = db.execute("SELECT config FROM replay_inputs").fetchone()
@@ -1483,6 +1488,9 @@ class RecoveryPoints:
         return summary
 
     def restore(self, db, expected, *, projection=None, generation=None):
+        from .publication import CheckpointSeals
+
+        self.seals = CheckpointSeals(self.timing)
         self._writer_digests.clear()
         self._verified_scores.clear()
         self._template_proof = None
