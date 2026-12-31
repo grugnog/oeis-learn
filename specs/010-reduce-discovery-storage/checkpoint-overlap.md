@@ -124,9 +124,12 @@ PYTHONPATH="tests:." python scripts/checkpoint_scale.py --events 256 \
 
 Each arm starts from its own deterministic format-6 fixture migrated to
 Parquet. The first update warms the learner. The timed region includes
-four saves, four fast-worker submissions, 16 optimizer updates on 256
-examples, draining and a final synchronous exit save. The fast jobs are
-deterministic misses. This isolates overlap without changing the examples
+four saves, four fast-worker submissions, 16 optimizer updates on 32
+examples, draining and a final synchronous exit save. The 256 distinct
+audit events belong to one sequence. Each of two draws per update
+selects that one eligible entry, even though the requested draw size
+is eight. The counts come from the actual training metrics. The fast
+jobs are deterministic misses. This isolates overlap without changing the examples
 available for learning. Generation 2 creates the second shard replica.
 Generation 3 rotates the first image. Generations 4 and 5 include later
 packs. We reopen generation 6 outside the timed region. Every arm checks
@@ -215,3 +218,55 @@ estimate here certifies the workstation pause target or permits a
 release. T274, T375, T394 and SC-005–007 still require evidence. The
 original migration build, installation and retirement decision are
 unchanged.
+
+## Local validation
+
+The installed CPU release wheel identifies implementation commit
+`bb8474f54d34d17e744eace60957d4a1451a1c81`. Its 64 Python files matched
+the source tree. Rust formatting and the patch whitespace check passed.
+
+| Suite | Passed |
+| --- | ---: |
+| Locked Rust workspace | 136 |
+| Native Python bindings | 27 |
+| Ordinary Python with four test processes, excluding worker transport | 1,806 |
+| Ordinary worker transport, run in isolation | 49 |
+| Serial CPU including 8,193 suspended jobs and restart | 45 |
+| AMD compilation offline | 1 |
+| Kernel interpreter on CPU | 5 |
+
+There were 1,906 distinct Python cases in those groups. Focused reruns
+are excluded from this count. The compiler warned about Triton's future
+FP fusion default. No kernel settings changed.
+
+A private CPU Docker rehearsal used the existing stopped 640-event
+fixture with a local container adapter and the installed candidate
+wheel. It exercised the synchronous verification procedure through five
+saves, 10 optimizer updates, 313 examples, 633 fast jobs, 183 solver jobs
+and 41 evaluations. Generation 2 wrote 122,274 shard bytes. Generations
+3–6 reused all shards and retired their eligible older pair. A fresh
+process restored generation 6 and verified all 640 imported events.
+The original inventory matched before and after. The minimal CPU
+container reported optional NumPy unavailable. The rehearsal completed
+without it. The separate alternating CPU panel exercises concurrent
+verification. No HIP or installed workstation state was used.
+
+### Final wheel check
+
+Two further pairs in opposite orders ran alone on the installed release
+wheel after all other suites. The median pause was 455 ms synchronous
+and 313 ms periodic. The complete windows took 2.79 versus 2.49 s and
+2.50 versus 2.20 s. The updated dispatch-to-publication counter measured
+282 ms at the median. We checked each recorded window against the two
+earlier synchronous application controls. All 14 windows reopened
+generation 6 at step offset 17 including warmup. Each completed four
+fast jobs and used 32 measured examples. All training proofs, including
+the next optimizer step, matched.
+
+Across the four development pairs and two release-wheel pairs with the
+selected split, median pause was 477 versus 354 ms (25.8% shorter, 24
+cuts per mode). Periodic saves finished the workload faster in five of
+six pairs. Median wall time was 2.906 versus 2.763 s (4.9% lower) and
+process CPU 2.554 versus 2.775 s (8.6% higher). These are descriptive
+results from short synthetic windows. The production throughput effect
+remains unknown.
