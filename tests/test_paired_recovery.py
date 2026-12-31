@@ -1126,7 +1126,7 @@ def test_save_validates_each_pair_before_commit(catalog, tmp_path, monkeypatch, 
         with monkeypatch.context() as patch:
             if damage == "roots":
                 roots = session.publisher.roots()
-                patch.setattr(session.publisher, "roots", lambda: dict(roots, evidence="0"*64))
+                patch.setattr(session.publisher, "roots", lambda *, seals=None: dict(roots, evidence="0"*64))
             else:
                 save = torch.save
                 patch.setattr(torch, "save", lambda bundle, path: save({"bundle": 7}, path))
@@ -1196,7 +1196,7 @@ def test_fallback_change_blocks_retirement(catalog, tmp_path, monkeypatch, when)
         assert first.exists() and points.record(1)[0]["generation"] == 1
 
 
-def test_legacy_identical_pair_needs_repack_before_retirement(catalog, tmp_path):
+def test_legacy_identical_pair_needs_repack_before_retirement(catalog, tmp_path, monkeypatch):
     from oeis_learn import repack, state
 
     root = catalog({ENTRY: [(i, i) for i in range(30)]})
@@ -1208,10 +1208,18 @@ def test_legacy_identical_pair_needs_repack_before_retirement(catalog, tmp_path)
         points.work_path(second).unlink()
         assert second.pop("work_replica")
         marker = points._records()[0]
+        # Force a same-tick replacement even on fine-grained filesystems.
+        stamp = state._stamp
+        before = stamp(points.root.stat())
+
+        def same_tick(info):
+            return before if (info.st_dev, info.st_ino) == before[:2] else stamp(info)
+
+        monkeypatch.setattr(state, "_stamp", same_tick)
         marker.unlink()
         raw = json.dumps(second, sort_keys=True).encode()
         marker.with_name(f"{2:016d}-{hashlib.sha256(raw).hexdigest()}.commit").write_bytes(raw)
-    assert points.record()[0] == second
+    assert points.record() == (second, [])
     assert "repack" in points.cleanup_report(apply=True)["reasons"][0]
     repack.repack(path, moved)
     copy = state.RecoveryPoints(moved)

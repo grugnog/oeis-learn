@@ -317,16 +317,17 @@ class RecoveryPoints:
         records = self._records()
         return max(self._watermark() or 0, int(records[0].name[:16]) if records else 0) + 1
 
-    def _records(self, *, strict=False):
+    def _records(self, *, strict=False, refresh=False):
         if self.root.is_symlink():
             raise ValueError("indirect recovery directory")
         try:
             # glob suppresses directory read errors. A denied directory is
             # not evidence that this is a new study.
             before = _stamp(self.root.lstat())
-            if self._marker_names is None or self._marker_names[0] != before:
-                # Cache names only. Every marker is still opened and checked
-                # against its digest. A directory change invalidates the list.
+            # A same-tick rename can preserve every directory stamp field.
+            # Selection and retirement must see a fresh listing. The writer
+            # can still share names between pair checks within a save.
+            if strict or refresh or self._marker_names is None or self._marker_names[0] != before:
                 markers, unexpected = [], False
                 with os.scandir(self.root) as files:
                     for item in files:
@@ -588,6 +589,7 @@ class RecoveryPoints:
                     fsync_directory(self.root.parent)
                     marker = self.receipt
                 os.replace(marker, self.root / name)
+                self._marker_names = None
                 fsync_directory(self.root)
                 self._remember(n)
                 fsync_directory(self.root)
@@ -1349,7 +1351,7 @@ class RecoveryPoints:
                     yield verified
             return
         reasons = []
-        markers = [_cut[0]] if _cut else self._records()
+        markers = [_cut[0]] if _cut else self._records(refresh=True)
         numbers = Counter(int(p.name[:16]) for p in markers)
         if not _cut and generation is None and (latest := self._watermark()) and latest not in numbers:
             reasons.append((latest, "missing recovery marker"))
