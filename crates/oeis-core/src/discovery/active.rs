@@ -7,7 +7,8 @@ use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 pub(super) const LIMIT: usize = 8 << 20;
 pub(super) const INVALID: &str = "invalid active publication reference";
@@ -151,6 +152,50 @@ struct Rewrite {
 // Raw control bytes cannot occur in canonical JSON. An inserted token is
 // never interpreted again, even if a digest occurs inside another field.
 pub(super) fn offer(data: &str, id: &str, binding: &str, body: &[u8]) -> Result<String> {
+    expand_offer(data, id, binding, body, None)
+}
+
+// Only a checkpoint scan may reuse the selector check. The per-connection
+// set stores 32-byte receipts, never the expanded proposals. Limit growth to
+// the 7/8 load threshold of a 2^21-bucket table (56 MiB of keys). Further
+// rows still undergo normal verification when the cache is full.
+const MAX_OFFER_CHECKS: usize = 7 * (1 << 18);
+
+#[derive(Default)]
+pub(super) struct OfferChecks {
+    verified: HashSet<[u8; 32]>,
+    counts: Option<[u64; 2]>,
+}
+
+impl OfferChecks {
+    pub fn begin(&mut self) {
+        self.counts = Some([0; 2]);
+    }
+
+    pub fn finish(&mut self) -> [u64; 2] {
+        self.counts.take().unwrap()
+    }
+
+    fn lookup(&mut self, data: &str, id: &str, text: &str) -> Option<[u8; 32]> {
+        let mut hash = Sha256::new();
+        for value in [data, id, text] {
+            hash.update((value.len() as u64).to_le_bytes());
+            hash.update(value.as_bytes());
+        }
+        let key = hash.finalize().into();
+        let miss = !self.verified.contains(&key);
+        self.counts.as_mut().unwrap()[usize::from(miss)] += 1;
+        miss.then_some(key)
+    }
+}
+
+fn expand_offer(
+    data: &str,
+    id: &str,
+    binding: &str,
+    body: &[u8],
+    checks: Option<&mut OfferChecks>,
+) -> Result<String> {
     if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(invalid());
     }
@@ -171,6 +216,17 @@ pub(super) fn offer(data: &str, id: &str, binding: &str, body: &[u8]) -> Result<
         out.extend_from_slice(part);
     }
     let text = String::from_utf8(out).map_err(|_| invalid())?;
+    // Hash the actual reconstructed bytes, even for an unchanged ID. All
+    // payload, substitution, size and UTF-8 checks still precede this point.
+    let mut remember = None;
+    if let Some(cache) = checks.filter(|c| c.counts.is_some()) {
+        let Some(key) = cache.lookup(data, id, &text) else {
+            return Ok(text);
+        };
+        if cache.verified.len() < MAX_OFFER_CHECKS {
+            remember = Some((&mut cache.verified, key));
+        }
+    }
     let original: Offer = parse(&text)?;
     let history = original.rewrite;
     let saved = &projection["rewrite"];
@@ -187,6 +243,9 @@ pub(super) fn offer(data: &str, id: &str, binding: &str, body: &[u8]) -> Result<
             }
     {
         return Err(invalid());
+    }
+    if let Some((verified, key)) = remember {
+        verified.insert(key);
     }
     Ok(text)
 }
@@ -274,7 +333,7 @@ impl Expansions {
     }
 }
 
-pub(super) fn register(db: &Connection) -> Result<()> {
+pub(super) fn register(db: &Connection, checks: Arc<Mutex<OfferChecks>>) -> Result<()> {
     super::continuation::register(db)?;
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
@@ -300,7 +359,15 @@ pub(super) fn register(db: &Connection) -> Result<()> {
     db.create_scalar_function("oeis_offer", 5, flags, move |c| {
         let digest = c.get_raw(3).as_blob().map_err(|_| invalid())?;
         let payload = c.get_raw(4).as_blob().map_err(|_| invalid())?;
-        let expand = |body: &[u8]| offer(text(c, 0)?, text(c, 1)?, text(c, 2)?, body);
+        let expand = |body: &[u8]| {
+            expand_offer(
+                text(c, 0)?,
+                text(c, 1)?,
+                text(c, 2)?,
+                body,
+                Some(&mut checks.lock().unwrap()),
+            )
+        };
         if let Some(body) = offers.borrow().get(digest, digest, payload) {
             return expand(body);
         }

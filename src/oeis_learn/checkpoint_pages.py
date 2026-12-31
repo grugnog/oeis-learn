@@ -205,7 +205,7 @@ def _write_pack(image, folder, digest, base, workers):
     queue = deque()
     sha, index_sha, pack_sha = hashlib.sha256(), hashlib.sha256(), hashlib.sha256()
     owner = bytes.fromhex(digest)
-    reused = 0
+    reused = changed = 0
 
     def finish():
         key, ready, future = queue.popleft()
@@ -228,6 +228,7 @@ def _write_pack(image, folder, digest, base, workers):
                 reused += item[-1]
                 queue.append((key, item, None))
             else:
+                changed += len(block)
                 queue.append((key, None, pool.submit(_compress, block) if pool else _compress(block)))
             if len(queue) >= 2 * workers:
                 finish()
@@ -242,7 +243,7 @@ def _write_pack(image, folder, digest, base, workers):
             stream.flush()
             os.fsync(stream.fileno())
         return dict(format=3, work=digest, bytes=image.tell(), packed=pack.tell(),
-                    pack=pack_sha.hexdigest(), index=index_sha.hexdigest()), reused
+                    pack=pack_sha.hexdigest(), index=index_sha.hexdigest()), reused, changed
 
 
 def _transaction(folder, digest, path, base, workers, timing):
@@ -258,8 +259,12 @@ def _transaction(folder, digest, path, base, workers, timing):
     if not os.path.lexists(txn):
         with tempfile.TemporaryDirectory(dir=folder) as temp, path.open("rb") as image:
             temp = Path(temp)
-            data, reused = _write_pack(image, temp, digest, base, workers)
+            data, reused, changed = _write_pack(image, temp, digest, base, workers)
             if timing is not None and timing.enabled:
+                frames = (data["bytes"]+PAGE_BYTES-1)//PAGE_BYTES
+                timing.counters["range_frames"] += frames
+                timing.counters["range_index_bytes"] += frames * _FRAME.size
+                timing.counters["range_changed_bytes"] += changed
                 timing.counters["range_written_bytes"] += data["packed"]
                 timing.counters["range_reused_bytes"] += reused
             manifest = temp / "archive.json"

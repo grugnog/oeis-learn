@@ -182,8 +182,10 @@ class CheckpointSeals:
                 # Small tables and supplements are always resealed on a miss.
                 reuse = [part if self.inputs and self.inputs[i] == key[i] else None
                          for i, part in enumerate(self.parts)]
-                evidence, self.parts = db.checkpoint_evidence(reuse)
+                evidence, self.parts, (hits, misses) = db.checkpoint_evidence(reuse)
                 if self.timing.enabled:
+                    self.timing.counters["publication_offer_hits"] += hits
+                    self.timing.counters["publication_offer_misses"] += misses
                     self.timing.counters["publication_parts_reused"] += sum(p is not None for p in reuse)
             self.inputs, self.evidence, self.rebuilt = key, evidence, None
             self._count("publication_expansions")

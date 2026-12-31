@@ -1725,3 +1725,29 @@ def test_new_freeze_cannot_prepare_two_markers(catalog, tmp_path):
                 session.db.prepare_marker(token, staging/"second", raw)
         finally:
             session.db.thaw(token)
+
+
+def test_historical_pack_measures_changed_offsets_and_full_index(tmp_path):
+    from oeis_learn import checkpoint_pages as pages
+    from oeis_learn.timing import CoordinatorTiming
+
+    def image(raw):
+        path = tmp_path / hashlib.sha256(raw).hexdigest()
+        path.write_bytes(raw)
+        pages.claim(path, path, path.name)
+        return path
+
+    data = b"b" * (2 * pages.PAGE_BYTES)
+    first = image(data)
+    second = image(b"a" + data[1:] + b"tail")
+    pages.archive(first)
+    timing = CoordinatorTiming("summary")
+    pages.archive(second, timing=timing, base=first)
+    folder = tmp_path/"pages"
+    measured = timing.counters
+    assert measured["range_written_bytes"] == (folder/(second.name+".pack")).stat().st_size
+    assert measured["range_index_bytes"] == (folder/(second.name+".idx")).stat().st_size
+    assert measured["range_changed_bytes"] == pages.PAGE_BYTES + 4
+    assert measured["range_frames"] == 3 and measured["range_reused_bytes"] > 0
+    with pages.readable(second) as restored:
+        assert restored.read_bytes() == b"a" + data[1:] + b"tail"

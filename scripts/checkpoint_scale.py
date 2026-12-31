@@ -26,7 +26,7 @@ def _io():
 def _counters(timing):
     return Counter({k: v for k, v in timing.counters.items()
                     if k.startswith(("verified_", "reused_verified_", "evidence_", "bundle_written_", "new_work_", "publication_",
-                                     "background_", "checkpoint_", "export_", "range_"))})
+                                     "background_", "checkpoint_", "settle_", "export_", "range_"))})
 
 
 def _save(run):

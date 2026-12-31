@@ -22,6 +22,8 @@ def test_profile_carries_the_new_image_verification_costs(profile_cli):
     assert set(phases) <= profile_review.STORAGE
     counters = {"verified_integrity_ns": 9, "publication_reuses": 2, "verified_imported_events": 5, "verified_template_logical_bytes": 450,
                 "reused_verified_file_bytes": 17, "evidence_written_bytes": 90, "new_work_image_bytes": 80,
+                "publication_offer_hits": 19, "publication_offer_misses": 2, "settle_recheck_ns": 51,
+                "range_index_bytes": 456, "range_changed_bytes": 93, "range_frames": 6,
                 "checkpoint_wait_ns": 4, "checkpoint_queued_bytes": 5, "background_verify_ledger_ns": 9,
                 "evidence_digest_hits": 32, "evidence_bounds_ns": 4, "checkpoint_deferred_bytes": 6}
     assert profile_review.counters(dict(counters, verified_private=1, evidence_name=2)) == counters
@@ -169,11 +171,24 @@ def test_compact_checkpoint_witness_rejects_changes_without_row_growth(catalog, 
 
         # A second offer for an existing binding must invalidate its own
         # leaf, even when the original executable stays byte-for-byte equal.
+        hits = timing.counters["publication_offer_hits"]
+        misses = timing.counters["publication_offer_misses"]
+        assert misses > 0
         prior = db.publication_inputs()
         owner.publish(publication.prepare(*evaluate(2)))
         updated = db.publication_inputs()
         assert updated[0] == prior[0] and updated[1] != prior[1]
         assert owner.roots(seals=cache) == owner.verify(seals=cache) == owner.verify()
+        assert timing.counters["publication_offer_hits"] > hits
+        assert timing.counters["publication_offer_misses"] > misses
+        # The same proposal key cannot vouch for a changed projection.
+        db.execute("SAVEPOINT projection")
+        db.execute("UPDATE proposal_profiles SET data=json_set(data,'$.solver','other')")
+        with pytest.raises(ValueError):
+            owner.roots(seals=cache)
+        db.execute("ROLLBACK TO projection")
+        db.execute("RELEASE projection")
+        assert owner.verify(seals=cache) == owner.verify()
 
 
 def test_partial_ledger_check_misses_damage_outside_work_tables(tmp_path):

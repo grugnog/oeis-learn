@@ -268,6 +268,7 @@ pub(crate) struct Store {
     owner: ThreadId,
     destination: Mutex<Option<PathBuf>>,
     frozen: Mutex<Option<recovery::Freeze>>,
+    offer_checks: Arc<Mutex<super::active::OfferChecks>>,
     trace_log: Arc<Mutex<Vec<String>>>,
     pub(crate) learning: Gate,
 }
@@ -350,12 +351,14 @@ impl Store {
                 .map_err(sqlite_error)?;
             Ok(db)
         })?;
-        super::active::register(&db).map_err(sqlite_error)?;
+        let offer_checks = Arc::default();
+        super::active::register(&db, Arc::clone(&offer_checks)).map_err(sqlite_error)?;
         Ok(Self {
             db: Mutex::new(Some(db)),
             owner: thread::current().id(),
             destination: Mutex::new(restore.then_some(path)),
             frozen: Mutex::default(),
+            offer_checks,
             trace_log: Arc::default(),
             learning: Gate::default(),
         })
@@ -505,11 +508,13 @@ impl Store {
         &self,
         py: Python<'_>,
         mut parts: crate::training_seal::EvidenceParts,
-    ) -> PyResult<(String, crate::training_seal::EvidenceParts)> {
+    ) -> PyResult<(String, crate::training_seal::EvidenceParts, [u64; 2])> {
         py.detach(|| {
             self.with_db(|db| {
-                let root = crate::training_seal::current_seal(db, "evidence", &mut parts)?;
-                Ok((root, parts))
+                self.offer_checks.lock().unwrap().begin();
+                let root = crate::training_seal::current_seal(db, "evidence", &mut parts);
+                let counts = self.offer_checks.lock().unwrap().finish();
+                Ok((root?, parts, counts))
             })
         })
     }
@@ -659,7 +664,8 @@ impl Store {
             source.with_db(|db| {
                 if let Some(path) = pending.as_ref() {
                     let installed = recovery::install(db, path)?;
-                    super::active::register(&installed).map_err(sqlite_error)?;
+                    super::active::register(&installed, Arc::clone(&self.offer_checks))
+                        .map_err(sqlite_error)?;
                     *dest = installed;
                     *pending = None;
                     Ok(())

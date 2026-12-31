@@ -411,6 +411,10 @@ def test_clean_stop_settles_pending_hourly_save_once(catalog, tmp_path, stall_ti
         assert stall_timer[-1] == "cancel"
         assert item["outcome"] == "complete" and item["settled_ns"] >= item["end_ns"]
         assert item["settle_ns"] > 0
+        counters = run.timing.counters
+        parts = sum(counters[f"settle_{name}_ns"] for name in ("recheck", "training", "export", "commit", "retire"))
+        assert parts > 0 and parts + counters["checkpoint_wait_ns"] == counters["checkpoint_settle_ns"]
+        assert counters["checkpoint_settle_ns"] <= item["settle_ns"]
         assert run.archive.points.pending is None
         assert run.archive.generation == 2 and "pending_generation" not in run.progress()
         assert len(run.timing.publications) == 2

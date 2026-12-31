@@ -82,20 +82,23 @@ class PendingCheckpoint:
         start = time.monotonic_ns()
         with self.assets:
             deps, retire, check = self.future.result()
-            waited = time.monotonic_ns() - start
+            ready = time.monotonic_ns()
             if (self.parent != points.head or self.record != json.loads(self.raw)
                     or not _unchanged(deps)):
                 raise ValueError("changed checkpoint during background verification")
+            rechecked = time.monotonic_ns()
             # SearchRestore both constructs a CPU model and restores the
             # process-wide random generator. Only run it between batches.
             with verified_files(timing=timing):
                 with (timing.span("verify_training"),
                       closing(_native.Store(points.work_path(self.record), readonly=True, immutable=True)) as db):
                     points._check_training(db, self.record, self.learner[1], template_proof=check._training_proof)
+                restored = time.monotonic_ns()
                 export = check._score_export
                 if export is not None:
                     with timing.span("rotate"):
                         retire = points._pack_originals(export, self.marker.parent, [points.learner_path(export)], retire)
+            exported = time.monotonic_ns()
             points._commit(self.marker, self.raw, self.name, deps)
             committed = time.monotonic_ns()
             # _load_learner authenticated this file before dispatch. Both
@@ -106,9 +109,17 @@ class PendingCheckpoint:
             points.seals.timing = timing
         points._reclaim(self.record, deps, retire)
         if timing.enabled:
+            # Consecutive, non-overlapping intervals. Capture and background
+            # phase spans alone omit the coordinator's post-verification work.
+            retired = time.monotonic_ns()
             timing.counters.update(check.timing.counters)
             timing.counters["checkpoint_verification_lag_ns"] += committed - self.started
-            timing.counters["checkpoint_wait_ns"] += waited
-            timing.counters["checkpoint_settle_ns"] += time.monotonic_ns() - start
+            timing.counters["checkpoint_wait_ns"] += ready - start
+            timing.counters["settle_recheck_ns"] += rechecked - ready
+            timing.counters["settle_training_ns"] += restored - rechecked
+            timing.counters["settle_export_ns"] += exported - restored
+            timing.counters["settle_commit_ns"] += committed - exported
+            timing.counters["settle_retire_ns"] += retired - committed
+            timing.counters["checkpoint_settle_ns"] += retired - start
             timing.counters["checkpoint_queued_bytes"] += self.queued_bytes
         return self.record

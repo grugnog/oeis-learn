@@ -1545,3 +1545,18 @@ migration, full throughput comparison, Phase 26 retirement or release.
 - [X] T479 [US5] Collect bounded activity and contention evidence before, during and after verification, capture and settlement stalls, lag, packing, slot reuse, retirement, shutdown and free space. Distinguish missing counters from zeros. Check the compact report independently on the host.
 - [X] T480 [US4, US5] Rehearse the trial on a disposable installed CPU publication, including the audited and reuse paths. Check copy isolation, both rotations, clean close, restart and a further update. Run all local validation groups in tests/README.md on the release wheel and review the complete diff.
 - [X] T481 [US5] Document the one workstation command, expected cost, outputs, interpretation and limitations. Commit and push only 010-phase-24-local. Leave workstation execution, review of measured overlap and acceptance to the operator follow-up. Keep T274, T375, T394 and SC-005–007 open where evidence is missing.
+
+## Phase 30 — Reduce checkpoint stalls and measure normal HIP worker load
+
+Use the Phase 29 trial as diagnostic evidence. Preserve byte-exact recovery,
+the published evidence roots, stop-on-verification-failure and both independent
+restart generations. Test isolated alternatives before enabling them. No
+installation, automatic rollout, Phase 26 retirement or release decision.
+
+- [X] T482 [US4, US5] Reconcile the two workstation reports, rotation lag and training load. Establish repeatable CPU controls for changing and unchanged publications, sparse writes, backup and settlement. Add regression tests before changing each path.
+- [ ] T483 [US3, US4] Investigate incremental evidence hashing when only some publication rows change. Compare the full canonical seal, repeated saves, insertions, same-count damage, withdrawals and dictionary changes. Bound retained memory and prove exact roots on both live and frozen inputs.
+- [ ] T484 [US4, US5] Attribute historical SQLite range churn to the correct retired generation. Measure page locality, bytes, index cost, peak allocation and restore time for alternatives. Validate old history, ownership, damage refusal, lossless reconstruction and independence of both live slots.
+- [ ] T485 [US4] Investigate foreground SQLite backup cost including a real WAL, durable installation and source isolation. Compare alternatives on disposable copies, retaining the portable control unless a safe improvement is measurable.
+- [ ] T486 [US4, US5] Separate verification waits, training state checks, packing, publication and reclamation during settlement and shutdown. Check timing reconciliation, failure handling, shutdown writes and restart. Keep changes that are justified by measurements.
+- [ ] T487 [US4, US5] Provide a shorter private workstation exercise using normal HIP batch and worker settings, live training through verification, first and changed rotations, shutdown and an independent fresh restart. Verify the report, imported evidence and prior audit eligibility. Reject unsafe reuse without automatically extending the trial.
+- [ ] T488 [US4, US5] Rehearse on CPU, run all local validation groups in tests/README.md and review the diff. Document evidence, retained and rejected changes, outstanding risks, one short command and ETA. Commit and push only 010-phase-24-local. Leave the workstation run and T274, T375, T394 and SC-005–007 open where evidence is missing.

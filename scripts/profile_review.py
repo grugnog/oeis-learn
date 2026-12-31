@@ -49,6 +49,7 @@ FAMILIES = re.compile(
     r"reused_verified_file_bytes|evidence_(?:written|reused)_bytes|new_work_image_bytes|bundle_written_bytes|"
     r"evidence_(?:(?:inventory|bounds|paths|metadata|digest|copy)_ns|digest_hits|digest_misses|repairs|files)|"
     r"checkpoint_(?:(?:queued|packing|deferred)_bytes|(?:background|background_cpu|wait|settle|verification_lag)_ns)|"
+    r"settle_(?:recheck|training|export|commit|retire)_ns|range_(?:frames|(?:written|reused|changed|index)_bytes)|"
     r"background_(?:archive_ranges|rotate|verify_[a-z_]+|publication_[a-z_]+|bundle_[a-z_]+|"
     r"deserialize_bundle|export_[a-z_]+|other)_ns|"
     r"shared\.(?:hits|writes|bypasses|reads|read_bytes|write_bytes)|indexed_(?:probes|evaluations)_sampled|"
