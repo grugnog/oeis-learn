@@ -661,3 +661,27 @@ def test_interleaved_seal_uses_exact_bytes_for_each_repeated_binding(catalog, tm
         db.execute("UPDATE evidence_objects SET payload=zeroblob(length(payload)) WHERE kind='offer'")
         with pytest.raises((sqlite3.DatabaseError, ValueError)):
             publisher.verify()
+
+
+def test_module_reuse_still_validates_each_binding_and_packed_object():
+    import hashlib
+    import sqlite3
+
+    packed = b"r\x00\x7b\xff"
+    digest = hashlib.sha256(packed).digest()
+    with closing(_native.Store(":memory:")) as db:
+        def expand(raw, key=digest, payload=packed):
+            return db.execute("SELECT oeis_binding(?,?,?)", (raw, key, payload)).fetchone()[0]
+
+        _native.active_decodes(True)
+        try:
+            for n in range(257):
+                raw = '{"n":%d, "executable":{"wasm":42}, "cost":1.00}' % n
+                assert expand(raw) == raw.replace('"wasm":42', '"wasm":[0,123,255]')
+            for args in [(raw, digest, packed[:-1]+b"x"), (raw, digest[:-1]), (raw[:-1],),
+                         ('{"executable":{}}',), (raw, bytes(32))]:
+                with pytest.raises((sqlite3.DatabaseError, ValueError)):
+                    expand(*args)
+        finally:
+            wasm, _, _, _ = _native.active_decodes(False)
+        assert wasm == 1

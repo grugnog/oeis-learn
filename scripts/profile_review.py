@@ -48,11 +48,11 @@ FAMILIES = re.compile(
     r"verified_(?:files|file_bytes|integrity_ns|imported_events|imported_blocks|template_keys|template_logical_bytes)|"
     r"reused_verified_file_bytes|evidence_(?:written|reused)_bytes|new_work_image_bytes|bundle_written_bytes|"
     r"evidence_(?:(?:inventory|bounds|paths|metadata|digest|copy)_ns|digest_hits|digest_misses|repairs|files)|"
-    r"checkpoint_(?:ledger|references|pack)_(?:cpu_ns|in_blocks|out_blocks)|"
-    r"checkpoint_(?:queued_bytes|(?:background|background_cpu|wait|settle|verification_lag)_ns|"
+    r"checkpoint_(?:ledger|references|pack|prefetch|expand)_(?:cpu_ns|in_blocks|out_blocks)|"
+    r"checkpoint_(?:prefetch_bytes|queued_bytes|(?:background|background_cpu|wait|settle|verification_lag)_ns|"
     r"(?:packing|deferred|outstanding|reclaimed)_(?:bytes|allocated_bytes|unknown)|defer_(?:proof|reader|inventory|replacement))|"
     r"settle_(?:recheck|training|export|commit|retire)_ns|range_(?:frames|(?:written|reused|changed|index)_bytes)|"
-    r"background_(?:archive_ranges|rotate|verify_[a-z_]+|publication_[a-z_]+|bundle_[a-z_]+|"
+    r"background_(?:archive_ranges|rotate|prefetch_work|verify_[a-z_]+|publication_[a-z_]+|bundle_[a-z_]+|"
     r"deserialize_bundle|export_[a-z_]+|other)_ns|"
     r"shared\.(?:hits|writes|bypasses|reads|read_bytes|write_bytes)|indexed_(?:probes|evaluations)_sampled|"
     r"indexed\.(?:local_hits|shared_hits|executions)|"
@@ -75,7 +75,7 @@ RESOURCE = re.compile(
     r"executions\.sqlite|current\.sqlite|cache\.sqlite|requests\.sqlite|"
     r"recovery_bytes|prompts_bytes)[a-z0-9_.]{0,64}")
 ROLES = (*POOLS, "coordinator", "other", "unresolved", "background")
-CHECKPOINT_COSTS = {"bundle_replica", "verify_live_steps", "freeze_ledger", "sqlite_backup", "verify_prior",
+CHECKPOINT_COSTS = {"prefetch_work", "bundle_replica", "verify_live_steps", "freeze_ledger", "sqlite_backup", "verify_prior",
                     "verify_fallback", "verify_new", "archive_ranges", "verify_ranges",
                     "publication_roots", "publication_inputs", "publication_expand", "publication_membership",
                     "verify_references", "evidence_pair", "verify_imported", "verify_ledger",

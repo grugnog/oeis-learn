@@ -185,7 +185,7 @@ class CheckpointSeals:
                 membership = _native.training_seal(db, scope="membership")
             return {"publication_inputs": list(key)}, membership
         if key != self.inputs:
-            with self.timing.span("publication_expand"):
+            with self.timing.span("publication_expand"), self.timing.scan("expand"):
                 # The first three keys bind the complete expanded joins.
                 # Small tables and supplements are always resealed on a miss.
                 reuse = [part if self.inputs and self.inputs[i] == key[i] else None

@@ -1739,3 +1739,18 @@ policy, durability or the persisted format subject to operator review.
 [Phase 33 results](checkpoint-followup.md) include the automatic run,
 CPU comparisons, compatibility checks and the remaining workstation
 decisions. No policy, public format or installation change is authorized.
+
+## Phase 34 — Checkpoint reads, archive size and independent recovery
+
+Use the two verified automatic-worker reports as evidence. Restrict experiments
+to disposable copies and local CPU runs. Leave evaluation throughput, intake,
+worker scheduling and search policy to Spec 011. Keep the protected checkout,
+installation, rollback and two independent resumable saves intact.
+
+- [X] T530 [US4, US5] Reconcile the `2e569726` HIP report and console log with the approved installation, audit and `5c8f0265` baseline using the production reader. Record captures, settlement, physical reads, rotation, overlap, shutdown and recovery. Separate workload differences from release gates.
+- [X] T531 [US4] Add regression cases for changed and malformed evidence, damaged work images and the full verification boundary before optimizing. Keep independent integrity, foreign-key, membership, ordered root, immutable history and step checks on the captured image.
+- [ ] T532 [US4, US5] Investigate SQLite integrity and page locality on cold and warm private databases. Attribute wall time, CPU and charged I/O by pass. Compare safe read strategies with the existing immutable reader and retain only supported changes without changing live writer settings or crash behaviour.
+- [ ] T533 [US3, US4, US5] Trace the long frozen evidence expansion in `publication.py`, `training_seal.rs` and the compact views. Test repeat, one-change and cold expansions against uncached public roots. Improve measured work or attribution where safe, check the controller and profiler and preserve complete rejection on corruption.
+- [ ] T534 [US4] Compare 16 and 64 KiB recovery frames on matching real SQLite images and both HIP samples. Include initial and incremental allocation, index, pack, validation, reconstruction, corruption and dependency costs. Record a decision under SC-006. Leave the public format unchanged without separate approval.
+- [ ] T535 [US4, US6] Exercise a relocated private conversion through rotating saves, independent latest and fallback continuation, offline historical replay and scoring, and rollback to the unchanged source. Check pressure and failure handling and reconcile bytes through another save. Separate local evidence from the workstation requirements of T082, T276 and T426.
+- [ ] T536 [US4, US5] Reconcile documentation and reader eligibility, validate the installed wheel, Rust workspace, non-HIP Python suites including endurance and offline kernels, and check branch and fixture isolation. Commit and push only `010-phase-24-local`.

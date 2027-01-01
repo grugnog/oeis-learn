@@ -558,7 +558,7 @@ DURATIONS = {"first_open_ns", "save_ns", "save_cpu_ns", "fresh_process_ns"}
 SAVE_PHASES = ("capture_state", "bundle_hash", "bundle_fsync", "serialize_bundle", "deserialize_bundle",
                "bundle_replica", "compact_weights", "publish", "publication_roots", "publication_inputs", "publication_expand", "publication_membership",
                "verify_references", "verify_prior", "range_sync", "export_model", "evidence_pair", "freeze_ledger", "sqlite_backup", "archive_ranges", "verify_ranges",
-               "verify_new", "verify_imported", "verify_ledger", "verify_transition", "verify_publication",
+               "verify_new", "verify_imported", "prefetch_work", "verify_ledger", "verify_transition", "verify_publication",
                "verify_steps", "verify_training", "verify_projection", "verify_fallback", "commit_generation", "rotate", "retire")
 SAVE_COUNTERS = {"verified_imported_events", "verified_imported_blocks", "verified_template_keys",
                  "verified_template_logical_bytes", "verified_file_bytes", "reused_verified_file_bytes",
@@ -574,7 +574,9 @@ SAVE_GAUGES = {"checkpoint_outstanding_" + suffix for suffix in ("bytes", "alloc
 SAVE_COUNTERS.update(SAVE_GAUGES)
 SCAN_COUNTERS = {f"checkpoint_{phase}_{unit}" for phase in ("ledger", "references", "pack")
                  for unit in ("cpu_ns", "in_blocks", "out_blocks")}
-SAVE_COUNTERS.update(SCAN_COUNTERS)
+EXTRA_SCAN_COUNTERS = {f"checkpoint_{phase}_{unit}" for phase in ("prefetch", "expand")
+                       for unit in ("cpu_ns", "in_blocks", "out_blocks")} | {"checkpoint_prefetch_bytes"}
+SAVE_COUNTERS.update(SCAN_COUNTERS, EXTRA_SCAN_COUNTERS)
 SAVE_COUNTERS.update({"checkpoint_" + kind + "_" + suffix for kind in ("packing", "deferred", "reclaimed")
                       for suffix in ("bytes", "allocated_bytes", "unknown")})
 SAVE_COUNTERS.update({"checkpoint_defer_" + reason for reason in ("proof", "replacement", "reader", "inventory")})

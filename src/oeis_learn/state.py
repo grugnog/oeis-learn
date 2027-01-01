@@ -810,6 +810,11 @@ class RecoveryPoints:
                     raise ValueError("missing checkpoint evidence reference")
                 if self.timing.enabled:
                     self.timing.counters["new_work_image_bytes"] += image.stat().st_size
+                if self._frozen_learner is not None:
+                    with self.timing.span("prefetch_work"), self.timing.scan("prefetch"):
+                        advised = checkpoint_pages.prefetch(image)
+                        if self.timing.enabled:
+                            self.timing.counters["checkpoint_prefetch_bytes"] += advised
                 self._verify_image(db, row, saved, self.head, None, report, True)
         row["verified_metadata"] = metadata_seal(row)
         return files

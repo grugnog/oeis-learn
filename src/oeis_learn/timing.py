@@ -384,6 +384,21 @@ class CoordinatorTiming:
             faulthandler.dump_traceback_later(10)
 
 
+def available_memory():
+    """Best-effort spare bytes within both host and cgroup limits."""
+    try:
+        with open("/proc/meminfo") as stream:
+            free = next(int(line.split()[1]) * 1024 for line in stream if line.startswith("MemAvailable:"))
+        with open("/sys/fs/cgroup/memory.max") as stream:
+            limit = stream.read().strip()
+        if limit != "max":
+            with open("/sys/fs/cgroup/memory.current") as stream:
+                free = min(free, max(0, int(limit) - int(stream.read())))
+        return free
+    except (OSError, IndexError, StopIteration, ValueError):
+        return None
+
+
 class WorkerResources:
     """Linux cgroup headroom and sampled aggregate RSS, only for opt-in measurements."""
 
@@ -414,17 +429,9 @@ class WorkerResources:
             self.peak = max(self.peak or 0, rss)
         except (OSError, IndexError, ValueError):
             pass
-        try:
-            with open("/proc/meminfo") as stream:
-                free = next(int(line.split()[1]) * 1024 for line in stream if line.startswith("MemAvailable:"))
-            with open("/sys/fs/cgroup/memory.max") as stream:
-                limit = stream.read().strip()
-            if limit != "max":
-                with open("/sys/fs/cgroup/memory.current") as stream:
-                    free = min(free, max(0, int(limit) - int(stream.read())))
+        free = available_memory()
+        if free is not None:
             self.available = free if self.available is None else min(self.available, free)
-        except (OSError, StopIteration, ValueError):
-            pass
 
     @staticmethod
     def cpu_capacity():

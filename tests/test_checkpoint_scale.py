@@ -14,7 +14,7 @@ from oeis_learn.publication import Publisher
 def test_profile_carries_the_new_image_verification_costs(profile_cli):
     import profile_review
 
-    names = ("publication_roots", "publication_inputs", "publication_expand", "publication_membership",
+    names = ("prefetch_work", "publication_roots", "publication_inputs", "publication_expand", "publication_membership",
              "verify_references", "evidence_pair", "verify_imported", "verify_ledger",
              "verify_transition", "verify_publication", "verify_steps", "verify_training", "verify_projection", "retire")
     phases = {name: [num+1, num] for num, name in enumerate(names)}
@@ -24,6 +24,8 @@ def test_profile_carries_the_new_image_verification_costs(profile_cli):
                 "reused_verified_file_bytes": 17, "evidence_written_bytes": 90, "new_work_image_bytes": 80,
                 "publication_offer_hits": 19, "publication_offer_misses": 2, "settle_recheck_ns": 51,
                 "range_index_bytes": 456, "range_changed_bytes": 93, "range_frames": 6,
+                "checkpoint_expand_in_blocks": 8, "checkpoint_prefetch_cpu_ns": 5,
+                "background_prefetch_work_ns": 9, "checkpoint_prefetch_bytes": 2,
                 "checkpoint_references_cpu_ns": 8, "checkpoint_pack_out_blocks": 4, "checkpoint_wait_ns": 4, "checkpoint_queued_bytes": 5, "background_verify_ledger_ns": 9,
                 "evidence_digest_hits": 32, "evidence_bounds_ns": 4, "checkpoint_deferred_bytes": 6}
     assert profile_review.counters(dict(counters, verified_private=1, evidence_name=2)) == counters
@@ -194,7 +196,30 @@ def test_compact_checkpoint_witness_rejects_changes_without_row_growth(catalog, 
         assert owner.verify(seals=cache) == owner.verify()
 
 
-def test_partial_ledger_check_misses_damage_outside_work_tables(tmp_path):
+def test_read_ahead_only_advises_existing_bytes_when_memory_is_available(tmp_path, monkeypatch):
+    import os
+
+    from oeis_learn import checkpoint_pages as pages
+
+    path = tmp_path/"work"
+    size = (2 << 20) + 7
+    path.write_bytes(bytes(size))
+    calls = []
+    monkeypatch.setattr(os, "POSIX_FADV_WILLNEED", 3, raising=False)
+    monkeypatch.setattr(os, "posix_fadvise", lambda fd, start, length, hint:
+                        calls.append((start, length, hint)), raising=False)
+    for available in (None, size-1):
+        monkeypatch.setattr(pages, "available_memory", lambda: available)
+        assert pages.prefetch(path) == 0
+        assert calls == []
+    monkeypatch.setattr(pages, "available_memory", lambda: size*2)
+    assert pages.prefetch(path) == size
+    assert calls == [(0, 1 << 20, 3), (1 << 20, 1 << 20, 3), (2 << 20, 7, 3)]
+    monkeypatch.delattr(os, "posix_fadvise")
+    assert pages.prefetch(path) == 0
+
+
+def test_partial_ledger_check_misses_damage_outside_work_tables(tmp_path, monkeypatch):
     """A locally consistent work queue cannot attest to the whole backup."""
     path = tmp_path/"work.sqlite"
     with closing(_native.Store(path)) as db:
@@ -205,6 +230,14 @@ def test_partial_ledger_check_misses_damage_outside_work_tables(tmp_path):
     raw = path.read_bytes()
     assert raw.count(b"control-point") == 2
     path.write_bytes(raw.replace(b"control-point", b"altered-point", 1))
+    from oeis_learn import checkpoint_pages
+
+    def refused(*args):
+        raise OSError("unsupported hint")
+
+    monkeypatch.setattr(checkpoint_pages, "available_memory", lambda: len(raw)*2)
+    monkeypatch.setattr(checkpoint_pages.os, "posix_fadvise", refused, raising=False)
+    assert checkpoint_pages.prefetch(path) == 0
     with closing(_native.Store(path, readonly=True, immutable=True)) as frozen:
         assert frozen.execute("PRAGMA integrity_check(queued_sample)").fetchone() == ("ok",)
         assert frozen.execute("PRAGMA quick_check").fetchone() == ("ok",)
@@ -384,6 +417,12 @@ def test_periodic_evidence_binds_the_original_cut(stopped_publication, tmp_path,
                 run.settle_checkpoint()
         else:
             result = pending.future.result(timeout=30)
+            assert result.counters["background_prefetch_work_ns"] > 0
+            assert "checkpoint_prefetch_bytes" in result.counters
+            for phase in ("prefetch", "expand"):
+                assert result.counters[f"checkpoint_{phase}_cpu_ns"] > 0
+                assert f"checkpoint_{phase}_in_blocks" in result.counters
+                assert f"checkpoint_{phase}_out_blocks" in result.counters
             assert result.counters["background_publication_expand_ns"] > 0
             assert result.counters["background_verify_projection_ns"] > 0
             assert result.counters["publication_offer_misses"] > 0

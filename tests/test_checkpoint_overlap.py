@@ -577,13 +577,14 @@ def detailed_report():
     return result, fresh, proof
 
 
-def test_exit_scan_accounting_can_be_absent_only_as_a_group():
+@pytest.mark.parametrize("earliest", [False, True])
+def test_exit_scan_accounting_can_be_absent_only_as_a_group(earliest):
     result, fresh, proof = detailed_report()
     row = result["shutdown"]["writes"][0]["observations"]
-    for name in restart.SCAN_COUNTERS:
+    for name in restart.EXTRA_SCAN_COUNTERS | (restart.SCAN_COUNTERS if earliest else set()):
         del row[name]
     overlap.validate(result, fresh, proof, production=True)
-    row["checkpoint_pack_cpu_ns"] = 1
+    row["checkpoint_pack_cpu_ns" if earliest else "checkpoint_expand_cpu_ns"] = 1
     with pytest.raises(ValueError):
         overlap.validate(result, fresh, proof, production=True)
 

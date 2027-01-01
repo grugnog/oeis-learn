@@ -9,16 +9,46 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 import tempfile
 import zlib
 
 
 from . import checkpoint_staging
+from .timing import available_memory
+
 PAGE_BYTES = 64 << 10
 ARCHIVE_FILES = 3
 OWNER = "user.oeis.recovery"
 _NO_ATTRIBUTES = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM)
+
+
+def prefetch(path):
+    """Advise sequential reads ahead of the immutable image's random index probes.
+
+    A hint has no bearing on validity. Skip it under pressure and count
+    requested bytes separately from the verifier thread's charged reads.
+    """
+    advised = 0
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_WILLNEED"):
+        return advised
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > (available_memory() or 0):
+                return advised
+            # Linux can cap a single WILLNEED request, even with length zero.
+            while advised < info.st_size:
+                length = min(1 << 20, info.st_size - advised)
+                os.posix_fadvise(fd, advised, length, os.POSIX_FADV_WILLNEED)
+                advised += length
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    return advised
 
 
 def account_originals(timing, paths, counter, *, gauge=False):
