@@ -1,8 +1,7 @@
 """Reactivation preserves a historical range checkpoint after repacking."""
 
 from fixtures.recovery_ranges import archived_ranges
-from oeis_learn import migration
-from oeis_learn import migration_source
+from oeis_learn import migration, migration_source
 
 
 def test_split_recovery_survives_reactivation_without_old_or_stage(stopped_publication, tmp_path):
@@ -28,9 +27,10 @@ def test_split_recovery_survives_reactivation_without_old_or_stage(stopped_publi
         for n in (2, 3):
             row = live.points.record(n)[0]
             assert row["evidence"]["through"] == 5
-            assert row["tail"]["receipts"] == 1
-        assert live.points.cleanup() is not None
-    archived_ranges(live.points, first=2)
+            assert "ranges" not in row
+        assert live.points.cleanup_report(apply=True)["status"] == "complete"
+    converted = archived_ranges(live.points, first=2)
+    assert [row["tail"]["receipts"] for row in converted] == [1, 1]
     expected = state.replay(old.catalog, installed, "A000001", generation=2)
     score = score_model(installed, 2)["score"]
     portable = tmp_path/"portable"

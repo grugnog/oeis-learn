@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from fixtures.drivers import drain_checks
+from fixtures.drivers import drain_checks, reclaimed_bytes
 from fixtures.recovery_ranges import archived_ranges
 from fixtures.seals import current_roots
 from oeis_learn import attribution, checkpoint_files, checkpoint_markers, checkpoint_rotation, cli, matching, rewrite, state
@@ -888,16 +888,16 @@ def test_five_split_checkpoints_independent_ranges_relocated_and_pinned(catalog,
     assert all(p.stat().st_nlink == 1 for p in assets[0]+assets[1])
     # Reading a sealed image pins its ranges while cleanup is attempted.
     with checkpoint_pages.pin(points.root):
-        assert points.cleanup() is None
+        assert points.cleanup_report(apply=True)["status"] == "deferred"
     orphan = assets[0][1].with_name("b"*64)
     orphan.write_bytes(b"uncommitted")
     foreign = points.root/"pages"/"notes"
     foreign.write_text("operator")
-    assert points.cleanup() == 0
-    assert orphan.read_bytes() == b"uncommitted" and points.cleanup() == 0 and foreign.is_file()
+    assert reclaimed_bytes(points) == 0
+    assert orphan.read_bytes() == b"uncommitted" and reclaimed_bytes(points) == 0 and foreign.is_file()
     assets[broken][1].write_bytes(b"damaged")
     assert points.record()[0]["generation"] == (4 if not broken else 5)
-    assert points.cleanup() is None
+    assert points.cleanup_report(apply=True)["status"] == "deferred"
 
 
 @pytest.mark.parametrize("point", ["before_rotation", "before_marker", "marker_synced"])
@@ -921,7 +921,7 @@ def test_failed_publication_does_not_advance_checkpoint(tmp_path, catalog, point
     points = state.RecoveryPoints(base)
     assert points.record()[0]["generation"] == 2
     assert points.record(1)[0]["generation"] == 1
-    assert points.cleanup() is not None and points.cleanup() == 0
+    assert points.cleanup_report(apply=True)["status"] == "complete" and reclaimed_bytes(points) == 0
 
 
 def test_historical_ranges_have_independent_manifests(catalog, tmp_path):
@@ -936,12 +936,12 @@ def test_historical_ranges_have_independent_manifests(catalog, tmp_path):
     assert first["work"] == second["work"] == third["work"]
     a, b, c = map(points.work_paths, (first, second, third))
     assert a == c and set(a).isdisjoint(b)
-    assert points.cleanup() == 0
+    assert reclaimed_bytes(points) == 0
     b[0].write_bytes(b"{}")
     assert points.record()[0] == third
     with pytest.raises(ValueError, match="manifest"):
         checkpoint_pages.verify_cut(points.root/second["work"], second["ranges"])
-    assert points.cleanup() is None
+    assert points.cleanup_report(apply=True)["status"] == "deferred"
 
 
 def test_standalone_pack_cannot_substitute_for_historical_ranges(catalog, tmp_path):
@@ -999,8 +999,8 @@ def test_interrupted_range_cleanup_and_first_standalone_save(catalog, tmp_path, 
 
         with monkeypatch.context() as patch:
             patch.setattr(Path, "unlink", interrupted)
-            assert points.cleanup() is None
-        assert points.cleanup() == len(b"unused") and points.cleanup() == 0
+            assert points.cleanup_report(apply=True)["status"] == "deferred"
+        assert reclaimed_bytes(points) == len(b"unused") and reclaimed_bytes(points) == 0
         assert torn.read_bytes() == b"partial"
         assert points.record()[0] == second and points.record(1)[0] == first
         session.publish({}, {}, lambda: 0)
@@ -1367,7 +1367,7 @@ def test_pinned_readers_use_same_verified_image(catalog, tmp_path, monkeypatch):
             return publisher
 
         def check(db):
-            assert seen[-1] is db and points.cleanup() is None
+            assert seen[-1] is db and points.cleanup_report(apply=True)["status"] == "deferred"
             return watermark(db)
 
         monkeypatch.setattr(type(points), "_verify_image", capture)
@@ -1488,7 +1488,7 @@ def test_cleanup_dry_run_late_retry_and_owned_only(catalog, tmp_path, monkeypatc
     assert result["removed_allocated_bytes"] == inspected["expected_allocated_bytes"]
     assert result["net_reclaimed_allocated_bytes"] == (
         result["removed_allocated_bytes"] - result["created_allocated_bytes"])
-    assert points.cleanup() == 0 and foreign.read_bytes() == b"unowned"
+    assert reclaimed_bytes(points) == 0 and foreign.read_bytes() == b"unowned"
     assert stage.read_bytes() == b"unrecognized staged work"
     assert points.record(1)[0]["generation"] == 1
 
@@ -1517,7 +1517,7 @@ def test_cleanup_counts_interrupted_unlink_and_resumes(catalog, tmp_path, monkey
     retry = points.cleanup_report(apply=True)
     assert retry["status"] == "complete"
     assert retry["removed_allocated_bytes"] == result["remaining_allocated_bytes"]
-    assert points.cleanup() == 0
+    assert reclaimed_bytes(points) == 0
 
 
 def test_restore_temp_sweep_needs_owned_inode_and_publisher_lock(catalog, tmp_path):

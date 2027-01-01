@@ -345,7 +345,7 @@ def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch):
         parent = session.donor_parent(entry, IDENTITY)
         assert parent["refit"] == dict(proposal=parent["proposal"], structure=padded,
                                        selected=dict(structure=IDENTITY, assignment=[]),
-                                       slot_map=history["slot_map"], preconditions=dict(assignment=[]),
+                                       slot_map=history["slot_map"], preconditions=history["preconditions"],
                                        trace=history["trace"], version=history["version"])
         with monkeypatch.context() as patcher:
             patcher.setattr(_native, "normalize", faulty)

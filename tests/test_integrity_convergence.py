@@ -556,9 +556,10 @@ def test_prepared_estimate_rejects_changed_ranks_and_prior_keys_before_successor
     from fixtures.activation import stopped
 
     old = stopped(catalog, tmp_path, templates=True)
-    with migration_source.read(old.state) as source:
+    with migration_source.read(old.state, template_count="estimated") as source:
         source.db.trace(True)
         sample = migration.migration_capacity._sample(source)
+        assert sample["templates"] == 3
         assert (sample["templates"], sample["template_bytes"]) == source.template_census[-1]
         assert not any("proposal_templates" in q for q in source.db.trace(False))
     path = tmp_path/"installed"

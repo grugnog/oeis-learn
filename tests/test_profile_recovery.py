@@ -303,7 +303,7 @@ def test_split_profile_is_a_single_cold_cut_without_private_samples(profile_cli,
     source.rename(tmp_path/"offline")
     points = RecoveryPoints(clone)
     assert len(points._records()) == 1
-    assert points.cleanup() is None
+    assert points.cleanup_report(apply=True)["status"] == "deferred"
     assert capture.current_inputs(clone)[0] == identity
     with CurrentArchive(root, clone) as reopened:
         assert reopened.db.execute("SELECT count(*) FROM proposals_seen").fetchone() == (0,)

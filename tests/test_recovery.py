@@ -397,13 +397,13 @@ def test_recovery_defers_retirement_for_readers_and_partial_inventory(catalog, t
         first = points.record(1)[0]
         with points.publication(1) as (_, owner), points.publication(2):
             live.publish({}, {}, lambda: 0)
-            assert points.cleanup() is None
+            assert points.cleanup_report(apply=True)["status"] == "deferred"
             assert owner.verify() == first["inputs"]["roots"]
             files = points.work_paths(first)
             assert split or files == [points.root/first["work"]]
     marker = points._records()[-1]
     missing = marker.rename(tmp_path/"saved")
-    assert points.cleanup() is None and all(file.is_file() for file in files)
+    assert points.cleanup_report(apply=True)["status"] == "deferred" and all(file.is_file() for file in files)
     missing.rename(marker)
     original = type(marker).iterdir
 
@@ -415,9 +415,9 @@ def test_recovery_defers_retirement_for_readers_and_partial_inventory(catalog, t
 
     with monkeypatch.context() as patch:
         patch.setattr(type(marker), "iterdir", interrupted)
-        assert points.cleanup() is None and all(file.is_file() for file in files)
-    assert points.cleanup() is not None
-    assert points.cleanup() == 0
+        assert points.cleanup_report(apply=True)["status"] == "deferred" and all(file.is_file() for file in files)
+    assert points.cleanup_report(apply=True)["status"] == "complete"
+    assert reclaimed_bytes(points) == 0
     if not split:
         assert not files[0].exists()
     assert points.record(1)[0] == first
@@ -428,7 +428,7 @@ def test_split_repack_is_portable_and_excludes_diagnostics(catalog, tmp_path, mo
     from oeis_learn import repack, review, state
     from oeis_learn.evaluation import CurrentArchive
     from fixtures.admission import proposal
-    from fixtures.drivers import drain_checks
+    from fixtures.drivers import drain_checks, reclaimed_bytes
 
     root = catalog({"A000001": [(n, n) for n in range(30)]})
     source, destination = tmp_path/"source", tmp_path/"portable"
@@ -471,7 +471,7 @@ def test_split_repack_is_portable_and_excludes_diagnostics(catalog, tmp_path, mo
         data = marker.read_bytes()
         marker.write_bytes(b"broken")
         assert points.record()[0]["generation"] == expected
-        assert points.cleanup() is None
+        assert points.cleanup_report(apply=True)["status"] == "deferred"
         marker.write_bytes(data)
         learner = points.learner_path(originals[damaged-1])
         held = learner.rename(tmp_path/"learner")

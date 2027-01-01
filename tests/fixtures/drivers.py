@@ -89,3 +89,9 @@ def drain_run(run, learn=True):
         run.poll_results(0.1)
     if learn:
         run.train_pending()
+
+
+def reclaimed_bytes(points):
+    report = points.cleanup_report(apply=True)
+    assert report["status"] == "complete", report
+    return report["removed_bytes"]

@@ -508,7 +508,7 @@ def test_installed_publication_interruptions_preserve_pinned_records(stopped_pub
         with points.publication(1) as (_, reader):
             review.checkpoint(live)
             assert points.head["evidence"]["slot"] != first["evidence"]["slot"]
-            assert points.cleanup() is None
+            assert points.cleanup_report(apply=True)["status"] == "deferred"
             assert list(reader.evidence.records()) == expected
 
         def unacknowledged(generation):

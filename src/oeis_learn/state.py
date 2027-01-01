@@ -769,11 +769,6 @@ class RecoveryPoints(PublicationLog):
 
         return checkpoint_cleanup.run(self, apply=apply)
 
-    def cleanup(self):
-        """Compatibility wrapper for the measurement harness."""
-        result = self.cleanup_report(apply=True)
-        return result["removed_bytes"] if result["status"] == "complete" else None
-
     def _verify_image(self, db, row, saved, parent, projection, report=None, publishing=False):
         from . import evidence_snapshots
         from .publication import Publisher

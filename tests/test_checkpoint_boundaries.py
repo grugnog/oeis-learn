@@ -14,6 +14,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from fixtures.drivers import reclaimed_bytes
+
 from oeis_learn import checkpoint_cleanup, checkpoint_pages as pages, repack, review, state
 from oeis_learn.evaluation import CurrentArchive
 
@@ -197,7 +199,7 @@ def test_only_owned_interrupted_recovery_files_are_reclaimed(catalog, tmp_path, 
     assert result["status"] == "complete" and result["removed_allocated_bytes"] == expected
     assert not [p for p in points.root.rglob("*") if key in p.name]
     assert all(p.is_file() for p in assets) and points.history() == history
-    assert points.cleanup() == 0
+    assert reclaimed_bytes(points) == 0
     assert retired.read_bytes() == data
     assert unknown.read_bytes() == b"operator" and (foreign / "archive.pack").read_bytes() == b"unowned"
 
@@ -228,7 +230,7 @@ def test_cleanup_limits_dependency_probes_and_detects_mid_batch_damage(catalog, 
         remaining -= report["removed_files"]
         assert report["remaining_files"] == remaining
         assert report["status"] == ("deferred" if remaining else "complete")
-    assert points.cleanup() == 0
+    assert reclaimed_bytes(points) == 0
 
 
 def test_cleanup_dependency_probes_are_independent_of_backlog(catalog, tmp_path, monkeypatch):
