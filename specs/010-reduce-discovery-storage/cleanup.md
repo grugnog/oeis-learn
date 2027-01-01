@@ -1,16 +1,42 @@
 # Storage cleanup decisions
 
-> **Current decision.** Keep both runs stopped and PR #91 pinned.
-> See the [installation and recovery review](results.md#release-review-after-phase-34)
-> and [remaining dependencies](convergence-recovery.md#performance-decisions-and-dependencies).
+## Retired and retained components
 
-[Phase 25](tasks.md#phase-25--cleanup-during-private-preparation) was completed on
-`010-phase-24-local`. [Phase 26](tasks.md#phase-26--cleanup-after-verified-installation)
-now includes preparatory tests and the completed checker study. The
-remaining removals depend on T426, T427 and the relevant comparison
-evidence. Both phases retire **code**. Neither grants permission to install,
-change the selected run, discard data, prune an image, expire a backup or
-delete a study directory.
+The operator confirmed the stopped directory exchange and retired support
+for opening format 6 in this tree. [Phase 26](tasks.md#phase-26--cleanup-after-verified-installation)
+therefore closes code retirement separately from the outstanding
+[release measurements](results.md#post-exchange-cleanup). No deletion of
+a user's files, old installation, image, study, catalog or backup is implied.
+The checkout under review remains `010-phase-24-local`.
+
+| Component | Disposition and reason |
+| --- | --- |
+| Import from format 6 | Removed the Python and Rust source readers, legacy proofs, loop-probe handling, job conversion, preflight, calibration, installer and exchange utilities. The operator accepts retrieving the old builds from Git. Preserve `18b930e4` for the source and `fde6f6ad` for the one completed preparation and installation. |
+| Current catalog changes | Keep one preview, resume and digest-approved activation path with the same locks, checkers, cold restore and publication checks. SQLite owns working state and the index. Parquet owns immutable imported history. Existing unactivated publications can still start a new epoch. Both states occur in real runs. |
+| Historical readers | Remove SQLite-only cold history, expanded publication and the direct pilot reader. Keep the inventory, digest and byte checks of embedded predecessor assets. The installed chain includes epoch zero. `history` can authenticate those files without interpreting an old database. Keep validation of already converted fit requests and unknown model versions until every reproducible save is independent of them. |
+| Live training | Delete trial schemas, binary and terminal receipt switches, shared-step experiment, instrumentation, alternate data creation and their selectors. Retain durable pending and failed work, exact ordering and failed-transaction tests. The normal SQLite and tensor operations are shared production code. |
+| Checkpoints | Write standalone work images and retain paired fallback. Remove experimental split writers and comparison-only save, generation and restore paths. Preserve readers and pins for historical range manifests, repack, independent verification and explicit retirement. A digest shared with a standalone image cannot prove a range's files exist. Removing those readers would strand supported historical checkpoints. |
+| Analysis | Delete comparison, transfer-study, DuckDB scanner, read-mix and workstation control suites and one-off restart, probe and audit launchers. Retain normal progress, retention, disk and growth inspection, `profile-hip`, CPU and accelerator support and the three decoder implementations. Profiling measurements belong to the selected runtime. |
+| Reporting | Exact template membership remains the default. Keep explicit estimated reporting, its transition receipt and prior exact history. This is a supported operator choice with different semantics. Remove synthetic trial switches. The estimate cannot restore exact later membership. |
+| Deferred alternatives | Do not pin an analytics engine into training. Keep PyArrow as the optional CPU storage dependency and in the workstation image. Newly initialized CPU runs can omit it. Loaded Parquet evidence, activation and verification need it. |
+
+### Reproducing the retired controls
+
+[Last pre-retirement checkout](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/specs/010-reduce-discovery-storage/quickstart.md) at
+`0b0fdab713251a1c4094e5e1c3f477f21480cd4a` preserves the exchange
+and study programs, dependency pins and instructions. For example, use
+`git worktree add --detach ../oeis-storage-controls 0b0fdab7` outside the
+active checkout. Use the recorded Python 3.12 wheel, Rust toolchain,
+`test-storage` extra and container targets of the matching study for
+historical results. A private stage is tied to the original modules,
+wheel, approval and absolute paths. Do not resume it from newer code.
+See [the build-specific inventory](#retirement-order-for-study-commands)
+and [installation review](results.md#release-review-after-phase-34).
+Further measurements would need a separate decision and compatible inputs.
+There is no outstanding operator step to repeat the import or open the old run.
+
+The remainder is the dated dependency inventory used to decide these
+removals. Earlier holds below describe their respective review cuts.
 
 ## Phase 25 checks
 
@@ -119,14 +145,14 @@ make a test pass.
 ## Phase 25 removals
 
 Six of the [eight research scripts](https://github.com/grugnog/oeis-learn/tree/a562490ae4bcb89344449827537d7c71411de1c2/specs/010-reduce-discovery-storage)
-were retired. One moved to the CPU fixtures. The [operation comparison](operation_probe.py)
+were retired. One moved to the CPU fixtures. The [operation comparison](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/specs/010-reduce-discovery-storage/operation_probe.py)
 remains in this directory until the installed comparison is settled.
 
 | Retired path or entry point | Surviving owner and coverage |
 | --- | --- |
-| `probe.py`, `wasm_probe.py`, `step_probe.py`, `timing_probe.py` | [Original scripts, CSV and commands](research.md#isolating-one-repeated-field). The [estimator test](../../tests/test_storage_comparison.py) uses a fixed distribution with independently derived bounds for both orders. Real publication size and learning history remain covered. |
+| `probe.py`, `wasm_probe.py`, `step_probe.py`, `timing_probe.py` | [Original scripts, CSV and commands](research.md#isolating-one-repeated-field). The [estimator test](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/tests/test_storage_comparison.py) uses a fixed distribution with independently derived bounds for both orders. Real publication size and learning history remain covered. |
 | `screen_probe.py` and `verification_probe.py` | [Cross-process reuse](live.md#visible-results-after-restart) and [whole-prefix validation](recovery.md#constant-new-work-with-growing-history) retain recipient isolation and first-step tampering after a full page. Checkpoint scaling remains needed for T375 and T394. |
-| `read_probe.py` and its dynamic imports | [The shared fixture](../../tests/fixtures/storage_reads.py) owns the CLI and the tests. It compares ordered requests and answers, including deliberately cold reads. See the [read commands](quickstart.md#count-historical-reads-during-training). |
+| `read_probe.py` and its dynamic imports | [The shared fixture](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/tests/fixtures/storage_reads.py) owns the CLI and the tests. It compares ordered requests and answers, including deliberately cold reads. See the [read commands](quickstart.md#count-historical-reads-during-training). |
 | Raw study arms in `evidence_store.py` and `scripts/profile_storage.py` | The disposable stage accepts SQLite and Parquet. Rejection of the old names precedes creation and resume. Packed indices, Parquet detail, current sharing and the independent expanded control remain. |
 | `format6.validate_order`, `format6.audit_digest` and a stale scoring import | `migration_source.py` pins the scoring assets and checks `_native.legacy_seals` under the stopped lock. Both format-6 fixtures use one independent streaming digest in `tests/fixtures/format6.py`. Tests distinguish rowid gaps from a changed admission order. |
 | Three private `state.py` aliases and `Novelty.experimental_estimate` | Tests import `_entry_receipts`, `_rebuild_selection` and `_replay_check` from `checkpoint_reports.py`. The reporting fixtures use the real observer reader and size guard in `novelty.py`. |
@@ -281,17 +307,16 @@ rollback copies, repack refusal, device pressure, forecasting, overlapping
 verification and the private restart controller. The four protected
 migration drivers still match `fde6f6ad` byte for byte.
 
-The [release review](results.md#release-review-after-phase-34) leaves
-T426 open. The normal restart evidence is complete. Keep the historical
-import and recovery paths for the missing full-size checks. Even after
-recovery, T427 must resolve the comparisons in the inventory above before
-deleting their controls. Removing the split backup writer also requires
-checking for retained packs and their readers. The unselected backup
-experiment and the supported historical page archive share code.
+The [release review](results.md#release-review-after-phase-34) left
+T426 open at that time. The [post-exchange decision](results.md#post-exchange-cleanup)
+resolved code retirement separately from performance acceptance. The
+unselected backup experiment and the supported historical page archive
+shared code. The historical reader remains necessary.
 
 ## Conditions for Phase 26
 
-The following gates apply to the remaining system removals.
+These were the original gates for system removals. The operator’s
+revised scope and the disposition of each component are [above](#retired-and-retained-components).
 Use the [existing decision record](local-recovery.md) and the
 [measurement contract](contracts/measurement.md). Record evidence links,
 producer and reader revisions, owners and decisions in the existing results

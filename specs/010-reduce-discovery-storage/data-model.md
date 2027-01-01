@@ -1,5 +1,10 @@
 # Logical records and invariants
 
+> **After the exchange.** The current tree supports SQLite working state
+> with sharded Parquet history. See [current commands](quickstart.md#current-command-map)
+> and [results and outstanding evidence](results.md#post-exchange-cleanup).
+> Historical commands and comparisons below belong to their recorded builds.
+
 These names describe logical records. Physical layouts compete under the
 [measurement contract](contracts/measurement.md). Reconstruct every original
 field, including absent versus null, decimal strings and ordered arrays.

@@ -1,8 +1,9 @@
 # Storage comparison controls
 
-> **Current decision.** Keep both runs stopped and PR #91 pinned.
-> See the [installation and recovery review](results.md#release-review-after-phase-34)
-> and [remaining dependencies](convergence-recovery.md#performance-decisions-and-dependencies).
+> **After the exchange.** The current tree supports SQLite working state
+> with sharded Parquet history. See [current commands](quickstart.md#current-command-map)
+> and [results and outstanding evidence](results.md#post-exchange-cleanup).
+> Historical commands and comparisons below belong to their recorded builds.
 
 ## Phase 24
 
@@ -218,7 +219,7 @@ the workstation image. Run the launcher as a separate Bash process.
 bash scripts/pilot-storage.sh || printf 'Pilot failed (status %s).\n' "$?" >&2
 ```
 
-The [launcher](../../scripts/pilot-storage.sh) reuses a matching
+The [launcher](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/scripts/pilot-storage.sh) reuses a matching
 `oeis-learn:storage-pilot` or `oeis-learn:hip` image, or builds the
 checkout under the pilot tag. To select a specific matching image, set
 `OEIS_HIP_IMAGE`. The first build can take longer than the calibration.
@@ -421,7 +422,7 @@ The full traces, including drain, completed 32,832 offers, 525,312 fresh
 checks and 50,112 updates. Each trial saved twice, saved at shutdown
 and reopened independently.
 
-The [current estimator test](../../tests/test_storage_comparison.py)
+The [current estimator test](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/tests/test_storage_comparison.py)
 uses a fixed input with an independently calculable binomial distribution.
 The [original timing script](research.md#isolating-one-repeated-field)
 remains available with its input data.
@@ -489,7 +490,7 @@ use unrounded values.
   through the last save. The timed rates alone cannot qualify save cost.
 - **Campaign cost.** The parent sampling spans alone totaled 211 minutes
   for the paired trials. Post-stop processing used 5,791 process CPU
-  seconds, including verification and [independent replay](../../tests/fixtures/storage_replay.py).
+  seconds, including verification and [independent replay](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/tests/fixtures/storage_replay.py).
   Replay constructs a training view for each learning ticket. This
   affects turnaround outside the measured rate window.
 
@@ -532,7 +533,7 @@ fresh paced inputs. Both layouts use the same active training tables.
 
 ### Workstation storage samples
 
-The [sampler](../../tests/fixtures/format6_cut.py) holds the producer's
+The [sampler](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/tests/fixtures/format6_cut.py) holds the producer's
 shared lock, checks the published head and seeks in immutable images.
 It rejects nonempty WAL or rollback journals and rechecks input stamps.
 The command uses the following two cases once each.
@@ -1267,7 +1268,7 @@ a destination. The separate approved operation completed a fresh restore.
 An idempotent second call returned the reviewed digest. The retained
 format-6 archive matched the input byte for byte.
 
-The [operator tests](../../tests/test_migrate_storage.py) also interrupt
+The [operator tests](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/tests/test_migrate_storage.py) also interrupt
 immediately after a committed shard, check progress through the resumed
 prefix and independent pass, enforce the initial reserve under later
 pressure and reject a changed installation, original database or catalog.

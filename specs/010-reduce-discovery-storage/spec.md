@@ -4,7 +4,14 @@
 
 **Created** 2026-12-25
 
-**Updated** 2026-12-28 · Retention and direct format-6 migration. Release acceptance remains open.
+**Post-installation scope** · Direct format-6 import was a one-time
+requirement. The operator confirmed the exchange and retired that reader
+and its reopen test from the current tree. Git preserves the historical
+builds. Ongoing obligations include current catalog activation, integrity
+of the installed predecessor inventory, paired recovery, historical
+scoring and replay. See the [decisions and limits](results.md#post-exchange-cleanup).
+Earlier import and comparison requirements below document the completed
+operation and outstanding measurements.
 
 **Input** Fit historical discovery and continued training on the workstation.
 Can we remember which catalog a program was checked against and retain just

@@ -1,8 +1,9 @@
 # Measurement and acceptance contract
 
-> **Current decision.** Keep both runs stopped and PR #91 pinned.
-> See the [installation and recovery review](../results.md#release-review-after-phase-34)
-> and [remaining dependencies](../convergence-recovery.md#performance-decisions-and-dependencies).
+> **After the exchange.** The current tree supports SQLite working state
+> with sharded Parquet history. See [current commands](../quickstart.md#current-command-map)
+> and [results and outstanding evidence](../results.md#post-exchange-cleanup).
+> Historical commands and comparisons below belong to their recorded builds.
 
 ## Which comparison answers which question?
 
@@ -684,7 +685,7 @@ The direct-cut and release readers in `scripts.compare_storage` check
 both the ledger and adjacent documents named `<sha256>.json`. Hash the
 file bytes. Use ordinary files without duplicate keys. The executable
 examples are `_bind_cut`, `direct_case`, `direct_release` and
-`_review_fixture` in [the comparison tests](../../../tests/test_storage_comparison.py).
+`_review_fixture` in [the comparison tests](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/tests/test_storage_comparison.py).
 They use synthetic evidence, including the favorable review. Keep private
 files off the branch.
 

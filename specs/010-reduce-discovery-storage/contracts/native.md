@@ -1,5 +1,10 @@
 # Rust migration and efficient loading
 
+> **After the exchange.** The current tree supports SQLite working state
+> with sharded Parquet history. See [current commands](../quickstart.md#current-command-map)
+> and [results and outstanding evidence](../results.md#post-exchange-cleanup).
+> Historical commands and comparisons below belong to their recorded builds.
+
 ## Boundary
 
 Move the data-intensive migration loop into the existing Rust extension.
@@ -110,7 +115,7 @@ exceptions and review seek remain exact and bounded.
    dictionary. Do not persist engine-specific compiled code as authority.
 3. **Resolve once per page.** Scan in source order with a continuation key
    on generation and original ordinal. Preserve broken references as errors,
-   as [DIRECT_EVENTS](../../../src/oeis_learn/format6.py) does with left joins.
+   as [DIRECT_EVENTS](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/src/oeis_learn/format6.py) does with left joins.
    Batch-resolve distinct source IDs. Authenticate the raw canonical fields
    and the old seals before reusing any mapping. Preserve exact JSON escaping,
    floating-point spellings and unlimited decimal strings. Keep original

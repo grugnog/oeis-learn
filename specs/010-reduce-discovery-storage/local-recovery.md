@@ -1,8 +1,9 @@
 # Phase 24 — What can be decided during preparation
 
-> **Current decision.** Keep both runs stopped and PR #91 pinned.
-> See the [installation and recovery review](results.md#release-review-after-phase-34)
-> and [remaining dependencies](convergence-recovery.md#performance-decisions-and-dependencies).
+> **After the exchange.** The current tree supports SQLite working state
+> with sharded Parquet history. See [current commands](quickstart.md#current-command-map)
+> and [results and outstanding evidence](results.md#post-exchange-cleanup).
+> Historical commands and comparisons below belong to their recorded builds.
 
 **Keep the migration on `fde6f6ad`.** The protected format-6 save,
 catalog, image and working directory must stay available. Development
@@ -36,7 +37,7 @@ export PYTHONPATH="$PWD/tests${PYTHONPATH:+:$PYTHONPATH}"
 )
 ```
 
-The [driver](../../scripts/checkpoint_scale.py) uses real format-6 input
+The [driver](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/scripts/checkpoint_scale.py) uses real format-6 input
 fixtures, migration, installation, one checker, 128 rows per group and eight
 groups per Parquet shard. It drains startup work before measurement. It keeps
 six template keys and applies one optimizer update with two size-eight draws

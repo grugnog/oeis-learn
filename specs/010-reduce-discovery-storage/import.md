@@ -1,5 +1,10 @@
 # Direct format-6 evidence experiments
 
+> **After the exchange.** The current tree supports SQLite working state
+> with sharded Parquet history. See [current commands](quickstart.md#current-command-map)
+> and [results and outstanding evidence](results.md#post-exchange-cleanup).
+> Historical commands and comparisons below belong to their recorded builds.
+
 > **Workstation decision.** The [checker study](convergence-migration.md#workstation-evidence-and-operator-choice)
 > completed. Use [guarded preparation](quickstart.md#guarded-preparation) on
 > the same stopped format-6 save. Select four checkers explicitly for this
@@ -1079,7 +1084,7 @@ adding a second permanent expanded copy to hide these regressions.
 
 ## Historical review and repeated publication
 
-The follow-up used the [same operation driver](operation_probe.py)
+The follow-up used the [same operation driver](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/specs/010-reduce-discovery-storage/operation_probe.py)
 on the installed release `61e237aa` and the earlier inputs. A CPU
 profile of 80 review lookups on the repeated case showed 240 JSON
 serializations and 562 native decompressions. Each single review
@@ -1245,7 +1250,7 @@ the gain from reclaiming 12–36 KiB of free pages.
 
 ## Operation costs after normalization
 
-We ran [the same probe](operation_probe.py) on `cde49ac2` against the
+We ran [the same probe](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/specs/010-reduce-discovery-storage/operation_probe.py) on `cde49ac2` against the
 expanded control in that wheel. The two independent panels each used
 16 measured pairs per case with eight in each order after one warm-up.
 A second CPU core was selected for the entire repeat. Runs were serial.

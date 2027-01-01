@@ -245,7 +245,7 @@ Test durable reuse only if cross-restart hits repay its disk and CPU cost.
 
 ### 2. Keep the old archive compact across conversion
 
-[DirectReader](../../src/oeis_learn/format6.py) verifies compact source
+[DirectReader](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/src/oeis_learn/format6.py) verifies compact source
 objects. [Migration](../../src/oeis_learn/migration.py) expands WASM into
 integer lists, resolves history and carries the old qualification including
 `checked_indices` into `historical_audits.data`. Publication can also emit

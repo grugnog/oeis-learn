@@ -9,9 +9,11 @@ the existing two independent saves. The longest verification fell from
 1,711 to 693 seconds while training continued. Foreground savings were
 much smaller. No further checkpoint speed trial is needed for this review.
 
-The [storage and recovery decision](results.md#release-review-after-phase-34)
-remains open. Keep the original and installed runs stopped. The separate
-system profile and Spec 011 evaluation analysis are outside this result.
+The operator subsequently confirmed the [stopped directory exchange](results.md#post-exchange-cleanup).
+See [current commands](quickstart.md#current-command-map) for the installed save.
+The private restart and study programs described below remain available
+at their recorded revisions. The separate system profile and Spec 011
+evaluation analysis are outside this result.
 
 ## Workstation evidence
 

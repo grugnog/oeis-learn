@@ -1,8 +1,9 @@
 # Checkpoint costs under changing training data
 
-> **Current decision.** Keep both runs stopped and PR #91 pinned.
-> See the [installation and recovery review](results.md#release-review-after-phase-34)
-> and [remaining dependencies](convergence-recovery.md#performance-decisions-and-dependencies).
+> **After the exchange.** The current tree supports SQLite working state
+> with sharded Parquet history. See [current commands](quickstart.md#current-command-map)
+> and [results and outstanding evidence](results.md#post-exchange-cleanup).
+> Historical commands and comparisons below belong to their recorded builds.
 
 ## Workstation control
 

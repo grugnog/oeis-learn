@@ -1,8 +1,9 @@
 # First restart on a private copy
 
-> **Current decision.** Keep both runs stopped and PR #91 pinned.
-> See the [installation and recovery review](results.md#release-review-after-phase-34)
-> and [remaining dependencies](convergence-recovery.md#performance-decisions-and-dependencies).
+> **After the exchange.** The current tree supports SQLite working state
+> with sharded Parquet history. See [current commands](quickstart.md#current-command-map)
+> and [results and outstanding evidence](results.md#post-exchange-cleanup).
+> Historical commands and comparisons below belong to their recorded builds.
 
 The [first restart](checkpoint-investigation.md#starting-evidence) passed.
 The trial copied one intact generation. It checked the rollback inventory
@@ -106,7 +107,7 @@ Keep live cutover, sustained training, timing acceptance and adoption open.
 
 ## Local CPU evidence
 
-[T404 tests](../../tests/test_verify_migrated_run.py) exercise refusal,
+[T404 tests](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/tests/test_verify_migrated_run.py) exercise refusal,
 locking, changed files, pressure, interruption and incomplete results. The
 local T405 run reused the 640-event disposable installation and release wheel
 from [Phase 23](convergence-migration.md). A first attempt refused to copy

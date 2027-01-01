@@ -1,13 +1,22 @@
 # Live storage and checkpoint experiment
 
-The normal writer still creates the original tables and archives older
-images serially. The experiment creates disposable CPU runs. Never use
-its layout selector on a training save. It does no conversion and makes
-no claim about older binaries opening an experimental database.
+> **After the exchange.** The current tree supports SQLite working state
+> with sharded Parquet history. See [current commands](quickstart.md#current-command-map)
+> and [results and outstanding evidence](results.md#post-exchange-cleanup).
+> Historical commands and comparisons below belong to their recorded builds.
+
+## Final implementation
+
+The standard publisher records terminal evidence, full delivery identity
+and ordinary learning step boundaries. Temporary binary/reduced receipts,
+trial schema writers and shared-step layouts were removed. Borrowed reads
+and contiguous tensor hashing were already shared. No isolated gain for
+either is claimed. Historical controls remain at `0b0fdab7`. The retained
+delivery and learning tests use the selected implementation.
 
 ## Run the comparison
 
-On the workstation, run the [Podman launcher](../../scripts/pilot-storage.sh)
+On the workstation, run the [Podman launcher](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/scripts/pilot-storage.sh)
 from the checkout root. It checks the image revision, mounts no training
 state and writes into a new private directory under the home directory.
 

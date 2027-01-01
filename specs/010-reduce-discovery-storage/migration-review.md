@@ -4,7 +4,7 @@ Leave the migration checkout, image, inputs, logs and private workspace in place
 Wait for [guarded preparation](quickstart.md#guarded-preparation) to exit.
 Use the original printed `WORK` directory. Run the collector on that Linux host
 from a separate checkout or download just
-[`collect_migration.py`](../../scripts/collect_migration.py) to another directory.
+[`collect_migration.py`](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/scripts/collect_migration.py) to another directory.
 It uses only the Python standard library. No build, engine import, container
 launch, pull or checkout change is needed.
 
@@ -161,7 +161,7 @@ and [acceptance checks](contracts/measurement.md#format-6-comparison) stay open.
 
 ## Local verification
 
-[`test_migration_review.py`](../../tests/test_migration_review.py) runs a real
+[`test_migration_review.py`](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/tests/test_migration_review.py) runs a real
 five-event guarded preparation and the standalone reader with site packages
 disabled. It checks privacy, exclusive output, locking, interrupted and
 resumed work, changed assets, mismatched inputs, inconsistent margins and

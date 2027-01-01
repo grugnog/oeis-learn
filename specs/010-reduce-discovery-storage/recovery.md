@@ -1,5 +1,20 @@
 # Recovery decisions and controls
 
+> **After the exchange.** The current tree supports SQLite working state
+> with sharded Parquet history. See [current commands](quickstart.md#current-command-map)
+> and [results and outstanding evidence](results.md#post-exchange-cleanup).
+> Historical commands and comparisons below belong to their recorded builds.
+
+## Selected implementation
+
+New checkpoints use standalone images and ordinary serial packing.
+The range writer, parallel comparison arm and geometry switches have
+been removed. Retain range readers, pinned dependencies, repack and
+independent fallback. Normal publication overlaps verification.
+Shutdown and cold recovery still require completed verification. See
+[the installed trials](checkpoint-verification.md) for measured effects.
+The experiment descriptions below refer to the archived builds.
+
 ## Required guarantees
 
 Keep the two latest usable saves independently resumable. A training

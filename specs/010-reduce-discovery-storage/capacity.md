@@ -1,10 +1,9 @@
 # Stopped storage diagnostic
 
-> **Current decision.** Keep both runs stopped and PR #91 pinned.
-> See the [installation and recovery review](results.md#release-review-after-phase-34)
-> and [remaining dependencies](convergence-recovery.md#performance-decisions-and-dependencies).
-> The original preparation used four checkers, SQLite and sharded
-> Parquet with eight groups of 128 rows. Keep that installation.
+> **After the exchange.** The current tree supports SQLite working state
+> with sharded Parquet history. See [current commands](quickstart.md#current-command-map)
+> and [results and outstanding evidence](results.md#post-exchange-cleanup).
+> Historical commands and comparisons below belong to their recorded builds.
 
 The production source is the stopped **Spec 007 format-6** publication.
 Use the [workstation recalibration](#phase-17--workstation-recalibration)
@@ -204,7 +203,7 @@ from the same format-6 input. The independent control runs in a separate
 temporary tree that closes before sampling. Its output never becomes a
 candidate input.
 
-**What the samples model.** The [catalog generator](../../tests/fixtures/storage.py)
+**What the samples model.** The [catalog generator](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/tests/fixtures/storage.py)
 assigns every entry a consistent signed domain. Three of every four entries
 use short runs and the rest use long ones. The balanced case uses 275 or
 545 terms. The skewed case uses disjoint starts and assignments, with 230
@@ -213,7 +212,7 @@ using the observed marginal totals. The skewed case tests sensitivity
 to different frequencies. It cannot substitute for a blind holdout from
 the workstation.
 
-The [stopped format-6 builder](../../tests/fixtures/format6.py) writes
+The [stopped format-6 builder](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/tests/fixtures/format6.py) writes
 real membership and order commitments across 45 generations, optimizer
 checkpoints, shared objects, lineage and exact proposal templates. The
 new cases include the event, membership, fingerprint, evidence and
@@ -1124,7 +1123,7 @@ also differ. Fit each pair separately.
 
 ### Retained space
 
-The [reducer](../../scripts/storage_workstation.py) uses the increase in
+The [reducer](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/scripts/storage_workstation.py) uses the increase in
 allocated bytes divided by added occurrences at a constant result count.
 This slope `m` includes changes to origins, templates, pages and shard
 boundaries. For each measured component with `B` spread bytes, `n` events,

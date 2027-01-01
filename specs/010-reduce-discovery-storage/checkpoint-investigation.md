@@ -1,8 +1,9 @@
 # Phase 27 — Checkpoint cost after installation
 
-> **Current decision.** Keep both runs stopped and PR #91 pinned.
-> See the [installation and recovery review](results.md#release-review-after-phase-34)
-> and [remaining dependencies](convergence-recovery.md#performance-decisions-and-dependencies).
+> **After the exchange.** The current tree supports SQLite working state
+> with sharded Parquet history. See [current commands](quickstart.md#current-command-map)
+> and [results and outstanding evidence](results.md#post-exchange-cleanup).
+> Historical commands and comparisons below belong to their recorded builds.
 
 ## Starting evidence
 
@@ -248,9 +249,9 @@ The script accepts an absolute path to the completed migration workspace.
 )
 ```
 
-[The launcher](../../scripts/checkpoint-series.sh) reuses or builds a
+[The launcher](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/scripts/checkpoint-series.sh) reuses or builds a
 separately tagged `storage-comparison` image for the clean checkout.
-[The verifier](../../scripts/verify_migrated_run.py) runs the original
+[The verifier](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/scripts/verify_migrated_run.py) runs the original
 installed wheel for the approval, rollback, catalog and copy checks. Only
 that container sees the read-only installation. Only the candidate uses
 the GPU. Both training and the fresh process check the candidate wheel

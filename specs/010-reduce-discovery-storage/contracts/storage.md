@@ -1,22 +1,22 @@
 # Operator, migration and recovery contract
 
-> **Current decision.** Keep both runs stopped and PR #91 pinned.
-> See the [installation and recovery review](../results.md#release-review-after-phase-34)
-> and [remaining dependencies](../convergence-recovery.md#performance-decisions-and-dependencies).
+> **After the exchange.** The current tree supports SQLite working state
+> with sharded Parquet history. See [current commands](../quickstart.md#current-command-map)
+> and [results and outstanding evidence](../results.md#post-exchange-cleanup).
+> Historical commands and comparisons below belong to their recorded builds.
 
 A periodic marker requires the same live publisher, immutable parent and
 verified pair through settlement. Abnormal close cancels publication.
 Unverified history blocks physical retirement. See the [recovery
 decisions](../convergence-recovery.md#what-changed).
 
-The selected operator path goes directly from a stopped Spec 007
-format-6 publication to a new Spec 010 save. Keep the original and its
-reader for rollback. The [reference commands](../../../README.md#format-boundary)
-and [existing estimate](../capacity.md) support controls on disposable
-copies. Specify `--layout sqlite` or `--layout parquet` on a fresh staged
-preview. SQLite is the generic preview default. Parquet requires the pinned storage extra. Repeat the
-same options to resume. Omission on apply uses the approved geometry.
-A production migration needs explicit authorization.
+The active CLI reads a stopped current publication and creates a
+separate activation. One layout is supported. It requires the storage
+extra and an authenticated staged v2 receipt. Repeat preview options and
+paths on resume or apply. Explicit layout switches and old import options
+are rejected. Repacking only reorganizes physical storage.
+
+### Historical format-6 intake
 
 The [workstation launcher](../quickstart.md#read-only-format-6-preflight)
 pins the installed build, image, source assets and catalog originals,
@@ -39,14 +39,10 @@ path. No operation changes the active run selection.
 
 ## Operations
 
-For direct format 6, offer the [explicit probe decision](../quickstart.md#legacy-loop-probes)
-only after signed input, winner, membership, status and ordering validation.
-Keep the observed counts and digest in the preview. The operator launcher
-retains the choice in its pins. Approval always includes the actual
-history, model dependencies and executable inputs. Full analysis of the
-[convergence decisions](../convergence.md) separates this preparation
-policy from the release gates.
-
+For current publications keep the source and catalog read-only. The
+operator may estimate, preview, resume a partial preview, or approve a
+sealed installation in an independent workspace. The original import
+decision and proof handling are recorded in [convergence](../convergence.md).
 
 | Operation | Effect |
 | --- | --- |
@@ -57,7 +53,7 @@ policy from the release gates.
 | `migrate --preview --stage PATH` | Prepare a fresh private stage. Check capacity first. A complete preview returns the digest, impacts, blockers and storage report. |
 | `migrate --preview --stage PATH --resume` | Explicit continuation of a compatible incomplete stage. Validate pins, committed chunks and free space before proceeding. |
 | `migrate --apply DIGEST --stage PATH` | Recheck approval and inputs, install only sealed bytes, verify in a fresh process and atomically activate. An exact retry does no duplicate work. |
-| `migrate --template-count estimated` | Opt-in trial change to the distinct independent-template statistic on a new staged activation. Include it in estimate, preview, resume and apply. Reject it with unstaged activation, ordinary maintenance or an old approval. Omission preserves the source method. |
+| `migrate --template-count estimated` | Opt-in change to the distinct independent-template statistic on a new staged activation. Include it in estimate, preview, resume and apply. Reject it with unstaged activation, ordinary maintenance or an old approval. Omission preserves the source method. |
 
 Keep `--workers`, `--previous-catalog`, archive-transfer settings, JSON
 stdout and optional progress on stderr. Require a staged conversion and

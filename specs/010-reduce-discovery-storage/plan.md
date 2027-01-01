@@ -1,41 +1,17 @@
 # Implementation Plan — Reduce discovery storage
 
-> **Current decision.** Keep both runs stopped and PR #91 pinned.
-> See the [installation and recovery review](results.md#release-review-after-phase-34)
-> and [remaining dependencies](convergence-recovery.md#performance-decisions-and-dependencies).
-
-> **Cleanup plan.** [Phase 25](tasks.md#phase-25--cleanup-during-private-preparation)
-> removed unused code on `010-phase-24-local`. [Phase 26](tasks.md#phase-26--cleanup-after-verified-installation)
-> now includes independent CPU checks and retirement of the completed
-> checker calibration. Defer all remaining system removals until the
-> recovery and comparison evidence is reconciled. See [the dependency inventory](cleanup.md) for what
-> must stay available until then. Keep the original migration build pinned.
-
-**Branch** `010-reduce-discovery-storage` · **Updated** 2026-12-31 · [Specification](spec.md)
-
-The local branch `010-phase-24-local` descends directly from `fde6f6ad`.
-The original driver owns preflight, retries and any separately approved
-installation. The external reader checks a completed directory without
-loading either wheel. A separate first-restart exercise uses the original
-image. The local module split moves source reading, reporting and cleanup
-accounting behind the existing locks. It changes the build fingerprint.
-Never substitute it for the migration build on an in-progress stage.
-
-Installation, the first private restart and the [five-save study](checkpoint-investigation.md) succeeded.
-The migration build authenticates the original installation. The separate
-candidate receives only a disposable copy and the read-only catalog.
-Keep the existing backup strategy. The operator selected SQLite working
-state and sharded Parquet history. Retain no SQLite-only historical copies
-as supported installations. The tested format-6 importer will live at
-its pinned revision once recovery is confirmed. Keep the format-6
-producer, historical scoring, current readers and current-to-current
-activation. The [three automatic trials](checkpoint-verification.md) used separate
-checkouts. Retain each report with the build that produced it.
+The operator completed the one-time migration and stopped directory
+exchange. [The current implementation](cleanup.md#retired-and-retained-components)
+on `010-phase-24-local` supports current publications and later catalog
+activations. The [retained evidence](results.md#post-exchange-cleanup)
+separates code retirement from release comparisons. The original
+preparation ran at `fde6f6ad`. Historical instructions below belong to
+their respective builds.
 
 **Input** [Workstation observations and code review](research.md) against
 [merged main](https://github.com/grugnog/oeis-learn/tree/14ddde5e363f8194d209e4d03cd57ccc47c42614).
 
-## Current preparation architecture
+## Original preparation architecture
 
 Python owns the stopped-input lifecycle, ordered batch dispatch, canonical
 records, PyArrow I/O and reconciliation. Rust authenticates source tables

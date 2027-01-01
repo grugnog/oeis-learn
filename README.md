@@ -572,7 +572,7 @@ discoveries in the current epoch, excluding migration and review catch-up.
 
 ### Workstation state layout
 
-The selected workstation uses `~/oeis-state/` as its backup root. Stop training
+The workstation uses `~/oeis-state/` as its active save. Stop training
 cleanly before copying it. Current runs store the working database in
 `current.sqlite`, paired saves and indexed historical packs in `recovery/`,
 index inputs in `prompts/` and review controls in `requests.sqlite`.
@@ -594,59 +594,35 @@ directory when copying a stopped run.
 
 ### Format boundary
 
-For the stopped format-6 workstation save, use the
-[read-only preflight](specs/010-reduce-discovery-storage/quickstart.md#read-only-format-6-preflight)
-with `./scripts/migrate-storage.sh --preflight`. It checks the source,
-catalog and capacity for SQLite working state with sharded Parquet
-history. Keep the original, producer and independent backup intact.
-For a reviewed rehearsal, [guarded preparation](specs/010-reduce-discovery-storage/quickstart.md#guarded-preparation)
-runs the preflight and starts a private build if the checks pass.
-`OEIS_CHECKERS` sets the number of verification workers on a fresh
-scan or guarded start. The default is one. The workspace records the
-count for retries. Installation requires a separate decision.
-Do not chain conversions through an intermediate archive.
+The workstation now uses SQLite for current work and recovery images,
+with immutable Parquet shards for imported evidence. Keep the entire
+stopped directory, including `history/` and the installation receipts,
+together with its catalog. The workstation image includes PyArrow. For
+a local install that reads these saves, use `python -m pip install '.[storage]'`.
 
-The [completed checker study](specs/010-reduce-discovery-storage/quickstart.md#workstation-checker-study)
-selected four workers for the original workstation. Keep the pinned
-checkout and installation for that run. The private restart trial uses a
-separate copy and does not require another conversion. The
-[stopped directory exchange](specs/010-reduce-discovery-storage/quickstart.md#use-the-default-state-directory)
-puts the approved run at `~/oeis-state` and preserves the entire original
-at the former installation path. Keep both directories.
+The original one-time import is complete. An old directory containing
+`archive.sqlite` needs its producing build. The [retirement record](specs/010-reduce-discovery-storage/cleanup.md)
+identifies that build and the archived migration tools. Keep the original
+backup separate. Never run training against both copies.
 
-A blocked scan may list optional legacy loop probes. Inspect the waiting
-and dispatched counts. If you choose to retire **only** the authenticated
-sampling work, add `--retire-loop-probes` to `--preflight` or
-`--prepare-if-ready` in either order. The wrapper pins the choice.
-A sampler can wait indefinitely. Pending comparisons, genuine checks and malformed
-records still require attention. Changing this decision requires a new
-preflight. Keep the original, all checkpoints, history, catalogs, matching
-reader and independent backup until a separate cutover decision.
-
-For local operation, use the same staged workflow for a fresh current
-run or a later catalog activation. Choose the paths once. `--stage` must be a private
-sibling on the destination filesystem. Use the installed `storage` extra
-for Parquet. The workstation image includes it. Select `--layout parquet`
-explicitly while the SQLite-only comparison is still available.
+For **future catalog changes**, stop the current run and choose a new
+private workspace outside all inputs. The launcher uses `OEIS_RUN`
+(default `~/oeis-state`), the target `OEIS_CATALOG` and, when changing
+revisions, `OEIS_PREVIOUS_CATALOG`. Keep the inputs and checkout fixed.
 
 ```bash
-args=(--state "$OLD" --catalog "$CATALOG" --destination "$NEW" --stage "$STAGE" --layout parquet --workers 1)
-oeis-learn migrate "${args[@]}" --estimate
-oeis-learn migrate "${args[@]}" --preview
+WORK=$(mktemp -d "$HOME/oeis-activation.XXXXXXXX")
+NEW="$WORK/new"
+./scripts/migrate-storage.sh --estimate "$WORK"
+./scripts/migrate-storage.sh --preview "$WORK" >"$WORK/review.json"
 ```
 
-For the direct CLI, include any `--retire-loop-probes` choice and
-`--previous-catalog "$PREVIOUS"` in `args` from the beginning. Repeat
-the same arguments on resume and apply. A matching catalog revision
-authenticates the previous prompts directly. Supply the prior catalog
-when changing revisions to check which visible search state survives.
-
-Inspect the estimates, the preview digest, the membership changes and any
-blockers. Resume an interrupted private preview with the same options and
-`--preview --resume`. After a separate decision, `--apply "$REVIEWED_DIGEST"`
-uses the sealed stage. Keep both on the same build. Progress goes to stderr.
-Review [storage estimates and uncertainty](specs/010-reduce-discovery-storage/capacity.md)
-and the [complete restart procedure](specs/010-reduce-discovery-storage/quickstart.md#later-operator-decisions).
+Inspect the estimates, blockers, changes in membership and digest.
+Resume a partial preview with `--resume "$WORK"`. Once approved, use
+`./scripts/migrate-storage.sh --apply "$WORK" "$REVIEWED_DIGEST"`.
+This installs only at `$NEW`. It leaves the selected run untouched.
+See the [activation guide](specs/010-reduce-discovery-storage/quickstart.md#current-command-map)
+for the CPU CLI, recovery and reporting choices.
 
 Use `oeis-learn history --state "$NEW"` to authenticate the original
 epochs and locate the producing readers. Preserve the matching external

@@ -1,13 +1,116 @@
 # Storage decision record
 
-> **Current decision.** All three [automatic checkpoint trials](checkpoint-verification.md)
-> passed on private copies. Keep the format-6 source and the installed
-> generation 1 stopped. Keep the original build at `fde6f6ad` and PR #91
-> pinned. See the [release review](#release-review-after-phase-34),
-> [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial)
-> and [branch checks](convergence-recovery.md#branch-reconciliation).
-> The [default state exchange](quickstart.md#use-the-default-state-directory)
-> preserves both stopped runs. No repeat preparation, installation or speed trial is due.
+## Post-exchange cleanup
+
+The operator confirmed that both directories remain stopped after the
+exchange. The installed save is now `/home/owen/oeis-state`, the
+original is `/home/owen/oeis-migration.ZWnrAr8O/new` and the matching
+catalog is `/home/owen/oeis-corpus-001`. The original path recorded in
+the approval describes the installation cut. The path change does not
+rewrite a receipt or authorize a second migration. The workstation was
+not accessed from the cleanup checkout.
+
+T426 and T427 reconcile [one installation](#release-review-after-phase-34)
+and the [six private restores](checkpoint-verification.md#what-independent-recovery-has-already-covered).
+The first restart by itself omitted repeated periodic saves, concurrent
+learning, shutdown, independent damage and the end of the disk interval.
+Later private runs establish learning, save, fresh restart and verified
+fallback dependencies. They did not simulate losing each production-sized
+copy. Smaller fault tests and [retained installation measurements](#release-review-after-phase-34)
+cover distinct questions. No new full-size loss test or old-format reopen
+was required to remove code. Keep the original backup and its revision.
+
+### Limits of the decision
+
+* T022 and T274 recorded 12 inconclusive same-build rate comparisons
+  out of 24. T035, T043, T127 and T275 have useful sample evidence.
+  The two-group comparison and selected eight-group install used different
+  conditions. The matched held-out engine claim remains unestablished.
+* T058, T081 and the comparative portion of T116 still lack isolated
+  build comparisons and sustained whole/late application results. Retiring
+  the experiments does not establish throughput parity or a save p95.
+* T082 and T276 record the completed operation. Sampling and free-space
+  observations cannot prove an unadjusted per-device high-water mark
+  through the next save. Do not count private restart copies as a second
+  installation or promise a production release from those observations.
+* T375 and T394 are superseded for the routine save path by the
+  [verification work](checkpoint-verification.md). Keep mandatory full
+  checks on cold recovery and draining shutdown. Routine training can
+  overlap verification and must stop on failure. The design preserves
+  evidence at the cost of background work. No new performance claim follows.
+
+For the selected runtime see [retirement decisions](cleanup.md#retired-and-retained-components)
+and the [current commands](quickstart.md#current-command-map). Detailed
+records below describe the earlier builds.
+
+### Verification on the cleaned CPU build
+
+The review covered all 183 changed files since `0b0fdab7`, including
+callers of deleted code, imports, the Rust boundary, builds, CLI arguments,
+container mounts, CI selections, test helpers and archived links. The
+selected wheel at `0c4812d7` matched all 68 tracked Python modules. The
+follow-up changes are tests and documentation. The installed distribution
+ran the bundled guest, initialized and resumed a run outside the checkout.
+The shell syntax, operator help, launcher argument and refusal tests passed.
+The checks used private CPU fixtures. They did not build a container or
+access the workstation.
+
+A ten-event pre-cleanup installation reproduced model score, replay,
+publication roots and event count after relocation. The new build
+authenticated its epoch-zero inventory, reused nine checks and rechecked
+one incomplete result. The successor reopened independently with the
+source and stage offline. Separate recovery fixtures rotated three times,
+withheld either work image and trained from the surviving generation.
+After saving and reopening, both branches agreed on learner state,
+historical model score and replay. Repacking preserved the older review
+pin. On a fully reusable fixture a qualification-only request had no
+pending checks. Including simplification exercised the pinned job.
+
+The Rust workspace passed 136 tests and the PyO3 library passed 29.
+The Python suite covered 1,495 CPU cases across runs. The parallel pass
+used the first cleanup build while fixtures were changing. It reported 1,371 passes and 32
+failures. Every failed case passed after corrections or isolated retry,
+including the pinned-review test above. The final serial group passed 42,
+the isolated transport group passed 48, offline AMD compilation passed
+one and Triton interpreter mode passed five. Four worker timing cases
+moved from the original parallel set into the final serial count. The
+checks retained the same deadlines. The counts combine the original
+run and focused reruns. The two hardware-only tests were excluded.
+Triton 3.9 warned about a future floating-point fusion default. This
+cleanup leaves its arithmetic settings untouched.
+
+### Small CPU comparison after retirement
+
+The comparison used installed release wheels at `f6427e96` and `0c4812d7`.
+The control's package and Rust sources match `0b0fdab7`. With no other
+test jobs running, both wheels opened private copies of the same ten-event
+fixtures on tmpfs. The first publication had no imported history. The
+second was created by the retired importer. The third was a current
+publication activated by the control. Scores and replay results matched
+between wheels on all three. In each pair one wheel ran at a time and
+the starting wheel alternated.
+
+Times below are medians of five paired trials, in milliseconds, before →
+after. Each trial reused a warm process. After a warm-up, it averaged
+two calls per score, replay and open, 20 sets of four historical lookups,
+40 single verdict reads and 12 membership verifications. The independent
+repeat used the same installed bytes, ten pairs, the opposite initial
+order and 128 membership checks per trial.
+
+| Save | Score | Replay | Open | Four lookups | Verdict | Membership |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fresh | 94.777 → 91.197 | 32.208 → 33.675 | 112.277 → 120.129 | No history | 1.860 → 2.030 | 0.191 → 0.271 |
+| Imported | 99.349 → 97.180 | 138.302 → 129.427 | 121.965 → 137.610 | 9.610 → 9.421 | 0.792 → 0.779 | 0.913 → 1.343 |
+| Reactivated | 96.837 → 95.674 | 38.711 → 35.680 | 164.717 → 117.392 | 12.894 → 11.271 | 2.433 → 2.265 | 0.860 → 0.567 |
+| Imported repeat | 97.320 → 89.333 | 130.867 → 112.138 | 144.064 → 123.727 | 9.489 → 9.434 | 0.873 → 0.852 | 1.325 → 1.248 |
+
+The imported fixture's initial open and membership differences reversed
+on repeat. Four historical reads took about 9.4 ms on both cleaned runs.
+These small samples support reader interoperability. They are too
+variable for a speed or throughput claim. They measure neither sustained
+training nor disk pressure. If production throughput acceptance is
+revisited, first review the existing system profile and the unresolved
+controls above. No new migration or old-format restart is required.
 
 ## Generation 48 through private restart
 
@@ -35,7 +138,7 @@ not merge later learning.
 ## Release review after Phase 34
 
 **The private copies resumed learning and restarted normally.**
-Keep the existing backup strategy. T082, T276 and T426 remain open.
+Keep the existing backup strategy. The outstanding measurements for T082 and T276 are listed above.
 Do not repeat the migration. [Two smaller fault rehearsals and six
 full-size restarts](checkpoint-verification.md#what-independent-recovery-has-already-covered)
 support a reversible directory exchange. The full-size restarts used intact saves.
@@ -244,6 +347,9 @@ time by 61–83% against the previous wheel.
 | Release | The [v2 ledger](contracts/measurement.md#release-decision-record) rejects an incomplete, stale or substituted migration report. Its positive test uses constructed records. T082 requires a real, approved full conversion and cold restore, measured once and referenced by both training reviews. |
 
 ## Current component decisions
+
+The following table records the original experiment decisions. See the
+[implemented choices](cleanup.md#retired-and-retained-components) for the surviving paths.
 
 | Question | Observation | Decision |
 | --- | --- | --- |
@@ -698,7 +804,7 @@ for the built-in `unhex` function.
 The [hosted job](https://github.com/grugnog/oeis-learn/actions/runs/52169712854/job/161322494049)
 installed release wheels from `bc066038` and `b862a3e2` (the test
 merge of `6f832356`). The [temporary workflow](https://github.com/grugnog/oeis-learn/blob/6f832356bbfc31f09b9ff25b464ea7dec31afe66/.github/workflows/cpu.yml#L137)
-used the existing [operation probe](operation_probe.py) on one CPU core.
+used the existing [operation probe](https://github.com/grugnog/oeis-learn/blob/0b0fdab713251a1c4094e5e1c3f477f21480cd4a/specs/010-reduce-discovery-storage/operation_probe.py) on one CPU core.
 Each build installed both layouts from the same stopped source per case,
 with 128 rows per group and two groups per shard. Cases used 301 events
 with distinct programs or 640 events repeating 64 programs. Each trial
