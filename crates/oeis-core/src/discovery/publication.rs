@@ -39,7 +39,6 @@ fn cached<'a>(db: &'a Connection, sql: &'static str) -> PyResult<rusqlite::Cache
 enum Admission {
     Ordinary { history: Option<&'static str> },
     Reattest,
-    Append,
 }
 
 // Materialize only a contested withdrawal. The queue belongs to this
@@ -204,63 +203,49 @@ fn activate(
     fresh_source: bool,
 ) -> PyResult<(bool, bool)> {
     let entry = &row.entry;
-    let append = matches!(admission, Admission::Append);
-    let (mut historical, current, active, incumbent): (bool, bool, bool, Option<String>) =
-        if fresh_source {
-            // Verdicts reference recipient_sources. No previous verdict or
-            // current membership can exist for a newly inserted source.
-            (false, false, false, None)
-        } else if append {
-            // A fresh format-6 import has no withdrawals. Active membership
-            // therefore also tells us whether this entry has ever been current.
-            let incumbent = cached(
-                db,
-                "SELECT verdict FROM current_examples WHERE entry=? AND structure=?",
-            )?
-            .query_row([entry.as_str(), structure], |r| r.get(0))
-            .optional()
-            .map_err(sqlite_error)?;
-            let active = incumbent.is_some()
-                || cached(db, "SELECT 1 FROM current_examples WHERE entry=? LIMIT 1")?
-                    .exists([entry])
-                    .map_err(sqlite_error)?;
-            (true, active, active, incumbent)
-        } else {
-            // Each entry is inserted into learning_entries at its first
-            // current offer and survives withdrawal. No scan of earlier
-            // verdicts is needed to distinguish restoration from first use.
-            let (current, active, incumbent) = cached(
-                db,
-                "
+    let (current, active, incumbent): (bool, bool, Option<String>) = if fresh_source {
+        // Verdicts reference recipient_sources. No previous verdict or
+        // current membership can exist for a newly inserted source.
+        (false, false, None)
+    } else {
+        // Each entry is inserted into learning_entries at its first
+        // current offer and survives withdrawal. No scan of earlier
+        // verdicts is needed to distinguish restoration from first use.
+        cached(
+            db,
+            "
                 SELECT EXISTS(SELECT 1 FROM learning_entries WHERE entry=?1),
                        EXISTS(SELECT 1 FROM current_examples WHERE entry=?1),
                        (SELECT verdict FROM current_examples WHERE entry=?1 AND structure=?2)",
-            )?
-            .query_row([entry.as_str(), structure], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .map_err(sqlite_error)?;
-            (false, current, active, incumbent)
-        };
+        )?
+        .query_row([entry.as_str(), structure], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(sqlite_error)?
+    };
     // Re-attestations cannot create a first historical discovery. On
     // ordinary admission, seek the original representative first. An entry
     // absent from both indexes has no earlier membership to inspect.
-    if let Admission::Ordinary { history } = admission {
-        historical = if let Some(query) = history {
+    let historical = if let Admission::Ordinary { history } = admission {
+        let known = if let Some(query) = history {
             cached(db, query)?.exists([entry]).map_err(sqlite_error)?
         } else {
             false
         };
-        if !historical && current {
-            historical = cached(
+        if !known && current {
+            cached(
                 db,
                 "SELECT 1 FROM membership_events m JOIN recipient_verdicts v ON v.id=m.verdict
                  WHERE v.entry=? AND m.kind='first_historical' LIMIT 1",
             )?
             .exists([entry])
-            .map_err(sqlite_error)?;
+            .map_err(sqlite_error)?
+        } else {
+            known
         }
-    }
+    } else {
+        true
+    };
     // Offer and withdrawal maintain one current example per supported
     // (entry, structure) in this transaction. Other structures for the same
     // entry cannot compete, even after the last support was withdrawn.
@@ -279,18 +264,9 @@ fn activate(
             .query_row([previous, &row.id], |r| r.get(0))
             .map_err(sqlite_error)?,
     };
-    if append && winner != row.id {
-        cached(
-            db,
-            "INSERT INTO membership_events VALUES(?,'alternative',?,?)",
-        )?
-        .execute(params![row.id, proposal, generation])
-        .map_err(sqlite_error)?;
-        return Ok((false, false));
-    }
     let offers = offer(db, entry, structure, &winner, generation)?;
     let mut event = cached(db, "INSERT INTO membership_events VALUES(?,?,?,?)")?;
-    if !historical && matches!(admission, Admission::Ordinary { .. }) {
+    if !historical {
         event
             .execute(params![row.id, "first_historical", proposal, generation])
             .map_err(sqlite_error)?;
@@ -325,7 +301,6 @@ impl Page {
         db: &Connection,
         proposal: &str,
         generation: i64,
-        append: bool,
         proof: Option<i64>,
     ) -> PyResult<Receipts> {
         if db.is_autocommit() {
@@ -336,15 +311,10 @@ impl Page {
         let (structure,reattest):(String,bool)=cached(db,"SELECT e.structure,o.solver='reattest'
             FROM fitted_proposals p JOIN fitted_evaluations e ON e.id=p.evaluation JOIN origin_summary o ON o.proposal=p.id
             WHERE p.id=? AND p.evaluation=?")?.query_row([proposal,&self.evaluation],|r|Ok((r.get(0)?,r.get(1)?))).map_err(sqlite_error)?;
-        let admission = match (reattest, append) {
-            (false, true) => {
-                return Err(PyValueError::new_err(
-                    "only re-attestations can use append-only publication",
-                ))
-            }
-            (true, true) => Admission::Append,
-            (true, false) => Admission::Reattest,
-            (false, false) => Admission::Ordinary {
+        let admission = if reattest {
+            Admission::Reattest
+        } else {
+            Admission::Ordinary {
                 history: if db
                     .table_exists(Some("main"), "historical_firsts")
                     .map_err(sqlite_error)?
@@ -361,7 +331,7 @@ impl Page {
                 } else {
                     None
                 },
-            },
+            }
         };
         let mut ids = Vec::with_capacity(self.rows.len());
         let (mut offers, mut first_offers) = (0i64, 0i64);
@@ -499,17 +469,16 @@ impl Page {
 
 #[pymethods]
 impl VerifiedPage {
-    #[pyo3(signature=(store, proposal, generation, *, append=false, proof=None))]
+    #[pyo3(signature=(store, proposal, generation, *, proof=None))]
     fn publish(
         &self,
         py: Python<'_>,
         store: &Store,
         proposal: &str,
         generation: i64,
-        append: bool,
         proof: Option<i64>,
     ) -> PyResult<Receipts> {
-        py.detach(|| store.with_db(|db| self.0.apply(db, proposal, generation, append, proof)))
+        py.detach(|| store.with_db(|db| self.0.apply(db, proposal, generation, proof)))
     }
 }
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

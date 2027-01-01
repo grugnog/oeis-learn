@@ -573,8 +573,7 @@ class _ArchiveSession:
             batch.register(**proposal)
 
         def unseen(rows, failed):
-            # Pin the opening generation independently of the producing cursor.
-            fresh = _native.admit_proposals(self.db, [(p["id"], encode(p)) for p in rows], failed, self.admission_generation)
+            fresh = _native.admit_proposals(self.db, [(p["id"], encode(p)) for p in rows], failed)
             return [p for p, accepted in zip(rows, fresh, strict=True) if accepted]
 
         count = admitted = 0

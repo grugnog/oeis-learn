@@ -207,9 +207,6 @@ class Run:
         self.pass_usable = 0
         self.source_errors = 0
         self.last_source_error = None
-        # Session diagnostics. Keep the saved aggregate over all unusable rows.
-        self.short_prompt_skips = 0
-        self.last_unexpected_source_error = None
         self.counts = _native.BestCounts()
         self.metadata = []
         self.clean_source = None
@@ -666,14 +663,6 @@ class Run:
                     else:
                         self.source_errors += 1
                         self.last_source_error = f"{row['entry']}: {row['error']}"
-                        # A short sequence cannot supply both a prompt and a reserved
-                        # term. Only the same exclusion in the pinned projection is
-                        # expected. Classify each row before another can hide a fault.
-                        if (row["error"] == "insufficient terms"
-                                and self.archive.snapshot["coverage"]["unavailable"].get(row["entry"]) == row["error"]):
-                            self.short_prompt_skips += 1
-                        else:
-                            self.last_unexpected_source_error = self.last_source_error
                 self.pass_usable += len(prompts)
                 pages.append(prompts)
             if len(rows) < size:

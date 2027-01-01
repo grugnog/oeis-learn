@@ -3,18 +3,18 @@
 from contextlib import closing
 import hashlib
 import json
-import os
 from functools import partial
 from pathlib import Path
 import re
 import shutil
 import tempfile
 
-from . import _native, compact, evidence, evidence_store as store, migration, publication, state
+from . import _native, compact, evidence, evidence_store as store, migration, migration_source, publication
+from .checkpoint_files import fsync_directory, verified_files
 from .evidence_parquet import Groups, stamp
-from .evidence_scratch import Files, check_scratch, private_journal, publish
+from .evidence_scratch import Files, private_journal, publish
 from .evaluation import count_evaluations
-from .migration_io import AuditWriter, locked_directory
+from .migration_io import Progress, locked_directory
 from .tested import encode
 
 
@@ -44,12 +44,11 @@ def projection(data, ordinal):
     return result
 
 
-class Publication(AuditWriter):
+class Publication:
     """Keep review positions and publication links in the evidence transaction."""
 
     def __init__(self, db, target, progress, owner, *, independent=False):
-        self.activation = target.publisher.epoch > 1
-        super().__init__(db, append=not self.activation, progress=progress)
+        self.db, self.progress = db, progress
         self.publisher = publication.Publisher(db, target.snapshot, epoch=target.publisher.epoch,
                                                count=partial(count_evaluations, db))
         self.totals = migration.AuditTotals()
@@ -66,12 +65,9 @@ class Publication(AuditWriter):
 
     def selection(self, history, proposal, identity, binding):
         # Multiple recipients of one origin share the first reusable selection.
-        first = self.totals.count + 1
-        if self.activation:
-            old = self.db.execute("""SELECT o.ordinal,lower(hex(o.identity)) FROM proposal_keys k
-                JOIN evidence_occurrences o ON o.ordinal=k.owner WHERE k.id=?""", (proposal,)).fetchone()
-            if old:
-                first, identity = old
+        old = self.db.execute("""SELECT o.ordinal,lower(hex(o.identity)) FROM proposal_keys k
+            JOIN audit_events o ON o.ordinal=k.owner WHERE k.id=?""", (proposal,)).fetchone()
+        first, identity = old or (self.totals.count + 1, identity)
         return first, encode(_selection(history, 0, binding)).decode(), identity
 
     def add_occurrence(self, fields, link, audit):
@@ -89,7 +85,7 @@ class Publication(AuditWriter):
 
     def publish_group(self, records, proofs, index):
         self.index = iter(index)
-        migration._write((row[0] for row in records), self.publisher, self, self.progress, None,
+        migration._write((row[0] for row in records), self.publisher, self, self.progress,
                          totals=self.totals, proofs=proofs)
         if next(self.index, None) is not None:
             raise ValueError("missing occurrence")
@@ -107,36 +103,20 @@ class Publication(AuditWriter):
         return self.previous
 
     def commit(self, ordinal, chain):
-        self.flush()
         if ordinal != self.totals.count:
             raise ValueError("out-of-order publication")
         fields = (ordinal, chain, self.totals.decisions.hexdigest(), self.publisher.generation,
-                  int(self.append), bytes(_native.publication_counters(self.db)), encode(self.totals.report()),
+                  0, bytes(_native.publication_counters(self.db)), encode(self.totals.report()),
                   bytes(self.totals.decisions.checkpoint()), encode(_native.publication_limits(self.db)))
         self.db.execute("INSERT INTO migration_cut VALUES(?,?,?,?,?,?,?,?,?,?)", (*fields, self._seal(*fields)))
 
-    def check_boundary(self, ordinal, chain, *, restore=False):
+    def check_boundary(self, ordinal, chain):
         row = self.db.execute("SELECT * FROM migration_cut WHERE ordinal=?", (ordinal,)).fetchone()
-        if row is None or row[1] != chain or row[-1] != self._seal(*row[:-1]):
+        if row is None or row[1] != chain or row[4] != 0 or row[-1] != self._seal(*row[:-1]):
             raise ValueError("changed publication cut or seal")
-        if restore:
-            # Only after checking the range and chain may a checkpoint
-            # continue the legacy digest. The independent copy starts empty.
-            report = json.loads(row[6])
-            self.totals.count, self.totals.pairs = ordinal, report["compatible_prefix_pairs"]
-            self.totals.reasons.clear()
-            self.totals.reasons.update(report["reasons"])
-            self.totals.statuses.clear()
-            self.totals.statuses.update(report["classification"])
-            # The skipped SQL ranges, including both sides of every link,
-            # were authenticated by _seal above. The independent reader
-            # never restores a prefix and checks every individual link.
-            self.checked_links = self.totals.statuses["reusable"]
-            self.totals.decisions = _native.MigrationDecisions(row[7])
         if (row[2] != self.totals.decisions.hexdigest() or row[6] != encode(self.totals.report())
                 or row[7] != bytes(self.totals.decisions.checkpoint())):
             raise ValueError("changed publication decisions")
-        self.append = bool(row[4])
         if self.progress.enabled:
             if self.verify_through is None:
                 self.verify_through, = self.db.execute("SELECT max(ordinal) FROM migration_cut").fetchone()
@@ -154,7 +134,13 @@ class Publication(AuditWriter):
             if prepared is not None:
                 batch, proposal = prepared
                 try:
-                    revision, rules, fuel, inputs = store._validate(record, self, detached=True)
+                    offer, = batch["proposals"]
+                    if (data["revoked"] or batch["binding"] != data["binding"] or offer["id"] != proposal
+                            or offer["rng_ref"] != data.get("comparison_owner", key[0])
+                            or list(batch["checks"]) != [key[2]] or offer["solver"] != "reattest"):
+                        raise ValueError("invalid prepared attestation")
+                    revision, rules, fuel, inputs = publication._validation_inputs(
+                        batch, self.publisher.snapshot, self.publisher.epoch)
                     receipt, = inputs
                 except ValueError as exc:
                     raise ValueError(f"invalid active publication at occurrence {i}") from exc
@@ -182,10 +168,8 @@ class Publication(AuditWriter):
         # checks the actual owner, selected evaluation and exact recipient
         # of every reusable event. No live offers or review overlays may
         # exist yet, so each imported proposal also supplies one selection.
-        offers = self.totals.statuses["reusable"]
-        if self.activation:
-            offers, = self.db.execute("""SELECT count(*) FROM audit_events
-                                        WHERE owner IS NOT NULL AND owner=ordinal""").fetchone()
+        offers, = self.db.execute("""SELECT count(*) FROM audit_events
+                                    WHERE owner IS NOT NULL AND owner=ordinal""").fetchone()
         if (self.checked_links != self.totals.statuses["reusable"]
                 or self.db.execute("SELECT count(*) FROM proposal_keys").fetchone() != (offers,)
                 or self.db.execute("SELECT 1 FROM proposal_keys WHERE owner IS NULL LIMIT 1").fetchone()
@@ -194,7 +178,7 @@ class Publication(AuditWriter):
         if self.independent:
             if (self.receipts,) != self.db.execute("SELECT count(*) FROM recipient_verdicts").fetchone():
                 raise ValueError("changed recipient suppliers")
-            if migration._has(self.db, "verdict_supplements"):
+            if migration_source.has(self.db, "verdict_supplements"):
                 for verdict, in self.db.execute("SELECT DISTINCT verdict FROM verdict_supplements ORDER BY verdict"):
                     self.publisher.verified_receipt(verdict)
             self.publisher.verify()
@@ -202,7 +186,7 @@ class Publication(AuditWriter):
             self.db.verified_membership()
 
 
-def _initialize(db, pins, layout):
+def _initialize(db, pins):
     # Publish the empty cut with its owner. Even a crash before the very
     # first event now has an authenticated schema, counters and repair queue.
     db.execute("PRAGMA synchronous=FULL")
@@ -214,7 +198,7 @@ def _initialize(db, pins, layout):
             ordinal INTEGER PRIMARY KEY, chain BLOB NOT NULL, decisions TEXT NOT NULL, generation INTEGER NOT NULL,
             appending INTEGER NOT NULL CHECK(appending IN (0,1)), counters BLOB NOT NULL, summary BLOB NOT NULL,
             checkpoint BLOB NOT NULL, bounds BLOB NOT NULL, seal TEXT NOT NULL) STRICT""")
-        db.execute("INSERT INTO evidence_session VALUES(1,?,?,?,0)", (store.DOMAIN, pins, layout))
+        db.execute("INSERT INTO evidence_session VALUES(1,?,?,?,0)", (store.DOMAIN, pins, store.LAYOUT))
     return dict(initial=bytes(_native.publication_counters(db)).hex(),
                 inherited=bytes(_native.publication_static(db)).hex())
 
@@ -233,6 +217,8 @@ def build(source, target, stage, context, settings, progress, workers, resume, f
     root = stage.with_name("." + stage.name + ".preparing")
     from .migration_stage import location
 
+    if settings["layout"] != store.LAYOUT:
+        raise ValueError("unsupported evidence layout")
     location(root, source, target.catalog, Path(context["destination"]), creating=not resume)
     pins = encode(dict(source=source.receipt, assets=source.assets, policy=target.configuration,
                        **context, **settings))
@@ -246,14 +232,14 @@ def build(source, target, stage, context, settings, progress, workers, resume, f
             with (fresh/image.name).open("rb") as out:
                 files.claim(out.fileno(), image.name)
             with closing(_native.Store(fresh/image.name)) as private:
-                initial = _initialize(private, pins, settings["layout"])
+                initial = _initialize(private, pins)
             files.write(fresh/"owner", dict(owner, **initial))
-            state.fsync_directory(fresh)
+            fsync_directory(fresh)
             with locked_directory(stage.parent):
                 if root.exists() or root.is_symlink():
                     raise ValueError("private stage already exists")
                 fresh.rename(root)
-                state.fsync_directory(stage.parent)
+                fsync_directory(stage.parent)
     stack.enter_context(locked_directory(root))
     progress.scratch = root
     claims = _owned(root, owner["pins"])
@@ -264,7 +250,7 @@ def build(source, target, stage, context, settings, progress, workers, resume, f
     # Re-derive the empty cut on the fresh catalog, including inherited
     # quarantine and repairs. A changed owner cannot vouch for changed rows.
     # Finalization replaces this disposable target image in full.
-    if resume and saved != dict(owner, **_initialize(target.db, pins, settings["layout"])):
+    if resume and saved != dict(owner, **_initialize(target.db, pins)):
         raise ValueError("changed private stage initial cut")
     ready = root/"ready"
     verified = ready.exists()
@@ -283,7 +269,7 @@ def build(source, target, stage, context, settings, progress, workers, resume, f
                 or report.get("shards") != len(report["files"])):
             raise ValueError("changed verified publication summary")
     authenticated = {}
-    with closing(_native.Store(image)) as db, evidence.binding_cache(), state.verified_files():
+    with closing(_native.Store(image)) as db, evidence.binding_cache(), verified_files():
         private_journal(db, root)
         db.execute("PRAGMA synchronous=FULL")
         if verified:
@@ -297,10 +283,10 @@ def build(source, target, stage, context, settings, progress, workers, resume, f
                 raise ValueError("changed verified publication cut")
         else:
             sink = Publication(db, target, progress, saved)
-            report = store._build(db, root, source, target, pins, settings["layout"], settings["rows"],
+            report = store._build(db, root, source, target, pins, settings["rows"],
                                   settings["shard_groups"], fault, resume, progress,
-                                  sink=sink, workers=workers or 1)
-        names = list(store._paths(report["layout"], report["shards"]))[1:]
+                                  sink=sink, workers=workers or 1, files=claims)
+        names = list(store._paths(report["shards"]))
         if {path.name for path in root.glob("*.parquet")} != set(names):
             raise ValueError("unexpected private segment outside committed range")
         files = store._inventory(root, names, authenticated=authenticated)
@@ -327,8 +313,8 @@ def build(source, target, stage, context, settings, progress, workers, resume, f
               closing(Groups(root, authenticated)) as groups):
             check = Publication(db, target, progress, saved, independent=True)
             originals = store._inputs(source, target)
-            total, blocks, chain = store._verify(db, root, report["layout"], pins, report["shard_groups"],
-                                                 inputs=originals, target=target, sink=check, pinned=groups)
+            total, blocks, chain = store._verify(db, groups, pins, report["shard_groups"],
+                                                 inputs=originals, sink=check)
             check.validate_cut(total)
             if (next(originals, None) is not None or check.previous != sink.previous
                     or (total, blocks, chain.hex()) != (report["events"], report["blocks"], report["chain"])):
@@ -343,7 +329,7 @@ def build(source, target, stage, context, settings, progress, workers, resume, f
         claims.write(temp, dict(payload=payload, digest=hashlib.sha256(encode(payload)).hexdigest()), ready.name)
         claims.require(temp, ready.name)
         publish(temp, ready)
-        state.fsync_directory(root)
+        fsync_directory(root)
         fault("verified_publication")
     if names:
         shards = target.root/"shards"
@@ -372,7 +358,7 @@ def freeze(root, report):
         raise ValueError("inconsistent private stage before sealing")
     stamps = {name: files.require(root/name) for name in names}
     files.write(retire, dict(inventory=hashlib.sha256(encode(inventory)).hexdigest(), stamps=stamps))
-    state.fsync_directory(root)
+    fsync_directory(root)
 
 
 def discard(root, report, *, stamps=None, fault=lambda _: None):
@@ -410,11 +396,11 @@ def _retire(root, report, sealed, fault):
         for name in sorted(remaining):
             files.unlink(root/name, name, stamp=stamps[name])
             fault("scratch_unlinked")
-        state.fsync_directory(root)
+        fsync_directory(root)
         files.unlink(retire, retire.name, stamp=marker)
     root.rmdir()
     fault("scratch_parent_sync")
-    state.fsync_directory(root.parent)
+    fsync_directory(root.parent)
 
 
 def _verify_stage(stage, report, stamps):
@@ -423,7 +409,7 @@ def _verify_stage(stage, report, stamps):
 
     shards = migration_stage._shards(report)
     if stamps is None:
-        files, size, _ = migration_stage._manifest(stage, sealed=True, progress=store.Progress(), shards=shards)
+        files, size, _ = migration_stage._manifest(stage, sealed=True, progress=Progress(), shards=shards)
         if files != report["stage"]["files"] or size != report["stage"]["bytes"]:
             raise ValueError("damaged sealed stage")
     else:
@@ -456,7 +442,7 @@ def cleanup(stage, report, *, stamps=None, fault=lambda _: None):
     try:
         if not root.exists() and not root.is_symlink():
             # Also settle an interrupted fsync after the final rmdir.
-            state.fsync_directory(root.parent)
+            fsync_directory(root.parent)
             return dict(state="absent", bytes=0, detail="no private scratch remains")
         if stage.resolve() != stage or root.resolve() != root or not root.is_dir():
             raise ValueError("indirect private scratch")

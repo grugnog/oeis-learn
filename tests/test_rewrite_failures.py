@@ -193,7 +193,7 @@ def test_semantic_error_withdraws_dependent_records_and_reviews_original(catalog
 
 
 def historical_candidate(session, entry, binding, history):
-    from oeis_learn.migration import create_history
+    from fixtures.publication import create_history
 
     create_history(session.db)
     data = json.dumps(dict(binding=binding, history=history))

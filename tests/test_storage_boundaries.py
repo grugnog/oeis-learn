@@ -4,31 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from fixtures.storage_oracle import inventory, legacy
+from fixtures.storage_oracle import inventory
 from oeis_learn import migration, recovery_inventory, state
 from oeis_learn.evaluation import CurrentArchive
 
 
 ENTRY = "A000001"
-
-
-def test_stopped_reader_keeps_scoring_assets_and_ordered_extras(stopped_publication):
-    root = stopped_publication.state
-    before = inventory(root)
-    with migration._read(root) as source:
-        assert isinstance(source, migration.Source)
-        assert source.assets == before
-        assert source.receipt["scoring"] == {"1": "generation-00000001.pt", "2": "generation-00000002.pt"}
-        # Read the normalized tables independently, including the raw occurrence payload.
-        records = migration._legacy_records(source, pages=None, batch_size=2)
-        for ((key, data, guest, revoked), extra), saved in zip(records, legacy(source), strict=True):
-            assert (key, guest, revoked, extra) == (saved["key"], saved["guest"], False, saved["original"][0])
-            assert data["binding"] == saved["binding"]
-            assert data["history"] == saved["history"]
-            check = saved["payload"]["qualification"]
-            assert data["qualification"] == dict(check, checked_indices=tuple(check["checked_indices"]))
-        migration._unchanged(source)
-    assert inventory(root) == before
 
 
 def test_only_the_producing_build_can_apply_but_readers_can_relocate(stopped_publication, tmp_path, monkeypatch):
@@ -37,7 +18,7 @@ def test_only_the_producing_build_can_apply_but_readers_can_relocate(stopped_pub
     args = old.state, old.catalog, destination
     pytest.importorskip("pyarrow.parquet")
     source = inventory(old.state)
-    preview = migration.migrate(*args, stage=stage, layout="parquet", rows=128, shard_groups=8)
+    preview = migration.migrate(*args, stage=stage, rows=128, shard_groups=8)
     sealed = inventory(stage)
     digest = migration.matching._digest
 
@@ -63,12 +44,12 @@ def test_only_the_producing_build_can_apply_but_readers_can_relocate(stopped_pub
     before = inventory(moved)
     status = state.saved_status(moved, ENTRY)
     replay = state.replay(old.catalog, moved, ENTRY, generation=1)
-    assert [row["membership"] for row in replay] == ["support", "active", "active", "active"]
+    assert [row["membership"] for row in replay] == ["active"]
     assert all(row["outcome"] == "pass" and row["generation"] == 1 for row in replay)
     assert [(row["audit_id"], row["recorded"]) for row in replay] == [
         (row["audit_id"], row["qualification"]) for row in status["qualifications"]]
     prior, = migration.history(moved)["retained"]
-    assert prior["scoring"] == preview["source"]["scoring"]
+    assert prior["epoch"] == 1 and prior["format"] == "current"
     assert inventory(Path(prior["path"])) == preview["rollback"]["assets"]
     assert inventory(moved) == before
 
@@ -108,7 +89,7 @@ def test_relocated_rotations_continue_from_either_independent_save(stopped_publi
     from contextlib import closing
     import shutil
 
-    from fixtures.storage_replay import learner_proof
+    from fixtures.learning_proof import learner_proof
     from oeis_learn import evidence
     from oeis_learn.run import Run
 
@@ -117,7 +98,7 @@ def test_relocated_rotations_continue_from_either_independent_save(stopped_publi
     before = inventory(old.state)
     stage, installed = tmp_path/"stage", tmp_path/"installed"
     args = old.state, old.catalog, installed
-    preview = migration.migrate(*args, stage=stage, layout="parquet")
+    preview = migration.migrate(*args, stage=stage)
     migration.migrate(*args, preview["digest"], stage=stage)
     source = old.state.rename(tmp_path/"offline-source")
     stage.rename(tmp_path/"offline-stage")
@@ -164,5 +145,7 @@ def test_relocated_rotations_continue_from_either_independent_save(stopped_publi
         assert state.RecoveryPoints.digest(resumed.archive.points.root/score["file"]) == score["sha256"]
         assert state.replay(old.catalog, private, ENTRY, generation=1) == replay
     assert proofs[0] == proofs[1]
-    assert inventory(moved/"history"/"epoch-0") == preview["rollback"]["assets"] == before
+    retained = inventory(moved/"history"/"epoch-1")
+    assert retained == preview["rollback"]["assets"]
+    assert retained and retained.items() <= before.items()
     assert inventory(source) == before

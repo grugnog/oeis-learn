@@ -1,6 +1,5 @@
-"""Independent replicas for private stores and installed immutable evidence."""
+"""Pair installed Parquet shards with the frozen SQLite inventory."""
 
-from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
@@ -8,17 +7,13 @@ from pathlib import Path
 import re
 import shutil
 import stat
-import tempfile
 import time
 
-from . import checkpoint_staging
-from . import _native, checkpoint_pages, evidence_store as store, state
-from .migration_io import locked_directory, write_marker
+from . import _native, checkpoint_pages, checkpoint_staging, evidence_store as store
+from .checkpoint_files import digest as file_digest, file_stamp
 from .tested import encode
 
-OWNER = "evidence-saves-v1"
-COMMIT = re.compile(r"([0-9]{16})-([0-9a-f]{64})\.commit")
-OBJECT = re.compile(r"[0-9a-f]{64}\.[01]\.(sqlite|parquet)")
+OBJECT = re.compile(r"[0-9a-f]{64}\.[01]\.parquet")
 
 
 def _paths(root, report, slot):
@@ -31,44 +26,6 @@ def _paths(root, report, slot):
             raise ValueError("invalid evidence object")
         paths[name] = root/target
     return paths
-
-
-def _commits(root, *, writing=False):
-    owner = root/OWNER
-    if root.resolve() != root or (writing and (owner.is_symlink() or not owner.is_file()
-                                               or owner.read_bytes() != encode(dict(domain=store.DOMAIN)))):
-        raise ValueError("unrecognized private evidence saves")
-    return sorted((p for p in root.iterdir() if COMMIT.fullmatch(p.name)), reverse=True)
-
-
-def _newest(root, commits):
-    for marker in commits:
-        try:
-            generation, digest = COMMIT.fullmatch(marker.name).groups()
-            if marker.is_symlink() or not marker.is_file() or marker.stat().st_nlink != 1:
-                continue
-            raw = marker.read_bytes()
-            if sha256(raw).hexdigest() != digest:
-                continue
-            saved = json.loads(raw)
-            if saved["generation"] != int(generation):
-                continue
-            paths = _paths(root, saved["report"], saved["slot"])
-            reader = store.Reader._replica(root, saved["report"], paths)
-        except (FileNotFoundError, ValueError, KeyError, TypeError):
-            continue
-        return marker, saved, paths, reader
-    raise ValueError("no usable evidence save")
-
-
-@contextmanager
-def restore(directory):
-    """Pin the entire chosen inventory until its last read completes."""
-    root = Path(directory).absolute()
-    with locked_directory(root, shared=True):
-        _, saved, _, reader = _newest(root, _commits(root))
-        with reader:
-            yield saved["generation"], reader
 
 
 def _copy(source, paths, report, tmp, *, timing=None):
@@ -90,7 +47,7 @@ def _copy(source, paths, report, tmp, *, timing=None):
         if info and info.st_size == size:
             if metrics is not None:
                 start, before = time.monotonic_ns(), metrics["verified_files"]
-            match = state.RecoveryPoints.digest(path) == digest
+            match = file_digest(path) == digest
             if metrics is not None:
                 metrics["evidence_digest_ns"] += time.monotonic_ns() - start
                 hit = before == metrics["verified_files"]
@@ -104,16 +61,16 @@ def _copy(source, paths, report, tmp, *, timing=None):
         if info and not replaced:
             raise ValueError("unowned conflicting evidence replica")
         part = tmp/"part"
-        origin = source[name][0] if isinstance(source, dict) else source/name
+        origin = source[name][0]
         with origin.open("rb") as src, checkpoint_staging.create(part) as dst:
             shutil.copyfileobj(src, dst)
             checkpoint_pages.claim(part, path, digest)
             dst.flush()
             os.fsync(dst.fileno())
-        if state.RecoveryPoints.digest(part) != digest:
+        if file_digest(part) != digest:
             raise ValueError("changed evidence during save")
         if replaced:
-            if state._stamp(path.lstat()) != replaced:
+            if file_stamp(path.lstat()) != replaced:
                 raise ValueError("changed evidence replica before repair")
         elif path.exists() or path.is_symlink():
             raise ValueError("unexpected evidence replica")
@@ -123,74 +80,6 @@ def _copy(source, paths, report, tmp, *, timing=None):
             metrics["evidence_copy_ns"] += time.monotonic_ns() - start
         copied += size
     return copied, reused
-
-
-def save(source, directory, digest, *, fault=lambda point: None):
-    """Rotate slots. Reuse only immutable files already verified in the destination slot."""
-    root, source = Path(directory).absolute(), Path(source).absolute()
-    if (root.resolve() != root or source.resolve() != source
-            or source.is_relative_to(root) or root.is_relative_to(source)):
-        raise ValueError("invalid evidence save location")
-    with store.Reader(source, digest) as reader:
-        if not root.exists():
-            root.mkdir(mode=0o700)
-            write_marker(root/OWNER, dict(domain=store.DOMAIN))
-            state.fsync_directory(root)
-            state.fsync_directory(root.parent)
-        with locked_directory(root), state.verified_files(), tempfile.TemporaryDirectory(dir=root) as tmp:
-            tmp = Path(tmp)
-            commits = _commits(root, writing=True)
-            keep = set()
-            generation, slot = 1, 0
-            if commits:
-                generation = int(COMMIT.fullmatch(commits[0].name)[1])+1
-                previous, saved, paths, last = _newest(root, commits)
-                with last:
-                    slot = 1-saved["slot"]
-                    keep.update([previous, *paths.values()])
-            report = reader.report
-            paths = _paths(root, report, slot)
-            copied, reused = _copy(source, paths, report, tmp)
-            state.fsync_directory(root)
-            fault("copied")
-            with store.Reader._replica(root, report, paths):
-                pass
-            record = dict(generation=generation, slot=slot, report=report)
-            write_marker(tmp/"seal", record)
-            key = sha256(encode(record)).hexdigest()
-            marker = root/f"{generation:016d}-{key}.commit"
-            checkpoint_pages.claim(tmp/"seal", marker, key)
-            fault("before_install")
-            os.replace(tmp/"seal", marker)
-            state.fsync_directory(root)
-            fault("installed")
-            result = dict(generation=generation, slot=slot, copied=copied, reused=reused,
-                          marker_bytes=marker.stat().st_size)
-            # A missing or invalid inventory can never authorize reclamation.
-            # Finish the entire walk before the first destructive operation.
-            keep.update(paths.values())
-            try:
-                if _commits(root, writing=True) != [marker, *commits]:
-                    return result
-                for item in [marker, *commits]:
-                    with _newest(root, [item])[-1]:
-                        pass
-                retire = {old: checkpoint_pages.owned(old) for old in commits if old not in keep}
-                if not all(retire.values()):
-                    return result
-                obsolete = {part: stamp for part in root.iterdir() if part not in keep and OBJECT.fullmatch(part.name)
-                            and (stamp := checkpoint_pages.owned(part))}
-            except (OSError, ValueError):
-                return result
-            fault("before_retire")
-            for old, stamp in retire.items():
-                checkpoint_pages.remove_owned(old, stamp)
-            state.fsync_directory(root)
-            fault("retired")
-            for part, stamp in obsolete.items():
-                checkpoint_pages.remove_owned(part, stamp)
-            state.fsync_directory(root)
-            return result
 
 
 def imported_seal(db, bounds=None):
@@ -225,7 +114,7 @@ def _manifest(db):
     raw, = saved
     report = json.loads(raw)
     domain, pins, layout, complete = session
-    if (domain != store.DOMAIN or layout not in ("parquet", "sqlite") or complete != 1
+    if (domain != store.DOMAIN or layout != store.LAYOUT or complete != 1
             or layout != report["layout"] or sha256(pins).hexdigest() != report["pins"]
             or encode(report) != raw):
         raise ValueError("inconsistent installed evidence inventory")
@@ -273,7 +162,7 @@ def recheck(reader, dependencies=None):
         if info.st_nlink != 1 or stamp(info) != expected:
             raise ValueError("changed evidence inventory during verification")
         if dependencies is not None:
-            dependencies[path] = state._stamp(info)
+            dependencies[path] = file_stamp(info)
 
 
 def open_installed(db, root, record, *, inventories=None, timing=None):

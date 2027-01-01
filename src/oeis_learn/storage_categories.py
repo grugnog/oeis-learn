@@ -3,12 +3,6 @@
 
 def storage_category(role, parts):
     """Assign one owner to each file. Keep the cheap HIP time series separate."""
-    if role == "trial":
-        # The installed sizing pilot uses private temporary parents for the
-        # stage and NEW. Preserve the source, catalog and scratch separately.
-        if len(parts) >= 3 and parts[1] in {"source", "catalog", "stage", "installed"}:
-            return storage_category("state" if parts[1] == "installed" else parts[1], parts[2:])
-        return "scratch" if parts[0] == "scratch" else "residual"
     first, name = parts[0], parts[-1]
     if role != "state":
         return role

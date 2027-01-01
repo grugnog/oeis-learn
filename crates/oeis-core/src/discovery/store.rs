@@ -292,10 +292,6 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    pub(crate) fn immutable(path: &std::path::Path) -> PyResult<Connection> {
-        recovery::open_reader(path, true)
-    }
-
     fn check_thread(&self) -> PyResult<()> {
         if thread::current().id() != self.owner {
             return Err(ProgrammingError::new_err(
@@ -581,10 +577,6 @@ impl Store {
         self.with_db(|db| super::active::tables(db).map_err(sqlite_error))
     }
 
-    fn storage_layout(&self) -> PyResult<(bool, bool)> {
-        self.with_db(|db| recovery::layout(db).map_err(sqlite_error))
-    }
-
     fn initialize_work(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| self.with_db(recovery::initialize_work))
     }
@@ -686,6 +678,7 @@ impl Store {
             }
             let mut pending = self.destination.lock().unwrap();
             source.with_db(|db| {
+                recovery::require_layout(db)?;
                 if let Some(path) = pending.as_ref() {
                     let installed = recovery::install(db, path)?;
                     super::active::register(&installed, Arc::clone(&self.offer_checks))

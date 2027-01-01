@@ -1,40 +1,32 @@
-"""Stopped input assets and the format-6 reader used by both migration paths.
+"""Read and authenticate the stopped source for an activation."""
 
-The coordinator owns the stopped lock and the lifetime of all open files.
-The source records their identities so they can be checked again before publication.
-"""
-
-import hashlib
-import json
-import sqlite3
-from contextlib import closing
+import os
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
-from functools import lru_cache
-from itertools import chain
 from pathlib import Path
 
 import torch
 
-from . import _native, archive_reader, format6, matching, publication, state
+from . import _native, archive_reader, checkpoint_pages, learning, matching, novelty, publication, state
+from .checkpoint_files import verified_files
+from .migration_io import locked_directory
 
 
 @dataclass
 class Source:
     root: Path
-    db: sqlite3.Connection | _native.Store
+    db: _native.Store
     receipt: dict
     bundle: dict
     summary: dict
     assets: dict
-    history: sqlite3.Connection | _native.Store | None = None
-    publisher: publication.Publisher | None = None
+    publisher: publication.Publisher
     visible: object | None = None
     previous: object | None = None
     previous_root: Path | None = None
     evidence: object | None = None
     reporting: dict | None = None
     converted: dict | None = None
-    loop_probes: dict | None = None
     stamps: dict | None = None
     configuration: dict | None = None
     lock: object | None = None
@@ -44,32 +36,16 @@ class Source:
 
     @property
     def staged_source(self):
-        return not self.publisher or self.evidence is not None or bool(self.receipt.get("initial_current"))
+        return self.evidence is not None or bool(self.receipt.get("initial_current"))
 
 
-def _asset(source, relative, progress=None, *, verified=None):
+def _asset(source, relative):
     path = source.root / relative
     if (path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1
             or not path.is_relative_to(source.root)):
         raise ValueError(f"redirected source asset {relative}")
     stamp = matching._stamp(path)
-    if verified is not None:
-        if stamp != verified[0]:
-            raise ValueError("changed stopped source checkpoint after load")
-        source.assets[str(relative)] = verified[1]
-    elif progress and progress.enabled:
-        total = path.stat().st_size
-        progress.begin("authenticate_archive", total_bytes=total)
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            while chunk := stream.read(1 << 20):
-                digest.update(chunk)
-                progress.update(stream.tell(), total, unit="bytes")
-            progress.update(stream.tell(), total, unit="bytes", final=True)
-        source.assets[str(relative)] = digest.hexdigest()
-        progress.begin("validate_membership")
-    else:
-        source.assets[str(relative)] = state.RecoveryPoints.digest(path)
+    source.assets[str(relative)] = state.RecoveryPoints.digest(path)
     if stamp != matching._stamp(path):
         raise ValueError("stopped source changed while hashing")
     if source.stamps is None:
@@ -79,176 +55,208 @@ def _asset(source, relative, progress=None, *, verified=None):
     return path
 
 
-def _format6(root, stack, progress=None, *, approved=None):
-    initial = matching._stamp(root/"archive.sqlite")
-    db = stack.enter_context(closing(archive_reader.immutable_image(root / "archive.sqlite")))
-    receipt, summary, filename = format6.publication(db)
-    generation = receipt["generation"]
-    count, maximum = db.execute("SELECT count(*),max(id) FROM generations").fetchone()
-    if count != maximum or count != generation or filename != f"generation-{generation:08d}.pt":
-        raise ValueError("incomplete format-6 save, restore it with its producing revision first")
+def current(root, stack, progress=None):
+    points = state.RecoveryPoints(root)
+    # An activation cannot use an older fallback. Authenticate the head
+    # marker and budget any range expansion before opening even a reader.
+    markers = points._records()
+    if not markers:
+        raise ValueError("no valid recovery point")
+    stack.enter_context(checkpoint_pages.pin(points.root))
+    head = points._marker(markers[0])
+    if (points._watermark() or 0) > head["generation"]:
+        raise ValueError("advanced recovery watermark has no matching latest generation")
     if progress and progress.guard:
-        progress.guard.protect(python_temp=(root / filename).stat().st_size)
-        progress.guard.check("source_load", {"python_temp": (root / filename).stat().st_size})
-    verified = matching._stamp(root / filename), receipt["checkpoint_digest"]
-    bundle = format6.load_checkpoint(root / filename, receipt["checkpoint_digest"])
-    source = Source(root, db, dict(receipt, archive_format=6, epoch=0), bundle, summary, {})
-    _asset(source, "archive.sqlite", progress)
-    _asset(source, "writer.lock")
-    _asset(source, filename, verified=verified)
-    if source.stamps["archive.sqlite"][0] != initial:
-        raise ValueError("changed stopped source archive during initial read")
-    membership, = db.execute("SELECT membership FROM generations WHERE id=?", (generation,)).fetchone()
-    if (bundle.get("format") != format6.FORMAT or bundle.get("archive_format") != 6
-            or bundle.get("generation") != generation or bundle.get("revision") != receipt["catalog_revision"]
-            or bundle.get("withdrawal") or bundle.get("rebuild_inventory") or summary.get("rebuild_inventory")
-            or summary["qualification_policy"] != format6.POLICY
-            or sum(bundle["best_visible"].values()) != summary["visible_terms_matched"]
-            or any(bundle.get(key) != summary.get(key) for key in ("clean_source", "rebuild_source"))):
-        raise ValueError("incompatible format-6 checkpoint or summary")
-    # Apply never takes logical assertions from an arbitrary checkpoint.
-    # The operator-approved digest binds the old bytes, the build, and the
-    # results of the full native checks. A different byte voids this proof.
-    if approved is not None:
-        if (approved["source"]["archive_format"] != 6
-                or approved["rollback"]["state"] != str(root)
-                or approved["source"]["generation"] != generation
-                or any(approved["rollback"]["assets"].get(k) != v for k, v in source.assets.items())):
-            raise ValueError("stale approved source or checkpoint digest")
-        if progress:
-            progress.begin("authenticated_approved_cut")
-    else:
-        format6.validate_members(db, generation)
-        manifest = db.execute("SELECT digest FROM qualification_manifests WHERE generation=?", (generation,)).fetchone()
-        if membership != bundle["membership_digest"] or manifest != (bundle["qualification_membership"],):
-            raise ValueError("incompatible saved discovery or qualification membership")
-        if not summary.get("training_seal"):
-            raise ValueError("missing format-6 training seal")
-        if progress:
-            progress.begin("validate_training")
-        # Hand over the immutable archive while retaining the stopped writer lock.
-        db.close()
-        archive_reader.standalone(root/"archive.sqlite")
-        rows, order = _native.legacy_seals(root/"archive.sqlite", generation, manifests=True)
-        if order != bundle.get("admission_order"):
-            raise ValueError("changed qualification admission order")
-        seal = hashlib.sha256(f'{format6.TRAINING_VERSION}/{receipt["checkpoint_digest"]}/{rows}'.encode())
-        if seal.hexdigest() != summary["training_seal"]:
-            raise ValueError("changed training seal")
-        source.db = db = stack.enter_context(closing(archive_reader.immutable_image(root/"archive.sqlite")))
-        fields = format6.validate_counters(db, summary, bundle.get("training_snapshot"))
-        if fields is not None:
-            source.receipt["verified_fields"] = fields
-    if approved is not None and "verified_fields" in approved["source"]:
-        source.receipt["verified_fields"] = approved["source"]["verified_fields"]
-    _scoring_assets(source, progress)
-    lineage = Path("history/lineage.sqlite")
-    source.stamps[str(lineage)] = None
-    if (root / lineage).exists():
-        source.history = stack.enter_context(closing(archive_reader.immutable_image(_asset(source, lineage))))
-    if progress:
-        progress.begin("validate_loop_winners")
-    source.loop_probes = format6.loop_inventory(db, bundle)
+        image = points.work_path(head)
+        plain = "ranges" not in head and image.is_file()
+        size = checkpoint_pages.image_size(image, header=head.get("ranges"))
+        # SQLite owns the temporary restore database. Compressed ranges
+        # also materialize a Python temporary image for the duration of restore.
+        progress.guard.protect(temp=size, python_temp=0 if plain else size)
+        progress.guard.check("current_restore", dict(temp=2*size, python_temp=0 if plain else size))
+    db = stack.enter_context(closing(_native.Store("")))
+    config = head["inputs"]["configuration"]
+    try:
+        recovered, saved, rejected = points.restore(db, config, generation=head["generation"])
+    except state.NoValidRecoveryPoint as error:
+        # Never try an older publication during activation. Its recovery size
+        # and inputs have not passed this head's preflight.
+        raise ValueError(f"recover the damaged current save before activating a new epoch ({error})") from error
+    row = head
+    if rejected or recovered != row:
+        raise ValueError("recover the damaged current save before activating a new epoch")
+    epoch, = db.execute("SELECT epoch FROM discovery_epoch").fetchone()
+    publisher = publication.Publisher(db, config["snapshot"], epoch=epoch)
+    # restore() verifies the closed image and roots before copying it into
+    # this private connection. Reuse that proof only for this stopped read.
+    summary = saved["summary"]
+    receipt = dict(generation=row["generation"], checkpoint_digest=row["learner"], epoch=epoch,
+                   archive_format="current", snapshot=config["snapshot"],
+                   **{k: summary.get(k) for k in ("catalog_revision", "run_id", "model_version", "source_revision")})
+    source = Source(root, db, receipt, saved["bundle"], summary, {}, publisher=publisher, evidence=points.evidence, configuration=config)
+    source.restored_head = row
+    source.template_proof = points._template_proof
+    source.template_census = points._template_census
+    # A fresh current run has no imported history. Never treat a damaged
+    # installation as such an origin.
+    if (points.evidence is None and epoch == 1 and not has(db, "historical_audits")
+            and not any(os.path.lexists(root/name) for name in ("migration.json", "installation.json", "history"))):
+        receipt["initial_current"] = True
+    if points.evidence is not None:
+        stack.enter_context(points.evidence)
+        for path, *_ in points.evidence.groups.files.values():
+            _asset(source, path.relative_to(root))
+    directory = root / "prompts"
+    if (directory / "projection.json").exists():
+        manifest = matching.read_projection(directory, expected=config["snapshot"])
+        ranges = config["visible"]
+        if ranges["projection"] != manifest["visible"]:
+            raise ValueError("wrong predecessor projection")
+        if (directory / ranges["digest"]).is_file():
+            path = stack.enter_context(matching.open_ranges(directory, ranges))
+            source.visible = _native.CatalogIndex(path, ranges["digest"])
+    for name in (points.learner_path(row).name, points._records()[0].name):
+        _asset(source, Path("recovery") / name)
+    for path in points.work_paths(row):
+        _asset(source, path.relative_to(root))
+    source.stamps["requests.sqlite"] = None
+    if (root / "requests.sqlite").exists():
+        with closing(archive_reader.immutable_image(_asset(source, "requests.sqlite"))) as inbox:
+            # The command inbox is durable independently of the publisher.
+            # Compare against the *saved* job states, never a live report.
+            jobs = dict(db.execute("SELECT id,state FROM review_jobs")) if has(db, "review_jobs") else {}
+            automatic = inbox.execute("SELECT requested FROM requests WHERE id=?",
+                                      ("follow-" + config["snapshot"],)).fetchone()
+            if automatic == ("canceled",) and "maintenance" in summary:
+                summary["maintenance"] = dict(summary["maintenance"], mode="off")
+            waiting = 0
+            for job, mode in inbox.execute("SELECT id,requested FROM requests WHERE requested!='canceled'"):
+                if jobs.get(job) == "complete" or job == "original-rechecks":
+                    continue
+                if (job == "follow-" + config["snapshot"] and mode == "running"
+                        and summary.get("maintenance", {}).get("mode") == "follow"):
+                    # The saved operator setting subscribes to the activated epoch.
+                    continue
+                waiting += 1
+            receipt["outstanding_requests"] = waiting
     return source
 
 
-def _scoring_assets(source, progress):
-    """Keep a compact model per generation, or its authenticated bundle when export failed."""
-    db, root, head = source.db, source.root, source.receipt["generation"]
-    scoring = {}
-    previous = -1
-    for n in range(1, head+1):
-        # A bounded rehearsal cut has only one learner. Empty earlier slots
-        # represent movement of the admission clock, not published checkpoints.
-        if (source.summary.get("source_revision") == "diagnostic"
-                and db.execute("SELECT bundle,digest,summary,counts FROM generations WHERE id=?", (n,)).fetchone()
-                == (None, None, None, None)):
-            scoring[str(n)] = None
-            continue
-        receipt, status, filename = format6.publication(db, n)
-        if (filename != f"generation-{n:08d}.pt" or receipt["run_id"] != source.receipt["run_id"]
-                or receipt["model_version"] < previous or status["qualification_policy"] != format6.POLICY):
-            raise ValueError(f"inconsistent format-6 publication {n}")
-        previous = receipt["model_version"]
-        model = f"model-{n:08d}.pt"
-        source.stamps.setdefault(model, None)
-        if (root/model).exists() or (root/model).is_symlink():
-            archived = torch.load(_asset(source, model), weights_only=True, map_location="cpu")
-            state.check_model_receipt(archived, receipt, status.get("compact_weights_sha256"))
-            scoring[str(n)] = model
-        elif n == head:
-            scoring[str(n)] = filename
-        elif (root/filename).exists() or (root/filename).is_symlink():
-            _asset(source, filename)
-            if source.assets[filename] != receipt["checkpoint_digest"]:
-                raise ValueError(f"older scoring bundle digest mismatch at generation {n}")
-            scoring[str(n)] = filename
-        else:
-            scoring[str(n)] = None
-            source.stamps.setdefault(filename, None)
+def installed_assets(source, *, verify):
+    """Acquire portable dependencies from a single pinned reader graph."""
+    from .recovery_inventory import Purpose, walk
+    points = state.RecoveryPoints(source.root)
+    cut = walk(points, Purpose.INSTALL if verify else Purpose.COST, epoch=source.receipt["epoch"],
+               restored_head=source.restored_head)
+    if source.receipt.get("initial_current"):
+        source.stamps["migration.json"] = None
+    elif cut.approval is None and "migration.json" not in {p.name for p in cut.paths}:
+        raise ValueError("missing predecessor migration receipt")
+    for path in sorted(cut.paths):
+        relative = path.relative_to(source.root)
+        if str(relative) not in source.assets:
+            _asset(source, relative)
+        if path in cut.expected and source.assets[str(relative)] != cut.expected[path]:
+            raise ValueError("changed retained predecessor asset")
+
+
+@contextmanager
+def read(root, progress=None, *, template_count=None):
+    archive_reader.require_current(root)
+    with archive_reader.stopped(root) as lock, ExitStack() as stack:
+        # Mailbox writers take the compatible shared directory lock even
+        # when this stopped epoch does not yet have a requests database.
+        stack.enter_context(locked_directory(root))
+        stack.enter_context(verified_files())
+        source = current(root, stack, progress)
+        source.lock = lock
+        unchanged(source)
         if progress:
-            progress.update(n, head, unit="generations")
-    source.receipt["scoring"] = scoring
+            progress.begin("validate_references")
+        if source.db.execute("PRAGMA foreign_key_check").fetchone():
+            raise ValueError("broken archived reference")
+        saved = source.bundle["learner"]
+        digest = learning.compact_weights_digest(saved)
+        if (saved["version"] != source.summary["model_version"]
+                or source.summary.get("compact_weights_sha256", digest) != digest):
+            raise ValueError("incompatible model receipt")
+        source.receipt["compact_weights_sha256"] = digest
+        with torch.random.fork_rng(devices=[]):
+            learning.Learner(torch.device("cpu")).restore(saved, trained=bool(source.summary["model_version"]
+                                                                             and source.summary["sequences_solved"]))
+        saved = source.bundle["random_proposals"]
+        observer = novelty.Novelty.restore(saved, source.summary.get("random_proposals"))
+        if observer.variety is None:
+            if progress:
+                progress.begin("validate_templates")
+            seed = _native.TemplateVariety(observer.period) if template_count else None
+            generation = source.receipt["generation"]
+            census = None
+            if seed is not None or novelty.verified_membership(
+                source.template_proof, source.db, generation, observer.saved_membership
+            ) is None:
+                _, census = novelty.verify_migration_templates(saved, source.db, generation, seed=seed)
+            source.template_proof = None
+            if census is not None:
+                source.template_census = (source.db, generation, novelty.template_cut(source.db), census)
+            if seed is not None:
+                observer.variety = seed
+                source.converted = observer.snapshot()
+                if (source.converted["counts"] != saved["counts"]
+                        or source.converted["history"] != saved["history"]):
+                    raise ValueError("template conversion changed the retained draw sample")
+        if observer.variety is not None:
+            source.reporting = dict(
+                version=1, requested=template_count, source=saved.get("template_method", "exact"),
+                target=novelty.ESTIMATOR, period=observer.period,
+                baseline_count=saved.get("template_count"), baseline_digest=saved.get("template_digest"),
+                source_state=novelty.reporting_digest(saved),
+                target_state=novelty.reporting_digest(source.converted or saved),
+                validation=novelty.estimate_metadata(observer.period)["validation"],
+                limit="No membership lookup for subsequent draws. Roll back with the original save and build.")
+
+        unchanged(source)
+        yield source
 
 
-def _legacy_records(source, pages, batch_size, *, members=0):
-    generation, revision = source.receipt["generation"], source.receipt["catalog_revision"]
-    reader = format6.DirectReader(source.db, revision)
-    # Identical fitted programs recur across recipients. Only a successful
-    # reconstruction of these exact inputs can be reused within this pass.
-    @lru_cache(maxsize=128)
-    def validated(structure, assignment, wasm, literals):
-        _native.validate_frozen(structure, assignment, wasm, literals)
-        return json.loads(_native.tokens(structure))
+def has(db, name):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone() is not None
 
-    if pages is None:
-        rows = source.db.execute(format6.DIRECT_EVENTS, (generation, revision, generation))
-    while True:
-        if pages is None:
-            batch, objects = rows.fetchmany(batch_size), None
-        else:
-            batch, objects = pages.advance(batch_size, 16 << 20)
-        if not batch:
-            break
-        reader.prefetch(batch, resolved=objects)
-        for row in batch:
-            identity, gen, entry, representative, _, rule, _, wasm_id = row[:8]
-            structure, payload = reader.read(row)
-            members += representative
-            wasm, assignment = reader.raw[wasm_id], payload["assignment"]
-            # The exported JSON array needs at least a digit and a
-            # delimiter per byte, even if the whole module is zero.
-            if len(wasm) > _native.EVIDENCE_BYTES // 2:
-                raise ValueError("archived executable exceeds evidence budget")
-            rules, guest, guest_id = reader.assets(rule)
-            literals = payload["literals"]
-            if (type(assignment) is not list or type(literals) is not list
-                    or not all(type(x) is str for x in chain(assignment, literals))):
-                raise ValueError("invalid archived assignment or literals")
-            # Oversized programs still validate, without pinning their bytes
-            # for the lifetime of the source cursor.
-            if len(wasm) + len(structure) + sum(map(len, chain(assignment, literals))) <= 64 << 10:
-                tokens = validated(structure, tuple(assignment), wasm, tuple(literals))
-            else:
-                _native.validate_frozen(structure, assignment, wasm, literals)
-                tokens = json.loads(_native.tokens(structure))
-            if tokens != payload["target"]:
-                raise ValueError("incompatible archived target")
-            binding = dict(structure=structure, assignment=assignment, executable=dict(
-                wasm=list(wasm), rules=rules, literals=payload["literals"]))
-            try:
-                history = format6.expand(payload.get("rewrite"), source.history)
-            except format6.HistoryUnavailable:
-                history = None
-            data = dict(binding=binding, history=history, prompt=payload["prompt"],
-                        qualification=payload["qualification"], rule=rule,
-                        attempt=payload.get("attempt"), origin=payload.get("origin"),
-                        guest_sha256=guest_id)
-            if "model_version" in payload:
-                data["model_version"] = payload["model_version"]
-            yield ((identity, gen, entry, representative), data, guest, False), row[4]
-    if pages is not None and pages.finish()[1] != members:
-        raise ValueError("inconsistent native representative count")
-    if (members != source.summary["verified_structures"]
-            or (members,) != source.db.execute("SELECT count(*) FROM discovery_members").fetchone()):
-        raise ValueError("unreconciled archived representatives")
+
+def predecessor(source, supplied, destination):
+    """A recorded path is a hint. Authenticate it against the saved epoch."""
+    reference = supplied or source.summary.get("catalog_reference")
+    basis = "explicit" if supplied else "saved_reference"
+    if not reference:
+        return
+    root = Path(reference).resolve()
+    if destination.is_relative_to(root) or root.is_relative_to(destination):
+        raise ValueError("migration destination overlaps predecessor catalog")
+    try:
+        matching._inputs(root)
+        reader = _native.CatalogReader(str(root))
+        if reader.revision != source.receipt["catalog_revision"]:
+            raise ValueError("wrong predecessor catalog revision")
+        inventory = matching._digest(root / "inventory.sqlite")
+        snapshot = matching.read_projection(source.root / "prompts", expected=source.receipt["snapshot"])
+        objects = matching._digest(root / "result.json") if (root / "result.json").exists() else None
+        if inventory != snapshot["inventory"] or objects != snapshot["objects"]:
+            raise ValueError("wrong predecessor catalog identity")
+    except (OSError, ValueError):
+        if supplied is not None:
+            raise
+        source.receipt["predecessor_catalog"] = dict(basis="unresolved_reference")
+        return
+    source.previous = reader
+    source.previous_root = root
+    source.receipt["predecessor_catalog"] = dict(revision=reader.revision, inventory=inventory, basis=basis)
+
+
+def unchanged(source):
+    if source.lock:
+        archive_reader.check_stopped(source.root, lock=source.lock)
+    for name, pin in source.stamps.items():
+        path = source.root/name
+        current = (matching._stamp(path), source.assets.get(name)) if path.exists() else None
+        if path.is_symlink() or path.resolve() != path or current != pin:
+            raise ValueError(f"changed stopped source asset: {name}")

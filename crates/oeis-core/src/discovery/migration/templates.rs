@@ -1,7 +1,7 @@
 //! A private migration cursor. Nothing about this order is a reporting
 //! promise. The existing learner commitment and optional seed are verified
 //! independently on the authenticated source before this transfer starts.
-use super::{sqlite_error, Store};
+use crate::discovery::store::{sqlite_error, Store};
 use crate::{
     discovery::variety::{canonical, Exact},
     training_seal::hash_cell,
@@ -64,7 +64,6 @@ enum Cursor {
     // Advance by physical occurrence to ensure even those duplicates reach
     // the unique constraint, including across a durable range boundary.
     Row(Option<i64>),
-    Exact(Option<(String, String)>),
     Compact(i64, Value),
 }
 
@@ -74,11 +73,6 @@ impl Cursor {
             Self::Row(after) => ("SELECT rowid,digest,period,generation FROM proposal_templates
                 WHERE rowid>=?1 AND generation<=?3 ORDER BY rowid LIMIT ?4",
                 Value::Integer(after.map_or(i64::MIN, |n| n.saturating_add(1))), Value::Null),
-            Self::Exact(None) => ("SELECT period,digest,period,generation FROM proposal_templates
-                WHERE generation<=?3 ORDER BY period,digest LIMIT ?4", Value::Null, Value::Null),
-            Self::Exact(Some((period, key))) => ("SELECT period,digest,period,generation FROM proposal_templates
-                WHERE (period,digest)>(?1,?2) AND generation<=?3 ORDER BY period,digest LIMIT ?4",
-                Value::Text(period.clone()), Value::Text(key.clone())),
             Self::Compact(period, key) => ("SELECT k.period,k.key,p.name,k.source_generation
                 FROM template_keys k LEFT JOIN template_periods p ON p.id=k.period
                 WHERE (k.period,k.key)>(?1,?2) AND k.generation<=?3 ORDER BY k.period,k.key LIMIT ?4",
@@ -112,16 +106,6 @@ impl TemplateRanges {
                 // INTEGER sorts before both allowed key classes. Include
                 // even a period at the smallest signed SQLite rowid.
                 Ok(Cursor::Compact(i64::MIN, Value::Integer(0)))
-            } else if db
-                .query_row(
-                    "SELECT wr FROM pragma_table_list WHERE schema='main'
-                AND name='proposal_templates'",
-                    [],
-                    |r| r.get::<_, bool>(0),
-                )
-                .map_err(sqlite_error)?
-            {
-                Ok(Cursor::Exact(None))
             } else {
                 Ok(Cursor::Row(None))
             }
@@ -169,12 +153,6 @@ impl TemplateRanges {
                     size += bytes;
                     match &mut self.cursor {
                         Cursor::Row(after) => *after = Some(row.get(0).map_err(sqlite_error)?),
-                        Cursor::Exact(after) => {
-                            *after = Some((
-                                period.to_owned(),
-                                key.as_str().map_err(|_| invalid())?.to_owned(),
-                            ))
-                        }
                         Cursor::Compact(after, value) => {
                             *after = row.get(0).map_err(sqlite_error)?;
                             *value = row.get(1).map_err(sqlite_error)?;

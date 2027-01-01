@@ -14,7 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from oeis_learn import checkpoint_pages as pages, repack, review, state
+from oeis_learn import checkpoint_cleanup, checkpoint_pages as pages, repack, review, state
 from oeis_learn.evaluation import CurrentArchive
 
 ENTRY = "A000001"
@@ -61,13 +61,12 @@ def test_repack_opens_and_budgets_each_review_cut_once(catalog, tmp_path, monkey
 
 
 def test_cold_metadata_opens_no_external_payload_or_transition_scan(stopped_publication, tmp_path):
-    pytest.importorskip("pyarrow.parquet")
     from oeis_learn import migration
 
     old = stopped_publication
     path, stage = tmp_path / "state", tmp_path / "approved"
     args = old.state, old.catalog, path
-    report = migration.migrate(*args, stage=stage, layout="parquet", rows=1, shard_groups=1)
+    report = migration.migrate(*args, stage=stage, rows=1, shard_groups=1)
     migration.migrate(*args, report["digest"], stage=stage)
     with CurrentArchive(old.catalog, path) as live:
         review.checkpoint(live)
@@ -182,8 +181,9 @@ def test_only_owned_interrupted_recovery_files_are_reclaimed(catalog, tmp_path, 
             with pytest.raises(InterruptedError):
                 pages.archive(work, retire=False)
     for slot in (0, 1):
-        for suffix in ("parquet", "sqlite"):
-            _owned(points.root / f"{key}.{slot}.{suffix}", data)
+        _owned(points.root / f"{key}.{slot}.parquet", data)
+    # The retired pilot's file names grant no authority in an installed cut.
+    retired = _owned(points.root / f"{'b'*64}.0.sqlite", data)
     unknown = points.root / f"{'c'*64}.0.parquet"
     unknown.write_bytes(b"operator")
     foreign = folder / (".archive-" + "f"*64)
@@ -198,6 +198,7 @@ def test_only_owned_interrupted_recovery_files_are_reclaimed(catalog, tmp_path, 
     assert not [p for p in points.root.rglob("*") if key in p.name]
     assert all(p.is_file() for p in assets) and points.history() == history
     assert points.cleanup() == 0
+    assert retired.read_bytes() == data
     assert unknown.read_bytes() == b"operator" and (foreign / "archive.pack").read_bytes() == b"unowned"
 
 
@@ -219,7 +220,7 @@ def test_cleanup_limits_dependency_probes_and_detects_mid_batch_damage(catalog, 
     assert report["status"] == "deferred" and report["removed_files"] == 1
     assert sum(p.exists() for p in paths) == total - 1
     newest.write_bytes(original)
-    monkeypatch.setattr(state, "ORPHAN_BATCH", 4)
+    monkeypatch.setattr(checkpoint_cleanup, "ORPHAN_BATCH", 4)
     remaining = total - 1
     while remaining:
         report = points.cleanup_report(apply=True)
@@ -251,7 +252,7 @@ def test_cleanup_dependency_probes_are_independent_of_backlog(catalog, tmp_path,
 
     monkeypatch.setattr(recovery_inventory, "walk", inventory)
     monkeypatch.setattr(Path, "lstat", count)
-    monkeypatch.setattr(state, "ORPHAN_BATCH", 4)
+    monkeypatch.setattr(checkpoint_cleanup, "ORPHAN_BATCH", 4)
     counts = []
     for added in (8, 64):
         for n in range(added):
@@ -298,7 +299,7 @@ def test_stage_and_apply_copy_without_image_sized_wal(stopped_publication, tmp_p
     monkeypatch.setattr(migration_finish, "finish", finished)
     monkeypatch.setattr(migration_stage, "restore", applied)
     monkeypatch.setattr(migration, "_publish_pair", published)
-    preview = migration.migrate(*args, stage=stage, layout="sqlite")
+    preview = migration.migrate(*args, stage=stage)
     result = migration.migrate(*args, preview["digest"], stage=stage)
     assert result["reconciled"] == preview["expected"]
     assert [name for name, _, _ in phases] == ["final_copy", "restore_copy", "publish"]
@@ -516,7 +517,7 @@ def test_synchronous_marker_rechecks_capture(catalog, tmp_path, fault):
                 new.write_bytes(path.read_bytes())
                 new.replace(path)
 
-        points.range_fault = change
+        points.checkpoint_fault = change
         with pytest.raises(ValueError, match="changed"):
             run.save()
         assert len(points._records(refresh=True)) == 1 + (fault == "competing")
@@ -630,3 +631,28 @@ def test_sweep_failure_cancels_capture_and_releases_both_locks(catalog, tmp_path
         assert pending.future.done() and not pending.marker.exists()
     with CurrentArchive(source, path) as replacement:
         assert replacement.generation == 1
+
+
+def test_digest_reuse_rechecks_replaced_inode_and_changed_content(tmp_path):
+    from oeis_learn.checkpoint_files import digest, verified_files
+    from oeis_learn.timing import CoordinatorTiming
+
+    timer = CoordinatorTiming(True)
+    learner = tmp_path / "learner"
+    learner.write_bytes(b"captured learner")
+    receipts = {}
+    for _ in range(2):
+        with verified_files(timing=timer, previous=receipts):
+            assert digest(learner) == hashlib.sha256(b"captured learner").hexdigest()
+    assert timer.counters["verified_files"] == 1
+    assert timer.counters["reused_verified_file_bytes"] == learner.stat().st_size
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(learner.read_bytes())
+    replacement.replace(learner)
+    with verified_files(timing=timer, previous=receipts):
+        assert digest(learner) == hashlib.sha256(b"captured learner").hexdigest()
+    assert timer.counters["verified_files"] == 2
+    learner.write_bytes(b"modified learner")
+    with verified_files(timing=timer, previous=receipts):
+        assert digest(learner) == hashlib.sha256(b"modified learner").hexdigest()
+    assert timer.counters["verified_files"] == 3

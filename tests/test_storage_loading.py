@@ -1,13 +1,15 @@
-"""Count reference reads independently from the proposed compact reader."""
+"""Selective reads and independent source comparisons on installed-format shards."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
+import json
 from random import Random
 
 import pytest
 
 from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
-from fixtures.storage_replay import donor_program
-from oeis_learn import _native, publication
+from oeis_learn import _native, evidence_parquet, evidence_store as store, migration, publication
+from oeis_learn import migration_source
+from oeis_learn.tested import encode
 
 
 def counted(db, action):
@@ -63,6 +65,18 @@ def test_random_receipts_and_donors_follow_supplier_changes(catalog, tmp_path):
             view.donor(LONG, IDENTITY)
 
 
+def donor_program(number):
+    """Distinct grammar-compatible structures returning the index on this cut."""
+    if not 0 <= number < 2**16:
+        raise ValueError("structure outside fixture range")
+    # Constant-only trees can disappear under the normal rewrite policy.
+    term = "(add $index (int 1))"
+    for bit in f"{number:016b}":
+        op = "mul" if bit == "1" else "add"
+        term = f"({op} $index {term})"
+    return f"(program (return (select (lt $index (int 0)) {term} $index)))"
+
+
 def test_ten_thousand_same_entry_structures_keep_order_and_counted_point_reads(catalog, tmp_path):
     # Projection-only stress fixture. Reuse a checked source and eligibility
     # result. Full executable verification belongs to the real reader trials.
@@ -115,50 +129,55 @@ def test_ten_thousand_same_entry_structures_keep_order_and_counted_point_reads(c
             view.donor(SHORT, keys[-1])
 
 
-@pytest.mark.parametrize("layout", ["inline", "shared"])
-def test_retired_study_layout_cannot_create_or_resume(tmp_path, stopped_publication, layout):
-    from oeis_learn import evidence_store as store
-
-    old = stopped_publication
-    path = tmp_path / "private"
-    with pytest.raises(ValueError, match="layout"):
-        store.prepare(old.state, old.catalog, path, layout=layout)
-    assert not path.exists()
-    path.mkdir()
-    index = path / store.INDEX
-    index.write_bytes(b"existing study")
-    with pytest.raises(ValueError, match="layout"):
-        store.prepare(old.state, old.catalog, path, layout=layout, resume=True)
-    assert list(path.iterdir()) == [index] and index.read_bytes() == b"existing study"
+@contextmanager
+def _staged(old, root, *, rows, shard_groups=2):
+    pytest.importorskip("pyarrow.parquet")
+    stage = root/"preview"
+    report = migration.migrate(old.state, old.catalog, root/"destination", stage=stage,
+                               rows=rows, shard_groups=shard_groups)
+    with (closing(_native.Store(stage/"work.sqlite")) as db,
+          store.Reader.embedded(db, stage/"shards", report["storage"]["inventory"], None) as reader):
+        yield reader
 
 
-@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
-def test_evidence_detail_controls_resolve_only_the_requested_row(stopped_publication, tmp_path, layout, monkeypatch):
-    if layout == "parquet":
-        pytest.importorskip("pyarrow.parquet")
-    from oeis_learn import evidence_store as store, migration
-    from oeis_learn.tested import encode
+def _expected(old):
+    # Read the producer's own tables before comparing the sealed archive.
+    # A shared mistake in the migration writer and reader must still fail.
+    with migration_source.read(old.state) as source:
+        rows = list(source.db.execute("""SELECT p.data,e.binding,v.entry,v.result,s.prompt
+            FROM fitted_proposals p JOIN fitted_evaluations e ON e.id=p.evaluation
+            JOIN recipient_verdicts v ON v.evaluation=e.id JOIN recipient_sources s ON v.entry=s.entry
+            ORDER BY v.rowid,p.rowid"""))
+    return [(json.loads(offer), json.loads(binding), entry, json.loads(check), json.loads(prompt))
+            for offer, binding, entry, check, prompt in rows]
 
-    old = stopped_publication
-    path = tmp_path/"comparison"
-    report = store.prepare(old.state, old.catalog, path, layout=layout, rows=3)
-    with migration._read(old.state) as source:
-        expected = list(migration._legacy_events(source))
-        extras = list(source.db.execute("SELECT id,extra FROM clean_events ORDER BY generation,rowid"))
-    with store.Reader(path, report["digest"]) as reader:
-        assert [(r[0], encode(r[1]), r[2]) for r in reader.originals()] == [
-            (key, encode(dict(data, revoked=False)), guest) for key, data, guest, _ in expected]
-        assert [(key[0], extra) for key, _, _, extra in reader.originals()] == extras
+
+def _assert_record(record, expected):
+    offer, binding, entry, check, prompt = expected
+    key, data, decision = record[:3]
+    assert key[2] == entry
+    assert data["attempt"] == offer, "producer attempt"
+    assert data["history"] == offer["rewrite"] and data["binding"] == binding
+    assert data["prompt"] == prompt and data["origin"] == offer["origin"]
+    assert {k: data["qualification"][k] for k in check} == check
+    assert decision["status"] == "reusable" and decision["prefix"] == check["matched"] == 32
+
+
+def test_evidence_resolves_only_the_requested_row(stopped_publication, tmp_path, monkeypatch):
+    expected = _expected(stopped_publication)
+    with _staged(stopped_publication, tmp_path, rows=3) as reader:
+        for (record, guest, extra), old in zip(reader.envelopes(), expected, strict=True):
+            _assert_record(record, old)
+            assert guest == bytes(_native.guest_bytes()) and extra == "{}"
         original = store._join
         decoded = []
         def observed(*args):
             decoded.append(1)
             return original(*args)
         monkeypatch.setattr(store, "_join", observed)
-        if layout == "parquet":
-            # Duplicate requests need only one slice within this three-row group.
-            import pyarrow.compute as pc
-            monkeypatch.setattr(pc, "take", lambda *a, **kw: pytest.fail("gathered a single row"))
+        # Duplicate requests need only one slice within this three-row group.
+        import pyarrow.compute as pc
+        monkeypatch.setattr(pc, "take", lambda *a, **kw: pytest.fail("gathered a single row"))
         canonical = []
         def measured(value):
             if isinstance(value, tuple) and len(value) == 4:
@@ -167,6 +186,7 @@ def test_evidence_detail_controls_resolve_only_the_requested_row(stopped_publica
         monkeypatch.setattr(store, "encode", measured)
         a, b = reader.page([2, 2])
         assert a == b and len(decoded) == len(canonical) == 1
+        _assert_record(a, expected[1])
         reader.page([2])
         assert reader._guest.cache_info().hits >= 1
         with pytest.raises(ValueError, match="budget"):
@@ -175,17 +195,9 @@ def test_evidence_detail_controls_resolve_only_the_requested_row(stopped_publica
             reader.page([True])
 
 
-@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
-def test_review_resolves_only_its_original_and_decision(stopped_publication, tmp_path, monkeypatch, layout):
-    from oeis_learn import _native, evidence_store as store
-    from oeis_learn.tested import encode
-
-    old = stopped_publication
-    if layout == "parquet":
-        pytest.importorskip("pyarrow")
-    path = tmp_path/"review"
-    report = store.prepare(old.state, old.catalog, path, layout=layout, rows=3)
-    with store.Reader(path, report["digest"]) as reader:
+def test_review_resolves_only_its_original_and_decision(stopped_publication, tmp_path, monkeypatch):
+    reference = _expected(stopped_publication)
+    with _staged(stopped_publication, tmp_path, rows=3) as reader:
         expected = [encode(record[:3]) for record in reader.records()]
         load = _native.read_evidence
         kinds = set()
@@ -196,13 +208,12 @@ def test_review_resolves_only_its_original_and_decision(stopped_publication, tmp
         monkeypatch.setattr(_native, "read_evidence", observe)
         for ordinal in (2, 1, 4, 3, 5, 1, 2):
             record = reader.audit(ordinal)
+            _assert_record(record, reference[ordinal-1])
             assert encode(record) == expected[ordinal-1]
             # Neither position strings nor nested metadata may leak caller mutations.
-            record[1]["qualification"]["checked_indices"].clear()
+            record[1]["qualification"]["coverage"].clear()
             record[1]["binding"]["executable"]["wasm"].clear()
             record[1]["history"] = None
-        if layout == "sqlite":
-            assert reader._split.cache_info().hits > 0
         assert "proof" in kinds and not kinds.intersection({"publication", "proposal", "guest"})
         for invalid in (0, True, 6):
             with pytest.raises(ValueError):
@@ -211,15 +222,15 @@ def test_review_resolves_only_its_original_and_decision(stopped_publication, tmp
             reader.audit(1, budget=len(expected[0])-1)
         assert encode(reader.audit(1, budget=len(expected[0]))) == expected[0]
 
-    # Warm reads must still authenticate the current payload and projections.
-    with closing(_native.Store(path/"index.sqlite")) as db, store.Reader.bind(db, reader) as reader:
+        # Warm reads must still authenticate the current payload and projections.
+        db = reader.db
         reader.audit(1)
         for change in (
-            "UPDATE evidence_occurrences SET matched=matched+1 WHERE ordinal=1",
-            "UPDATE evidence_occurrences SET slot=1 WHERE ordinal=1",
+            "UPDATE audit_events SET matched=matched+1 WHERE ordinal=1",
+            "UPDATE audit_events SET slot=1 WHERE ordinal=1",
             "UPDATE evidence_objects SET payload=x'72' WHERE kind='binding'",
-            ("UPDATE evidence_blocks SET payload=zeroblob(length(payload)) WHERE id=1" if layout == "sqlite"
-             else "UPDATE evidence_blocks SET digest=zeroblob(32) WHERE id=1"),
+            "UPDATE evidence_blocks SET digest=zeroblob(32) WHERE id=1",
+            "UPDATE evidence_blocks SET payload=x'72',shard=NULL,group_no=NULL,shard_bytes=NULL WHERE id=1",
             "UPDATE evidence_blocks SET stored_bytes=stored_bytes+1 WHERE id=1",
             "UPDATE evidence_blocks SET records=records+1 WHERE id=1",
             "UPDATE evidence_blocks SET payload_bytes=1 WHERE id=1",
@@ -233,7 +244,7 @@ def test_review_resolves_only_its_original_and_decision(stopped_publication, tmp
 
         # A valid adjacent slot must not redirect a request to its neighbour.
         db.execute("BEGIN")
-        db.execute("UPDATE evidence_occurrences SET slot=1 WHERE ordinal=1")
+        db.execute("UPDATE audit_events SET slot=1 WHERE ordinal=1")
         for page in ([1], [3, 1], [1, 1, 4]):
             with pytest.raises(ValueError):
                 reader.page(page)
@@ -242,12 +253,8 @@ def test_review_resolves_only_its_original_and_decision(stopped_publication, tmp
 
 def test_parquet_review_reuses_one_bounded_authenticated_projection(stopped_publication, tmp_path, monkeypatch):
     pq = pytest.importorskip("pyarrow.parquet")
-    from oeis_learn import evidence_parquet, evidence_store as store
-
-    root = tmp_path/"columnar"
-    old = stopped_publication
-    report = store.prepare(old.state, old.catalog, root, layout="parquet", rows=3, shard_groups=2)
-    with store.Reader(root, report["digest"]) as reader:
+    with _staged(stopped_publication, tmp_path, rows=3) as reader:
+        root = reader.root
         expected = [record[:3] for record in reader.records()]
         reads = []
         read = pq.ParquetFile.read_row_group
@@ -286,78 +293,71 @@ def test_parquet_review_reuses_one_bounded_authenticated_projection(stopped_publ
             reader.audit(1)
 
 
-def test_bad_location_and_oversized_block_never_resume(tmp_path, stopped_publication, monkeypatch):
-    from contextlib import closing
-    from oeis_learn import _native, evidence_store as store
-
+def test_bad_location_and_oversized_block_never_resume(tmp_path, stopped_publication):
     old = stopped_publication
-    path = tmp_path/"store"
+    stage = tmp_path/"stage"
+    args = old.state, old.catalog, tmp_path/"new"
+
     def interrupt(point):
         if point == "committed":
             raise InterruptedError
+
     with pytest.raises(InterruptedError):
-        store.prepare(old.state, old.catalog, path, layout="sqlite", fault=interrupt)
-    with closing(_native.Store(path/"index.sqlite")) as db:
-        db.execute("UPDATE evidence_occurrences SET slot=100 WHERE ordinal=1")
+        migration.migrate(*args, stage=stage, fault=interrupt)
+    image = tmp_path/".stage.preparing"/"work.sqlite"
+    with closing(_native.Store(image)) as db:
+        db.execute("UPDATE audit_events SET slot=100 WHERE ordinal=1")
     with pytest.raises(ValueError, match="projection"):
-        store.prepare(old.state, old.catalog, path, layout="sqlite", resume=True)
-    with closing(_native.Store(path/"index.sqlite")) as db:
-        db.execute("UPDATE evidence_occurrences SET slot=0 WHERE ordinal=1")
+        migration.migrate(*args, stage=stage, resume=True)
+    with closing(_native.Store(image)) as db:
+        db.execute("UPDATE audit_events SET slot=0 WHERE ordinal=1")
         db.execute("UPDATE evidence_blocks SET payload_bytes=99999999999")
     with pytest.raises(ValueError, match="budget"):
-        store.prepare(old.state, old.catalog, path, layout="sqlite", resume=True)
-    monkeypatch.setattr(store, "LIMIT", 64)
-    with pytest.raises(ValueError, match="budget"):
-        store.prepare(old.state, old.catalog, tmp_path/"small", layout="sqlite")
+        migration.migrate(*args, stage=stage, resume=True)
+    assert not stage.exists() and not args[-1].exists()
 
 
 def test_shard_locations_and_bounded_reads(stopped_publication, tmp_path, monkeypatch):
     pq = pytest.importorskip("pyarrow.parquet")
-    from oeis_learn import evidence_store as store
-    from oeis_learn.tested import encode
+    expected = _expected(stopped_publication)
+    with _staged(stopped_publication, tmp_path, rows=1, shard_groups=3) as reader:
+        assert (reader.report["blocks"], reader.report["shards"]) == (5, 2)
+        parts = sorted(reader.root.glob("*.parquet"))
+        for part, groups in zip(parts, (3, 2), strict=True):
+            with pq.ParquetFile(part) as image:
+                assert image.num_row_groups == groups
+                assert {"publication", "proposal", "origin", "attempt", "rule", "matched", "status"} <= set(image.schema.names)
+        reads = []
+        original = pq.ParquetFile.read_row_group
 
-    old = stopped_publication
-    root = tmp_path/"columnar"
-    report = store.prepare(old.state, old.catalog, root, layout="parquet", rows=1, shard_groups=3)
-    control = store.prepare(old.state, old.catalog, tmp_path/"control", layout="sqlite", rows=1, shard_groups=3)
-    assert (report["blocks"], report["shards"], control["shards"]) == (5, 2, 0)
-    with store.Reader(tmp_path/"control", control["digest"]) as reader:
-        expected = list(reader.records())
-    parts = sorted(root.glob("*.parquet"))
-    assert len(parts) == 2
-    for part, groups in zip(parts, (3, 2), strict=True):
-        with pq.ParquetFile(part) as image:
-            assert image.num_row_groups == groups
-            assert {"publication", "proposal", "origin", "attempt", "rule", "matched", "status"} <= set(image.schema.names)
-    reads = []
-    original = pq.ParquetFile.read_row_group
+        def counted(self, group, *args, **kwargs):
+            reads.append(group)
+            return original(self, group, *args, **kwargs)
 
-    def counted(self, group, *args, **kwargs):
-        reads.append(group)
-        return original(self, group, *args, **kwargs)
-
-    monkeypatch.setattr(pq.ParquetFile, "read_row_group", counted)
-    with store.Reader(root, report["digest"]) as reader:
-        assert not reader.db.execute("SELECT id FROM evidence_objects WHERE kind IN ('proposal','publication','origin')").fetchall()
-        assert encode(reader.page([5, 3, 5])) == encode([expected[4], expected[2], expected[4]])
+        monkeypatch.setattr(pq.ParquetFile, "read_row_group", counted)
+        assert not reader.db.execute("""SELECT id FROM evidence_objects
+            WHERE kind IN ('proposal','publication','origin','selection')""").fetchall()
+        assert not reader.db.execute("SELECT id FROM evidence_blocks WHERE payload IS NOT NULL").fetchall()
+        order = [5, 3, 5]
+        result = reader.page(order)
         assert reads == [1, 2]
-        assert encode(list(reader.records())) == encode(expected)
+        for record, ordinal in zip(result, order, strict=True):
+            _assert_record(record, expected[ordinal-1])
+        assert result[0] == result[2]
         with pytest.raises(ValueError, match="budget"):
-            reader.page([2, 2], budget=len(encode(expected[1])))
-    for groups in (0, True, -1):
-        with pytest.raises(ValueError):
-            store.prepare(old.state, old.catalog, tmp_path/"invalid", layout="parquet", shard_groups=groups)
+            reader.page(order, budget=sum(len(encode(row)) for row in result)-1)
+        # A cached file descriptor must never hide a removed shard.
+        parts[-1].unlink()
+        with pytest.raises(ValueError, match="missing segment"):
+            reader.page(order)
 
 
 def test_parquet_donor_reads_only_the_matching_selection(stopped_publication, tmp_path, monkeypatch):
     pq = pytest.importorskip("pyarrow.parquet")
-    from oeis_learn import evidence_store as store, retained
-    from oeis_learn.tested import encode
+    from oeis_learn import retained
 
-    old = stopped_publication
-    root = tmp_path/"columnar"
-    report = store.prepare(old.state, old.catalog, root, layout="parquet", rows=2, shard_groups=2)
-    with store.Reader(root, report["digest"]) as reader:
+    expected = _expected(stopped_publication)
+    with _staged(stopped_publication, tmp_path, rows=2) as reader:
         records = list(reader.records())
         reads = []
         read = pq.ParquetFile.read_row_group
@@ -373,7 +373,7 @@ def test_parquet_donor_reads_only_the_matching_selection(stopped_publication, tm
                 _, data, _, (_, proposal) = records[ordinal-1]
                 raw = encode(dict(evidence_ordinal=ordinal))
                 history = retained.selection_history(raw, proposal, reader, binding=data["binding"])
-                assert history == data["history"] and history["original"] is data["binding"]
+                assert history == expected[ordinal-1][0]["rewrite"] and history["original"] is data["binding"]
                 history["trace"].append("caller mutation")
             assert reads == [(g, ["ordinal", "identity", "selection"]) for g in (0, 0, 1)]
 
@@ -381,7 +381,7 @@ def test_parquet_donor_reads_only_the_matching_selection(stopped_publication, tm
         assert retained.selection_history(raw, proposal, reader) == data["history"]
         reader.verify()
 
-    with closing(_native.Store(root/store.INDEX)) as db, store.Reader.bind(db, reader) as live:
+        db, live = reader.db, reader
         def select(n):
             return live.selection(n, proposal, data["binding"])
 
@@ -391,11 +391,11 @@ def test_parquet_donor_reads_only_the_matching_selection(stopped_publication, tm
         with pytest.raises(ValueError, match="selection"):
             live.selection(2, proposal.upper(), data["binding"])
         for change in (
-            "UPDATE evidence_occurrences SET identity=zeroblob(32) WHERE ordinal=2",
-            "UPDATE evidence_occurrences SET selection=proof WHERE ordinal=2",
-            "UPDATE evidence_occurrences SET slot=-1 WHERE ordinal=2",
-            "UPDATE evidence_occurrences SET slot=0 WHERE ordinal=2",
-            "UPDATE evidence_occurrences SET slot=2 WHERE ordinal=2",
+            "UPDATE audit_events SET identity=zeroblob(32) WHERE ordinal=2",
+            "UPDATE audit_events SET selection=proof WHERE ordinal=2",
+            "UPDATE audit_events SET slot=-1 WHERE ordinal=2",
+            "UPDATE audit_events SET slot=0 WHERE ordinal=2",
+            "UPDATE audit_events SET slot=2 WHERE ordinal=2",
             "UPDATE evidence_blocks SET first_ordinal=0 WHERE id=1",
             "UPDATE evidence_blocks SET group_no=1 WHERE id=1",
             "UPDATE evidence_blocks SET records=3 WHERE id=1",
@@ -429,12 +429,7 @@ def test_parquet_donor_reads_only_the_matching_selection(stopped_publication, tm
 
 def test_donor_projection_budget_and_eviction(stopped_publication, tmp_path, monkeypatch):
     pq = pytest.importorskip("pyarrow.parquet")
-    from oeis_learn import evidence_parquet, evidence_store as store
-
-    old = stopped_publication
-    root = tmp_path/"columnar"
-    report = store.prepare(old.state, old.catalog, root, layout="parquet", rows=1, shard_groups=5)
-    with store.Reader(root, report["digest"]) as reader:
+    with _staged(stopped_publication, tmp_path, rows=1, shard_groups=5) as reader:
         records = list(reader.records())
         reads = []
         read = pq.ParquetFile.read_row_group
@@ -475,13 +470,9 @@ def test_donor_projection_budget_and_eviction(stopped_publication, tmp_path, mon
 
 def test_parquet_donor_reuses_only_recent_unchanged_shards(stopped_publication, tmp_path, monkeypatch):
     pq = pytest.importorskip("pyarrow.parquet")
-    from oeis_learn import evidence_parquet, evidence_store as store
-
-    old = stopped_publication
-    root = tmp_path/"columnar"
-    report = store.prepare(old.state, old.catalog, root, layout="parquet", rows=1, shard_groups=1)
     monkeypatch.setattr(evidence_parquet, "OPEN_SHARDS", 2)
-    with store.Reader(root, report["digest"]) as reader:
+    with _staged(stopped_publication, tmp_path, rows=1, shard_groups=1) as reader:
+        root = reader.root
         records = list(reader.records())
         images = []
         read = pq.ParquetFile.read_row_group

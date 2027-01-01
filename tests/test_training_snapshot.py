@@ -4,93 +4,104 @@ import pytest
 
 from fixtures.drivers import drain_checks
 from fixtures.receipts import membership_events
-from fixtures.format6 import identity_check
-from oeis_learn import _native, format6, retained
+from fixtures.activation import identity_check
+from oeis_learn import _native, retained
+from oeis_learn import migration_source
 from oeis_learn.timing import CoordinatorTiming
 
 
-def test_shared_step_history_matches_every_prefix_and_point(catalog, tmp_path):
+def test_step_history_matches_every_prefix_and_point(catalog, tmp_path):
+    from hashlib import sha256
     from random import Random
-    from fixtures.publication import SHORT, evaluated
-    from oeis_learn import compact, publication, training_snapshot as history
+    from struct import pack
+
+    from fixtures.publication import IDENTITY, SHORT, evaluated
+    from oeis_learn import publication, training_snapshot as history
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
-    batch = publication.prepare(*evaluate())
+    path = tmp_path / "steps"
+    markers, points, support_ids = [], {}, {}
+    with closing(_native.Store(path)) as db:
+        owner = publication.Publisher(db, snapshot)
+        ids = owner.publish(publication.prepare(*evaluate()))
+        view = owner.training()
+        # An aggregate-only predecessor can have no known first-use step.
+        view.sample_batch(Random(1), (2,), 0)
+        db.execute("UPDATE learning_state SET step=1,version=1,used=2")
+        db.execute("UPDATE learning_entries SET used=1")
+        db.execute("UPDATE discovery_totals SET uses=2")
+        db.execute("UPDATE learning_use SET used=1,applied_generation=?,step=1,model_version=1",
+                   (view.generation,))
+        chain = sha256(b"learning-baseline/v1\0" + pack(">qq", 1, 1))
+        for verdict in sorted(view.support.values()):
+            use = dict(used=1, generation=view.generation, first=None, step=1, version=1)
+            chain.update(json.dumps([verdict, use], separators=(",", ":")).encode())
+        for version in range(1, 6):
+            if version == 4:
+                owner.publish(withdraw=[ids[SHORT]])
+                view = owner.training()
+            sizes = (2, 2) if version < 4 else (1,)
+            ticket, draws = view.sample_batch(Random(version), sizes, version)
+            assert view.apply(ticket, version, lambda: None)
+            # Bind v1 bytes independently from the actual ordered draws,
+            # including the eight-byte references and exact binary64 weights.
+            supports = []
+            for entry, (_, _, weight) in draws:
+                verdict = ids[entry]
+                proposal = view.origins[entry, IDENTITY]
+                key = support_ids.setdefault((verdict, proposal, weight), len(support_ids) + 1)
+                supports.append(dict(id=key, entry=entry, verdict=verdict, proposal=proposal, weight=weight))
+            step = version + 1
+            points[step] = dict(step=step, consumed=version, produced=step, snapshot=owner.snapshot,
+                                epoch=owner.epoch, generation=view.generation, draws=list(sizes), supports=supports)
+            chain = sha256(b"learning-step/v1\0" + chain.hexdigest().encode() + owner.snapshot.encode())
+            chain.update(pack(">qqqqqB", step, version, step, owner.epoch, view.generation, len(sizes)))
+            chain.update(bytes(sizes))
+            for support in supports:
+                chain.update(pack(">q", support["id"]))
+            for support in supports:
+                for field in ("verdict", "proposal"):
+                    raw = support[field].encode()
+                    chain.update(pack(">Q", len(raw)) + raw)
+                chain.update(pack(">d", support["weight"]))
+            marker = history.step_coverage(db)
+            assert marker["first"] == 2 and marker["digest"] == chain.hexdigest()
+            markers.append(marker)
+    with closing(_native.Store(path)) as db:
+        for marker in markers[:-1]:
+            history.verify_steps(db, {"step_history": markers[-1]}, {"step_history": marker})
+        for i in (1, 6, 3, 5, 2, 4, 7):
+            assert history.learning_step(db, i) == points.get(i)
+        for damage in ("epoch=epoch+1", "snapshot='other'"):
+            db.execute("SAVEPOINT damage")
+            db.execute(f"UPDATE learning_steps SET {damage} WHERE step=2")
+            with pytest.raises(ValueError, match="history"):
+                history.step_coverage(db)
+            with pytest.raises(ValueError, match="history"):
+                history.learning_step(db, 2)
+            db.execute("ROLLBACK TO damage")
+            db.execute("RELEASE damage")
+        # Renumber both the support and its uses. Logical verdicts
+        # still resolve, but the ordered bytes in the old chain differ.
+        db.execute("UPDATE learning_supports SET id=id+100")
+        for number, refs in db.execute("SELECT step,refs FROM learning_steps").fetchall():
+            shifted = b"".join((int.from_bytes(refs[i:i+8], "big")+100).to_bytes(8, "big")
+                               for i in range(0, len(refs), 8))
+            db.execute("UPDATE learning_steps SET refs=? WHERE step=?", (shifted, number))
+        with pytest.raises(ValueError, match="history"):
+            history.verify_steps(db, {"step_history": markers[-1]}, {"step_history": markers[0]})
 
-    def replay(shared):
-        path = tmp_path / ("shared" if shared else "original")
-        with closing(_native.Store(path)) as db:
-            owner = publication.Publisher(db, snapshot)
-            ids = owner.publish(batch)
-            view = owner.training()
-            # An aggregate-only predecessor can have no known first-use step.
-            view.sample_batch(Random(1), (2,), 0)
-            db.execute("UPDATE learning_state SET step=1,version=1,used=2")
-            db.execute("UPDATE learning_entries SET used=1")
-            db.execute("UPDATE discovery_totals SET uses=2")
-            db.execute("UPDATE learning_use SET used=1,applied_generation=?,step=1,model_version=1",
-                       (view.generation,))
-            if shared:
-                compact.enable_live_trial(db, steps=True)
-            markers = []
-            for version in range(1, 6):
-                if version == 4:
-                    owner.publish(withdraw=[ids[SHORT]])
-                    view = owner.training()
-                sizes = (2, 2) if version < 4 else (1,)
-                ticket, _ = view.sample_batch(Random(version), sizes, version)
-                assert view.apply(ticket, version, lambda: None)
-                markers.append(history.step_coverage(db))
-            assert markers[0]["first"] == 2
-            columns = {r[1] for r in db.execute("PRAGMA table_info(learning_steps)").fetchall()}
-            assert ("snapshot" in columns, "epoch" in columns) == (not shared, not shared)
-        with closing(_native.Store(path)) as db:
-            for marker in markers[:-1]:
-                history.verify_steps(db, {"step_history": markers[-1]}, {"step_history": marker})
-            points = [history.learning_step(db, i) for i in (1, 6, 3, 5, 2, 4, 7)]
-            assert points[0] is points[-1] is None
-            assert all(points[1:-1])
-            if shared:
-                with pytest.raises(ValueError, match="nonempty"):
-                    compact.enable_live_trial(db, steps=True)
-                for damage in ("UPDATE learning_boundary_v1 SET epoch=epoch+1",
-                               "UPDATE learning_boundary_v1 SET snapshot='other'",
-                               "DELETE FROM learning_boundary_v1"):
-                    db.execute("SAVEPOINT damage")
-                    db.execute(damage)
-                    with pytest.raises(ValueError, match="history"):
-                        history.step_coverage(db)
-                    with pytest.raises(ValueError, match="history"):
-                        history.learning_step(db, 2)
-                    db.execute("ROLLBACK TO damage")
-                    db.execute("RELEASE damage")
-                # Renumber both the support and its uses. Logical verdicts
-                # still resolve, but the ordered bytes in the old chain differ.
-                db.execute("UPDATE learning_supports SET id=id+100")
-                for number, refs in db.execute("SELECT step,refs FROM learning_steps").fetchall():
-                    shifted = b"".join((int.from_bytes(refs[i:i+8], "big")+100).to_bytes(8, "big")
-                                       for i in range(0, len(refs), 8))
-                    db.execute("UPDATE learning_steps SET refs=? WHERE step=?", (shifted, number))
-                with pytest.raises(ValueError, match="history"):
-                    history.verify_steps(db, {"step_history": markers[-1]}, {"step_history": markers[0]})
-            return markers, points
 
-    assert replay(False) == replay(True)
-
-
-@pytest.mark.parametrize("shared", [False, True])
-def test_verifying_next_step_checks_the_whole_saved_prefix(catalog, tmp_path, shared):
+def test_verifying_next_step_checks_the_whole_saved_prefix(catalog, tmp_path):
     from random import Random
     from fixtures.publication import evaluated
-    from oeis_learn import compact, publication, training_snapshot as history
+    from oeis_learn import publication, training_snapshot as history
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
     with closing(_native.Store(tmp_path / "steps")) as db:
         owner = publication.Publisher(db, snapshot)
         owner.publish(publication.prepare(*evaluate()))
         view = owner.training()
-        if shared:
-            compact.enable_live_trial(db, steps=True)
         # Start at zero and add one step beyond the original 128-row read page.
         rng = Random(1)
         for version in range(129):
@@ -103,13 +114,6 @@ def test_verifying_next_step_checks_the_whole_saved_prefix(catalog, tmp_path, sh
         db.execute("UPDATE learning_steps SET consumed=1 WHERE step=1")
         with pytest.raises(ValueError, match="history"):
             history.verify_steps(db, current, previous)
-
-
-def test_inline_parent_rows_preserve_aliases_and_integer_keys():
-    parent = dict(structure="x", assignment=["0"], score={"exact": 1, "errors": [0.0, 0.1]})
-    search = dict(parents={"a": (parent, {8: parent, 2: parent.copy()})}, tied_parents={"a": [parent]})
-    batch = format6.inline_batch(search)
-    assert batch == {"a": ([parent, parent], [(8, 0), (2, 1)], [0])}
 
 
 def test_parent_blocks_track_order_aliases_and_ties():
@@ -429,7 +433,7 @@ def test_native_delivery_acks_only_the_consumed_prefix(catalog, tmp_path):
 
     # The migration source is still an exact, unmodified inventory of both queues.
     with ExitStack() as stack:
-        source = migration._current(path, stack)
+        source = migration_source.current(path, stack)
         source.bundle.update(pending_search=dict(jobs=[]), catalog_order_cursor=("", 0, 0))
         pending = migration._pending(source, SimpleNamespace(snapshot=snapshot))
         assert pending["blockers"] == dict(drain_visible_delivery=3, drain_visible_order=2)

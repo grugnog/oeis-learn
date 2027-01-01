@@ -123,7 +123,7 @@ def test_template_promotion_requires_writer_transaction_and_rolls_back():
 
 
 def test_template_commitment_is_required_and_excludes_future_rows():
-    import sqlite3
+    from contextlib import closing
     from types import SimpleNamespace
 
     import pytest
@@ -133,7 +133,7 @@ def test_template_commitment_is_required_and_excludes_future_rows():
     period = saved["template_period"]
     saved["template_count"] = 1
     del saved["template_digest"]
-    with sqlite3.connect(":memory:") as db:
+    with closing(_native.Store(":memory:")) as db:
         db.execute("CREATE TABLE proposal_templates(period, digest, generation)")
         db.executemany("INSERT INTO proposal_templates VALUES(?,?,?)",
                        [(period, "a"*64, 1), (period, "b"*64, 2)])
@@ -146,24 +146,21 @@ def test_template_commitment_is_required_and_excludes_future_rows():
         assert reopened.snapshot() == saved
 
 
-def test_template_verification_reuses_prefix_and_preserves_encoding():
+def test_template_verification_preserves_historical_encoding():
     import hashlib
-    import sqlite3
-    from unittest.mock import patch
+    from contextlib import closing
 
     from oeis_learn import novelty
 
     keys = ["a" * 64, "7" * 64, "A" * 64, "Ω", '"', "\n", "\\" * 64]
-    with sqlite3.connect(":memory:") as db:
+    with closing(_native.Store(":memory:")) as db:
         db.execute("CREATE TABLE proposal_templates(period, digest, generation)")
         for period in ('per"iod', 'π\n'):
             db.executemany("INSERT INTO proposal_templates VALUES(?,?,1)", [(period, key) for key in keys])
             total = sum(int.from_bytes(hashlib.sha256(novelty.encode([period, k])).digest(), "big") for k in keys)
             saved = dict(template_period=period, template_count=len(keys),
                          template_digest=novelty.commitment(period, len(keys), total))
-            with patch.object(novelty, "encode", wraps=novelty.encode) as encode:
-                assert novelty.verify_templates(saved, db, 1) == (len(keys), total)
-                assert [period, keys[0]] not in [c.args[0] for c in encode.call_args_list]
+            assert novelty.verify_templates(saved, db, 1) == (len(keys), total)
 
 
 def test_observer_never_replaces_independent_fit_inputs(catalog, tmp_path, monkeypatch):

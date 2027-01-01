@@ -19,15 +19,11 @@ CREATE TABLE learning_baseline(verdict TEXT PRIMARY KEY REFERENCES recipient_ver
 CREATE TABLE learning_supports(id INTEGER PRIMARY KEY,verdict TEXT NOT NULL REFERENCES recipient_verdicts,
     proposal TEXT NOT NULL REFERENCES fitted_proposals,weight INTEGER NOT NULL,UNIQUE(verdict,proposal,weight));
 INSERT INTO learning_baseline SELECT verdict,used,applied_generation,first_step,step,model_version
-    FROM learning_use WHERE used>0;";
-
-const ORIGINAL: &str = "CREATE TABLE learning_steps(
+    FROM learning_use WHERE used>0;
+CREATE TABLE learning_steps(
     step INTEGER PRIMARY KEY,consumed INTEGER NOT NULL,produced INTEGER NOT NULL,
     snapshot TEXT NOT NULL,epoch INTEGER NOT NULL,generation INTEGER NOT NULL,
     draws BLOB NOT NULL,refs BLOB NOT NULL)";
-const SHARED: &str = "CREATE TABLE learning_steps(
-    step INTEGER PRIMARY KEY,consumed INTEGER NOT NULL,produced INTEGER NOT NULL,
-    generation INTEGER NOT NULL,draws BLOB NOT NULL,refs BLOB NOT NULL) STRICT";
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -140,37 +136,6 @@ struct Step<'a> {
     refs: &'a [u8],
 }
 
-// Resolve the layout once per verification or point read. Never substitute
-// the active boundary for a missing header or hide a legacy row's metadata.
-fn steps(db: &Connection, boundary: &Boundary) -> Result<&'static str> {
-    let (_, shared) = super::recovery::layout(db)?;
-    if shared != exists(db, "learning_boundary_v1")?
-        || db.column_exists(None, "learning_steps", "snapshot")? == shared
-        || db.column_exists(None, "learning_steps", "epoch")? == shared
-    {
-        return Err(INVALID);
-    }
-    if !shared {
-        return Ok(
-            "SELECT step,consumed,produced,snapshot,epoch,generation,draws,refs
-                   FROM learning_steps",
-        );
-    }
-    let valid: bool = db.query_row(
-        "SELECT count(*)=1 AND count(*) FILTER(WHERE singleton=1 AND snapshot=? AND epoch=?)=1
-         FROM learning_boundary_v1",
-        (&boundary.snapshot, boundary.epoch),
-        |r| r.get(0),
-    )?;
-    if !valid {
-        return Err(INVALID);
-    }
-    Ok(
-        "SELECT step,consumed,produced,snapshot,epoch,generation,draws,refs
-        FROM learning_boundary_v1 CROSS JOIN learning_steps",
-    )
-}
-
 impl<'a> Step<'a> {
     fn read(r: &'a Row<'_>) -> Result<Self> {
         // Consume the current SQLite row before advancing. A full replay
@@ -254,7 +219,6 @@ fn bind(hash: &mut Sha256, verdict: &str, proposal: &str, weight: i64) {
 
 pub(super) fn append(db: &Connection, batch: &Batch) -> Result<()> {
     let cursor = &batch.boundary;
-    let (_, shared) = super::recovery::layout(db)?;
     let covered = exists(db, "learning_coverage")?;
     let mut coverage = if covered {
         marker(db)?
@@ -268,7 +232,6 @@ pub(super) fn append(db: &Connection, batch: &Batch) -> Result<()> {
         } else {
             db.execute_batch(SCHEMA)?;
         }
-        db.execute_batch(if shared { SHARED } else { ORIGINAL })?;
         baseline(db, cursor.step, batch.consumed)?.0
     };
     let mut refs = Vec::with_capacity(8 * batch.ordered.len());
@@ -300,22 +263,18 @@ pub(super) fn append(db: &Connection, batch: &Batch) -> Result<()> {
         bind(&mut hash, &s.verdict, &s.proposal, s.weight);
     }
     coverage.digest = digest(hash);
-    let sql = if shared {
-        "INSERT INTO learning_steps SELECT ?1,?2,?3,?6,?7,?8 FROM learning_boundary_v1
-         WHERE singleton=1 AND snapshot=?4 AND epoch=?5"
-    } else {
-        "INSERT INTO learning_steps VALUES(?,?,?,?,?,?,?,?)"
-    };
-    let changed = db.prepare_cached(sql)?.execute((
-        step.number,
-        step.consumed,
-        step.produced,
-        step.snapshot,
-        step.epoch,
-        step.generation,
-        step.draws,
-        step.refs,
-    ))?;
+    let changed = db
+        .prepare_cached("INSERT INTO learning_steps VALUES(?,?,?,?,?,?,?,?)")?
+        .execute((
+            step.number,
+            step.consumed,
+            step.produced,
+            step.snapshot,
+            step.epoch,
+            step.generation,
+            step.draws,
+            step.refs,
+        ))?;
     if changed != 1 {
         return Err(INVALID);
     }
@@ -440,8 +399,10 @@ pub(super) fn verify(db: &Connection, parent: Option<i64>) -> Result<Option<Stri
     let mut known = BTreeMap::new();
     let mut prefix = None;
     let mut references = prepare_references(db)?;
-    let sql = steps(db, &boundary)?;
-    let mut stmt = db.prepare(&format!("{sql} ORDER BY step"))?;
+    let mut stmt = db.prepare(
+        "SELECT step,consumed,produced,snapshot,epoch,generation,draws,refs
+         FROM learning_steps ORDER BY step",
+    )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let step = Step::read(r)?;
@@ -508,8 +469,10 @@ pub(super) fn lookup(db: &Connection, number: i64) -> Result<Option<String>> {
         return Ok(None);
     }
     let boundary = Boundary::read(db)?;
-    let sql = steps(db, &boundary)?;
-    let mut stmt = db.prepare_cached(&format!("{sql} WHERE step=?"))?;
+    let mut stmt = db.prepare_cached(
+        "SELECT step,consumed,produced,snapshot,epoch,generation,draws,refs
+         FROM learning_steps WHERE step=?",
+    )?;
     let mut rows = stmt.query([number])?;
     let Some(row) = rows.next()? else {
         return Ok(None);

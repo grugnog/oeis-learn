@@ -5,7 +5,6 @@ from hashlib import sha256
 import os
 import re
 from stat import S_ISDIR, S_ISREG
-import tempfile
 
 from .tested import encode
 
@@ -43,7 +42,7 @@ class Files:
 
     File identity alone is insufficient because deleted inode numbers can
     be recycled. A copied attribute alone is insufficient for the same reason.
-    Caller holds the private directory or comparison-parent lock throughout.
+    The caller holds the private stage lock throughout recovery.
     """
 
     def __init__(self, root, pins=None, *, create=False):
@@ -113,10 +112,10 @@ class Files:
             os.fsync(out.fileno())
 
 
-def private_journal(db, root, image="work.sqlite"):
+def private_journal(db, root):
     """Keep one identifiable rollback journal even across a hard interruption."""
     files = Files(root)
-    journal = root/(image+"-journal")
+    journal = root/"work.sqlite-journal"
     if db.execute("PRAGMA journal_mode=TRUNCATE").fetchone() != ("truncate",):
         raise ValueError("private scratch cannot keep a durable rollback journal")
     if journal.exists():
@@ -124,16 +123,3 @@ def private_journal(db, root, image="work.sqlite"):
     else:
         with files.create(journal, journal.name):
             pass
-
-
-def check_scratch(parent):
-    """Exercise the directory and file operations on the actual scratch device."""
-    from pathlib import Path
-    with tempfile.TemporaryDirectory(dir=parent) as folder:
-        files = Files(Path(folder).resolve(), "00"*32, create=True)
-        test = files.root/"probe"
-        files.write(test, {})
-        files.require(test)
-        # A shard is published with link(2), which atomically refuses
-        # an existing destination, including one created after the check.
-        os.link(test, files.root/"link", follow_symlinks=False)

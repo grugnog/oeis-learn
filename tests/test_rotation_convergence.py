@@ -10,7 +10,9 @@ import pytest
 
 from fixtures.admission import proposal
 from fixtures.drivers import drain_checks
-from oeis_learn import _native, checkpoint_pages as pages, checkpoint_reports, cli, review, state
+from fixtures.recovery_ranges import archived_ranges
+from oeis_learn import _native, checkpoint_pages as pages, checkpoint_reports, checkpoint_rotation, cli, review, state
+from oeis_learn.checkpoint_files import file_stamp
 from oeis_learn.evaluation import CurrentArchive
 
 ENTRY = "A000001"
@@ -26,11 +28,13 @@ def _study(catalog, tmp_path):
 def test_final_save_pins_exact_prompts_and_absences(catalog, tmp_path, split, at):
     root, path = _study(catalog, tmp_path)
     with CurrentArchive(root, path) as run:
-        points = run.points
-        points.split = split
         run.publish({}, {}, lambda: 1)
-        old = points.work_paths(points.head)
         run.publish({}, {}, lambda: 2)
+    if split:
+        archived_ranges(run.points)
+    with CurrentArchive(root, path) as run:
+        points = run.points
+        old = points.work_paths(points.record(1)[0])
         prompt = points.prompt_paths(points.head)[1]
         prior = points.work_path(points.head)
         sidecar = prior.with_name(prior.name + "-wal")
@@ -47,7 +51,7 @@ def test_final_save_pins_exact_prompts_and_absences(catalog, tmp_path, split, at
             elif phase == "before_marker" and at == "sidecar":
                 sidecar.write_bytes(b"late journal")
 
-        points.range_fault = replace_prompt
+        points.checkpoint_fault = replace_prompt
         if at.endswith("before_unlink"):
             run.publish({}, {}, lambda: 3)
             assert len(points._records()) == 3
@@ -189,7 +193,7 @@ def test_interrupted_pack_retries_with_changed_base(tmp_path, monkeypatch, stop)
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", interrupt)
-        patch.setattr(state, "fsync_directory", interrupted_sync)
+        patch.setattr(pages, "fsync_directory", interrupted_sync)
         with pytest.raises(OSError, match="archive interrupted"):
             pages.archive(image, base=base)
     assert image.read_bytes() == raw
@@ -289,12 +293,11 @@ def test_repack_budgets_the_largest_history_before_expansion(catalog, tmp_path, 
 
     root, path = _study(catalog, tmp_path)
     with CurrentArchive(root, path) as run:
-        run.points.split = True
         for i in range(3):
             run.publish({}, {}, lambda: i)
-        oldest = run.points.work_path(run.points.history()[0][1])
+    oldest = run.points.work_path(archived_ranges(run.points)[0])
     dest = tmp_path / "copy"
-    before = {p: state._stamp(p.stat()) for p in path.rglob("*") if p.is_file()}
+    before = {p: file_stamp(p.stat()) for p in path.rglob("*") if p.is_file()}
     size = pages.image_size
 
     def large_prior(work, *, header=None):
@@ -307,7 +310,7 @@ def test_repack_budgets_the_largest_history_before_expansion(catalog, tmp_path, 
         with pytest.raises(ValueError, match="insufficient space.*history"):
             repack.repack(path, dest)
     assert not dest.exists()
-    assert before == {p: state._stamp(p.stat()) for p in path.rglob("*") if p.is_file()}
+    assert before == {p: file_stamp(p.stat()) for p in path.rglob("*") if p.is_file()}
     assert repack.repack(path, dest)["generations"] == 3
 
 
@@ -387,20 +390,17 @@ def test_exact_template_proof_is_consumed_once_on_the_same_restored_cut(catalog,
             novelty.Novelty(saved).attach(restored.archive)
 
 
-@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
-def test_installed_metadata_and_hourly_save_work(stopped_publication, tmp_path, monkeypatch, layout, capsys):
+def test_installed_metadata_and_hourly_save_work(stopped_publication, tmp_path, monkeypatch, capsys):
     """Count visits, independent of machine speed or the learner's size."""
     from oeis_learn import evidence_snapshots, migration
     from oeis_learn.recovery_inventory import Purpose, walk
     from oeis_learn.timing import CoordinatorTiming
     from scripts.profile_report import storage_cut
 
-    if layout == "parquet":
-        pytest.importorskip("pyarrow.parquet")
     old = stopped_publication
     path, stage = tmp_path / "installed", tmp_path / "stage"
     args = old.state, old.catalog, path
-    report = migration.migrate(*args, stage=stage, layout=layout, rows=1, shard_groups=1)
+    report = migration.migrate(*args, stage=stage, rows=1, shard_groups=1)
     migration.migrate(*args, report["digest"], stage=stage)
     capsys.readouterr()
     for command in (["list", "sequences", "--format", "ids"], ["list", "programs", "--limit", "1"],
@@ -424,7 +424,7 @@ def test_installed_metadata_and_hourly_save_work(stopped_publication, tmp_path, 
     with CurrentArchive(old.catalog, path, timing=timing) as live:
         points = live.points
         expected = len(points.evidence.groups.files)
-        assert expected > 1 if layout == "parquet" else expected == 0
+        assert expected > 1
         assert sum(p.suffix == ".parquet" for p in hashed) == expected
         verify_image = points._verify_image
         observed = []
@@ -451,24 +451,26 @@ def test_installed_metadata_and_hourly_save_work(stopped_publication, tmp_path, 
             assert not any("FROM proposal_templates" in q for q in observed)
             assert timing.counters["verified_imported_events"] == (n-1) * points.evidence.report["events"]
             assert timing.counters["verified_imported_blocks"] == (n-1) * points.evidence.report["blocks"]
+            assert timing.counters["evidence_files"] == (n-1) * expected
+            for counter in ("evidence_bounds_ns", "evidence_inventory_ns", "evidence_paths_ns"):
+                assert timing.counters[counter] > 0
             assert prior not in hashed
             assert sum(p.suffix == ".parquet" for p in hashed) == (expected if n == 2 else 0)
             # A fresh cut before capture and another at rename are
             # mandatory even on a filesystem with coarse directory stamps.
             assert timing.counters["recovery_directory_walks"] - walks <= 4
-        if expected:
-            # Replacing a same-sized shard must invalidate the warm writer's
-            # receipt even if the attacker restores its original mtime.
-            paths = evidence_snapshots._paths(points.root, points.evidence.report, points.head["evidence"]["slot"])
-            shard = next(iter(paths.values()))
-            initial = shard.stat()
-            original = shard.read_bytes()
-            shard.write_bytes(b"!" * len(original))
-            os.utime(shard, ns=(initial.st_atime_ns, initial.st_mtime_ns))
-            with pytest.raises(ValueError, match="inventory"):
-                review.checkpoint(live)
-            assert len(points._records()) == 5 and shard in hashed
-            shard.write_bytes(original)
+        # Replacing a same-sized shard must invalidate the warm writer's
+        # receipt even if the attacker restores its original mtime.
+        paths = evidence_snapshots._paths(points.root, points.evidence.report, points.head["evidence"]["slot"])
+        shard = next(iter(paths.values()))
+        initial = shard.stat()
+        original = shard.read_bytes()
+        shard.write_bytes(b"!" * len(original))
+        os.utime(shard, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+        with pytest.raises(ValueError, match="inventory"):
+            review.checkpoint(live)
+        assert len(points._records()) == 5 and shard in hashed
+        shard.write_bytes(original)
     with pages.pin(points.root):
         inventory = walk(points, Purpose.PORTABLE)
         installation = walk(points, Purpose.INSTALL)
@@ -534,14 +536,14 @@ def test_retry_rotation_after_partially_published_pack(catalog, tmp_path, monkey
         with monkeypatch.context() as patch:
             patch.setattr(os, "replace", interrupt)
             if automatic:
-                patch.setattr(points, "range_fault", abort)
+                patch.setattr(points, "checkpoint_fault", abort)
                 with pytest.raises(OSError, match="restart before marker"):
                     live.publish({}, {}, lambda: 4)
             else:
                 # Defer preparation as well as retirement. A pin alone
                 # permits preparation, which would consume this fault early.
                 with monkeypatch.context() as hold:
-                    hold.setattr(points, "_compact", lambda *args: {})
+                    hold.setattr(checkpoint_rotation, "prepare", lambda *args: {})
                     live.publish({}, {}, lambda: 4)
                 report = points.cleanup_report(apply=True)
                 assert report["status"] == "deferred"
@@ -690,7 +692,7 @@ def test_interrupted_cleanup_repairs_owned_pack(catalog, tmp_path, missing, monk
         pages.archive(old, retire=False)
         (points.root/"pages"/(old.name+"."+missing)).unlink()
         with monkeypatch.context() as patch:
-            patch.setattr(points, "_compact", lambda *args: {})
+            patch.setattr(checkpoint_rotation, "prepare", lambda *args: {})
             live.publish({}, {}, lambda: 3)
         assert points.cleanup_report(apply=True)["status"] == "complete"
         assert not old.exists() and points.record(1, require_learner=False)[0]["generation"] == 1
@@ -722,7 +724,7 @@ def test_early_failure_charges_outstanding_original_once(catalog, tmp_path):
         session.publish({}, {}, lambda: 0)
         assert timer.counters["checkpoint_deferred_bytes"] == len(raw)
         assert timer.counters["checkpoint_outstanding_allocated_bytes"] == work.stat().st_blocks * 512
-        points._defer([work], "proof")
+        checkpoint_rotation.defer(points, [work], "proof")
         assert timer.counters["checkpoint_deferred_bytes"] == len(raw)
         work.write_bytes(raw)
         assert points.cleanup_report(apply=True)["status"] == "complete"

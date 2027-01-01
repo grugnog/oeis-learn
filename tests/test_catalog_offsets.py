@@ -45,37 +45,6 @@ def test_single_offset_restores_pinned_visible_and_reserved_terms(catalog):
     assert len(json.loads(reader.page("", 10))) == len(expected)
 
 
-def test_stopped_sample_keeps_pinned_recovery_blobs_after_source_disconnect(catalog, tmp_path):
-    from contextlib import closing
-    from fixtures.format6_cut import _catalog
-    from fixtures.storage_oracle import inventory
-    from oeis_learn import archive_reader, matching
-
-    original = catalog({})
-    donor_row(original, "A059095", "1")
-    donor_row(original, "A000002", "0,1", meta={"offset": 0}, terms="1,2,3,"+str(2**180),
-              reason="non-integer or oversized main-entry term")
-    expected = matching.project_catalog(original, tmp_path/"control")
-    assert expected["coverage"]["available"] == 2
-    donor_row(original, "A000003", "1")
-    sample = tmp_path/"sample"
-    with closing(archive_reader.immutable_image(original/"inventory.sqlite")) as db:
-        objects = dict(db.execute("SELECT aid, entry_oid FROM entries"))
-        # A loose-object copy cannot work on a packed catalog.
-        git = ["git", "--git-dir", original/"oeisdata.git"]
-        for aid, oid in objects.items():
-            subprocess.run([*git, "update-ref", "refs/tags/"+aid, oid], check=True)
-        subprocess.run([*git, "repack", "-adq"], check=True)
-        before = inventory(original)
-        _, count = _catalog(original, db, sample, {"A059095", "A000002"})
-        assert count == 2 and before == inventory(original)
-    original.rename(tmp_path/"offline")
-    actual = matching.project_catalog(sample, tmp_path/"projection")
-    assert actual["visible"] == expected["visible"] and actual["coverage"] == expected["coverage"]
-    assert subprocess.run(["git", "--git-dir", sample/"oeisdata.git", "cat-file", "-e",
-                           objects["A000003"]]).returncode != 0
-
-
 @pytest.mark.parametrize("offset,keywords,meta,bfile,error", [
     ("", "sign", {}, None, "malformed decimal"),
     ("1,x", "sign", {}, None, "malformed explicit offset"),

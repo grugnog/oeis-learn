@@ -1,4 +1,4 @@
-"""Check estimated reporting on disposable runs and approved transitions."""
+"""Exercise exact and estimated reporting across saved learning runs."""
 
 import pytest
 
@@ -6,21 +6,69 @@ from fixtures.storage_variety import estimated_observer
 
 
 @pytest.mark.serial
-def test_disposable_observer_arms_drive_real_draws_and_checkpoint(tmp_path):
-    from scripts.profile_storage import variety_trials
-    results = variety_trials(tmp_path / "arms", 1, 8, 32)
-    assert {row["variant"] for row in results} == {"exact", "compact", "estimated"}
-    for row in results:
-        assert row["failures"] and row["submitted"] == 8 and row["steps"] >= 2
-        assert row["probe_ns"] > 0 and row["training_ns"] > row["probe_ns"]
-        assert row["checkpoint_ns"] > 0 and row["restore_ns"] > 0
-        assert row["training_ns"] + row["checkpoint_ns"] == row["elapsed_ns"]
-        assert row["space"]["allocated"]["images"] > 0
-        if row["variant"] == "estimated":
-            assert row["promotion_ns"] == row["retained_keys"] == 0
-            assert 32768 < row["observer_bytes"] <= 65536
-        else:
-            assert row["promotion_ns"] > 0 and row["retained_keys"] >= 32
+def test_reporting_preserves_draws_receipts_and_next_optimizer_update(catalog, tmp_path):
+    from contextlib import closing
+    from fixtures.drivers import drain_run
+    from fixtures.learning_proof import learner_proof
+    from fixtures.storage_oracle import digest, observer_cut
+    from fixtures.storage_variety import LEGACY
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, i) for i in range(24)],
+                    "A000002": [(i, i*i + 11*(i % 3)) for i in range(24)]})
+    options = dict(seed=8181, fast_workers=1, solver_workers=1, check_workers=1)
+    period = "same-period"
+
+    def exercise(method):
+        state = tmp_path / method
+        keys = []
+        with Run(root, state, "cpu", **options) as run:
+            run.run_id = f"{options['seed']:032d}"
+            if method == "estimated":
+                run.novelty = estimated_observer(period)
+                run.novelty.attach(run.archive)
+            else:
+                run.novelty.period = period
+            record = run.novelty.record_template
+            for key in LEGACY:
+                record(key)
+            run.save()
+
+            def observe(key):
+                keys.append(key)
+                record(key)
+
+            # Freeze the companion model submission, keeping the real independent
+            # draw, fit, retry and training paths for both reporting methods.
+            run.novelty.record_template = observe
+            run.edit_proposals = lambda prompts, rows: {}
+            run.budget = lambda: 8
+            prompt = next(p for p in run.catalog_pages(1)[0] if p["entry"] == "A000002")
+            for i in range(1, 9):
+                run.decoded_pages.append([(prompt, "(program (return $index))")])
+                run.release_page()
+                drain_run(run)
+                if i in (4, 8):
+                    run.update_learner(8, 8)
+                if i == 4:
+                    run.save()
+            assert len(keys) == run.proposal_sources["independent"]["submitted"] == 8
+            expected = run.novelty.snapshot()
+        with closing(Run(root, state, "cpu", **options)) as resumed:
+            archive = resumed.archive
+            assert not archive.rejected and archive.generation == 3
+            assert resumed.novelty.snapshot() == expected and expected["counts"]["raw_draws"] == 8
+            cuts = [observer_cut(archive.points, g, [*LEGACY, *keys[:n]], method=method, period=period)
+                    for g, n in ((2, 4), (3, 8))]
+            receipts = list(archive.db.execute("SELECT id,digest,failed FROM proposals_seen ORDER BY id"))
+            assert any(failed for _, _, failed in receipts)
+            steps = resumed.training_metrics["optimizer_steps"]
+            assert steps >= 2
+            behavior = digest([keys, cuts, receipts, archive.publisher.verify(), resumed.rng.getstate()])
+            proof = learner_proof(resumed.learner, resumed.learning_rng, archive.view, 1, steps)
+            return behavior, proof
+
+    assert exercise("exact") == exercise("estimated")
 
 
 def test_bounded_observer_skips_database_and_replays_exact_contexts():
@@ -32,7 +80,7 @@ def test_bounded_observer_skips_database_and_replays_exact_contexts():
     archive = SimpleNamespace(generation=1, db=None)
     with pytest.raises(ValueError, match="64 KiB"):
         estimated_observer("x"*20000)
-    bounded = estimated_observer("trial")
+    bounded = estimated_observer("estimated-period")
     history = Novelty()
     keys = []
     history.record_template = keys.append
@@ -66,15 +114,15 @@ def test_bounded_observer_skips_database_and_replays_exact_contexts():
         Novelty.restore(history.snapshot(), report)
 
 
-def test_disposable_estimator_survives_save_without_promoting_exact_keys(catalog, tmp_path):
+def test_estimator_survives_save_without_promoting_exact_keys(catalog, tmp_path):
     from fixtures.drivers import next_page
     from oeis_learn.run import Run
 
     root = catalog({"A000001": [(i, i) for i in range(24)]})
-    source = tmp_path / "disposable"
+    source = tmp_path / "estimated"
     with Run(root, source, "cpu") as run:
         assert "distinct_canonical_submissions" in run.novelty.report()
-        run.novelty = estimated_observer("trial")
+        run.novelty = estimated_observer("estimated-period")
         run.novelty.attach(run.archive)
         prompt, = next_page(run)
         db = run.archive.db
@@ -89,64 +137,3 @@ def test_disposable_estimator_survives_save_without_promoting_exact_keys(catalog
         assert run.novelty.report()["estimated_canonical_submissions"] == 1
         for table in ("templates", "proposal_templates"):
             assert run.archive.db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
-
-
-def test_exact_generation_to_disposable_observer_is_bound_to_approved_cut(catalog, tmp_path):
-    """Exercise the authenticated period boundary on a private copy."""
-    from contextlib import closing
-    from hashlib import sha256
-    import shutil
-    from fixtures.storage_oracle import observer_cut
-    from fixtures.storage_variety import LEGACY
-    from oeis_learn.evidence import score_model
-    from oeis_learn.novelty import verify_templates
-    from oeis_learn.run import Run
-    from oeis_learn.tested import encode
-
-    root = catalog({"A000001": [(i, i) for i in range(24)]})
-    source, stage = tmp_path/"exact", tmp_path/"stage"
-    keys = [*LEGACY, sha256(b"valid").hexdigest()]
-    with Run(root, source, "cpu") as writer:
-        for key in keys:
-            writer.novelty.record_template(key)
-        exact = writer.novelty.snapshot()
-    period = exact["template_period"]
-    marker = dict(generation=1, period=period, method="hll-v1", count=len(keys), digest=exact["template_digest"])
-    approval = sha256(encode(marker)).digest()
-    original_score = score_model(source, 1)
-    shutil.copytree(source, stage)
-
-    def transition(run, decision):
-        if decision != approval:
-            raise ValueError("unapproved transition")
-        archive = run.archive
-        assert archive.generation == marker["generation"]
-        current = run.novelty.snapshot()
-        assert current == exact
-        verify_templates(current, archive.db, archive.generation)
-        observer = estimated_observer(period)
-        for key, in archive.db.execute("SELECT digest FROM proposal_templates WHERE period=? AND generation<=?",
-                                       (period, archive.generation)):
-            observer.record_template(key)
-        size = len(observer.snapshot()["template_variety"]) + len(encode(marker)) + len(encode(observer.report()))
-        assert size <= 65536
-        run.novelty = observer
-        observer.attach(archive)
-
-    with Run(root, stage, "cpu") as run:
-        with pytest.raises(ValueError, match="unapproved"):
-            transition(run, None)
-        assert run.novelty.snapshot() == exact
-        transition(run, approval)
-        run.novelty.record_template(keys[0])
-    with Run(root, stage, "cpu") as resumed:
-        observer_cut(resumed.archive.points, 2, keys, method="estimated", period=period)
-        resumed.novelty.record_template(keys[-1])
-        resumed.novelty.record_template("2"*64)
-    with closing(Run(root, stage, "cpu")) as resumed:
-        observer_cut(resumed.archive.points, 3, [*keys, "2"*64], method="estimated", period=period)
-    assert score_model(stage, 1)["score"] == original_score["score"]
-    assert score_model(source, 1) == original_score
-    with closing(Run(root, source, "cpu")) as rollback:
-        assert rollback.archive.generation == 1 and rollback.novelty.snapshot() == exact
-        observer_cut(rollback.archive.points, 1, keys, method="exact", period=period)

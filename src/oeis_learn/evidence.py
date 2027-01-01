@@ -316,9 +316,9 @@ def reassess(reader, entry, prompt, binding, previous, *, previous_prompt, previ
             _coverage(previous, entry, prior["revision"], len(prompt),
                       binding["executable"]["rules"]["fuel"])
         else:
-            from . import format6
+            from . import historical_receipt
 
-            format6.validate(previous, entry, previous["revision"], previous_prompt)
+            historical_receipt.validate(previous, entry, previous["revision"], previous_prompt)
     except (KeyError, TypeError, ValueError, OverflowError):
         return decision("incompatible_history")
 

@@ -10,7 +10,10 @@ from fixtures.admission import proposal
 from fixtures.drivers import drain_checks
 from fixtures.publication import LONG, evaluated
 from oeis_learn import _native, evidence, evidence_store, migration, publication, qualification
+from oeis_learn import migration_evidence
 from oeis_learn.evaluation import CurrentArchive, pack
+from oeis_learn.evidence_scratch import Files
+from oeis_learn.migration_io import Progress
 from oeis_learn.tested import encode
 
 
@@ -18,9 +21,10 @@ def test_comparison_budget_stops_at_exact_owner_and_resumes_committed_prefix(cat
     root = catalog({f"A{n:06d}": [(i, i) for i in range(24)] for n in range(1, 4)})
     stage = tmp_path/"stage"
     stage.mkdir()
-    evidence_store.Files(stage, sha256(b"pins").hexdigest(), create=True)
-    with (CurrentArchive(root, tmp_path/"old") as old, CurrentArchive(root, tmp_path/"new", epoch=2) as target,
-          closing(_native.Store(stage/"index.sqlite")) as db):
+    files = Files(stage, sha256(b"pins").hexdigest(), create=True)
+    with CurrentArchive(root, tmp_path/"old") as old, CurrentArchive(root, tmp_path/"new", epoch=2) as target:
+        db = target.db
+        owner = migration_evidence._initialize(db, b"pins")
         for cursor in (1, 2):
             old.enqueue([proposal(cursor)])
             drain_checks(old)
@@ -40,8 +44,10 @@ def test_comparison_budget_stops_at_exact_owner_and_resumes_committed_prefix(cat
         assert old.publisher.comparisons(verdict) == decisions
 
         def build(resume):
-            return evidence_store._build(db, stage, source, target, b"pins", "sqlite", 1, 1, lambda _: None,
-                                         resume, evidence_store.Progress())
+            progress = Progress()
+            sink = migration_evidence.Publication(db, target, progress, owner)
+            return evidence_store._build(db, stage, source, target, b"pins", 1, 1, lambda _: None,
+                                         resume, progress, sink=sink, workers=1, files=files)
 
         limit = 128 << 10
         expand = _native.expand_reply

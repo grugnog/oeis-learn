@@ -1,4 +1,4 @@
-"""Only the migration reader may interpret pre-cutover save layouts."""
+"""Old archives must never be opened as fresh runs."""
 import json
 
 import pytest
@@ -8,20 +8,23 @@ from oeis_learn.cli import main
 from oeis_learn.run import Run
 
 
-def test_historical_archive_is_read_only_and_requires_migration(stopped_publication):
+def test_historical_archive_is_refused_before_mutation(catalog, tmp_path):
+    from fixtures.storage_oracle import inventory
+    from oeis_learn import migration
     from oeis_learn.state import saved_status
 
-    source = stopped_publication
-    (source.state / "writer.lock").unlink()
-
-    def inventory():
-        return {p.relative_to(source.state): p.read_bytes() for p in source.state.rglob("*") if p.is_file()}
-
-    before = inventory()
-    for visit in (lambda: saved_status(source.state), lambda: Run(source.catalog, source.state, "cpu")):
-        with pytest.raises(ValueError, match="migrate --preview"):
+    source = tmp_path / "historical"
+    source.mkdir()
+    (source / "archive.sqlite").write_bytes(b"unsupported")
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    before = inventory(source)
+    stage, destination = tmp_path / "stage", tmp_path / "new"
+    for visit in (lambda: saved_status(source), lambda: Run(root, source, "cpu"),
+                  lambda: migration.migrate(source, root, destination, stage=stage)):
+        with pytest.raises(ValueError, match="historical archive"):
             visit()
-        assert before == inventory()
+        assert before == inventory(source)
+        assert not stage.exists() and not destination.exists()
 
 
 def test_saved_public_commands(catalog, tmp_path, capsys):
@@ -48,6 +51,7 @@ def test_saved_public_commands(catalog, tmp_path, capsys):
 
 
 @pytest.mark.parametrize("argv", [
+    ["migrate", "--layout"], ["migrate", "--retire-loop-probes"],
     ["run", "--cross-target-matching"], ["run", "--cross-target-mode", "full"],
     ["score-model", "--checkpoint", "a" * 64], ["list", "programs", "--min-savings", "1"],
     ["list", "programs", "--min-ratio", "1"], ["list", "programs", "--rank", "ratio"],

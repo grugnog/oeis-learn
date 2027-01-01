@@ -18,7 +18,8 @@ def finish(source, target, root, report, progress, fault, verified_image_stamp=N
     """Keep the verified scratch image until sealing. No third full image."""
     from .evidence_parquet import stamp
     from .evidence_scratch import private_journal
-    from .migration import _has, _historical_firsts, _index_history
+    from .migration_source import has
+    from .migration import _historical_firsts, _index_history
     from .migration_stage import copy_image
 
     raw = (root/"ready").read_bytes()
@@ -29,7 +30,7 @@ def finish(source, target, root, report, progress, fault, verified_image_stamp=N
     with closing(_native.Store(image)) as db:
         private_journal(db, root)
         db.execute("PRAGMA synchronous=FULL")
-        if not _has(db, "migration_ranges"):
+        if not has(db, "migration_ranges"):
             if not verified_image_stamp and bytes(_native.maintenance_digest(db)).hex() != ready["image"]:
                 raise ValueError("changed verified publication image")
             with compact.publication_transaction(db):

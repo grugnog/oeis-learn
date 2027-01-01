@@ -6,12 +6,10 @@ import json
 import os
 import resource
 import shutil
-import sqlite3
 import sys
 import time
 from collections import Counter, deque
 from contextlib import contextmanager
-from itertools import chain
 
 from .migration_capacity import write_budget
 from .tested import encode
@@ -246,63 +244,3 @@ class Progress:
                     fields["phase_eta_s"] = round((total - completed) / rate)
         self.samples.append((now, completed))
         self.emit(**{unit: completed, "total_" + unit: total}, **fields)
-
-
-class AuditWriter:
-    """Keep audit rowids in source order and links behind their parent rows."""
-
-    def __init__(self, db, *, append, limit=64, budget=4 << 20, progress=None):
-        self.progress = progress
-        self.db = db
-        self.append = append and not db.execute("SELECT 1 FROM recipient_verdicts LIMIT 1").fetchone()
-        self.limit = min(limit, db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) // 10)
-        if self.limit < 1:
-            raise ValueError("SQLite variable limit too low for an audit")
-        self.budget = budget
-        self.size = 0
-        self.rows = []
-        self.links = []
-
-    def publish(self, publisher, prepared, entry, *, proof=None, occurrence=None):
-        # A duplicate may need the previous attestation link while resolving
-        # conflicting evidence. A withdrawal ends the append-only invariant.
-        if self.db.execute("SELECT 1 FROM recipient_verdicts WHERE entry=? AND evaluation=?",
-                           (entry, prepared["evaluation"])).fetchone():
-            self.flush()
-            verdict = publisher._publish(prepared, (), occurrence=occurrence)[entry]
-            if self.db.execute("SELECT 1 FROM membership_events WHERE verdict=? AND kind='withdrawal'",
-                               (verdict,)).fetchone():
-                self.append = False
-            return verdict
-        if self.append:
-            check = prepared["checks"][entry]
-            # A new proof of the same authenticated end cannot change the
-            # entry's band. Leave the fast path on any exception to that rule.
-            prior = self.db.execute("""SELECT json_extract(v.result,'$.matched')
-                FROM current_examples c JOIN recipient_verdicts v ON v.id=c.verdict
-                WHERE c.entry=? LIMIT 1""", (entry,)).fetchone()
-            if not check["eligible"] or not check["source_end"] or prior and prior != (check["matched"],):
-                self.append = False
-        return publisher._publish(prepared, (), append=self.append, proof=proof, occurrence=occurrence)[entry]
-
-    def add(self, fields, link):
-        size = sum(len(v.encode()) if isinstance(v, str) else 8 for v in (*fields, *(link or ())))
-        if self.size + size > self.budget:
-            self.flush()
-        self.rows.append(fields)
-        self.size += size
-        if link:
-            self.links.append(link)
-        if len(self.rows) >= self.limit or self.size >= self.budget:
-            self.flush()
-
-    def flush(self):
-        if self.rows and self.progress:
-            self.progress.check("audit_rows", write_budget(self.size, len(self.rows)))
-        for table, rows in (("historical_audits", self.rows), ("attested_links", self.links)):
-            if rows:
-                params = "(" + ",".join("?" * len(rows[0])) + ")"
-                values = ",".join([params] * len(rows))
-                self.db.execute(f"INSERT INTO {table} VALUES {values}", tuple(chain.from_iterable(rows)))
-                rows.clear()
-        self.size = 0

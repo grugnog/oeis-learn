@@ -8,11 +8,11 @@ from pathlib import Path
 import pytest
 
 from fixtures.drivers import drain_checks
-from oeis_learn import attribution, cli, matching, rewrite, state
-from oeis_learn.evaluation import CurrentArchive
-
-
+from fixtures.recovery_ranges import archived_ranges
 from fixtures.seals import current_roots
+from oeis_learn import attribution, checkpoint_files, checkpoint_markers, checkpoint_rotation, cli, matching, rewrite, state
+from oeis_learn import migration_stage
+from oeis_learn.evaluation import CurrentArchive
 
 ENTRY = "A000001"
 IDENTITY = "(program (return $index))"
@@ -77,6 +77,7 @@ def test_first_save_syncs_state_before_publishing(catalog, tmp_path, monkeypatch
         synced.append(path)
 
     monkeypatch.setattr(state, "fsync_directory", observe)
+    monkeypatch.setattr(checkpoint_files, "fsync_directory", observe)
     with CurrentArchive(root, directory) as session:
         points = session.points
         replace = os.replace
@@ -121,8 +122,7 @@ def test_first_save_syncs_state_before_publishing(catalog, tmp_path, monkeypatch
         assert points.record(1)[0]["generation"] == 1
 
 
-@pytest.mark.parametrize("workers", [1, 2])
-def test_page_retirement_orders_manifest_and_directory_sync(tmp_path, monkeypatch, workers):
+def test_page_retirement_orders_manifest_and_directory_sync(tmp_path, monkeypatch):
     from oeis_learn import checkpoint_pages, state
 
     data = b"historical work" * 9000
@@ -170,17 +170,18 @@ def test_page_retirement_orders_manifest_and_directory_sync(tmp_path, monkeypatc
                 unlink(path, *args, **kwargs)
 
         with monkeypatch.context() as patch:
-            patch.setattr(state, "fsync_directory", synced)
+            patch.setattr(checkpoint_pages, "fsync_directory", synced)
+            patch.setattr(checkpoint_files, "fsync_directory", synced)
             patch.setattr(os, "replace", swapped)
             patch.setattr(Path, "unlink", removed)
             with pytest.raises(OSError, match=stop):
-                checkpoint_pages.archive(image, workers=workers)
+                checkpoint_pages.archive(image)
         assert image.exists() == (stop != "after_unlink")
         with checkpoint_pages.readable(image) as verified:
             assert verified.read_bytes() == data
 
 
-def test_parallel_range_failure_retains_source_and_retry_is_identical(tmp_path, monkeypatch):
+def test_pack_failure_retains_source_and_retry_is_identical(tmp_path, monkeypatch):
     from oeis_learn import checkpoint_pages as pages
 
     blocks = [bytes([n]) * pages.PAGE_BYTES for n in range(10)]
@@ -204,26 +205,26 @@ def test_parallel_range_failure_retains_source_and_retry_is_identical(tmp_path, 
     with monkeypatch.context() as patch:
         patch.setattr(pages, "_compress", interrupt)
         with pytest.raises(OSError, match="range failure"):
-            pages.archive(image, workers=2)
+            pages.archive(image)
     assert image.read_bytes() == data
     assert not (folder / (digest + ".json")).exists()
     assert all(p.is_file() for p in folder.iterdir())
-    assert pages.archive(image, workers=2, retire=False)
+    assert pages.archive(image, retire=False)
     assert image.read_bytes() == data
     assert {p.name: p.read_bytes() for p in folder.iterdir()} == {
         p.name: p.read_bytes() for p in (tmp_path / "reference" / "pages").iterdir()}
     # A previously shared range must still be read and verified before unlink.
     (folder / (digest + ".pack")).write_bytes(b"damaged")
     with pytest.raises(ValueError, match="recovery range"):
-        pages.archive(image, workers=2)
+        pages.archive(image)
     assert image.read_bytes() == data
 
 
-def test_compact_live_rotates_and_reopens_with_independent_fallback(catalog, tmp_path):
+def test_live_rotates_and_reopens_with_independent_fallback(catalog, tmp_path):
     from random import Random
     from fixtures.admission import proposal
     from fixtures.drivers import FittedReplay
-    from oeis_learn import compact, training_snapshot
+    from oeis_learn import training_snapshot
     from oeis_learn.timing import CoordinatorTiming
 
     root = catalog({ENTRY: [(i, i) for i in range(30)]})
@@ -231,8 +232,6 @@ def test_compact_live_rotates_and_reopens_with_independent_fallback(catalog, tmp
     timing = CoordinatorTiming("summary")
     records = []
     with FittedReplay(root, state, timing=timing) as live:
-        compact.enable_live_trial(live.db, receipts=True, steps=True)
-        live.points.range_workers = 2
         for version in range(5):
             live.enqueue([proposal(version+1)])
             drain_checks(live)
@@ -269,7 +268,6 @@ def test_benchmark_pinned_endpoints_do_not_access_learners(catalog, tmp_path, mo
     root = catalog({ENTRY: [(n, n) for n in range(30)]})
     path = tmp_path / "state"
     with CurrentArchive(root, path) as session:
-        session.points.split = split
         learners = set()
         for i in range(3):
             progress = dict(run_id="same", proposal_sources={"model": {"submitted": i}},
@@ -279,6 +277,8 @@ def test_benchmark_pinned_endpoints_do_not_access_learners(catalog, tmp_path, mo
                             discovery_events=dict(first_ids=0, first_by_band={}, first_by_source={}, first_by_route={}))
             session.publish(dict(index=i), progress, lambda: i)
             learners.add(session.points.root / session.points.record()[0]["learner"])
+    if split:
+        archived_ranges(session.points)
     original = Path.open
 
     def guarded(self, *args, **kwargs):
@@ -363,7 +363,7 @@ def test_moved_review_recovery_and_historical_scoring(catalog, tmp_path):
     from oeis_learn.evidence import score_model
     from oeis_learn.learning import Learner
     from oeis_learn.state import RecoveryPoints
-    from scripts.profile_storage import live_space
+    from oeis_learn import checkpoint_pages, recovery_inventory
 
     root = catalog({ENTRY: [(n, n) for n in range(30)]})
     state = tmp_path / "original"
@@ -387,8 +387,12 @@ def test_moved_review_recovery_and_historical_scoring(catalog, tmp_path):
     points = RecoveryPoints(moved)
     first, second = map(points.learner_path, pair)
     assert not first.samefile(second)
-    assert live_space(moved, fallback=True)["allocated"]["learners"] == sum(
-        p.stat().st_blocks*512 for p in (first, second))
+    with checkpoint_pages.pin(points.root):
+        history, files = points.verified_history()
+        learners = {points.learner_path(row) for _, row in history} & files
+        assert learners == {first, second}
+        physical = recovery_inventory.census(moved, learners, {}, verified=True)
+        assert physical["allocation_by_role"]["pinned"] == sum(p.stat().st_blocks*512 for p in learners)
     results = []
     for generation in range(1, 6):
         with points.publication(generation) as (row, publisher):
@@ -862,7 +866,6 @@ def test_five_split_checkpoints_independent_ranges_relocated_and_pinned(catalog,
     base = tmp_path/"source"
     with CurrentArchive(root, base) as session:
         points = session.points
-        points.split = True
         session.db.execute("CREATE TABLE immutable_data(value BLOB)")
         session.db.execute("INSERT INTO immutable_data VALUES(randomblob(360000))")
         for i in range(1, 6):
@@ -870,19 +873,17 @@ def test_five_split_checkpoints_independent_ranges_relocated_and_pinned(catalog,
             drain_checks(session)
             session.refresh()
             session.publish({}, {}, lambda: 0)
-            assert points.head["ranges"]["slot"] == (i-1) % 2
-            assert points.head["tail"]["receipts"] == i
-        assert points.head["ranges"]["reused"] > 0
-        for i in range(1, 6):
-            row, _ = points.record(i)
-            assert not (points.root/row["work"]).exists()
-            with points.publication(i) as (_, publisher):
-                assert publisher.db.execute("SELECT count(*) FROM proposals_seen").fetchone() == (i,)
+    for i, row in enumerate(archived_ranges(points), 1):
+        assert row["ranges"]["slot"] == (i-1) % 2
+        assert row["tail"]["receipts"] == i
+        assert not (points.root/row["work"]).exists()
+        with points.publication(i) as (_, publisher):
+            assert publisher.db.execute("SELECT count(*) FROM proposals_seen").fetchone() == (i,)
     moved = tmp_path/"moved"
     shutil.move(base, moved)
     points = state.RecoveryPoints(moved)
     recent = [points.record(generation)[0] for generation in (5, 4)]
-    assets = [list(checkpoint_pages.segments(points.root/row["work"])) for row in recent]
+    assets = [points.work_paths(row) for row in recent]
     assert set(assets[0]).isdisjoint(assets[1])
     assert all(p.stat().st_nlink == 1 for p in assets[0]+assets[1])
     # Reading a sealed image pins its ranges while cleanup is attempted.
@@ -899,9 +900,8 @@ def test_five_split_checkpoints_independent_ranges_relocated_and_pinned(catalog,
     assert points.cleanup() is None
 
 
-@pytest.mark.parametrize("point", ["before_range", "after_range", "manifest", "before_rotation",
-                                    "before_marker", "marker_synced"])
-def test_failed_range_write_does_not_advance_checkpoint(tmp_path, catalog, monkeypatch, point):
+@pytest.mark.parametrize("point", ["before_rotation", "before_marker", "marker_synced"])
+def test_failed_publication_does_not_advance_checkpoint(tmp_path, catalog, point):
     import errno
     from oeis_learn import state
 
@@ -909,14 +909,13 @@ def test_failed_range_write_does_not_advance_checkpoint(tmp_path, catalog, monke
     base = tmp_path/"state"
     with CurrentArchive(root, base) as session:
         points = session.points
-        points.split = True
         for _ in range(2):
             session.publish({}, {}, lambda: 0)
         def fail(phase):
             if phase == point:
                 raise OSError(errno.ENOSPC, "scratch full")
 
-        points.range_fault = fail
+        points.checkpoint_fault = fail
         with pytest.raises(OSError, match="scratch full"):
             session.publish({}, {}, lambda: 0)
     points = state.RecoveryPoints(base)
@@ -925,108 +924,121 @@ def test_failed_range_write_does_not_advance_checkpoint(tmp_path, catalog, monke
     assert points.cleanup() is not None and points.cleanup() == 0
 
 
-def test_identical_work_has_independent_manifests_and_verified_reuse(catalog, tmp_path):
+def test_historical_ranges_have_independent_manifests(catalog, tmp_path):
     from oeis_learn import checkpoint_pages
-    from oeis_learn.timing import CoordinatorTiming
 
     root = catalog({ENTRY: [(n, n) for n in range(30)]})
-    timing = CoordinatorTiming("summary")
-    with CurrentArchive(root, tmp_path/"history", timing=timing) as session:
+    with CurrentArchive(root, tmp_path/"history") as session:
         points = session.points
-        points.split = True
-        first, second, third = [session.save({}) for _ in range(3)]
-        assert first["work"] == second["work"] == third["work"]
-        a, b, c = map(points.work_paths, (first, second, third))
-        assert a == c and set(a).isdisjoint(b)
-        assert third["ranges"]["reused"] == sum(p.stat().st_size for p in set(c[1:]))
-        assert timing.counters["range_reused_bytes"] == third["ranges"]["reused"]
-        assert timing.counters["range_written_bytes"] == sum(p.stat().st_size for p in set(a[1:]+b[1:]))
-        assert {"archive_ranges", "verify_ranges", "range_sync"} <= timing.totals.keys()
-        assert points.cleanup() == 0
-        b[0].write_bytes(b"{}")
-        assert points.record()[0] == third
+        for _ in range(3):
+            session.save({})
+    first, second, third = archived_ranges(points)
+    assert first["work"] == second["work"] == third["work"]
+    a, b, c = map(points.work_paths, (first, second, third))
+    assert a == c and set(a).isdisjoint(b)
+    assert points.cleanup() == 0
+    b[0].write_bytes(b"{}")
+    assert points.record()[0] == third
+    with pytest.raises(ValueError, match="manifest"):
+        checkpoint_pages.verify_cut(points.root/second["work"], second["ranges"])
+    assert points.cleanup() is None
+
+
+def test_standalone_pack_cannot_substitute_for_historical_ranges(catalog, tmp_path):
+    from shutil import copyfile
+    from oeis_learn import checkpoint_pages, recovery_inventory
+
+    root = catalog({ENTRY: [(n, n) for n in range(30)]})
+    with CurrentArchive(root, tmp_path / "history") as session:
+        points = session.points
+        for _ in range(3):
+            session.save({})
+    first, _, _ = archived_ranges(points)
+    path = points.work_path(first)
+    with checkpoint_pages.pin(points.root, exclusive=True):
+        with checkpoint_pages.readable(path, header=first["ranges"]) as image:
+            copyfile(image, path)
+        pending = {path: checkpoint_pages.archive(path, retire=False)}
+        deps = {}
+        recovery_inventory.pin_history(points, points.history(), pending, deps)
+        assets = points.work_paths(first)
+        assert set(assets) <= deps.keys()
+        assets[0].write_bytes(b"{}")
         with pytest.raises(ValueError, match="manifest"):
-            checkpoint_pages.verify_cut(points.root/second["work"], second["ranges"])
-        assert points.cleanup() is None
+            recovery_inventory.pin_history(points, points.history(), pending, {})
 
 
-def test_partial_range_and_interrupted_cleanup_leave_both_commits(catalog, tmp_path, monkeypatch):
-    import errno
+def test_interrupted_range_cleanup_and_first_standalone_save(catalog, tmp_path, monkeypatch):
     from oeis_learn import checkpoint_pages
 
     root = catalog({ENTRY: [(i, i) for i in range(30)]})
-    with CurrentArchive(root, tmp_path/"trial") as session:
-        points = session.points
-        points.split = True
-        points.range_workers = 2
+    directory = tmp_path / "history"
+    with CurrentArchive(root, directory) as session:
         for _ in range(2):
             session.publish({}, {}, lambda: 0)
-        session.db.execute("CREATE TABLE large_tail(payload BLOB)")
-        session.db.execute("INSERT INTO large_tail VALUES(randomblob(440000))")
-        stage = checkpoint_pages._stage_range
-
-        def truncate(path, data):
-            path.write_bytes(b"partial")
-            raise OSError(errno.ENOSPC, "partial segment")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(checkpoint_pages, "_stage_range", truncate)
-            with pytest.raises(OSError, match="partial segment"):
-                session.publish({}, {}, lambda: 0)
-        assert checkpoint_pages._stage_range is stage
-
-        def stop(phase):
-            if phase == "manifest":
-                raise InterruptedError("after sync")
-
-        points.range_fault = stop
-        with pytest.raises(InterruptedError):
-            session.publish({}, {}, lambda: 0)
-        assert points.record()[0]["generation"] == 2
-        assert points.record(1)[0]["generation"] == 1
+    first, second = archived_ranges(session.points)
+    with CurrentArchive(root, directory) as session:
+        points = session.points
+        assert points.head == second
+        assert not hasattr(points, "split") and not hasattr(checkpoint_pages, "freeze")
+        # A torn old range never grants ownership. An authenticated orphan
+        # can be reclaimed on a retry even after the previous unlink failed.
+        folder = points.work_paths(first)[0].parent
+        torn = folder / ("c" * 64)
+        torn.write_bytes(b"partial")
+        for key in ("d", "e"):
+            orphan = folder / (key * 64)
+            orphan.write_bytes(b"unused")
+            checkpoint_pages.claim(orphan, orphan, points.digest(orphan))
         unlink = Path.unlink
 
         def interrupted(path, *args, **kwargs):
             unlink(path, *args, **kwargs)
-            if path.parent.name == "replica-0":
+            if path.parent == folder:
                 raise InterruptedError("after unlink")
 
         with monkeypatch.context() as patch:
             patch.setattr(Path, "unlink", interrupted)
             assert points.cleanup() is None
-        assert points.cleanup() is not None and points.cleanup() == 0
-        assert points.record()[0]["generation"] == 2
-        assert points.record(1)[0]["generation"] == 1
-        points.range_fault = lambda phase: None
+        assert points.cleanup() == len(b"unused") and points.cleanup() == 0
+        assert torn.read_bytes() == b"partial"
+        assert points.record()[0] == second and points.record(1)[0] == first
         session.publish({}, {}, lambda: 0)
-        assert points.record()[0]["generation"] == 3
+        latest = points.head
+        assert latest["parent"] == [2, second["work"]]
+        assert "ranges" not in latest and "tail" not in latest
+        assert points.work_path(latest).is_file()
+        assert points.record(2)[0] == second
+    with CurrentArchive(root, directory) as session:
+        assert session.points.head == latest
+    points.work_path(latest).write_bytes(b"lost")
+    with CurrentArchive(root, directory) as session:
+        assert session.points.head == second
 
 
 def test_split_old_failure_and_first_step_survive_single_range_loss(tmp_path, catalog):
     from random import Random
     from fixtures.admission import proposal
     from fixtures.drivers import FittedReplay
-    from oeis_learn import checkpoint_pages, compact, training_snapshot
+    from oeis_learn import checkpoint_pages, training_snapshot
 
     root = catalog({ENTRY: [(i, i) for i in range(30)]})
     path = tmp_path/"history"
     failure = dict(proposal(90), assignment=None)
     with FittedReplay(root, path) as live:
-        compact.enable_live_trial(live.db, receipts=True, steps=True)
         points = live.points
-        points.split = True
         live.enqueue([failure, proposal(1)])
         drain_checks(live)
         list(live.deliveries())
-        rows = []
         for version in range(3):
             view = live.publisher.training()
             ticket, _ = view.sample_batch(Random(version), (1,), version)
             assert view.apply(ticket, version, lambda: None)
-            rows.append(live.save({}))
+            live.save({})
         step = training_snapshot.learning_step(live.db, 1)
         blob, = live.db.execute("SELECT failed FROM proposals_seen WHERE failed IS NOT NULL").fetchone()
         assert blob and step
+    rows = archived_ranges(points)
     for damaged, intact in ((2, 3), (3, 2)):
         row = rows[damaged-1]
         with points.publication(damaged) as (_, owner):
@@ -1176,14 +1188,14 @@ def test_fallback_change_blocks_retirement(catalog, tmp_path, monkeypatch, when)
         session.publish({}, {}, lambda: 0)
         fallback = points.work_path(points.head)
         if when == "before_publication":
-            compact = points._compact
+            compact = checkpoint_rotation.prepare
 
             def change(*args):
                 pending = compact(*args)
                 fallback.write_bytes(b"damage")
                 return pending
 
-            monkeypatch.setattr(points, "_compact", change)
+            monkeypatch.setattr(checkpoint_rotation, "prepare", change)
             with pytest.raises(ValueError, match="before publication"):
                 session.publish({}, {}, lambda: 0)
             assert len(points._records()) == 2
@@ -1213,13 +1225,13 @@ def test_legacy_identical_pair_needs_repack_before_retirement(catalog, tmp_path,
         assert second.pop("work_replica")
         marker = points._records()[0]
         # Force a same-tick replacement even on fine-grained filesystems.
-        stamp = state._stamp
+        stamp = checkpoint_markers.file_stamp
         before = stamp(points.root.stat())
 
         def same_tick(info):
             return before if (info.st_dev, info.st_ino) == before[:2] else stamp(info)
 
-        monkeypatch.setattr(state, "_stamp", same_tick)
+        monkeypatch.setattr(checkpoint_markers, "file_stamp", same_tick)
         marker.unlink()
         raw = json.dumps(second, sort_keys=True).encode()
         marker.with_name(f"{2:016d}-{hashlib.sha256(raw).hexdigest()}.commit").write_bytes(raw)
@@ -1236,9 +1248,9 @@ def test_working_copy_cannot_change_imported_prefix(stopped_publication, tmp_pat
     old = stopped_publication
     path, stage = tmp_path / "installed", tmp_path / "stage"
     args = old.state, old.catalog, path
-    approved = migration.migrate(*args, stage=stage, layout="sqlite")
+    approved = migration.migrate(*args, stage=stage)
     migration.migrate(*args, approved["digest"], stage=stage)
-    for sql in ("UPDATE audit_events SET matched=matched+1 WHERE status!='reusable'",
+    for sql in ("UPDATE audit_events SET matched=matched+1 WHERE ordinal=1",
                 "UPDATE audit_events SET slot=slot+1 WHERE ordinal=1",
                 "UPDATE audit_profiles SET data='{}' WHERE id=1",
                 "UPDATE proposal_profiles SET selection='{}' WHERE id=1",
@@ -1377,9 +1389,10 @@ def test_repack_reports_pinned_and_refreshes_current(catalog, tmp_path):
         src = tmp_path / f"source-{split}"
         new = tmp_path / f"copy-{split}"
         with CurrentArchive(root, src) as session:
-            session.points.split = split
             session.publish({}, {}, lambda: 0)
             session.db.execute("CREATE TABLE unsaved(v)")
+        if split:
+            archived_ranges(session.points)
         result = repack.repack(src, new, page_size=8192)
         assert result["skipped_pinned"] == int(split)
         assert result["rewritten"] == int(not split)
@@ -1394,11 +1407,13 @@ def test_repack_checks_installation_and_retained_rollback(stopped_publication, t
     old = stopped_publication
     installed, stage, dest = tmp_path / "installed", tmp_path / "stage", tmp_path / "copy"
     args = old.state, old.catalog, installed
-    approved = migration.migrate(*args, stage=stage, layout="sqlite")
+    approved = migration.migrate(*args, stage=stage)
     migration.migrate(*args, approved["digest"], stage=stage)
     report = json.loads((installed / "migration.json").read_bytes())
     previous = installed / "history" / f'epoch-{report["source"]["epoch"]}'
-    retained = next(previous / name for name in report["rollback"]["assets"] if name.endswith(".sqlite"))
+    prior = state.RecoveryPoints(previous)
+    retained = prior.work_path(prior.record()[0])
+    assert str(retained.relative_to(previous)) in report["rollback"]["assets"]
     for source in (retained, installed / "installation.json"):
         backup = source.rename(tmp_path / "saved")
         with pytest.raises(ValueError, match="portable dependency"):
@@ -1409,10 +1424,10 @@ def test_repack_checks_installation_and_retained_rollback(stopped_publication, t
         assert not dest.exists()
         backup.replace(source)
     repack.repack(installed, dest, page_size=8192)
-    migration._install_seal(dest, report)
+    migration_stage.install_seal(dest, report)
     twice = tmp_path / "twice"
     repack.repack(dest, twice, page_size=4096)
-    migration._install_seal(twice, report)
+    migration_stage.install_seal(twice, report)
     installed.rename(tmp_path / "offline")
     dest.rename(tmp_path / "also-offline")
     with CurrentArchive(old.catalog, twice) as live:
@@ -1554,12 +1569,11 @@ def test_save_rechecks_bytes_without_replaying_verified_same_writer(catalog, tmp
 
 
 def test_external_files_are_sealed_once_per_replica(stopped_publication, tmp_path, monkeypatch):
-    pytest.importorskip("pyarrow.parquet")
     from oeis_learn import evidence_snapshots, evidence_store, migration, repack, review, state
     old = stopped_publication
     directory, stage = tmp_path / "paired", tmp_path / "approved"
     args = old.state, old.catalog, directory
-    opts = dict(stage=stage, layout="parquet", rows=1, shard_groups=1)
+    opts = dict(stage=stage, rows=1, shard_groups=1)
     report = migration.migrate(*args, **opts)
     migration.migrate(*args, report["digest"], stage=stage)
     with CurrentArchive(old.catalog, directory) as live:
@@ -1657,9 +1671,9 @@ def test_scratch_is_guarded_and_sigkill_residue_is_swept(catalog, tmp_path, monk
     root = catalog({ENTRY: [(i, i) for i in range(30)]})
     source = tmp_path / "archive"
     with CurrentArchive(root, source) as session:
-        session.points.split = True
         session.publish({}, {}, lambda: 0)
         points = session.points
+    archived_ranges(points)
     scratch = source / ".scratch"
     scratch.mkdir(mode=0o700)
     foreign = scratch / "oeis-work-unrelated"

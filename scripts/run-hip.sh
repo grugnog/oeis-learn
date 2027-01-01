@@ -76,7 +76,7 @@ esac
 state=$(realpath -m -- "${OEIS_RUN:-$HOME/oeis-state}")
 mkdir -p -- "$state"
 if [[ -e $state/archive.sqlite || -L $state/archive.sqlite ]]; then
-    echo "Historical archive. Use migrate --preview on a stopped format-6 save first." >&2
+    echo "Historical archive. Use its producing revision for replay." >&2
     exit 1
 fi
 if [[ -e $state/switch.pending || -L $state/launch.json || -L $state/history ]]; then

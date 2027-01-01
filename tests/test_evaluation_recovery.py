@@ -9,7 +9,7 @@ import pytest
 from fixtures.admission import proposal
 from fixtures.drivers import FittedReplay, advance_check, drain_checks, open_groups
 from fixtures.receipts import learning_summary, membership_events
-from oeis_learn import _native, attribution, checkpoint_reports, compact, matching, rewrite, state
+from oeis_learn import _native, attribution, checkpoint_reports, matching, rewrite, state
 from oeis_learn.evaluation import CurrentArchive, unpack
 from oeis_learn.obligations import WorkLedger, WorkPressure
 
@@ -70,8 +70,7 @@ def test_duplicate_mid_slice_and_after_cache_eviction(catalog, tmp_path):
         assert sum(e["kind"] == "repeat" for e in membership_events(resumed.publisher.db)) == 2
 
 
-@pytest.mark.parametrize("terminal", [False, True])
-def test_cold_screen_keeps_zero_hits_gaps_origin_scores_and_hidden_failures(catalog, tmp_path, terminal):
+def test_cold_screen_keeps_zero_hits_gaps_origin_scores_and_hidden_failures(catalog, tmp_path):
     from fixtures.evaluation import evaluate
 
     hidden, exact, shifted = "A000002", "A000003", "A000004"
@@ -95,8 +94,6 @@ def test_cold_screen_keeps_zero_hits_gaps_origin_scores_and_hidden_failures(cata
         return visible
 
     with CurrentArchive(root, path) as session:
-        if terminal:
-            compact.enable_live_trial(session.db, receipts=True, terminal=True)
         miss = "(program (return (int 0)))"
         session.enqueue([proposal(1, miss)])
         empty = check(session, 1, miss, ENTRY)
@@ -155,13 +152,10 @@ def test_cold_screen_keeps_zero_hits_gaps_origin_scores_and_hidden_failures(cata
         assert visible["survivors"] == [ENTRY]
 
 
-@pytest.mark.parametrize("terminal", [False, True])
-def test_blocked_reserve_and_bounded_failure_retry(catalog, tmp_path, terminal):
+def test_blocked_reserve_and_bounded_failure_retry(catalog, tmp_path):
     root = catalog({ENTRY: [(i, i) for i in range(31)]})
     path = tmp_path / "state"
     with FittedReplay(root, path, max_pending=1, slice_limit=4) as session:
-        if terminal:
-            compact.enable_live_trial(session.db, receipts=True, terminal=True)
         session.enqueue([proposal()])
         for size in (4, 2, 1):
             lease = session.claim()
@@ -575,7 +569,7 @@ def test_late_repair_preserves_feedback_behind_earlier_lease(catalog, tmp_path):
     path = tmp_path / "state"
     with CurrentArchive(root, path) as arc:
         arc.enqueue([proposal(1, "(program (return (int 1)))"), proposal(2, count)])
-        head = arc.claim()
+        assert arc.claim() is not None
         drain_checks(arc)
         assert arc.retry(extra_tiers=1) == 1
         drain_checks(arc)
@@ -645,8 +639,7 @@ def test_split_fallback_parked_sibling_does_not_block_survivors(catalog, tmp_pat
 
 
 @pytest.mark.parametrize("target", [0, 1])
-@pytest.mark.parametrize("terminal", [False, True])
-def test_bad_visible_rewrite_cannot_change_origin_or_other_hits(catalog, tmp_path, monkeypatch, target, terminal):
+def test_bad_visible_rewrite_cannot_change_origin_or_other_hits(catalog, tmp_path, monkeypatch, target):
     root = catalog({ENTRY: [(n, n if target else 0) for n in range(26)],
                     "A000002": [(n, 0 if target else n) for n in range(26)]})
     original = _native.normalize
@@ -657,8 +650,6 @@ def test_bad_visible_rewrite_cannot_change_origin_or_other_hits(catalog, tmp_pat
         return json.dumps(norm)
     monkeypatch.setattr(_native, "normalize", corrupt)
     with CurrentArchive(root, tmp_path / "state") as arc:
-        if terminal:
-            compact.enable_live_trial(arc.db, receipts=True, terminal=True)
         arc.ledger.slice_limit = 3
         arc.enqueue([proposal(1, PADDED), proposal(2, "(program (return (int 1)))")])
         drain_checks(arc)
@@ -1451,7 +1442,6 @@ def test_settled_failures_sample_only_after_commit_and_never_consume_retry_credi
     root = catalog({ENTRY: [(i, i) for i in range(40)]})
     with CurrentArchive(root, tmp_path/"state") as session:
         db = session.db
-        compact.enable_live_trial(db, receipts=True, terminal=True)
         store = session.attempt_samples = attempt_samples.Examples(tmp_path)
         fail = dict(proposal(1), assignment=None, terminal_reason="inconsistent")
         with monkeypatch.context() as m:
@@ -1463,7 +1453,7 @@ def test_settled_failures_sample_only_after_commit_and_never_consume_retry_credi
         assert session.enqueue([fail, proposal(2)]) == 0
         assert len(store.rows()) == 1
         assert dict(db.execute("SELECT * FROM evaluation_counts"))["failed_fits"] == 1
-        assert list(db.execute("SELECT codec FROM proposals_seen ORDER BY ordinal")) == [(2,), (0,)]
+        assert list(db.execute("SELECT failed IS NOT NULL FROM proposals_seen ORDER BY rowid")) == [(1,), (0,)]
         for malformed in (dict(fail, terminal_reason="needs_solver"), dict(fail, executable={})):
             with pytest.raises(ValueError):
                 session.enqueue([malformed])

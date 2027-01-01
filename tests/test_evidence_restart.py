@@ -1,6 +1,6 @@
 """Small stopped cuts test private commit integrity before any more qualification."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -13,8 +13,11 @@ from unittest.mock import patch
 import pytest
 
 from fixtures.storage_oracle import inventory
-from oeis_learn import _native, evidence_parquet, evidence_store as store, migration
-from oeis_learn.migration_checks import Checker
+from oeis_learn import _native, evidence_parquet, evidence_store as store, migration, migration_evidence
+from oeis_learn.evaluation import CurrentArchive
+from oeis_learn.evidence_scratch import Files
+from oeis_learn.migration_checks import Checker, _admit, _record, _serialized
+from oeis_learn.migration_io import Progress
 from oeis_learn.tested import encode
 
 
@@ -25,8 +28,23 @@ def _stop(point):
     return stop
 
 
-def _case(old, root, layout="sqlite"):
-    return (old.state, old.catalog, root/"new"), dict(stage=root/"preview", layout=layout, rows=1, shard_groups=1)
+def test_private_schema_has_one_occurrence_projection():
+    from oeis_learn import compact, publication
+
+    with closing(_native.Store(":memory:")) as db, compact.publication_transaction(db):
+        publication.Publisher(db, "a"*64)
+        db.execute("CREATE TABLE selection_history(proposal TEXT PRIMARY KEY,history TEXT)")
+        _native.create_evidence_store(db)
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='evidence_occurrences'").fetchone()
+        compact.enable_active(db)
+        _native.install_occurrences(db)
+        assert db.execute("SELECT type FROM sqlite_schema WHERE name='evidence_occurrences'").fetchall() == [
+            ("view",)]
+        assert db.execute("SELECT count(*) FROM evidence_occurrences").fetchone() == (0,)
+
+
+def _case(old, root):
+    return (old.state, old.catalog, root/"new"), dict(stage=root/"preview", rows=1, shard_groups=1)
 
 
 @pytest.mark.parametrize("phase", ["indexed", "committed"])
@@ -47,11 +65,14 @@ def test_restart_checks_every_state_before_work(stopped_publication, tmp_path, p
     ]
     if phase == "committed":
         changes += [
-            "UPDATE evaluation_sizes SET proposals=1",
+            "UPDATE evaluation_sizes SET proposals=proposals+1",
             "UPDATE evaluation_sizes SET verdicts=0",
             "UPDATE learning_use SET offered_generation=0",
             "UPDATE learning_entries SET sampled=3",
-            "UPDATE evidence_blocks SET payload=zeroblob(stored_bytes)",
+            "UPDATE evidence_blocks SET payload=x'00',shard=NULL,group_no=NULL,shard_bytes=NULL",
+            "UPDATE evidence_blocks SET digest=zeroblob(32)",
+            "UPDATE evidence_blocks SET stored_bytes=1",
+            "UPDATE evidence_blocks SET group_no=1",
             "UPDATE audit_events SET slot=20",
             "UPDATE evidence_objects SET payload=x'ff' WHERE kind='guest'",
             "UPDATE extension_observations SET observation='{}'",
@@ -72,16 +93,16 @@ def test_restart_checks_every_state_before_work(stopped_publication, tmp_path, p
             with closing(sqlite3.connect(image)) as db, db:
                 assert db.execute(change).rowcount > 0, change
             with patch.object(Checker, "check", side_effect=AssertionError(change)):
-                with pytest.raises(ValueError, match="changed|invalid|unexpected"):
+                with pytest.raises(ValueError, match="changed|invalid|unexpected|wrong"):
                     migration.migrate(*args, **options, resume=True)
             assert not args[-1].exists() and not options["stage"].exists()
             with closing(sqlite3.connect(image)) as db:
                 backup.backup(db)
 
 
-def test_resume_only_opens_last_committed_shard(stopped_publication, tmp_path):
+def test_resume_verifies_each_committed_shard_before_new_work(stopped_publication, tmp_path):
     pytest.importorskip("pyarrow.parquet")
-    args, options = _case(stopped_publication, tmp_path, "parquet")
+    args, options = _case(stopped_publication, tmp_path)
     commits = 0
 
     def stop(phase):
@@ -110,7 +131,7 @@ def test_resume_only_opens_last_committed_shard(stopped_publication, tmp_path):
     with patch.object(store, "_read_block", record), patch.object(Checker, "check", side_effect=InterruptedError):
         with pytest.raises(InterruptedError):
             migration.migrate(*args, **options, resume=True)
-    assert opened == [3]
+    assert opened == [1, 2, 3]
     with pytest.raises(InterruptedError):
         migration.migrate(*args, **options, resume=True, fault=_stop("verified_publication"))
     private = first.parent
@@ -148,34 +169,55 @@ def test_restore_decision_digest_matches_original_hash():
 def _rows(*guests):
     for i, guest in enumerate(guests, 1):
         data = dict(binding=dict(executable=dict(wasm=[0, 255])), guest_sha256=hashlib.sha256(guest).hexdigest(),
-                    history=None, prompt=[], qualification=dict(matched=0))
-        yield (((f"{i:064x}", 1, "A", 0), data, dict(status="pending", reason="other", prefix=0), None),
+                    history=None, revoked=False, prompt=[], qualification=dict(matched=0))
+        yield (((f"{i:064x}", 1, "A", 0), data, dict(status="pending", reason="other", prefix=0, coverage=None), None),
                guest, "{}")
 
 
-@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
-def test_writer_refuses_oversized_guests_and_splits_unique_payloads(tmp_path, layout, monkeypatch):
-    if layout == "parquet":
-        pytest.importorskip("pyarrow.parquet")
-    monkeypatch.setattr(store, "LIMIT", 4096)
-    first = os.urandom(3000)
-    records = list(_rows(first, first, b"a"*3000))
-    start = hashlib.sha256(b"pins").digest()
-    with closing(_native.Store(tmp_path/"index.sqlite")) as db:
-        _native.create_evidence_store(db)
-        for i, bad in enumerate((b"a"*4097, os.urandom(4097))):
-            failed = tmp_path/str(i)
-            failed.mkdir()
+def _checked_row(record):
+    key, data, decision, prepared = record
+    task = _admit((key, data, None), 1)
+    return _record(task, decision, prepared, *_serialized(decision, prepared, 1))
+
+
+@contextmanager
+def _writer(root, catalog):
+    """Exercise real evidence transactions, including the foreign keys and cut."""
+    pytest.importorskip("pyarrow.parquet")
+    pins = b"pins"
+    start = hashlib.sha256(pins).digest()
+    files = Files(root, start.hex(), create=True)
+    with CurrentArchive(catalog({"A000001": [(i, i) for i in range(32)]}), root/"target", epoch=2) as target:
+        db = target.db
+        owner = migration_evidence._initialize(db, pins)
+        progress = Progress()
+        sink = migration_evidence.Publication(db, target, progress, owner)
+
+        def commit(records, *, rows=16):
+            checked = ((_checked_row(record), guest, extra) for record, guest, extra in records)
+            groups = store._groups(checked, rows, progress, start)
+            return store._commit(db, root, 1, 1, groups, lambda _: None, shard=1, sink=sink, files=files)
+
+        with closing(evidence_parquet.Groups(root)) as groups:
+            yield db, groups, commit
+
+
+def test_writer_refuses_oversized_guests_and_splits_unique_payloads(tmp_path, catalog, monkeypatch):
+    with _writer(tmp_path, catalog) as (db, groups, commit):
+        monkeypatch.setattr(store, "LIMIT", 4096)
+        first = os.urandom(3000)
+        records = list(_rows(first, first, b"a"*3000))
+        for bad in (b"a"*4097, os.urandom(4097)):
             with pytest.raises(ValueError, match="budget"):
-                groups = store._groups(_rows(bad), None, 4, store.Progress(), start)
-                store._commit(db, failed, layout, 1, 1, groups, lambda _: None, shard=1)
-            for table in ("evidence_blocks", "evidence_objects", "evidence_occurrences"):
+                commit(_rows(bad))
+            for table in ("evidence_blocks", "evidence_objects", "audit_events"):
                 assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
-        groups = store._groups(records, None, 4, store.Progress(), start)
-        blocks, end, chain = store._commit(db, tmp_path, layout, 1, 1, groups, lambda _: None, shard=1)
+            # The writer keeps an uncommitted shard for its own retry.
+            (tmp_path/".segment.tmp").unlink(missing_ok=True)
+        blocks, end, chain = commit(records)
         assert (blocks, end) == (2, 3)
-        assert store._verify(db, tmp_path, layout, b"pins", 8) == (3, 2, chain)
-        assert store._read_block(db, tmp_path, 1, layout, blocks=2)[0] == records[:2]
+        assert store._verify(db, groups, b"pins", 8) == (3, 2, chain)
+        assert store._read_block(db, groups, 1, blocks=2, shard_groups=8)[0] == records[:2]
 
 
 def test_explicit_item_limits_are_enforced_before_lookup():
@@ -188,17 +230,30 @@ def test_explicit_item_limits_are_enforced_before_lookup():
         reader.page(1 for _ in range(store.MAX_REQUESTS+1))
     with pytest.raises(ValueError, match="budget"):
         reader.page([1], budget=store.LIMIT+1)
+    malformed = dict(domain=store.DOMAIN, layout="parquet", blocks=10**18, shards=0, events=1,
+                     shard_groups=8, files={})
     with pytest.raises(ValueError, match="geometry"):
-        reader._open(dict(layout="sqlite", blocks=10**18, shards=0, events=1, shard_groups=8, files={}))
+        store.Reader.embedded(None, None, malformed, None)
+    with pytest.raises(ValueError, match="layout"):
+        store.Reader.embedded(None, None, dict(malformed, layout="sqlite", blocks=1), None)
+
+
+def test_layout_is_checked_before_opening_a_writer(tmp_path):
+    with patch.object(evidence_parquet, "backend", side_effect=AssertionError("wrong storage")):
+        evidence_parquet.require_for(tmp_path)
+        for report in (None, {}, dict(storage=None), dict(storage=dict(layout="sqlite"))):
+            (tmp_path/"migration.json").write_text(json.dumps(report))
+            with pytest.raises(ValueError, match="unsupported installed evidence layout"):
+                evidence_parquet.require_for(tmp_path)
 
 
 def test_selection_reuses_arrow_buffers_after_file_eviction(stopped_publication, tmp_path, monkeypatch):
     pq = pytest.importorskip("pyarrow.parquet")
-    old = stopped_publication
-    root = tmp_path/"store"
-    report = store.prepare(old.state, old.catalog, root, layout="parquet", rows=1, shard_groups=1)
+    from test_storage_loading import _staged
+
     monkeypatch.setattr(evidence_parquet, "OPEN_SHARDS", 1)
-    with store.Reader(root, report["digest"]) as reader:
+    with _staged(stopped_publication, tmp_path, rows=1, shard_groups=1) as reader:
+        root = reader.root
         records = list(reader.records())
         read = pq.ParquetFile.read_row_group
         opened = evidence_parquet._open
@@ -227,7 +282,7 @@ def test_unchanged_donor_uses_verified_projection_only(stopped_publication, tmp_
     pytest.importorskip("pyarrow.parquet")
     from oeis_learn import retained
 
-    args, options = _case(stopped_publication, tmp_path, "parquet")
+    args, options = _case(stopped_publication, tmp_path)
     migration.migrate(*args, **options)
     with closing(_native.Store(options["stage"]/"work.sqlite", readonly=True, immutable=True)) as db:
         _, offers, _ = db.publication_tables()
@@ -240,41 +295,34 @@ def test_unchanged_donor_uses_verified_projection_only(stopped_publication, tmp_
 
 
 _CHILD = """
-import os, sys, sqlite3
-from contextlib import closing
-from pathlib import Path
+import os, sys
 from oeis_learn import migration
 from oeis_learn.migration_checks import Checker
-old, catalog, dest, stage, layout, phase, restart, committed = sys.argv[1:]
-with closing(sqlite3.connect((Path(old)/"archive.sqlite").as_uri()+"?mode=ro&immutable=1", uri=True)) as db:
-    done = set(db.execute("SELECT id FROM clean_events ORDER BY generation,rowid LIMIT ?", (int(committed),)))
+old, catalog, dest, stage, phase, restart, committed = sys.argv[1:]
 check = Checker.check
 def observe(self, task, timings):
-    assert (task[0][0],) not in done, "rechecked committed event"
+    assert task[1]["attempt"]["cursor"] > int(committed), "rechecked committed event"
     return check(self, task, timings)
 Checker.check = observe
 def stop(point):
     if point == phase:
         os._exit(66)
-migration.migrate(old, catalog, dest, stage=stage, layout=layout, rows=1, shard_groups=1,
+migration.migrate(old, catalog, dest, stage=stage, rows=1, shard_groups=1,
                   resume=bool(int(restart)), fault=stop)
 """
 
 
-@pytest.mark.parametrize("layout", ["parquet", "sqlite"])
-def test_process_stops_without_cleanup_keep_exactly_one_prefix(stopped_publication, tmp_path, layout):
+def test_process_stops_without_cleanup_keep_exactly_one_prefix(stopped_publication, tmp_path):
+    pytest.importorskip("pyarrow.parquet")
     old = stopped_publication
-    args, options = _case(old, tmp_path, layout)
-    cuts = []
-    if layout == "parquet":
-        pytest.importorskip("pyarrow.parquet")
-        cuts.extend((point, 0) for point in ("temporary", "synced", "renamed"))
-    cuts.extend((("indexed", 0), ("committed", 1), ("acknowledged", 2)))
+    args, options = _case(old, tmp_path)
+    cuts = [(point, 0) for point in ("temporary", "synced", "renamed", "indexed")]
+    cuts.extend((("committed", 1), ("acknowledged", 2)))
     frozen = inventory(old.state)
     image = tmp_path/".preview.preparing"/"work.sqlite"
     prior = 0
     for n, (phase, expected) in enumerate(cuts):
-        result = subprocess.run([sys.executable, "-c", _CHILD, *args, options["stage"], layout, phase,
+        result = subprocess.run([sys.executable, "-c", _CHILD, *args, options["stage"], phase,
                                  str(int(n > 0)), str(prior)], timeout=60)
         assert result.returncode == 66, phase
         assert not args[-1].exists() and not options["stage"].exists()
@@ -293,7 +341,7 @@ def test_process_stops_without_cleanup_keep_exactly_one_prefix(stopped_publicati
 
 
 @pytest.mark.parametrize("failure", ["enospc", "short", "sync"])
-def test_shard_write_failures_do_not_commit_indexes(tmp_path, failure):
+def test_shard_write_failures_do_not_commit_indexes(tmp_path, catalog, failure):
     pytest.importorskip("pyarrow.parquet")
     import errno
     original_open = Path.open
@@ -326,38 +374,31 @@ def test_shard_write_failures_do_not_commit_indexes(tmp_path, failure):
         return original_sync(fd)
 
     original_sync = os.fsync
-    with closing(_native.Store(tmp_path/"index.sqlite")) as db:
-        _native.create_evidence_store(db)
-        groups = store._groups(_rows(b"guest"), None, 1, store.Progress(), b"")
+    with _writer(tmp_path, catalog) as (db, _, commit):
         with patch.object(Path, "open", opening), patch.object(os, "fsync", sync):
             with pytest.raises((OSError, ValueError)):
-                store._commit(db, tmp_path, "parquet", 1, 1, groups, lambda _: None, shard=1)
+                commit(_rows(b"guest"))
         assert not db.in_transaction
         assert not list(tmp_path.glob("*.parquet"))
-        for table in ("evidence_blocks", "evidence_occurrences", "evidence_objects"):
+        for table in ("evidence_blocks", "audit_events", "evidence_objects", "migration_cut"):
             assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
 
 
-@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
-def test_ordered_field_map_keeps_missing_null_and_wide_integers(tmp_path, layout):
-    if layout == "parquet":
-        pytest.importorskip("pyarrow.parquet")
+def test_ordered_field_map_keeps_missing_null_and_wide_integers(tmp_path, catalog):
     entries = list(_rows(b"one", b"one", b"two"))
     for i, ((_, data, _, _), _, _) in enumerate(entries):
-        data["qualification"]["checked_indices"] = [str(-(2**80)), "0", str(2**80)]
+        data["qualification"]["checked_indices"] = [str(-(2**80)), "00", "8"*5001, "+3", str(2**80)]
         if i:
             data["attempt"] = None if i == 1 else -(2**80)
             data["history"] = dict(original=data["binding"], selected=data["binding"], proposed=None)
             data["origin"] = None
         data["model_version"] = 2**100
     original = [json.dumps((r[0], r[1].hex(), r[2]), sort_keys=True, allow_nan=False) for r in entries]
-    with closing(_native.Store(tmp_path/"index.sqlite")) as db:
-        _native.create_evidence_store(db)
-        groups = store._groups(entries, None, 16, store.Progress(), hashlib.sha256(b"pins").digest())
-        _, _, chain = store._commit(db, tmp_path, layout, 1, 1, groups, lambda _: None, shard=1)
-        recovered, _ = store._read_block(db, tmp_path, 1, layout)
+    with _writer(tmp_path, catalog) as (db, groups, commit):
+        _, _, chain = commit(entries)
+        recovered, _ = store._read_block(db, groups, 1, blocks=1, shard_groups=8)
         assert [json.dumps((r[0], r[1].hex(), r[2]), sort_keys=True, allow_nan=False) for r in recovered] == original
-        assert store._verify(db, tmp_path, layout, b"pins", 8) == (3, 1, chain)
+        assert store._verify(db, groups, b"pins", 8) == (3, 1, chain)
         assert db.execute("SELECT count(*) FROM evidence_objects WHERE kind='guest'").fetchone() == (2,)
     with pytest.raises(ValueError, match="substitution"):
         store._restore([{}, ["original", "original"]], {})
@@ -383,26 +424,101 @@ def test_worker_budget_and_exact_ordinal_on_error(monkeypatch):
         checks._check_batch(44, tasks)
 
 
-def test_rule_cache_bounds_retained_payload_and_rechecks_after_eviction(monkeypatch):
-    from oeis_learn import format6
+def test_checked_source_compares_canonical_bytes_at_the_first_difference(tmp_path, catalog, monkeypatch):
+    from collections import Counter
+    guest = b"fixture guest"
+    rows = list(_rows(guest, guest))
+    for record, _, _ in rows:
+        record[1]["origin"] = {"key": ["☃", False, -0.0]}
+    inputs = [(record[:2]+(None,), raw, extra) for record, raw, extra in rows]
+    with _writer(tmp_path, catalog) as (db, groups, commit):
+        _, _, chain = commit(rows)
+        calls = Counter()
 
-    monkeypatch.setattr(format6, "EVIDENCE_BYTES", 1024)
-    with closing(sqlite3.connect(":memory:")) as db:
-        db.executescript("CREATE TABLE guests(id TEXT PRIMARY KEY,bytes); CREATE TABLE rules(id,guest,payload);")
-        reader = format6.DirectReader(db, "fixture")
-        keys = []
-        for n in range(4):
-            guest = bytes([n])*640
-            payload = json.dumps({"version": n})
-            stamp = hashlib.sha256(guest).hexdigest()
-            key = hashlib.sha256((stamp+payload).encode()).hexdigest()
-            db.execute("INSERT INTO guests VALUES(?,?)", (stamp, guest))
-            db.execute("INSERT INTO rules VALUES(?,?,?)", (key, stamp, payload))
-            keys.append((key, stamp))
-            assert reader.assets(key) == ({"version": n}, guest, stamp)
-            assert reader.asset_bytes <= 1024
-            assert len(reader.guests) == len(reader.rules) == 1
-        key, stamp = keys[0]
-        db.execute("UPDATE guests SET bytes=zeroblob(1025) WHERE id=?", (stamp,))
-        with pytest.raises(ValueError, match="archived guest"):
-            reader.assets(key)
+        def counted(value):
+            if isinstance(value, tuple) and len(value) == 2 and value[1] == rows[0][0][1]:
+                calls["source"] += 1
+            return encode(value)
+
+        def hashed(value=b""):
+            if value == guest:
+                calls["guest"] += 1
+            return hashlib.sha256(value)
+
+        def verify(source):
+            return store._verify(db, groups, b"pins", 8, inputs=iter(source))
+
+        with monkeypatch.context() as m:
+            m.setattr(store, "encode", counted)
+            m.setattr(store, "sha256", hashed)
+            assert verify(inputs) == (2, 1, chain)
+            assert calls == {"source": 2, "guest": 1}
+
+        task, _, extra = inputs[1]
+        changed = dict(task[1], origin={"key": ["☃", 0, 0.0]})
+        assert changed == task[1]
+        for replacement in (((task[0], changed, None), guest, extra),
+                            (task, guest, " {}"), (task, b"wrong", extra), inputs[0], None):
+            with pytest.raises(ValueError, match="source and committed event disagree at occurrence 2"):
+                verify([inputs[0], replacement] if replacement else inputs[:1])
+        join = store._join
+
+        def wrong_claim(*args, **kwargs):
+            record, raw, extra = join(*args, **kwargs)
+            if record[0] == rows[1][0][0]:
+                record[1]["guest_sha256"] = "0"*64
+            return record, raw, extra
+
+        monkeypatch.setattr(store, "_join", wrong_claim)
+        with pytest.raises(ValueError, match="changed guest"):
+            verify(inputs)
+
+
+def test_installed_publication_interruptions_preserve_pinned_records(stopped_publication, tmp_path, monkeypatch):
+    from oeis_learn import evidence_snapshots, review, state
+    from oeis_learn.evaluation import CurrentArchive
+
+    old = stopped_publication
+    stage, directory = tmp_path / "stage", tmp_path / "installed"
+    args = old.state, old.catalog, directory
+    report = migration.migrate(*args, stage=stage, rows=1, shard_groups=2)
+    migration.migrate(*args, report["digest"], stage=stage)
+    stage.rename(tmp_path / "offline")
+    with CurrentArchive(old.catalog, directory) as live:
+        points = live.points
+        first = points.head
+        expected = list(points.evidence.records())
+        assert len(expected) == 5
+        pair = evidence_snapshots.pair
+
+        def copied(*args, **kwargs):
+            pair(*args, **kwargs)
+            raise InterruptedError("copied")
+
+        for boundary in ("copied", "before_marker"):
+            with monkeypatch.context() as patch:
+                if boundary == "copied":
+                    patch.setattr(evidence_snapshots, "pair", copied)
+                else:
+                    patch.setattr(points, "checkpoint_fault", _stop(boundary))
+                with pytest.raises(InterruptedError):
+                    review.checkpoint(live)
+            assert points.record() == (first, []) and len(points._records()) == 1
+        # A reader can coexist with publication. Its shared pin blocks retirement.
+        with points.publication(1) as (_, reader):
+            review.checkpoint(live)
+            assert points.head["evidence"]["slot"] != first["evidence"]["slot"]
+            assert points.cleanup() is None
+            assert list(reader.evidence.records()) == expected
+
+        def unacknowledged(generation):
+            assert generation == 3
+            raise InterruptedError("published")
+
+        monkeypatch.setattr(points, "_remember", unacknowledged)
+        with pytest.raises(InterruptedError, match="published"):
+            review.checkpoint(live)
+    moved = directory.rename(tmp_path / "relocated")
+    with state.RecoveryPoints(moved).publication() as (head, reader):
+        assert head["generation"] == 3
+        assert reader.evidence.page([1, 5, 1]) == [expected[0], expected[4], expected[0]]

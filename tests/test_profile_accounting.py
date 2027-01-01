@@ -480,7 +480,7 @@ def test_database_cut_stopped_inventory_and_source_guard(tmp_path):
     from scripts import profile_storage
 
     check = unittest.TestCase()
-    for name in ("archive.sqlite", "visible-index.sqlite", "current.sqlite", "unrelated.sqlite"):
+    for name in ("requests.sqlite", "cache.sqlite", "current.sqlite", "unrelated.sqlite"):
         with closing(sqlite3.connect(tmp_path / name)) as db, db:
             db.execute("CREATE TABLE counts(value TEXT)")
             db.execute("INSERT INTO counts VALUES('leave this private')")
@@ -490,9 +490,9 @@ def test_database_cut_stopped_inventory_and_source_guard(tmp_path):
     result = profile_storage.stopped_databases(tmp_path)
     assert set(result) == set(before) - {"unrelated.sqlite"}
     assert "leave this private" not in str(result) and inventory() == before
-    source = tmp_path / "archive.sqlite"
+    source = tmp_path / "requests.sqlite"
     for suffix in ("-wal", "-journal"):
-        side = tmp_path / ("archive.sqlite"+suffix)
+        side = tmp_path / ("requests.sqlite"+suffix)
         side.write_bytes(b"pending")
         with check.assertRaisesRegex(ValueError, "standalone"):
             profile_storage.stopped_databases(tmp_path)
@@ -611,25 +611,6 @@ def test_interval_growth_uses_deltas_and_one_reserve():
         storage_interval(b, a, {"disk": 320})
 
 
-def test_storage_work_matches_through_final_cleanup():
-    from scripts.profile_report import storage_mismatches
-
-    row = dict(start="empty", schedule="pinned", demand=[1, 2], offered_ids=[1, 2],
-               work_added=2, work_removed=2, pending=0, parked=0, pending_visible=0, failed=0,
-               checked=4, reused=1, resolved=3, steps=2, backlog=0,
-               save_ids=[1, 2], saves=[1., 2.], verdicts="v", roots={"membership": "m", "learning": "a"},
-               replay={"membership": "m", "learning": "a"}, wall=2., cpu=.5, children=.1, process=.8,
-               tree_cpu=.9, cleanup=1., restore=.2, duration=None, maint_done=True)
-    assert not storage_mismatches(row, row)
-    for key, value, expected in (
-        ("work_removed", 1, "release"), ("verdicts", "changed", "verdicts"), ("save_ids", [1], "save"),
-        ("saves", [1], "save"), ("tree_cpu", .7, "cpu"), ("cpu", 1.2, "cpu"), ("parked", 1, "parked"),
-        ("cleanup", 3., "cleanup"), ("wall", -1, "clock"), ("demand", [1], "demand"), ("maint_done", False, "maintenance"),
-        ("replay", {"learning": "b"}, "replay"), ("offered_ids", [2, 1], "offered_ids"),
-    ):
-        assert expected in " ".join(storage_mismatches(row, dict(row, **{key: value})))
-
-
 def test_database_cut_interior_keys_omissions_and_sparse_strata(tmp_path):
     import sqlite3
     from contextlib import closing
@@ -667,40 +648,6 @@ def test_database_cut_interior_keys_omissions_and_sparse_strata(tmp_path):
         assert "rebuilt_bytes" not in cut
         assert tables["text_ids"]["sampling"]["interior"] == "unverified"
         assert "private" not in repr(tables)
-
-
-def test_checked_layout_sample_follows_results_and_reports_only_counts(tmp_path):
-    import json
-    import sqlite3
-    from contextlib import closing
-    from scripts import profile_storage
-
-    path = tmp_path / "archive.sqlite"
-    with closing(sqlite3.connect(path)) as db, db:
-        db.executescript("""
-            CREATE TABLE clean_events(generation,entry,result);
-            CREATE TABLE clean_results(id INTEGER PRIMARY KEY,verdict);
-            CREATE TABLE clean_objects(id INTEGER PRIMARY KEY,value);
-        """)
-        values = [["-2", "-1", "0"], ["-2", "0"], ["1", "10000000"], ["00"], ["-2", "-1", "0"]]
-        blobs = [json.dumps(dict(checked_indices=v)) for v in values] + ["invalid", "x"*(1 << 21)]
-        for n, blob in enumerate(blobs, 1):
-            db.execute("INSERT INTO clean_objects VALUES (?,?)", (n, blob))
-            db.execute("INSERT INTO clean_results VALUES (?,?)", (10*n, n))
-            db.execute("INSERT INTO clean_events(rowid,generation,entry,result) VALUES(?,?,?,?)",
-                       (n*n, 1+n%2, "private", 10*n))
-    before = path.read_bytes()
-    result = profile_storage.stopped_databases(tmp_path, layouts=True)["archive.sqlite"]
-    assert result["entries"] == 1 and result["generations"] == 2 and result["sampled"] == 7
-    assert result["events"] == dict(contiguous=2, gapped=1, wide=1, other=1,
-                                    missing_or_oversized=1, unreadable=1)
-    assert result["distinct_layouts"] == 4
-    assert result["position_json_bytes"]["all"] - result["position_json_bytes"]["distinct"] == len(
-        json.dumps(values[0], separators=(",", ":")))
-    assert "private" not in str(result) and path.read_bytes() == before
-    (tmp_path / "archive.sqlite-wal").write_bytes(b"pending")
-    with pytest.raises(ValueError, match="standalone"):
-        profile_storage.stopped_databases(tmp_path, layouts=True)
 
 
 def test_retention_charges_pins_once_even_across_roles(tmp_path):
@@ -744,192 +691,6 @@ def test_retention_charges_pins_once_even_across_roles(tmp_path):
     files[4].unlink()
     with pytest.raises(ValueError, match="pin"):
         cut(3)
-
-
-def test_peak_reports_a_denied_poll_even_when_the_peak_was_readable(monkeypatch):
-    from unittest.mock import Mock
-    from scripts import storage_peak
-
-    # The middle install poll is neither a boundary nor a high water mark.
-    pipe = Mock()
-    pipe.recv.side_effect = ["preview", "install", "save", "replay", None]
-    pipe.poll.side_effect = [True, False, True, True, True]
-    snapshots = [
-        {"disk": dict(allocated=value, free=1000-value, deleted=0,
-                      proc_gaps=["fd_denied"] if value == 30 else [])}
-        for value in (10, 20, 30, 40, 25, 25)
-    ]
-    monkeypatch.setattr(storage_peak, "capture", Mock(side_effect=snapshots))
-    monkeypatch.setattr(storage_peak, "process", Mock(side_effect=PermissionError))
-    storage_peak._sample({}, 1, pipe)
-    rows = pipe.send.call_args.args[0]
-    assert rows["install"]["disk"]["samples"] == 3
-    assert rows["install"]["disk"]["process_written_bytes"] is None
-    result = storage_peak.peak_summary(rows)["disk"]
-    assert result["proc_gaps"] == {"install": {"fd_denied": 1}}
-    assert result["through_replay"] == 30
-
-
-def test_observed_peak_preserves_baseline_through_retirement():
-    from scripts.storage_peak import peak_summary
-
-    def reading(start, peak, end, deleted):
-        return {"d": dict(first=dict(allocated=start, free=900), last=dict(allocated=end),
-                          peak=dict(allocated=peak), max_deleted=deleted, max_gap_s=.2, min_free=500)}
-
-    phases = dict(preview=reading(100, 270, 160, 0), install=reading(160, 300, 260, 22),
-                  save=reading(260, 420, 350, 10), replay=reading(350, 470, 340, 5))
-    result = peak_summary(phases)["d"]
-    assert result["conversion"] == 200 and result["next_save"] == 320
-    assert result["through_replay"] == 370 and result["max_deleted"] == 22
-    assert result["phases"]["save"] == 320 and result["peak_device_delta"] == 400
-    phases["save"]["d"]["peak"]["allocated"] = 270
-    with pytest.raises(ValueError, match="peak"):
-        peak_summary(phases)
-
-
-def test_installed_sizing_reduces_legacy_and_current_cuts(tmp_path):
-    import json
-    from scripts.profile_storage import fingerprint
-    from scripts.storage_peak import SAMPLES, summarize
-
-    for case in SAMPLES:
-        n = 30 if case == "reuse" else 10
-        files = [dict(device=1, inode=2, role="archive", allocated=n*100),
-                 dict(device=1, inode=3, role="lineage", allocated=100)]
-        graph = dict(events=n, missing=0, unreferenced={}, history=1)
-        source = dict(format=6, graph=graph, files=files)
-        source["inventory"] = fingerprint(source)
-        arms = {}
-        for layout in ("sqlite", "parquet"):
-            amount = 500 if layout == "parquet" else 0
-            allocation = dict(image=n*75, segments=amount, commits=100)
-            first = dict(allocated=allocation, recovery=dict(allocated=4000), segment_count=amount//500,
-                         stage=dict(allocated=2100), installed=dict(allocated=5000))
-            if case == "reuse":
-                first["discovery_bytes"] = sum(allocation.values())
-            second = dict(stage=first["stage"], recovery=dict(allocated=8000),
-                          rollback=dict(allocated=1000), installed=dict(allocated=9100))
-            sample = {"disk": dict(first=dict(allocated=100, free=20000), last=dict(allocated=5000),
-                                   peak=dict(allocated=12000), max_deleted=300, min_free=5000, max_gap_s=.1)}
-            arms[layout] = dict(work=dict(events=n, ordered="verified"), first=first, second=second,
-                                readings=dict(preview=sample, save=sample))
-        path = tmp_path/f"{case}.json"
-        report = dict(case=case, source=source, events=n, oracle=dict(ordered="verified"), arms=arms)
-        path.write_text(json.dumps(report))
-    result = summarize(tmp_path)
-    assert result["marginal_per_event"]["sqlite"]["d10"] == 75
-    assert result["marginal_per_event"]["parquet"]["d6"] == 100
-    assert result["cases"]["balanced"]["parquet"]["d10"] == 1350
-    assert result["cases"]["reuse"]["sqlite"]["d6"] == 3100
-    assert result["cases"]["reuse"]["sqlite"]["peaks"]["disk"]["through_replay"] == 11900
-    arms["parquet"]["first"]["segment_count"] = 0
-    path.write_text(json.dumps(report))
-    with pytest.raises(ValueError, match="allocation"):
-        summarize(tmp_path)
-
-
-def _long_position_cut(n, image=900):
-    from scripts.profile_storage import fingerprint
-
-    case = f"long-{n}"
-    missing = {40100: 482, 401000: 4820}.get(n, 0)
-    files = [dict(device=1, inode=2, role="archive", allocated=n*10),
-             dict(device=1, inode=3, role="lineage", allocated=100)]
-    graph = dict(events=n, missing=missing, unreferenced={}, history=64, representatives=64, results=64, programs=64)
-    source = dict(format=6, graph=graph, files=files, producer="original", catalog="catalog")
-    source["inventory"] = fingerprint(source)
-    counts = dict(reusable=n-missing, pending=missing)
-    oracle = dict(ordered="export", ranked="rank", expected=dict(roots="roots"),
-                  historical=dict(events=n, missing_originals=missing, classification=counts))
-    work = dict(events=n, ordered="export", ranked="rank", roots="roots", classification=counts,
-                replayed=1, learner=dict(next_step="next"))
-    sample = {"disk": dict(first=dict(allocated=100, free=20000), last=dict(allocated=5000),
-                           peak=dict(allocated=12000), max_deleted=300, min_free=5000, max_gap_s=.1)}
-    arms = {}
-    for layout in ("sqlite", "parquet"):
-        amount = 500 if layout == "parquet" else 0
-        discovery = image+100+amount
-        copies = [dict(discovery=discovery, additional=4000, generation=i, shared=0) for i in (2, 1)]
-        first = dict(allocated=dict(image=image, segments=amount, commits=100), segment_count=amount//500,
-                     stage=dict(allocated=2100), installed=dict(allocated=5000), recovery=dict(allocated=4000),
-                     unreferenced_recovery_bytes=0, copies=copies[1:], discovery_bytes=discovery)
-        second = dict(stage=first["stage"], installed=dict(allocated=9100), rollback=dict(allocated=1000),
-                      recovery=dict(allocated=8000), copies=copies, discovery_bytes=discovery,
-                      unreferenced_recovery_bytes=0)
-        arms[layout] = dict(work=work, revision="same", first=first, second=second,
-                            readings=dict(preview=sample, save=sample))
-    return dict(case=case, source=source, events=n, oracle=oracle, arms=arms,
-                settings=dict(rows=128, shard_groups=2, workers=1), seed=42)
-
-
-def test_long_position_sizing_requires_exact_work_and_two_independent_saves(tmp_path):
-    import json
-    from scripts.storage_peak import summarize
-
-    report = _long_position_cut(401000)
-    case, arms, oracle = report["case"], report["arms"], report["oracle"]
-    work = arms["sqlite"]["work"]
-    copies = arms["parquet"]["second"]["copies"]
-
-    def measure():
-        (tmp_path/f"{case}.json").write_text(json.dumps(report))
-        return summarize(tmp_path, (case,))
-
-    assert measure()["cases"][case]["parquet"]["second_discovery"] == 1500
-    for record, key, value, error in (
-        (oracle["historical"], "missing_originals", 0, "control"),
-        (oracle["historical"]["classification"], "pending", 0, "control"),
-        (oracle["historical"]["classification"], "reusable", 401000, "control"),
-        (work, "ranked", "changed", "proof"),
-        (work, "learner", None, "proof"),
-        (arms["sqlite"], "revision", "other", "proof"),
-        (copies[0], "shared", 100, "recovery pair"),
-        (copies[1], "additional", 0, "recovery pair"),
-    ):
-        previous = record[key]
-        record[key] = value
-        with pytest.raises(ValueError, match=error):
-            measure()
-        record[key] = previous
-
-
-def test_long_position_growth_keeps_adjacent_costs_and_separates_changed_inputs(tmp_path):
-    import json
-    from scripts.storage_peak import summarize
-
-    small = _long_position_cut(64, 400)
-    medium = _long_position_cut(640, 976)
-    large = _long_position_cut(2048, 1680)
-
-    def measure():
-        for cut in (large, small, medium):
-            (tmp_path/f"{cut['case']}.json").write_text(json.dumps(cut))
-        return summarize(tmp_path, (large["case"], small["case"], medium["case"]))
-
-    report = measure()
-    first, last = report["intervals"]
-    assert (first["from"], first["to"], last["to"]) == ("long-64", "long-640", "long-2048")
-    for arm in ("sqlite", "parquet"):
-        assert first["marginal_per_event"][arm]["d10"] == 1
-        assert last["marginal_per_event"][arm]["d10"] == .5
-        assert report["marginal_per_event"][arm]["d10"] == pytest.approx(1280/1984)
-        assert report["marginal_per_event"][arm]["d6"] == 10
-
-    # Regenerating the catalog with a different SQLite build can change its file digest.
-    large["fixture"] = {"sqlite": "other", "inventory_sha256": "different"}
-    assert measure()["intervals"][1]["changed"] == ["fixture"]
-    del large["fixture"]
-    # A complete case remains useful even if it was measured with another wheel.
-    for arm in large["arms"].values():
-        arm["revision"] = "different"
-    large["settings"]["rows"] = 256
-    report = measure()
-    assert report["cases"]["long-2048"]["sqlite"]["d10"] == 1780
-    assert report["intervals"][0] == first
-    assert report["intervals"][1]["changed"] == ["revision", "settings"]
-    assert report["intervals"][1]["marginal_per_event"] == {}
-    assert report["marginal_per_event"] == {}
 
 
 def test_immutable_image_pages_charge_indexes_once(profile_cli, tmp_path):

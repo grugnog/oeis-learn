@@ -3,7 +3,8 @@
 import json
 
 from fixtures.drivers import drain_checks, drain_run
-from oeis_learn import _native, attribution, migration, review
+from oeis_learn import _native, attribution, review
+from fixtures.publication import create_history
 from oeis_learn.evaluation import CurrentArchive
 
 
@@ -11,7 +12,7 @@ PROGRAM = "(program (return $index))"
 
 
 def add_history(session, count=1, missing=False):
-    migration.create_history(session.db)
+    create_history(session.db)
     original = dict(structure=PROGRAM, assignment=[],
                     executable=json.loads(_native.frozen_package(PROGRAM, [])))
     for i in range(count):
@@ -117,7 +118,7 @@ def test_live_review_settings_and_controls_survive_exit(catalog, tmp_path, capsy
     assert json.loads(capsys.readouterr().out)["maintenance"]["mode"] == "follow"
 
 
-def test_migrated_fit_drains_and_training_advances(stopped_publication, tmp_path, capsys):
+def test_activation_preserves_scoring_and_training_advances(stopped_publication, tmp_path, capsys):
     from oeis_learn.cli import main
     from oeis_learn.run import Run
 
@@ -135,7 +136,7 @@ def test_migrated_fit_drains_and_training_advances(stopped_publication, tmp_path
         assert main(["score-model", "--state", str(state), "--generation", str(generation)]) == 0
         return json.loads(capsys.readouterr().out)
 
-    before, after = old.score, score(new, 1)
+    before, after = score(old.state, 1), score(new, 1)
     assert before["score"] == after["score"]
     assert before["compact_weights_sha256"] == after["compact_weights_sha256"]
     assert after["generation"] == 1 and after["model_version"] == before["model_version"]

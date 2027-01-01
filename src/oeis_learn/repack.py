@@ -11,6 +11,8 @@ from stat import S_ISDIR, S_ISREG
 import tempfile
 
 from . import _native, archive_reader, checkpoint_pages, migration_capacity, state
+from .checkpoint_files import file_stamp, fsync_directory, verified_files
+from .checkpoint_markers import metadata_seal
 from .migration_io import locked_directory, write_marker
 
 
@@ -18,7 +20,7 @@ def _stamp(path):
     stat = path.lstat()
     if not S_ISREG(stat.st_mode) or stat.st_nlink != 1:
         raise ValueError("indirect or aliased portable dependency")
-    return state._stamp(stat)
+    return file_stamp(stat)
 
 
 def _directories(root, paths):
@@ -36,7 +38,7 @@ def _directories(root, paths):
         stat = directory.lstat()
         if not S_ISDIR(stat.st_mode):
             raise ValueError("indirect portable dependency directory")
-        stamps[directory] = state._stamp(stat)
+        stamps[directory] = file_stamp(stat)
     return stamps
 
 
@@ -187,8 +189,8 @@ def repack(source, destination, *, page_size=None, fault=lambda phase: None):
     from .recovery_inventory import Purpose, walk
 
     old = state.RecoveryPoints(source)
-    with (archive_reader.stopped(source, current=True), locked_directory(source),
-          checkpoint_pages.pin(old.root), state.verified_files(), ExitStack() as stack):
+    with (archive_reader.stopped(source), locked_directory(source),
+          checkpoint_pages.pin(old.root), verified_files(), ExitStack() as stack):
         # Validate all header bounds first, so a huge prior generation
         # cannot be discovered after the first expansion or copy.
         def check_history(row):
@@ -241,7 +243,7 @@ def repack(source, destination, *, page_size=None, fault=lambda phase: None):
                 row["parent"] = [previous["generation"], previous["work"]]
             # The source passed full verification. The rewritten image must
             # pass the same independent check before this marker is exposed.
-            row["verified_metadata"] = state.metadata_seal(row)
+            row["verified_metadata"] = metadata_seal(row)
             previous = row
             write_marker(part, row)
             marker = part.rename(new.root/f'{row["generation"]:016d}-{new.digest(part)}.commit')
@@ -270,18 +272,18 @@ def repack(source, destination, *, page_size=None, fault=lambda phase: None):
         for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
             if any(p not in installed and p not in directories for p in directory.iterdir()):
                 raise ValueError("unexpected repack destination asset")
-            state.fsync_directory(directory)
+            fsync_directory(directory)
         fault("verified")
         with locked_directory(dest.parent):
             if (dest.exists() or dest.is_symlink()
-                    or any(state._stamp(p.lstat()) != stamp for p, stamp in source_dirs.items())
-                    or any(state._stamp(p.lstat()) != stamp for p, stamp in directories.items())
+                    or any(file_stamp(p.lstat()) != stamp for p, stamp in source_dirs.items())
+                    or any(file_stamp(p.lstat()) != stamp for p, stamp in directories.items())
                     or any(_stamp(source / name) != stamp for name, (_, stamp) in files.items())
                     or any(_stamp(path) != stamp for path, stamp in installed.items())):
                 raise ValueError("changed source or repack destination")
             cut.rename(dest)
-            state.fsync_directory(Path(folder))
-            state.fsync_directory(dest.parent)
+            fsync_directory(Path(folder))
+            fsync_directory(dest.parent)
         return dict(status="repacked", rewritten=rewritten, skipped_pinned=min(2, len(history))-rewritten,
                     generations=len(history), current_refreshed=True, page_size=page_size,
                     required_catalog_snapshot=head["inputs"]["configuration"]["snapshot"])

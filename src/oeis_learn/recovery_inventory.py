@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import stat
 
+from .checkpoint_files import file_stamp, observed, unchanged, verified_files
+from .checkpoint_markers import metadata_seal
 from .storage_categories import storage_category
 
 
@@ -46,6 +48,125 @@ def rollback(root, report):
     return expected
 
 
+def recent_generations(history):
+    head = history[-1][1]
+    recent = {head["generation"]}
+    if head.get("parent"):
+        recent.add(head["parent"][0])
+    return recent
+
+
+def pin_scores(points, history, pending, dependencies):
+    """Protect every historical scoring path before automatic retirement.
+
+    Full cleanup has already verified these independently. The writer
+    can reuse its own checks only through an unchanged file identity.
+    """
+    recent = recent_generations(history)
+    verified = {}
+    for marker, row in history:
+        stamp = file_stamp(marker.lstat())
+        if dependencies.setdefault(marker, stamp) != stamp:
+            raise ValueError("changed recovery marker")
+        if row["generation"] in recent:
+            continue
+        learner = points.learner_path(row)
+        score = points._compact_path(row) if learner in pending else points.scoring_path(row)
+        stamp = file_stamp(score.lstat())
+        if dependencies.setdefault(score, stamp) != stamp:
+            raise ValueError("changed historical scoring path")
+        # Both kinds of names include the expected digest. A path
+        # shared by many generations only needs one validation.
+        if score not in verified and points._verified_scores.get(score) != stamp:
+            if score == learner:
+                if (score.is_symlink() or stamp[-1] != 1
+                        or (points._writer_digests.get(stamp) or points.digest(score)) != row["learner"]):
+                    raise ValueError("changed historical scoring bundle")
+            else:
+                points._read_compact(row, score)
+        verified[score] = stamp
+    points._verified_scores = verified
+
+
+def dependencies(points, *, verify=False, allow_shared=False, deep=False, before_image=None,
+                 restored_head=None, inspect_only=False):
+    """Return all markers and physical dependencies under the caller's pin.
+
+    An estimate uses the head's authenticated inventory for each bound
+    replica. Only the verified walk can authorize copying or retirement.
+    """
+    from . import checkpoint_pages, evidence_snapshots
+    from .tested import encode
+
+    history = points.history()
+    # A stopped migration already restored the head under this pin.
+    # Recheck the bytes and all replicas here. Only the logical scan of
+    # that same certified image can be shared across the two readers.
+    if restored_head is not None and history[-1][1] != restored_head:
+        raise ValueError("changed migration recovery head")
+    recent = recent_generations(history)
+    keep, protected, inventories = set(), set(), {}
+    head_report = None
+    with verified_files(timing=points.timing):
+        for marker, row in reversed(history):
+            n = row["generation"]
+            paired = n in recent
+            paths = points.work_paths(row)
+            score = points.learner_path(row) if paired else points.scoring_path(row)
+            paths.append(score)
+            ref = row.get("evidence")
+            key = (ref["slot"], ref["digest"]) if ref else None
+            if verify:
+                # The marker and parent have already been authenticated in
+                # this walk. Never rescan a 60k-file directory per marker.
+                parent = history[row["parent"][0]-1][1] if row["parent"] else None
+                points._independent(row, parent)
+                sealed = (not deep and not paired and "ranges" not in row
+                          and (not ref or key in inventories)
+                          and row.get("verified_metadata") == metadata_seal(row)
+                          and checkpoint_pages.verify_pack(points.work_path(row), paths))
+                if not sealed:
+                    if before_image:
+                        before_image(row)
+                    with points._select(n, require_learner=paired, _pinned=True,
+                                      _restored=not deep and row == restored_head,
+                                      _cut=(marker, row, parent), _inventories=inventories) as selected:
+                        _, publisher, _, _ = selected
+                        if ref and key not in inventories:
+                            if not inspect_only or deep:
+                                publisher.evidence.verify()
+                            inventories[key] = publisher.evidence
+                            paths.extend(item[0] for item in publisher.evidence.groups.files.values())
+                if not paired:
+                    if score == points.learner_path(row):
+                        points._load_learner(row)
+                    else:
+                        points._read_compact(row, score)
+            elif ref and key not in inventories:
+                if head_report is None:
+                    with points._select(n, require_learner=False, _pinned=True,
+                                      _restored=row == restored_head) as (_, publisher, _, _):
+                        head_report = publisher.evidence.report
+                if hashlib.sha256(encode(head_report)).hexdigest() != ref["digest"]:
+                    raise ValueError("changed installed evidence inventory")
+                inventories[key] = None
+                paths.extend(evidence_snapshots._paths(points.root, head_report, ref["slot"]).values())
+            if paired:
+                shared = protected.intersection(paths)
+                if (shared and not (allow_shared and "ranges" not in row and shared == {points.work_path(row)})
+                        or any(path.stat().st_nlink != 1 for path in paths)):
+                    raise ValueError("expected independent recovery checkpoints, repack to repair legacy sharing")
+                protected.update(paths)
+            keep.add(marker)
+            keep.update(paths)
+        if verify:
+            for reader in inventories.values():
+                evidence_snapshots.recheck(reader)
+            if history != points.history():
+                raise ValueError("changed recovery inventory")
+    return history, keep
+
+
 def walk(points, purpose, *, deep=False, epoch=None, before_image=None, restored_head=None):
     """Collect paths under the caller's pin. Never grant permission to unlink.
 
@@ -67,9 +188,9 @@ def walk(points, purpose, *, deep=False, epoch=None, before_image=None, restored
             if publisher.evidence is not None:
                 paths.update(item[0] for item in publisher.evidence.groups.files.values())
             return Inventory(purpose, [(marker, head)], paths, {})
-    history, paths = points.dependencies(verify=purpose != Purpose.COST, allow_shared=purpose == Purpose.PORTABLE,
-                                         deep=deep, before_image=before_image,
-                                         _restored_head=restored_head, _inspect=purpose == Purpose.INSPECTION)
+    history, paths = dependencies(points, verify=purpose != Purpose.COST, allow_shared=purpose == Purpose.PORTABLE,
+                                  deep=deep, before_image=before_image, restored_head=restored_head,
+                                  inspect_only=purpose == Purpose.INSPECTION)
     cut = Inventory(purpose, history, paths, {})
     head = history[-1][1]
     if "visible" in head["inputs"]["configuration"]:
@@ -90,23 +211,22 @@ def walk(points, purpose, *, deep=False, epoch=None, before_image=None, restored
     raw = marker.read_bytes()
     report = json.loads(raw)
     digest = report.pop("digest")
-    domain = migration_stage._domain(report) if "stage" in report else "migration/v1"
-    if (raw != encode(dict(report, digest=digest)) or evidence.receipt_key(domain, encode(report)) != digest
+    if (raw != encode(dict(report, digest=digest)) or evidence.receipt_key(migration_stage.DOMAIN, encode(report)) != digest
             or report["target"]["snapshot"] != head["inputs"]["configuration"]["snapshot"]
             or epoch is not None and report["target"]["epoch"] != epoch
-            or "evidence" in head and hashlib.sha256(encode(report["storage"]["inventory"])).hexdigest()
+            or "evidence" not in head or "installation" not in report
+            or hashlib.sha256(encode(report["storage"]["inventory"])).hexdigest()
             != head["evidence"]["digest"]):
         raise ValueError("changed portable migration receipt")
     cut.expected[marker] = hashlib.sha256(raw).hexdigest()
-    if "installation" in report:
-        first, root_row = history[0]
-        if root_row["inputs"]["configuration"] != report["installation"]["configuration"]:
-            raise ValueError("changed installation configuration")
-        cut.approval = digest
-        seal = encode(dict(approval=digest, marker=first.name))
-        cut.expected[root / "installation.json"] = hashlib.sha256(seal).hexdigest()
+    first, root_row = history[0]
+    if root_row["inputs"]["configuration"] != report["installation"]["configuration"]:
+        raise ValueError("changed installation configuration")
+    cut.approval = digest
+    seal = encode(dict(approval=digest, marker=first.name))
+    cut.expected[root / "installation.json"] = hashlib.sha256(seal).hexdigest()
     cut.expected.update(rollback(root, report))
-    for name, key in report.get("stage", {}).get("files", {}).items():
+    for name, key in report["stage"]["files"].items():
         if name.startswith("prompts/"):
             if ".." in Path(name).parts:
                 raise ValueError("invalid predecessor asset path")
@@ -124,13 +244,12 @@ def walk(points, purpose, *, deep=False, epoch=None, before_image=None, restored
 def census(root, keep, candidates, *, verified):
     """Count every regular inode once. Names and categories never confer ownership."""
     from collections import Counter
-    from .state import _stamp
 
     def fail(error):
         raise error
 
     def role(path, info):
-        if path in candidates and _stamp(info) == candidates[path]:
+        if path in candidates and file_stamp(info) == candidates[path]:
             return "reclaimable"
         if path in keep:
             return "pinned"
@@ -199,9 +318,8 @@ def pin_history(points, history, pending, dependencies):
     and recheck their union again immediately before retiring any originals.
     """
     from . import checkpoint_pages
-    from .state import _observed, _unchanged
 
-    recent = points._recent(history)
+    recent = recent_generations(history)
     replicas = {(ref["slot"], ref["digest"]) for _, row in history
                 if row["generation"] in recent and (ref := row.get("evidence"))}
     checked = {}
@@ -215,10 +333,12 @@ def pin_history(points, history, pending, dependencies):
         if "ranges" not in row:
             for suffix in ("-wal", "-shm", "-journal"):
                 sibling = path.with_name(path.name + suffix)
-                if _observed(sibling) is not None:
+                if observed(sibling) is not None:
                     raise ValueError("unexpected historical checkpoint sidecar")
                 dependencies[sibling] = None
-        if path in pending:
+        # A split marker names its own manifest even if another generation
+        # is packing identical work bytes at the standalone address.
+        if "ranges" not in row and path in pending:
             # Keep borrowed owners even after the first original disappears.
             proof = {p: stamp for p, stamp in pending[path].items() if p != path}
             # archive() has already materialized and checked this replacement.
@@ -228,14 +348,14 @@ def pin_history(points, history, pending, dependencies):
             if key in checked:
                 continue
             proof = points._verified_images.get(key)
-            if not proof or not _unchanged(proof) or (path.is_file() and path not in proof and "ranges" not in row):
+            if not proof or not unchanged(proof) or (path.is_file() and path not in proof and "ranges" not in row):
                 assets = points.work_paths(row)
-                proof = {p: _observed(p) for p in assets}
+                proof = {p: observed(p) for p in assets}
                 if "ranges" in row or not checkpoint_pages.verify_pack(path, assets):
                     with checkpoint_pages.readable(path, header=row.get("ranges")) as image:
                         if points.digest(image) != row["work"]:
                             raise ValueError("changed historical work image")
-                if not _unchanged(proof):
+                if not unchanged(proof):
                     raise ValueError("changed historical work dependencies")
             checked[key] = proof
         for asset, stamp in proof.items():

@@ -4,15 +4,16 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import copy, deepcopy
 from dataclasses import dataclass
-import hashlib
 import json
 import os
 from pathlib import Path
 import threading
 import time
 
-from . import _native, checkpoint_staging
-from .state import RecoveryPoints, _observed, _read_marker, _unchanged, metadata_seal, verified_files
+from . import _native, checkpoint_rotation, checkpoint_staging
+from .checkpoint_files import observed, unchanged, verified_files
+from .checkpoint_markers import marker_bytes, marker_name, metadata_seal, read_marker
+from .state import RecoveryPoints
 from .timing import CoordinatorTiming
 
 
@@ -41,7 +42,6 @@ class Capture:
     validated: dict
     seals: object
     digests: dict
-    range_workers: int
     timed: bool
     started: int
 
@@ -50,7 +50,6 @@ class Capture:
         check = RecoveryPoints(self.root, timing=timing)
         check.head = self.parent
         check._validated = self.validated
-        check.range_workers = self.range_workers
         check.seals = self.seals
         check.seals.timing = timing
         check._frozen_learner = self.learner
@@ -60,7 +59,7 @@ class Capture:
         start = time.thread_time_ns()
         with verified_files(timing=timing, previous=self.digests):
             dependencies, retire = check._check_pair(record, self.marker.parent)
-        if json.dumps(record, allow_nan=False, sort_keys=True).encode() != self.raw:
+        if marker_bytes(record) != self.raw:
             raise ValueError("verification disagrees with frozen checkpoint")
         if self.timed:
             timing.counters["checkpoint_background_ns"] += time.monotonic_ns() - self.started
@@ -92,7 +91,7 @@ class PendingCheckpoint:
             # Unpickling and exporting weights compete with training for
             # Python and PyTorch. Read only the just-persisted CPU bundle.
             with points.timing.span("deserialize_bundle"):
-                self.learner = (_observed(points.learner_path(self.record)),
+                self.learner = (observed(points.learner_path(self.record)),
                                 points._load_learner(self.record))
             self.parent = deepcopy(points.head)
             seals = copy(points.seals)
@@ -100,7 +99,7 @@ class PendingCheckpoint:
             self.started = time.monotonic_ns()
             capture = Capture(points.root.parent, self.marker, raw, self.learner,
                               deepcopy(self.parent), points._validated.copy(), seals,
-                              digests, points.range_workers, points.timing.enabled, self.started)
+                              digests, points.timing.enabled, self.started)
             pool = assets.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="checkpoint"))
             self.future = pool.submit(capture.verify)
         except BaseException:
@@ -122,21 +121,21 @@ class PendingCheckpoint:
         # The ticket authorized one exact input witness. It cannot be reused
         # after thaw. Only the owner can resolve its deterministic digest.
         points.check_writer()
-        if (_read_marker(self.marker) != (self.raw, self.identity)
-                or self.name != f"{self.generation:016d}-{hashlib.sha256(self.raw).hexdigest()}.commit"
+        if (read_marker(self.marker) != (self.raw, self.identity)
+                or self.name != marker_name(self.generation, self.raw)
                 or not result.evidence or result.evidence != result.seals.evidence
                 or roots["evidence"] != {"publication_inputs": list(result.seals.inputs)}):
             raise ValueError("changed private checkpoint authorization")
         roots["evidence"] = result.evidence
         self.record["verified_metadata"] = metadata_seal(self.record)
-        raw = json.dumps(self.record, allow_nan=False, sort_keys=True).encode()
+        raw = marker_bytes(self.record)
         marker = self.marker.parent / "sealed"
         with checkpoint_staging.create(marker) as stream:
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
-        name = f"{self.generation:016d}-{hashlib.sha256(raw).hexdigest()}.commit"
-        points._commit((marker, _observed(marker)), raw, name, self.cut, {**deps, self.marker: self.identity})
+        name = marker_name(self.generation, raw)
+        points._commit((marker, observed(marker)), raw, name, self.cut, {**deps, self.marker: self.identity})
 
     def finish(self, points):
         self.check_owner()
@@ -148,7 +147,7 @@ class PendingCheckpoint:
             deps, retire = result.dependencies, result.retire
             ready = time.monotonic_ns()
             if (self.parent != points.head or self.record != json.loads(self.raw)
-                    or not _unchanged(deps)):
+                    or not unchanged(deps)):
                 raise ValueError("changed checkpoint during background verification")
             rechecked = time.monotonic_ns()
             # SearchRestore both constructs a CPU model and restores the
@@ -158,7 +157,7 @@ class PendingCheckpoint:
             export = result.score_export
             prior = {}
             if export:
-                stamp = _observed(points.learner_path(export))
+                stamp = observed(points.learner_path(export))
                 if result.digests.get(stamp) == export["learner"]:
                     prior[stamp] = export["learner"]
             with verified_files(timing=timing, previous=prior):
@@ -169,7 +168,8 @@ class PendingCheckpoint:
                 restored = time.monotonic_ns()
                 if export is not None:
                     with timing.span("rotate"):
-                        retire = points._pack_originals(export, self.marker.parent, [points.learner_path(export)], retire)
+                        retire = checkpoint_rotation.pack_originals(
+                            points, export, self.marker.parent, [points.learner_path(export)], retire)
             exported = time.monotonic_ns()
             self._publish(points, result, deps)
             committed = time.monotonic_ns()
@@ -179,14 +179,14 @@ class PendingCheckpoint:
             points._writer_digests = result.digests
             points.seals = result.seals
             points.seals.timing = timing
-        points._reclaim(self.record, deps, retire)
+        checkpoint_rotation.reclaim(points, self.record, deps, retire)
         if timing.enabled:
             # Consecutive, non-overlapping intervals. Capture and background
             # phase spans alone omit the coordinator's post-verification work.
             retired = time.monotonic_ns()
             points._deferred.update(result.deferred)
             timing.counters.update(result.counters)
-            points._account_debt()
+            checkpoint_rotation.account_debt(points)
             timing.counters["checkpoint_verification_lag_ns"] += committed - self.started
             timing.counters["checkpoint_wait_ns"] += ready - start
             timing.counters["settle_recheck_ns"] += rechecked - ready

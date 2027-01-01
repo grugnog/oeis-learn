@@ -6,6 +6,7 @@ import pytest
 
 from fixtures.storage_oracle import inventory
 from oeis_learn import evidence_parquet, migration, migration_evidence
+from oeis_learn.migration_io import Progress
 
 
 def stop(phase):
@@ -41,7 +42,7 @@ def test_resume_preserves_uncertain_files(stopped_publication, tmp_path, point, 
     old = stopped_publication
     original = inventory(old.state)
     args = old.state, old.catalog, tmp_path/"new"
-    opts = dict(stage=tmp_path/"stage", layout="parquet", rows=1, shard_groups=1)
+    opts = dict(stage=tmp_path/"stage", rows=1, shard_groups=1)
     with pytest.raises(InterruptedError):
         migration.migrate(*args, **opts, fault=stop(point))
     root = tmp_path/".stage.preparing"
@@ -59,18 +60,14 @@ def test_resume_preserves_uncertain_files(stopped_publication, tmp_path, point, 
     assert not opts["stage"].exists() and not args[-1].exists()
 
 
-def test_parquet_never_overwrites_foreign_shard(tmp_path):
-    pytest.importorskip("pyarrow.parquet")
+def test_parquet_never_overwrites_foreign_shard(tmp_path, catalog):
+    from test_evidence_restart import _rows, _writer
+
     shard = tmp_path/evidence_parquet.name(1)
     shard.write_bytes(b"foreign")
-    from test_evidence_restart import _rows
-    from oeis_learn import _native, evidence_store as store
-    from contextlib import closing
-    with closing(_native.Store(tmp_path/"index.sqlite")) as db:
-        _native.create_evidence_store(db)
-        groups = store._groups(_rows(b"guest"), None, 1, store.Progress(), b"")
+    with _writer(tmp_path, catalog) as (db, _, commit):
         with pytest.raises((FileExistsError, ValueError)):
-            store._commit(db, tmp_path, "parquet", 1, 1, groups, lambda _: None, shard=1)
+            commit(_rows(b"guest"))
         assert db.execute("SELECT count(*) FROM evidence_blocks").fetchone() == (0,)
     assert shard.read_bytes() == b"foreign"
 
@@ -112,7 +109,6 @@ def test_sealed_cleanup_defers_foreign_files(stopped_publication, tmp_path, name
 
 def test_cleanup_defers_changed_stage_after_inspection(stopped_publication, tmp_path):
     from oeis_learn import migration_stage
-    from oeis_learn.migration_io import Progress
     old = stopped_publication
     stage = tmp_path/"stage"
     with pytest.raises(InterruptedError):
@@ -120,7 +116,8 @@ def test_cleanup_defers_changed_stage_after_inspection(stopped_publication, tmp_
     report = json.loads((stage/"preview.json").read_bytes())
     root = tmp_path/".stage.preparing"
     before = inventory(root)
-    _, _, stamps = migration_stage._manifest(stage, sealed=True, progress=Progress(), shards={})
+    _, _, stamps = migration_stage._manifest(stage, sealed=True, progress=Progress(),
+                                             shards=migration_stage._shards(report))
     (stage/"work.sqlite").write_bytes(b"damaged")
     for pin in (None, stamps):
         result = migration_evidence.cleanup(stage, report, stamps=pin)
@@ -148,7 +145,6 @@ def test_cleanup_reports_volume_failure_and_retries(stopped_publication, tmp_pat
 
 
 def test_resume_reports_cumulative_publication_mix(stopped_publication, tmp_path, monkeypatch):
-    from oeis_learn.migration_io import Progress
     seen = []
     begin, update = Progress.begin, Progress.update
 
@@ -171,7 +167,7 @@ def test_resume_reports_cumulative_publication_mix(stopped_publication, tmp_path
     monkeypatch.setattr(Progress, "update", committed)
     preview = migration.migrate(*args, **opts, resume=True)
     assert seen[0] == (2, 64, 2)
-    assert seen[-1] == (5, preview["historical"]["compatible_prefix_pairs"], 4)
+    assert seen[-1] == (5, preview["historical"]["compatible_prefix_pairs"], 5)
 
 
 def test_native_link_verification_does_not_recount_views(stopped_publication, tmp_path, monkeypatch):
@@ -207,14 +203,14 @@ def test_shard_hash_reused_only_under_immutable_stamp(stopped_publication, tmp_p
 
     monkeypatch.setattr(evidence_parquet, "_open", observe)
     migration.migrate(old.state, old.catalog, tmp_path/"new", stage=tmp_path/"stage",
-                      layout="parquet", rows=2, shard_groups=2)
+                      rows=2, shard_groups=2)
     assert opened == [(evidence_parquet.name(i), True) for i in (1, 2)]
 
 
 def test_parquet_uses_column_slices_for_logical_block_lengths(monkeypatch):
     from oeis_learn import evidence_store as store
     from oeis_learn.tested import encode
-    from test_evidence_restart import _rows
+    from test_evidence_restart import _checked_row, _rows
 
     records = list(_rows(b"g", b"g"))
     for i, ((_, data, *_), _, _) in enumerate(records):
@@ -222,7 +218,7 @@ def test_parquet_uses_column_slices_for_logical_block_lengths(monkeypatch):
     rows = []
     projections = []
     for n, (record, guest, _) in enumerate(records, 1):
-        shared, row = store._split(record, guest, '{ "unknown" : "Ω" }', "parquet")
+        shared, row = store._split(_checked_row(record), guest, '{ "unknown" : "Ω" }', lengths={})
         refs = dict(zip(shared, range(1, len(shared)+1)))
         projections.append(store.Occurrence.projected(n, 1, n-1, store._projection(record, refs)))
         rows.append([*row, refs])
@@ -251,7 +247,7 @@ def test_serial_limits_precede_publication(monkeypatch, where):
     from types import SimpleNamespace
     from oeis_learn import _native, evidence_store as store, migration_checks as checks
     monkeypatch.setattr(_native, "EVIDENCE_BYTES", 256)
-    progress = store.Progress()
+    progress = Progress()
     progress.committed = 19
     checked = []
 
@@ -277,8 +273,8 @@ def test_serial_limits_precede_publication(monkeypatch, where):
 def test_output_reservations_throttle_slow_first_worker(monkeypatch):
     from concurrent.futures import Future
     from types import SimpleNamespace
-    from oeis_learn import _native, evidence_store as store, migration_checks as checks
-    progress = store.Progress()
+    from oeis_learn import _native, migration_checks as checks
+    progress = Progress()
     monkeypatch.setattr(_native, "EVIDENCE_BYTES", 1024)
     monkeypatch.setattr(checks, "IN_FLIGHT_BYTES", 7*1024)
     batches = checks._batches
@@ -334,46 +330,53 @@ def test_no_replace_exposes_only_single_link(tmp_path):
     assert temp.read_bytes() == b"second" and dest.read_bytes() == b"first"
 
 
-@pytest.mark.parametrize("batch_size,limit", [(1, 10), (2, 5)])
-def test_checker_credit_and_actual_overlap(batch_size, limit, monkeypatch):
-    from concurrent.futures import Future
-    from types import SimpleNamespace
-    from oeis_learn import migration_checks as checks
-
-    batches = checks._batches
-    monkeypatch.setattr(checks, "_batches", lambda stream: batches(stream, limit=batch_size))
-    progress = migration_evidence.store.Progress()
-    progress.checker_usage = checks.Usage()
-
-    def submit(fn, batch):
-        future = Future()
-        future.set_result(([(task[0], {}, None) for task in batch], {}))
-        return future
-
-    tasks = [((str(i), 1, "A"), {}, b"") for i in range(48)]
-    actual = list(checks._ordered(SimpleNamespace(submit=submit), iter(tasks), 8, progress, []))
-    report = progress.checker_usage.report()
-    assert [row[0] for row in actual] == [task[0] for task in tasks]
-    assert report["peak_pending"] == limit and report["peak_credit_bytes"] <= checks.IN_FLIGHT_BYTES
-    assert report["batches"] == {batch_size: 48 // batch_size}
-    assert report["peak_active"] == 0  # No real worker in this executor.
-    progress.checker_usage.intervals.extend([(0, 2, 6), (1, 4, 5), (2, 6, 7)])
-    assert progress.checker_usage.report()["peak_active"] == 2
-
-
-@pytest.mark.parametrize("workers", [1, 2])
-def test_checker_credit_during_real_preview(stopped_publication, tmp_path, workers):
-    pytest.importorskip("pyarrow.parquet")
-    from oeis_learn.migration_checks import IN_FLIGHT_BYTES, Usage
-    from oeis_learn.migration_io import Progress
+def test_repair_replaces_only_the_owned_damaged_replica(stopped_publication, tmp_path):
+    import os
+    from oeis_learn import checkpoint_pages, review, state
+    from oeis_learn.evaluation import CurrentArchive
+    from oeis_learn.timing import CoordinatorTiming
 
     old = stopped_publication
-    progress = Progress()
-    progress.checker_usage = Usage()
-    preview = migration.migrate(old.state, old.catalog, tmp_path/"new", stage=tmp_path/"stage",
-                                layout="parquet", workers=workers, progress=progress)
-    usage = progress.checker_usage.report()
-    assert usage["requests"] == preview["storage"]["inventory"]["events"] == 5
-    assert 1 <= usage["peak_active"] <= min(workers, usage["submitted"])
-    assert 0 < usage["peak_credit_bytes"] <= IN_FLIGHT_BYTES
-    assert not (tmp_path/"new").exists()
+    stage, directory = tmp_path / "stage", tmp_path / "installed"
+    args = old.state, old.catalog, directory
+    report = migration.migrate(*args, stage=stage, rows=1, shard_groups=2)
+    migration.migrate(*args, report["digest"], stage=stage)
+    timing = CoordinatorTiming("summary")
+    with CurrentArchive(old.catalog, directory, timing=timing) as live:
+        points = live.points
+        expected = list(points.evidence.records())
+        total = sum(size for size, _ in points.evidence.report["files"].values())
+        review.checkpoint(live)
+        assert timing.counters["evidence_written_bytes"] == total > 0
+        survivor = points.head
+        review.checkpoint(live)
+        assert timing.counters["evidence_written_bytes"] == timing.counters["evidence_reused_bytes"] == total
+        damaged = points.head
+        good = {path: (path.stat().st_ino, path.read_bytes()) for path in points.evidence_paths(survivor)}
+        bad = points.evidence_paths(damaged)[0]
+    assert checkpoint_pages.owned(bad) and all(not bad.samefile(path) for path in good)
+    original = bad.read_bytes()
+    bad.write_bytes(original[:-1])
+    with CurrentArchive(old.catalog, directory, timing=timing) as live:
+        points = live.points
+        assert points.head == survivor and list(points.evidence.records()) == expected
+        owned = bad.rename(tmp_path / "saved")
+        bad.write_bytes(b"foreign")
+        with pytest.raises(ValueError, match="unowned conflicting evidence replica"):
+            review.checkpoint(live)
+        assert bad.read_bytes() == b"foreign" and points.record()[0] == survivor
+        owned.replace(bad)
+        review.checkpoint(live)
+        repaired = points.head
+        assert repaired["generation"] == 4 and repaired["parent"] == [2, survivor["work"]]
+        assert repaired["evidence"] == damaged["evidence"]
+        assert timing.counters["evidence_repairs"] == 1
+        assert bad.read_bytes() == original
+        assert {path: (path.stat().st_ino, path.read_bytes()) for path in good} == good
+    # Ownership grants retirement rights only. Read both copies without it.
+    os.removexattr(bad, checkpoint_pages.OWNER)
+    with state.RecoveryPoints(directory).publication() as (head, owner):
+        assert head == repaired and list(owner.evidence.records()) == expected
+    bad.write_bytes(b"lost")
+    with state.RecoveryPoints(directory).publication() as (head, owner):
+        assert head == survivor and list(owner.evidence.records()) == expected

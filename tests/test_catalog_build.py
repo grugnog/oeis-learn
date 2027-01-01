@@ -64,32 +64,6 @@ def results(tmp_path):
         return {aid: json.loads(result) for aid, result in db.execute('SELECT aid,result FROM processed')}
 
 
-def test_stopped_sample_keeps_git_and_lfs_originals_offline(tmp_path, upstream):
-    from contextlib import closing
-    from fixtures.format6_cut import _catalog
-    from oeis_learn import _native, archive_reader
-
-    # Recovering a single offset needs both the original Git entry and its LFS b-file.
-    source = tmp_path / 'source'
-    seq = source / 'seq/A000/A000001.seq'
-    seq.write_text(seq.read_text().replace('-2,1', '-2'))
-    corpus.git(source, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-               'commit', '-qam', 'single offset')
-    corpus.git(source, 'push', '-q', 'origin', 'HEAD')
-    assert corpus.prepare(tmp_path, config())['status'] == 'COMPLETE'
-    original, sample = tmp_path / 'corpus', tmp_path / 'sample'
-    rows = results(tmp_path)
-    raw = rows['A000001']['raw_path']
-    assert raw.startswith('oeisdata.git/lfs/objects/')
-    expected = _native.CatalogReader(str(original)).prompt('A000001')
-    with closing(archive_reader.immutable_image(original / 'inventory.sqlite')) as db:
-        _, blobs = _catalog(original, db, sample, {'A000001'})
-    original.rename(tmp_path / 'offline')
-    assert blobs == 1 and (sample / raw).read_bytes() == upstream[1][1]
-    assert not (sample / rows['A000002']['raw_path']).exists()
-    assert json.loads(expected)['terms'] and _native.CatalogReader(str(sample)).prompt('A000001') == expected
-
-
 def test_full_inventory_native_single_fetch_resume_and_classification(tmp_path, upstream, monkeypatch):
     original, calls = corpus.launch, []
     def counted(argv, *args, **kwargs):

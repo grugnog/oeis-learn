@@ -1,37 +1,8 @@
 //! Seal current logical rows on the owner's pinned native transaction.
-//! The stopped format-6 input uses its original rowid order and block boundaries.
-
 use crate::discovery::store::{sqlite_error, Store};
-use pyo3::{
-    exceptions::PyValueError,
-    prelude::*,
-    types::{PyBytes, PyFloat, PyString, PyTuple},
-};
+use pyo3::{exceptions::PyValueError, prelude::*};
 use rusqlite::{types::ValueRef, Connection};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-
-const TABLES: &[&str] = &[
-    "guests",
-    "rules",
-    "clean_objects",
-    "clean_programs",
-    "clean_results",
-    "clean_events",
-    "discovery_members",
-    "solution_tags",
-    "evidence_seals",
-    "qualification_manifests",
-];
-const BLOCK: usize = 16_384;
-
-#[derive(Serialize)]
-struct Seal {
-    through: i64,
-    prefix: [u8; 32],
-    digest: [u8; 32],
-}
 
 // Hash SQLite storage classes. A column declared TEXT may contain a BLOB,
 // so neither the declared schema nor the value's UTF-8 validity is enough.
@@ -56,25 +27,6 @@ pub(crate) fn hash_cell(hash: &mut Sha256, value: ValueRef<'_>) {
             hash.update(n.to_le_bytes());
         }
     }
-}
-
-fn hash_row(hash: &mut Sha256, row: &Bound<'_, PyTuple>) -> PyResult<()> {
-    hash.update((row.len() as u64).to_le_bytes());
-    for value in row.iter() {
-        let cell = if value.is_none() {
-            ValueRef::Null
-        } else if let Ok(s) = value.cast::<PyString>() {
-            ValueRef::Text(s.to_str()?.as_bytes())
-        } else if let Ok(blob) = value.cast::<PyBytes>() {
-            ValueRef::Blob(blob.as_bytes())
-        } else if let Ok(n) = value.cast::<PyFloat>() {
-            ValueRef::Real(n.value())
-        } else {
-            ValueRef::Integer(value.extract()?)
-        };
-        hash_cell(hash, cell);
-    }
-    Ok(())
 }
 
 fn hash_sql_row(
@@ -106,197 +58,6 @@ pub(crate) fn query_digest(
         hash_sql_row(&mut segment, row, columns)?;
     }
     Ok(segment.finalize().into())
-}
-
-// Format 6 always verifies the entire table, including its last partial block.
-// Keep the producer's exact JSON fields even when the final block is full.
-fn scan(db: &Bound<'_, PyAny>, table: &str) -> PyResult<Seal> {
-    let mut through = i64::MIN;
-    let mut prefix: [u8; 32] = Sha256::digest(table.as_bytes()).into();
-    let query = format!("SELECT rowid,* FROM {table} NOT INDEXED ORDER BY rowid");
-    let rows = db.call_method1("execute", (query,))?;
-    let mut hash = Sha256::new();
-    hash.update(prefix);
-    let mut count = 0;
-    for row in rows.try_iter()? {
-        let row = row?.cast_into::<PyTuple>()?;
-        hash_row(&mut hash, &row)?;
-        count += 1;
-        if count == BLOCK {
-            prefix = hash.finalize_reset().into();
-            through = row.get_item(0)?.extract()?;
-            hash.update(prefix);
-            count = 0;
-            db.py().check_signals()?;
-        }
-    }
-    Ok(Seal {
-        through,
-        prefix,
-        digest: hash.finalize().into(),
-    })
-}
-
-// The stopped path uses only the bundled reader. The Python-connection
-// scan above remains an oracle for fixtures inside an uncommitted transaction.
-fn stopped_table(db: &Connection, table: &str) -> PyResult<Seal> {
-    let mut through = i64::MIN;
-    let mut prefix: [u8; 32] = Sha256::digest(table.as_bytes()).into();
-    let mut hash = Sha256::new();
-    hash.update(prefix);
-    let mut query = db
-        .prepare(&format!(
-            "SELECT rowid,* FROM {table} NOT INDEXED ORDER BY rowid"
-        ))
-        .map_err(sqlite_error)?;
-    let columns = query.column_count();
-    let mut rows = query.query([]).map_err(sqlite_error)?;
-    let mut count = 0;
-    while let Some(row) = rows.next().map_err(sqlite_error)? {
-        hash_sql_row(&mut hash, row, columns).map_err(sqlite_error)?;
-        count += 1;
-        if count == BLOCK {
-            prefix = hash.finalize_reset().into();
-            through = row.get(0).map_err(sqlite_error)?;
-            hash.update(prefix);
-            count = 0;
-            Python::attach(|py| py.check_signals())?;
-        }
-    }
-    Ok(Seal {
-        through,
-        prefix,
-        digest: hash.finalize().into(),
-    })
-}
-
-fn stopped_order(db: &Connection, generation: i64) -> PyResult<String> {
-    let mut query = db
-        .prepare(
-            "SELECT generation,id,representative FROM clean_events
-        INDEXED BY clean_event_order WHERE generation<=? ORDER BY generation,rowid",
-        )
-        .map_err(sqlite_error)?;
-    let mut rows = query.query([generation]).map_err(sqlite_error)?;
-    let mut order = String::new();
-    let mut count = 0;
-    while let Some(row) = rows.next().map_err(sqlite_error)? {
-        let number: i64 = row.get(0).map_err(sqlite_error)?;
-        let identity = row
-            .get_ref(1)
-            .map_err(sqlite_error)?
-            .as_str()
-            .map_err(|_| PyValueError::new_err("invalid archived identity"))?;
-        let representative: i64 = row.get(2).map_err(sqlite_error)?;
-        order = crate::catalog::hex_digest(&Sha256::digest(format!(
-            "{order}/{number}/{identity}/{representative}"
-        )));
-        count += 1;
-        if count == BLOCK {
-            count = 0;
-            Python::attach(|py| py.check_signals())?;
-        }
-    }
-    Ok(order)
-}
-
-// Qualification membership uses identity order within a generation,
-// unlike the admission chain above. The producer's covering index provides
-// that second order without exporting all event IDs to Python or sorting.
-fn stopped_manifests(db: &Connection, head: i64) -> PyResult<()> {
-    let mut receipts = db
-        .prepare("SELECT generation,digest FROM qualification_manifests ORDER BY generation")
-        .map_err(sqlite_error)?;
-    let mut rows = receipts.query([]).map_err(sqlite_error)?;
-    let mut events = db
-        .prepare("SELECT id,representative FROM clean_events WHERE generation=? ORDER BY id")
-        .map_err(sqlite_error)?;
-    let mut previous = String::new();
-    let mut count = 0;
-    let missing = || PyValueError::new_err("missing qualification generation receipt");
-    for generation in 1..=head {
-        let row = rows.next().map_err(sqlite_error)?.ok_or_else(missing)?;
-        if row.get::<_, i64>(0).map_err(sqlite_error)? != generation {
-            return Err(missing());
-        }
-        let mut digest = Sha256::new();
-        digest.update(format!("{previous}/{generation}\n"));
-        let mut keys = events.query([generation]).map_err(sqlite_error)?;
-        while let Some(event) = keys.next().map_err(sqlite_error)? {
-            let identity = event
-                .get_ref(0)
-                .map_err(sqlite_error)?
-                .as_str()
-                .map_err(|_| missing())?;
-            if identity.len() != 64 {
-                return Err(missing());
-            }
-            digest.update(identity.as_bytes());
-            digest.update(match event.get::<_, i64>(1).map_err(sqlite_error)? {
-                0 => b"/0\n",
-                1 => b"/1\n",
-                _ => return Err(missing()),
-            });
-            count += 1;
-            if count == BLOCK {
-                count = 0;
-                Python::attach(|py| py.check_signals())?;
-            }
-        }
-        previous = crate::catalog::hex_digest(&digest.finalize());
-        if row
-            .get_ref(1)
-            .map_err(sqlite_error)?
-            .as_str()
-            .map_err(|_| missing())?
-            != previous
-        {
-            return Err(PyValueError::new_err(format!(
-                "qualification membership digest mismatch at generation {generation}"
-            )));
-        }
-    }
-    if rows.next().map_err(sqlite_error)?.is_some()
-        || db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM clean_events WHERE generation<1)
-                 OR EXISTS(SELECT 1 FROM clean_events WHERE generation IS NULL)
-                 OR EXISTS(SELECT 1 FROM clean_events WHERE generation>?)",
-                [head],
-                |r| r.get::<_, bool>(0),
-            )
-            .map_err(sqlite_error)?
-    {
-        return Err(missing());
-    }
-    Ok(())
-}
-
-#[pyfunction]
-#[pyo3(signature = (path, generation, *, manifests=false))]
-pub(crate) fn legacy_seals(
-    py: Python<'_>,
-    path: std::path::PathBuf,
-    generation: Option<i64>,
-    manifests: bool,
-) -> PyResult<(String, Option<String>)> {
-    py.detach(|| {
-        let db = Store::immutable(&path)?;
-        if manifests {
-            stopped_manifests(
-                &db,
-                generation.ok_or_else(|| PyValueError::new_err("missing head"))?,
-            )?;
-        }
-        let order = generation.map(|n| stopped_order(&db, n)).transpose()?;
-        let mut seals = BTreeMap::new();
-        for &table in TABLES {
-            seals.insert(table, stopped_table(&db, table)?);
-        }
-        let rows =
-            serde_json::to_string(&seals).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok((rows, order))
-    })
 }
 
 // Current projections can shrink on withdrawal. Seal them by logical key
@@ -503,17 +264,7 @@ pub(crate) fn current_seal(
     Ok(crate::catalog::hex_digest(&hash.finalize()))
 }
 
-#[pyfunction(signature = (db, *, scope=None))]
-pub(crate) fn training_seal(db: &Bound<'_, PyAny>, scope: Option<&str>) -> PyResult<String> {
-    if let Some(scope) = scope {
-        let owner = db.cast::<Store>()?.get();
-        return db
-            .py()
-            .detach(|| owner.with_db(|sql| current_seal(sql, scope, &mut [None; 3])));
-    }
-    let mut result = BTreeMap::new();
-    for &table in TABLES {
-        result.insert(table, scan(db, table)?);
-    }
-    serde_json::to_string(&result).map_err(|e| PyValueError::new_err(e.to_string()))
+#[pyfunction(signature = (db, *, scope))]
+pub(crate) fn training_seal(py: Python<'_>, db: &Store, scope: &str) -> PyResult<String> {
+    py.detach(|| db.with_db(|sql| current_seal(sql, scope, &mut [None; 3])))
 }

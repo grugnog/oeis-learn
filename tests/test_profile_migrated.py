@@ -1,71 +1,10 @@
-"""Review the same installed input after the automatic checkpoint trial."""
+"""Review checkpoint, worker and resource timing in portable profiles."""
 
-from contextlib import contextmanager
 import gzip
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
-
-def test_checkpoint_profile_requires_success_and_can_resume_alone(tmp_path, monkeypatch):
-    from scripts import verify_migrated_run as driver
-
-    args = [str(tmp_path), "--approved-copy", "--device", "hip", "--checkpoint-series",
-            "a"*40, "b"*64, "--overlap", "production"]
-    calls = []
-
-    def rejected(*args, **kwargs):
-        raise ValueError("damaged backup")
-
-    def operation(*args, **kwargs):
-        calls.append("profile")
-
-    monkeypatch.setattr(driver, "profile", operation)
-    monkeypatch.setattr(driver, "verify", rejected)
-    with pytest.raises(ValueError, match="damaged backup"):
-        driver.main([*args, "--profile", str(tmp_path/"out")])
-    assert not calls
-    monkeypatch.setattr(driver, "verify", lambda *a, **k: calls.append("checked") or {"status": "complete"})
-    driver.main([*args, "--profile", str(tmp_path/"out")])
-    driver.main([*args, "--profile-only", str(tmp_path/"out")])
-    assert calls == ["checked", "profile", "profile"]
-    with pytest.raises(SystemExit):
-        driver.main([*args[:-2], "--profile", str(tmp_path/"out")])
-
-
-def test_profile_uses_approved_catalog_and_original_installation(tmp_path, monkeypatch):
-    from scripts import verify_migrated_run as driver
-    work = tmp_path/"work"
-    new = work/"new"
-    new.mkdir(parents=True)
-    (new/"installation.json").write_text(json.dumps({"marker": "1"*16+"-"+"d"*64+".commit"}))
-    calls = []
-
-    @contextmanager
-    def protected(root, parent):
-        assert root == work and parent == tmp_path
-        calls.append("locked")
-        yield new, tmp_path/"catalog", dict(paths=[str(tmp_path/"old"), str(tmp_path/"catalog"), str(work)],
-                 build=dict(image="sha256:"+"e"*64, build=dict(revision="f"*40))), 234567, "approval"
-        calls.append("verified")
-
-    def run(cmd, *, env, check):
-        assert check and env["OEIS_HIP_IMAGE"] == "b"*64 and env["OEIS_RESERVE_BYTES"] == "234567"
-        assert "OEIS_FAST_WORKERS" not in env
-        assert Path(cmd[cmd.index("--state")+1]) == new
-        assert Path(cmd[cmd.index("--catalog")+1]) == tmp_path/"catalog"
-        assert cmd[cmd.index("--mode")+1] == "full"
-        calls.append("profile")
-
-    monkeypatch.setenv("OEIS_FAST_WORKERS", "12")
-    monkeypatch.setattr(driver, "protected", protected)
-    monkeypatch.setattr(driver, "inspect_image", lambda *a: None)
-    monkeypatch.setattr(driver.overlap_tools(), "approved", lambda *a: calls.append("approved"))
-    monkeypatch.setattr(driver.subprocess, "run", run)
-    driver.profile(work, "hip", ["a"*40, "b"*64], tmp_path/"profile")
-    assert calls == ["locked", "approved", "profile", "verified"]
 
 
 def test_last_live_checkpoint_can_settle_during_exit(profile_cli):

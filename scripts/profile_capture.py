@@ -4,7 +4,6 @@ import fcntl
 import hashlib
 import json
 import os
-import re
 from pathlib import Path
 import shutil
 import signal
@@ -172,7 +171,7 @@ def space(directory, required=0):
 def locked(state, catalog, out):
     roots = (state, catalog, out)
     if (state / "archive.sqlite").exists() or not (state / "recovery").is_dir():
-        raise ValueError("Expected a stopped publication. Use migrate --preview on a format-6 save first")
+        raise ValueError("Expected a stopped current publication")
     guard = state / "publisher.lock"
     if (not catalog.is_dir() or any(p.is_symlink() or p.resolve() != p.absolute() for p in roots)
             or any(x.is_relative_to(y) for i, x in enumerate(roots) for j, y in enumerate(roots) if i != j)

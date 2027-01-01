@@ -1,4 +1,4 @@
-"""Optional columnar storage for ordered evidence. A shard is one durable commit."""
+"""Columnar storage for ordered evidence. A shard is one durable commit."""
 
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -7,7 +7,7 @@ import json
 import os
 from stat import S_ISREG
 
-from . import _native, state
+from .checkpoint_files import fsync_directory
 from .evidence_records import COLUMNS, MAX_GROUPS, MAX_ROWS, REFS
 from .evidence_scratch import publish
 from .tested import encode
@@ -38,10 +38,13 @@ def backend():
 def require_for(root):
     """Check before the first writer or scratch cleanup gets a chance to run."""
     from pathlib import Path
-    root = Path(root)
-    if (root/"migration.json").is_file():
-        if json.loads((root/"migration.json").read_bytes()).get("storage", {}).get("layout") == "parquet":
-            backend()
+    manifest = Path(root)/"migration.json"
+    if manifest.is_file():
+        report = json.loads(manifest.read_bytes())
+        storage = report.get("storage") if isinstance(report, dict) else None
+        if not isinstance(storage, dict) or storage.get("layout") != "parquet":
+            raise ValueError("unsupported installed evidence layout")
+        backend()
 
 
 def name(number):
@@ -152,7 +155,7 @@ def _check_group(image, group, expected_groups, records, budget, compressed):
 
 
 @contextmanager
-def writer(root, shard, fault, *, budget=2*_native.EVIDENCE_BYTES, files=None):
+def writer(root, shard, fault, *, budget, files):
     pa = backend()
     pq = pa.parquet
 
@@ -160,7 +163,7 @@ def writer(root, shard, fault, *, budget=2*_native.EVIDENCE_BYTES, files=None):
     counts = []
     tmp = root/".segment.tmp"
     dest = root/name(shard)
-    with (files.create(tmp, dest.name) if files else tmp.open("xb")) as part:
+    with files.create(tmp, dest.name) as part:
         created = os.fstat(part.fileno())
         fault("temporary")
         with pq.ParquetWriter(part, schema, compression="zstd", write_page_checksum=True,
@@ -190,12 +193,11 @@ def writer(root, shard, fault, *, budget=2*_native.EVIDENCE_BYTES, files=None):
         for i, (n, size) in enumerate(counts):
             _check_group(check, i, len(counts), n, budget, size)
             check.read_row_group(i, use_threads=False).validate(full=True)
-    if files:
-        files.require(tmp, dest.name)
+    files.require(tmp, dest.name)
     if not os.path.samestat(tmp.lstat(), created):
         raise ValueError("changed private shard")
     publish(tmp, dest)
-    state.fsync_directory(root)
+    fsync_directory(root)
     fault("renamed")
 
 

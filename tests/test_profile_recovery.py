@@ -279,17 +279,16 @@ def test_split_profile_is_a_single_cold_cut_without_private_samples(profile_cli,
     root = catalog({"A000001": [(i, i) for i in range(32)]})
     source, clone = tmp_path/"trial", tmp_path/"clone"
     with CurrentArchive(root, source) as live:
-        live.points.split = True
         for n in (1, 2):
             progress = dict(catalog_snapshot=live.snapshot["snapshot"], catalog_revision=live.snapshot["revision"],
                             run_id="trial", model_version=0, membership_generation=live.publisher.generation,
                             policy_epoch=1, qualification_policy="current")
             live.publish({}, progress, lambda: n)
-        first = live.points.record(1)[0]
-        head = live.points.head
         live.enqueue([proposal()])
         drain_checks(live)  # Later unsealed work cannot appear in this cut.
         assert live.db.execute("SELECT count(*) FROM proposals_seen").fetchone() == (1,)
+    from fixtures.recovery_ranges import archived_ranges
+    first, head = archived_ranges(live.points)
     samples = source/"attempt-samples"
     samples.mkdir()
     (samples/"private").write_text("sample")

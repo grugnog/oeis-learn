@@ -51,3 +51,15 @@ def saved_payload():
         "origin": 'é/"\n\\\t\U0001f701',
         "progress": [None, -0.0, 1e-7, 15 / 95],
     }
+
+
+def create_history(db):
+    db.execute("""CREATE TABLE historical_audits(
+        id TEXT PRIMARY KEY, generation INTEGER, entry TEXT, representative INTEGER,
+        status TEXT, reason TEXT, prefix INTEGER, matched INTEGER, data TEXT, verdict TEXT)""")
+    db.execute("""CREATE TABLE attested_links(
+        verdict TEXT REFERENCES recipient_verdicts, proposal TEXT REFERENCES fitted_proposals,
+        audit TEXT UNIQUE REFERENCES historical_audits(id), PRIMARY KEY(verdict,proposal)) WITHOUT ROWID""")
+    db.execute("CREATE INDEX historical_reps ON historical_audits(entry) WHERE representative")
+    db.execute("CREATE INDEX audit_verdict ON historical_audits(verdict)")
+    db.execute("CREATE INDEX audit_queue ON historical_audits(status,entry)")

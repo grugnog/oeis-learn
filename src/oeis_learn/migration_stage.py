@@ -10,18 +10,19 @@ from pathlib import Path
 import torch
 
 from . import _native, archive_reader, evidence, matching, state
+from .checkpoint_files import ensure_durable_directory, fsync_directory
 from .migration_io import locked_directory, write_marker
 from .migration_impact import EXPORT
 from .tested import encode
 
 
-DOMAIN = "migration/staged/v1"
-COMPACT_DOMAIN = "migration/staged/v2"
+DOMAIN = "migration/staged/v2"
 MARKER = "preview.json"
 
 
-def storage_settings(layout, rows, shard_groups):
+def storage_settings(rows, shard_groups):
     import zlib
+    from .evidence_parquet import backend
     from .evidence_store import DOMAIN as evidence_format, LIMIT, validate_geometry
     validate_geometry(rows, shard_groups)
     engine = hashlib.sha256()
@@ -29,13 +30,10 @@ def storage_settings(layout, rows, shard_groups):
         engine.update(encode([path.name, matching._digest(path)]))
     engine.update(matching._digest(Path(_native.__file__)).encode())
 
-    settings = dict(layout=layout, rows=rows, shard_groups=shard_groups, bytes_per_group=LIMIT,
+    settings = dict(layout="parquet", rows=rows, shard_groups=shard_groups, bytes_per_group=LIMIT,
                     build=_native.build_revision(), engine="ordered-publication/v7", modules=engine.hexdigest(),
-                    evidence_format=evidence_format, zlib=zlib.ZLIB_RUNTIME_VERSION)
-    if layout == "parquet":
-        from .evidence_parquet import backend
-        pyarrow = backend()
-        settings.update(pyarrow=pyarrow.__version__, compression="zstd")
+                    evidence_format=evidence_format, zlib=zlib.ZLIB_RUNTIME_VERSION,
+                    pyarrow=backend().__version__, compression="zstd")
     return settings
 
 
@@ -52,7 +50,7 @@ def location(path, source, catalog, destination, *, creating, inspect_only=False
     if not creating and not stage.is_dir():
         raise ValueError("missing migration stage")
     if not inspect_only:
-        state.ensure_durable_directory(stage.parent)
+        ensure_durable_directory(stage.parent)
     stage_parent = stage.parent
     while not stage_parent.exists():
         stage_parent = stage_parent.parent
@@ -65,9 +63,6 @@ def location(path, source, catalog, destination, *, creating, inspect_only=False
 
 
 def _entries(source):
-    if not source.publisher:
-        return source.db.execute("SELECT DISTINCT entry FROM clean_events WHERE generation<=? ORDER BY entry",
-                                 (source.receipt["generation"],))
     query = "SELECT DISTINCT entry FROM recipient_verdicts"
     if source.db.execute("SELECT 1 FROM sqlite_schema WHERE name='historical_audits'").fetchone():
         query += " UNION SELECT entry FROM historical_audits"
@@ -184,20 +179,14 @@ def _manifest(root, *, sealed, progress, shards):
 
 
 def _shards(report):
-    if "storage" not in report:
-        return {}
     return report["storage"]["inventory"]["files"]
-
-
-def _domain(report):
-    return COMPACT_DOMAIN if "storage" in report else DOMAIN
 
 
 def sync_tree(root):
     def failed(error):
         raise error
     for directory, _, _ in os.walk(root, topdown=False, onerror=failed):
-        state.fsync_directory(Path(directory))
+        fsync_directory(Path(directory))
 
 
 def _validate_closed(ready, report, progress):
@@ -212,10 +201,9 @@ def _validate_closed(ready, report, progress):
         if db.execute("PRAGMA quick_check").fetchall() != [("ok",)] or db.execute("PRAGMA foreign_key_check").fetchone():
             raise ValueError("invalid closed migration database")
         state.RecoveryPoints(ready)._check_training(db, row, dict(bundle=bundle, summary=summary), staged=True)
-        if "storage" in report:
-            from .evidence_snapshots import inventory
-            if inventory(db) != report["storage"]["inventory"]:
-                raise ValueError("changed closed migration inventory")
+        from .evidence_snapshots import inventory
+        if inventory(db) != report["storage"]["inventory"]:
+            raise ValueError("changed closed migration inventory")
         from .migration import _continuation
         if _continuation(bundle) != report["expected"]["continuation"]:
             raise ValueError("changed staged continuation")
@@ -241,11 +229,10 @@ def seal(stage, work, source, summary, report, catalogs, progress, *, final_chec
     shards = _shards(report)
     if shards:
         (work / "shards").rename(ready / "shards")
-        state.fsync_directory(ready / "shards")
+        fsync_directory(ready / "shards")
     _validate_closed(ready, report, progress)
     files, size, stamps = _manifest(ready, sealed=False, progress=progress, shards=shards)
-    report.pop("digest")
-    report["stage"] = dict(format=2 if "storage" in report else 1, path=str(stage),
+    report["stage"] = dict(format=2, path=str(stage),
                            files=files, catalogs=catalogs, bytes=size)
     from .migration_capacity import WORKING_SIDECARS, installation_bytes
     image = (ready/"work.sqlite").stat().st_size
@@ -267,7 +254,7 @@ def seal(stage, work, source, summary, report, catalogs, progress, *, final_chec
             break
         manifest = needed
     progress.check("preview_receipt", 2*manifest)
-    report["digest"] = evidence.receipt_key(_domain(report), encode(report))
+    report["digest"] = evidence.receipt_key(DOMAIN, encode(report))
     write_marker(ready / MARKER, report)
     sync_tree(ready)
     with locked_directory(stage.parent) as directory:
@@ -278,7 +265,7 @@ def seal(stage, work, source, summary, report, catalogs, progress, *, final_chec
                 for path in _files(ready, sealed=True, shards=shards)} != stamps:
             raise ValueError("changed stage before publication")
         ready.rename(stage)
-        state.fsync_directory(ready.parent)
+        fsync_directory(ready.parent)
         os.fsync(directory)
     return stamps
 
@@ -290,30 +277,26 @@ def _read_marker(stage, digest):
     raw = marker.read_bytes()
     report = json.loads(raw)
     if (not isinstance(report, dict) or encode(report) != raw or report.pop("digest", None) != digest
-            or evidence.receipt_key(_domain(report), encode(report)) != digest):
+            or evidence.receipt_key(DOMAIN, encode(report)) != digest):
         raise ValueError("migration stage digest does not match reviewed preview")
     report["digest"] = digest
     return report
 
 
-def check_approval(stage, digest, layout, options):
+def check_approval(stage, digest, options):
     """Reject wrong domains and geometry before opening a large stopped source."""
     if stage.is_symlink() or not stage.is_dir():
         raise ValueError("missing or indirect migration stage")
     report = _read_marker(stage, digest)
     stored = report.get("storage")
-    if not stored or stored.get("layout") not in ("parquet", "sqlite") or report["stage"]["format"] != 2:
+    if not stored or stored.get("layout") != "parquet" or report["stage"]["format"] != 2:
         raise ValueError("expected a compact staged migration")
-    if (report["stage"]["path"] != str(stage.resolve())
-            or report["pending"].get("loop_probes") and
-            report["pending"]["loop_probes"]["retired"] != options.get("retire_loop_probes", False)):
-        raise ValueError("stale migration stage location or loop retirement decision")
-    if layout is not None and layout != stored["layout"]:
-        raise ValueError("incompatible approved evidence layout")
+    if report["stage"]["path"] != str(stage.resolve()) or report["pending"].get("loop_probes"):
+        raise ValueError("stale or unsupported migration stage")
     for field in ("rows", "shard_groups"):
         if options.get(field) is not None and options[field] != stored[field]:
             raise ValueError("incompatible approved evidence layout")
-    if storage_settings(stored["layout"], stored["rows"], stored["shard_groups"]) != {
+    if storage_settings(stored["rows"], stored["shard_groups"]) != {
             k: v for k, v in stored.items() if k != "inventory"}:
         raise ValueError("incompatible migration build or source")
 
@@ -322,22 +305,18 @@ def check_approval(stage, digest, layout, options):
 
 def approved(stage, source, catalog, destination, digest, archive_transfer, progress, reporting=None):
     report = _read_marker(stage, digest)
-    if report["pending"].get("loop_probes") != source.loop_probes:
-        raise ValueError("changed loop retirement decision")
     if report.get("reporting") != reporting:
         raise ValueError("incompatible template reporting approval")
     details = report["stage"]
     allocation, transfer = state.restore_allocation(source.bundle, source.summary, source.bundle["rng"]["search"])
     if archive_transfer is not None:
         transfer = archive_transfer
-    if "storage" in report:
-        storage = report["storage"]
-        actual = {k: v for k, v in storage.items() if k != "inventory"}
-        if (not source.staged_source
-                or storage["layout"] != storage["inventory"]["layout"]
-                or actual != storage_settings(storage["layout"], storage["rows"], storage["shard_groups"])):
-            raise ValueError("incompatible migration build or source")
-    if (details["format"] != (2 if "storage" in report else 1)
+    storage = report["storage"]
+    actual = {k: v for k, v in storage.items() if k != "inventory"}
+    if (not source.staged_source or storage["inventory"]["layout"] != "parquet"
+            or actual != storage_settings(storage["rows"], storage["shard_groups"])):
+        raise ValueError("incompatible migration build or source")
+    if (details["format"] != 2
             or details["path"] != str(stage) or report["destination"] != str(destination)
             or report["source"] != source.receipt or report["rollback"]["assets"] != source.assets
             or report["rollback"]["state"] != str(source.root)
@@ -411,14 +390,30 @@ def restore(stage, target, report, stamps, progress):
         progress.update(pages, pages, unit="pages", final=True)
     if matching._stamp(path) != before:
         raise ValueError("changed staged database")
-    if "storage" in report:
-        from .evidence_store import Reader
-        from .evidence_snapshots import inventory as embedded_inventory
+    from .evidence_store import Reader
+    from .evidence_snapshots import inventory as embedded_inventory
 
-        inventory = report["storage"]["inventory"]
-        if embedded_inventory(target.db) != inventory:
-            raise ValueError("inconsistent reviewed inventory")
-        target.points.evidence = target._resources.enter_context(
-            Reader.embedded(target.db, stage/"shards", inventory, None))
-        target.points.evidence.verify()
+    inventory = report["storage"]["inventory"]
+    if embedded_inventory(target.db) != inventory:
+        raise ValueError("inconsistent reviewed inventory")
+    target.points.evidence = target._resources.enter_context(
+        Reader.embedded(target.db, stage/"shards", inventory, None))
+    target.points.evidence.verify()
     return bundle, json.loads(summary)
+
+
+def install_seal(path, report, *, create=False):
+    """Bind the physical generation-one pair, including work-only rows, to approval."""
+    points = state.RecoveryPoints(path)
+    records = points._records(strict=True)
+    if len(records) != 1 or (points._watermark() or 0) > 1:
+        raise ValueError("migration destination has advanced")
+    row = points._marker(records[0])
+    if row["generation"] != 1 or row["inputs"]["configuration"] != report["installation"]["configuration"]:
+        raise ValueError("changed migration destination configuration")
+    record = path/"installation.json"
+    data = dict(approval=report["digest"], marker=records[0].name)
+    if create:
+        write_marker(record, data)
+    elif record.is_symlink() or not record.is_file() or record.read_bytes() != encode(data):
+        raise ValueError("changed migration destination pair")

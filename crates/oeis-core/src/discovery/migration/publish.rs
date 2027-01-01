@@ -12,10 +12,8 @@ pub(crate) fn proposal_view() -> &'static str {
 }
 
 const SCHEMA: &str = r#"
--- Both stores are empty. Replace the standalone projection before any
--- tables refer to it. Rename the proposal parent to retarget all foreign keys,
--- including membership and revocation. It remains the one lookup by id.
-DROP TABLE evidence_occurrences;
+-- Rename the proposal parent to retarget all foreign keys, including
+-- membership and revocation. It remains the one lookup by id.
 ALTER TABLE fitted_proposals RENAME TO proposal_keys;
 -- The existing counter row already has one entry per evaluation. Give
 -- it an explicit durable integer key, stable across physical repacks.
@@ -77,7 +75,6 @@ CREATE TRIGGER save_selection INSTEAD OF INSERT ON selection_history BEGIN
     INSERT OR REPLACE INTO review_selections VALUES(NEW.proposal,NEW.history);
 END;
 
--- Only the standalone writer needs two full identifiers per occurrence.
 -- An installed event points at the first reusable recipient of its offer.
 -- The public projections keep text ids and the block reader still gets bytes.
 CREATE TABLE audit_profiles(
@@ -142,7 +139,7 @@ pub fn install_occurrences(db: &Store) -> PyResult<()> {
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM fitted_evaluations)
             OR EXISTS(SELECT 1 FROM origin_summary) OR EXISTS(SELECT 1 FROM selection_history)
-            OR EXISTS(SELECT 1 FROM evidence_occurrences)",
+            OR EXISTS(SELECT 1 FROM evidence_blocks)",
                 [],
                 |r| r.get::<_, bool>(0),
             )

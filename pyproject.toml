@@ -14,7 +14,6 @@ dependencies = ["torch>=2.15.0", "z3-solver==5.4.1.0"]
 [project.optional-dependencies]
 test = ["pytest>=9.2", "pytest-xdist>=3.8", "numpy>=2"]
 storage = ["pyarrow==27.0.0"]
-test-storage = ["pyarrow==27.0.0", "duckdb==2.0.0", "duckdb-extension-sqlite-scanner==2.0.0"]
 test-kernels = ["numpy>=2", "triton==3.9.0"]
 
 [project.scripts]

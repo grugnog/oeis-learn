@@ -59,11 +59,11 @@ jobs:
       matrix:
         include:
           - suite: cpu
-            extras: test,test-storage
+            extras: test,storage
             select: not (serial or triton or triton_jit)
             workers: auto
           - suite: serial
-            extras: test
+            extras: test,storage
             select: serial
             workers: 0
           - suite: kernels
@@ -114,7 +114,6 @@ jobs:
           echo "OEIS_TEST_COMPILER=$RUNNER_TEMP/gate.so" >> "$GITHUB_ENV"
           bash -n scripts/run-hip.sh
           bash -n scripts/migrate-storage.sh
-          bash -n scripts/storage-runtime.sh
           python scripts/profile-hip.py --help
           python scripts/monitor-progress.py --help
           oeis-learn --help

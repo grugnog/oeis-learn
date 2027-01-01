@@ -12,13 +12,10 @@ class Operation:
     source: Path
     catalog: Path
     destination: Path
-    stage: Path | None
+    stage: Path
     digest: str | None
-    layout: str | None
     rows: int | None
     shard_groups: int | None
-    retire_loop_probes: bool
-    approval: dict | None = None
 
     @property
     def reviewed(self):
@@ -37,21 +34,18 @@ def _paths(state_path, catalog_path, destination_path):
     return source, catalog, destination
 
 
-def control(state_path, catalog_path, destination_path, digest):
-    return Operation("control", *_paths(state_path, catalog_path, destination_path),
-                     None, digest, None, None, None, False)
-
-
-def validate(state_path, catalog_path, destination_path, digest=None, *, stage=None, layout=None,
+def validate(state_path, catalog_path, destination_path, digest=None, *, stage=None,
             estimate=False, resume=False, inspect_only=False, rows=None, shard_groups=None,
-            retire_loop_probes=False, **options):
+            **options):
     """Select one transition. Every public write goes through a compact stage."""
     from . import evidence_store
 
-    if any(type(flag) is not bool for flag in (estimate, resume, inspect_only, retire_loop_probes)):
+    if {"layout", "retire_loop_probes"} & options.keys():
+        raise ValueError("unsupported evidence layout or retired migration option")
+    if any(type(flag) is not bool for flag in (estimate, resume, inspect_only)):
         raise ValueError("invalid migration option, expected a boolean")
     if (sum((estimate, resume, inspect_only)) > 1 or inspect_only and digest is None
-            or (estimate or resume) and digest is not None or layout not in (None, "sqlite", "parquet")):
+            or (estimate or resume) and digest is not None):
         raise ValueError("invalid staged evidence layout or resume options")
     action = ("estimate" if estimate else "inspect" if inspect_only else "apply" if digest is not None
               else "resume" if resume else "preview")
@@ -68,11 +62,8 @@ def validate(state_path, catalog_path, destination_path, digest=None, *, stage=N
             raise ValueError("migration stage overlaps inputs or destination")
     evidence_store.validate_geometry(128 if rows is None else rows,
                                      evidence_store.SHARD_GROUPS if shard_groups is None else shard_groups)
-    approval = None
     if digest is not None:
-        approval = migration_stage.check_approval(stage, digest, layout, dict(
-            rows=rows, shard_groups=shard_groups, retire_loop_probes=retire_loop_probes))
-        layout = approval["storage"]["layout"]
+        approval = migration_stage.check_approval(stage, digest, dict(rows=rows, shard_groups=shard_groups))
         catalogs = [Path(item["path"]) for item in approval["stage"]["catalogs"]]
         transfer = options.get("archive_transfer")
         previous = options.get("previous_catalog")
@@ -83,5 +74,4 @@ def validate(state_path, catalog_path, destination_path, digest=None, *, stage=N
             raise ValueError("migration stage has stale inputs, policy or destination")
         if options.get("template_count") != (approval.get("reporting") or {}).get("requested"):
             raise ValueError("template reporting choice differs from the approved migration stage")
-    return Operation(action, source, catalog, destination, stage, digest, layout or "sqlite",
-                     rows, shard_groups, retire_loop_probes, approval)
+    return Operation(action, source, catalog, destination, stage, digest, rows, shard_groups)

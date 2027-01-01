@@ -2,7 +2,6 @@
 
 import heapq
 import json
-import re
 from uuid import uuid4
 from collections import Counter
 from hashlib import blake2b, sha256
@@ -19,7 +18,6 @@ STRAIGHT_LINE_RULES = (*LOOP_RULES, "add-zero")
 SIZE_BUDGET = {"min": 4, "max": 128, "exponential_mean": 16}
 MAX_ENTRIES = 8192
 MAX_BYTES = 8 << 20
-TEMPLATE_KEY = re.compile("[0-9a-f]{64}")
 
 
 def estimate_metadata(period):
@@ -65,20 +63,6 @@ def install_index(db):
     """)
 
 
-def import_templates(db, rows):
-    # Do not use the live trigger. A duplicate in the authenticated input
-    # must be rejected even if the two copies name the same generation.
-    fields = []
-    for period, key, generation in rows:
-        if (not isinstance(period, str) or not isinstance(key, str)
-                or type(generation) is not int or generation < 1):
-            raise ValueError("invalid historical template")
-        fields.append((period, bytes.fromhex(key) if TEMPLATE_KEY.fullmatch(key) else key, generation))
-    db.executemany("INSERT OR IGNORE INTO template_periods(name) VALUES(?)", [(p,) for p in dict.fromkeys(r[0] for r in fields)])
-    db.executemany("""INSERT INTO template_keys
-        VALUES((SELECT id FROM template_periods WHERE name=?),?,?,1)""", fields)
-
-
 def template_term(period, key):
     # The table has unique keys. An order-independent commitment keeps save
     # work proportional to inserts and survives compaction to generation one.
@@ -99,29 +83,6 @@ def reporting_digest(saved):
         digest.update(len(key).to_bytes(8, "big"))
         digest.update(key)
     return digest.hexdigest()
-
-
-def _legacy_templates(db, period, generation, estimate):
-    """The producer's Python SQLite cursor streams its immutable input directly."""
-    seed = _native.TemplateVariety(period) if estimate else None
-    # Only lowercase hex keys can take this path. Keep the exact JSON bytes
-    # through the opening quote and use the ordinary encoder for other keys.
-    prefix = sha256(encode([period, ""])[:-2])
-    count = total = 0
-    for key, in db.execute("SELECT digest FROM proposal_templates WHERE period=? AND generation<=?",
-                           (period, generation)):
-        if not isinstance(key, str):
-            raise ValueError("invalid historical template key")
-        count += 1
-        if seed is not None:
-            seed.observe(key)
-        if TEMPLATE_KEY.fullmatch(key):
-            term = prefix.copy()
-            term.update(key.encode() + b'"]')
-            total += int.from_bytes(term.digest(), "big")
-        else:
-            total += template_term(period, key)
-    return count, total, seed.snapshot() if seed is not None else None
 
 
 def verify_templates(saved, db, generation, *, seed=None):
@@ -168,15 +129,12 @@ def transition_templates(db, saved, generation):
 
 def _verify_templates(saved, db, generation, seed, *, census):
     period = _exact_period(saved)
-    coverage = None
-    if isinstance(db, _native.Store):
-        if census:
-            (count, encoded, snapshot), coverage = db.template_census(period, generation, seed is not None)
-        else:
-            count, encoded, snapshot = db.template_commitment(period, generation, seed is not None)
-        total = int.from_bytes(encoded, "big")
+    if census:
+        (count, encoded, snapshot), coverage = db.template_census(period, generation, seed is not None)
     else:
-        count, total, snapshot = _legacy_templates(db, period, generation, seed is not None)
+        count, encoded, snapshot = db.template_commitment(period, generation, seed is not None)
+        coverage = None
+    total = int.from_bytes(encoded, "big")
     _check_membership(saved, period, count, total)
     if seed is not None:
         seed.merge(bytes(snapshot))

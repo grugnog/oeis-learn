@@ -94,8 +94,6 @@ CREATE TABLE IF NOT EXISTS work_repair(
     visited INTEGER NOT NULL, tiers INTEGER NOT NULL) STRICT;
 
 CREATE TABLE IF NOT EXISTS replay_inputs(id INTEGER PRIMARY KEY CHECK(id=1), config BLOB);
--- Keep this as the unmarked, byte-checked layout. The binary trials
--- replace it only on empty stores and bind their version in storage_trial.
 -- Admission publishes the receipt and its evaluation_counts deltas together.
 CREATE TABLE IF NOT EXISTS proposals_seen(id TEXT PRIMARY KEY, digest TEXT, failed BLOB);
 CREATE TABLE IF NOT EXISTS evaluation_counts(key TEXT PRIMARY KEY, n INTEGER NOT NULL);

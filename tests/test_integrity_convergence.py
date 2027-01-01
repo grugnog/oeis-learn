@@ -7,7 +7,10 @@ from types import SimpleNamespace
 import pytest
 
 from fixtures.publication import BRANCH, LONG, SHORT, evaluated
+from fixtures.storage_variety import import_templates
 from oeis_learn import _native, evidence_snapshots, migration, novelty, publication, review
+from fixtures.publication import create_history
+from oeis_learn import migration_source
 from oeis_learn.obligations import WorkLedger
 from test_native_convergence import _publication
 
@@ -54,7 +57,7 @@ def test_first_solve_is_independent_of_withdrawal_and_two_activations(catalog, t
         def activate(epoch, source=None):
             db = stack.enter_context(closing(_native.Store(":memory:")))
             owner = publication.Publisher(db, snapshot, epoch=epoch)
-            migration.create_history(db)
+            create_history(db)
             if source:
                 migration._historical_firsts(SimpleNamespace(db=source.db, publisher=source), db)
             return owner
@@ -204,7 +207,7 @@ def test_new_save_binds_completed_ranks_and_transition_independently_of_live_tai
         review.index_history(db)
         db.execute("CREATE TABLE proposal_templates(period,digest,generation)")
         novelty.install_index(db)
-        novelty.import_templates(db, [("old", "a"*64, 8), ("live", "b"*64, 9)])
+        import_templates(db, [("old", "a"*64, 8), ("live", "b"*64, 9)])
         prior = dict(generation=1)
         evidence_snapshots.verify_baseline(db, prior, None, None, publishing=True)
         db.execute("INSERT INTO proposal_templates VALUES('live','new',2)")
@@ -264,15 +267,13 @@ def test_packed_review_order_matches_both_modes_and_preserves_bounded_page_seeks
             assert [r[0] for r in review.sources(db, operation)] == [r[-1] for r in expected]
 
 
-@pytest.mark.parametrize("rowid", [True, False])
-def test_native_template_ranges_keep_exact_keys_and_resume_at_8192(rowid):
+def test_native_template_ranges_keep_exact_keys_and_resume_at_8192():
     import sqlite3
 
     key_rows = [("a", f"{i:064x}", 1+i%7) for i in range(8193)]
     key_rows.extend([("b", "a"*64+"\0extra", 1), ("c", "", 3), ("c", "b"*64, 9), ("c", "λ", 7)])
     with closing(_native.Store(":memory:")) as old, closing(_native.Store(":memory:")) as db:
-        ddl = "" if rowid else ",PRIMARY KEY(period,digest)) WITHOUT ROWID"
-        old.execute("CREATE TABLE proposal_templates(period TEXT,digest TEXT,generation INTEGER" + (ddl or ")"))
+        old.execute("CREATE TABLE proposal_templates(period TEXT,digest TEXT,generation INTEGER)")
         old.executemany("INSERT INTO proposal_templates VALUES(?,?,?)", key_rows)
         old.execute("INSERT INTO proposal_templates VALUES('d','future',10)")
         old.trace(True)
@@ -314,21 +315,19 @@ def test_native_template_ranges_keep_exact_keys_and_resume_at_8192(rowid):
             db.execute("UPDATE template_periods SET id=? WHERE id=?", (replacement, key))
         db.execute("PRAGMA foreign_keys=ON")
         assert not list(db.execute("PRAGMA foreign_key_check"))
-        assert {row for page in migration._key_pages(db, 1) for row in page} == set(key_rows)
         copied = _native.TemplateRanges(db, 1)
         while copied.read(128)[0]:
             pass
         assert copied.summary() == again.summary()
-        if rowid:
-            old.execute("INSERT INTO proposal_templates VALUES('c','λ',7)")
-            duplicates = _native.TemplateRanges(old, 9)
-            duplicates.read(8192)
-            duplicates.read(8192)
-            db.execute("BEGIN")
-            db.execute("DELETE FROM template_keys")
-            with pytest.raises(sqlite3.IntegrityError):
-                duplicates.write(db)
-            db.execute("ROLLBACK")
+        old.execute("INSERT INTO proposal_templates VALUES('c','λ',7)")
+        duplicates = _native.TemplateRanges(old, 9)
+        duplicates.read(8192)
+        duplicates.read(8192)
+        db.execute("BEGIN")
+        db.execute("DELETE FROM template_keys")
+        with pytest.raises(sqlite3.IntegrityError):
+            duplicates.write(db)
+        db.execute("ROLLBACK")
 
 
 def test_compact_template_transition_scans_once_and_reuses_only_the_same_cut():
@@ -337,7 +336,7 @@ def test_compact_template_transition_scans_once_and_reuses_only_the_same_cut():
     with closing(_native.Store(":memory:")) as db:
         db.execute("CREATE TABLE proposal_templates(period,digest,generation)")
         novelty.install_index(db)
-        novelty.import_templates(db, records)
+        import_templates(db, records)
         baseline = _native.transition_digest(db)
         db.executemany("INSERT INTO proposal_templates VALUES(?,?,?)",
                        [(period, "tail", 2), (period, "future", 3)])
@@ -554,15 +553,14 @@ def test_scheduler_and_outstanding_identities_survive_refused_save(catalog, tmp_
 
 
 def test_prepared_estimate_rejects_changed_ranks_and_prior_keys_before_successor(catalog, tmp_path):
-    from fixtures.format6 import stopped
+    from fixtures.activation import stopped
 
-    old = stopped(catalog, tmp_path, optional=True)
-    with migration._read(old.state) as source:
-        traced = []
-        source.db.set_trace_callback(traced.append)
-        sample = migration.migration_capacity._sample(source, compact=True)
+    old = stopped(catalog, tmp_path, templates=True)
+    with migration_source.read(old.state) as source:
+        source.db.trace(True)
+        sample = migration.migration_capacity._sample(source)
         assert (sample["templates"], sample["template_bytes"]) == source.template_census[-1]
-        assert not any("proposal_templates" in q for q in traced)
+        assert not any("proposal_templates" in q for q in source.db.trace(False))
     path = tmp_path/"installed"
     args = old.state, old.catalog, path
     options = dict(template_count="estimated", stage=tmp_path/"stage")

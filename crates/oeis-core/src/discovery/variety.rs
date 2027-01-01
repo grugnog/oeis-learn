@@ -51,7 +51,8 @@ pub(super) struct Exact<'a> {
     total: [u64; 5],
     count: u64,
     seeded: Option<Variety>,
-    coverage: (u64, u64),
+    other_keys: u64,
+    logical_bytes: u64,
 }
 
 #[cfg(feature = "pyo3")]
@@ -72,7 +73,8 @@ impl<'a> Exact<'a> {
             total: [0; 5],
             count: 0,
             seeded,
-            coverage: (0, 0),
+            other_keys: 0,
+            logical_bytes: 0,
         })
     }
 
@@ -101,9 +103,9 @@ impl<'a> Exact<'a> {
             ValueRef::Text(data) => std::str::from_utf8(data).map_err(|_| invalid())?,
             _ => return Err(invalid()),
         };
-        self.coverage.0 += 1;
-        self.coverage.1 += (key.len() + name.len()) as u64;
+        self.logical_bytes += (key.len() + name.len()) as u64;
         if name != self.period {
+            self.other_keys += 1;
             return Ok(());
         }
         let mut term = self.prefix.clone();
@@ -143,7 +145,7 @@ impl<'a> Exact<'a> {
                 self.total.into_iter().flat_map(u64::to_be_bytes).collect(),
                 self.seeded.map(|v| v.encode()),
             ),
-            self.coverage,
+            (self.count + self.other_keys, self.logical_bytes),
         )
     }
 }

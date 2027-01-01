@@ -13,9 +13,6 @@ from .tested import encode
 EXPORT = "membership-changes.jsonl.gz"
 
 
-from .format6 import ordered_winners
-
-
 def _current(db):
     from .migration import _source_rows
     for entry, structure, assignment, held, selected in _source_rows(db, """
@@ -29,26 +26,14 @@ def _current(db):
         yield entry, structure, assignment, held, bool(selected)
 
 
-def _legacy(source):
-    # A result can have millions of occurrences. Visit eligible results once,
-    # retaining only the small signed credit input and the binding, never
-    # decoding the qualification positions. Exclude unreferenced products.
-    yield from source.db.execute("""
-        SELECT r.entry,s.value,a.value,r.held_out,0
-        FROM clean_results r JOIN clean_programs p ON p.id=r.program
-        JOIN clean_objects s ON s.id=p.structure JOIN clean_objects a ON a.id=p.assignment
-        WHERE r.held_out>0 AND r.band IS NOT NULL AND r.stop_reason IN ('source_end','cap')
-          AND EXISTS(SELECT 1 FROM clean_events e WHERE e.result=r.id AND e.generation<=?)
-    """, (source.receipt["generation"],))
-
-
 def _suppliers(db):
     """One effective origin per selected donor, independent of the new epoch's IDs."""
     from . import evidence
-    from .migration import _has, _source_rows
+    from .migration_source import has
+    from .migration import _source_rows
 
-    links = _has(db, "attested_links")
-    revoked = _has(db, "revoked_proposals")
+    links = has(db, "attested_links")
+    revoked = has(db, "revoked_proposals")
     for entry, shape, assignment, identity, proposal, evaluation in _source_rows(db, """
             SELECT c.rowid,c.entry,c.structure,e.assignment,v.id,v.proposal,v.evaluation
             FROM current_examples c JOIN recipient_verdicts v ON v.id=c.verdict
@@ -79,7 +64,6 @@ def _suppliers(db):
 
 
 def _rows(source, db, progress):
-    from .training_snapshot import unpack
     # Use one scratch B-tree, including the supplier and credit basis.
     # All comparison keys are canonical values, independent of SQL row ids.
     with tempfile.TemporaryDirectory(dir=progress.root) as folder, closing(
@@ -95,28 +79,11 @@ def _rows(source, db, progress):
                 ON CONFLICT DO UPDATE SET {column}=max({column},excluded.{column})""",
                          (kind, entry, shape, assignment, value))
 
-        snapshot = source.bundle.get("training_snapshot")
-        if not source.publisher:
-            ordered = ordered_winners(snapshot)
-            if ordered:
-                for entry, shape, rank, *_ in unpack(snapshot["rows"]):
-                    assignment = json.loads(rank[2])
-                    add("prior", "winner", entry, shape, encode(assignment).decode())
-                    add("prior", "supplier", entry, shape, encode([assignment, rank[3]]).decode())
-            # The first discovery proves membership, not the final supplier.
-            for entry, shape in source.db.execute("""
-                    SELECT entry,structure FROM discovery_members WHERE generation<=?""",
-                    (source.receipt["generation"],)):
-                add("prior", "training", entry, shape)
-                add("prior", "donor", entry)
-                if not ordered:
-                    add("prior", "supplier", entry, shape, encode([None, None]).decode())
-        else:
-            for entry, shape, assignment, supplier in _suppliers(source.db):
-                add("prior", "supplier", entry, shape, encode([assignment, supplier]).decode())
+        for entry, shape, assignment, supplier in _suppliers(source.db):
+            add("prior", "supplier", entry, shape, encode([assignment, supplier]).decode())
         for entry, shape, assignment, supplier in _suppliers(db):
             add("current", "supplier", entry, shape, encode([assignment, supplier]).decode())
-        previous = _current(source.db) if source.publisher else _legacy(source)
+        previous = _current(source.db)
         for column, members in (("prior", previous), ("current", _current(db))):
             for n, (entry, structure, assignment, held, selected) in enumerate(members, 1):
                 assignment = encode(json.loads(assignment)).decode()
@@ -124,8 +91,7 @@ def _rows(source, db, progress):
                 if selected:
                     add(column, "training", entry, structure)
                     add(column, "donor", entry)
-                    if source.publisher or ordered:
-                        add(column, "winner", entry, structure, assignment)
+                    add(column, "winner", entry, structure, assignment)
                 progress.update(n, None, unit="bindings")
         # Missing evidence on one side cannot prove a change on the other.
         temp.execute("""DELETE FROM m AS x WHERE kind='supplier' AND json_type(assignment,'$[1]')!='null'
@@ -173,16 +139,14 @@ def compare(rows, stream):
 
 
 def reconcile(source, target, history, progress):
-    from .migration import _has
+    from .migration_source import has
     progress.begin("membership_impact")
     db = target.db
     with (target.root/EXPORT).open("xb") as file, gzip.GzipFile(
             filename="", mode="wb", compresslevel=1, fileobj=file, mtime=0) as out:
         result = compare(_rows(source, db, progress), out)
-    if not source.publisher and not ordered_winners(source.bundle.get("training_snapshot")):
-        result["membership"]["winner"] = {"unavailable": "source has no winner snapshot"}
     queued = 0
-    if _has(db, "review_items"):
+    if has(db, "review_items"):
         queued, = db.execute("""SELECT count(*) FROM review_items
             WHERE id='original-rechecks' AND state IN ('queued','sent')""").fetchone()
     repairs, = db.execute("SELECT count(*) FROM original_rechecks WHERE NOT completed").fetchone()

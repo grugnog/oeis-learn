@@ -404,8 +404,7 @@ def test_prompt_identity_survives_batch_update_and_restore(reverse):
             model.restore(saved, trained=True)
 
 
-@pytest.mark.parametrize("shared", [False, True])
-def test_current_offers_draws_withdrawals_and_committed_use(catalog, tmp_path, monkeypatch, shared):
+def test_current_offers_draws_withdrawals_and_committed_use(catalog, tmp_path, monkeypatch):
     from contextlib import closing
     from random import Random
 
@@ -420,9 +419,6 @@ def test_current_offers_draws_withdrawals_and_committed_use(catalog, tmp_path, m
     path = tmp_path / "current.sqlite"
     with closing(_native.Store(path)) as db:
         publisher = publication.Publisher(db, snapshot)
-        if shared:
-            from oeis_learn.compact import enable_live_trial
-            enable_live_trial(db, steps=True)
         receipts = publisher.publish(batch)
         assert publisher.publish(batch) == receipts
         assert learning_summary(publisher.db)["offered"] == [SHORT, LONG]

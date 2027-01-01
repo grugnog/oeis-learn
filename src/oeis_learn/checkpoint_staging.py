@@ -3,10 +3,11 @@
 from contextlib import contextmanager
 import errno
 import os
-from pathlib import Path
 import re
 import stat
 from uuid import uuid4
+
+from .checkpoint_files import file_stamp, fsync_directory
 
 ATTRIBUTE = "user.oeis.checkpoint"
 UNSUPPORTED = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM)
@@ -44,8 +45,6 @@ def _matches(path, parent, info):
 
 
 def _discard(folder, expected=None):
-    from .state import fsync_directory, _stamp
-
     try:
         info = folder.lstat()
     except FileNotFoundError:
@@ -63,7 +62,7 @@ def _discard(folder, expected=None):
     for path in folder.iterdir():
         child = path.lstat()
         if (stat.S_ISREG(child.st_mode) and child.st_nlink == 1 and _matches(path, info, child)
-                and os.path.samestat(info, folder.lstat()) and _stamp(child) == _stamp(path.lstat())):
+                and os.path.samestat(info, folder.lstat()) and file_stamp(child) == file_stamp(path.lstat())):
             path.unlink()
             changed = True
     if os.path.samestat(info, folder.lstat()) and not any(folder.iterdir()):
@@ -76,8 +75,6 @@ def _discard(folder, expected=None):
 
 @contextmanager
 def directory(parent):
-    from .state import fsync_directory
-
     path = parent / (PREFIX + uuid4().hex)
     path.mkdir(mode=0o700)
     fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)

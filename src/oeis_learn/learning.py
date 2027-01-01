@@ -190,8 +190,9 @@ class Learner:
                 with self.timing.span("targets"):
                     inputs, labels = targets(rows, self.device)
                 if self.timing.enabled:
-                    self.timing.counters["train_target_tokens"] += sum(map(len, rows))
-                    self.timing.counters["train_target_positions"] += labels.numel()
+                    tokens, positions = sum(map(len, rows)), labels.numel()
+                    self.timing.counters["train_target_tokens"] += tokens
+                    self.timing.counters["train_target_positions"] += positions
                     for row in rows:
                         self.timing.counters[f"train_length_{len(row)}"] += 1
                     self.timing.shape("training_labels", labels)
@@ -225,8 +226,8 @@ class Learner:
         if self.timing.enabled:
             t = self.timing
             t.updates.append(dict(batch=t.batch, page=t.pages, consumed=t.model_version, published=self.writer.version,
-                                  start_ns=start, end_ns=t.wall, examples=len(rows), tokens=sum(map(len, rows)),
-                                  positions=labels.numel(), draws=len(draw_sizes)))
+                                  start_ns=start, end_ns=t.wall, examples=len(rows), tokens=tokens,
+                                  positions=positions, draws=len(draw_sizes)))
             if t.update_gate:
                 t.update_gate(t, "end")
         return len(rows)

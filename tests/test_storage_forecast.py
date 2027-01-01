@@ -114,7 +114,7 @@ def test_operator_progress_rechecks_prefix_budget_and_mix(tmp_path, monkeypatch,
 def test_stopped_estimate_cli_and_staged_progress(tmp_path, stopped_publication, monkeypatch, capsys):
     old = stopped_publication
     pytest.importorskip("pyarrow.parquet")
-    options = dict(stage=tmp_path/"stage", layout="parquet", rows=128, shard_groups=8)
+    options = dict(stage=tmp_path/"stage", rows=128, shard_groups=8)
     estimate = migration.migrate(old.state, old.catalog, tmp_path/"new", estimate=True, **options)
     assert estimate["layout"] == "parquet"
     assert estimate["requested_storage"].items() >= dict(layout="parquet", rows=128, shard_groups=8).items()
@@ -142,8 +142,9 @@ def test_stopped_estimate_cli_and_staged_progress(tmp_path, stopped_publication,
     def checked(*args, **kwargs):
         raise Stop
 
+    monkeypatch.setattr(migration, "_build_stage", checked)
     with pytest.raises(Stop):
-        migration.migrate(old.state, old.catalog, tmp_path/"new", progress=True, check_inputs=checked, **options)
+        migration.migrate(old.state, old.catalog, tmp_path/"new", progress=True, **options)
     capacity, = [r for r in map(json.loads, capsys.readouterr().err.splitlines()) if r["phase"] == "capacity"]
     assert capacity["measured_forecast"]["remaining_upper_s"] == 2*len(IMPORT_PHASES)
     assert capacity["operator_review"] and capacity["measured_forecast"]["training"]["status"] == "unknown"

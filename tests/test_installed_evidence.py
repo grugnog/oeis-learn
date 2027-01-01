@@ -1,4 +1,4 @@
-"""End-to-end tests from a closed format-6 cut to an independent learner."""
+"""End-to-end tests from a stopped publication to an independent learner."""
 from contextlib import closing
 import hashlib
 import json
@@ -9,29 +9,31 @@ from unittest.mock import patch
 
 import pytest
 
-from fixtures.format6 import stopped
-from fixtures.storage_oracle import capture, compare, inventory, verify_format6_import
+from fixtures.activation import stopped
+from fixtures.storage_oracle import inventory
 from oeis_learn import _native, evidence_store, listing, migration, related, review, state
+from oeis_learn import migration_source
 from oeis_learn.run import Run
 from oeis_learn.migration_checks import Checker
 from oeis_learn.tested import encode
 from scripts.profile_capture import committed_files
 
 
-def export(source):
-    result = capture(source)
-    if source.evidence is not None:
-        records = list(source.evidence.records())
-        histories = {r[3][1]: r[1]["history"] for r in records if r[3]}
-        for row in result["selection_history"]:
-            row["history"] = encode(histories[row["proposal"]]).decode()
-        expanded = []
-        for row, (key, data, decision, _) in zip(result["events"], records, strict=True):
-            assert row[:4] == key
-            data = dict(data, coverage=decision["coverage"], checkpoint=decision.get("checkpoint"))
-            expanded.append((*row[:8], encode(data).decode(), row[9]))
-        result["events"] = expanded
-    return result
+def originals(source):
+    """Compare the fresh run's ordered offers to the full envelopes presented for activation."""
+    _, offers, _ = source.db.publication_tables()
+    expected = [json.loads(data) for data, in source.db.execute(f"SELECT data FROM {offers} ORDER BY rowid")]
+    rows = [(key, data, guest, "{}") for key, data, guest, _ in migration._active_events(source)]
+    assert [data["attempt"] for _, data, _, _ in rows] == expected
+    return rows
+
+
+def check_originals(reader, expected):
+    """Each installed row must retain its guest, envelope and exact JSON spelling."""
+    for actual, (key, data, guest, extra) in zip(reader.envelopes(), expected, strict=True):
+        (stored_key, stored_data, _, _), stored_guest, stored_extra = actual
+        assert (stored_guest, stored_extra) == (guest, extra)
+        assert encode([stored_key, stored_data]) == encode([key, data])
 
 
 def test_occurrence_chain_retains_exact_json_framing():
@@ -42,23 +44,28 @@ def test_occurrence_chain_retains_exact_json_framing():
         assert evidence_store._advance(previous, encode(record), extra) == expected
 
 
-def test_repeated_layout_must_still_match_independent_source(stopped_publication, tmp_path):
+def test_repeated_offers_must_match_independent_source(stopped_publication, tmp_path):
+    pytest.importorskip("pyarrow.parquet")
     old = stopped_publication
-    wrong = _native.pack_positions(b'["-1","0","1"]')
-    with patch.object(_native, "pack_positions", return_value=wrong):
+    split = evidence_store._split
+
+    def change_version(*args, **kwargs):
+        shared, row = split(*args, **kwargs)
+        row[1]["model_version"] += 1
+        return shared, row
+
+    with patch.object(evidence_store, "_split", change_version):
         with pytest.raises(ValueError, match="source and committed event disagree"):
             migration.migrate(old.state, old.catalog, tmp_path/"installed", stage=tmp_path/"stage",
-                              layout="sqlite", rows=2, shard_groups=2)
+                              rows=2, shard_groups=2)
     assert not (tmp_path/"stage").exists()
 
 
-@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
-def test_bad_receipt_cannot_be_published_or_resumed(stopped_publication, tmp_path, layout):
-    if layout == "parquet":
-        pytest.importorskip("pyarrow.parquet")
+def test_bad_receipt_cannot_be_published_or_resumed(stopped_publication, tmp_path):
+    pytest.importorskip("pyarrow.parquet")
     old = stopped_publication
     args = old.state, old.catalog, tmp_path/"installed"
-    settings = dict(stage=tmp_path/"stage", layout=layout, rows=2, shard_groups=1)
+    settings = dict(stage=tmp_path/"stage", rows=2, shard_groups=1)
     check = Checker.check
 
     def damage(self, task, timings):
@@ -75,7 +82,7 @@ def test_bad_receipt_cannot_be_published_or_resumed(stopped_publication, tmp_pat
 
 
 def opening(old, path):
-    with migration._read(path) as source:
+    with migration_source.read(path) as source:
         events = list(migration._active_events(source))
         order = list(review.sources(source.db, "both"))
     with closing(Run(old.catalog, path, "cpu", fast_workers=1, solver_workers=1, check_workers=1)) as run:
@@ -95,31 +102,21 @@ def opening(old, path):
             before = run.learner.writer.version
             run.update_learner(8, 8)
             assert run.learner.writer.version > before
-            # Compare the same admission boundary. A worker can finish the
-            # outstanding fit on either side of an ordinary shutdown save.
-            with patch.object(run, "collect_results", return_value=0):
-                run.save()
-    with migration._read(path) as saved:
+            run.save()
+    with migration_source.read(path) as saved:
         return (events, order, inputs, saved.publisher.verify(), migration._continuation(saved.bundle))
 
 
-@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
-def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
-    if layout == "parquet":
-        pytest.importorskip("pyarrow.parquet")
+def test_staged_install_and_learning(stopped_publication, tmp_path):
+    pytest.importorskip("pyarrow.parquet")
     old = stopped_publication
     frozen = inventory(old.state)
-    oracle = tmp_path / "oracle"
-    ref = migration._convert(old.state, old.catalog, oracle)
-    migration._convert(old.state, old.catalog, oracle, ref["digest"])
-    with migration._read(oracle) as ref_source, migration._read(old.state) as source:
-        reference = export(ref_source)
-        original = capture(source)
-        verify_format6_import(original, reference)
-    baseline = opening(old, oracle)
+    with migration_source.read(old.state) as source:
+        original = originals(source)
+        continuation = migration._continuation(source.bundle)
     args = old.state, old.catalog, tmp_path / "installed"
     stage = tmp_path / "stage"
-    settings = dict(stage=stage, layout=layout, rows=2, shard_groups=2)
+    settings = dict(stage=stage, rows=2, shard_groups=2)
 
     def interrupt(point):
         if point == "committed":
@@ -137,13 +134,12 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
         checked.append(task[0][0])
         return check(self, task, timings)
 
-    with (patch.object(Checker, "check", observe),
-          patch.object(migration, "_rebuild", side_effect=AssertionError("expanded intermediate"))):
+    with patch.object(Checker, "check", observe):
         report = migration.migrate(*args, **settings, resume=True)
     assert len(checked) == 1
     approved = inventory(stage)
     # Inspect the physical rows independently of the canonical export.
-    # Even the hybrid must answer active lookups using only SQLite.
+    # The active lookups use SQLite alone. Five offers share one evaluation and verdict.
     with closing(sqlite3.connect(stage/"work.sqlite")) as db:
         derived = {"fitted_proposals", "origin_summary", "selection_history", "historical_audits", "attested_links"}
         assert derived <= {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='view'")}
@@ -152,7 +148,7 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
             db.execute("SELECT DISTINCT structure FROM fitted_evaluations ORDER BY structure").fetchall())
         assert db.execute("SELECT count(*) FROM review_selections").fetchone() == (0,)
         assert db.execute("""SELECT count(*) FROM proposal_keys k JOIN evaluation_sizes s ON s.ref=k.target
-                          WHERE k.owner IS NOT NULL AND typeof(k.target)='integer'""").fetchone() == (4,)
+                          WHERE k.owner IS NOT NULL AND typeof(k.target)='integer'""").fetchone() == (5,)
         assert db.execute("""SELECT p.id,p.evaluation FROM fitted_proposals p
                 EXCEPT SELECT lower(hex(proposal)),lower(hex(evaluation)) FROM evidence_occurrences
                 WHERE proposal IS NOT NULL""").fetchall() == []
@@ -160,21 +156,21 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
         columns = {row[1] for row in db.execute("PRAGMA table_info(audit_events)")}
         assert "owner" in columns and columns.isdisjoint({"proposal", "evaluation"})
         assert db.execute("""SELECT count(*) FROM audit_events
-            WHERE owner IS NOT NULL AND owner=ordinal""").fetchone() == (4,)
+            WHERE owner IS NOT NULL AND owner=ordinal""").fetchone() == (5,)
         assert db.execute("""SELECT count(*) FROM fitted_evaluations e JOIN evidence_objects o
-            ON o.id=json_extract(e.binding,'$.executable.wasm') AND o.kind='wasm'""").fetchone() == (4,)
+            ON o.id=json_extract(e.binding,'$.executable.wasm') AND o.kind='wasm'""").fetchone() == (1,)
         assert db.execute("""SELECT count(*) FROM fitted_proposals p JOIN evidence_objects o
             ON o.id=json_extract(p.data,'$.body') AND o.kind='offer'
-            WHERE json_type(p.data,'$.rewrite.selected') IS NULL""").fetchone() == (4,)
+            WHERE json_type(p.data,'$.rewrite.selected') IS NULL""").fetchone() == (5,)
         assert db.execute("""SELECT count(*) FROM recipient_verdicts v JOIN evidence_objects o
-            ON o.id=json_extract(v.result,'$.coverage') AND o.kind='proof'""").fetchone() == (4,)
+            ON o.id=json_extract(v.result,'$.coverage') AND o.kind='proof'""").fetchone() == (1,)
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-    assert report["historical"] == ref["historical"]
-    assert report["expected"] == ref["expected"]
+    assert report["historical"]["classification"] == {"reusable": 5}
+    assert report["expected"]["continuation"] == continuation
     assert report["stage"]["format"] == 2
-    assert len(list(stage.rglob("*.parquet"))) == (2 if layout == "parquet" else 0)
+    assert len(list(stage.rglob("*.parquet"))) == 2
     with pytest.raises(ValueError, match="layout"):
-        migration.migrate(*args, report["digest"], stage=stage, layout="sqlite" if layout == "parquet" else "parquet")
+        migration.migrate(*args, report["digest"], stage=stage, rows=1)
     with patch.object(migration, "_prepare", side_effect=AssertionError("rebuilt stage")):
         with patch.object(migration, "_verify", side_effect=InterruptedError):
             with pytest.raises(InterruptedError):
@@ -187,13 +183,9 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
     stage.rename(tmp_path / "sealed-offline")
     old.state.rename(tmp_path / "source-offline")
     moved = args[-1].rename(tmp_path / "moved")
-    with migration._read(moved) as source:
-        installed = export(source)
-        compare(reference, installed)
-        verify_format6_import(original, installed)
-        for event, (key, data, guest, extra) in zip(original["events"], source.evidence.originals(), strict=True):
-            assert key == event["key"] and data["binding"] == event["binding"]
-            assert (extra, guest) == (event["original"][0], event["guest"])
+    with migration_source.read(moved) as source:
+        check_originals(source.evidence, original)
+        assert source.publisher.verify() == report["expected"]["roots"]
         rows = list(source.db.execute("SELECT data FROM historical_audits ORDER BY rowid"))
         assert [json.loads(row[0])["evidence_ordinal"] for row in rows] == list(range(1, 6))
         assert source.evidence.page([5, 2, 5])[0] == source.evidence.page([5])[0]
@@ -231,12 +223,10 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
         assert not any("SCAN " in row[3] or "AUTOMATIC" in row[3] for row in plan), plan
     from oeis_learn.repack import repack
 
-    for n in (1, 2):
-        copy = tmp_path/f"repacked-{n}"
-        repack(moved, copy)
-        moved = copy
-    assert opening(old, moved) == baseline
-    assert state.replay(old.catalog, moved, "A000001") == state.replay(old.catalog, oracle, "A000001")
+    copy = tmp_path/"repacked"
+    repack(moved, copy, page_size=8192)
+    assert opening(old, copy) == opening(old, moved)
+    assert state.replay(old.catalog, copy, "A000001") == state.replay(old.catalog, moved, "A000001")
     # A profile clone carries a standalone selected generation. The production
     # store retains an independent fallback even if the newest asset fails.
     points = state.RecoveryPoints(moved)
@@ -250,65 +240,41 @@ def test_direct_install_and_learning(stopped_publication, tmp_path, layout):
         assert len(list(copy.points.evidence.records())) == 5
     first, _ = points.record(1)
     assert head["generation"] > 1
-    if layout == "parquet":
-        prior = points.evidence_paths(first)
-        newest = points.evidence_paths(head)
-        assert len(prior) == len(newest) == 2
-        assert all(not x.samefile(y) for x, y in zip(prior, newest, strict=True))
-        newest[-1].write_bytes(b"bad")
-    else:
-        # Reseal the outer bytes. Only the logical reader can detect the
-        # missing body inside this otherwise intact SQLite image.
-        marker = points._records()[0]
-        image = points.root/head["work"]
-        with closing(sqlite3.connect(image)) as db, db:
-            db.execute("DELETE FROM evidence_objects WHERE kind='offer'")
-        changed = points.digest(image)
-        image.rename(points.root/changed)
-        marker.write_bytes(encode(dict(head, work=changed)))
-        marker.rename(points.root/f'{head["generation"]:016d}-{points.digest(marker)}.commit')
+    prior = points.evidence_paths(first)
+    newest = points.evidence_paths(head)
+    assert len(prior) == len(newest) == 2
+    assert all(not x.samefile(y) for x, y in zip(prior, newest, strict=True))
+    newest[-1].write_bytes(b"bad")
     with migration.CurrentArchive(old.catalog, moved) as session:
         assert session.points.head == first
         assert session.points.evidence.page([5])
         assert session.rejected[0][0] == head["generation"]
-        if layout == "sqlite":
-            assert "invalid active publication" in session.rejected[0][1]
 
 
-@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
-def test_repeated_attestations_keep_distinct_owners_and_missing_inputs(catalog, tmp_path, layout):
-    if layout == "parquet":
-        pytest.importorskip("pyarrow.parquet")
-    old = stopped(catalog, tmp_path, shared=66)
-    # Lose the first original, referenced twice. The second program also
-    # appears twice, with two independent offers for the same evaluation.
-    with closing(sqlite3.connect(old.state/"history/lineage.sqlite")) as history, history:
-        history.execute("DELETE FROM rewrites WHERE rowid=1")
+def test_repeated_attestations_keep_distinct_owners(catalog, tmp_path):
+    pytest.importorskip("pyarrow.parquet")
+    old = stopped(catalog, tmp_path, additional=61)
     stage = tmp_path/"preview"
     args = old.state, old.catalog, tmp_path/"installed"
-    report = migration.migrate(*args, stage=stage, layout=layout, rows=32, shard_groups=1)
-    assert report["historical"]["missing_originals"] == 2
+    report = migration.migrate(*args, stage=stage, rows=32, shard_groups=1)
+    assert report["historical"]["classification"] == {"reusable": 66}
     with closing(_native.Store(stage/"work.sqlite", readonly=True, immutable=True)) as db:
-        assert db.execute("""SELECT count(*),count(owner) FROM audit_events""").fetchone() == (66, 64)
-        assert db.execute("""SELECT count(*) FROM evidence_occurrences
-            WHERE reason='missing_history' AND proposal IS NULL AND evaluation IS NULL""").fetchone() == (2,)
         assert db.execute("""SELECT count(DISTINCT o.identity),count(DISTINCT k.id),count(DISTINCT k.target)
-            FROM audit_events o JOIN proposal_keys k ON k.owner=o.owner
-            WHERE o.entry='A000002'""").fetchone() == (2, 2, 1)
+            FROM audit_events o JOIN proposal_keys k ON k.owner=o.owner""").fetchone() == (66, 66, 1)
     migration.migrate(*args, report["digest"], stage=stage)
-    with migration._read(args[-1]) as installed:
+    with migration_source.read(args[-1]) as installed:
         reader = installed.evidence
         records = list(reader.records())
         assert reader.page([66, 1, 2, 65, 2]) == [records[i-1] for i in (66, 1, 2, 65, 2)]
-        assert sum(prepared is None for _, _, _, prepared in records) == 2
         assert installed.publisher.verify() == report["expected"]["roots"]
+        assert len({prepared[1] for _, _, _, prepared in records}) == 66
 
-        # A valid foreign key for a different program must not redirect
-        # an occurrence, even when every ordinal and row count is intact.
+        # A valid foreign key for a different offer must not redirect an
+        # occurrence. Simulate damage beyond the unique routing constraint.
         installed.db.execute("BEGIN IMMEDIATE")
         try:
-            installed.db.execute("""UPDATE audit_events SET owner=(
-                SELECT min(owner) FROM audit_events WHERE entry='A000002') WHERE entry='A000003'""")
+            installed.db.execute("DROP INDEX evidence_routes")
+            installed.db.execute("UPDATE audit_events SET owner=1 WHERE ordinal=66")
             assert not installed.db.execute("PRAGMA foreign_key_check").fetchall()
             with pytest.raises(ValueError, match="changed|invalid"):
                 reader.verify()
@@ -316,11 +282,9 @@ def test_repeated_attestations_keep_distinct_owners_and_missing_inputs(catalog, 
             installed.db.execute("ROLLBACK")
 
 
-@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
-def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch, layout):
-    """Format 6 has no revocation table. Revoke an imported rewrite after installation."""
-    if layout == "parquet":
-        pytest.importorskip("pyarrow.parquet")
+def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch):
+    """Revoke a reattested rewrite while preserving the independent offers."""
+    pytest.importorskip("pyarrow.parquet")
     from fixtures.drivers import drain_checks
     from fixtures.publication import IDENTITY
     from oeis_learn import attribution, rewrite_failures
@@ -335,39 +299,36 @@ def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch, layout)
             raise InterruptedError
 
     frozen = inventory(old.state)
-    settings = dict(stage=stage, layout=layout, rows=2, shard_groups=1, workers=2)
-    with patch.object(migration, "_rebuild", side_effect=AssertionError("expanded intermediate")):
-        with pytest.raises(InterruptedError):
-            migration.migrate(*args, **settings, fault=interrupt)
-        report = migration.migrate(*args, **settings, resume=True)
-        sealed = inventory(stage)
-        with patch.object(migration, "_prepare", side_effect=AssertionError("rebuilt approved stage")):
-            for _ in range(2):
-                migration.migrate(*args, report["digest"], stage=stage)
+    settings = dict(stage=stage, rows=2, shard_groups=1, workers=2)
+    with pytest.raises(InterruptedError):
+        migration.migrate(*args, **settings, fault=interrupt)
+    report = migration.migrate(*args, **settings, resume=True)
+    sealed = inventory(stage)
+    with patch.object(migration, "_prepare", side_effect=AssertionError("rebuilt approved stage")):
+        for _ in range(2):
+            migration.migrate(*args, report["digest"], stage=stage)
     assert frozen == inventory(old.state) and sealed == inventory(stage)
-    with migration._read(old.state) as source, migration._read(args[-1]) as installed:
-        original = capture(source)
-        verify_format6_import(original, export(installed))
-        history = next(row["history"] for row in original["events"] if row["binding"]["structure"] == IDENTITY)
-
-    if layout == "sqlite":
-        with migration._read(args[-1]) as source:
-            record = next(source.evidence.records())
-            proposal = record[3][1]
-            binding = record[1]["binding"]
-            select = source.evidence.selection
-            assert select(1, proposal, binding) == record[1]["history"]
+    with migration_source.read(old.state) as source, migration_source.read(args[-1]) as installed:
+        original = originals(source)
+        check_originals(installed.evidence, original)
+        history = original[0][1]["history"]
+        assert "add-zero" in history["trace"]
+        record = next(installed.evidence.records())
+        proposal = record[3][1]
+        binding = record[1]["binding"]
+        select = installed.evidence.selection
+        assert select(1, proposal, binding) == history
+        with pytest.raises(ValueError, match="selection"):
+            select(1, "0"*64, binding)
+        installed.db.execute("BEGIN IMMEDIATE")
+        try:
+            installed.db.execute("UPDATE audit_events SET selection=proof WHERE ordinal=1")
             with pytest.raises(ValueError, match="selection"):
-                select(1, "0"*64, binding)
-            source.db.execute("BEGIN IMMEDIATE")
-            try:
-                source.db.execute("UPDATE audit_events SET selection=proof WHERE ordinal=1")
-                with pytest.raises(ValueError, match="selection"):
-                    select(1, proposal, binding)
-                with pytest.raises(ValueError, match="projection"):
-                    source.evidence.verify()
-            finally:
-                source.db.execute("ROLLBACK")
+                select(1, proposal, binding)
+            with pytest.raises(ValueError, match="projection|changed"):
+                installed.evidence.verify()
+        finally:
+            installed.db.execute("ROLLBACK")
 
     entry = "A000001"
     padded = "(program (return (add $index (int 0))))"
@@ -407,11 +368,10 @@ def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch, layout)
     new = catalog({entry: [(n, n) for n in range(81)]}, name="longer", revision="longer")
     dest = tmp_path/"activated"
     stage = tmp_path/"activation"
-    control = tmp_path/"reference"
-    baseline = migration._convert(args[-1], new, control, previous_catalog=old.catalog)
-    migration._convert(args[-1], new, control, baseline["digest"], previous_catalog=old.catalog)
-
-    options = dict(stage=stage, previous_catalog=old.catalog, layout=layout, rows=2, shard_groups=1)
+    # Compare a single uninterrupted shard with the resumed multi-shard activation.
+    baseline = migration.migrate(args[-1], new, tmp_path/"reference", stage=tmp_path/"uninterrupted",
+                                 previous_catalog=old.catalog)
+    options = dict(stage=stage, previous_catalog=old.catalog, rows=2, shard_groups=1)
     with pytest.raises(InterruptedError):
         migration.migrate(args[-1], new, dest, **options, fault=interrupt)
     image = tmp_path/".activation.preparing"/"work.sqlite"
@@ -428,7 +388,7 @@ def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch, layout)
     assert update["expected"] == baseline["expected"]
     assert update["historical"]["quarantined"] >= 1
     assert update["historical"]["extensions"] >= 1
-    prior = args[-1]/"history/epoch-0/archive.sqlite"
+    prior = state.RecoveryPoints(args[-1]/"history/epoch-1")._records()[0]
     original = prior.rename(tmp_path/"held")
     with pytest.raises((ValueError, FileNotFoundError)):
         migration.migrate(args[-1], new, dest, update["digest"], **options)
@@ -439,14 +399,15 @@ def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch, layout)
             migration.migrate(args[-1], new, dest, update["digest"], **options)
     args[-1].rename(tmp_path/"previous-offline")
     stage.rename(tmp_path/"activation-offline")
-    retained = dest/"history/epoch-1"
-    assert (retained/"history/epoch-0/archive.sqlite").read_bytes() == (old.state/"archive.sqlite").read_bytes()
+    retained = dest/"history/epoch-2"
+    first = retained/"history/epoch-1"
+    assert state.replay(old.catalog, first, entry, generation=1) == state.replay(old.catalog, old.state, entry)
     assert state.RecoveryPoints(retained).record(1)[0]["generation"] == 1
     assert state.replay(old.catalog, retained, entry, generation=1)
-    with migration._read(dest) as active, migration._read(control) as reference:
-        assert active.evidence.layout == layout
-        assert active.receipt["epoch"] == 2
-        compare(export(reference), export(active))
+    with migration_source.read(dest) as active:
+        assert active.evidence.report["layout"] == "parquet"
+        assert active.receipt["epoch"] == 3
+        assert active.publisher.verify() == baseline["expected"]["roots"]
         raw, = active.db.execute("""SELECT l.data FROM comparison_log l JOIN original_rechecks r
                                    ON l.key=r.witness WHERE r.proposal=?""", (parent["proposal"],)).fetchone()
         assert rewrite_failures.full_replay(unpack(raw))["disposition"] == "rejected"
@@ -461,9 +422,9 @@ def test_multi_group_resume_rebuilds_only_the_uncommitted_shard(catalog, tmp_pat
     frozen = inventory(old.state)
     args = old.state, old.catalog, tmp_path/"dest"
     stage, scratch = tmp_path/"preview", tmp_path/".preview.preparing"
-    settings = dict(stage=stage, layout="parquet", rows=2, shard_groups=3)
-    with migration._read(old.state) as source:
-        keys = [row["key"] for row in capture(source)["events"]]
+    settings = dict(stage=stage, rows=2, shard_groups=3)
+    with migration_source.read(old.state) as source:
+        keys = [key for key, *_ in originals(source)]
     check = Checker.check
     checked = []
 
@@ -490,7 +451,7 @@ def test_multi_group_resume_rebuilds_only_the_uncommitted_shard(catalog, tmp_pat
             assert db.execute("SELECT ordinal FROM migration_cut ORDER BY ordinal").fetchall() == cuts
             for table in ("evidence_occurrences", "historical_audits"):
                 assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == cuts[-1]
-            assert db.execute("SELECT count(*) FROM attested_links").fetchone() == (cuts[-1][0]-1,)
+            assert db.execute("SELECT count(*) FROM attested_links").fetchone() == cuts[-1]
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         first = scratch/"events-0000000000000001.parquet"
         if not index:
@@ -520,18 +481,18 @@ def test_independent_shards_after_relocation_and_fallback(catalog, tmp_path, mon
     stage, dest = tmp_path/"preview", tmp_path/"dest"
     args = old.state, old.catalog, dest
     before = inventory(old.state)
-    with migration._read(old.state) as source:
-        original = capture(source)
-    report = migration.migrate(*args, stage=stage, layout="parquet", rows=2, shard_groups=3)
+    with migration_source.read(old.state) as source:
+        original = originals(source)
+    report = migration.migrate(*args, stage=stage, rows=2, shard_groups=3)
     assert migration.migrate(*args, report["digest"], stage=stage)["reconciled"] == report["expected"]
     stage.rename(tmp_path/"preview-offline")
     rollback = old.state.rename(tmp_path/"old-offline")
     moved = dest.rename(tmp_path/"moved")
-    retained = moved/"history/epoch-0"
+    retained = moved/"history/epoch-1"
     assert inventory(retained) == report["rollback"]["assets"]
     assert all(not (rollback/name).samefile(retained/name) for name in report["rollback"]["assets"])
-    with migration._read(moved) as installed:
-        verify_format6_import(original, export(installed))
+    with migration_source.read(moved) as installed:
+        check_originals(installed.evidence, original)
         records = list(installed.evidence.records())
 
     def save(session):
@@ -600,7 +561,7 @@ def test_interrupted_install_rechecks_cold_groups(stopped_publication, tmp_path)
     old = stopped_publication
     destination, stage = tmp_path/"dest", tmp_path/"preview"
     args = old.state, old.catalog, destination
-    report = migration.migrate(*args, stage=stage, layout="parquet", rows=2, shard_groups=2)
+    report = migration.migrate(*args, stage=stage, rows=2, shard_groups=2)
     approved = inventory(stage)
     with patch.object(migration, "_verify", side_effect=InterruptedError), pytest.raises(InterruptedError):
         migration.migrate(*args, report["digest"], stage=stage)
@@ -632,16 +593,16 @@ def test_install_retry_requires_an_independent_rollback_copy(stopped_publication
     old = stopped_publication
     destination, stage = tmp_path/"dest", tmp_path/"preview"
     args = old.state, old.catalog, destination
-    report = migration.migrate(*args, stage=stage, layout="parquet", rows=128, shard_groups=8)
+    report = migration.migrate(*args, stage=stage, rows=128, shard_groups=8)
     migration.migrate(*args, report["digest"], stage=stage)
-    retained = destination/"history/epoch-0/archive.sqlite"
+    retained = destination/"history/epoch-1/publisher.lock"
     original = retained.rename(tmp_path/"independent")
     # A second name for the retained bytes must fail destination verification.
-    # Sharing OLD itself fails even earlier, while authenticating the source.
+    # Sharing the original lock fails even earlier, while authenticating the source.
     for alias, reason in ((original, "indirect migration dependency"),
-                          (old.state/"archive.sqlite", "indirect source image archive.sqlite")):
+                          (old.state/"publisher.lock", "changed stopped source lock")):
         retained.hardlink_to(alias)
-        assert inventory(destination/"history/epoch-0") == report["rollback"]["assets"]
+        assert inventory(destination/"history/epoch-1") == report["rollback"]["assets"]
         with pytest.raises(ValueError, match=reason):
             migration.migrate(*args, report["digest"], stage=stage)
         retained.unlink()
@@ -656,7 +617,7 @@ def test_incomplete_publication_is_private_and_recoverable(stopped_publication, 
     args = old.state, old.catalog, tmp_path/"dest"
     stage = tmp_path/"preview"
     scratch = tmp_path/".preview.preparing"
-    settings = dict(stage=stage, layout="parquet", rows=2, shard_groups=1)
+    settings = dict(stage=stage, rows=2, shard_groups=1)
 
     def interrupt(phase):
         if phase == point:
@@ -669,7 +630,7 @@ def test_incomplete_publication_is_private_and_recoverable(stopped_publication, 
         expected = 5 if point == "before_seal" else 0
         for table in ("evidence_occurrences", "historical_audits"):
             assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (expected,)
-        assert db.execute("SELECT count(*) FROM attested_links").fetchone() == (4 if expected else 0,)
+        assert db.execute("SELECT count(*) FROM attested_links").fetchone() == (expected,)
     report = migration.migrate(*args, **settings, resume=True)
     assert report["historical"]["events"] == 5
     assert not scratch.exists()
@@ -683,14 +644,12 @@ def test_incomplete_publication_is_private_and_recoverable(stopped_publication, 
 @pytest.mark.parametrize("damage", ["audit", "proposal", "decision", "shard", "append", "counters",
                                     "module", "body", "coverage", "projection"])
 def test_reject_changed_committed_prefix(stopped_publication, tmp_path, damage):
-    layout = "parquet" if damage == "shard" else "sqlite"
-    if layout == "parquet":
-        pytest.importorskip("pyarrow.parquet")
+    pytest.importorskip("pyarrow.parquet")
     old = stopped_publication
     args = old.state, old.catalog, tmp_path/"dest"
     stage = tmp_path/"preview"
     scratch = tmp_path/".preview.preparing"
-    settings = dict(stage=stage, layout=layout, rows=2, shard_groups=1)
+    settings = dict(stage=stage, rows=2, shard_groups=1)
 
     def interrupt(phase):
         if phase == "committed":
@@ -804,11 +763,9 @@ def test_active_projection_roundtrip_rollback_and_damage(catalog, tmp_path):
         assert owner.verify() == plain.verify()
 
 
-@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
-def test_capped_success_remains_independent_of_late_failure(catalog, tmp_path, layout):
-    if layout == "parquet":
-        pytest.importorskip("pyarrow.parquet")
-    old = stopped(catalog, tmp_path, length=10_003)
+def test_previous_verified_end_remains_independent_of_late_failure(catalog, tmp_path):
+    pytest.importorskip("pyarrow.parquet")
+    old = stopped(catalog, tmp_path, length=10_002)
     entry = "A000001"
     target = catalog({entry: [(i, i) for i in range(10_002)] + [(10_002, 0)]},
                      name="changed", revision="late")
@@ -816,19 +773,19 @@ def test_capped_success_remains_independent_of_late_failure(catalog, tmp_path, l
     installed = tmp_path/"installed"
     args = old.state, target, installed
     options = dict(stage=stage, previous_catalog=old.catalog)
-    preview = migration.migrate(*args, layout=layout, **options)
+    preview = migration.migrate(*args, **options)
     migration.migrate(*args, preview["digest"], **options)
-    with migration._read(installed) as source:
+    with migration_source.read(installed) as source:
         before = list(source.evidence.records())
-        capped = [(r[1]["qualification"], r[2]) for r in before if r[1]["qualification"]["stop_reason"] == "cap"]
-        assert len(capped) == 4
-        for original, decision in capped:
-            assert original["eligible"] and original["matched"] == 10_001
-            assert decision["status"] == "pending" and decision["prefix"] == 10_001
+        assert len(before) == 5
+        for _, data, decision, _ in before:
+            original = data["qualification"]
+            assert original["eligible"] and original["matched"] == 10_002 and original["stop_reason"] == "source_end"
+            assert decision["status"] == "pending" and decision["prefix"] == 10_002
             assert decision["coverage"]["count"] == 10_003 and decision["checkpoint"]
         assert not source.db.execute("SELECT 1 FROM current_examples").fetchone()
     assert review.command("start", installed, catalog=target, operation="qualify")["state"] == "complete"
-    with migration._read(installed) as saved:
+    with migration_source.read(installed) as saved:
         assert list(saved.evidence.records()) == before
         results = [saved.publisher.verified_receipt(k)[0]["check"]
                    for k, in saved.db.execute("SELECT id FROM recipient_verdicts")]

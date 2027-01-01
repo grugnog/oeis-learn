@@ -8,6 +8,7 @@ import pytest
 
 from fixtures.receipts import membership_events
 from oeis_learn import _native
+from fixtures.publication import create_history
 
 from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
 
@@ -15,7 +16,7 @@ from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
 @pytest.mark.parametrize("indexed", [False, True])
 def test_exact_first_publication_is_epoch_local_and_transactional(catalog, tmp_path, indexed):
     from fixtures.publication import BRANCH
-    from oeis_learn import migration, publication
+    from oeis_learn import publication
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
     plain = evaluate()
@@ -34,7 +35,7 @@ def test_exact_first_publication_is_epoch_local_and_transactional(catalog, tmp_p
                 _native.install_occurrences(db)
                 db.execute("COMMIT")
             else:
-                migration.create_history(db)
+                create_history(db)
                 db.execute("INSERT INTO historical_audits(id,entry,representative,data) VALUES(?,?,?,?)",
                            ("historical", SHORT, 1, json.dumps({"structure": BRANCH})))
 
@@ -71,14 +72,14 @@ def test_exact_first_publication_is_epoch_local_and_transactional(catalog, tmp_p
 
 @pytest.mark.parametrize("solver", ["reattest", "fast", "review"])
 def test_only_new_discoveries_need_a_representative_lookup(catalog, tmp_path, solver):
-    from oeis_learn import migration, publication
+    from oeis_learn import publication
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
     group, checks = evaluate()
     group.proposals[0]["solver"] = solver
     with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
-        migration.create_history(db)
+        create_history(db)
         db.executemany("INSERT INTO historical_audits(id,entry,representative) VALUES(?,?,?)",
                        [("old", LONG, 1), ("attempt", SHORT, 0)])
         db.trace(True)
@@ -184,8 +185,8 @@ def test_verified_page_owns_its_exact_rows_and_requires_an_ordered_set(catalog, 
         proposal = group.proposals[0]["id"]
         baseline = publisher.verify()
         db.execute("BEGIN")
-        with pytest.raises(ValueError, match="only re-attestations"):
-            page.publish(db, proposal, 1, append=True)
+        with pytest.raises(ValueError, match="invalid imported coverage owner"):
+            page.publish(db, proposal, 1, proof=1)
         assert publisher.verify() == baseline
         ids, conflicts, n, eligible = page.publish(db, proposal, 1)
         assert [entry for entry, _ in ids] == sorted(checks)
@@ -420,49 +421,43 @@ def test_only_competing_structures_need_a_winner_search(catalog, tmp_path):
         publisher.verify()
 
 
-def test_append_and_full_projection_agree_after_every_offer_and_withdrawal(catalog, tmp_path):
+def test_reattested_offers_and_withdrawals_count_each_winner_once(catalog, tmp_path):
     from oeis_learn import publication
-
-    snapshot, evaluate = evaluated(catalog, tmp_path)
-
-    def projection(db):
-        return [
-            db.execute(f"SELECT * FROM {table} ORDER BY 1,2").fetchall()
-            for table in ("current_examples", "learning_use", "learning_entries",
-                          "learning_state", "discovery_totals")
-        ]
-
-    with closing(_native.Store(":memory:")) as full, closing(_native.Store(":memory:")) as append:
-        ordinary = publication.Publisher(full, snapshot)
-        rebuilding = publication.Publisher(append, snapshot)
-        ids = []
-        for cursor, value in enumerate(["5", "8", "2", "9", "1"], 1):
-            group, checks = evaluate(cursor, assignment=["80", value])
-            group.proposals[0]["solver"] = "reattest"
-            page = publication.prepare(group, checks)
-            ids.append(ordinary.publish(page))
-            assert rebuilding._publish(page, (), append=True) == ids[-1]
-            assert projection(full) == projection(append)
-        # Remove winners, including replacements that were previously
-        # hidden by a better candidate. Count a verdict's offer only once.
-        for index in (4, 2, 0, 1, 3):
-            for publisher in (ordinary, rebuilding):
-                publisher.publish(withdraw=ids[index].values())
-                publisher.publish(withdraw=ids[index].values())
-            assert projection(full) == projection(append)
-        assert not full.execute("SELECT 1 FROM current_examples").fetchone()
-        assert full.execute("SELECT offered FROM learning_state").fetchone() == (10,)
-        assert full.execute("SELECT offers FROM discovery_totals").fetchone() == (2,)
-
-
-@pytest.mark.parametrize("historical", [False, True])
-def test_only_the_attested_recipient_can_use_an_imported_origin(catalog, tmp_path, historical):
-    from oeis_learn import migration, publication
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
     with closing(_native.Store(":memory:")) as db:
         publisher = publication.Publisher(db, snapshot)
-        migration.create_history(db)
+        ids, offered = [], set()
+
+        def check(winner):
+            active = {} if winner is None else {entry: ids[winner][entry] for entry in (SHORT, LONG)}
+            assert dict(db.execute("SELECT entry,verdict FROM current_examples")) == active
+            offered.update(active.values())
+            assert {verdict for verdict, in db.execute("SELECT verdict FROM learning_use")} == offered
+            assert db.execute("SELECT offered FROM learning_state").fetchone() == (len(offered),)
+            assert db.execute("SELECT offers FROM discovery_totals").fetchone() == (2,)
+
+        for cursor, (value, winner) in enumerate([("5", 0), ("8", 0), ("2", 2), ("9", 2), ("1", 4)], 1):
+            group, checks = evaluate(cursor, assignment=["80", value])
+            group.proposals[0]["solver"] = "reattest"
+            ids.append(publisher.publish(publication.prepare(group, checks)))
+            check(winner)
+        # Withdraw in assignment order, including previously hidden alternatives.
+        for index, replacement in ((4, 2), (2, 0), (0, 1), (1, 3), (3, None)):
+            for _ in range(2):
+                publisher.publish(withdraw=ids[index].values())
+                check(replacement)
+        assert len(offered) == 10
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_only_the_attested_recipient_can_use_an_imported_origin(catalog, tmp_path, historical):
+    from oeis_learn import publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        create_history(db)
         group, checks = evaluate()
         origin, = group.proposals
         origin["solver"] = "reattest"

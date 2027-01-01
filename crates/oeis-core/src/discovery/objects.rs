@@ -1,4 +1,4 @@
-//! Lossless format-6 position storage. The tag is a storage choice only.
+//! Lossless checked position storage. The tag is a storage choice only.
 //! It cannot attest a prompt, catalog or qualification result.
 use pyo3::{exceptions::PyValueError, prelude::*};
 
@@ -99,26 +99,6 @@ pub fn unpack_positions(raw: &[u8]) -> PyResult<Vec<u8>> {
     }
     encoded.push(']');
     Ok(encoded.into_bytes())
-}
-
-/// Split a small verified block without building mutable objects for unrelated rows.
-/// Keep raw JSON spellings and limit both the retained bytes and the number of slices.
-#[pyfunction]
-pub fn evidence_rows(payload: &[u8], length: usize, count: usize) -> PyResult<Vec<Vec<u8>>> {
-    let invalid = || PyValueError::new_err("invalid evidence block");
-    if length > 128 << 10 || count > 128 {
-        return Err(invalid());
-    }
-    let raw = super::codec::decompress(payload, length).map_err(PyValueError::new_err)?;
-    let rows: Vec<&serde_json::value::RawValue> =
-        serde_json::from_slice(&raw).map_err(|_| invalid())?;
-    if raw.len() != length || rows.len() != count {
-        return Err(invalid());
-    }
-    Ok(rows
-        .iter()
-        .map(|row| row.get().as_bytes().to_vec())
-        .collect())
 }
 
 use super::store::{sqlite_error, Store};

@@ -1,24 +1,4 @@
-"""Independent controls for Spec 010 variety measurement."""
-
-
-def test_draw_mixes_are_reproducible_and_not_part_of_the_learner_rng():
-    import random
-    from fixtures.storage_variety import SIZES, SEEDS, draws, exact, mixes
-
-    state = random.getstate()
-    assert len(SEEDS) == len(set(SEEDS)) == 100
-    assert not set(SEEDS).intersection((*range(24000, 24100), *range(26000, 26100)))
-    assert {0, 1, 32, 100, 1000, 10000, 80000, 110000, 113500, 120000, 1000000} == set(SIZES)
-    for size in (0, 1, 32, 100):
-        keys = set(draws(size, SEEDS[0], "unique"))
-        assert len(keys) == size
-        assert keys.isdisjoint(draws(size, SEEDS[1], "unique"))
-        for mode, multiplier in mixes.items():
-            stream = list(draws(size, SEEDS[0], mode))
-            assert len(stream) == size * multiplier
-            assert stream == list(draws(size, SEEDS[0], mode)) and set(stream) == keys
-            assert exact(stream + stream) == size
-    assert random.getstate() == state
+"""Independent controls for exact and estimated template counts."""
 
 
 def test_legacy_text_and_estimator_switch_oracle():
@@ -35,43 +15,6 @@ def test_legacy_text_and_estimator_switch_oracle():
     assert estimate(registers(["a"*64]*10)) == 1
     for empty, value in [(1025, 113533), (1024, 113565), (1023, 45839)]:
         assert estimate(bytes(empty) + bytes([1])*(32768-empty)) == value
-
-
-def test_oracle_rejects_biased_oversized_or_incomplete_results():
-    from fixtures.storage_variety import SEEDS, evaluate_cell
-    exact = {k: (1000, 65536) for k in SEEDS}
-    accepted = {k: (1030 if k < SEEDS[-5] else 1031, 65536) for k in SEEDS}
-    assert evaluate_cell(exact, 1000)["pass"]
-    assert evaluate_cell(accepted, 1000)["pass"]
-    for bad in ({k: (1040, 32768) for k in SEEDS}, {**exact, SEEDS[0]: (1000, 65537)},
-                {k: v for k, v in exact.items() if k != SEEDS[0]},
-                {**accepted, SEEDS[0]: (1031, 65536)}):
-        assert not evaluate_cell(bad, 1000)["pass"]
-    zeros = {k: (0, 32768) for k in SEEDS}
-    assert evaluate_cell(zeros, 0)["pass"]
-    assert not evaluate_cell({**zeros, SEEDS[-1]: (1, 32768)}, 0)["pass"]
-
-
-def test_compact_trial_keeps_typed_keys_and_periods_in_one_primary_tree():
-    import sqlite3
-    from contextlib import closing
-    from fixtures.storage_variety import compact_trial_schema, LEGACY, storage_key
-
-    with closing(sqlite3.connect(":memory:")) as db:
-        db.execute("CREATE TABLE proposal_templates(period, digest, generation)")
-        compact_trial_schema(db)
-        keys = (*LEGACY, "a"*64+"\0hidden", "a"*64)
-        for period in ("one", "two"):
-            for generation in (1, 2):
-                db.executemany("INSERT OR IGNORE INTO proposal_templates VALUES(?,?,?)",
-                               ((period, key, generation) for key in keys))
-        assert db.execute("SELECT count(*) FROM trial_periods").fetchone() == (2,)
-        assert set(db.execute("SELECT * FROM proposal_templates")) == {
-            (period, key, 1) for period in ("one", "two") for key in keys}
-        assert dict(db.execute("SELECT typeof(key), count(*) FROM trial_members GROUP BY 1")) == {
-            "blob": 2, "text": (len(LEGACY)+1)*2}
-        assert list(db.execute("SELECT 1 FROM trial_members WHERE period=1 AND key=?", (storage_key("a"*64),)))
-        assert sum(1 for _ in db.execute("PRAGMA index_list(trial_members)")) == 1
 
 
 def test_native_variety_cross_reader_and_malformed_states():
@@ -118,11 +61,14 @@ def test_native_variety_cross_reader_and_malformed_states():
 
 
 def test_estimator_switch_can_lower_the_report_after_one_more_distinct_key():
-    from fixtures.storage_variety import draws, estimate, estimated_observer, registers
+    from hashlib import sha256
+    from struct import pack
+    from fixtures.storage_variety import estimate, estimated_observer, registers
     from oeis_learn.novelty import Novelty
 
     observer = estimated_observer("switch")
-    keys = list(draws(111806, 26001, "unique"))
+    # This fixed sequence crosses the hll-v1 correction boundary on the final key.
+    keys = [sha256(pack(">II", 26001, i)).hexdigest() for i in range(111806)]
     assert len(set(keys)) == len(keys)
     for key in keys[:-1]:
         observer.record_template(key)
@@ -141,10 +87,11 @@ def test_estimator_switch_can_lower_the_report_after_one_more_distinct_key():
     assert after.pop(field)-before.pop(field) == -220
     assert before == after and before["variety"]["estimated"]
 
+
 def test_imported_templates_keep_their_first_generation_and_period(tmp_path):
     from contextlib import closing
     import pytest
-    from fixtures.storage_variety import LEGACY
+    from fixtures.storage_variety import LEGACY, import_templates
     from oeis_learn import _native, novelty
 
     keys = (*LEGACY, "a"*64, "a"*64+"\0extra")
@@ -156,7 +103,7 @@ def test_imported_templates_keep_their_first_generation_and_period(tmp_path):
         db.execute("BEGIN")
         novelty.install_index(db)
         rows = [(p, k, n+2) for p in ("one", "two") for n,k in enumerate(keys)]
-        novelty.import_templates(db, rows)
+        import_templates(db, rows)
         db.execute("COMMIT")
         assert set(db.execute("SELECT period,digest,source_generation FROM template_history")) == set(rows)
         assert {x[0] for x in db.execute("SELECT generation FROM proposal_templates")} == {1}
@@ -177,29 +124,3 @@ def test_imported_templates_keep_their_first_generation_and_period(tmp_path):
         db.execute("UPDATE template_keys SET key=? WHERE key=?", (b"z"*32, bytes.fromhex("a"*64)))
         with pytest.raises(ValueError, match="membership"):
             novelty.verify_templates(saved, db, 1)
-
-
-def test_frozen_variety_matrix_counts_every_seed_and_duplicate(tmp_path):
-    import json
-    import pytest
-    from fixtures.storage_variety import SEEDS, SIZES, mixes, accuracy_run
-    from scripts.compare_storage import variety_accuracy
-
-    raw = tmp_path / "draws"
-    cases = accuracy_run(SEEDS[0], sizes=SIZES[:5])
-    assert len(cases) == len(mixes)*5
-    raw.write_text("".join(json.dumps(row)+"\n" for row in cases))
-    assert not any(cell["pass"] for cell in variety_accuracy(raw).values())
-    with raw.open("a") as stream:
-        print(json.dumps(cases[0]), file=stream)
-    with pytest.raises(ValueError, match="duplicate"):
-        variety_accuracy(raw)
-    rows = [dict(count=size, mode=mix, seed=seed, observations=size*copies,
-                 estimate=size, bytes=33000)
-            for size in SIZES for mix, copies in mixes.items() for seed in SEEDS]
-    raw.write_text("".join(json.dumps(row)+"\n" for row in rows))
-    assert all(cell["pass"] for cell in variety_accuracy(raw).values())
-    for change in (dict(observations=1), dict(observations=False), dict(count=False), dict(seed=True)):
-        raw.write_text(json.dumps(dict(rows[0], **change)))
-        with pytest.raises(ValueError, match="missing draws"):
-            variety_accuracy(raw)

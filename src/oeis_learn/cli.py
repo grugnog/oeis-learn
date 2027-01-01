@@ -139,10 +139,8 @@ def _dispatch(argv):
     migrate.add_argument("--destination", required=True)
     migrate.add_argument("--stage", metavar="PATH",
                          help="seal a reusable preview in a fresh directory, or reuse it with --apply")
-    migrate.add_argument("--layout", choices=["sqlite", "parquet"],
-                         help="preview storage (default sqlite, apply uses approved layout)")
     migrate.add_argument("--resume", action="store_true",
-                         help="verify and continue a partial compact preview (default layout sqlite)")
+                         help="verify and continue a partial compact preview")
     migrate.add_argument("--workers", type=positive_integer, metavar="N",
                          help="proof workers for staged preparation (default one)")
     migrate.add_argument("--progress", action=argparse.BooleanOptionalAction, default=True,
@@ -152,8 +150,6 @@ def _dispatch(argv):
     migrate.add_argument("--archive-transfer", action=argparse.BooleanOptionalAction,
                          help="explicitly change donor availability for the new epoch")
     mode = migrate.add_mutually_exclusive_group(required=True)
-    migrate.add_argument("--retire-loop-probes", action="store_true",
-                         help="retire verified optional format-6 sampling probes (repeat on direct --apply)")
     migrate.add_argument("--reserve-bytes", type=positive_integer, default=0,
                          help="minimum additional free bytes to protect on each device")
     mode.add_argument("--estimate", action="store_true", help="assess stopped storage without staging or approval")
@@ -211,7 +207,7 @@ def _dispatch(argv):
             if args.command == "repack":
                 result = repack.repack(root, Path(args.destination), page_size=args.page_size)
             else:
-                with archive_reader.stopped(root, current=True), locked_directory(root):
+                with archive_reader.stopped(root), locked_directory(root):
                     result = state.RecoveryPoints(root).cleanup_report(apply=args.apply)
         except (BlockingIOError, ValueError) as error:
             if not isinstance(error, BlockingIOError) and not isinstance(error.__cause__, BlockingIOError):

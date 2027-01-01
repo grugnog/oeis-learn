@@ -8,31 +8,8 @@ from struct import pack
 
 import pytest
 
-from fixtures.format6 import SCHEMA
-from fixtures.seals import format6_rows
 from oeis_learn import _native, novelty
 from oeis_learn.tested import encode
-
-
-def test_stopped_native_seals_preserve_types_gaps_tails_and_admission_order(tmp_path):
-    path = tmp_path / "space ? #.sqlite"
-    with closing(sqlite3.connect(path)) as db, db:
-        db.executescript(SCHEMA)
-        db.execute("INSERT INTO guests VALUES(?,?)", (b"\x00\xff", "☃"))
-        db.execute("INSERT INTO rules VALUES(?,?,?)", ("snow", -(1 << 63), -0.25))
-        db.executemany("INSERT INTO clean_objects VALUES(?,?,?)",
-                       ((i*3 - 1, b"x", None) for i in range(16_384)))
-        db.executemany("INSERT INTO clean_events(rowid,id,generation,representative) VALUES(?,?,?,?)",
-                       [(50, "second", 1, 0), (-9, "first", 1, 1), (2, "future", 3, 1)])
-        expected = format6_rows(db)
-    order = sha256(b"/1/first/1").hexdigest()
-    order = sha256(f"{order}/1/second/0".encode()).hexdigest()
-    assert _native.legacy_seals(path, 1) == (expected, order)
-    assert _native.legacy_seals(path, None) == (expected, None)
-    assert list(tmp_path.iterdir()) == [path]
-    path.with_name(path.name+"-wal").write_bytes(b"unfolded")
-    with pytest.raises(ValueError, match="sidecar"):
-        _native.legacy_seals(path, 1)
 
 
 @pytest.mark.parametrize("compact", [False, True])

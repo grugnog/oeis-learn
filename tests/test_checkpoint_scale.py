@@ -76,44 +76,6 @@ def test_private_verification_cannot_commit_after_the_writer_advances(tmp_path, 
         assert restored.db.execute("SELECT n FROM evaluation_counts WHERE key='later'").fetchone() is None
 
 
-def test_checkpoint_increasing_history_exercises_real_saves(tmp_path, monkeypatch):
-    import sys
-
-    monkeypatch.setitem(sys.modules, "scripts.evidence_pilot", None)
-    pytest.importorskip("pyarrow.parquet")
-    from scripts.checkpoint_scale import trial
-
-    result = trial(tmp_path, "repeated", 128, 2)
-    assert result["counts"]["audit_events"] == 128
-    assert result["counts"]["template_keys"] == 6
-    assert result["resumed"] == 3
-    assert result["steps"] == 2
-    for row in result["saves"]:
-        assert row["counters"]["verified_imported_events"] == 128
-        assert row["counters"]["verified_template_keys"] == 6
-        for key in ("evidence_files", "evidence_inventory_ns", "evidence_bounds_ns", "evidence_paths_ns"):
-            assert row["counters"][key] > 0
-        assert row["work_bytes"] > 0
-        assert row["examples"] == 16
-        assert sum(p["counters"].get("verified_file_bytes", 0) for p in row["phases"].values()) == (
-            row["counters"]["verified_file_bytes"])
-        assert row["phases"]["evidence_pair"]["counters"].get("evidence_written_bytes", 0) == (
-            row["counters"].get("evidence_written_bytes", 0))
-        assert "verify_publication" in row["phases"]
-        assert "verify_imported" in row["phases"]
-        assert "publication_roots" in row["phases"]
-        assert 0 < row["frozen_ns"] <= row["wall_ns"]
-        assert 0 < row["counters"]["verified_integrity_ns"] <= row["phases"]["verify_ledger"]["wall_ns"]
-        assert row["counters"]["publication_reuses"] >= 1
-        if row["generation"] == 2:
-            assert row["counters"]["publication_expansions"] == row["counters"]["publication_rebuilds"] == 1
-            assert row["counters"]["evidence_written_bytes"] > 0
-        else:
-            assert row["counters"]["publication_rebuild_reuses"] == 1
-            assert row["counters"].get("publication_expansions", 0) == 0
-            assert row["counters"]["evidence_reused_bytes"] == result["saves"][0]["counters"]["evidence_written_bytes"]
-
-
 def test_compact_checkpoint_witness_rejects_changes_without_row_growth(catalog, tmp_path):
     from fixtures.publication import SHORT, evaluated
     from oeis_learn import compact, publication
@@ -251,7 +213,7 @@ def test_warm_save_rechecks_physical_copy_and_retry(stopped_publication, tmp_pat
     old = stopped_publication
     path, stage = tmp_path/"installed", tmp_path/"stage"
     args = old.state, old.catalog, path
-    preview = migration.migrate(*args, stage=stage, layout="sqlite")
+    preview = migration.migrate(*args, stage=stage)
     migration.migrate(*args, preview["digest"], stage=stage)
     with CurrentArchive(old.catalog, path) as run:
         points = run.points
@@ -295,7 +257,8 @@ def test_warm_save_rechecks_physical_copy_and_retry(stopped_publication, tmp_pat
 
 def test_replica_measurement_discriminates_reuse_damage_and_repair(tmp_path):
     import hashlib
-    from oeis_learn import evidence_snapshots as replicas, state
+    from oeis_learn import evidence_snapshots as replicas
+    from oeis_learn.checkpoint_files import verified_files
     from oeis_learn.timing import CoordinatorTiming
 
     original = tmp_path/"block.parquet"
@@ -308,8 +271,8 @@ def test_replica_measurement_discriminates_reuse_damage_and_repair(tmp_path):
     cache = {}
 
     def pair():
-        with state.verified_files(timing=timer, previous=cache):
-            return replicas._copy(tmp_path, paths, report, tmp_path, timing=timer)
+        with verified_files(timing=timer, previous=cache):
+            return replicas._copy({original.name: (original, key, None)}, paths, report, tmp_path, timing=timer)
 
     assert pair() == (7, 0)
     assert pair() == pair() == (0, 7)
@@ -327,55 +290,6 @@ def test_replica_measurement_discriminates_reuse_damage_and_repair(tmp_path):
     assert target.read_bytes() == b"corrupt"
 
 
-def test_checkpoint_overlap_preserves_learning_work_and_shutdown(tmp_path):
-    pytest.importorskip("pyarrow.parquet")
-    from scripts.checkpoint_scale import trial
-
-    runs = []
-    for periodic in (True, False):
-        root = tmp_path/str(periodic)
-        root.mkdir()
-        result = trial(root, "repeated", 64, 2, overlap_updates=2, periodic=periodic)
-        assert result["resumed"] == 4 and result["steps"] == 5
-        assert result["window"]["peak_sample_bytes"] > 0
-        assert result["window"]["shutdown_ns"] > 0
-        assert result["window"]["completed"]["fast.completed"] == 2
-        for row in result["saves"]:
-            assert row["outcome"] == "complete"
-            assert row["examples"] == 32
-            assert row["counters"]["verified_imported_events"] == 64
-            if periodic:
-                assert row["counters"]["checkpoint_queued_bytes"] > 0
-                assert 0 < row["counters"]["checkpoint_background_ns"] <= row["counters"]["checkpoint_verification_lag_ns"]
-                assert row["settle_ns"] > 0
-        runs.append(result["proof"])
-    assert runs[0] == runs[1]
-
-
-def test_export_hash_reuse_is_inode_and_content_bound(tmp_path):
-    from oeis_learn.state import RecoveryPoints, _observed, verified_files
-    from oeis_learn.timing import CoordinatorTiming
-    from scripts.checkpoint_scale import learner_costs
-
-    cold, warm = learner_costs(tmp_path, 1, 1)
-    assert cold["reads"] == 1 and cold["read_bytes"] == warm["bundle_bytes"]
-    assert warm["reads"] == warm["read_bytes"] == 0
-    learner = tmp_path/"learner"
-    timer = CoordinatorTiming(True)
-    proof = {_observed(learner): RecoveryPoints.digest(learner)}
-    original, = proof.values()
-    other = tmp_path/"other"
-    other.write_bytes(learner.read_bytes())
-    other.replace(learner)
-    with verified_files(timing=timer, previous=proof):
-        assert RecoveryPoints.digest(learner) == original
-    assert timer.counters["verified_files"] == 1
-    learner.write_bytes(b"x"*warm["bundle_bytes"])
-    with verified_files(timing=timer, previous=proof):
-        assert RecoveryPoints.digest(learner) != original
-    assert timer.counters["verified_files"] == 2
-
-
 @pytest.mark.parametrize("fault", [None, "backup", "intent", "sealed"])
 def test_periodic_evidence_binds_the_original_cut(stopped_publication, tmp_path, monkeypatch, fault):
     """Intervening live work is legal. A modified copy or private file isn't."""
@@ -384,11 +298,10 @@ def test_periodic_evidence_binds_the_original_cut(stopped_publication, tmp_path,
     from oeis_learn import migration, state
     from oeis_learn.run import Run
 
-    pytest.importorskip("pyarrow.parquet")
     old = stopped_publication
     path, stage = tmp_path/"installed", tmp_path/"stage"
     args = old.state, old.catalog, path
-    preview = migration.migrate(*args, stage=stage, layout="parquet")
+    preview = migration.migrate(*args, stage=stage)
     migration.migrate(*args, preview["digest"], stage=stage)
     monkeypatch.setenv("OEIS_PHASE_TIMING", "summary")
     with closing(Run(old.catalog, path, "cpu")) as run:
@@ -438,7 +351,7 @@ def test_periodic_evidence_binds_the_original_cut(stopped_publication, tmp_path,
                 def change(phase):
                     if phase == "before_marker":
                         (pending.marker.parent/"sealed").write_bytes(b"{}")
-                monkeypatch.setattr(points, "range_fault", change)
+                monkeypatch.setattr(points, "checkpoint_fault", change)
             if fault:
                 with pytest.raises(ValueError, match="private checkpoint"):
                     run.settle_checkpoint()

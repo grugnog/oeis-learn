@@ -1,9 +1,19 @@
-"""Account for cleanup. The caller owns the inventory pin and all deletion decisions."""
+"""Inspect and retry deferred retirements under the recovery inventory pin."""
 
 from collections import Counter
 from contextlib import closing
+from pathlib import Path
 
-from . import _native, recovery_inventory
+from . import _native, checkpoint_pages, checkpoint_rotation, checkpoint_staging, recovery_inventory
+from .checkpoint_files import file_stamp, fsync_directory, unchanged, verified_files
+from .recovery_inventory import recent_generations
+
+
+# Each deletion must recheck the full dependency graph including in-place
+# writes, which a directory timestamp alone cannot detect. Bound that work
+# independently of a backlog left by an interrupted publication.
+CLEANUP_BATCH = 32
+ORPHAN_BATCH = 65536
 
 
 def start(*, apply):
@@ -82,3 +92,132 @@ def finish(report, root, before, keep, reclaimable, *, apply):
     if report["scratch_allocated_bytes"]:
         report["retained"].append("scratch files are checked on exclusive publisher startup")
     return report
+
+
+def _candidates(points, history):
+    recent = recent_generations(history)
+    keep_learners = {points.learner_path(row) for _, row in history
+                     if row["generation"] in recent or "compact_weights_sha256" not in row}
+    keep_work = {row["work"] for _, row in history if row["generation"] in recent}
+    seen = set()
+    for _, row in history:
+        if row["generation"] in recent:
+            continue
+        paths = []
+        if "ranges" not in row and row["work"] not in keep_work:
+            paths.append(points.work_path(row))
+        if points.learner_path(row) not in keep_learners:
+            paths.append(points.learner_path(row))
+        for path in paths:
+            if path not in seen and path.exists():
+                seen.add(path)
+                yield row, path
+
+
+def run(points, *, apply):
+    """Inspect a complete inventory before the first destructive operation."""
+    from .recovery_inventory import Purpose, census, walk
+
+    report = start(apply=apply)
+    keep, reclaimable, pending = set(), {}, {}
+    before = None
+    try:
+        with checkpoint_pages.pin(points.root, exclusive=True), verified_files(timing=points.timing):
+            if apply:
+                checkpoint_staging.sweep(points.root)
+            cut = walk(points, Purpose.RETIREMENT if apply else Purpose.INSPECTION)
+            report["evidence_check"] = "full" if apply else "replica hashes, no Parquet payload audit"
+            history, keep = cut.history, cut.paths
+            guard = {p: file_stamp(p.lstat()) for p in keep}
+            prompts = {}
+            for _, row in history:
+                if row["generation"] in recent_generations(history):
+                    points._pin_inputs(row, prompts)
+            observe_history(report, points, history)
+            candidates = {}
+            reserved = set()
+            for row, path in _candidates(points, history):
+                if path == points.work_path(row):
+                    reserved.add(row["work"])
+                stamp = checkpoint_pages.owned(path)
+                if not stamp:
+                    keep.add(path)
+                    if "missing retirement ownership" not in report["retained"]:
+                        report["retained"].append("missing retirement ownership")
+                        if apply:
+                            report["status"] = "deferred"
+                            report["reasons"].append("Verified original retained without ownership attributes.")
+                    continue
+                candidates[path] = row, stamp
+            # These packs may be partially installed. The exact retry
+            # must finish them before either source can be retired.
+            transactions = {}
+            orphans = checkpoint_pages.orphans(points.root, keep, reserved=reserved,
+                                                directories=transactions)
+            observe_cache(report, points.root.parent, points._damaged)
+            report["external_scratch_allocated_bytes"] = checkpoint_pages.sweep_scratch(points.root, remove=False)
+            reclaimable = dict(orphans)
+            reclaimable.update((p, stamp) for p, (_, stamp) in candidates.items())
+            before = census(points.root.parent, keep, reclaimable, verified=True)
+            report["expected_allocated_bytes"] = before["allocation_by_role"].get("reclaimable", 0)
+            report["inventory_complete"] = True
+            if apply:
+                with checkpoint_staging.directory(points.root) as tmp:
+                    for path, (row, stamp) in candidates.items():
+                        if len(pending) >= CLEANUP_BATCH:
+                            break
+                        if stamp != file_stamp(path.lstat()):
+                            raise ValueError("changed retirement candidate")
+                        if path == points.work_path(row):
+                            checkpoint_pages.repair_partial(
+                                path, keep, lambda p, st: checkpoint_rotation.unlink(p, st, report))
+                        pending[path] = checkpoint_rotation.replacement(points, row, path, Path(tmp))
+                        keep.update(pending[path])
+                        # A completed replacement can borrow a range
+                        # which had no consumers during the first census.
+                        for item in pending[path]:
+                            if item in orphans:
+                                del orphans[item]
+                                del reclaimable[item]
+                        report["rewritten"] += 1
+                if history != points.history() or not unchanged(guard):
+                    raise ValueError("changed recovery inventory")
+                prompts.update((p, stamp) for p, stamp in guard.items() if p not in pending)
+                for assets in pending.values():
+                    for path, stamp in assets.items():
+                        if path not in pending and prompts.setdefault(path, stamp) != stamp:
+                            raise ValueError("changed shared replacement")
+                checkpoint_rotation.retire(points, history, pending, report, dependencies=prompts)
+                changed = set()
+                try:
+                    # The pin excludes legitimate publishers. Check the large
+                    # immutable shard set at both boundaries and the small
+                    # current cut and each target before every unlink.
+                    critical = {p: guard[p] for marker, row in history
+                                if row["generation"] in recent_generations(history)
+                                for p in (marker, points.learner_path(row), points.work_path(row)) if p in guard}
+                    removed = 0
+                    if not unchanged(prompts):
+                        raise ValueError("changed recovery dependency during cleanup")
+                    for group in checkpoint_pages.orphan_groups(points.root, orphans):
+                        if removed and removed + len(group) > ORPHAN_BATCH:
+                            break
+                        for path in group:
+                            if not unchanged(critical):
+                                raise ValueError("changed recovery dependency during cleanup")
+                            checkpoint_pages.check_orphan_parent(path.parent, transactions)
+                            changed.add(path.parent)
+                            checkpoint_rotation.unlink(path, orphans[path], report)
+                            removed += 1
+                    if not unchanged(prompts):
+                        raise ValueError("changed recovery dependency during cleanup")
+                finally:
+                    for directory in changed:
+                        fsync_directory(directory)
+                checkpoint_pages.discard_empty(transactions)
+    except points._damaged as exc:
+        report["status"] = "deferred"
+        report["reasons"].append("reader or publisher holds a pin" if isinstance(exc, BlockingIOError)
+                                 else f"{exc}. Repair the exact damaged assets from backup before retrying.")
+    checkpoint_rotation.account_debt(points)
+    return finish(report, points.root.parent, before, keep, reclaimable, apply=apply)

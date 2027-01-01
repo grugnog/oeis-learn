@@ -5,7 +5,7 @@ import json
 import pytest
 
 from fixtures.drivers import open_groups
-from fixtures.format6 import identity_check
+from fixtures.activation import identity_check
 from oeis_learn import _native
 
 

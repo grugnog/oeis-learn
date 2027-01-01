@@ -1571,31 +1571,3 @@ def stopped_growth(estimate, observations):
         return dict(growth_forecast(intervals, reserves, observations["hours"]), intervals=intervals)
     except (TypeError, KeyError, ValueError, OverflowError, IndexError, AttributeError):
         return dict(status="unknown", reason="need comparable retired saves and peaks for every device")
-
-
-def storage_mismatches(a, b):
-    """Allow differing delivery orders only after individual replay and drain."""
-    errors = []
-    try:
-        for name, row in (("A", a), ("B", b)):
-            errors.extend(f"{name} {reason}" for reason in workload.storage_work_errors(row))
-        for key in ("start", "schedule", "duration", "demand", "offered_ids", "work_added", "work_removed",
-                    "checked", "reused", "resolved", "steps", "save_ids", "verdicts", "backlog"):
-            if a[key] != b[key]:
-                errors.append(f"unequal {key}")
-        if "ownership" in a or "ownership" in b:
-            for key in ("closing_work", "pending_training", "learn_due", "eligible", "version",
-                        "start_counts", "execution_target", "limits", "pairs", "positions", "programs"):
-                if a[key] != b[key]:
-                    errors.append(f"unequal {key}")
-            if a["training_queue"][0] != b["training_queue"][0]:
-                errors.append("unequal opening training queue")
-            # Resident hits count pages, not terms. A hit cannot by itself prove that
-            # one missing guest call was served from cache.
-            if a["guest_calls"] != b["guest_calls"] or a["fuel"] != b["fuel"]:
-                errors.append("unexplained execution difference, check cache reuse")
-        if a["roots"]["membership"] != b["roots"]["membership"]:
-            errors.append("unequal membership")
-    except (KeyError, ValueError, TypeError) as exc:
-        errors.append(f"incomplete accounting {exc}")
-    return errors

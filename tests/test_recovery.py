@@ -8,6 +8,8 @@ import sqlite3
 from contextlib import closing
 
 import pytest
+
+from fixtures.recovery_ranges import archived_ranges
 import torch
 
 from fixtures.drivers import next_page
@@ -386,11 +388,13 @@ def test_recovery_defers_retirement_for_readers_and_partial_inventory(catalog, t
     root = catalog({"A000001": [(n, n) for n in range(30)]})
     source = tmp_path/"source"
     with CurrentArchive(root, source) as live:
+        live.publish({}, {}, lambda: 0)
+        live.publish({}, {}, lambda: 0)
+    if split:
+        archived_ranges(live.points)
+    with CurrentArchive(root, source) as live:
         points = live.points
-        points.split = split
-        live.publish({}, {}, lambda: 0)
-        first = points.head
-        live.publish({}, {}, lambda: 0)
+        first = points.record(1)[0]
         with points.publication(1) as (_, owner), points.publication(2):
             live.publish({}, {}, lambda: 0)
             assert points.cleanup() is None
@@ -429,11 +433,11 @@ def test_split_repack_is_portable_and_excludes_diagnostics(catalog, tmp_path, mo
     root = catalog({"A000001": [(n, n) for n in range(30)]})
     source, destination = tmp_path/"source", tmp_path/"portable"
     with CurrentArchive(root, source) as live:
-        live.points.split = True
         live.enqueue([proposal()])
         drain_checks(live)
         live.refresh()
         live.publish({}, {}, lambda: 0)
+    archived_ranges(live.points)
     with CurrentArchive(root, source) as live:
         review.checkpoint(live)
         review.checkpoint(live)

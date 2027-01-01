@@ -1,15 +1,16 @@
 """Small stopped-cut checks. Keep activation distinct from a physical repack."""
 
 import hashlib
-import shutil
 from unittest.mock import patch
 
 import pytest
 
 from fixtures.admission import proposal
 from fixtures.drivers import drain_run
+from fixtures.publication import BRANCH
 from fixtures.storage_oracle import capture, compare, inventory
 from oeis_learn import migration
+from oeis_learn import migration_source
 from oeis_learn.run import Run
 
 
@@ -19,7 +20,7 @@ def test_resume_sealed_import_is_idempotent(stopped_publication, tmp_path):
     stage = tmp_path / "stage"
     before = inventory(old.state)
     report = migration.migrate(*args, stage=stage)
-    assert report["historical"]["classification"] == {"pending": 1, "reusable": 4}
+    assert report["historical"]["classification"] == {"reusable": 5}
     sealed = inventory(stage)
     with patch.object(migration, "_prepare", side_effect=AssertionError("rebuilt approved stage")):
         with patch.object(migration, "_verify", side_effect=InterruptedError):
@@ -32,7 +33,7 @@ def test_resume_sealed_import_is_idempotent(stopped_publication, tmp_path):
         for _ in range(2):
             result = migration.migrate(*args, report["digest"], stage=stage)
             assert result["reconciled"] == report["expected"]
-            with migration._read(args[-1]) as installed:
+            with migration_source.read(args[-1]) as installed:
                 projections.append(capture(installed))
         compare(*projections)
     assert inventory(stage) == sealed and inventory(old.state) == before
@@ -61,7 +62,7 @@ def test_many_to_many_reactivation_preserves_every_origin_once(catalog, tmp_path
             run.archive.refresh()
     expected = None
     for epoch in range(1, 4):
-        with migration._read(original) as source:
+        with migration_source.read(original) as source:
             from oeis_learn.migration_capacity import _sample
             assert source.receipt["epoch"] == epoch
             sample = _sample(source)
@@ -122,8 +123,7 @@ def test_source_pages_stop_before_decoding_the_next_page(monkeypatch):
         assert list(rows) == [("-7",), ("later page",), (str((1 << 63)-1),)]
 
 
-@pytest.mark.parametrize("layout", [None, "sqlite", "parquet"])
-def test_logical_opening_survives_two_physical_rewrites(stopped_publication, tmp_path, layout):
+def test_logical_opening_survives_two_physical_rewrites(stopped_publication, tmp_path):
     """Change SQLite page layout on copies, without re-attesting a single occurrence."""
     import sqlite3
     from contextlib import closing
@@ -134,19 +134,13 @@ def test_logical_opening_survives_two_physical_rewrites(stopped_publication, tmp
 
     old = stopped_publication
     state = tmp_path/"v1"
-    if layout == "parquet":
-        pytest.importorskip("pyarrow.parquet")
-    # Keep the expanded oracle as a repack-only control. Public activation
-    # requires a compact stage and never dispatches this older writer.
-    stage = tmp_path/"preview" if layout else None
-    convert = migration.migrate if layout else migration._convert
-    options = dict(stage=stage, layout=layout) if layout else {}
-    preview = convert(old.state, old.catalog, state, **options)
-    convert(old.state, old.catalog, state, preview["digest"], **options)
+    stage = tmp_path/"preview"
+    preview = migration.migrate(old.state, old.catalog, state, stage=stage)
+    migration.migrate(old.state, old.catalog, state, preview["digest"], stage=stage)
     initial = inventory(state)
     with CurrentArchive(old.catalog, state) as session:
         earlier = opening_digest(session)
-    with migration._read(state) as source:
+    with migration_source.read(state) as source:
         expected = capture(source)
     work = state
     for page_size in (8192, 16384):
@@ -165,247 +159,37 @@ def test_logical_opening_survives_two_physical_rewrites(stopped_publication, tmp
             assert opening_digest(session) == earlier
             session.db.execute("UPDATE learning_state SET step=step+1")
             assert opening_digest(session) != earlier
-        with migration._read(work) as source:
+        with migration_source.read(work) as source:
             after = capture(source)
             compare(expected, after)
-            if layout:
-                assert list(source.evidence.records())
-                with migration._read(state) as pristine:
-                    assert list(migration._active_events(source)) == list(migration._active_events(pristine))
+            assert list(source.evidence.records())
+            with migration_source.read(state) as pristine:
+                assert list(migration._active_events(source)) == list(migration._active_events(pristine))
     assert all(inventory(state).get(p) == value for p, value in initial.items() if p.startswith("recovery/"))
 
 
-@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
-def test_direct_stage_restores_exact_decisions_without_reading_old_stage(stopped_publication, tmp_path, layout):
-    if layout == "parquet":
-        pytest.importorskip("pyarrow.parquet")
-    from oeis_learn import evidence_store
-    from oeis_learn.tested import encode
-    from oeis_learn.migration_io import Progress
-    from oeis_learn.migration_checks import ordered
-
-    old = stopped_publication
-    with migration._read(old.state) as source, migration.CurrentArchive(old.catalog, tmp_path/"oracle", epoch=1) as target:
-        records = ordered(migration._tasks(source, target), source, target, target.worker.verifier.reader, 1, Progress())
-        expected = [encode(r) for r in records]
-    directory = tmp_path/"archive"
-    def interrupt(point):
-        if point == "committed":
-            raise InterruptedError
-    with pytest.raises(InterruptedError):
-        evidence_store.prepare(old.state, old.catalog, directory, layout=layout, rows=2, shard_groups=2, fault=interrupt)
-    with pytest.raises(ValueError, match="pins"):
-        evidence_store.prepare(old.state, old.catalog, directory, layout=layout, rows=1, resume=True)
-    checked = []
-    from oeis_learn.migration_checks import Checker
-    original = Checker.check
-    def observe(self, task, timings):
-        checked.append(task[0][0])
-        return original(self, task, timings)
-    with patch.object(Checker, "check", observe):
-        report = evidence_store.prepare(old.state, old.catalog, directory, layout=layout, rows=2, shard_groups=2, resume=True)
-    assert len(checked) == 1
-    assert report["events"] == 5 and report["blocks"] == 3
-    assert report["classification"] == {"reusable": 4, "pending": 1}
-    with evidence_store.Reader(directory, report["digest"]) as archive:
-        assert [encode(r) for r in archive.records()] == expected
-        assert [encode(r) for r in archive.page([5, 2, 5, 1])] == [expected[i-1] for i in (5, 2, 5, 1)]
-        with pytest.raises(ValueError, match="missing"):
-            archive.page([6])
-    moved = shutil.copytree(directory, tmp_path/"moved")
-    old.state.rename(tmp_path/"offline")
-    directory.rename(tmp_path/"elsewhere")
-    with evidence_store.Reader(moved, report["digest"]) as archive:
-        assert [encode(r) for r in archive.records()] == expected
-    part = next(moved.glob("*.parquet"), moved/"index.sqlite")
-    payload = part.read_bytes()
-    part.unlink()
-    with pytest.raises(ValueError, match="inventory"):
-        with evidence_store.Reader(moved, report["digest"]):
-            pytest.fail("opened incomplete store")
-    part.write_bytes(payload[:-1])
-    with pytest.raises(ValueError, match="inventory"):
-        with evidence_store.Reader(moved, report["digest"]):
-            pytest.fail("opened truncated store")
-
-
-@pytest.mark.parametrize("point", ["before_sync", "synced", "renamed", "indexed"])
-def test_uncommitted_external_chunk_is_never_adopted(stopped_publication, tmp_path, point):
-    pytest.importorskip("pyarrow.parquet")
-    from oeis_learn import evidence_store
-    old = stopped_publication
-    directory = tmp_path/"broken"
-    def stop(event):
-        if point == event:
-            raise InterruptedError
-    with pytest.raises(InterruptedError):
-        evidence_store.prepare(old.state, old.catalog, directory, layout="parquet", fault=stop)
-    report = evidence_store.prepare(old.state, old.catalog, directory, layout="parquet", resume=True)
-    assert report["events"] == 5
-    assert len(list(directory.glob("*.parquet"))) == 1
-    with evidence_store.Reader(directory, report["digest"]) as reader:
-        assert len(list(reader.records())) == 5
-
-
-@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
-def test_readonly_join_on_sealed_evidence(stopped_publication, tmp_path, layout):
-    from oeis_learn import evidence_store
-    from scripts.profile_storage import check_evidence_queries
-    if layout == "parquet":
-        pytest.importorskip("pyarrow.parquet")
-    old = stopped_publication
-    directory = tmp_path/"indexed"
-    report = evidence_store.prepare(old.state, old.catalog, directory, layout=layout, rows=2)
-    result = check_evidence_queries(directory, report["digest"])
-    if result["status"] == "unavailable":
-        pytest.skip("optional DuckDB SQLite scanner unavailable")
-    assert result["status"] == "matched" and result["occurrences"] == 5
-    assert result["pending"] == 1
-    if layout == "parquet":
-        # A directory glob would silently count every one of these rows twice.
-        from shutil import copyfile
-        source = next(directory.glob("events-*.parquet"))
-        copyfile(source, directory/"orphan.parquet")
-        assert check_evidence_queries(directory, report["digest"]) == result
-        source.write_bytes(b"changed")
-        with pytest.raises(ValueError, match="inventory"):
-            check_evidence_queries(directory, report["digest"])
-
-
-@pytest.mark.parametrize("point", ["before_seal", "sealed"])
-def test_direct_seal_has_no_partial_visibility(tmp_path, stopped_publication, point):
-    from oeis_learn import evidence_store as store
-
-    old = stopped_publication
-    path = tmp_path/"sealed"
-
-    def stop(event):
-        if point == event:
-            raise InterruptedError
-
-    with pytest.raises(InterruptedError):
-        store.prepare(old.state, old.catalog, path, layout="sqlite", fault=stop)
-    if point == "before_seal":
-        assert not (path/store.SEAL).exists()
-        digest = store.prepare(old.state, old.catalog, path, layout="sqlite", resume=True)["digest"]
-    else:
-        digest = hashlib.sha256((path/store.SEAL).read_bytes()).hexdigest()
-        with pytest.raises(ValueError, match="unfinished"):
-            store.prepare(old.state, old.catalog, path, layout="sqlite", resume=True)
-    with store.Reader(path, digest) as reader:
-        assert len(list(reader.records())) == 5
-
-
-@pytest.mark.parametrize("damage", ["location", "digest", "length", "file"])
-def test_committed_shard_must_authenticate_before_resume(stopped_publication, tmp_path, damage):
-    pytest.importorskip("pyarrow.parquet")
-    from contextlib import closing
-    from oeis_learn import _native, evidence_store as store
-
-    old = stopped_publication
-    root = tmp_path/"private"
-
-    def stop(point):
-        if point == "committed":
-            raise InterruptedError
-
-    with pytest.raises(InterruptedError):
-        store.prepare(old.state, old.catalog, root, layout="parquet", rows=1, shard_groups=2, fault=stop)
-    with pytest.raises(ValueError, match="pins"):
-        store.prepare(old.state, old.catalog, root, layout="parquet", rows=1, shard_groups=1, resume=True)
-    with closing(_native.Store(root/store.INDEX)) as db:
-        assert db.execute("SELECT shard,group_no FROM evidence_blocks ORDER BY id").fetchall() == [(1, 0), (1, 1)]
-        if damage == "location":
-            db.execute("UPDATE evidence_blocks SET group_no=2 WHERE id=2")
-        elif damage == "digest":
-            db.execute("UPDATE evidence_blocks SET digest=zeroblob(32) WHERE id=2")
-        elif damage == "length":
-            db.execute("UPDATE evidence_blocks SET stored_bytes=1 WHERE id=2")
-        else:
-            path = next(root.glob("*.parquet"))
-            path.write_bytes(path.read_bytes()[:-1])
-    with pytest.raises(ValueError):
-        store.prepare(old.state, old.catalog, root, layout="parquet", rows=1, shard_groups=2, resume=True)
-    assert not (root/store.SEAL).exists()
-
-
-@pytest.mark.parametrize("layout", ["sqlite", "parquet"])
-def test_evidence_snapshot_rotates_private_files_and_pins_readers(stopped_publication, tmp_path, layout):
-    if layout == "parquet":
-        pytest.importorskip("pyarrow.parquet")
-    from oeis_learn import evidence_store as store, evidence_snapshots as snapshots
-
-    old = stopped_publication
-    root, saves = tmp_path/"stage", tmp_path/"saves"
-    seal = store.prepare(old.state, old.catalog, root, layout=layout, rows=1, shard_groups=2)
-    with store.Reader(root, seal["digest"]) as reader:
-        records = list(reader.records())
-
-    def save(**kwargs):
-        return snapshots.save(root, saves, seal["digest"], **kwargs)
-
-    def interrupt(at):
-        def stop(point):
-            if point == at:
-                raise InterruptedError
-        return stop
-
-    for point in ("copied", "before_install"):
-        with pytest.raises(InterruptedError):
-            save(fault=interrupt(point))
-        with pytest.raises(ValueError, match="usable"):
-            with snapshots.restore(saves):
-                pytest.fail("uncommitted save was selected")
-    first = save()
-    with snapshots.restore(saves) as (generation, reader):
-        assert generation == 1 and list(reader.records()) == records
-        with pytest.raises(BlockingIOError):
-            save()
-    second = save()
-    assert first["slot"] != second["slot"] and second["reused"] == 0
-    assert second["copied"] == sum(size for size, _ in seal["files"].values())
-    with pytest.raises(InterruptedError):
-        save(fault=interrupt("installed"))
-    with snapshots.restore(saves) as (generation, reader):
-        assert generation == 3 and reader.page([1, 5]) == [records[0], records[4]]
-    again = save()
-    assert again["generation"] == 4 and again["copied"] == 0 and again["reused"] == second["copied"]
-    assert len(list(saves.glob("*.commit"))) == 2
-    # Physically damage the newest slot and check that the next save
-    # replaces it without overwriting the surviving replica.
-    suffix = "parquet" if layout == "parquet" else "sqlite"
-    part = next(saves.glob(f"*.{again['slot']}.{suffix}"))
-    assert part.stat().st_nlink == 1
-    part.write_bytes(part.read_bytes()[:-1])
-    with snapshots.restore(saves) as (generation, reader):
-        assert generation == 3 and list(reader.records()) == records
-    repaired = save()
-    assert repaired["generation"] == 5 and repaired["slot"] == again["slot"] and repaired["copied"] > 0
-    root.rename(tmp_path/"offline")
-    moved = saves.rename(tmp_path/"relocated")
-    with snapshots.restore(moved) as (generation, reader):
-        assert generation == 5 and list(reader.records()) == records
-    (moved/snapshots.OWNER).unlink()  # Cleanup authority is not a shared restore dependency.
-    newest = max(moved.glob("*.commit"))
-    newest.write_bytes(b"{}")
-    with snapshots.restore(moved) as (generation, reader):
-        assert generation == 3 and reader.page([1])[0] == records[0]
-
-
 def test_shared_live_origins_survive_two_compact_activations(catalog, tmp_path, monkeypatch):
-    from fixtures.format6 import stopped
     from oeis_learn import review
     from oeis_learn.migration_capacity import _sample
 
     monkeypatch.setattr(migration, "_READ_PAGE", 2)
     monkeypatch.setattr(review, "ENROLL_PAGE", 2)
     entries = {f"A{n:06d}": [(i, i) for i in range(32)] for n in range(1, 5)}
-    old = stopped(lambda rows: catalog(entries), tmp_path)
+    initial = catalog({"A000001": entries["A000001"]})
+    source_path = tmp_path/"source"
+    # A qualifying, unrelated offer supplies an earlier owner with a free
+    # route for the corruption case, before three new recipients appear.
+    with Run(initial, source_path, "cpu", fast_workers=1, check_workers=1, solver_workers=1) as run:
+        run.archive.enqueue([proposal(1, BRANCH, ["80", "1"])])
+        run.advance_evaluation([])
+        drain_run(run)
+    target = catalog(entries, name="extended", revision="extended")
     installed = tmp_path/"installed"
     stage = tmp_path/"preview"
-    first = migration.migrate(old.state, old.catalog, installed, stage=stage, layout="sqlite")
-    migration.migrate(old.state, old.catalog, installed, first["digest"], stage=stage)
-    with Run(old.catalog, installed, "cpu", fast_workers=1, check_workers=1, solver_workers=1) as run:
+    args = source_path, target, installed
+    first = migration.migrate(*args, stage=stage, previous_catalog=initial)
+    migration.migrate(*args, first["digest"], stage=stage, previous_catalog=initial)
+    with Run(target, installed, "cpu", fast_workers=1, check_workers=1, solver_workers=1) as run:
         for cursor in (8, 129, 251):
             run.archive.enqueue([proposal(cursor)])
             run.advance_evaluation([])
@@ -421,20 +205,20 @@ def test_shared_live_origins_survive_two_compact_activations(catalog, tmp_path, 
         run.archive.refresh()
     expected = order = None
     for n in range(3):
-        with migration._read(installed) as source:
+        with migration_source.read(installed) as source:
             events = list(migration._active_events(source))
             actual = [(k, d.get("comparison_owner")) for k, d, *_ in events]
             if not n:
                 expected = actual
                 generations = dict(source.db.execute("SELECT proposal,generation FROM origin_summary"))
-                timeline = {key[0]: row["chronology"] for key, row, *_ in events if "comparison_owner" in row}
+                timeline = {key[0]: row["chronology"] for key, row, *_ in events if row["attempt"]["cursor"] != 1}
                 for key, row, *_ in events:
-                    if "comparison_owner" in row:
+                    if row["attempt"]["cursor"] != 1:
                         timing = timeline[key[0]]
                         assert timing["proposal"] == generations[row["attempt"]["id"]] == key[1]
                         assert timing["derived"] is True
                         assert (timing["withdrawal"] is not None) == bool(row["revoked"])
-                live = [(k[2], d["attempt"]["cursor"]) for k, d, *_ in events if "comparison_owner" in d]
+                live = [(k[2], d["attempt"]["cursor"]) for k, d, *_ in events if d["attempt"]["cursor"] != 1]
                 assert all((entry, cursor) in live for entry in entries for cursor in (8, 129, 251))
             assert actual == expected
             sample = _sample(source)
@@ -442,7 +226,7 @@ def test_shared_live_origins_survive_two_compact_activations(catalog, tmp_path, 
             assert sample["live_origin_recipient_links"] == (0 if n else len(live))
             if n:
                 assert source.evidence.report["events"] == len(expected)
-                assert {key[0]: row["chronology"] for key, row, *_ in events if "comparison_owner" in row} == timeline
+                assert {key[0]: row["chronology"] for key, row, *_ in events if row["attempt"]["cursor"] != 1} == timeline
                 # A revoked original can precede the first reusable recipient.
                 # Only recipients of a single offer share its selection owner.
                 groups = source.db.execute("""SELECT owner,min(ordinal),count(*),count(DISTINCT entry)
@@ -461,7 +245,7 @@ def test_shared_live_origins_survive_two_compact_activations(catalog, tmp_path, 
                     for e in sorted(entries) if i < len(groups[e])]
                 status = {key: s for key, _, s in order}
                 for key, data, *_ in events:
-                    if "comparison_owner" in data and data["attempt"]["cursor"] in (8, 129, 251):
+                    if data["attempt"]["cursor"] in (8, 129, 251):
                         assert status[key[0]] == ("unavailable" if key[2] == "A000001" else "reusable")
                 for key, _, *_ in events:
                     raw, = source.db.execute("SELECT data FROM historical_audits WHERE id=?", key[:1]).fetchone()
@@ -475,8 +259,7 @@ def test_shared_live_origins_survive_two_compact_activations(catalog, tmp_path, 
                 break
         dest = tmp_path/f"activated-{n}"
         stage = tmp_path/f"stage-{n}"
-        reference = migration._convert(installed, old.catalog, tmp_path/f"expanded-{n}")
-        opts = dict(stage=stage, layout="sqlite", rows=2, shard_groups=1)
+        opts = dict(stage=stage, rows=2, shard_groups=1)
         if n == 0:
             from contextlib import closing
             import sqlite3
@@ -491,7 +274,7 @@ def test_shared_live_origins_survive_two_compact_activations(catalog, tmp_path, 
                             raise InterruptedError
 
             with pytest.raises(InterruptedError):
-                migration.migrate(installed, old.catalog, dest, **opts, fault=stop)
+                migration.migrate(installed, target, dest, **opts, fault=stop)
             with closing(sqlite3.connect(image)) as db, db:
                 # Redirect to a real, earlier owner with a free route.
                 # Merely checking FK and uniqueness must be insufficient.
@@ -506,13 +289,13 @@ def test_shared_live_origins_survive_two_compact_activations(catalog, tmp_path, 
             opts["resume"] = True
             with patch.object(Checker, "check", side_effect=AssertionError("accepted changed selection")):
                 with pytest.raises(ValueError, match="changed|invalid"):
-                    migration.migrate(installed, old.catalog, dest, **opts)
+                    migration.migrate(installed, target, dest, **opts)
             with closing(sqlite3.connect(image)) as db, db:
                 db.execute("UPDATE audit_events SET owner=? WHERE ordinal=?", (first, row))
-        report = migration.migrate(installed, old.catalog, dest, **opts)
-        assert report["historical"] == reference["historical"]
-        assert report["expected"] == reference["expected"]
-        migration.migrate(installed, old.catalog, dest, report["digest"], stage=stage)
+        report = migration.migrate(installed, target, dest, **opts)
+        assert report["historical"]["events"] == 13
+        assert report["historical"]["classification"] == {"reusable": 10, "quarantined": 3}
+        migration.migrate(installed, target, dest, report["digest"], stage=stage)
         installed = dest
 
 
@@ -522,7 +305,7 @@ def test_repack_preserves_rollback_and_fails_closed(tmp_path, stopped_publicatio
 
     old = stopped_publication
     src, stage, dest = tmp_path/"new", tmp_path/"stage", tmp_path/"repacked"
-    preview = migration.migrate(old.state, old.catalog, src, stage=stage, layout="sqlite")
+    preview = migration.migrate(old.state, old.catalog, src, stage=stage)
     migration.migrate(old.state, old.catalog, src, preview["digest"], stage=stage)
     with migration.CurrentArchive(old.catalog, src) as session:
         for _ in range(2):
@@ -581,7 +364,7 @@ def test_repack_preserves_a_review_pinned_to_older_work(stopped_publication, tmp
     old = stopped_publication
     src, stage, dest = tmp_path/"installed", tmp_path/"stage", tmp_path/"repacked"
     args = old.state, old.catalog, src
-    approved = migration.migrate(*args, stage=stage, layout="sqlite")
+    approved = migration.migrate(*args, stage=stage)
     migration.migrate(*args, approved["digest"], stage=stage)
     with migration.CurrentArchive(old.catalog, src) as session:
         pinned = session.points.head["work"]
@@ -599,12 +382,21 @@ def test_repack_preserves_a_review_pinned_to_older_work(stopped_publication, tmp
         assert service.tick(only=job) > 0
         assert service.report(job)["state"] != "unavailable"
 
-def test_estimation_requires_an_explicit_stage_and_preserves_its_cut(catalog, tmp_path):
-    from contextlib import closing
-    from fixtures.format6 import stopped
-    from oeis_learn import novelty
 
-    old = stopped(catalog, tmp_path, optional=True)
+def test_estimation_requires_an_explicit_stage_and_preserves_its_cut(stopped_publication, tmp_path):
+    from contextlib import closing
+    from oeis_learn import novelty
+    from oeis_learn.evidence import score_model
+
+    old = stopped_publication
+    with Run(old.catalog, old.state, "cpu", fast_workers=1, solver_workers=1, check_workers=1) as run:
+        for number in range(6):
+            raw = f"(program (return (int {number})))"
+            _, canonical = run.novelty.observe(["fixture", number], raw)
+            run.novelty.record_template(hashlib.sha256(canonical.encode()).hexdigest())
+        exact = run.novelty.snapshot()
+        report_exact = run.novelty.report()
+    previous = score_model(old.state, 2)
     args = old.state, old.catalog, tmp_path / "opt-in"
     stage = tmp_path / "approved"
     with pytest.raises(ValueError, match="--stage"):
@@ -619,20 +411,27 @@ def test_estimation_requires_an_explicit_stage_and_preserves_its_cut(catalog, tm
         migration.migrate(*args, report["digest"], stage=stage)
     installed = migration.migrate(*args, report["digest"], stage=stage, template_count="estimated")
     assert installed["reconciled"]["reporting"] == report["expected"]["reporting"]
-    with migration._read(args[-1]) as source:
+    with migration_source.read(args[-1]) as source:
         snapshot = source.bundle["random_proposals"]
         observer = novelty.Novelty.restore(snapshot, source.summary["random_proposals"])
         assert observer.report()["estimated_canonical_submissions"] == 6
         assert len(set(source.db.execute("SELECT digest,source_generation FROM template_history"))) == 6
-        assert source.summary["historical"]["template_baseline"]["count"] == 6
+        assert source.summary["historical"]["template_baseline"] == dict(
+            count=6, period=exact["template_period"], digest=exact["template_digest"], report=report_exact)
+        assert snapshot["template_period"] == exact["template_period"]
+        assert snapshot["history"] == exact["history"] and snapshot["counts"] == exact["counts"]
     with closing(Run(old.catalog, args[-1], "cpu", fast_workers=1, solver_workers=1, check_workers=1)) as run:
         assert run.novelty.snapshot() == snapshot
     again = args[-1], old.catalog, tmp_path / "reactivated"
     stage = tmp_path / "again"
-    second = migration.migrate(*again, layout="sqlite", stage=stage)
+    second = migration.migrate(*again, stage=stage)
     assert second["reporting"]["source"] == "hll-v1"
     migration.migrate(*again, second["digest"], stage=stage)
-    with migration._read(again[-1]) as source:
+    with migration_source.read(again[-1]) as source:
         assert source.bundle["random_proposals"] == snapshot
-    with migration._read(old.state) as source:
-        assert source.bundle["random_proposals"]["template_count"] == 6
+    # An approved reporting change cannot relabel the exact predecessor.
+    for rollback in (old.state, args[-1]/"history/epoch-1"):
+        assert score_model(rollback, 2) == previous
+        with migration_source.read(rollback) as source:
+            assert source.bundle["random_proposals"] == exact
+            assert source.summary["random_proposals"] == report_exact

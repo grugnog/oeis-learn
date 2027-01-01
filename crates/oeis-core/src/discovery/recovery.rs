@@ -64,6 +64,8 @@ pub(super) fn open_writer(path: &Path) -> PyResult<Connection> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let db = Connection::open_with_flags(path, flags).map_err(sqlite_error)?;
+    // Refuse an unsupported image before even changing its journal mode.
+    require_layout(&db)?;
     if path
         .file_name()
         .is_some_and(|name| name == "current.sqlite")
@@ -76,68 +78,37 @@ pub(super) fn open_writer(path: &Path) -> PyResult<Connection> {
     Ok(db)
 }
 
-/// No marker denotes the published v1 layout. Only disposable trials can
-/// create a marker. Neither a column name nor a missing header selects a codec.
-pub(super) fn layout(db: &Connection) -> rusqlite::Result<(bool, bool)> {
-    let (version, shared) = storage_version(db)?;
-    Ok((version != 0, shared))
-}
-
-pub(super) fn storage_version(db: &Connection) -> rusqlite::Result<(i64, bool)> {
-    if !db.table_exists(Some("main"), "storage_trial")? {
-        return Ok((0, false));
-    }
-    db.prepare_cached("SELECT version,receipts,steps FROM main.storage_trial WHERE singleton=1")?
-        .query_row([], |row| {
-            match (
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-            ) {
-                (1, a @ 0..=1, b @ 0..=1) if a + b > 0 => Ok((a, b == 1)),
-                (2, 1, b @ 0..=1) => Ok((2, b == 1)),
-                _ => Err(rusqlite::Error::InvalidQuery),
-            }
-        })
-}
-
+// The published layout has text receipt keys, full failed payloads and a
+// snapshot and epoch on every step. Reject retired markers without reading
+// their contents, including on an empty or partially created trial image.
 fn check_layout(db: &Connection) -> rusqlite::Result<()> {
-    let (version, shared) = storage_version(db)?;
-    let binary = version != 0;
+    if db.table_exists(Some("main"), "storage_trial")?
+        || db.table_exists(Some("main"), "learning_boundary_v1")?
+        || (db.table_exists(None, "learning_steps")?
+            && (!db.column_exists(None, "learning_steps", "snapshot")?
+                || !db.column_exists(None, "learning_steps", "epoch")?))
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     if db.table_exists(None, "proposals_seen")? {
         let columns: String = db.query_row(
             "SELECT group_concat(name||':'||upper(type),',') FROM pragma_table_info('proposals_seen')",
             [], |row| row.get(0))?;
-        let expected = if version == 2 {
-            "ordinal:INTEGER,id:BLOB,digest:BLOB,failed:BLOB,codec:INTEGER,encoded_bytes:INTEGER,outcome:TEXT,run:TEXT,cursor:INTEGER,generation:INTEGER"
-        } else if binary {
-            "ordinal:INTEGER,id:BLOB,digest:BLOB,failed:BLOB"
-        } else {
-            "id:TEXT,digest:TEXT,failed:BLOB"
-        };
-        if columns != expected {
+        if columns != "id:TEXT,digest:TEXT,failed:BLOB" {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        if version == 2 {
-            super::admission::verify_receipts(db)?;
-        }
-    } else if binary {
-        return Err(rusqlite::Error::InvalidQuery);
-    }
-    if shared != db.table_exists(None, "learning_boundary_v1")?
-        || (db.table_exists(None, "learning_steps")?
-            && (shared == db.column_exists(None, "learning_steps", "snapshot")?
-                || shared == db.column_exists(None, "learning_steps", "epoch")?))
-    {
-        return Err(rusqlite::Error::InvalidQuery);
     }
     Ok(())
+}
+
+pub(super) fn require_layout(db: &Connection) -> PyResult<()> {
+    check_layout(db).map_err(|_| invalid("invalid storage layout"))
 }
 
 /// Fresh tables include all current columns. No historical data is inspected
 /// during ordinary construction. The caller owns the encompassing transaction.
 pub(super) fn initialize_work(db: &Connection) -> PyResult<()> {
-    check_layout(db).map_err(|_| PyValueError::new_err("invalid storage layout"))?;
+    require_layout(db)?;
     if continuation::version(db).map_err(sqlite_error)? != 0
         || db.table_exists(None, "work_items").map_err(sqlite_error)?
     {
@@ -200,7 +171,6 @@ fn upgrade(db: &mut Connection) -> PyResult<()> {
             .map_err(sqlite_error)?;
     }
     if !current {
-        check_layout(&tx).map_err(|_| invalid("invalid storage layout"))?;
         tx.execute_batch(include_str!("work.sql"))
             .map_err(sqlite_error)?;
     }
@@ -439,8 +409,7 @@ pub(super) fn verify_ledger(db: &Connection) -> PyResult<u64> {
 
 fn check_ledger(db: &Connection, integrity: bool, live: bool) -> PyResult<u64> {
     // Both Freeze::begin and immutable recovery selection pass this boundary.
-    // A failed trial must be rejected before a damaged point wins selection.
-    check_layout(db).map_err(|_| invalid("invalid storage layout"))?;
+    require_layout(db)?;
     // A paired save runs the full SQLite check on the exact immutable
     // backup before publication. Standalone freezes always check here.
     let mut integrity_ns = 0;

@@ -1,6 +1,6 @@
 """Seal ordered SQLite ranges and verify them against the original frozen backup."""
 
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 import errno
 import fcntl
@@ -14,8 +14,8 @@ import struct
 import tempfile
 import zlib
 
-
 from . import checkpoint_staging
+from .checkpoint_files import digest as file_digest, ensure_durable_directory, file_stamp, fsync_directory
 from .timing import available_memory
 
 PAGE_BYTES = 64 << 10
@@ -103,8 +103,6 @@ def _receipt(path):
 
 
 def owned(path, *, digest=None, target=None):
-    from .state import RecoveryPoints, _stamp
-
     if path.is_symlink() or not path.is_file():
         return None
     before = path.stat()
@@ -113,75 +111,16 @@ def owned(path, *, digest=None, target=None):
     receipt = _receipt(path)
     if receipt is None:
         return None
-    expected = digest or RecoveryPoints.digest(path)
+    expected = digest or file_digest(path)
     if (receipt == f"recovery/v1 {(target or path).name} {expected}".encode()
-            and _stamp(before) == _stamp(path.lstat())):
-        return _stamp(before)
+            and file_stamp(before) == file_stamp(path.lstat())):
+        return file_stamp(before)
 
 
 def remove_owned(path, stamp):
-    from .state import _stamp
-
-    if not stamp or _stamp(path.lstat()) != stamp:
+    if not stamp or file_stamp(path.lstat()) != stamp:
         raise ValueError("changed retirement candidate")
     path.unlink()
-
-
-def _stage_range(path, block):
-    """A worker may write only a private, previously absent staging file."""
-    with checkpoint_staging.create(path) as out:
-        encoded = zlib.compress(block, 1)
-        out.write(encoded)
-        claim(path, path, hashlib.sha256(encoded).hexdigest())
-        out.flush()
-        os.fsync(out.fileno())
-
-
-def _stage_image(image, folder, staging, workers):
-    # A short queue lets compression and sync overlap. Only the owner
-    # installs files and orders the manifest. It never depends on which
-    # worker finishes first, including when a range repeats in flight.
-    from concurrent.futures import ThreadPoolExecutor
-
-    pending = {}
-    reused = written = 0
-    parts = []
-    digest = hashlib.sha256()
-
-    def install_first():
-        nonlocal written
-        key = next(iter(pending))
-        pending.pop(key).result()
-        written += (staging / key).stat().st_size
-        if (folder / key).is_symlink() or (folder / key).exists():
-            raise ValueError("unexpected recovery range during installation")
-        (staging / key).replace(folder / key)
-
-    with ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext() as pool:
-        created = set()
-        while block := image.read(PAGE_BYTES):
-            digest.update(block)
-            key = hashlib.sha256(block).hexdigest()
-            parts.append(key)
-            if key in created:
-                continue
-            created.add(key)
-            if (folder / key).is_symlink():
-                raise ValueError("indirect recovery range")
-            if (folder/key).exists():
-                reused += (folder/key).stat().st_size
-                continue
-            if pool is None:
-                _stage_range(staging / key, block)
-                written += (staging / key).stat().st_size
-                (staging / key).replace(folder / key)
-            else:
-                if len(pending) == workers * 2:
-                    install_first()
-                pending[key] = pool.submit(_stage_range, staging / key, block)
-        while pending:
-            install_first()
-    return digest.hexdigest(), parts, reused, written
 
 
 _FRAME = struct.Struct(">32s32sQI")  # decoded SHA-256, owner work digest, offset, length
@@ -237,46 +176,33 @@ def _compress(block):
     return zlib.compress(block, 1)
 
 
-def _write_pack(image, folder, digest, base, workers):
+def _write_pack(image, folder, digest, base):
     """Reuse only matching positions in the previous index. Each entry points
     directly to physical bytes, so reads never chase a delta chain.
     """
-    from concurrent.futures import ThreadPoolExecutor
-
     previous = _packed(base) if base else None
     prior = _index(*previous) if previous else iter(())
-    queue = deque()
     sha, index_sha, pack_sha = hashlib.sha256(), hashlib.sha256(), hashlib.sha256()
     owner = bytes.fromhex(digest)
     reused = changed = 0
 
-    def finish():
-        key, ready, future = queue.popleft()
-        if ready is None:
-            encoded = future.result() if pool else future
-            ready = key, owner, pack.tell(), len(encoded)
-            pack.write(encoded)
-            pack_sha.update(encoded)
-        raw = _FRAME.pack(*ready)
-        index.write(raw)
-        index_sha.update(raw)
-
-    with checkpoint_staging.create(folder / "archive.pack") as pack, checkpoint_staging.create(folder / "archive.idx") as index, (
-            ThreadPoolExecutor(max_workers=workers) if workers > 1 else nullcontext()) as pool:
+    with (checkpoint_staging.create(folder / "archive.pack") as pack,
+          checkpoint_staging.create(folder / "archive.idx") as index):
         while block := image.read(PAGE_BYTES):
             sha.update(block)
             key = hashlib.sha256(block).digest()
             item = next(prior, None)
             if item and item[0] == key:
                 reused += item[-1]
-                queue.append((key, item, None))
             else:
                 changed += len(block)
-                queue.append((key, None, pool.submit(_compress, block) if pool else _compress(block)))
-            if len(queue) >= 2 * workers:
-                finish()
-        while queue:
-            finish()
+                encoded = _compress(block)
+                item = key, owner, pack.tell(), len(encoded)
+                pack.write(encoded)
+                pack_sha.update(encoded)
+            raw = _FRAME.pack(*item)
+            index.write(raw)
+            index_sha.update(raw)
         # Authenticate even an unused suffix of the base index.
         for _ in prior:
             pass
@@ -289,14 +215,12 @@ def _write_pack(image, folder, digest, base, workers):
                     pack=pack_sha.hexdigest(), index=index_sha.hexdigest()), reused, changed
 
 
-def _transaction(folder, digest, path, base, workers, timing):
+def _transaction(folder, digest, path, base, timing):
     """Persist one exact set of outputs before exposing any of its names.
 
     A retry can finish the same renames even if another base has since
     become available. No new writer may overwrite a conflicting object.
     """
-    from .state import RecoveryPoints, fsync_directory
-
     txn = folder / (".archive-" + digest)
     marker = folder / (digest + ".json")
     if not os.path.lexists(txn):
@@ -304,7 +228,7 @@ def _transaction(folder, digest, path, base, workers, timing):
             raise ValueError("partial recovery pack requires exclusive cleanup")
         with checkpoint_staging.directory(folder) as temp, path.open("rb") as image:
             temp = Path(temp)
-            data, reused, changed = _write_pack(image, temp, digest, base, workers)
+            data, reused, changed = _write_pack(image, temp, digest, base)
             if timing is not None and timing.enabled:
                 frames = (data["bytes"]+PAGE_BYTES-1)//PAGE_BYTES
                 timing.counters["range_frames"] += frames
@@ -314,13 +238,13 @@ def _transaction(folder, digest, path, base, workers, timing):
                 timing.counters["range_reused_bytes"] += reused
             manifest = temp / "archive.json"
             owners = {item.hex() for _, item, *_ in _index(manifest, data)} - {digest}
-            data["borrowed"] = {key: RecoveryPoints.digest(_regular(folder / (key + ".pack")))
+            data["borrowed"] = {key: file_digest(_regular(folder / (key + ".pack")))
                                 for key in sorted(owners)}
             with checkpoint_staging.create(manifest, "x") as out:
                 json.dump(data, out, separators=(",", ":"))
                 out.flush()
                 os.fsync(out.fileno())
-            key = RecoveryPoints.digest(manifest)
+            key = file_digest(manifest)
             # A crash may leave either side of each rename. Bind each
             # file to its final name before exposing the transaction.
             for suffix, expected in ((".pack", data["pack"]), (".idx", data["index"]), (".json", key)):
@@ -339,14 +263,12 @@ def _transaction(folder, digest, path, base, workers, timing):
             fsync_directory(folder)
     manifest = txn / "archive.json"
     if (txn.is_symlink() or not txn.is_dir()
-            or _receipt(txn) != f"recovery/v1 {txn.name} {RecoveryPoints.digest(_regular(manifest))}".encode()):
+            or _receipt(txn) != f"recovery/v1 {txn.name} {file_digest(_regular(manifest))}".encode()):
         raise ValueError("unowned recovery pack transaction")
     _publish_pack(txn, marker)
 
 
 def _publish_pack(txn, marker):
-    from .state import RecoveryPoints, fsync_directory
-
     folder = marker.parent
     manifest = txn / "archive.json"
     data = json.loads(manifest.read_bytes())
@@ -356,10 +278,10 @@ def _publish_pack(txn, marker):
         pending, target = manifest.with_suffix(suffix), marker.with_suffix(suffix)
         expected = data["pack" if suffix == ".pack" else "index"]
         if os.path.lexists(target):
-            if RecoveryPoints.digest(_regular(target)) != expected or os.path.lexists(pending):
+            if file_digest(_regular(target)) != expected or os.path.lexists(pending):
                 raise ValueError("conflicting recovery pack")
         else:
-            if RecoveryPoints.digest(_regular(pending)) != expected:
+            if file_digest(_regular(pending)) != expected:
                 raise ValueError("changed recovery pack transaction")
             os.replace(pending, target)
     # The manifest is the last rename. Persist both sides of each move.
@@ -373,9 +295,7 @@ def _publish_pack(txn, marker):
 
 
 def _sealed(marker):
-    from .state import RecoveryPoints
-
-    return owned(marker, digest="pack/v1 " + RecoveryPoints.digest(marker))
+    return owned(marker, digest="pack/v1 " + file_digest(marker))
 
 
 def verify_pack(path, assets):
@@ -385,8 +305,6 @@ def verify_pack(path, assets):
     digest in the original commit. Missing receipts and old manifests need
     a full verification. Restores always decode the requested image.
     """
-    from .state import RecoveryPoints
-
     if path.is_file() or not (packed := _packed(path)):
         return False
     marker, data = packed
@@ -396,22 +314,18 @@ def verify_pack(path, assets):
     expected = dict(data["borrowed"])
     expected[data["work"]] = data["pack"]
     if (set(owners) != set(expected)
-            or RecoveryPoints.digest(_regular(marker.with_suffix(".idx"))) != data["index"]
-            or any(RecoveryPoints.digest(_regular(item)) != expected[key] for key, item in owners.items())):
+            or file_digest(_regular(marker.with_suffix(".idx"))) != data["index"]
+            or any(file_digest(_regular(item)) != expected[key] for key, item in owners.items())):
         raise ValueError("changed sealed recovery pack")
     return True
 
 
-def archive(path, *, retire=True, workers=1, timing=None, base=None):
+def archive(path, *, retire=True, timing=None, base=None):
     """Publish at most three files per retired work image, then verify once."""
-    from .state import ensure_durable_directory, fsync_directory, RecoveryPoints, _stamp
-
-    if type(workers) is not int or workers not in (1, 2):
-        raise ValueError("expected one or two archive workers")
     if not path.is_file():
         return
     digest = path.name[:64]
-    original = _stamp(_regular(path).stat())
+    original = file_stamp(_regular(path).stat())
     if retire and owned(path, digest=digest) != original:
         raise ValueError("unowned recovery asset")
     folder = path.parent / "pages"
@@ -419,32 +333,32 @@ def archive(path, *, retire=True, workers=1, timing=None, base=None):
         raise ValueError("indirect recovery ranges")
     ensure_durable_directory(folder)
     marker = folder / (digest + ".json")
-    if RecoveryPoints.digest(path) != digest:
+    if file_digest(path) != digest:
         raise ValueError("changed historical checkpoint")
     if not marker.exists():
-        _transaction(folder, digest, path, base, workers, timing)
+        _transaction(folder, digest, path, base, timing)
     # Capture the exact physical replacement for deferred retirement. A
     # later exclusive check may reuse this proof only while every stamp agrees.
-    assets = {item: _stamp(item.stat()) for item in segments(path)}
+    assets = {item: file_stamp(item.stat()) for item in segments(path)}
     assets[path] = original
     with timing.span("verify_ranges") if timing is not None else nullcontext():
         materialize(path)
-    if any(_stamp(p.lstat()) != stamp for p, stamp in assets.items()):
+    if any(file_stamp(p.lstat()) != stamp for p, stamp in assets.items()):
         raise ValueError("changed recovery replacement")
     txn = folder / (".archive-" + digest)
     if txn.exists():
-        manifest_digest = RecoveryPoints.digest(marker)
+        manifest_digest = file_digest(marker)
         if (txn.is_symlink() or not txn.is_dir()
                 or _receipt(txn) != f"recovery/v1 {txn.name} {manifest_digest}".encode()):
             raise ValueError("unowned recovery pack transaction")
         claim(marker, marker, "pack/v1 " + manifest_digest)
         with marker.open("rb") as stream:
             os.fsync(stream.fileno())
-        assets[marker] = _stamp(marker.stat())
+        assets[marker] = file_stamp(marker.stat())
         txn.rmdir()
     fsync_directory(folder)
     if retire:
-        if any(_stamp(p.lstat()) != stamp for p, stamp in assets.items()):
+        if any(file_stamp(p.lstat()) != stamp for p, stamp in assets.items()):
             raise ValueError("changed recovery replacement")
         remove_owned(path, original)
         fsync_directory(path.parent)
@@ -512,50 +426,8 @@ def _replica(pages, slot):
     return folder
 
 
-def freeze(source, root, slot, workers, fault, *, timing=None):
-    """Seal one complete image on one side of the two independent stores."""
-    from .state import ensure_durable_directory, fsync_directory
-
-    if type(workers) is not int or workers not in (1, 2):
-        raise ValueError("expected one or two archive workers")
-    folder = _replica(root / "pages", slot)
-    ensure_durable_directory(folder)
-    with checkpoint_staging.directory(folder) as tmp, source.open("rb") as stream:
-        tmp = Path(tmp)
-        fault("before_range")
-        digest, keys, reused, written = _stage_image(stream, folder, tmp, workers)
-        if timing is not None and timing.enabled:
-            timing.counters["range_written_bytes"] += written
-            timing.counters["range_reused_bytes"] += reused
-        with timing.span("range_sync") if timing is not None else nullcontext():
-            fsync_directory(folder)
-        fault("after_range")
-        # The exact same frozen image may occur on consecutive saves. Even
-        # its small manifest must have an independent copy in each slot.
-        manifest = folder / (digest + ".json")
-        raw = json.dumps(dict(format=2, slot=slot, keys=keys), separators=(",", ":")).encode()
-        if manifest.is_symlink() or manifest.exists() and manifest.read_bytes() != raw:
-            raise ValueError("conflicting recovery manifest")
-        with timing.span("range_sync") if timing is not None else nullcontext():
-            if not manifest.exists():
-                path = tmp / "manifest"
-                with checkpoint_staging.create(path) as data:
-                    data.write(raw)
-                    claim(path, manifest, hashlib.sha256(raw).hexdigest())
-                    data.flush()
-                    os.fsync(data.fileno())
-                os.replace(path, manifest)
-            fsync_directory(folder)
-        fault("manifest")
-        header = dict(slot=slot, digest=hashlib.sha256(raw).hexdigest(), bytes=stream.tell(),
-                      count=len(keys), reused=reused)
-        with timing.span("verify_ranges") if timing is not None else nullcontext():
-            materialize(root / digest, header=header)
-        return digest, header
-
-
 def verify_cut(path, header):
-    if not isinstance(header, dict):
+    if header is None:
         raise ValueError("invalid split work address")
     next(segments(path, header=header))
 
@@ -591,14 +463,6 @@ def segments(path, *, header=None):
         if not isinstance(header, dict):
             raise ValueError("invalid split work address")
         folder = _replica(folder, header.get("slot"))
-    elif not (folder / name).exists():
-        # Earlier callers know only the digest. Current recovery and export
-        # always pass the marker, so a missing replica cannot borrow its peer.
-        for slot in (0, 1):
-            candidate = _replica(folder, slot)
-            if (candidate / name).is_file():
-                folder = candidate
-                break
     manifest = folder / name
     if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_nlink != 1:
         raise ValueError("missing or indirect recovery manifest")
@@ -669,8 +533,6 @@ def _scratch_key(directory, path):
 
 def sweep_scratch(root, *, remove):
     """The caller holds the exclusive recovery pin. Never follow a temp link."""
-    from .state import fsync_directory
-
     scratch, prefix = _scratch(root)
     allocated = 0
     for directory in scratch.glob(prefix+"*"):
@@ -742,8 +604,6 @@ def check_orphan_parent(folder, directories):
 
 def discard_empty(directories):
     """A previous cleanup may have stopped after the very last unlink."""
-    from .state import fsync_directory
-
     for txn in directories:
         check_orphan_parent(txn, directories)
         if not any(txn.iterdir()):
@@ -803,14 +663,12 @@ def repair_partial(path, keep, unlink):
     Never remove a borrowed pack, a transaction's files or an unproved remnant.
     The standalone source remains durable throughout any interrupted retry.
     """
-    from .state import RecoveryPoints, fsync_directory
-
     folder, digest = path.parent / "pages", path.name[:64]
     files = [folder / (digest + ext) for ext in (".json", ".idx", ".pack")]
     found = [p for p in files if os.path.lexists(p)]
     if not found or found == files or os.path.lexists(folder / (".archive-" + digest)):
         return
-    if not keep.isdisjoint(found) or RecoveryPoints.digest(_regular(path)) != digest:
+    if not keep.isdisjoint(found) or file_digest(_regular(path)) != digest:
         raise ValueError("cannot repair shared or unverified recovery pack")
     checked = {p: owned(p) or (p.suffix == ".json" and _sealed(_regular(p))) for p in found}
     if not all(checked.values()):

@@ -1,4 +1,4 @@
-"""Independent CPU controls on a single imported producer cut in both layouts."""
+"""Compare a transferred donor and the next CPU update against the stopped producer."""
 
 import json
 import random
@@ -12,11 +12,11 @@ from fixtures.admission import proposal
 from fixtures.catalog import fixture_catalog
 from fixtures.drivers import advance_check, drain_checks
 from fixtures.evaluation import evaluate
-from fixtures.format6 import stopped
-from fixtures.publication import BRANCH
-from fixtures.storage_oracle import (SignedTraining, digest, retention_deliveries, verify_deliveries,
-                                     verify_signed_import, verify_signed_occurrences)
-from oeis_learn import _native, attempt_samples, attribution, cli, evidence_store, learning, migration, novelty, review
+from fixtures.activation import stopped
+from fixtures.publication import BRANCH, IDENTITY
+from fixtures.storage_oracle import digest, retention_deliveries, verify_deliveries
+from oeis_learn import _native, attempt_samples, attribution, cli, learning, migration, novelty, review
+from oeis_learn import migration_source
 
 
 @pytest.fixture(scope="module")
@@ -24,28 +24,17 @@ def installed(tmp_path_factory):
     pytest.importorskip("pyarrow.parquet")
     root = tmp_path_factory.mktemp("installed")
     catalog = fixture_catalog(root)
-    def observer_sample(db, bundle):
-        saved = bundle["random_proposals"]
-        observer = novelty.Novelty(saved)
-        for context in (1, 2, 1):
-            observer.observe(["fixture", context], proposal()["structure"])
-        restored = observer.snapshot()
-        saved.update(history=restored["history"], counts=restored["counts"])
-
-    old = stopped(catalog, root, simplified=True, optional=True, customize=observer_sample)
+    old = stopped(catalog, root, simplified=True, trained=True)
     rows = {"A000001": [(i, i) for i in range(32)],
             "A000002": [(i, i+(i == 8)) for i in range(-16, 16)],
             "A000003": [(i, i) for i in range(-16, 16)]}
     target = catalog(rows, name="signed", revision="extended")
-    paths = {}
-    for layout in ("parquet", "sqlite"):
-        stage = root/(layout+"-stage")
-        paths[layout] = root/layout
-        args = old.state, target, paths[layout]
-        options = dict(stage=stage, previous_catalog=old.catalog)
-        report = migration.migrate(*args, **options, layout=layout, rows=128, shard_groups=8, workers=1)
-        migration.migrate(*args, report["digest"], **options)
-    return SimpleNamespace(old=old, target=target, paths=paths, rows=rows)
+    stage, path = root/"preview", root/"installed"
+    args = old.state, target, path
+    options = dict(stage=stage, previous_catalog=old.catalog)
+    report = migration.migrate(*args, **options, rows=128, shard_groups=8, workers=1)
+    migration.migrate(*args, report["digest"], **options)
+    return SimpleNamespace(old=old, target=target, path=path, stage=stage, rows=rows)
 
 
 def test_simplify_preview_start_and_live_revocation(visibility_copy, capsys):
@@ -90,32 +79,59 @@ def test_simplify_preview_start_and_live_revocation(visibility_copy, capsys):
 
 @pytest.fixture
 def visibility_copy(installed, tmp_path):
-    return installed.target, shutil.copytree(installed.paths["parquet"], tmp_path/"trainer")
+    return installed.target, shutil.copytree(installed.path, tmp_path/"trainer")
 
 
-@pytest.mark.parametrize("layout", ["parquet", "sqlite"])
-def test_reference_detects_shared_perturbation(installed, layout, tmp_path):
-    with (migration._read(installed.old.state) as producer,
-          migration._read(installed.paths[layout]) as candidate):
-        order = {op: list(review.sources(candidate.db, op)) for op in ("simplify", "qualify")}
-        verify_signed_import(producer, candidate, order)
+def test_reference_detects_shared_perturbation(installed, tmp_path):
+    from test_storage_loading import _assert_record, _expected, _staged
 
-    # The streamed and installed arms both use _task to present the source.
-    # A bug there can leave both arms internally consistent but equally wrong.
+    expected = _expected(installed.old)
+    with migration_source.read(installed.path) as candidate:
+        for record, old in zip(candidate.evidence.records(), expected, strict=True):
+            _assert_record(record, old)
+        assert [candidate.evidence.audit(i)[1]["attempt"]["cursor"] for i in (4, 1, 4, 2)] == [4, 1, 4, 2]
+
+    # The writer and independent reopen both use _task. A perturbation
+    # there can leave both internally consistent but equally wrong.
     task = migration._task
 
     def wrong(*args):
         key, data, guest = task(*args)
-        data["attempt"] = None
+        data["attempt"] = dict(data["attempt"], cursor=99)
         return key, data, guest
 
-    folder = tmp_path/"perturbed"
-    with patch.object(migration, "_task", wrong):
-        report = evidence_store.prepare(installed.old.state, installed.old.catalog, folder, layout=layout)
-    with (migration._read(installed.old.state) as producer,
-          evidence_store.Reader(folder, report["digest"]) as reader):
+    with patch.object(migration, "_task", wrong), _staged(installed.old, tmp_path, rows=3) as reader:
         with pytest.raises(AssertionError, match="producer attempt"):
-            verify_signed_occurrences(producer, reader.envelopes())
+            _assert_record(reader.page([1])[0], expected[0])
+
+
+class SignedTraining:
+    """The one qualifying program has two fully matching recipients after delivery."""
+
+    revision = "extended"
+
+    def __init__(self, producer):
+        structure, target = producer.db.execute("SELECT structure,target FROM fitted_evaluations").fetchone()
+        assert structure == IDENTITY
+        self.examples = {
+            entry: {structure: (tuple((str(i), str(i)) for i in range(start, start+16)),
+                                tuple(json.loads(target)), 16 / 96)}
+            for entry, start in (("A000001", 0), ("A000003", -16))
+        }
+
+    def sample_batch(self, rng, sizes, version):
+        choices = sorted(self.examples)
+        rows = []
+        for size in sizes:
+            for entry in rng.sample(choices, min(size, len(choices))):
+                group = self.examples[entry]
+                rows.append((entry, group[rng.choice(sorted(group))]))
+        return version, rows
+
+    def apply(self, sampled, version, optimizer_step):
+        assert sampled == version
+        optimizer_step()
+        return True
 
 
 def _next_step(bundle, training):
@@ -212,11 +228,14 @@ def _continue(installed, state, hours, training, step):
         assert credit["by_route"] == {attribution.CROSS: 1}
         sample = novelty.Novelty(resumed.saved["bundle"]["random_proposals"])
         sample.attach(resumed)
+        assert not sample.observe(["fixture", 1], fit["structure"])[0]
         assert sample.observe(["fixture", 1], fit["structure"])[0]
         assert not sample.observe(["fixture", 3], fit["structure"])[0]
-        assert sample.report()["exact_repeats"] == 2
+        assert sample.report()["exact_repeats"] == 1
         diversity = db.execute("SELECT shapes,repeats FROM discovery_totals").fetchone()
-        assert diversity == (4, 4)
+        # The two live identity offers overlap on all three recipients.
+        # Their supplier on A000001 also repeats the imported verdict.
+        assert diversity == (3, 4)
         assert resumed.view.examples == training.examples
         # A new policy cannot rewrite an old successful delivery in place.
         resumed.rules = _native.DISCOVERY_REWRITE_RULES
@@ -227,12 +246,12 @@ def _continue(installed, state, hours, training, step):
 
 
 def test_installed_screen_resume_and_next_update(installed, tmp_path):
-    with migration._read(installed.old.state) as producer:
+    with migration_source.read(installed.old.state) as producer:
         training = SignedTraining(producer)
         step = _next_step(producer.bundle, training)
     controls = []
-    for layout, hours in (("parquet", 24), ("sqlite", 0), ("sqlite", 1)):
-        state = shutil.copytree(installed.paths[layout], tmp_path/f"{layout}-{hours}")
+    for hours in (24, 0):
+        state = shutil.copytree(installed.path, tmp_path/f"capture-{hours}")
         controls.append(_continue(installed, state, hours, training, step))
     assert len(set(controls)) == 1
 
@@ -242,7 +261,7 @@ def test_owner_fanout_cost_is_linear_across_groups(installed):
     from contextlib import closing
     import sqlite3
 
-    path = installed.paths["sqlite"].with_name("sqlite-stage")/"work.sqlite"
+    path = installed.stage/"work.sqlite"
     with closing(_native.Store(path, readonly=True, immutable=True)) as db:
         db.trace(True)
         invalid = (("bad", 1, "A", 0), ("pending", "wrong", 0, 0, "", 1), None)
@@ -279,43 +298,3 @@ def test_owner_fanout_cost_is_linear_across_groups(installed):
             db.set_progress_handler(None, 0)
             assert not last or steps < 5*last
             previous = size
-
-
-def test_capped_and_missing_history_controls(tmp_path, catalog):
-    from contextlib import closing
-    import sqlite3
-    from fixtures.storage_oracle import legacy
-
-    pytest.importorskip("pyarrow.parquet")
-    old = stopped(catalog, tmp_path, length=10002)
-    with closing(sqlite3.connect(old.state/"history/lineage.sqlite")) as db, db:
-        assert db.execute("DELETE FROM rewrites WHERE rowid=5").rowcount == 1
-    with migration._read(old.state) as producer:
-        exports = list(legacy(producer))
-    expected = []
-    ranking = []
-    for row in exports:
-        audit, _, entry, representative = row["key"]
-        check = row["payload"]["qualification"]
-        if row["history"] is None:
-            reason, prefix = "missing_history", 0
-        elif check["stop_reason"] == "cap":
-            reason, prefix = "legacy_cap", 10001
-        else:
-            assert check["stop_reason"] == "mismatch"
-            reason, prefix = "incomplete_coverage", 1
-        expected.append((audit, entry, "pending", reason, prefix))
-        ranking.append((reason != "legacy_cap", -representative, audit, entry, reason))
-    assert [r[3] for r in expected].count("legacy_cap") == 3
-    for layout in ("parquet", "sqlite"):
-        stage = tmp_path/(layout+"-stage")
-        migration.migrate(old.state, old.catalog, tmp_path/layout, stage=stage, layout=layout,
-                          rows=128, shard_groups=8, workers=1)
-        with closing(_native.Store(stage/"work.sqlite", readonly=True, immutable=True)) as db:
-            assert list(db.execute("""SELECT id,entry,status,reason,prefix FROM historical_audits
-                                      ORDER BY ordinal""")) == expected
-            assert not db.execute("SELECT 1 FROM current_examples").fetchone()
-            for op in ("qualify", "simplify"):
-                assert list(review.sources(db, op)) == [
-                    (key, entry, "unavailable" if op == "simplify" and reason == "missing_history" else "pending")
-                    for _, _, key, entry, reason in sorted(ranking)]

@@ -202,10 +202,8 @@ def _check_one(checker, task, timings, ordinal):
     return key, decision, prepared
 
 
-def _check_batch(first, tasks, measure=False):
+def _check_batch(first, tasks):
     timings = Counter()
-    if measure:
-        start = time.monotonic_ns()
     # Serialize the proof once, before placing the result on the return
     # queue. Never retain a batch of arbitrarily expanded Python proofs.
     replies = []
@@ -213,8 +211,6 @@ def _check_batch(first, tasks, measure=False):
         for i, task in enumerate(tasks, first):
             key, decision, prepared = _check_one(_checker, task, timings, i)
             replies.append((key, *_serialized(decision, prepared, i)))
-    if measure:
-        timings["interval"] = start, time.monotonic_ns()
     return replies, timings
 
 
@@ -247,40 +243,7 @@ def _record(task, result, prepared, proof, publication):
     return record
 
 
-class Usage:
-    """Collect only for the bounded calibration cut. Never retain a full import timeline."""
-
-    def __init__(self):
-        self.intervals = []
-        self.pending = self.credit = 0
-        self.batches = Counter()
-
-    def submit(self, count, depth, credit):
-        self.batches[count] += 1
-        self.pending = max(self.pending, depth)
-        self.credit = max(self.credit, credit)
-
-    def report(self):
-        def peak(pairs):
-            changes = Counter()
-            for start, end in pairs:
-                changes[start] += 1
-                changes[end] -= 1
-            high = current = 0
-            for point in sorted(changes):
-                current += changes[point]
-                high = max(high, current)
-            return high
-
-        return dict(submitted=self.batches.total(), batches=dict(self.batches),
-                    requests=sum(k*v for k, v in self.batches.items()),
-                    peak_credit_bytes=self.credit, peak_pending=self.pending,
-                    peak_waiting=peak((q, a) for q, a, _ in self.intervals),
-                    peak_active=peak((a, b) for _, a, b in self.intervals))
-
-
 def _ordered(pool, tasks, workers, progress, readers):
-    usage = getattr(progress, "checker_usage", None)
     pending = deque()
     reserved = 0
 
@@ -290,15 +253,13 @@ def _ordered(pool, tasks, workers, progress, readers):
 
     def drain():
         nonlocal reserved
-        batch, before, future, credit, submitted = pending.popleft()
+        batch, before, future, credit = pending.popleft()
         progress.active_ordinal = batch[0].ordinal
         start = time.monotonic()
         try:
             while not future.done() and not wait([future], timeout=30).done:
                 progress.emit(waiting_for=batch[0].ordinal, outstanding=len(pending)+1, credited_bytes=reserved)
             results, timings = future.result()
-            if usage and (interval := timings.pop("interval", None)):
-                usage.intervals.append((submitted, *interval))
         except ValueError as error:
             progress.active_ordinal = getattr(error, "ordinal", batch[0].ordinal)
             raise
@@ -306,14 +267,14 @@ def _ordered(pool, tasks, workers, progress, readers):
         progress.nested.update(timings)
         if stamps(batch) != before:
             raise ValueError("changed migration worker source")
-        for task, (key, proof, publication) in zip(batch, results, strict=True):
+        for task, (key, proof, packed) in zip(batch, results, strict=True):
             progress.active_ordinal = task.ordinal
             if key != task[0]:
                 raise ValueError("out-of-order migration receipt")
             if not isinstance(proof, bytes):
-                proof, publication = _serialized(proof, publication, task.ordinal)
-            result, prepared = json.loads(proof), json.loads(publication)
-            yield _record(task, result, tuple(prepared) if prepared is not None else None, proof, publication)
+                proof, packed = _serialized(proof, packed, task.ordinal)
+            result, prepared = json.loads(proof), json.loads(packed)
+            yield _record(task, result, tuple(prepared) if prepared is not None else None, proof, packed)
         reserved -= credit
 
     try:
@@ -321,19 +282,16 @@ def _ordered(pool, tasks, workers, progress, readers):
             credit = sum(task.credit for task in batch)
             while pending and reserved + credit > IN_FLIGHT_BYTES:
                 yield from drain()
-            send = partial(_check_batch, batch[0].ordinal, measure=True) if usage else partial(_check_batch, batch[0].ordinal)
+            send = partial(_check_batch, batch[0].ordinal)
             before = stamps(batch)
-            submitted = time.monotonic_ns() if usage else None
-            pending.append((batch, before, pool.submit(send, list(map(tuple, batch))), credit, submitted))
+            pending.append((batch, before, pool.submit(send, list(map(tuple, batch))), credit))
             reserved += credit
-            if usage:
-                usage.submit(len(batch), len(pending), reserved)
             if len(pending) >= workers * 2:
                 yield from drain()
         while pending:
             yield from drain()
     finally:
-        for _, _, future, _, _ in pending:
+        for _, _, future, _ in pending:
             future.cancel()
 
 
@@ -346,13 +304,7 @@ def ordered(tasks, source, target, reader, workers, progress):
         checker = Checker(target.index, target.snapshot, policy, epoch, version, reader, previous)
         for task in _requests(tasks, progress):
             timings = progress.nested if progress.enabled else None
-            usage = getattr(progress, "checker_usage", None)
-            if usage:
-                usage.submit(1, 1, task.credit)
-                start = time.monotonic_ns()
             _, result, prepared = _check_one(checker, task, timings, task.ordinal)
-            if usage:
-                usage.intervals.append((start, start, time.monotonic_ns()))
             yield _record(task, result, prepared, *_serialized(result, prepared, task.ordinal))
         return
     # The supervisor keeps the sealed mapping alive until every process exits.
