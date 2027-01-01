@@ -68,9 +68,8 @@ def test_only_the_producing_build_can_apply_but_readers_can_relocate(stopped_pub
     assert [(row["audit_id"], row["recorded"]) for row in replay] == [
         (row["audit_id"], row["qualification"]) for row in status["qualifications"]]
     prior, = migration.history(moved)["retained"]
-    with migration._read(Path(prior["path"])) as rollback:
-        assert prior["scoring"] == rollback.receipt["scoring"]
-        assert rollback.assets == preview["rollback"]["assets"]
+    assert prior["scoring"] == preview["source"]["scoring"]
+    assert inventory(Path(prior["path"])) == preview["rollback"]["assets"]
     assert inventory(moved) == before
 
 
@@ -165,7 +164,5 @@ def test_relocated_rotations_continue_from_either_independent_save(stopped_publi
         assert state.RecoveryPoints.digest(resumed.archive.points.root/score["file"]) == score["sha256"]
         assert state.replay(old.catalog, private, ENTRY, generation=1) == replay
     assert proofs[0] == proofs[1]
-    rollback = (moved/"history"/"epoch-0").rename(tmp_path/"rollback")
-    with migration._read(rollback) as prior:
-        assert prior.assets == preview["rollback"]["assets"] == before
+    assert inventory(moved/"history"/"epoch-0") == preview["rollback"]["assets"] == before
     assert inventory(source) == before

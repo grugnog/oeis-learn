@@ -145,7 +145,7 @@ def test_complete_ordered_membership_required_before_retirement(catalog, tmp_pat
         migration.migrate(old.state, old.catalog, tmp_path/"dest", estimate=True, retire_loop_probes=True)
 
 
-def test_retired_mixed_queue_installs_saves_and_rolls_back(catalog, tmp_path, monkeypatch):
+def test_retired_mixed_queue_installs_saves_and_preserves_original(catalog, tmp_path, monkeypatch):
     from contextlib import closing
     from unittest.mock import patch
     from fixtures import format6 as producer
@@ -207,10 +207,7 @@ def test_retired_mixed_queue_installs_saves_and_rolls_back(catalog, tmp_path, mo
         assert saved.receipt["generation"] == 2
         assert saved.bundle["pending_search"]["submitted"] == submitted
         assert migration._counts(saved.db) == counts
-    rollback = args[-1]/"history/epoch-0"
-    with migration._read(rollback) as retained:
-        assert retained.bundle["loop_pool"]["records"][0][5] == 0
-        assert retained.loop_probes["digest"] == loops["digest"]
+    assert inventory(args[-1]/"history/epoch-0") == before
     assert inventory(old.state) == before
 
 @pytest.mark.parametrize("retire", [False, True])

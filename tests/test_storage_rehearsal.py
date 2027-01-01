@@ -76,7 +76,7 @@ def test_interruption_pressure_and_two_independent_saves(stopped_publication, tm
     assert len(floors) == 4 and floors[1] > max(floors[0], floors[2], floors[3])
     assert result["completed"] and result["pressure"] == "stopped safely"
     assert result["committed"] == 2 and result["resumed"] == 3
-    assert result["copies"] == [2, 1] and result["rollback"]
+    assert result["copies"] == [2, 1]
     assert observed[0]["completed"] is False and observed[-1] == result
     assert inventory(old.state) == before
     assert not list(old.state.parent.glob("rehearse-*"))
@@ -101,7 +101,7 @@ def test_workstation_rehearses_largest_cut_and_packages_only_evidence(catalog, t
     folder.mkdir()
     result = storage_workstation.compare(folder/"comparison", old.state, old.catalog, size=16, rehearsal=True)
     assert inventory(old.state) == before
-    assert result["matched"] and result["recovery"]["completed"] and result["recovery"]["rollback"]
+    assert result["matched"] and result["recovery"]["completed"]
     assert result["recovery"]["case"] == "reuse"
     assert result["recovery"]["committed"] == result["samples"]["reuse"]["events"]
     assert result["growth"]["additional_events"] > 0

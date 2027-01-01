@@ -171,10 +171,12 @@ data expires as a result of these decisions.
 **Checkpoint builds.** The [installed evidence](results.md#generation-48-through-private-restart)
 identifies generation 48 and its format-6 producer
 [`18b930e4`](https://github.com/grugnog/oeis-learn/tree/18b930e41ef9556022f1a16e3e7dde026abc126b).
-Preserve that build and its guest, dependency versions, catalog, scoring
-assets and original state together. Keep the `fde6f6ad` image, drivers,
-paths, approved stage, installation and rollback tree for one-time
-reproduction. The [earlier audit and fixed-worker trial](convergence-recovery.md#workstation-state-and-next-action)
+Keep the catalog, scoring assets, original state and the producing Git
+revision. Reconstruct the original build from Git if needed. The operator
+removed the requirement to test a format-6 restore. The direct import
+reader remains in use for conversion and original evidence checks. Keep the `fde6f6ad` image, drivers, approved stage, installation
+and original tree. The [directory exchange](quickstart.md#use-the-default-state-directory)
+changes the two paths without rewriting old receipts. The [earlier audit and fixed-worker trial](convergence-recovery.md#workstation-state-and-next-action)
 have different reader identities. Keep their original reports. The
 automatic retry ran in a separate checkout at
 [`5c8f0265`](https://github.com/grugnog/oeis-learn/tree/5c8f0265f6bc30efb1ae8725d62730c676fa4dd0).
@@ -212,7 +214,7 @@ Real single and multiprocess preview coverage remains in
 
 | Remaining consumer | Last required use |
 | --- | --- |
-| `collect_migration.py`, `verify_migrated_run.py`, `checkpoint-series.sh`, `checkpoint_overlap.py`, `reviewed-audit.json`, the restart and migration drivers | The automatic saves, overlap, shutdown and normal restart passed. T426 still needs the protected image, source, installed identity and audited history for independent recovery and rollback before T450. |
+| `collect_migration.py`, `verify_migrated_run.py`, `checkpoint-series.sh`, `checkpoint_overlap.py`, `reviewed-audit.json`, the restart and migration drivers | The automatic saves, overlap, shutdown and normal restart passed. Keep the protected image, source, installed identity and audited history through the final use of the [optional loss exercise and stopped directory exchange](quickstart.md#use-the-default-state-directory). |
 | `checkpoint_scale.py`, paired and range fixtures, recovery readers | T375/T394 and T441–T444. Resolve measured verification and rotation costs. Keep all data-driven readers for real packs and retained scoring assets. |
 | `pilot-storage.sh`, `storage_workstation.py`, `storage_rehearsal.py`, `storage_peak.py`, `evidence_pilot.py`, installed and expanded controls | T035/T043/T127/T275. Preserve earlier 128 × 2 evidence, matched 128 × 8 **one-checker** import, pressure, independent restore, continuation and operation comparisons through T447. The count study cannot settle this comparison. |
 | Rate, live, variety and offline analysis tools | T022/T274, T058/T081/T116 and the reporting and analysis choices. See the [command inventory](#retirement-order-for-study-commands). Retain the detailed profiler and operator diagnostics. |
@@ -301,7 +303,7 @@ registry is needed.
    versions, learner and mandatory work, actual hours, capacity and reserve.
    Require separate operator approval for installation. Confirm cold restore,
    continued discovery and applied learning, a subsequent ordinary checkpoint,
-   fresh restart, independent fallback, relocation and rollback. Use the
+   fresh restart, independent fallback, relocation and preservation of the source. Use the
    [external review](migration-review.md) and the [authorized private
    exercise](first-restart.md) for what they actually check. The exercise
    omits the rollback tree. Its success cannot establish production peak,
@@ -365,7 +367,7 @@ same helper, move its caller first. Delete the module when its last use ends.
 | `--growth-cut`, `--growth-from` and `--database` | Keep the supported capacity and interval diagnostics. Check the [matched forecast procedure](forecasts.md) and retained profiler consumers before eliminating redundant inspection commands. |
 | `--live-trial`, `--retention-trial`, `--range-trial` and `--variety-trial` | Once the corresponding live, retention, recovery or reporting choice is recorded, retire the fixture builders and switches with the experiments. Keep selected runtime behavior and failure tests. |
 | `--rate-calibration`, `--matrix`, `--trace-groups` and `--throughput` | Keep the controls and default paced or burst pilot for T022/T274 and the matched release decision. Then retain only the measurement interface still required by T175. Preserve reference records and reproduce retired experiments at their pinned build. |
-| Guarded launch, migration review and first restart | Keep the exact original driver through retry and approved apply. Keep probe decisions bound to real reviewed inputs. Rehearse rollback and supported maintenance before retiring any one-time operator tool. |
+| Guarded launch, migration review and first restart | Keep the exact original driver through retry and approved apply. Keep probe decisions bound to real reviewed inputs. Verify source preservation and supported maintenance before retiring any one-time operator tool. |
 
 T427 must confirm the [approved scope](#phase-26-preparation) against
 the remaining inventory before each retirement. A newly discovered real

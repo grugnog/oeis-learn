@@ -662,5 +662,8 @@ The [workstation results](checkpoint-verification.md#workstation-evidence)
 support read-ahead on eligible frozen images and bounded module reuse.
 Keep all integrity checks and the current backup format. Use the
 [recovery evidence](results.md#recovery-and-cleanup-boundary) to separate
-successful restart from the remaining fallback, relocation and rollback
-checks before Phase 26 retirement. Review the system profile separately.
+successful restarts and smaller fault trials from the optional full-size
+loss exercise. Use the [reversible exchange](quickstart.md#use-the-default-state-directory)
+for the stopped workstation. Preserve original data and the producer
+revision without requiring a format-6 restore trial. Review the system
+profile separately.

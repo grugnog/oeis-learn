@@ -6,7 +6,8 @@
 > pinned. See the [release review](#release-review-after-phase-34),
 > [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial)
 > and [branch checks](convergence-recovery.md#branch-reconciliation).
-> No repeat preparation, installation or checkpoint speed trial is due.
+> The [default state exchange](quickstart.md#use-the-default-state-directory)
+> preserves both stopped runs. No repeat preparation, installation or speed trial is due.
 
 ## Generation 48 through private restart
 
@@ -35,8 +36,9 @@ not merge later learning.
 
 **The private copies resumed learning and restarted normally.**
 Keep the existing backup strategy. T082, T276 and T426 remain open.
-Do not repeat the migration. The next recovery check should isolate each
-surviving save at this scale. All three trials started with intact files.
+Do not repeat the migration. [Two smaller fault rehearsals and six
+full-size restarts](checkpoint-verification.md#what-independent-recovery-has-already-covered)
+support a reversible directory exchange. The full-size restarts used intact saves.
 
 ### One migration and its forecast
 
@@ -170,8 +172,8 @@ peak through the first ordinary save.
 | Requirement | Evidence | Remaining decision or observation |
 | --- | --- | --- |
 | SC-004 and SC-011, normal recovery | The [first restart](first-restart.md) and three [automatic trials](checkpoint-verification.md#workstation-evidence) start at the same generation 1. The automatic runs verified publication through generation 5 and a fresh update. The [full audit](reviewed-audit.json) covers the imported prefix. | The automatic runs reuse that audit. Repeated success on the same starting state does not extend the duration or coverage of one trial. |
-| Independent fallback and relocation | The [local fault cases](checkpoint-verification.md#independent-recovery-and-allocation) continued from either survivor with the source offline. The 18,122-event rehearsal also covered damage and recovery. | On separate relocated full-size copies, make each recent pair unavailable in turn. Verify the survivor, parent, history, replay, scores, learning and next save without the original paths. The first restart rejects fallback and copies only generation 1. |
-| Format-6 rollback | The installer protected 52 rollback assets. The [local drill](checkpoint-verification.md#independent-recovery-and-allocation) reopened a detached tree. | Reopen an isolated copy of the actual rollback with its producing reader and catalog. Confirm generation 48, publication, required dependencies and scores. Verify the originals stayed unchanged. Rollback discards later learning. |
+| Independent fallback and relocation | The [local fault cases](checkpoint-verification.md#independent-recovery-and-allocation) continued from either survivor with the source offline. The 18,122-event rehearsal also covered damage and recovery. | The [optional full-size exercise](quickstart.md#optional-full-size-loss-exercise) additionally checks continuation, parent, replay, scoring and subsequent restart after losing a complete peer. No workstation run is needed for the directory exchange. |
+| Format-6 rollback | The installer protected 52 rollback assets. The [local drill](checkpoint-verification.md#independent-recovery-and-allocation) reopened a detached tree. | The operator waived another format-6 restore. Preserve the files, catalog, receipts and Git revision `18b930e4`. Reconstruct that reader from Git if required. Returning to the original loses later learning. |
 | SC-006, optional backup replacement | [Five-save controls](checkpoint-verification.md#five-save-studies) reduced Parquet peak increments by about 8% on one update and 7.5% on eight. Other [split trials](recovery.md#five-saves-after-direct-import) increased peak. | Retain standalone backups. The 30% target applies to replacing them. Current checkpoint timing cannot qualify a replacement. |
 | SC-003, SC-005, SC-007–009 | The [same-build review](validation.md#phase-16-reassessment-of-t022) left 12 of 24 metrics inconclusive. The three automatic trials differ in work and duration. | T022/T274 and T275 still lack calibration in both run orders, live growth, equal work, rate bounds and comparable mature tails. Historical lookup latency remains diagnostic. Keep controls for these decisions. |
 | SC-010 and SC-012 | [Synthetic count trials](validation.md#held-out-synthetic-counts) and [retention checks](live.md#terminal-attempts-and-diagnostics) cover local behavior. | Keep exact counts by default and report optional diagnostics separately. Trials confer no approval for a precision or retention change. |

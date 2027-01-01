@@ -207,18 +207,6 @@ def recover(folder, pins, settings, *, commits, record, progress=True):
             raise ValueError("restored publication differs from control")
         report["copies"] = _reopen(catalog, destination, pins)
         record(report)
-
-        # Relocate the complete retained predecessor. No missing files
-        # may be supplied by the rehearsal or by the original publication.
-        retained_root = destination/"history"/"epoch-0"
-        assets = preview["rollback"]["assets"]
-        if any((retained_root/key).samefile(source/key) for key in assets):
-            raise ValueError("dependent rollback files")
-        rollback = retained_root.rename(root/"rollback")
-        with migration._read(rollback) as restored:
-            if restored.assets != assets:
-                raise ValueError("changed rollback image")
-        report["rollback"] = True
     report.update(completed=True, seconds=time.monotonic()-start)
     record(report)
     return report

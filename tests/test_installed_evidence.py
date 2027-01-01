@@ -592,8 +592,6 @@ def test_independent_shards_after_relocation_and_fallback(catalog, tmp_path, mon
     with migration.CurrentArchive(old.catalog, moved) as session:
         assert session.points.head == repaired and list(session.points.evidence.records()) == records
     assert inventory(rollback) == before
-    with migration._read(rollback) as source:
-        compare(original, capture(source))
 
 
 def test_interrupted_install_rechecks_cold_groups(stopped_publication, tmp_path):

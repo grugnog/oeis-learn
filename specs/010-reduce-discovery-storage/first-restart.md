@@ -7,8 +7,8 @@
 The [first restart](checkpoint-investigation.md#starting-evidence) passed.
 The trial copied one intact generation. It checked the rollback inventory
 in place but omitted that tree from the copy. It cannot test independent
-fallback, reopening the detached rollback, peak allocation through the
-production save or sustained growth. See the [remaining recovery evidence](results.md#recovery-and-cleanup-boundary).
+fallback, peak allocation through the production save or sustained
+growth. The operator retired the separate format-6 restore check. See the [remaining recovery evidence](results.md#recovery-and-cleanup-boundary).
 
 For reproduction, use this check **only after separate approval and successful installation** at
 `$WORK/new`, followed by permission for this short training exercise. Keep the

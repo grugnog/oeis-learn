@@ -304,7 +304,7 @@ def _comparison(output, root, state, catalog, size, held_out, rehearsal=False):
             _write(report, result)
 
         save_recovery({})
-        print(f"{largest} | private interruption, reserve, resume, recovery and rollback", flush=True)
+        print(f"{largest} | private interruption, reserve, resume and independent recovery", flush=True)
         case = result["cases"][largest]
         folder = root/str(cuts[largest]["events"])
         commits = case["arms"]["parquet"]["migration"]["commits"]

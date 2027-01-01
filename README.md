@@ -609,7 +609,10 @@ Do not chain conversions through an intermediate archive.
 The [completed checker study](specs/010-reduce-discovery-storage/quickstart.md#workstation-checker-study)
 selected four workers for the original workstation. Keep the pinned
 checkout and installation for that run. The private restart trial uses a
-separate copy and does not require another conversion.
+separate copy and does not require another conversion. The
+[stopped directory exchange](specs/010-reduce-discovery-storage/quickstart.md#use-the-default-state-directory)
+puts the approved run at `~/oeis-state` and preserves the entire original
+at the former installation path. Keep both directories.
 
 A blocked scan may list optional legacy loop probes. Inspect the waiting
 and dispatched counts. If you choose to retire **only** the authenticated

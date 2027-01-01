@@ -332,8 +332,48 @@ learner, optimizer, RNG, training draws and the *next* deterministic update.
 Both paths agreed. Generation 1 replay, scoring and canonical weight
 digests survived retirement. The weights-only file has a different name
 and file hash from the optimizer bundle. Check each physical digest against
-its own file. The detached rollback tree reopened as format 6 and matched
-the approved asset list and original inventory.
+its own file. The earlier detached format-6 check matched the approved
+asset list. Current tests check byte preservation without reopening it.
+
+### What independent recovery has already covered
+
+The workstation completed **two independent fault rehearsals** on
+18,122-event cuts. The [earlier run](results.md#phase-17--layout-selection-from-the-third-workstation-cut)
+used 35 shards, committed 8,960 events and resumed 9,162. The
+[checker run](cleanup.md#phase-26-preparation) used nine shards,
+committed 9,216 and resumed 8,906. Each hid one Parquet shard of
+each replica in turn, restored generations 2 and 1, compared the
+ordered roots and continuation, verified evidence, and reopened
+the isolated format-6 cut. The first review ZIP has SHA-256
+`651ab5fc0ef8e2bdb4d20706bf0ac19af364792e118d83b944c51507df942511`.
+
+Six successful reports started from the same **29,970,545-event**
+generation 1. The first, synchronous, fixed-worker and three automatic
+trials reopened generations 2, 6, 7, 5, 5 and 5. Count each shutdown
+once, excluding its duplicate per-write timing. The 23 observations
+for `verify_fallback` or its background equivalent measured the
+retained predecessor check during publication. Those checks ran with
+both saves present. None of these reports establishes what happens on
+a full-size restart after the latest save disappears.
+
+The [optional exercise](quickstart.md#optional-full-size-loss-exercise)
+converts the remaining question into a controlled comparison. After a
+real update per save through generation 3, each disposable home receives
+the portable inputs under `oeis-state`. Withhold the other save's work
+image, learner and **all** its Parquet shards. Preserve markers and the
+generation watermark. Require the intended survivor, the precise rejection
+on fallback, and the reviewed imported prefix. Repeat the lost update
+on the fallback. Each branch publishes 4 from its actual parent. Reopen
+each in a fresh process, compare ordered support receipts, learning RNG,
+weights and counters, and recheck the original generation's score and
+one complete entry's replay. The workload measures recovery only.
+
+A fresh-process CPU rehearsal passed this sequence on a five-event
+installation with four replay receipts. The directory exchange and its
+inverse preserved the original and installed inventories. The standalone
+CLI also exchanged a copied 640-event fixture, rejected a repeat in
+the same direction and restored both original paths. No workstation
+directory was changed by the local tests.
 
 ### Five-save studies
 

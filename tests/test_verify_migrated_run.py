@@ -458,3 +458,58 @@ def test_final_sample_and_sampler_error_hold_success(protected, monkeypatch):
     with pytest.raises(RuntimeError, match="sampler"):
         with restart.monitor(protected, {}):
             assert done.wait(10)
+
+
+def test_swap_keeps_the_stopped_default_and_original_reversible(protected, monkeypatch):
+    from scripts import swap_migrated_run as swap
+
+    home = protected.parent
+    default = home/"oeis-state"
+    (home/"old").rename(default)
+    monkeypatch.setenv("HOME", str(home))
+    original_bindings = restart.bindings
+
+    def relocated(path, *, installed=None):
+        request, approval, floors = original_bindings(path)
+        assert installed == (default if (default/"installation.json").exists() else None)
+        return dict(request, paths=[str(default), *request["paths"][1:]]), approval, floors
+
+    monkeypatch.setattr(restart, "bindings", relocated)
+    new = protected/"new"
+    original, installed = default.stat().st_ino, new.stat().st_ino
+    monkeypatch.setattr(swap, "review", lambda *_: None)
+    with restart.lock(default/"writer.lock", shared=False), pytest.raises(BlockingIOError):
+        swap.exchange(protected)
+    assert default.stat().st_ino == original
+    guarded = swap.atomic
+    def inspect(old, other):
+        for path in (protected/"operator.lock", default/"writer.lock", new/"publisher.lock"):
+            with pytest.raises(BlockingIOError), restart.lock(path, shared=False):
+                pytest.fail("lost writer exclusion before the swap")
+        guarded(old, other)
+
+    monkeypatch.setattr(swap, "atomic", inspect)
+    swap.exchange(protected)
+    assert default.stat().st_ino == installed and new.stat().st_ino == original
+    assert (default/"installation.json").exists() and (new/"archive.sqlite").exists()
+    with pytest.raises(ValueError):
+        swap.exchange(protected)
+    with restart.protected(protected, home, exchanged=True) as (active, *_):
+        assert active == default
+    (default/".scratch").mkdir()
+    with pytest.raises(ValueError):
+        swap.exchange(protected, undo=True)
+    (default/".scratch").rmdir()
+    monkeypatch.setattr(swap, "atomic", guarded)
+    swap.exchange(protected, undo=True)
+    assert default.stat().st_ino == original and new.stat().st_ino == installed
+
+
+def test_swap_refuses_unrelated_home(protected, monkeypatch):
+    from scripts import swap_migrated_run as swap
+
+    monkeypatch.setenv("HOME", str(protected.parent))
+    (protected.parent/"oeis-state").mkdir()
+    monkeypatch.setattr(swap, "atomic", lambda *_: pytest.fail("unrelated swap"))
+    with pytest.raises(ValueError, match="default"):
+        swap.exchange(protected)

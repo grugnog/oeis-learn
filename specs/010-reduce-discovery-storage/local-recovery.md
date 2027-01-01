@@ -14,7 +14,7 @@ the Python build fingerprint. The installed generation remains bound to its orig
 | Can we collect one review without starting the importer again? | Yes. The [external review](migration-review.md) is complete. | Incomplete preparation, different inputs, missing work or conflicting receipts require investigation. Preserve the workspace. |
 | Where does the time go on a save? | The [three full-size private runs](checkpoint-verification.md) separate capture and settlement from background checks. | Matched work and mature tails remain open. |
 | What else has to fit? | [Rebase the remaining disk forecast](migration-review.md#disk-arithmetic) on measured files and current free space per device. | Measured peak through restore, rotation and maintenance, device reserves and actual growth. No finite training horizon follows from one stage. |
-| Can the installed learner train and restart? | Yes, on both CPU and private workstation copies. | [Independent recovery and rollback at full size](results.md#recovery-and-cleanup-boundary) remain open. |
+| Can the installed learner train and restart? | Yes, on both CPU and private workstation copies. | [Coverage and remaining full-size fault case](results.md#recovery-and-cleanup-boundary). |
 | Can the implementation be split safely? | Both readers passed the [compatibility checks](#separation-and-compatibility). | Defer the rest of the changes that depend on final format selection and installation. |
 | Can we release? | [Decisions remain open](#remaining-decisions). | Require the applicable evidence and explicit operator decisions. |
 
@@ -335,8 +335,8 @@ run, threshold waiver, production switch or extra conversion is authorized.
    incremental saving over five saves and all safety and cost checks.
    Retire rejected experimental paths, finish the module split and update
    operational defaults and rollback documentation only when the decisions
-   they depend on are settled. Recheck the selected tree and its producer
-   reader before cutover. Rollback loses any learning after cutover.
+   they depend on are settled. Check the selected tree and preserve the original
+   files and producer revision. Rollback loses any learning after cutover.
 
 ## Local verification
 

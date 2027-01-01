@@ -5,8 +5,8 @@
 The generation-48 [workstation study](convergence-migration.md#workstation-evidence-and-operator-choice),
 guarded preparation, installation and [first restart](first-restart.md)
 are complete. Keep the launcher, checkout, driver files, image and input
-paths at `fde6f6ad` for the existing installation. Retain the preflight
-review, [external review](migration-review.md) and rollback files.
+paths at `fde6f6ad` until the [explicit directory exchange](#use-the-default-state-directory).
+Retain the preflight review, [external review](migration-review.md) and rollback files.
 Keep training stopped. The synchronous and fixed-worker trials and all
 [three automatic trials](checkpoint-verification.md) passed. Retain their
 reports and logs. No repeat conversion or checkpoint trial is due.
@@ -205,12 +205,79 @@ and inspect its current head. A hard kill can preclude a status update.
    Switching a training process to the new installation remains separate.
    Verify any proposed runtime can open the shards first. This branch's
    `storage-comparison` and `runtime` targets both inherit PyArrow 27
-   from `workstation`. Keep the pinned migration image and verify the
-   independent backup and old reader before cutover. After new learning
-   starts, rollback cannot merge those later updates.
+   from `workstation`. Keep the pinned migration image, verify the independent
+   backup and record the old reader revision before cutover. After new
+   learning starts, rollback cannot merge those later updates.
 4. With separate authorization after installation, the [first restart
    check](first-restart.md) can exercise the pinned build on a disposable
    copy. Leave the installed generation idle and keep the original intact.
+
+### Use the default state directory
+
+The installed generation and the format-6 original can **exchange
+directories while stopped**. This is independent of another fault trial,
+release acceptance and training authorization. Leave the pinned checkout
+alone. From a clean checkout of `010-phase-24-local`, use
+
+```bash
+work="${OEIS_STORAGE_ROOT:-$HOME}/oeis-migration.ZWnrAr8O"
+python3 -B scripts/swap_migrated_run.py --to-default "$work"
+```
+
+The command checks the operator's pinned paths and migration approval,
+the reviewed installation identity, generation 1, its file inventory and
+shard lengths. It holds the operator and writer locks through one Linux
+`RENAME_EXCHANGE` and syncs both parent directories. Expect seconds for
+the directory walks. There is no file copy, full data scan or training
+launch. A busy save, different original path, different filesystem or
+unsupported atomic exchange stops the operation. If interrupted, inspect
+which directory has `installation.json` before taking another action.
+
+| Path after exchange | Contents |
+| --- | --- |
+| `~/oeis-state` | Entire migrated installation, including prompts, recovery, history and the retained predecessor |
+| `$work/new` | Entire original format-6 run. Preserve this directory even though its name says `new`. |
+
+The approval, stage and receipts remain in the migration workspace. Older
+migration tools expect their original paths. Do not retry apply or clean
+the workspace. Only before starting the new trainer, the reverse command
+is `python3 -B scripts/swap_migrated_run.py --undo-before-training "$work"`.
+It requires the same stopped first publication. It does not read old
+models or merge learning. Preserve the catalog and independent backup.
+The original reader is recoverable from [the producing commit](https://github.com/grugnog/oeis-learn/tree/18b930e41ef9556022f1a16e3e7dde026abc126b).
+
+For a later training launch, unset any stale `OEIS_RUN` override and
+use the catalog path printed by the command for `OEIS_CATALOG`. The
+old managed launch file belongs to the original state. Use the reviewed
+current-format trainer from a separate checkout.
+
+### Optional full-size loss exercise
+
+For additional assurance, run this once **before training**, on either
+side of the exchange. Use the same workspace and keep both runs stopped.
+
+```bash
+python3 -B scripts/checkpoint_recovery.py --approved-copy "$work"
+```
+
+The script checks the migration locks, protected inputs and reviewed audit,
+and uses the existing installer to prepare a private copy. The [trial
+image](recovery-inputs.json) can be rebuilt at its pinned commit if
+missing. Only the copy step sees the installation, read-only. The
+candidate containers receive the catalog read-only and their own private
+volume. They cannot access the migration stage or another branch's files.
+The command skips the producer restore, discovery benchmark and profile.
+
+Expect roughly **1½–2½ hours** if the images are present. Five opens at
+roughly 350–460 seconds and four saves at roughly 500–800 seconds account
+for about 60–92 minutes before copies, reconstruction and two offline
+reads. Disk contention can extend this estimate. The last pre-copy
+budget was about 315 GiB plus a 144 GiB reserve. The command recalculates
+the estimate, watches free space and reports progress every minute.
+It removes private copies on normal exit or a handled failure. Keep the
+printed `oeis-recovery.*/recovery.json` and console output for review.
+Only `status=complete` and `phase=verified` record a pass. A repeat starts
+from the protected installation again.
 
 ### Rehearse on the stopped workstation
 

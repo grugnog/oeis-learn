@@ -56,21 +56,21 @@ def lock(path, *, shared):
         fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         if not os.path.samestat(os.fstat(fd), path.lstat()) or stamp(path) != before:
             raise ValueError("lock changed")
-        yield
+        yield fd
         if stamp(path) != before:
             raise ValueError("lock changed")
     finally:
         os.close(fd)
 
 
-def bindings(work):
+def bindings(work, *, installed=None):
     # Reuse the reader for this pinned format. The image needs no new imports.
     if __package__:
         from . import collect_migration as reader
     else:
         import collect_migration as reader
     pins = reader.load_pins(work)
-    marker = reader.validate_marker(reader.read(work/"new/migration.json", reader.MARKER_LIMIT), pins)
+    marker = reader.validate_marker(reader.read((installed or work/"new")/"migration.json", reader.MARKER_LIMIT), pins)
     floors = reader.load_floors(work, pins, marker)
     return pins["request"], marker, floors
 
@@ -106,31 +106,46 @@ def input_files(old, catalog):
 
 
 @contextmanager
-def protected(work, parent):
-    new = work/"new"
+def protected(work, parent, *, exchanged=False, retain=None):
+    new = Path.home()/"oeis-state" if exchanged else work/"new"
+
+    def bound():
+        return bindings(work, installed=new) if exchanged else bindings(work)
+
     for path in (work, parent, new, new/"recovery"):
         directory(path)
     if work.stat().st_uid != os.getuid() or work.stat().st_mode & 0o077:
         raise ValueError("expected a private operator workspace")
     with ExitStack() as locks:
+        def acquire(path, shared):
+            fd = locks.enter_context(lock(path, shared=shared))
+            if retain is not None:
+                # Keep the same flock past the final pathname recheck until
+                # the operator's atomic directory exchange has finished.
+                retain.callback(os.close, os.dup(fd))
+
         for path, shared in ((work/"operator.lock", False), (new/"publisher.lock", True),
                              (new, False), (new/"recovery", True)):
-            locks.enter_context(lock(path, shared=shared))
+            acquire(path, shared)
         install = json.loads(read(new/"installation.json"))
-        request, marker, floors = bindings(work)
+        request, marker, floors = bound()
         # Installation already required operator approval. Bind the private copy
         # to that same migration under lock, including across the container handoff.
         if install.get("approval") != marker["digest"]:
             raise ValueError("installation and migration receipts disagree")
         old, catalog, pinned = map(Path, request["paths"])
-        for source in (work, old, catalog):
+        if exchanged:
+            if old != new:
+                raise ValueError("installation was not exchanged with the default state")
+            old = work/"new"
+        for source in (work, old, new, catalog):
             directory(source)
             if parent.is_relative_to(source):
                 raise ValueError("choose an output volume outside all inputs")
         if (pinned != work or marker["pending"]["blockers"]
                 or old.is_relative_to(catalog) or catalog.is_relative_to(old)):
             raise ValueError("wrong workspace or blocked installation")
-        locks.enter_context(lock(old/"writer.lock", shared=True))
+        acquire(old/"writer.lock", True)
         if (os.path.lexists(old/"switch.pending") or os.path.lexists(work/".new.migrating")
                 or any(os.path.lexists(new / name) for name in ("launch.json", "launch.json.lock", "records",
                                                                 "switch.pending", "archive.sqlite", "progress",
@@ -150,7 +165,7 @@ def protected(work, parent):
             raise ValueError("negative operator reserve")
         reserve = max(floors.get(str(parent.stat().st_dev), 0), requested)
         yield new, catalog, request, reserve, marker["digest"]
-        if before != (inventory(new), input_files(old, catalog)) or bindings(work) != (request, marker, floors):
+        if before != (inventory(new), input_files(old, catalog)) or bound() != (request, marker, floors):
             raise ValueError("protected inputs changed")
 
 
@@ -200,10 +215,10 @@ def check_space(root, remaining, reserve, files=0):
         raise ValueError("insufficient space or inodes during restart")
 
 
-def before_write(root, space, generation, saves):
+def before_write(root, space, generation, saves, *, state=None):
     """Re-price future copies from the live file and WAL after each training interval."""
     initial = space["image_bytes"]
-    db = root/"state/current.sqlite"
+    db = (state or root/"state")/"current.sqlite"
     size = sum(p.stat().st_size for p in (db, db.with_name("current.sqlite-wal")) if p.exists())
     image = max(initial, size)
     # Outstanding saves can each retain an original and a pack. The first
@@ -231,7 +246,7 @@ def inspect_image(image, revision):
         raise ValueError("local image differs from pinned migration image")
 
 
-def container(trial, catalog, revision, image, script, *, device, installed=None, overlap=False):
+def container(trial, catalog, revision, image, script, *, device, installed=None, overlap=False, recovery=None):
     cmd = ["podman", "--runtime=crun", "run", "--rm", "--init", "--pull=never", "--network=none",
            "--read-only", "--userns=keep-id", "--workdir", "/opt/oeis-learn"]
     if device == "hip":
@@ -241,7 +256,8 @@ def container(trial, catalog, revision, image, script, *, device, installed=None
         cmd.extend(["--group-add=keep-groups", "--device", "/dev/kfd", "--device", render])
     elif device != "cpu":
         raise ValueError("unknown restart device")
-    for setting in ("TMPDIR=/trial/tmp", "SQLITE_TMPDIR=/trial/tmp", "HOME=/trial/tmp", "PYTHONHASHSEED=0",
+    home = "/trial/home" if recovery in ("survive", "reopen") else "/trial/tmp"
+    for setting in ("TMPDIR=/trial/tmp", "SQLITE_TMPDIR=/trial/tmp", f"HOME={home}", "PYTHONHASHSEED=0",
                     "OMP_NUM_THREADS=1", "MKL_NUM_THREADS=1", "OPENBLAS_NUM_THREADS=1", "RAYON_NUM_THREADS=1",
                     "PYTHONDONTWRITEBYTECODE=1", "OEIS_PHASE_TIMING=summary",
                     f"OEIS_CODE_REVISION={revision}", f"OEIS_IMAGE_DIGEST=sha256:{image}"):
@@ -256,10 +272,18 @@ def container(trial, catalog, revision, image, script, *, device, installed=None
         mounts.append((script.with_name("checkpoint_overlap.py"), "/opt/oeis-learn/checkpoint_overlap.py"))
         if device == "hip":
             cmd.extend(["-e", f"OEIS_RENDER_NODE={render}"])
+    if recovery is not None:
+        if installed is not None or overlap or recovery not in ("seed", "survive", "reopen"):
+            raise ValueError("recovery checks require a detached copy")
+        for name in ("checkpoint_recovery.py", "checkpoint_overlap.py"):
+            mounts.append((script.with_name(name), "/opt/oeis-learn/"+name))
     for source, dest in mounts:
         if any(ch in str(source) for ch in ',"\n\r'):
             raise ValueError("invalid mount path")
         cmd.extend(["--mount", f"type=bind,src={source},dst={dest}" + ("" if dest == "/trial" else ",readonly")])
+    if recovery is not None:
+        return [*cmd, "--entrypoint", "python3", image, "-u", "-B", "-c",
+                "import checkpoint_recovery as r, sys; r.guest(sys.argv[1])", recovery]
     action = "prepare" if installed is not None else "exercise"
     return [*cmd, "--entrypoint", "python3", image, "-u", "-B", "-c",
             f"import verify_migrated_run as v; v.{action}()"]
@@ -830,10 +854,11 @@ def check_space_report(space, new, initial):
         raise ValueError("unbound or incomplete restart report")
 
 
-def open_run(root, catalog, device, *, generation, production=False):
+def open_run(root, catalog, device, *, generation, production=False, state=None):
     from oeis_learn import migration
     from oeis_learn.run import Run
-    report = json.loads(read(root/"state/migration.json", 64 << 20))
+    state = state or root/"state"
+    report = json.loads(read(state/"migration.json", 64 << 20))
 
     class CheckedRun(Run):
         def start_workers(self, bundle, summary, pending, stopped, recovered):
@@ -850,7 +875,7 @@ def open_run(root, catalog, device, *, generation, production=False):
     # normal attempt retention. The earlier diagnostic has a single worker per lane.
     options = (dict(auto_workers=True) if production else
                dict(fast_workers=1, solver_workers=1, check_workers=1, maintenance="off", attempt_sample_hours=0))
-    return CheckedRun(catalog, root/"state", device, proposal_batch_size=64, training_batch_size=32, **options)
+    return CheckedRun(catalog, state, device, proposal_batch_size=64, training_batch_size=32, **options)
 
 
 def candidate_build(pins):

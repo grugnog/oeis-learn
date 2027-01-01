@@ -337,7 +337,9 @@ from before the change and compare all search and training decisions.
 - **FR-005** Convert a stopped format-6 save directly into a new Spec 010
   destination. Require authenticated restart of an interrupted preview,
   explicit approval, installation without rebuilding, independent restore
-  and rollback to the untouched source and its producing version. Reject
+  and a route back to the untouched source using its producing Git revision.
+  Preserve the data and catalog. A format-6 training restore rehearsal and
+  an installed predecessor runtime are unnecessary. Reject
   incompatible sources, stages and approvals before doing expensive work.
 - **FR-006** A visible miss can be inferred only inside a proven completed
   domain with identical immutable inputs and rules. Preserve survivors, gaps,
