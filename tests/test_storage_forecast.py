@@ -14,7 +14,7 @@ from scripts import storage_forecast
 
 def matched():
     estimate = dict(source=dict(run_id="r", generation=5, checkpoint_digest="1"*64),
-                    build="a", policy="p", target_revision="c", layout="sqlite",
+                    build="a", policy="p", target_revision="c", layout="parquet",
                     requested_storage=dict(rows=128, shard_groups=8), sample=dict(events=1000),
                     volumes={"data": dict(roles=["work"], free=5000, reserve=100),
                              "logs": dict(roles=["stage"], free=6000, reserve=200)})
@@ -29,7 +29,7 @@ def matched():
     def cut(i):
         def device(free):
             return dict(free=free-100*i, allocated=100*i, categories={"discovery": {"allocated": 100*i}})
-        return dict(source=inputs["pins"]["source"], run="r", policy="p", build="a", catalog="c", layout="sqlite",
+        return dict(source=inputs["pins"]["source"], run="r", policy="p", build="a", catalog="c", layout="parquet",
                     mix="ordinary", phase="retired", vanished=0, end_ns=i*3600*10**9,
                     volumes={"data": device(4000), "logs": device(3500)},
                     work=dict(events=i*1000, saves=i, active_seconds=i*3600))
@@ -66,6 +66,7 @@ def test_incomplete_or_unmatched_forecasts_keep_review_open():
                    lambda i: i["training"]["cuts"][1]["volumes"]["logs"].pop("free"),
                    lambda i: i["training"]["bursts"][0].pop("logs"),
                    lambda i: i["training"]["peaks"].clear(),
+                   lambda i: i["training"]["cuts"][1].update(layout="sqlite"),
                    lambda i: i["pins"].update(generation=6),
                    lambda i: i["pins"]["storage"].update(rows=64)):
         bad = deepcopy(inputs)
@@ -112,8 +113,14 @@ def test_operator_progress_rechecks_prefix_budget_and_mix(tmp_path, monkeypatch,
 
 def test_stopped_estimate_cli_and_staged_progress(tmp_path, stopped_publication, monkeypatch, capsys):
     old = stopped_publication
-    options = dict(stage=tmp_path/"stage", layout="sqlite")
+    pytest.importorskip("pyarrow.parquet")
+    options = dict(stage=tmp_path/"stage", layout="parquet", rows=128, shard_groups=8)
     estimate = migration.migrate(old.state, old.catalog, tmp_path/"new", estimate=True, **options)
+    assert estimate["layout"] == "parquet"
+    assert estimate["requested_storage"].items() >= dict(layout="parquet", rows=128, shard_groups=8).items()
+    local = estimate["volumes"][str(tmp_path.stat().st_dev)]
+    assert {"work", "stage"} <= set(local["roles"])
+    assert not options["stage"].exists() and not (tmp_path/"new").exists()
     base = tmp_path/"estimate.json"
     base.write_text(json.dumps(estimate))
     monkeypatch.setattr(sys, "argv", ["storage_forecast", str(base), "--template"])

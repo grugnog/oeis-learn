@@ -98,6 +98,7 @@ def test_exact_generation_to_disposable_observer_is_bound_to_approved_cut(catalo
     import shutil
     from fixtures.storage_oracle import observer_cut
     from fixtures.storage_variety import LEGACY
+    from oeis_learn.evidence import score_model
     from oeis_learn.novelty import verify_templates
     from oeis_learn.run import Run
     from oeis_learn.tested import encode
@@ -112,6 +113,7 @@ def test_exact_generation_to_disposable_observer_is_bound_to_approved_cut(catalo
     period = exact["template_period"]
     marker = dict(generation=1, period=period, method="hll-v1", count=len(keys), digest=exact["template_digest"])
     approval = sha256(encode(marker)).digest()
+    original_score = score_model(source, 1)
     shutil.copytree(source, stage)
 
     def transition(run, decision):
@@ -134,6 +136,7 @@ def test_exact_generation_to_disposable_observer_is_bound_to_approved_cut(catalo
     with Run(root, stage, "cpu") as run:
         with pytest.raises(ValueError, match="unapproved"):
             transition(run, None)
+        assert run.novelty.snapshot() == exact
         transition(run, approval)
         run.novelty.record_template(keys[0])
     with Run(root, stage, "cpu") as resumed:
@@ -142,6 +145,8 @@ def test_exact_generation_to_disposable_observer_is_bound_to_approved_cut(catalo
         resumed.novelty.record_template("2"*64)
     with closing(Run(root, stage, "cpu")) as resumed:
         observer_cut(resumed.archive.points, 3, [*keys, "2"*64], method="estimated", period=period)
+    assert score_model(stage, 1)["score"] == original_score["score"]
+    assert score_model(source, 1) == original_score
     with closing(Run(root, source, "cpu")) as rollback:
         assert rollback.archive.generation == 1 and rollback.novelty.snapshot() == exact
         observer_cut(rollback.archive.points, 1, keys, method="exact", period=period)

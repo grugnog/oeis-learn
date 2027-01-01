@@ -35,7 +35,9 @@ def test_only_the_producing_build_can_apply_but_readers_can_relocate(stopped_pub
     old = stopped_publication
     stage, destination = tmp_path / "stage", tmp_path / "installed"
     args = old.state, old.catalog, destination
-    preview = migration.migrate(*args, stage=stage, layout="sqlite")
+    pytest.importorskip("pyarrow.parquet")
+    source = inventory(old.state)
+    preview = migration.migrate(*args, stage=stage, layout="parquet", rows=128, shard_groups=8)
     sealed = inventory(stage)
     digest = migration.matching._digest
 
@@ -47,6 +49,12 @@ def test_only_the_producing_build_can_apply_but_readers_can_relocate(stopped_pub
         with pytest.raises(ValueError, match="incompatible migration build"):
             migration.migrate(*args, preview["digest"], stage=stage)
     assert not destination.exists() and inventory(stage) == sealed
+    assert inventory(old.state) == source
+    for settings in (dict(layout="inline"), dict(layout="shared"), dict(layout="sqlite"), dict(rows=64),
+                     dict(shard_groups=2)):
+        with pytest.raises(ValueError, match="layout"):
+            migration.migrate(*args, preview["digest"], stage=stage, **settings)
+        assert inventory(old.state) == source and inventory(stage) == sealed and not destination.exists()
     applied = migration.migrate(*args, preview["digest"], stage=stage)
     assert applied["reconciled"] == preview["expected"]
     moved = destination.rename(tmp_path / "portable")

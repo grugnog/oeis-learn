@@ -485,10 +485,15 @@ def test_damaged_layout_is_rejected_at_open(tmp_path, change):
     with closing(_native.Store(path)) as db:
         db.initialize_work()
         compact.enable_live_trial(db, receipts=True)
+        assert submit(db, [request(70)]) == [True]
         db.execute(change)
+        receipts = db.execute("SELECT id,digest FROM proposals_seen").fetchall()
+        schema = db.execute("SELECT name,sql FROM sqlite_schema ORDER BY name").fetchall()
     with closing(_native.Store(path)) as db:
         with pytest.raises(ValueError, match="layout"):
             db.initialize_work()
+        assert db.execute("SELECT name,sql FROM sqlite_schema ORDER BY name").fetchall() == schema
+        assert db.execute("SELECT id,digest FROM proposals_seen").fetchall() == receipts
 
 
 def test_terminal_receipt_never_needs_an_example_or_relaxes_old_retries(tmp_path):

@@ -147,7 +147,9 @@ def test_workstation_census_preserves_uncertainty_across_geometry_and_skew():
     assert many_keys["bytes"]["template_keys"] > operator["bytes"]["template_keys"]
 
 
-def test_compact_estimate_routes_scratch_and_only_fails_on_definite_shortage(stopped_publication, tmp_path):
+@pytest.mark.parametrize("rows,shard_groups,counts", [(2, 2, (3, 2)), (128, 8, (1, 1))])
+def test_compact_estimate_routes_scratch_and_only_fails_on_definite_shortage(
+        stopped_publication, tmp_path, rows, shard_groups, counts):
     old = stopped_publication
     with migration._read(old.state) as source:
         guard = capacity.guard_for(old.state, old.catalog, tmp_path/"new", tmp_path/"stage")
@@ -157,11 +159,12 @@ def test_compact_estimate_routes_scratch_and_only_fails_on_definite_shortage(sto
             guard.volumes[role] = dict(guard.volumes[disk], roles=[role])
             guard.paths[role] = tmp_path
         guard.volumes[disk]["initial_free"] = guard.volumes[disk]["reserve"] + 1
-        report = capacity.assess(source, old.catalog, guard, staged=True, layout="parquet", rows=2, shard_groups=2)
+        report = capacity.assess(source, old.catalog, guard, staged=True, layout="parquet",
+                                 rows=rows, shard_groups=shard_groups)
     assert report["conversion"] == report["next_save"] == "insufficient"
     assert report["volumes"]["temp"]["conversion"] == "unknown"
     case = report["scenarios"]["central"]
-    assert (case["groups"], case["shards"]) == (3, 2)
+    assert (case["groups"], case["shards"]) == counts
     assert report["volumes"]["python_temp"]["phases"]["central"]["restore"] == case["bytes"]["image"]
     assert report["volumes"]["temp"]["phases"]["central"]["index"] >= case["bytes"]["indexes"]
 
@@ -268,7 +271,8 @@ def test_pressure_and_cancellation(stopped_publication, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("length", [32, 5000])
-def test_held_out_peak_and_following_save(catalog, tmp_path, length):
+@pytest.mark.parametrize("layout", [None, "parquet"])
+def test_held_out_peak_and_following_save(catalog, tmp_path, length, layout):
     """Compare the device forecast to a real installation and its next save."""
     from concurrent.futures import ThreadPoolExecutor
     import shutil
@@ -283,7 +287,11 @@ def test_held_out_peak_and_following_save(catalog, tmp_path, length):
     work.mkdir()
     args = source.state, source.catalog, work / "new"
     stage = work / "preview"
-    forecast = migration.migrate(*args, stage=stage, estimate=True)
+    settings = dict(stage=stage)
+    if layout:
+        pytest.importorskip("pyarrow.parquet")
+        settings.update(layout=layout, rows=128, shard_groups=8)
+    forecast = migration.migrate(*args, **settings, estimate=True)
     observations, free, boundaries = [], [], []
     stop = Event()
 
@@ -305,7 +313,7 @@ def test_held_out_peak_and_following_save(catalog, tmp_path, length):
     pool = ThreadPoolExecutor(max_workers=1)
     reader = pool.submit(sample)
     try:
-        preview = migration.migrate(*args, stage=stage, workers=1)
+        preview = migration.migrate(*args, **settings, workers=1)
         stage_bytes = observe("sealed")
         applied = migration.migrate(*args, preview["digest"], stage=stage)
         assert applied["reconciled"] == preview["expected"]
@@ -330,7 +338,8 @@ def test_held_out_peak_and_following_save(catalog, tmp_path, length):
     assert peak <= max(observations) <= volume["next_save_bytes"]["upper"]
     extra_save_bytes = max(observations[first_save_sample:]) - boundaries[-2]["allocated"]
     assert 0 <= extra_save_bytes <= volume["next_save_bytes"]["upper"]
-    assert forecast["layout"] == "sqlite"
+    assert forecast["layout"] == (layout or "sqlite")
+    assert bool(list(stage.rglob("*.parquet"))) == (layout == "parquet")
     assert forecast["scenarios"]["upper"]["bytes"]["journal"] > 0
     assert [cut["phase"] for cut in boundaries] == [
         "before", "sealed", "verified_install", "trained", "retired"]

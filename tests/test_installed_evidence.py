@@ -630,10 +630,11 @@ def test_interrupted_install_rechecks_cold_groups(stopped_publication, tmp_path)
 
 
 def test_install_retry_requires_an_independent_rollback_copy(stopped_publication, tmp_path):
+    pytest.importorskip("pyarrow.parquet")
     old = stopped_publication
     destination, stage = tmp_path/"dest", tmp_path/"preview"
     args = old.state, old.catalog, destination
-    report = migration.migrate(*args, stage=stage, layout="sqlite")
+    report = migration.migrate(*args, stage=stage, layout="parquet", rows=128, shard_groups=8)
     migration.migrate(*args, report["digest"], stage=stage)
     retained = destination/"history/epoch-0/archive.sqlite"
     original = retained.rename(tmp_path/"independent")
