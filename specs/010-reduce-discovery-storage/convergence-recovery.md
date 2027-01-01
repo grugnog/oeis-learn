@@ -16,6 +16,7 @@ or installation. The candidate runs on its own copy.
 | `791c3c89` | [Fixed-worker series](checkpoint-overlap.md) recovered generation 7. Its 125 concurrent updates out of 143 and 938 seconds paused describe a different workload from the synchronous series. |
 | `47b5ddf7` | Automatic sizing worked in the CPU rehearsal. The [workstation attempt](checkpoint-costs.md#diagnosing-a-stopped-trial) stopped after 1,472 seconds before restart. The last 89 updates in 300 seconds and minimum 654.3 GiB free do not identify the cause. |
 | `d1ac9a27` | Local diagnostic rehearsals. An injected evaluation exception tested reporting. It supplies no diagnosis of the workstation failure. |
+| `15faa4f5` | The next automatic run stopped on one [short catalog entry](checkpoint-costs.md#diagnosing-a-stopped-trial) while generation 2 was still pending. Use the corrected guard for the retry. |
 
 The [generation 48 census](convergence-migration.md#workstation-evidence-and-operator-choice)
 found 107 **waiting**, zero dispatched optional probes. Their retirement

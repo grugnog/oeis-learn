@@ -256,6 +256,40 @@ restart. Its original report cannot distinguish execution storage
 pressure, a catalog error or a worker failure. The sample duration
 alone does not establish a transport timeout.
 
+The next HIP attempt at `15faa4f5` stopped after 1,406 s. During
+generation 2 verification the report recorded one source error,
+no worker fault, no execution limit and 628.6 GiB free at the low
+point. The console identified a sequence with insufficient terms.
+Capture took 252.3 s and 99 updates completed in the following
+296.8 s. Verification was still pending. Preserve this as a failed
+attempt. It establishes neither a completed save nor a restart.
+
+The trial now separates `short_prompt_skips` from new source faults.
+The visible split needs at least one prompt term and one reserved term.
+Only an exact `insufficient terms` result for the same entry in the
+authenticated projection's unavailable set qualifies. A changed reason,
+a previously eligible entry, a missing file, a malformed record or an
+entire pass without a usable prompt still fails. Count each row, including
+when several arrive together. The local log identifies the unexpected
+fault even when an expected skip follows. The saved aggregate
+`source_errors` still includes every unusable row. The separate skip
+counter starts at zero on each open and is reconciled across capture,
+verification and settlement. It earns no training progress.
+
+At `5c8f0265` the six new short-entry tests first reproduced the
+failure or misleading last-row diagnosis on the prior implementation.
+All 124 focused CPU checks then passed. With the installed wheel, the
+Docker adapter completed three automatic-worker saves on the 640-event
+fixture, rotated both slots, shut down after five optimizer updates and
+reopened generation 5 for another update. The fixture inventory was
+unchanged. No complete update fell inside its short verification windows.
+
+The retry uses the same temporary checkout procedure above. The only
+package change for this fix is per-row accounting in `run.py`.
+The [reader fingerprint](reviewed-audit.json) was renewed after checking
+the earlier host reports. Native code, archived payloads, prefix checks,
+installation, audit identity and checkpoint format are unchanged.
+
 On a training stop the trial now prints a diagnostic before waiting for
 cleanup. The host reads `failure` into the failed report before deleting
 the private copy. Check `phase`, `generation`, `verification`,
@@ -410,4 +444,4 @@ error during generation 2 reached the host with its stage, exception
 class, source location and one completed batch. The report retained
 the failed status after scratch removal and excluded the private text.
 Both rehearsals left the original fixture unchanged. The injected error
-tests reporting only. The workstation cause remains unknown.
+tests reporting only. The earlier attempt at `47b5ddf7` lacked a diagnostic.

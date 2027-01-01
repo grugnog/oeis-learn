@@ -1650,8 +1650,11 @@ paged and streaming readers. Repeating it in every event decoder would
 duplicate the same proof. Diagnostic winner ordering remains unavailable
 without authenticated rows. The revised sustained runner records two
 pauses per deferred cut. T022/T274 still govern any release comparison.
-T503 needs the stopped workstation. The previous failed run has no
-specific cause, and the injected evaluation error only exercised reporting.
+T503 still needs a complete automatic run. The attempt at `47b5ddf7`
+lacked a diagnostic. At `15faa4f5` the guard counted a short catalog
+entry as a fault. The [correction](checkpoint-costs.md#diagnosing-a-stopped-trial)
+checks each entry against the pinned projection. The injected evaluation
+error only exercised reporting.
 
 ## Phase 32: Convergence
 
