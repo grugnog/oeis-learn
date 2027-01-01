@@ -87,8 +87,6 @@ def frozen_program(side):
 
 
 def replay_failures(path):
-    from . import _native
-
     guests, seen, mismatches = {}, set(), []
     reproduced = diagnostics = 0
     with zipfile.ZipFile(path) as archive:

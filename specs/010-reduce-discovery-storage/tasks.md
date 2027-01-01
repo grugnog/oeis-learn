@@ -1,7 +1,9 @@
 # Tasks — Reduce discovery storage
 
 **After the stopped directory exchange** · [Phase 26](#phase-26--cleanup-after-verified-installation)
-records the supported surface. The operator retired the format-6 opener
+records the supported surface. [Phase 37](#phase-37--final-review-of-current-storage-and-operations)
+covers recovery of sealed previews and the final PR review.
+The operator retired the format-6 opener
 and its workstation test. Historical tasks identify the files at the time
 of each study. See [the archive map](cleanup.md#retired-and-retained-components).
 The [open measurements](results.md#limits-of-the-decision) are evidence gaps
@@ -1819,6 +1821,6 @@ are independent of this work.
 - [X] T547 [P] [US4, US5] Test stopped storage reports against verified recovery dependencies, aliases and missing inputs. Share physical inventory and SQLite page attribution where equivalent, report unavailable pins honestly, include executions.sqlite under stopped-file guards and exercise the command paths. Keep inspection off training ticks.
 - [X] T548 [US4] Give captured checkpoint verification explicit inputs and outputs shared with synchronous saves. Keep mutable training state, marker publication and retirement with the coordinator. Exercise overlap, failure, replica independence and shutdown.
 - [X] T549 [US2, US6] Separate current activation orchestration from installation and history inspection. Remove obsolete options, unused state and redundant checks without weakening source locks, digest checks, stage identity, compatibility refusals or replay.
-- [ ] T550 [US3, US4] Move test-only convenience APIs and shared builders into fixtures. Split paired recovery and convergence suites by behavior, preserve negative and performance coverage, recheck fixture imports, test counts, worker isolation, marker selections and launcher references.
+- [X] T550 [US3, US4] Move test-only convenience APIs and shared builders into fixtures. Split paired recovery and convergence suites by behavior, preserve negative and performance coverage, recheck fixture imports, test counts, worker isolation, marker selections and launcher references.
 - [ ] T551 [US4, US5] Verify an earlier installed save, relocated readers and subsequent activation. Run installed wheel and CLI smoke checks, Rust workspace and PyO3 tests, CPU pytest including serial endurance, offline compilation and kernel interpreter. Recheck the complete branch diff and record validation, retained code and remaining limitations.
 - [ ] T552 [US5, US6] Refresh current operation and cleanup guidance. Commit and push the validated branch, then replace the stale PR description with the delivered architecture, actual cutover, validation and open measurements. Keep the original archive and matching producers intact.

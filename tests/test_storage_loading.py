@@ -1,14 +1,13 @@
 """Selective reads and independent source comparisons on installed-format shards."""
 
-from contextlib import closing, contextmanager
-import json
+from contextlib import closing
 from random import Random
 
 import pytest
 
 from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
+from fixtures.shards import staged_reader, expected_offers, assert_record
 from oeis_learn import _native, evidence_parquet, evidence_store as store, migration, publication
-from oeis_learn import migration_source
 from oeis_learn.tested import encode
 
 
@@ -129,45 +128,11 @@ def test_ten_thousand_same_entry_structures_keep_order_and_counted_point_reads(c
             view.donor(SHORT, keys[-1])
 
 
-@contextmanager
-def _staged(old, root, *, rows, shard_groups=2):
-    pytest.importorskip("pyarrow.parquet")
-    stage = root/"preview"
-    report = migration.migrate(old.state, old.catalog, root/"destination", stage=stage,
-                               rows=rows, shard_groups=shard_groups)
-    with (closing(_native.Store(stage/"work.sqlite")) as db,
-          store.Reader.embedded(db, stage/"shards", report["storage"]["inventory"], None) as reader):
-        yield reader
-
-
-def _expected(old):
-    # Read the producer's own tables before comparing the sealed archive.
-    # A shared mistake in the migration writer and reader must still fail.
-    with migration_source.read(old.state) as source:
-        rows = list(source.db.execute("""SELECT p.data,e.binding,v.entry,v.result,s.prompt
-            FROM fitted_proposals p JOIN fitted_evaluations e ON e.id=p.evaluation
-            JOIN recipient_verdicts v ON v.evaluation=e.id JOIN recipient_sources s ON v.entry=s.entry
-            ORDER BY v.rowid,p.rowid"""))
-    return [(json.loads(offer), json.loads(binding), entry, json.loads(check), json.loads(prompt))
-            for offer, binding, entry, check, prompt in rows]
-
-
-def _assert_record(record, expected):
-    offer, binding, entry, check, prompt = expected
-    key, data, decision = record[:3]
-    assert key[2] == entry
-    assert data["attempt"] == offer, "producer attempt"
-    assert data["history"] == offer["rewrite"] and data["binding"] == binding
-    assert data["prompt"] == prompt and data["origin"] == offer["origin"]
-    assert {k: data["qualification"][k] for k in check} == check
-    assert decision["status"] == "reusable" and decision["prefix"] == check["matched"] == 32
-
-
 def test_evidence_resolves_only_the_requested_row(stopped_publication, tmp_path, monkeypatch):
-    expected = _expected(stopped_publication)
-    with _staged(stopped_publication, tmp_path, rows=3) as reader:
+    expected = expected_offers(stopped_publication)
+    with staged_reader(stopped_publication, tmp_path, rows=3) as reader:
         for (record, guest, extra), old in zip(reader.envelopes(), expected, strict=True):
-            _assert_record(record, old)
+            assert_record(record, old)
             assert guest == bytes(_native.guest_bytes()) and extra == "{}"
         original = store._join
         decoded = []
@@ -186,7 +151,7 @@ def test_evidence_resolves_only_the_requested_row(stopped_publication, tmp_path,
         monkeypatch.setattr(store, "encode", measured)
         a, b = reader.page([2, 2])
         assert a == b and len(decoded) == len(canonical) == 1
-        _assert_record(a, expected[1])
+        assert_record(a, expected[1])
         reader.page([2])
         assert reader._guest.cache_info().hits >= 1
         with pytest.raises(ValueError, match="budget"):
@@ -196,8 +161,8 @@ def test_evidence_resolves_only_the_requested_row(stopped_publication, tmp_path,
 
 
 def test_review_resolves_only_its_original_and_decision(stopped_publication, tmp_path, monkeypatch):
-    reference = _expected(stopped_publication)
-    with _staged(stopped_publication, tmp_path, rows=3) as reader:
+    reference = expected_offers(stopped_publication)
+    with staged_reader(stopped_publication, tmp_path, rows=3) as reader:
         expected = [encode(record[:3]) for record in reader.records()]
         load = _native.read_evidence
         kinds = set()
@@ -208,7 +173,7 @@ def test_review_resolves_only_its_original_and_decision(stopped_publication, tmp
         monkeypatch.setattr(_native, "read_evidence", observe)
         for ordinal in (2, 1, 4, 3, 5, 1, 2):
             record = reader.audit(ordinal)
-            _assert_record(record, reference[ordinal-1])
+            assert_record(record, reference[ordinal-1])
             assert encode(record) == expected[ordinal-1]
             # Neither position strings nor nested metadata may leak caller mutations.
             record[1]["qualification"]["coverage"].clear()
@@ -253,7 +218,7 @@ def test_review_resolves_only_its_original_and_decision(stopped_publication, tmp
 
 def test_parquet_review_reuses_one_bounded_authenticated_projection(stopped_publication, tmp_path, monkeypatch):
     pq = pytest.importorskip("pyarrow.parquet")
-    with _staged(stopped_publication, tmp_path, rows=3) as reader:
+    with staged_reader(stopped_publication, tmp_path, rows=3) as reader:
         root = reader.root
         expected = [record[:3] for record in reader.records()]
         reads = []
@@ -319,8 +284,8 @@ def test_bad_location_and_oversized_block_never_resume(tmp_path, stopped_publica
 
 def test_shard_locations_and_bounded_reads(stopped_publication, tmp_path, monkeypatch):
     pq = pytest.importorskip("pyarrow.parquet")
-    expected = _expected(stopped_publication)
-    with _staged(stopped_publication, tmp_path, rows=1, shard_groups=3) as reader:
+    expected = expected_offers(stopped_publication)
+    with staged_reader(stopped_publication, tmp_path, rows=1, shard_groups=3) as reader:
         assert (reader.report["blocks"], reader.report["shards"]) == (5, 2)
         parts = sorted(reader.root.glob("*.parquet"))
         for part, groups in zip(parts, (3, 2), strict=True):
@@ -342,7 +307,7 @@ def test_shard_locations_and_bounded_reads(stopped_publication, tmp_path, monkey
         result = reader.page(order)
         assert reads == [1, 2]
         for record, ordinal in zip(result, order, strict=True):
-            _assert_record(record, expected[ordinal-1])
+            assert_record(record, expected[ordinal-1])
         assert result[0] == result[2]
         with pytest.raises(ValueError, match="budget"):
             reader.page(order, budget=sum(len(encode(row)) for row in result)-1)
@@ -356,8 +321,8 @@ def test_parquet_donor_reads_only_the_matching_selection(stopped_publication, tm
     pq = pytest.importorskip("pyarrow.parquet")
     from oeis_learn import retained
 
-    expected = _expected(stopped_publication)
-    with _staged(stopped_publication, tmp_path, rows=2) as reader:
+    expected = expected_offers(stopped_publication)
+    with staged_reader(stopped_publication, tmp_path, rows=2) as reader:
         records = list(reader.records())
         reads = []
         read = pq.ParquetFile.read_row_group
@@ -429,7 +394,7 @@ def test_parquet_donor_reads_only_the_matching_selection(stopped_publication, tm
 
 def test_donor_projection_budget_and_eviction(stopped_publication, tmp_path, monkeypatch):
     pq = pytest.importorskip("pyarrow.parquet")
-    with _staged(stopped_publication, tmp_path, rows=1, shard_groups=5) as reader:
+    with staged_reader(stopped_publication, tmp_path, rows=1, shard_groups=5) as reader:
         records = list(reader.records())
         reads = []
         read = pq.ParquetFile.read_row_group
@@ -471,7 +436,7 @@ def test_donor_projection_budget_and_eviction(stopped_publication, tmp_path, mon
 def test_parquet_donor_reuses_only_recent_unchanged_shards(stopped_publication, tmp_path, monkeypatch):
     pq = pytest.importorskip("pyarrow.parquet")
     monkeypatch.setattr(evidence_parquet, "OPEN_SHARDS", 2)
-    with _staged(stopped_publication, tmp_path, rows=1, shard_groups=1) as reader:
+    with staged_reader(stopped_publication, tmp_path, rows=1, shard_groups=1) as reader:
         root = reader.root
         records = list(reader.records())
         images = []

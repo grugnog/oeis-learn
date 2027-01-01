@@ -8,16 +8,10 @@ import pytest
 
 from fixtures.drivers import advance_check, drain_checks, open_groups
 from fixtures.catalog import CatalogEntry
-from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
+from fixtures.publication import EXPENSIVE, IDENTITY, LONG, SHORT, evaluated
 from oeis_learn import _native, attribution, evidence, matching, publication, qualification
 from fixtures.publication import create_history
 from oeis_learn.tested import TestedStore as Results
-
-EXPENSIVE = ("(program (local $b0 bigint) (local $c0 control) "
-             "(loop $c0 (to_control (select (lt $index (param.get p0)) (int 0) $index)) "
-             "(set $b0 (add (get $b0) (int 1)))) "
-             "(return (select (lt $index (param.get p0)) $index (get $b0))))")
-
 
 def group_for(root, tmp_path, entry, program=IDENTITY, assignment=()):
     path = tmp_path / "projection"

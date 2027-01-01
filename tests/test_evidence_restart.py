@@ -1,23 +1,21 @@
 """Small stopped cuts test private commit integrity before any more qualification."""
 
-from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from fixtures.shards import staged_reader, evidence_rows, evidence_writer
 from fixtures.storage_oracle import inventory
-from oeis_learn import _native, evidence_parquet, evidence_store as store, migration, migration_evidence
-from oeis_learn.evaluation import CurrentArchive
-from oeis_learn.evidence_scratch import Files
-from oeis_learn.migration_checks import Checker, _admit, _record, _serialized
-from oeis_learn.migration_io import Progress
+from oeis_learn import _native, evidence_parquet, evidence_store as store, migration
+from oeis_learn.migration_checks import Checker
 from oeis_learn.tested import encode
 
 
@@ -165,50 +163,14 @@ def test_restore_decision_digest_matches_original_hash():
         assert actual.hexdigest() == expected.hexdigest()
 
 
-def _rows(*guests):
-    for i, guest in enumerate(guests, 1):
-        data = dict(binding=dict(executable=dict(wasm=[0, 255])), guest_sha256=hashlib.sha256(guest).hexdigest(),
-                    history=None, revoked=False, prompt=[], qualification=dict(matched=0))
-        yield (((f"{i:064x}", 1, "A", 0), data, dict(status="pending", reason="other", prefix=0, coverage=None), None),
-               guest, "{}")
-
-
-def _checked_row(record):
-    key, data, decision, prepared = record
-    task = _admit((key, data, None), 1)
-    return _record(task, decision, prepared, *_serialized(decision, prepared, 1))
-
-
-@contextmanager
-def _writer(root, catalog):
-    """Exercise real evidence transactions, including the foreign keys and cut."""
-    pytest.importorskip("pyarrow.parquet")
-    pins = b"pins"
-    start = hashlib.sha256(pins).digest()
-    files = Files(root, start.hex(), create=True)
-    with CurrentArchive(catalog({"A000001": [(i, i) for i in range(32)]}), root/"target", epoch=2) as target:
-        db = target.db
-        owner = migration_evidence._initialize(db, pins)
-        progress = Progress()
-        sink = migration_evidence.Publication(db, target, progress, owner)
-
-        def commit(records, *, rows=16):
-            checked = ((_checked_row(record), guest, extra) for record, guest, extra in records)
-            groups = store._groups(checked, rows, progress, start)
-            return store._commit(db, root, 1, 1, groups, lambda _: None, shard=1, sink=sink, files=files)
-
-        with closing(evidence_parquet.Groups(root)) as groups:
-            yield db, groups, commit
-
-
 def test_writer_refuses_oversized_guests_and_splits_unique_payloads(tmp_path, catalog, monkeypatch):
-    with _writer(tmp_path, catalog) as (db, groups, commit):
+    with evidence_writer(tmp_path, catalog) as (db, groups, commit):
         monkeypatch.setattr(store, "LIMIT", 4096)
         first = os.urandom(3000)
-        records = list(_rows(first, first, b"a"*3000))
+        records = list(evidence_rows(first, first, b"a"*3000))
         for bad in (b"a"*4097, os.urandom(4097)):
             with pytest.raises(ValueError, match="budget"):
-                commit(_rows(bad))
+                commit(evidence_rows(bad))
             for table in ("evidence_blocks", "evidence_objects", "audit_events"):
                 assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
             # The writer keeps an uncommitted shard for its own retry.
@@ -248,10 +210,9 @@ def test_layout_is_checked_before_opening_a_writer(tmp_path):
 
 def test_selection_reuses_arrow_buffers_after_file_eviction(stopped_publication, tmp_path, monkeypatch):
     pq = pytest.importorskip("pyarrow.parquet")
-    from test_storage_loading import _staged
 
     monkeypatch.setattr(evidence_parquet, "OPEN_SHARDS", 1)
-    with _staged(stopped_publication, tmp_path, rows=1, shard_groups=1) as reader:
+    with staged_reader(stopped_publication, tmp_path, rows=1, shard_groups=1) as reader:
         root = reader.root
         records = list(reader.records())
         read = pq.ParquetFile.read_row_group
@@ -373,10 +334,10 @@ def test_shard_write_failures_do_not_commit_indexes(tmp_path, catalog, failure):
         return original_sync(fd)
 
     original_sync = os.fsync
-    with _writer(tmp_path, catalog) as (db, _, commit):
+    with evidence_writer(tmp_path, catalog) as (db, _, commit):
         with patch.object(Path, "open", opening), patch.object(os, "fsync", sync):
             with pytest.raises((OSError, ValueError)):
-                commit(_rows(b"guest"))
+                commit(evidence_rows(b"guest"))
         assert not db.in_transaction
         assert not list(tmp_path.glob("*.parquet"))
         for table in ("evidence_blocks", "audit_events", "evidence_objects", "migration_cut"):
@@ -384,7 +345,7 @@ def test_shard_write_failures_do_not_commit_indexes(tmp_path, catalog, failure):
 
 
 def test_ordered_field_map_keeps_missing_null_and_wide_integers(tmp_path, catalog):
-    entries = list(_rows(b"one", b"one", b"two"))
+    entries = list(evidence_rows(b"one", b"one", b"two"))
     for i, ((_, data, _, _), _, _) in enumerate(entries):
         data["qualification"]["checked_indices"] = [str(-(2**80)), "00", "8"*5001, "+3", str(2**80)]
         if i:
@@ -393,7 +354,7 @@ def test_ordered_field_map_keeps_missing_null_and_wide_integers(tmp_path, catalo
             data["origin"] = None
         data["model_version"] = 2**100
     original = [json.dumps((r[0], r[1].hex(), r[2]), sort_keys=True, allow_nan=False) for r in entries]
-    with _writer(tmp_path, catalog) as (db, groups, commit):
+    with evidence_writer(tmp_path, catalog) as (db, groups, commit):
         _, _, chain = commit(entries)
         recovered, _ = store._read_block(db, groups, 1, blocks=1, shard_groups=8)
         assert [json.dumps((r[0], r[1].hex(), r[2]), sort_keys=True, allow_nan=False) for r in recovered] == original
@@ -426,11 +387,11 @@ def test_worker_budget_and_exact_ordinal_on_error(monkeypatch):
 def test_checked_source_compares_canonical_bytes_at_the_first_difference(tmp_path, catalog, monkeypatch):
     from collections import Counter
     guest = b"fixture guest"
-    rows = list(_rows(guest, guest))
+    rows = list(evidence_rows(guest, guest))
     for record, _, _ in rows:
         record[1]["origin"] = {"key": ["☃", False, -0.0]}
     inputs = [(record[:2]+(None,), raw, extra) for record, raw, extra in rows]
-    with _writer(tmp_path, catalog) as (db, groups, commit):
+    with evidence_writer(tmp_path, catalog) as (db, groups, commit):
         _, _, chain = commit(rows)
         calls = Counter()
 

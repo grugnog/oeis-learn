@@ -635,7 +635,7 @@ def test_cross_target_review_compares_attempted_entry_and_recipient(
 
 @pytest.mark.parametrize("suffix", [[(200001, 200001)], None])
 def test_activated_prefix_does_not_spend_old_extra_fuel_on_new_positions(catalog, tmp_path, suffix):
-    from test_verification_receipts import EXPENSIVE
+    from fixtures.publication import EXPENSIVE
 
     # The base prefix schedule permits 64M at ordinal 40. Only an explicit
     # extra tier may cover index 200000 with 256M, both before and after import.

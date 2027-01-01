@@ -51,3 +51,7 @@ def archived_ranges(points, *, first=1):
 
 def verified_history(points, *, deep=False):
     return recovery_inventory.dependencies(points, verify=True, deep=deep)
+
+
+def checkpoint_study(catalog, tmp_path):
+    return catalog({"A000001": [(i, i) for i in range(30)]}), tmp_path / "study"

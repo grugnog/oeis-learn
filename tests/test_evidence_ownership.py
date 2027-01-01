@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from fixtures.shards import evidence_rows, checked_row, evidence_writer
 from fixtures.storage_oracle import inventory
 from oeis_learn import cli, evidence_parquet, migration, migration_evidence
 from oeis_learn.migration_io import Progress
@@ -61,13 +62,12 @@ def test_resume_preserves_uncertain_files(stopped_publication, tmp_path, point, 
 
 
 def test_parquet_never_overwrites_foreign_shard(tmp_path, catalog):
-    from test_evidence_restart import _rows, _writer
 
     shard = tmp_path/evidence_parquet.name(1)
     shard.write_bytes(b"foreign")
-    with _writer(tmp_path, catalog) as (db, _, commit):
+    with evidence_writer(tmp_path, catalog) as (db, _, commit):
         with pytest.raises((FileExistsError, ValueError)):
-            commit(_rows(b"guest"))
+            commit(evidence_rows(b"guest"))
         assert db.execute("SELECT count(*) FROM evidence_blocks").fetchone() == (0,)
     assert shard.read_bytes() == b"foreign"
 
@@ -230,18 +230,17 @@ def test_shard_hash_reused_only_under_immutable_stamp(stopped_publication, tmp_p
     assert opened == [(evidence_parquet.name(i), True) for i in (1, 2)]
 
 
-def test_parquet_uses_column_slices_for_logical_block_lengths(monkeypatch):
+def test_parquet_uses_column_slices_for_logical_block_lengths():
     from oeis_learn import evidence_store as store
     from oeis_learn.tested import encode
-    from test_evidence_restart import _checked_row, _rows
 
-    records = list(_rows(b"g", b"g"))
+    records = list(evidence_rows(b"g", b"g"))
     for i, ((_, data, *_), _, _) in enumerate(records):
         data.update(origin={"unknown": "☃"*200, "key": i}, history={"null": None, "number": -0.0})
     rows = []
     projections = []
     for n, (record, guest, _) in enumerate(records, 1):
-        shared, row = store._split(_checked_row(record), guest, '{ "unknown" : "Ω" }', lengths={})
+        shared, row = store._split(checked_row(record), guest, '{ "unknown" : "Ω" }', lengths={})
         refs = dict(zip(shared, range(1, len(shared)+1)))
         projections.append(store.Occurrence.projected(n, 1, n-1, store._projection(record, refs)))
         rows.append([*row, refs])

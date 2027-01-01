@@ -4,13 +4,17 @@ from contextlib import closing
 
 from .admission import indexed
 from .drivers import open_groups
-from oeis_learn import attribution, matching, qualification
+from oeis_learn import _native, attribution, matching, qualification
 from oeis_learn.tested import TestedStore
 
 from .catalog import CatalogEntry
 
 
 IDENTITY = "(program (return $index))"
+EXPENSIVE = ("(program (local $b0 bigint) (local $c0 control) "
+             "(loop $c0 (to_control (select (lt $index (param.get p0)) (int 0) $index)) "
+             "(set $b0 (add (get $b0) (int 1)))) "
+             "(return (select (lt $index (param.get p0)) $index (get $b0))))")
 BRANCH = "(program (return (select (lt $index (param.get p0)) $index (param.get p1))))"
 SHORT, LONG = "A000002", "A000003"
 
@@ -63,3 +67,28 @@ def create_history(db):
     db.execute("CREATE INDEX historical_reps ON historical_audits(entry) WHERE representative")
     db.execute("CREATE INDEX audit_verdict ON historical_audits(verdict)")
     db.execute("CREATE INDEX audit_queue ON historical_audits(status,entry)")
+
+
+def indexed_publisher(db, snapshot, compacted):
+    from oeis_learn import compact, publication
+
+    owner = publication.Publisher(db, snapshot)
+    if compacted:
+        with compact.publication_transaction(db):
+            _native.create_evidence_store(db)
+            db.execute("CREATE TABLE selection_history(proposal TEXT PRIMARY KEY,history TEXT)")
+            _native.install_occurrences(db)
+    db.execute("CREATE TABLE revoked_proposals(proposal TEXT PRIMARY KEY,witness TEXT)")
+    return owner
+
+
+def ranked_history(db):
+    """Two immutable occurrences and their guarded review ranks."""
+    from oeis_learn import review
+
+    indexed_publisher(db, "a"*64, True)
+    db.execute("PRAGMA foreign_keys=OFF")
+    db.execute("""INSERT INTO audit_profiles VALUES(1,'legacy_cap','{"coverage":{"count":42}}')""")
+    db.executemany("""INSERT INTO audit_events VALUES(?,?,1,?,1,'pending',0,20,1,0,1,1,NULL,NULL,1,1)""",
+                   [(1, b"x"*32, SHORT), (2, b"y"*32, LONG)])
+    review.index_history(db)

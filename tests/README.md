@@ -75,7 +75,12 @@ The standalone guest check runs outside the checkout without those helpers.
 * `test_search.py` covers proposal selection and scheduling.
 * `test_worker_recovery.py` covers worker cancellation, transport and deadlines.
 * `test_checkpoint_timing.py` covers timed saves and shutdown.
-* `test_recovery.py` covers paired archive integrity, fallback and recovery.
+* `test_checkpoint_publication.py` and `test_checkpoint_fallback.py` cover interrupted commits and recovery from either surviving image.
+* `test_checkpoint_archives.py`, `test_checkpoint_readers.py` and `test_checkpoint_seals.py` cover range integrity, historical review, scoring and proof reuse.
+* `test_checkpoint_repack.py` and `test_checkpoint_retirement.py` cover offline copies, reader pins, space accounting and cleanup.
+* `test_work_ledger.py` and `test_native_storage.py` check scheduler debt, stored values and SQLite cursor behavior.
+* `test_publication_queries.py`, `test_publication_updates.py` and `test_template_reporting.py` cover ordering, bounded seeks, withdrawal and template commitments.
+* [Shard fixtures](fixtures/shards.py) compare imported records to the stopped producer and exercise private writes.
 * `test_migration.py` checks that a repacked save remains portable after reactivation.
 * `test_migration_fast.py` checks ordering, proof workers and interruption.
 * `test_installed_evidence.py` interrupts shard publication, retries installation and checks independent recovery after relocation.

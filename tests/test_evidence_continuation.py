@@ -8,15 +8,17 @@ from unittest.mock import patch
 
 import pytest
 
+from fixtures.activation import stopped
 from fixtures.admission import proposal
 from fixtures.catalog import fixture_catalog
 from fixtures.drivers import advance_check, drain_checks
 from fixtures.evaluation import evaluate
-from fixtures.activation import stopped
 from fixtures.publication import BRANCH, IDENTITY
+from fixtures.shards import staged_reader, expected_offers, assert_record
 from fixtures.storage_oracle import digest, retention_deliveries, verify_deliveries
-from oeis_learn import _native, attempt_samples, attribution, cli, learning, migration, novelty, review
-from oeis_learn import migration_source
+from oeis_learn import (
+    _native, attempt_samples, attribution, cli, learning, migration, novelty, review, migration_source,
+)
 
 
 @pytest.fixture(scope="module")
@@ -83,12 +85,11 @@ def visibility_copy(installed, tmp_path):
 
 
 def test_reference_detects_shared_perturbation(installed, tmp_path):
-    from test_storage_loading import _assert_record, _expected, _staged
 
-    expected = _expected(installed.old)
+    expected = expected_offers(installed.old)
     with migration_source.read(installed.path) as candidate:
         for record, old in zip(candidate.evidence.records(), expected, strict=True):
-            _assert_record(record, old)
+            assert_record(record, old)
         assert [candidate.evidence.audit(i)[1]["attempt"]["cursor"] for i in (4, 1, 4, 2)] == [4, 1, 4, 2]
 
     # The writer and independent reopen both use _task. A perturbation
@@ -100,9 +101,9 @@ def test_reference_detects_shared_perturbation(installed, tmp_path):
         data["attempt"] = dict(data["attempt"], cursor=99)
         return key, data, guest
 
-    with patch.object(migration, "_task", wrong), _staged(installed.old, tmp_path, rows=3) as reader:
+    with patch.object(migration, "_task", wrong), staged_reader(installed.old, tmp_path, rows=3) as reader:
         with pytest.raises(AssertionError, match="producer attempt"):
-            _assert_record(reader.page([1])[0], expected[0])
+            assert_record(reader.page([1])[0], expected[0])
 
 
 class SignedTraining:
