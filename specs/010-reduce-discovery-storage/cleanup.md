@@ -1,9 +1,16 @@
 # Storage cleanup decisions
 
+> **Current decision.** Installation and first private restart at `fde6f6ad`
+> are complete. Keep both saves stopped. T503 needs [three private periodic
+> saves with automatic sizing](checkpoint-costs.md#workstation-procedure).
+> See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
+> [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
+> and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
+> Keep PR #91 pinned pending workstation checkout and rollback checks.
+
 [Phase 25](tasks.md#phase-25--cleanup-during-private-preparation) was completed on
 `010-phase-24-local`. [Phase 26](tasks.md#phase-26--cleanup-after-verified-installation)
-starts after the selected installation has worked through recovery and continued
-learning. Both phases retire **code**. Neither grants permission to install,
+requires T426, explicit approval and the remaining comparison evidence. Both phases retire **code**. Neither grants permission to install,
 change the selected run, discard data, prune an image, expire a backup or
 delete a study directory.
 

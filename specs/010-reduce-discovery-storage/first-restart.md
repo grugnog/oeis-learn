@@ -1,7 +1,12 @@
 # First restart on a private copy
 
-For five saves with a separately built candidate, see the
-[checkpoint investigation](checkpoint-investigation.md#one-private-workstation-run).
+> **Current decision.** Installation and first private restart at `fde6f6ad`
+> are complete. Keep both saves stopped. T503 needs [three private periodic
+> saves with automatic sizing](checkpoint-costs.md#workstation-procedure).
+> See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
+> [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
+> and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
+> Keep PR #91 pinned pending workstation checkout and rollback checks.
 
 Use this check **only after separate approval and successful installation** at
 `$WORK/new`, followed by permission for this short training exercise. Keep the

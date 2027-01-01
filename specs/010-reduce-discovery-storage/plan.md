@@ -1,11 +1,12 @@
 # Implementation Plan — Reduce discovery storage
 
-> **Phase 24.** Guarded preparation started at `fde6f6ad` with the
-> [workstation selection](convergence-migration.md#workstation-evidence-and-operator-choice).
-> Keep the protected checkout, image and [external review](migration-review.md).
-> See the [local CPU
-> evidence and outstanding decisions](local-recovery.md). Installation,
-> validation on a copy, cutover and release remain separate decisions.
+> **Current decision.** Installation and first private restart at `fde6f6ad`
+> are complete. Keep both saves stopped. T503 needs [three private periodic
+> saves with automatic sizing](checkpoint-costs.md#workstation-procedure).
+> See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
+> [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
+> and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
+> Keep PR #91 pinned pending workstation checkout and rollback checks.
 
 > **Cleanup plan.** [Phase 25](tasks.md#phase-25--cleanup-during-private-preparation)
 > removed unused code on `010-phase-24-local`. [Phase 26](tasks.md#phase-26--cleanup-after-verified-installation)

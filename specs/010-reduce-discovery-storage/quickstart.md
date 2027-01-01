@@ -7,8 +7,10 @@ guarded preparation, installation and [first restart](first-restart.md)
 are complete. Keep the launcher, checkout, driver files, image and input
 paths at `fde6f6ad` for the existing installation. Retain the preflight
 review, [external review](migration-review.md) and rollback files.
-Use the [five-save trial](checkpoint-investigation.md#one-private-workstation-run)
-for the next private checkpoint investigation. Keep training stopped.
+Keep training stopped. Use the [three-save automatic-worker command](checkpoint-costs.md#workstation-procedure)
+for T503. Read [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial)
+and [the current evidence and branch gates](convergence-recovery.md) first.
+The five-save synchronous and fixed-worker trials are complete.
 A new conversion is unnecessary.
 See [what remains open](local-recovery.md#remaining-decisions).
 Keep the

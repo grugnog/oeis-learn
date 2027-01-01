@@ -1,5 +1,18 @@
 # Operator, migration and recovery contract
 
+> **Current decision.** Installation and first private restart at `fde6f6ad`
+> are complete. Keep both saves stopped. T503 needs [three private periodic
+> saves with automatic sizing](../checkpoint-costs.md#workstation-procedure).
+> See [failure guidance](../checkpoint-costs.md#diagnosing-a-stopped-trial),
+> [evidence still needed](../convergence-recovery.md#performance-decisions-and-dependencies)
+> and the [PR fast-forward gate](../convergence-recovery.md#branch-reconciliation).
+> Keep PR #91 pinned pending workstation checkout and rollback checks.
+
+A periodic marker requires the same live publisher, immutable parent and
+verified pair through settlement. Abnormal close cancels publication.
+Unverified history blocks physical retirement. See the [recovery
+decisions](../convergence-recovery.md#what-changed).
+
 The selected operator path goes directly from a stopped Spec 007
 format-6 publication to a new Spec 010 save. Keep the original and its
 reader for rollback. The [reference commands](../../../README.md#format-boundary)

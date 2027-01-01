@@ -1,5 +1,13 @@
 # Checkpoint costs under changing training data
 
+> **Current decision.** Installation and first private restart at `fde6f6ad`
+> are complete. Keep both saves stopped. T503 needs [three private periodic
+> saves with automatic sizing](checkpoint-costs.md#workstation-procedure).
+> See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
+> [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
+> and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
+> Keep PR #91 pinned pending workstation checkout and rollback checks.
+
 ## Workstation control
 
 The [overlap procedure](checkpoint-overlap.md#workstation-procedure)
@@ -208,12 +216,15 @@ has no authority to train on the installation or modify the rollback.
    attempt retention. Allow 95 s before the first forced due time
    and 15 s before each later cut and exit. Require actual worker
    completions and learner updates. Record allocation, sizing status
-   and queue depths at the end of each observed training interval.
+   and queue depths at the labelled sample time. A batch crossing verifier
+   completion appears in the reconciliation but earns no overlap.
    Intervals with no full batch during verification remain empty.
 3. Exercise three periodic saves. The second retires the original
    SQLite image. The third packs the first updated one. The normal
    exit then packs an image containing work done during verification.
-   Preserve a late receipt if one arrives.
+   Quiesce workers before the exit write and fold any watchdog
+   receipt into that publication. Preserve independent receipts if a
+   prior implementation produced two writes.
 4. After the timed exit, compare the two independent retained images.
    Select one position in each of up to 4,096 equal strata of 64 KiB
    frames with an isolated deterministic generator. Read at most
@@ -230,7 +241,7 @@ The Phase 29 controls imply about 55 minutes before build and
 differences in training load. Subtract the last two periodic cuts
 (951 s) from 4,147 s and allow another 80 s for startup sizing.
 Budget **55–80 minutes including a typical build**. Additional work
-or a second exit save can take longer. This is an estimate. With the
+or pressure on storage and workers can extend the run. This is an estimate. With the
 previous filesystem and reserve, preflight asks for about 315.4 GiB
 of scratch allowance plus 144.2 GiB reserve. The measured peak for
 the longer predecessor was about 115.5 GiB. The launcher recomputes
@@ -257,6 +268,30 @@ establish publication. A missing or malformed diagnostic, a full disk
 or a killed process can leave only the host summary. Failed observations
 cannot certify a save, restore or throughput result.
 
+The evaluation error injected at `d1ac9a27` was a reporting test.
+The host now distinguishes a recorded diagnostic, an absent file and
+a rejected file in `failure_status`. Check restore and audit phases,
+SQLite error class and execution-cache occupancy where available. A
+`stalled` label identifies worker, learner or verifier budget expiry. Retain
+the previous failure report. Reproduce a suspected cause on a disposable
+fixture before drawing a conclusion.
+
+The private exercise allows 1,800 seconds without either worker or learner
+progress outside verification. The overlap container has a six-hour
+diagnostic budget, including a stalled verifier. Set positive integer
+`OEIS_CHECKPOINT_IDLE_SECONDS` or `OEIS_CHECKPOINT_MAX_SECONDS` on the host
+to adjust these. A timeout leaves incomplete evidence. Neither the ETA nor
+the 60–120 second pause objective is a cutoff. The host checks the last
+sample and propagates monitoring errors after joining its sampler.
+
+Version 2 reports bind the immutable inventory, each captured generation
+and its parent, exact file sizes, replica work, and each archived image
+(usually two generations older) to its measured frames and index. Read
+selector occupancy against the number of proposal keys in the frozen cut.
+Use full-batch counts for overlap and keep crossing and settlement activity
+in the subsequent reconciliation. Missing samples remain unknown.
+The host can still review earlier reports with their original limitations.
+
 ## Evidence boundary
 
 The original full audit report SHA-256 was
@@ -266,12 +301,11 @@ The Phase 29 report was
 Both host validators passed again. The installation and initial
 snapshot match. The [reviewed receipt](reviewed-audit.json) retains
 the earlier report and its producing revision. Its package and native
-fingerprints identify the reviewed candidate. Relative to `791c3c89`
-the only application changes concern active offer reconstruction and selector checks,
-range accounting and settlement timing. The historical block decoder,
-Parquet groups, immutable SQLite digest and shard authentication are
-unchanged. The offer cache is enabled only in a checkpoint evidence
-call. It cannot authorize skipping the prefix audit on another input.
+fingerprints identify the reviewed candidate. The candidate also changes
+writer ownership, retirement, verification scheduling, clock and telemetry,
+format-6 source attribution and active offer invalidation. The historical
+block decoder, Parquet groups, immutable SQLite seal and shard authentication
+are unchanged. An offer cache hit never substitutes for the prefix check.
 
 A missing or changed binding stops the procedure. There is no automatic
 switch to an exhaustive run. The workstation result, throughput and

@@ -1,11 +1,14 @@
 # Stopped storage diagnostic
 
-> **Workstation decision.** The [checker study](convergence-migration.md#workstation-evidence-and-operator-choice)
-> completed. Use [guarded preparation](quickstart.md#guarded-preparation) on
-> the same stopped format-6 save. Select four checkers explicitly for this
-> workstation, SQLite with immutable Parquet history, 128 rows per group and
-> eight groups per shard. Preserve the source. Review the inactive stage
-> before any installation. T022, T127 and deployment remain separate.
+> **Current decision.** Installation and first private restart at `fde6f6ad`
+> are complete. Keep both saves stopped. T503 needs [three private periodic
+> saves with automatic sizing](checkpoint-costs.md#workstation-procedure).
+> See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
+> [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
+> and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
+> Keep PR #91 pinned pending workstation checkout and rollback checks.
+> The original preparation used four checkers, SQLite and sharded
+> Parquet with eight groups of 128 rows. Keep that installation.
 
 The production source is the stopped **Spec 007 format-6** publication.
 Use the [workstation recalibration](#phase-17--workstation-recalibration)

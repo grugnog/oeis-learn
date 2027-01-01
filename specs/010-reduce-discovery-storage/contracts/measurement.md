@@ -1,5 +1,13 @@
 # Measurement and acceptance contract
 
+> **Current decision.** Installation and first private restart at `fde6f6ad`
+> are complete. Keep both saves stopped. T503 needs [three private periodic
+> saves with automatic sizing](../checkpoint-costs.md#workstation-procedure).
+> See [failure guidance](../checkpoint-costs.md#diagnosing-a-stopped-trial),
+> [evidence still needed](../convergence-recovery.md#performance-decisions-and-dependencies)
+> and the [PR fast-forward gate](../convergence-recovery.md#branch-reconciliation).
+> Keep PR #91 pinned pending workstation checkout and rollback checks.
+
 ## Which comparison answers which question?
 
 | Question | Reference |
@@ -716,8 +724,12 @@ rollout. Review the underlying private material.
 
 The [disposable checker study](../quickstart.md#workstation-checker-study)
 binds its private extract to preflight input identities and a digest of
-the publication, optional pool and mandatory queue assessment. The prior
-107 is an aggregate awaiting T304. Simulating retirement grants no consent.
+the publication, optional pool and mandatory queue assessment. T304 counted
+107 waiting optional probes and zero dispatched. Their retirement required
+specific consent. Mandatory work included 98 fast, six solver, five visible
+and eight cross-admit jobs, one transfer and four buffered pages. The 117
+unknown proposal versions describe existing jobs. Keep these counts separate.
+Simulating retirement grants no consent.
 Preserve the original pool and all mandatory work. Stop on ambiguous
 ownership or an unresolved mandatory queue. Prompt validation and
 ordered export do not demonstrate full queue execution, scheduler

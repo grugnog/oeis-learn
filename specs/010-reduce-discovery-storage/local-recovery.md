@@ -1,5 +1,13 @@
 # Phase 24 — What can be decided during preparation
 
+> **Current decision.** Installation and first private restart at `fde6f6ad`
+> are complete. Keep both saves stopped. T503 needs [three private periodic
+> saves with automatic sizing](checkpoint-costs.md#workstation-procedure).
+> See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
+> [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
+> and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
+> Keep PR #91 pinned pending workstation checkout and rollback checks.
+
 **Keep the migration on `fde6f6ad`.** The protected format-6 save,
 catalog, image and working directory must stay available. Development
 on `010-phase-24-local` uses disposable CPU copies. This branch changes
