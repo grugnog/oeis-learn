@@ -879,7 +879,11 @@ def validate(result, fresh, proof, *, production=False):
                     or write["weights"] != final["checkpoint"]["weights"]):
                 raise ValueError("unbound exit receipt")
             values = write["observations"]
-            numeric(values, base.SAVE_COUNTERS, {k+"_ns" for k in base.SAVE_PHASES})
+            # Earlier exit receipts predate thread-level scan accounting.
+            fields = base.SAVE_COUNTERS
+            if isinstance(values, dict) and not values.keys() & base.SCAN_COUNTERS:
+                fields = fields - base.SCAN_COUNTERS
+            numeric(values, fields, {k+"_ns" for k in base.SAVE_PHASES})
             if (values["verified_imported_events"] != first["events"]
                     or not 0 < values["verified_integrity_ns"] <= values.get("verify_ledger_ns", 0)):
                 raise ValueError("inconsistent exit verification")

@@ -1,8 +1,8 @@
 # Checkpoint costs under changing training data
 
 > **Current decision.** Installation and first private restart at `fde6f6ad`
-> are complete. Keep both saves stopped. T503 needs [three private periodic
-> saves with automatic sizing](checkpoint-costs.md#workstation-procedure).
+> are complete. The [automatic checkpoint trial](checkpoint-followup.md)
+> also passed on a private copy. Keep both saves stopped.
 > See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
 > [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
 > and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
@@ -56,9 +56,9 @@ that the expanded offer agrees with its stored selectors. The key covers
 each length and every byte of the compact projection, proposal ID and
 expanded JSON. The next scan reconstructs and hashes the real data
 again, avoiding a second parse of the full nested program and rewrite
-on a hit. Invalid inputs never enter the set. Each writer can keep
+on a hit. Invalid inputs never enter the set. The measured writer kept up to
 1,835,008 fingerprints, 56 MiB of keys plus table overhead and temporary
-growth space. A full set continues to check unfamiliar offers. No
+growth space. See [the revised allocation](checkpoint-followup.md#selector-receipts). A full set continues to check unfamiliar offers. No
 expanded values or cache records go to disk. The independent full
 seal and the immutable occurrence reader retain their original checks.
 

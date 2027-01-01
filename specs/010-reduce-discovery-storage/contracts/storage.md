@@ -1,8 +1,8 @@
 # Operator, migration and recovery contract
 
 > **Current decision.** Installation and first private restart at `fde6f6ad`
-> are complete. Keep both saves stopped. T503 needs [three private periodic
-> saves with automatic sizing](../checkpoint-costs.md#workstation-procedure).
+> are complete. The [automatic checkpoint trial](../checkpoint-followup.md)
+> also passed on a private copy. Keep both saves stopped.
 > See [failure guidance](../checkpoint-costs.md#diagnosing-a-stopped-trial),
 > [evidence still needed](../convergence-recovery.md#performance-decisions-and-dependencies)
 > and the [PR fast-forward gate](../convergence-recovery.md#branch-reconciliation).
@@ -348,8 +348,14 @@ unsettled work, active request history or the operator's source by age.
 
 After the first complete checkpoint the operator permits one periodic
 checkpoint to overlap training. The freeze still authorizes exactly one
-private marker with fixed content. A released ticket cannot issue or
-modify it. The worker may read an immutable copy and prepare historical
+private record with fixed content. A released ticket cannot issue or
+modify it. For changed compact evidence the authorization binds the exact
+ordered physical input digests, membership, learning, generation and
+image identities. This form is invalid as a public marker. The owner
+may resolve only that evidence field and its metadata checksum, only
+from the independently verified image with identical input digests.
+Recheck the synced authorization, resolved marker, writer and dependencies
+before the single public rename. The worker may read an immutable copy and prepare historical
 replacements under a pin. It cannot change the published generation.
 Full integrity, foreign keys, imported prefix, transition, roots, step,
 learner, fallback and final dependency checks remain mandatory.

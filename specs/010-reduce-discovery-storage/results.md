@@ -1,8 +1,8 @@
 # Storage decision record
 
 > **Current decision.** Installation and first private restart at `fde6f6ad`
-> are complete. Keep both saves stopped. T503 needs [three private periodic
-> saves with automatic sizing](checkpoint-costs.md#workstation-procedure).
+> are complete. The [automatic checkpoint trial](checkpoint-followup.md)
+> also passed on a private copy. Keep both saves stopped.
 > See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
 > [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
 > and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
@@ -37,8 +37,9 @@ not merge later learning.
 **Still open.** T082/T276/T426 require the installed device peaks through
 the next save, the 24-hour growth forecast, independent fallback,
 relocation and rollback evidence on the real scale. The private series
-omits the rollback tree. T503/T512/T515 still require the reviewed
-automatic-worker report and the conditional follow-up on root costs.
+omits the rollback tree. The [automatic run and CPU follow-up](checkpoint-followup.md)
+answer T503, T512 and T515. The workload slowed and verification costs
+varied widely. Neither a sustained throughput result nor cutover follows.
 See [the cleanup dependencies](cleanup.md#phase-26-preparation).
 The historical records below precede these results.
 

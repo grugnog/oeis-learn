@@ -1,8 +1,8 @@
 # Implementation Plan — Reduce discovery storage
 
 > **Current decision.** Installation and first private restart at `fde6f6ad`
-> are complete. Keep both saves stopped. T503 needs [three private periodic
-> saves with automatic sizing](checkpoint-costs.md#workstation-procedure).
+> are complete. The [automatic checkpoint trial](checkpoint-followup.md)
+> also passed on a private copy. Keep both saves stopped.
 > See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
 > [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
 > and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
@@ -644,3 +644,18 @@ prefix audit for the same stopped installation under the existing
 [storage contract](contracts/storage.md#private-audit-reuse). Different
 worker loads and forced due times make this a diagnosis of checkpoint
 costs. Sustained throughput and hourly growth still need separate evidence.
+
+## Phase 33 — Checkpoint follow-up
+
+[T503 and the implementation studies](checkpoint-followup.md) separate
+admission pressure, concurrent verification, synchronous exit and fresh
+recovery. A slow capture justifies moving evidence expansion onto the
+frozen reader. Keep the live compact input digests and independent
+membership and learning roots. Require the verifier to reproduce the
+exact private authorization. Under the original writer lock, resolve the
+evidence digest and its metadata checksum, sync and recheck the marker
+before publication. No worker receives a publication ticket. Keep the
+learner restore and PyTorch RNG on the owner. Preserve synchronous paths,
+public roots, rollback and the [storage contract](contracts/storage.md#periodic-publication).
+Compare changed saves, old archives, reconstruction and damaged images
+locally. Keep workstation rates, device peaks and release approval separate.

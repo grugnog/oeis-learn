@@ -1125,8 +1125,12 @@ def test_save_validates_each_pair_before_commit(catalog, tmp_path, monkeypatch, 
         head = points.head
         with monkeypatch.context() as patch:
             if damage == "roots":
-                roots = session.publisher.roots()
-                patch.setattr(session.publisher, "roots", lambda *, seals=None: dict(roots, evidence="0"*64))
+                roots = session.publisher.roots
+
+                def damaged_roots(**options):
+                    return dict(roots(**options), evidence="0"*64)
+
+                patch.setattr(session.publisher, "roots", damaged_roots)
             else:
                 save = torch.save
                 patch.setattr(torch, "save", lambda bundle, path: save({"bundle": 7}, path))

@@ -1,8 +1,8 @@
 # Stopped storage diagnostic
 
 > **Current decision.** Installation and first private restart at `fde6f6ad`
-> are complete. Keep both saves stopped. T503 needs [three private periodic
-> saves with automatic sizing](checkpoint-costs.md#workstation-procedure).
+> are complete. The [automatic checkpoint trial](checkpoint-followup.md)
+> also passed on a private copy. Keep both saves stopped.
 > See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
 > [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
 > and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).

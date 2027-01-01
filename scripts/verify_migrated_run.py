@@ -572,8 +572,9 @@ SAVE_COUNTERS = {"verified_imported_events", "verified_imported_blocks", "verifi
                  "range_reused_bytes", "export_written_bytes", "evidence_written_bytes", "evidence_reused_bytes"}
 SAVE_GAUGES = {"checkpoint_outstanding_" + suffix for suffix in ("bytes", "allocated_bytes", "unknown")}
 SAVE_COUNTERS.update(SAVE_GAUGES)
-SAVE_COUNTERS.update(f"checkpoint_{phase}_{unit}" for phase in ("ledger", "references", "pack")
-                     for unit in ("cpu_ns", "in_blocks", "out_blocks"))
+SCAN_COUNTERS = {f"checkpoint_{phase}_{unit}" for phase in ("ledger", "references", "pack")
+                 for unit in ("cpu_ns", "in_blocks", "out_blocks")}
+SAVE_COUNTERS.update(SCAN_COUNTERS)
 SAVE_COUNTERS.update({"checkpoint_" + kind + "_" + suffix for kind in ("packing", "deferred", "reclaimed")
                       for suffix in ("bytes", "allocated_bytes", "unknown")})
 SAVE_COUNTERS.update({"checkpoint_defer_" + reason for reason in ("proof", "replacement", "reader", "inventory")})

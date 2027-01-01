@@ -3,10 +3,10 @@
 ## Workstation state and next action
 
 Keep the original format-6 publication and the installed generation 1 stopped.
-The operator started [one private three-save run](checkpoint-costs.md#workstation-procedure)
+The operator completed [one private three-save run](checkpoint-followup.md)
 for T503. Preserve the migration workspace, local image, catalog, pins,
 external review, rollback data and previous reports. Do not repeat preparation
-or installation. The candidate runs on its own copy.
+or installation. The candidate ran on its own copy.
 
 | Revision | Evidence and its limit |
 | --- | --- |
@@ -18,7 +18,7 @@ or installation. The candidate runs on its own copy.
 | `47b5ddf7` | Automatic sizing worked in the CPU rehearsal. The [workstation attempt](checkpoint-costs.md#diagnosing-a-stopped-trial) stopped after 1,472 seconds before restart. The last 89 updates in 300 seconds and minimum 654.3 GiB free do not identify the cause. |
 | `d1ac9a27` | Local diagnostic rehearsals. An injected evaluation exception tested reporting. It supplies no diagnosis of the workstation failure. |
 | `15faa4f5` | The next automatic run stopped on one [short catalog entry](checkpoint-costs.md#diagnosing-a-stopped-trial) while generation 2 was still pending. The run ended before publication. |
-| `5c8f0265` | [Corrected retry](checkpoint-costs.md#diagnosing-a-stopped-trial) in a separate checkout. The CPU rehearsal passed. The automatic HIP report is outstanding. |
+| `5c8f0265` | [Corrected retry](checkpoint-costs.md#diagnosing-a-stopped-trial) in a separate checkout. The CPU rehearsal passed. The [HIP report](checkpoint-followup.md) verified generation 5 and a further update. |
 
 The [generation 48 census](convergence-migration.md#workstation-evidence-and-operator-choice)
 found 107 **waiting**, zero dispatched optional probes. Their retirement
@@ -71,7 +71,7 @@ checks because they take time would invalidate the measurement.
 
 | Decision | Evidence still needed |
 | --- | --- |
-| T503, T512 and T515 | Review the corrected automatic-worker trial when it returns. Inspect selector hits, misses, keys and capacity, first replica, both rotations, concurrent updates, crossing batches, pauses, device allocation, exit, exact restart and a further update. Reproduce any diagnosed fault privately. If capture still materially exceeds the 60–120 second objective or throughput remains inadequate, test computing roots from the frozen standalone backup with coordinator-only marker sealing and compare roots and recovery. Keep that change conditional. |
+| Checkpoint costs | [Phase 33](checkpoint-followup.md) records T503, T512 and the T515 prototype. Measure capture, useful overlap and exit on the workstation before extrapolating to real saves. |
 | T022 and T274 | Resolve the inconclusive same-build rate and tail controls, pairing, workload and calibration issues before interpreting release throughput. An ETA or pause objective cannot fail a useful result. |
 | T035, T043, T127 and T275 | Reconcile independent engine and geometry comparisons on held-out, equal-work inputs, including import, recovery, skew and peak storage. Preserve the difference between the generic control and the four checkers selected for this workstation. |
 | T058, T081 and T116 | Compare representative live work, load, pressure and endurance, including routine saves, synchronous exit and restart. Retain the reference result and failed or incomplete comparisons. SC-006 stays optional. Historical lookup latency is diagnostic. |
@@ -82,7 +82,7 @@ checks because they take time would invalidate the measurement.
 
 [PR #91](https://github.com/grugnog/oeis-learn/pull/91) stayed at
 `010-reduce-discovery-storage` on `fde6f6ad` so a pull could not change
-the protected launchers during preparation or installation. Phases 24–32
+the protected launchers during preparation or installation. Phases 24–33
 are on `010-phase-24-local`. The stopped copy is authenticated by local
 `pins.json`, the original image digest and protected files.
 
@@ -99,6 +99,10 @@ unexpected checkout. Advancing the PR authorizes neither training cutover
 nor closure of T022, T082/T426, T274–T276, T375, T394 or Phase 26.
 
 ## Local validation
+
+The following rehearsals and component tests predate Phase 33. See
+[the follow-up](checkpoint-followup.md#validation-and-limits) for the
+subsequent wheel, controller, recovery and timing checks.
 
 The production-format and synchronous private controllers ran against
 a separately installed CPU wheel and disposable copies of the same
@@ -160,8 +164,8 @@ inputs. Median process CPU was 160.32 and 56.45 ms. Changes to owner,
 target, profile, audit identity, profile data or evaluation reference each
 invalidated the key. Only the exact known schema can use the shortcut.
 The public digest and membership proof still use the original semantics.
-The workstation may encounter a different profile distribution or reach
-the 1,835,008-receipt capacity. T512 keeps that question open.
+The [automatic run](checkpoint-followup.md) reached 1,776,534 receipts,
+leaving 58,474 slots under the former limit.
 
 **Changing learners.** The following three matched pairs used temporary
 in-memory filesystem storage, four saves per arm, ordinary worker
@@ -204,6 +208,6 @@ checks used the final application sources. All changed Rust files pass
 formatting checks. Workspace-wide formatting still reports differences
 in six unchanged files under `crates/oeis-core`.
 
-The application sources match `62f68810`. Later commits refine controller
-diagnostics, tests, audit pins and written decisions. Repeat the identity
+The application sources in this series matched `62f68810`. Subsequent
+commits updated the controller, application and pins. Repeat the identity
 checks on the published tip before using the workstation procedure.

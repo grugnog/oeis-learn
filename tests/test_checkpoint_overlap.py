@@ -577,6 +577,17 @@ def detailed_report():
     return result, fresh, proof
 
 
+def test_exit_scan_accounting_can_be_absent_only_as_a_group():
+    result, fresh, proof = detailed_report()
+    row = result["shutdown"]["writes"][0]["observations"]
+    for name in restart.SCAN_COUNTERS:
+        del row[name]
+    overlap.validate(result, fresh, proof, production=True)
+    row["checkpoint_pack_cpu_ns"] = 1
+    with pytest.raises(ValueError):
+        overlap.validate(result, fresh, proof, production=True)
+
+
 @pytest.mark.parametrize("change", [
     lambda s, f: s[1]["observations"].update(range_frames=999),
     lambda s, f: s[1]["observations"].update(range_changed_bytes=65536),

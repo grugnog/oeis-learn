@@ -1,8 +1,8 @@
 # Storage cleanup decisions
 
 > **Current decision.** Installation and first private restart at `fde6f6ad`
-> are complete. Keep both saves stopped. T503 needs [three private periodic
-> saves with automatic sizing](checkpoint-costs.md#workstation-procedure).
+> are complete. The [automatic checkpoint trial](checkpoint-followup.md)
+> also passed on a private copy. Keep both saves stopped.
 > See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
 > [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
 > and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
@@ -214,7 +214,7 @@ Real single and multiprocess preview coverage remains in
 
 | Remaining consumer | Last required use |
 | --- | --- |
-| `collect_migration.py`, `verify_migrated_run.py`, `checkpoint-series.sh`, `checkpoint_overlap.py`, `reviewed-audit.json`, the restart and migration drivers | T503/T512/T515 and T426. Authenticate the original image, source, installed identity and audited history. Verify actual automatic saves, overlaps, shutdown and independent recovery before T450. |
+| `collect_migration.py`, `verify_migrated_run.py`, `checkpoint-series.sh`, `checkpoint_overlap.py`, `reviewed-audit.json`, the restart and migration drivers | T426 and the follow-up to the [private checkpoint trial](checkpoint-followup.md). Authenticate the original image, source, installed identity and audited history. Verify actual automatic saves, overlaps, shutdown and independent recovery before T450. |
 | `checkpoint_scale.py`, paired and range fixtures, recovery readers | T375/T394 and T441–T444. Resolve measured verification and rotation costs. Keep all data-driven readers for real packs and retained scoring assets. |
 | `pilot-storage.sh`, `storage_workstation.py`, `storage_rehearsal.py`, `storage_peak.py`, `evidence_pilot.py`, installed and expanded controls | T035/T043/T127/T275. Preserve earlier 128 × 2 evidence, matched 128 × 8 **one-checker** import, pressure, independent restore, continuation and operation comparisons through T447. The count study cannot settle this comparison. |
 | Rate, live, variety and offline analysis tools | T022/T274, T058/T081/T116 and the reporting and analysis choices. See the [command inventory](#retirement-order-for-study-commands). Retain the detailed profiler and operator diagnostics. |
