@@ -1075,7 +1075,8 @@ def test_lost_only_commit_does_not_restart_training(catalog, tmp_path, loss):
     else:
         rmtree(directory / "recovery")
         if loss == "migration":
-            (directory / "migration.json").write_text("{}")
+            # A malformed layout would be refused before recovery sees the missing markers.
+            (directory / "migration.json").write_text(json.dumps({"storage": {"layout": "parquet"}}))
     tail = directory / "current.sqlite"
     before = tail.read_bytes()
     with pytest.raises(ValueError, match="repair"):

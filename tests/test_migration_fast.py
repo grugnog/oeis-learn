@@ -261,7 +261,7 @@ def test_staged_activation_rechecks_control_inbox_and_blockers(stopped_publicati
     args = current, old.catalog, tmp_path / "next"
     preview = migration.migrate(*args, stage=stage, workers=2)
     assert preview["operation"] == "activate"
-    assert preview["target"]["epoch"] == 2
+    assert (prior["target"]["epoch"], preview["target"]["epoch"]) == (2, 3)
     applied = migration.migrate(*args, preview["digest"], stage=stage)
     assert applied["reconciled"] == preview["expected"]
     with closing(review.controls(current)) as inbox:
@@ -308,6 +308,7 @@ def _stalled_supervisor(path, ordered_error):
         path.with_suffix(".error").write_text(type(error).__name__)
 
 
+@pytest.mark.serial
 @pytest.mark.parametrize("stop", ["error", "terminate", "dead"])
 def test_stalled_checker_releases_pins_on_cancellation(tmp_path, stop):
     import multiprocessing

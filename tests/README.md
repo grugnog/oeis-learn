@@ -28,9 +28,9 @@ The serial group includes a long recovery test with 8,193 suspended jobs.
 It checks fixed work counts and feedback, then compares the recovered
 evidence, membership and learning hashes with an uninterrupted run using
 the same wheel and catalog. The hashes depend on the exact WebAssembly
-guest and SQLite inventory bytes. Keep the paused-owner watchdog test in
-this group too. Its deadline includes child startup, which can stall when
-other tests are starting their own worker pools.
+guest and SQLite inventory bytes. Keep the paused-owner watchdog,
+stalled checker and worker loss tests in this group. Their deadlines include
+child startup, which can stall when other tests start worker pools.
 
 Run endurance and performance comparisons on an otherwise idle
 machine. Give each attempt its own state, worker metrics and writable

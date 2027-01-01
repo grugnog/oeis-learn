@@ -368,7 +368,12 @@ def test_repack_preserves_a_review_pinned_to_older_work(stopped_publication, tmp
     migration.migrate(*args, approved["digest"], stage=stage)
     with migration.CurrentArchive(old.catalog, src) as session:
         pinned = session.points.head["work"]
-        job = review.command("start", src, catalog=old.catalog, operation="qualify")["id"]
+        # A qualification-only review correctly skips these reusable verdicts.
+        # Include simplification so the pinned request has work after repacking.
+        assert review.preview(src, old.catalog, "qualify")["stale"] == 0
+        pending = review.preview(src, old.catalog, "both")
+        assert pending["generation"] == 1 and pending["stale"] > 0
+        job = review.command("start", src, catalog=old.catalog, operation="both")["id"]
         # Outstanding requests block catalog changes, but remain usable after maintenance.
         summary = session.saved["summary"]
         session.publish(session.saved["bundle"], summary, lambda: summary["elapsed_seconds"])

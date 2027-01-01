@@ -383,6 +383,7 @@ raise AssertionError('optimizer did not run')
 
 @pytest.mark.parametrize("split", [False, True])
 def test_recovery_defers_retirement_for_readers_and_partial_inventory(catalog, tmp_path, monkeypatch, split):
+    from fixtures.drivers import reclaimed_bytes
     from oeis_learn.evaluation import CurrentArchive
 
     root = catalog({"A000001": [(n, n) for n in range(30)]})
@@ -428,7 +429,7 @@ def test_split_repack_is_portable_and_excludes_diagnostics(catalog, tmp_path, mo
     from oeis_learn import repack, review, state
     from oeis_learn.evaluation import CurrentArchive
     from fixtures.admission import proposal
-    from fixtures.drivers import drain_checks, reclaimed_bytes
+    from fixtures.drivers import drain_checks
 
     root = catalog({"A000001": [(n, n) for n in range(30)]})
     source, destination = tmp_path/"source", tmp_path/"portable"
